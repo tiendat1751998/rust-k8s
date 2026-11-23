@@ -174,10 +174,7 @@ pub(super) async fn scale_swarm_service(
     }
 }
 
-pub(super) async fn list_swarm_nodes(
-    _docker: &Docker,
-    flags: &DockerRuntimeFlags,
-) -> AgentResponse {
+pub(super) async fn list_swarm_nodes(docker: &Docker, flags: &DockerRuntimeFlags) -> AgentResponse {
     let (docker_available, swarm_active) = flags.snapshot();
     if !swarm_active {
         return AgentResponse::SwarmNodesList {
@@ -186,7 +183,8 @@ pub(super) async fn list_swarm_nodes(
             nodes: Vec::new(),
         };
     }
-    match docker_unix_request(Method::GET, "/v1.47/nodes", None).await {
+    let path = format!("/v{}/nodes", docker.client_version());
+    match docker_unix_request(Method::GET, &path, None).await {
         Ok((200..=299, body)) => match serde_json::from_slice::<Vec<Node>>(&body) {
             Ok(raw_nodes) => {
                 let nodes = raw_nodes
@@ -242,7 +240,7 @@ pub(super) async fn list_swarm_nodes(
 }
 
 pub(super) async fn drain_node(
-    _docker: &Docker,
+    docker: &Docker,
     flags: &DockerRuntimeFlags,
     target_node: &str,
 ) -> AgentResponse {
@@ -252,7 +250,8 @@ pub(super) async fn drain_node(
             message: "RUNTIME_UNAVAILABLE: Docker Swarm is not active on this node".to_owned(),
         };
     }
-    let get_path = format!("/v1.47/nodes/{target_node}");
+    let api_ver = docker.client_version();
+    let get_path = format!("/v{api_ver}/nodes/{target_node}");
     let node: Node = match docker_unix_request(Method::GET, &get_path, None).await {
         Ok((200..=299, body)) => match serde_json::from_slice(&body) {
             Ok(n) => n,
@@ -287,7 +286,7 @@ pub(super) async fn drain_node(
             message: "failed to encode Swarm node spec".to_owned(),
         };
     };
-    let post_path = format!("/v1.47/nodes/{node_id}/update?version={version}");
+    let post_path = format!("/v{api_ver}/nodes/{node_id}/update?version={version}");
     match docker_unix_request(Method::POST, &post_path, Some(payload)).await {
         Ok((200..=299, _)) => AgentResponse::CommandOk {
             message: Some(format!("Swarm node {node_id} set to DRAIN")),

@@ -7,7 +7,7 @@ use axum::extract::FromRequestParts;
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
-use common::{ErrorCode, TerminalStreamFrame, WorkspaceId};
+use common::{ErrorCode, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -181,6 +181,9 @@ pub async fn relay_ws_to_agent_stream(
                         };
                         let normalized = match frame {
                             TerminalStreamFrame::Stdin { data_b64 } => {
+                                if data_b64.len() > MAX_TERMINAL_STDIN_B64_LEN {
+                                    continue;
+                                }
                                 TerminalStreamFrame::Stdin { data_b64 }
                             }
                             TerminalStreamFrame::Resize { cols, rows } => {

@@ -13,9 +13,9 @@ pub use command::{
 };
 pub use dto::{
     BackupManifestInfo, DockerContainerInspect, DockerContainerSummary, HostDiskInfo,
-    HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, MetricsBatch,
-    NodeMetricsSample, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary,
-    TerminalStreamFrame,
+    HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
+    MAX_TERMINAL_STDIN_B64_LEN, MetricsBatch, NodeMetricsSample, SwarmNodeSummary,
+    SwarmServiceInspect, SwarmServiceSummary, TerminalStreamFrame,
 };
 
 use crate::error::DomainError;

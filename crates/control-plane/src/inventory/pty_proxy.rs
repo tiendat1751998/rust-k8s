@@ -2,10 +2,11 @@
 
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
@@ -63,16 +64,49 @@ impl<S: Send + Sync> FromRequestParts<S> for PtyAuditMeta {
     }
 }
 
+/// Captured PTY audit event row for deterministic verification in PG-less integration tests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedPtyAudit {
+    pub workspace_id: WorkspaceId,
+    pub actor_user_id: Option<UserId>,
+    pub request_id: Option<Uuid>,
+    pub step_up: bool,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub metadata: serde_json::Value,
+    pub ip_addr: Option<IpAddr>,
+}
+
+pub type InMemoryAuditCollector = Arc<Mutex<Vec<RecordedPtyAudit>>>;
+
+/// Audit sink selection: production always uses fail-closed PostgreSQL; tests may inject a collector.
+#[derive(Clone, Default)]
+pub enum PtyAuditBackend {
+    #[default]
+    Postgres,
+    InMemory(InMemoryAuditCollector),
+}
+
 struct PtyUpgradeTarget {
     node_id: NodeId,
     query: PtyWsQuery,
     headers: HeaderMap,
     ext_ws: Option<WorkspaceContext>,
     max_duration: Duration,
+    audit_backend: PtyAuditBackend,
 }
 
-/// Timeout-configurable router builder used by integration tests to exercise sub-second `pty_max_duration`.
+/// Timeout-configurable router builder using production fail-closed PostgreSQL audit logging.
 pub fn pty_stream_router_with_timeout(max_duration: Duration) -> Router<AppState> {
+    pty_stream_router_with_options(max_duration, PtyAuditBackend::Postgres)
+}
+
+/// Test-only router builder accepting an explicit [`PtyAuditBackend`] to verify open/close events.
+pub fn pty_stream_router_with_options(
+    max_duration: Duration,
+    audit_backend: PtyAuditBackend,
+) -> Router<AppState> {
     Router::new().route(
         "/api/v1/hosts/{id}/pty",
         get(
@@ -82,20 +116,24 @@ pub fn pty_stream_router_with_timeout(max_duration: Duration) -> Router<AppState
                   Query(query): Query<PtyWsQuery>,
                   headers: HeaderMap,
                   OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
-                  ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
-                host_pty_ws_with_timeout(
-                    state.0,
-                    meta,
-                    PtyUpgradeTarget {
-                        node_id,
-                        query,
-                        headers,
-                        ext_ws,
-                        max_duration,
-                    },
-                    ws,
-                )
-                .await
+                  ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| {
+                let backend = audit_backend.clone();
+                async move {
+                    host_pty_ws_with_timeout(
+                        state.0,
+                        meta,
+                        PtyUpgradeTarget {
+                            node_id,
+                            query,
+                            headers,
+                            ext_ws,
+                            max_duration,
+                            audit_backend: backend,
+                        },
+                        ws,
+                    )
+                    .await
+                }
             },
         ),
     )
@@ -124,6 +162,7 @@ pub async fn host_pty_ws(
             headers,
             ext_ws,
             max_duration: DEFAULT_PTY_MAX_DURATION,
+            audit_backend: PtyAuditBackend::Postgres,
         },
         ws,
     )
@@ -142,6 +181,7 @@ async fn host_pty_ws_with_timeout(
         headers,
         ext_ws,
         max_duration,
+        audit_backend,
     } = target;
     let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
     let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role(
@@ -178,7 +218,10 @@ async fn host_pty_ws_with_timeout(
         ));
     }
 
-    let ws = ws_res.map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?;
+    let ws = ws_res
+        .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
+        .max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024);
 
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
@@ -194,14 +237,22 @@ async fn host_pty_ws_with_timeout(
     let user_id = auth_user.user_id;
     let target_id = node_id.to_string();
 
-    Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(err) = record_audit_if_pg(
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        if let Err(err) = record_audit_entry(
             &state,
+            &audit_backend,
             build_pty_open_audit(workspace_id, user_id, meta, node_id, &target_id),
         )
         .await
         {
-            tracing::error!(error = ?err, node_id = %node_id, "failed to record host.pty.opened audit event");
+            tracing::error!(error = ?err, node_id = %node_id, "aborting host PTY: host.pty.opened audit persistence failed");
+            if let Err(ws_err) = socket.send(Message::Close(None)).await {
+                tracing::trace!(error = %ws_err, "failed sending WS close after open audit failure");
+            }
+            if let Err(stream_err) = stream.close().await {
+                tracing::trace!(error = ?stream_err, "failed closing agent stream after open audit failure");
+            }
+            return;
         }
 
         let outcome = relay_ws_to_agent_stream(
@@ -212,8 +263,9 @@ async fn host_pty_ws_with_timeout(
         )
         .await;
 
-        if let Err(err) = record_audit_if_pg(
+        if let Err(err) = record_audit_entry(
             &state,
+            &audit_backend,
             build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome),
         )
         .await
@@ -296,15 +348,35 @@ pub fn build_pty_close_audit<'a>(
     }
 }
 
-async fn record_audit_if_pg<'a>(
+async fn record_audit_entry<'a>(
     state: &AppState,
+    backend: &PtyAuditBackend,
     event: AuditEventInsert<'a>,
 ) -> Result<(), AppError> {
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(());
+    match backend {
+        PtyAuditBackend::Postgres => {
+            let mut tx = begin_workspace_tx(&state.pool, event.workspace_id).await?;
+            record_audit_event(&mut tx, event).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        PtyAuditBackend::InMemory(collector) => {
+            let recorded = RecordedPtyAudit {
+                workspace_id: event.workspace_id,
+                actor_user_id: event.actor_user_id,
+                request_id: event.request_id,
+                step_up: event.step_up,
+                action: event.action.to_owned(),
+                target_type: event.target_type.to_owned(),
+                target_id: event.target_id.to_owned(),
+                metadata: event.metadata,
+                ip_addr: event.ip_addr,
+            };
+            collector
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(recorded);
+            Ok(())
+        }
     }
-    let mut tx = begin_workspace_tx(&state.pool, event.workspace_id).await?;
-    record_audit_event(&mut tx, event).await?;
-    tx.commit().await?;
-    Ok(())
 }

@@ -107,7 +107,10 @@ async fn exec_container_ws_with_timeout(
         ));
     }
 
-    let ws = ws_res.map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?;
+    let ws = ws_res
+        .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
+        .max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
     let node_id = adapter.resolve_single_target(workspace_id, query.node_id)?;

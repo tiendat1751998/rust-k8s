@@ -31,11 +31,36 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use std::sync::atomic::Ordering;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+pub type TestWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub async fn connect_ws(url: String) -> TestWs {
+    let (ws, _) = connect_async(url.into_client_request().unwrap())
+        .await
+        .unwrap();
+    ws
+}
+
+pub async fn await_ws_close(ws: &mut TestWs) {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(msg) = ws.next().await {
+            if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
 
 pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
     AgentConfig {
@@ -248,25 +273,24 @@ pub fn layered_app(
     build_router_with(state, rest, streams)
 }
 
-pub fn pty_test_shell_spec(sleep_secs: u16) -> PtyCommandSpec {
+pub fn pty_test_shell_spec(_sleep_secs: u16) -> PtyCommandSpec {
     #[cfg(windows)]
     return PtyCommandSpec {
-        program: "powershell.exe".into(),
-        args: vec![
-            "-NoLogo".into(),
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            format!(
-                "$l = [Console]::In.ReadLine(); if ($null -ne $l) {{ [Console]::Out.WriteLine($l); [Console]::Out.Flush() }}; Start-Sleep -Seconds {sleep_secs}"
-            ),
-        ],
+        program: "cmd.exe".into(),
+        args: vec!["/Q".into(), "/K".into()],
     };
     #[cfg(unix)]
     return PtyCommandSpec {
         program: "/bin/cat".into(),
         args: Vec::new(),
     };
+}
+
+pub fn pty_echo_stdin_bytes(msg: &str) -> Vec<u8> {
+    #[cfg(windows)]
+    return format!("echo {msg}\r\n").into_bytes();
+    #[cfg(unix)]
+    return format!("{msg}\n").into_bytes();
 }
 
 pub async fn spawn_agent<H: CommandHandler + 'static>(

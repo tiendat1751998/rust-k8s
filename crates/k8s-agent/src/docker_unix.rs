@@ -14,7 +14,7 @@ use bollard::models::LocalNodeState;
 use chrono::{DateTime, Utc};
 use common::{
     AgentResponse, DockerContainerInspect, DockerContainerSummary, ErrorCode, FrameKind,
-    InStreamRedactor, TerminalStreamFrame, TunnelFrame,
+    InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, TunnelFrame,
 };
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -32,9 +32,29 @@ pub(super) async fn connect_default_unix() -> DockerOps {
     if !Path::new(DOCKER_SOCK).exists() {
         return DockerOps::unavailable();
     }
-    let Ok(docker) = Docker::connect_with_unix(DOCKER_SOCK, 30, bollard::API_DEFAULT_VERSION)
+    let Ok(raw_docker) = Docker::connect_with_unix(DOCKER_SOCK, 30, bollard::API_DEFAULT_VERSION)
     else {
         return DockerOps::unavailable();
+    };
+    let docker = match tokio::time::timeout(Duration::from_secs(2), raw_docker.negotiate_version())
+        .await
+    {
+        Ok(Ok(d)) => d,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "docker API version negotiation skipped; using default client version");
+            let Ok(fallback) =
+                Docker::connect_with_unix(DOCKER_SOCK, 30, bollard::API_DEFAULT_VERSION)
+            else {
+                return DockerOps::unavailable();
+            };
+            fallback
+        }
+        Err(_) => {
+            tracing::warn!(
+                "docker API version negotiation timed out at startup; running in bare-metal mode"
+            );
+            return DockerOps::unavailable();
+        }
     };
     let flags = Arc::new(DockerRuntimeFlags::default());
     match tokio::time::timeout(Duration::from_secs(2), docker.info()).await {
@@ -84,11 +104,15 @@ pub(super) async fn list_containers(
                         .unwrap_or_default()
                         .into_iter()
                         .map(|p| {
+                            let proto = p
+                                .typ
+                                .map(|t| t.to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "tcp".to_owned());
                             format!(
-                                "{}{}/{:?}",
+                                "{}{}/{proto}",
                                 p.public_port.map(|pp| format!("{pp}:")).unwrap_or_default(),
                                 p.private_port,
-                                p.typ.map(|t| t.to_string()).unwrap_or_else(|| "tcp".into())
                             )
                         })
                         .collect();
@@ -299,7 +323,8 @@ pub(super) async fn exec_container(
                             if let Ok(msg) = serde_json::from_slice::<TerminalStreamFrame>(&frame.payload) {
                                 match msg {
                                     TerminalStreamFrame::Stdin { data_b64 } => {
-                                        if let Ok(bytes) = B64.decode(data_b64.as_bytes())
+                                        if data_b64.len() <= MAX_TERMINAL_STDIN_B64_LEN
+                                            && let Ok(bytes) = B64.decode(data_b64.as_bytes())
                                             && bytes.len() <= 64 * 1024
                                         {
                                             if input.write_all(&bytes).await.is_err() {

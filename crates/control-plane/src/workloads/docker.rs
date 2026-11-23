@@ -87,7 +87,7 @@ impl DockerWorkloadsAdapter {
         let mut items = Vec::new();
 
         for (nid, hostname) in targets {
-            let resp = self
+            let resp = match self
                 .state
                 .tunnel_hub
                 .dispatch_rpc_in_workspace(
@@ -96,7 +96,15 @@ impl DockerWorkloadsAdapter {
                     AgentCommand::ListContainers { all },
                     DEFAULT_RPC_TIMEOUT,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err) if node_id.is_some() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(node_id = %nid, error = ?err, "skipping unavailable node during container aggregation");
+                    continue;
+                }
+            };
             match resp {
                 AgentResponse::ContainersList {
                     docker_available: da,
@@ -120,10 +128,11 @@ impl DockerWorkloadsAdapter {
                     if node_id.is_some() {
                         return Err(map_agent_err(code, &message));
                     }
-                    tracing::debug!(node_id = %nid, ?code, message = %message, "skipping node docker list");
+                    tracing::warn!(node_id = %nid, ?code, message = %message, "skipping node docker list");
                 }
+                other if node_id.is_some() => return Err(unexpected_resp_err(other)),
                 other => {
-                    return Err(unexpected_resp_err(other));
+                    tracing::warn!(node_id = %nid, ?other, "skipping unexpected node container list response");
                 }
             }
         }
@@ -188,7 +197,7 @@ impl DockerWorkloadsAdapter {
         let mut items = Vec::new();
 
         for (nid, hostname) in targets {
-            let resp = self
+            let resp = match self
                 .state
                 .tunnel_hub
                 .dispatch_rpc_in_workspace(
@@ -197,7 +206,15 @@ impl DockerWorkloadsAdapter {
                     AgentCommand::ListSwarmServices {},
                     DEFAULT_RPC_TIMEOUT,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err) if node_id.is_some() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(node_id = %nid, error = ?err, "skipping unavailable node during swarm service aggregation");
+                    continue;
+                }
+            };
             match resp {
                 AgentResponse::SwarmServicesList {
                     docker_available: da,
@@ -224,8 +241,12 @@ impl DockerWorkloadsAdapter {
                     if node_id.is_some() {
                         return Err(map_agent_err(code, &message));
                     }
+                    tracing::warn!(node_id = %nid, ?code, message = %message, "skipping node swarm service list");
                 }
-                other => return Err(unexpected_resp_err(other)),
+                other if node_id.is_some() => return Err(unexpected_resp_err(other)),
+                other => {
+                    tracing::warn!(node_id = %nid, ?other, "skipping unexpected swarm service list response");
+                }
             }
         }
 
@@ -297,7 +318,7 @@ impl DockerWorkloadsAdapter {
         let mut items = Vec::new();
 
         for (nid, _) in targets {
-            let resp = self
+            let resp = match self
                 .state
                 .tunnel_hub
                 .dispatch_rpc_in_workspace(
@@ -306,7 +327,15 @@ impl DockerWorkloadsAdapter {
                     AgentCommand::ListSwarmNodes {},
                     DEFAULT_RPC_TIMEOUT,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err) if node_id.is_some() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(node_id = %nid, error = ?err, "skipping unavailable node during swarm node aggregation");
+                    continue;
+                }
+            };
             match resp {
                 AgentResponse::SwarmNodesList {
                     docker_available: da,
@@ -324,8 +353,12 @@ impl DockerWorkloadsAdapter {
                     if node_id.is_some() {
                         return Err(map_agent_err(code, &message));
                     }
+                    tracing::warn!(node_id = %nid, ?code, message = %message, "skipping node swarm node list");
                 }
-                other => return Err(unexpected_resp_err(other)),
+                other if node_id.is_some() => return Err(unexpected_resp_err(other)),
+                other => {
+                    tracing::warn!(node_id = %nid, ?other, "skipping unexpected swarm node list response");
+                }
             }
         }
 

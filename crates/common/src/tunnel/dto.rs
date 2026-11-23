@@ -157,6 +157,9 @@ pub struct SwarmNodeSummary {
     pub is_leader: bool,
 }
 
+/// Maximum base64 character length allowed per terminal `Stdin` chunk (`64 KiB` raw payload).
+pub const MAX_TERMINAL_STDIN_B64_LEN: usize = 87_384;
+
 /// Interactive terminal/exec stream envelope shared across TunnelFrame::StreamData and WS clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

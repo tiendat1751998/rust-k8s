@@ -6,8 +6,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{
-    AgentResponse, ErrorCode, FrameKind, InStreamRedactor, MAX_TUNNEL_FRAME_BYTES,
-    TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame,
+    AgentResponse, ErrorCode, FrameKind, InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN,
+    MAX_TUNNEL_FRAME_BYTES, TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -232,6 +232,9 @@ async fn handle_terminal_stdin(payload: &[u8], stdin_pipe: &mut Option<ChildStdi
     };
     match frame {
         TerminalStreamFrame::Stdin { data_b64 } => {
+            if data_b64.len() > MAX_TERMINAL_STDIN_B64_LEN {
+                return;
+            }
             let Ok(bytes) = B64.decode(data_b64.as_bytes()) else {
                 return;
             };

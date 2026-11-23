@@ -99,23 +99,23 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
         }
     ));
 
-    // Enabled PTY with cross-platform child echo process + secret redaction + timeout reap.
+    // Enabled PTY with cross-platform child echo process (<15ms cmd.exe / /bin/cat) + redaction.
     #[cfg(windows)]
-    let spec = PtyCommandSpec {
-        program: "powershell.exe".into(),
-        args: vec![
-            "-NoLogo".into(),
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            "$l = [Console]::In.ReadLine(); if ($null -ne $l) { [Console]::Out.WriteLine($l); [Console]::Out.Flush() }; Start-Sleep -Seconds 60".into(),
-        ],
-    };
+    let (spec, stdin_line) = (
+        PtyCommandSpec {
+            program: "cmd.exe".into(),
+            args: vec!["/Q".into(), "/K".into()],
+        },
+        b"echo hello password=topsecretvalue\r\n".as_slice(),
+    );
     #[cfg(unix)]
-    let spec = PtyCommandSpec {
-        program: "/bin/cat".into(),
-        args: Vec::new(),
-    };
+    let (spec, stdin_line) = (
+        PtyCommandSpec {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+        },
+        b"hello password=topsecretvalue\n".as_slice(),
+    );
 
     let cfg_on = AgentConfig {
         enable_host_shell: true,
@@ -123,8 +123,8 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
     };
     let mut dispatcher_on =
         AgentDispatcher::from_config_with_docker(&cfg_on, DockerOps::unavailable());
-    dispatcher_on.pty_command_override = Some(spec);
-    dispatcher_on.pty_max_duration = Duration::from_millis(1500);
+    dispatcher_on.pty_command_override = Some(spec.clone());
+    dispatcher_on.pty_max_duration = Duration::from_secs(10);
 
     let (out_tx, mut out_rx) = mpsc::channel(32);
     let reg = StreamRegistry::standalone();
@@ -141,8 +141,19 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
         .await;
     assert_eq!(resp, AgentResponse::StreamOpened { stream_id: 77 });
 
+    // Oversize base64 (> 87_384 chars) is dropped pre-decode without killing valid stream.
+    let huge_b64 = "A".repeat(common::MAX_TERMINAL_STDIN_B64_LEN + 4);
+    let huge_payload =
+        serde_json::to_vec(&TerminalStreamFrame::Stdin { data_b64: huge_b64 }).unwrap();
+    reg.dispatch_inbound(TunnelFrame {
+        version: 1,
+        stream_id: 77,
+        kind: FrameKind::StreamData,
+        payload: huge_payload,
+    });
+
     let stdin_payload = serde_json::to_vec(&TerminalStreamFrame::Stdin {
-        data_b64: B64.encode(b"hello password=topsecretvalue\n"),
+        data_b64: B64.encode(stdin_line),
     })
     .unwrap();
     reg.dispatch_inbound(TunnelFrame {
@@ -153,39 +164,79 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
     });
 
     let mut collected_stdout = String::new();
-    let mut saw_close = false;
-    let deadline = tokio::time::sleep(Duration::from_secs(6));
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
     tokio::pin!(deadline);
 
     loop {
         tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for PTY stdout and timeout close"),
+            _ = &mut deadline => panic!("timed out waiting for PTY stdout"),
             frame = out_rx.recv() => {
                 let Some(frame) = frame else { break; };
                 assert_eq!(frame.stream_id, 77);
-                match frame.kind {
-                    FrameKind::StreamData => {
-                        let parsed: TerminalStreamFrame = serde_json::from_slice(&frame.payload).unwrap();
-                        if let TerminalStreamFrame::Stdout { data_b64 } = parsed {
-                            let bytes = B64.decode(&data_b64).unwrap();
-                            collected_stdout.push_str(&String::from_utf8_lossy(&bytes));
+                if frame.kind == FrameKind::StreamData {
+                    let parsed: TerminalStreamFrame = serde_json::from_slice(&frame.payload).unwrap();
+                    if let TerminalStreamFrame::Stdout { data_b64 } = parsed {
+                        let bytes = B64.decode(&data_b64).unwrap();
+                        collected_stdout.push_str(&String::from_utf8_lossy(&bytes));
+                        if collected_stdout.contains("hello") {
+                            break;
                         }
                     }
-                    FrameKind::StreamClose => {
-                        saw_close = true;
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
     }
 
-    assert!(saw_close, "expected PTY hard timeout to close stream");
     assert!(
-        collected_stdout.contains("hello") && !collected_stdout.contains("topsecretvalue"),
+        collected_stdout.contains("hello")
+            && collected_stdout.contains("[REDACTED]")
+            && !collected_stdout.contains("topsecretvalue"),
         "expected stdout echoed and secret redacted, got: {collected_stdout:?}"
     );
+
+    // Explicit StreamClose immediately reaps the idle interactive child.
+    reg.dispatch_inbound(TunnelFrame {
+        version: 1,
+        stream_id: 77,
+        kind: FrameKind::StreamClose,
+        payload: Vec::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = out_rx.recv().await {
+            if frame.kind == FrameKind::StreamClose {
+                return;
+            }
+        }
+        panic!("expected StreamClose after client close");
+    })
+    .await
+    .unwrap();
+
+    // Separate deterministic hard-timeout reap verification (`pty_max_duration = 200ms`).
+    dispatcher_on.pty_max_duration = Duration::from_millis(200);
+    let (out_tx2, mut out_rx2) = mpsc::channel(16);
+    let reg2 = StreamRegistry::standalone();
+    assert_eq!(
+        dispatcher_on
+            .handle_command_with_context(
+                78,
+                AgentCommand::OpenHostPty { cols: 80, rows: 24 },
+                out_tx2,
+                &reg2,
+            )
+            .await,
+        AgentResponse::StreamOpened { stream_id: 78 }
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = out_rx2.recv().await {
+            if frame.kind == FrameKind::StreamClose {
+                return;
+            }
+        }
+        panic!("expected PTY hard timeout StreamClose");
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

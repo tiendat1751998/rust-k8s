@@ -14,21 +14,21 @@ use control_plane::auth::jwt::issue_ws_ticket;
 use control_plane::auth::{WorkspaceRole, WsScope};
 use control_plane::inventory::InMemoryNodeStore;
 use control_plane::inventory::pty_proxy::{
-    PtyAuditMeta, build_pty_close_audit, build_pty_open_audit, pty_stream_router_with_timeout,
+    InMemoryAuditCollector, PtyAuditBackend, PtyAuditMeta, build_pty_close_audit,
+    build_pty_open_audit, pty_stream_router_with_options,
 };
 use control_plane::terminal_relay::RelayOutcome;
 use control_plane::workloads::docker::{DockerWorkloadsAdapter, exec_stream_router_with_timeout};
 use control_plane::{EphemeralTokenPayload, build_router};
 use futures_util::{SinkExt, StreamExt};
 use host_docker_helpers::{
-    MockExecAgent, agent_cfg, get_json, layered_app, make_state, post_json, pty_test_shell_spec,
-    seed_node, spawn_agent, spawn_server, wait_agent_online,
+    MockExecAgent, agent_cfg, await_ws_close, connect_ws, get_json, layered_app, make_state,
+    post_json, pty_echo_stdin_bytes, pty_test_shell_spec, seed_node, spawn_agent, spawn_server,
+    wait_agent_online,
 };
 use k8s_agent::dispatcher::AgentDispatcher;
 use k8s_agent::docker_ops::DockerOps;
 use serde_json::json;
-use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -247,7 +247,24 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
         (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
     );
 
-    // Gate 4: all 3 gates pass via POST /api/v1/auth/ws-ticket -> live WS PTY bidirectional I/O
+    // Gate 4a: fail-closed production PostgreSQL audit — unreachable PG aborts WS immediately without relay
+    let fail_app = layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None);
+    let fail_addr = spawn_server(fail_app, state.shutdown.child_token()).await;
+    let fail_t = issue_ws_ticket(&state, admin_id, false, ws, None, WsScope::Pty, true).unwrap();
+    let mut fail_ws = connect_ws(format!(
+        "ws://{fail_addr}/api/v1/hosts/{node_on}/pty?ticket={fail_t}&workspace_id={ws}"
+    ))
+    .await;
+    let fail_msg = tokio::time::timeout(Duration::from_secs(3), fail_ws.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(fail_msg, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+        "expected fail-closed close when host.pty.opened audit cannot persist, got: {fail_msg:?}"
+    );
+
+    // Gate 4b: all 3 gates pass via POST /api/v1/auth/ws-ticket -> live WS PTY I/O + open/close audit
+    let audit_sink: InMemoryAuditCollector = Arc::default();
     state
         .ephemeral_tokens
         .insert(
@@ -256,7 +273,16 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
             Duration::from_secs(30),
         )
         .unwrap();
-    let app_admin = layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None);
+    let app_admin = layered_app(
+        state.clone(),
+        admin_id,
+        ws,
+        WorkspaceRole::Admin,
+        Some(pty_stream_router_with_options(
+            Duration::from_secs(30),
+            PtyAuditBackend::InMemory(audit_sink.clone()),
+        )),
+    );
     let (st_t, t_body) = post_json(
         app_admin.clone(),
         "/api/v1/auth/ws-ticket",
@@ -268,13 +294,10 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     let ticket = t_body["data"]["ticket"].as_str().unwrap().to_owned();
 
     let pty_addr = spawn_server(app_admin.clone(), state.shutdown.child_token()).await;
-    let (mut pty_ws, _) = connect_async(
-        format!("ws://{pty_addr}/api/v1/hosts/{node_on}/pty?ticket={ticket}&workspace_id={ws}")
-            .into_client_request()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let mut pty_ws = connect_ws(format!(
+        "ws://{pty_addr}/api/v1/hosts/{node_on}/pty?ticket={ticket}&workspace_id={ws}"
+    ))
+    .await;
 
     let (replay_st, _) = get_json(
         app_admin,
@@ -290,7 +313,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     .unwrap();
     pty_ws.send(Message::Text(resize.into())).await.unwrap();
     let stdin = serde_json::to_string(&TerminalStreamFrame::Stdin {
-        data_b64: B64.encode(b"pty-ok password=verysecret\n"),
+        data_b64: B64.encode(pty_echo_stdin_bytes("pty-ok password=verysecret")),
     })
     .unwrap();
     pty_ws.send(Message::Text(stdin.into())).await.unwrap();
@@ -317,6 +340,23 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     );
 
     let _ = pty_ws.close(None).await;
+    drop(pty_ws);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if audit_sink.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let audits = audit_sink.lock().unwrap();
+    assert_eq!(audits[0].action, "host.pty.opened");
+    assert!(audits[0].step_up);
+    assert_eq!(audits[1].action, "host.pty.closed");
+    assert!(audits[1].step_up && audits[1].metadata.get("duration_secs").is_some());
+
     agent_shutdown.cancel();
     state.shutdown.cancel();
 }
@@ -353,46 +393,38 @@ async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
         admin_id,
         ws,
         WorkspaceRole::Admin,
-        Some(pty_stream_router_with_timeout(Duration::from_millis(250))),
+        Some(pty_stream_router_with_options(
+            Duration::from_millis(250),
+            PtyAuditBackend::InMemory(Arc::default()),
+        )),
     );
     let pty_srv = spawn_server(short_pty, state.shutdown.child_token()).await;
     let t1 = issue_ws_ticket(&state, admin_id, false, ws, None, WsScope::Pty, true).unwrap();
-    let (mut ws1, _) = connect_async(
-        format!("ws://{pty_srv}/api/v1/hosts/{node_id}/pty?ticket={t1}&workspace_id={ws}")
-            .into_client_request()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let mut ws1 = connect_ws(format!(
+        "ws://{pty_srv}/api/v1/hosts/{node_id}/pty?ticket={t1}&workspace_id={ws}"
+    ))
+    .await;
     let t_start = Instant::now();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(msg) = ws1.next().await {
-            if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    await_ws_close(&mut ws1).await;
     assert!(t_start.elapsed() < Duration::from_secs(3));
 
-    // 2) Client WS disconnect on long-lived 60s child completes immediately
+    // 2) Client WS disconnect on long-lived child completes immediately
     let long_pty = layered_app(
         state.clone(),
         admin_id,
         ws,
         WorkspaceRole::Admin,
-        Some(pty_stream_router_with_timeout(Duration::from_secs(60))),
+        Some(pty_stream_router_with_options(
+            Duration::from_secs(60),
+            PtyAuditBackend::InMemory(Arc::default()),
+        )),
     );
     let long_srv = spawn_server(long_pty, state.shutdown.child_token()).await;
     let t2 = issue_ws_ticket(&state, admin_id, false, ws, None, WsScope::Pty, true).unwrap();
-    let (mut ws2, _) = connect_async(
-        format!("ws://{long_srv}/api/v1/hosts/{node_id}/pty?ticket={t2}&workspace_id={ws}")
-            .into_client_request()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let mut ws2 = connect_ws(format!(
+        "ws://{long_srv}/api/v1/hosts/{node_id}/pty?ticket={t2}&workspace_id={ws}"
+    ))
+    .await;
     let close_t = Instant::now();
     ws2.close(None).await.unwrap();
     drop(ws2);
@@ -444,25 +476,12 @@ async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
     );
     let exec_srv = spawn_server(op_exec, state2.shutdown.child_token()).await;
     let et = issue_ws_ticket(&state2, admin_id, false, ws, None, WsScope::Exec, false).unwrap();
-    let (mut exec_ws, _) = connect_async(
-        format!(
-            "ws://{exec_srv}/api/v1/workloads/docker/containers/c1/exec?ticket={et}&workspace_id={ws}&node_id={node_e}"
-        )
-        .into_client_request()
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+    let mut exec_ws = connect_ws(format!(
+        "ws://{exec_srv}/api/v1/workloads/docker/containers/c1/exec?ticket={et}&workspace_id={ws}&node_id={node_e}"
+    ))
+    .await;
 
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(msg) = exec_ws.next().await {
-            if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    await_ws_close(&mut exec_ws).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while !exec_closed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(15)).await;

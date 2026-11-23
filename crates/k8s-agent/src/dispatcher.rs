@@ -13,6 +13,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::{
+    BackupRequest, BackupRuntimeConfig, RestoreExecRequest, execute_run_backup, execute_run_restore,
+};
 use crate::config::AgentConfig;
 use crate::health::AgentTelemetryState;
 use crate::logs_coalesce::LogStreamHub;
@@ -67,6 +70,7 @@ pub struct AgentDispatcher {
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
     stream_hub: LogStreamHub,
+    backup_cfg: BackupRuntimeConfig,
 }
 
 impl AgentDispatcher {
@@ -85,6 +89,12 @@ impl AgentDispatcher {
             telemetry,
             slab,
             log_sources: Vec::new(),
+            backup_cfg: BackupRuntimeConfig {
+                workspace_id: config.workspace_id,
+                secrets_env_path: config.secrets_env_path.clone(),
+                s3_writer: config.s3_writer.clone(),
+                secret_overrides: Default::default(),
+            },
         }
     }
 
@@ -104,7 +114,19 @@ impl AgentDispatcher {
             telemetry,
             slab: Some(slab),
             log_sources,
+            backup_cfg: BackupRuntimeConfig {
+                workspace_id: config.workspace_id,
+                secrets_env_path: config.secrets_env_path.clone(),
+                s3_writer: config.s3_writer.clone(),
+                secret_overrides: Default::default(),
+            },
         })
+    }
+
+    /// Overrides the backup runtime configuration (used by isolated integration tests).
+    pub fn with_backup_config(mut self, backup_cfg: BackupRuntimeConfig) -> Self {
+        self.backup_cfg = backup_cfg;
+        self
     }
 
     /// Starts background `inotify`/poll watching and bounded `mpsc(512)` fanout until `shutdown`.
@@ -236,6 +258,65 @@ impl CommandHandler for AgentDispatcher {
                     outbound,
                 );
                 AgentResponse::StreamOpened { stream_id }
+            }
+            AgentCommand::RunBackup {
+                run_id,
+                policy_id,
+                driver,
+                target_path_or_db,
+                secret_ref,
+                x25519_public_key,
+                dest_kind,
+                dest_uri,
+            } => {
+                let req = BackupRequest {
+                    run_id,
+                    policy_id,
+                    driver,
+                    target_path_or_db,
+                    secret_ref,
+                    x25519_public_key,
+                    dest_kind,
+                    dest_uri,
+                };
+                match execute_run_backup(&self.backup_cfg, req).await {
+                    Ok(manifest) => AgentResponse::BackupManifest(manifest),
+                    Err(err) => AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            AgentCommand::RunRestore {
+                run_id,
+                driver,
+                target_path_or_db,
+                secret_ref,
+                dest_kind,
+                artifact_uri,
+                dry_run,
+                x25519_private_key,
+            } => {
+                let req = RestoreExecRequest {
+                    run_id,
+                    driver,
+                    target_path_or_db,
+                    secret_ref,
+                    dest_kind,
+                    artifact_uri,
+                    dry_run,
+                    x25519_private_key,
+                };
+                match execute_run_restore(&self.backup_cfg, req).await {
+                    Ok(message) => AgentResponse::CommandOk {
+                        message: Some(message),
+                        detail: None,
+                    },
+                    Err(err) => AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    },
+                }
             }
             other => {
                 tracing::debug!(?other, "unsupported agent command received");

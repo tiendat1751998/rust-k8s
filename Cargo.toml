@@ -54,7 +54,7 @@ futures-util = "0.3"
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["timeout", "util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "set-header"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "charset", "http2", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
@@ -71,7 +71,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
-x25519-dalek = { version = "2.0", features = ["zeroize"] }
+x25519-dalek = { version = "2.0", features = ["zeroize", "static_secrets"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 zstd = "0.13"

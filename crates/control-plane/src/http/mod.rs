@@ -43,7 +43,8 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/auth", crate::auth::router())
         .merge(crate::inventory::rest_router())
         .merge(crate::telemetry::router())
-        .merge(crate::logs::rest_router());
+        .merge(crate::logs::rest_router())
+        .merge(crate::backups::router());
     let stream_routes = crate::inventory::stream_router().merge(crate::logs::stream_router());
     build_router_with(state, rest_routes, stream_routes)
 }

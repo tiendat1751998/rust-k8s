@@ -3,11 +3,16 @@
 use core::fmt;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 use anyhow::{Context, bail, ensure};
+use common::WorkspaceId;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_tungstenite::tungstenite::http::Uri;
 use zeroize::Zeroize;
+
+use crate::backup::DEFAULT_SECRETS_ENV_PATH;
+use crate::backup::s3_writer::{DEFAULT_S3_PART_SIZE_BYTES, S3WriterConfig};
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 
@@ -16,9 +21,12 @@ pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub struct AgentConfig {
     pub control_plane_url: String,
     pub auth_token: SecretString,
+    pub workspace_id: WorkspaceId,
     pub health_bind: SocketAddr,
     pub enable_host_shell: bool,
     pub hostname: String,
+    pub secrets_env_path: Option<PathBuf>,
+    pub s3_writer: Option<S3WriterConfig>,
 }
 
 impl AgentConfig {
@@ -41,6 +49,7 @@ impl AgentConfig {
 
         let control_plane_url = parse_control_plane_url(map.remove("CONTROL_PLANE_URL"))?;
         let auth_token = parse_auth_token(map.remove("AGENT_AUTH_TOKEN"))?;
+        let workspace_id = parse_workspace_from_token(auth_token.expose_secret());
         let health_bind = parse_loopback_bind(map.remove("AGENT_HEALTH_BIND"))?;
         let enable_host_shell = parse_bool_default(
             map.remove("AGENT_ENABLE_HOST_SHELL"),
@@ -52,6 +61,14 @@ impl AgentConfig {
                 .or_else(|| map.remove("HOSTNAME"))
                 .or_else(|| map.remove("COMPUTERNAME")),
         );
+        let secrets_env_path = parse_secrets_env_path(map.remove("AGENT_SECRETS_ENV_PATH"));
+        let s3_writer = parse_s3_writer_config(
+            map.remove("AWS_ACCESS_KEY_ID"),
+            map.remove("AWS_SECRET_ACCESS_KEY"),
+            map.remove("AWS_REGION"),
+            map.remove("AWS_ENDPOINT_URL")
+                .or_else(|| map.remove("S3_ENDPOINT_URL")),
+        )?;
 
         for mut leftover in map.into_values() {
             leftover.zeroize();
@@ -60,9 +77,12 @@ impl AgentConfig {
         Ok(Self {
             control_plane_url,
             auth_token,
+            workspace_id,
             health_bind,
             enable_host_shell,
             hostname,
+            secrets_env_path,
+            s3_writer,
         })
     }
 
@@ -185,6 +205,77 @@ fn parse_hostname(raw: Option<String>) -> String {
     raw.map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown-host".to_owned())
+}
+
+fn parse_workspace_from_token(token: &str) -> WorkspaceId {
+    token
+        .trim()
+        .strip_prefix("k8sa_")
+        .and_then(|rest| rest.split_once('_'))
+        .and_then(|(ws_str, _)| ws_str.parse::<WorkspaceId>().ok())
+        .unwrap_or_else(WorkspaceId::default_workspace)
+}
+
+fn parse_secrets_env_path(raw: Option<String>) -> Option<PathBuf> {
+    if let Some(p) = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(DEFAULT_SECRETS_ENV_PATH))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = DEFAULT_SECRETS_ENV_PATH;
+        None
+    }
+}
+
+fn parse_optional_secret(raw: Option<String>) -> Option<SecretString> {
+    let mut val = raw?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        val.zeroize();
+        return None;
+    }
+    if trimmed.len() == val.len() {
+        Some(SecretString::from(val))
+    } else {
+        let owned = trimmed.to_owned();
+        val.zeroize();
+        Some(SecretString::from(owned))
+    }
+}
+
+fn parse_s3_writer_config(
+    raw_id: Option<String>,
+    raw_secret: Option<String>,
+    raw_region: Option<String>,
+    raw_endpoint: Option<String>,
+) -> anyhow::Result<Option<S3WriterConfig>> {
+    let access_key_id = parse_optional_secret(raw_id);
+    let secret_access_key = parse_optional_secret(raw_secret);
+    match (access_key_id, secret_access_key) {
+        (None, None) => Ok(None),
+        (Some(id), Some(secret)) => {
+            let region = raw_region
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "us-east-1".to_owned());
+            let endpoint_url = raw_endpoint
+                .map(|e| e.trim().to_owned())
+                .filter(|e| !e.is_empty());
+            Ok(Some(S3WriterConfig {
+                endpoint_url,
+                region,
+                access_key_id: id,
+                secret_access_key: secret,
+                part_size_bytes: DEFAULT_S3_PART_SIZE_BYTES,
+                allow_insecure_http_for_tests: false,
+            }))
+        }
+        _ => bail!("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must both be set or both omitted"),
+    }
 }
 
 #[cfg(test)]

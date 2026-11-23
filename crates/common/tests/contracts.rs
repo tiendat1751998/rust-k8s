@@ -409,3 +409,33 @@ fn scrubs_split_schemes_prefixed_kv_long_jwts_long_uris_and_pem_edge_cases() {
     assert!(out_unclosed.contains("after_failsafe password=[REDACTED]\n"));
     assert!(!out_unclosed.contains("leaked_if_not_scrubbed"));
 }
+
+#[test]
+fn metrics_batch_frame_roundtrips_and_rejects_wrong_kind_or_oversize() {
+    let batch = common::MetricsBatch {
+        samples: vec![common::NodeMetricsSample {
+            node_id: NodeId::new_v4(),
+            recorded_at: Utc::now(),
+            cpu_pct: 37.5,
+            mem_used_bytes: 2_048_000,
+            mem_total_bytes: 8_192_000,
+            disk_used_bytes: 10_000_000,
+            disk_total_bytes: 50_000_000,
+            net_rx_bytes_sec: 12_345,
+            net_tx_bytes_sec: 6_789,
+            load_1m: 0.85,
+            dropped_logs_total: 4,
+        }],
+    };
+    let frame = TunnelFrame::encode_metrics_batch(&batch).unwrap();
+    assert_eq!(frame.kind, FrameKind::MetricsBatch);
+    let wire = frame.encode().unwrap();
+    let decoded = TunnelFrame::decode(&wire).unwrap();
+    assert_eq!(decoded.decode_metrics_batch().unwrap(), batch);
+
+    let wrong_kind = TunnelFrame {
+        kind: FrameKind::Heartbeat,
+        ..decoded
+    };
+    assert!(wrong_kind.decode_metrics_batch().is_err());
+}

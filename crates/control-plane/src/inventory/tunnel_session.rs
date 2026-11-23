@@ -310,7 +310,19 @@ async fn handle_agent_binary_frame(
         FrameKind::StreamClose => {
             session.push_stream_chunk(frame.stream_id, StreamChunk::Closed);
         }
-        FrameKind::MetricsBatch | FrameKind::LogBatch => {
+        FrameKind::MetricsBatch => {
+            let batch = frame.decode_metrics_batch()?;
+            state
+                .telemetry_ingest
+                .try_enqueue_batch(session.workspace_id, session.node_id, batch);
+            state.tunnel_hub.publish_push_event(TunnelPushEvent {
+                workspace_id: session.workspace_id,
+                node_id: session.node_id,
+                kind: frame.kind,
+                payload: frame.payload,
+            });
+        }
+        FrameKind::LogBatch => {
             state.tunnel_hub.publish_push_event(TunnelPushEvent {
                 workspace_id: session.workspace_id,
                 node_id: session.node_id,

@@ -21,6 +21,7 @@ use control_plane::http::ok_json;
 use control_plane::http::probes::{
     ReadinessChecks, ReadinessSnapshot, probe_once, spawn_readiness_probe,
 };
+use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
     AlertSeverity, AppState, EphemeralTokenStore, IncidentEventPayload, SystemEvent, TunnelHub,
     build_router, build_router_with,
@@ -68,6 +69,7 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     };
     (state, readiness_tx)

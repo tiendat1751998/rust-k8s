@@ -19,6 +19,7 @@ use control_plane::inventory::{
     HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind, rest_router,
     stream_router,
 };
+use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
     AppState, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub, build_router,
     build_router_with,
@@ -79,6 +80,7 @@ fn make_in_memory_state(
         tunnel_hub: hub.clone(),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     };
     (state, hub)

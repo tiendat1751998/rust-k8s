@@ -41,7 +41,8 @@ pub fn paginated_json<T: Serialize>(
 pub fn build_router(state: AppState) -> Router {
     let rest_routes = Router::new()
         .nest("/api/v1/auth", crate::auth::router())
-        .merge(crate::inventory::rest_router());
+        .merge(crate::inventory::rest_router())
+        .merge(crate::telemetry::router());
     let stream_routes = crate::inventory::stream_router();
     build_router_with(state, rest_routes, stream_routes)
 }

@@ -27,6 +27,7 @@ pub use crate::dispatcher::{
     next_backoff_duration,
 };
 use crate::health::AgentTelemetryState;
+use crate::telemetry_proc::encode_single_sample_frame;
 
 pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 const MAX_CONCURRENT_RPCS: usize = 64;
@@ -283,6 +284,15 @@ where
     let mut last_server_activity = Instant::now();
     let mut hb_interval = tokio::time::interval(client_cfg.heartbeat_interval);
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut metrics_rx = telemetry.subscribe_metrics();
+    let mut metrics_open = true;
+    if let Some(latest) = metrics_rx.borrow_and_update().clone()
+        && (Utc::now() - latest.recorded_at) <= chrono::Duration::seconds(30)
+        && let Some(frame) = encode_single_sample_frame(latest)
+        && let Err(err) = out_tx.try_send(OutboundWsItem::Frame(frame))
+    {
+        tracing::debug!(error = %err, "outbound tunnel saturated skipping initial MetricsBatch");
+    }
 
     let end_res = loop {
         tokio::select! {
@@ -292,6 +302,21 @@ where
                     tracing::debug!(error = %err, "failed to queue close frame on shutdown");
                 }
                 break Ok(SessionEndReason::Shutdown);
+            }
+            res = metrics_rx.changed(), if metrics_open => {
+                match res {
+                    Ok(()) => {
+                        if let Some(sample) = metrics_rx.borrow_and_update().clone()
+                            && let Some(frame) = encode_single_sample_frame(sample)
+                            && let Err(err) = out_tx.try_send(OutboundWsItem::Frame(frame))
+                        {
+                            tracing::debug!(error = %err, "outbound tunnel saturated skipping MetricsBatch");
+                        }
+                    }
+                    Err(_) => {
+                        metrics_open = false;
+                    }
+                }
             }
             _ = hb_interval.tick() => {
                 if last_server_activity.elapsed() > client_cfg.silence_timeout {

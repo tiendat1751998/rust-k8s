@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -10,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::telemetry_proc::{DEFAULT_METRICS_INTERVAL, spawn_proc_collector};
 use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
 
 #[tokio::main(flavor = "current_thread")]
@@ -39,6 +41,14 @@ async fn main() -> anyhow::Result<()> {
         "k8s-agent initialized"
     );
 
+    let collector_handle = spawn_proc_collector(
+        PathBuf::from("/proc"),
+        PathBuf::from("/"),
+        telemetry.clone(),
+        DEFAULT_METRICS_INTERVAL,
+        shutdown.child_token(),
+    );
+
     let dispatcher = Arc::new(AgentDispatcher::from_config(&config));
     let tunnel_handle = tokio::spawn(run_tunnel_client(
         config,
@@ -50,6 +60,10 @@ async fn main() -> anyhow::Result<()> {
 
     wait_for_shutdown(shutdown.clone()).await;
     shutdown.cancel();
+
+    if let Err(err) = collector_handle.await {
+        tracing::warn!(error = %err, "proc telemetry collector task join failed");
+    }
 
     if let Err(err) = tunnel_handle.await {
         tracing::warn!(error = %err, "tunnel client task join failed");

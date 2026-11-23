@@ -154,13 +154,19 @@ function buildError(response: Response, payload: unknown): ApiError {
   });
 }
 
-function isAuthBypassRefreshPath(path: string): boolean {
-  return (
+function shouldAttemptTokenRefresh(path: string, apiErr: ApiError): boolean {
+  if (
     path.includes('/api/v1/auth/login') ||
     path.includes('/api/v1/auth/refresh') ||
     path.includes('/healthz') ||
     path.includes('/readyz')
-  );
+  ) {
+    return false;
+  }
+  if (path.includes('/api/v1/auth/step-up')) {
+    return apiErr.code === 'TOKEN_EXPIRED';
+  }
+  return apiErr.code === 'TOKEN_EXPIRED' || apiErr.code === 'UNAUTHORIZED';
 }
 
 async function refreshAccessTokenSingleFlight(): Promise<string | null> {
@@ -253,8 +259,7 @@ async function executeRequest<T>(
     response.status === 401 &&
     !retriedRefresh &&
     !skipAuthRefresh &&
-    apiErr.code !== 'MFA_REQUIRED' &&
-    !isAuthBypassRefreshPath(path)
+    shouldAttemptTokenRefresh(path, apiErr)
   ) {
     const newToken = await refreshAccessTokenSingleFlight();
     if (newToken) {

@@ -191,6 +191,28 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     await nextTick();
     expect(document.body.querySelector('#command-palette-input')).toBeNull();
 
+    // Collapsed desktop sidebar still reveals labels when mobile drawer opens, and non-admin Settings routes to ?tab=security
+    const app = useAppStore();
+    app.toggleSidebar();
+    await nextTick();
+    expect(wrapper.find('.app-sidebar').classes()).toContain('is-collapsed');
+    app.openMobileSidebar();
+    await nextTick();
+    expect(wrapper.find('.app-sidebar').classes()).not.toContain('is-collapsed');
+    expect(wrapper.find('.app-sidebar .brand-wordmark').text()).toContain('k8sagents-rust');
+
+    auth.setSession('op-jwt', {
+      id: 'u-op',
+      email: 'op@local',
+      display_name: 'Operator',
+      role: 'operator',
+      workspace_id: DEFAULT_WORKSPACE_ID,
+      totp_enabled: false,
+    });
+    await nextTick();
+    const opHrefs = wrapper.findAll('.app-sidebar .sidebar-link').map((el) => el.attributes('href'));
+    expect(opHrefs[7]).toBe('/settings?tab=security');
+
     wrapper.unmount();
   });
 });

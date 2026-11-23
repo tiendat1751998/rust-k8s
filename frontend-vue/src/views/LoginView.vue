@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { apiClient, ApiError, type LoginResult } from '@/api/client';
+import { isSafeRedirect } from '@/router';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -64,22 +65,20 @@ function startCooldown(seconds: number): void {
   }, 1000);
 }
 
-function resolvePostLoginTarget(): string {
-  const redirect = route.query.redirect;
-  if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/login')) {
-    return redirect;
-  }
-  return '/';
-}
-
 async function finishLogin(res: LoginResult): Promise<void> {
   if (!res.accessToken) {
     errorMessage.value = 'Invalid credentials or expired code.';
     return;
   }
   auth.setSession(res.accessToken);
-  auth.setUser(await apiClient.fetchMe());
-  await router.replace(resolvePostLoginTarget());
+  try {
+    auth.setUser(await apiClient.fetchMe());
+  } catch (err) {
+    auth.clearSession();
+    throw err;
+  }
+  const target = route.query.redirect;
+  await router.replace(isSafeRedirect(target) ? target : '/');
 }
 
 function handleAuthFailure(err: unknown): void {

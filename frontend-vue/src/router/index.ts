@@ -29,7 +29,7 @@ export interface RouteMetaInfo {
   routeClass?: string;
 }
 
-function isSafeRedirect(target: unknown): target is string {
+export function isSafeRedirect(target: unknown): target is string {
   return (
     typeof target === 'string' &&
     target.startsWith('/') &&

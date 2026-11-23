@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
 import BaseIcon from './BaseIcon.vue';
 
 const props = withDefaults(
@@ -24,7 +24,7 @@ const emit = defineEmits<{
 
 const otpCode = ref('');
 const inputRef = ref<HTMLInputElement | null>(null);
-const titleId = `stepup-title-${Math.random().toString(36).slice(2, 9)}`;
+const titleId = `stepup-title-${useId()}`;
 let previousFocused: HTMLElement | null = null;
 
 const sanitizedCode = computed(() => otpCode.value.replace(/\D/g, '').slice(0, 6));

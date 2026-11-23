@@ -338,4 +338,55 @@ describe('T013 Auth, API Client & Router Guards', () => {
     await router.push('/settings?tab=audit');
     expect(router.currentRoute.value.fullPath).toBe('/settings?tab=audit');
   });
+
+  it('does not refresh or replay on 401 UNAUTHORIZED from /step-up and rolls back session if fetchMe rejects', async () => {
+    const auth = useAuthStore();
+    auth.setSession('valid-jwt', makeUser('admin'));
+
+    let refreshCalls = 0;
+    let stepUpCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse({ data: { access_token: 'rotated' }, meta: { request_id: 'r' } });
+      }
+      if (url.endsWith('/api/v1/auth/step-up')) {
+        stepUpCalls += 1;
+        return jsonResponse(
+          { error: { code: 'UNAUTHORIZED', message: 'Invalid OTP code', request_id: 's' } },
+          401,
+        );
+      }
+      if (url.endsWith('/api/v1/auth/login')) {
+        return jsonResponse({ data: { access_token: 'partial-jwt' }, meta: { request_id: 'l' } });
+      }
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse(
+          { error: { code: 'INTERNAL_ERROR', message: 'DB failure', request_id: 'm' } },
+          500,
+        );
+      }
+      return jsonResponse({ status: 'ok' });
+    });
+
+    await expect(apiClient.verifyStepUp('000000')).rejects.toBeInstanceOf(ApiError);
+    expect(stepUpCalls).toBe(1);
+    expect(refreshCalls).toBe(0);
+
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/login');
+    await router.isReady();
+    auth.clearSession();
+    const wrapper = mount(LoginView, { global: { plugins: [router] } });
+    await flushPromises();
+    await wrapper.find('#username').setValue('admin@local');
+    await wrapper.find('#password').setValue('pw');
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(auth.accessToken).toBeNull();
+    expect(wrapper.find('[role="alert"]').text()).toContain('DB failure');
+    wrapper.unmount();
+  });
 });

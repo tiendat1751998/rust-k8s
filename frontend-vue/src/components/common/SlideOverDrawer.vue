@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, watch } from 'vue';
+import { nextTick, onUnmounted, ref, useId, watch } from 'vue';
 import BaseIcon from './BaseIcon.vue';
 
 const props = withDefaults(
@@ -21,7 +21,7 @@ const emit = defineEmits<{
 }>();
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
-const titleId = `drawer-title-${Math.random().toString(36).slice(2, 9)}`;
+const titleId = `drawer-title-${useId()}`;
 let previousFocused: HTMLElement | null = null;
 
 function closeDrawer(): void {

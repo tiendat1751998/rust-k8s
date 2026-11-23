@@ -214,7 +214,8 @@
     display: inline-flex;
   }
 
-  .app-sidebar {
+  .app-sidebar,
+  .app-sidebar.is-collapsed {
     position: fixed;
     top: 0;
     left: 0;

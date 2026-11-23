@@ -36,9 +36,20 @@ const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
+const isCollapsedView = computed(
+  () => app.sidebarCollapsed && !app.mobileSidebarOpen,
+);
+
 const userDisplay = computed(
   () => auth.user?.display_name || auth.user?.email || 'Operator',
 );
+
+function resolveLinkTarget(item: { to: string; adminOnly?: boolean }): string {
+  if (item.adminOnly && !auth.isAdmin) {
+    return '/settings?tab=security';
+  }
+  return item.to;
+}
 
 function isActive(path: string): boolean {
   if (path === '/') return route.path === '/';
@@ -68,7 +79,7 @@ async function handleLogout(): Promise<void> {
   <aside
     class="app-sidebar"
     :class="{
-      'is-collapsed': app.sidebarCollapsed,
+      'is-collapsed': isCollapsedView,
       'is-mobile-open': app.mobileSidebarOpen,
     }"
     aria-label="Primary Sidebar"
@@ -77,7 +88,7 @@ async function handleLogout(): Promise<void> {
       <div class="sidebar-brand">
         <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
           <BaseIcon name="shield" :size="18" class="brand-icon" />
-          <span v-if="!app.sidebarCollapsed" class="truncate">k8sagents-rust</span>
+          <span v-if="!isCollapsedView" class="truncate">k8sagents-rust</span>
         </router-link>
         <button
           type="button"
@@ -94,21 +105,21 @@ async function handleLogout(): Promise<void> {
 
       <nav class="sidebar-nav" aria-label="Primary Navigation">
         <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
-          <div v-if="!app.sidebarCollapsed" class="sidebar-group-label">
+          <div v-if="!isCollapsedView" class="sidebar-group-label">
             {{ group.label }}
           </div>
           <div class="sidebar-group-links">
             <router-link
               v-for="item in group.items"
               :key="item.to"
-              :to="item.to"
+              :to="resolveLinkTarget(item)"
               class="sidebar-link"
               :class="{ 'is-active': isActive(item.to) }"
-              :title="app.sidebarCollapsed ? item.label : undefined"
+              :title="isCollapsedView ? item.label : undefined"
               @click="app.closeMobileSidebar()"
             >
               <BaseIcon :name="item.icon" :size="16" />
-              <span v-if="!app.sidebarCollapsed" class="truncate">{{ item.label }}</span>
+              <span v-if="!isCollapsedView" class="truncate">{{ item.label }}</span>
             </router-link>
           </div>
         </div>
@@ -116,7 +127,7 @@ async function handleLogout(): Promise<void> {
     </div>
 
     <div class="sidebar-footer">
-      <div v-if="!app.sidebarCollapsed" class="ws-switcher">
+      <div v-if="!isCollapsedView" class="ws-switcher">
         <label for="sidebar-workspace-select" class="sr-only">Active Workspace</label>
         <select
           id="sidebar-workspace-select"
@@ -136,7 +147,7 @@ async function handleLogout(): Promise<void> {
       </div>
 
       <div class="user-row">
-        <div v-if="!app.sidebarCollapsed" class="user-meta">
+        <div v-if="!isCollapsedView" class="user-meta">
           <span class="user-name truncate">{{ userDisplay }}</span>
           <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
         </div>

@@ -1,12 +1,24 @@
-//! Edge agent command dispatch contract, backoff math, and reconnect configuration.
+//! Edge agent command dispatch (`InspectHost`, `QueryLogs`, `QueryLogHistogram`, `StreamLogs`) and backoff math.
 
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{AgentCommand, AgentResponse, ErrorCode, HostInspectInfo, TunnelFrame};
+use chrono::{DateTime, Utc};
+use common::{
+    AgentCommand, AgentResponse, ErrorCode, HostInspectInfo, InStreamRedactor, LogBatchItem,
+    LogLevel, TunnelFrame,
+};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::AgentConfig;
+use crate::health::AgentTelemetryState;
+use crate::logs_coalesce::LogStreamHub;
+use crate::logs_query::execute_query_logs;
+use crate::logs_ring::LogRingSlab;
+use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -39,37 +51,129 @@ pub trait CommandHandler: Send + Sync {
         cmd: AgentCommand,
         outbound: mpsc::Sender<TunnelFrame>,
     ) -> impl Future<Output = AgentResponse> + Send;
+
+    /// Invoked when `control-plane` sends `FrameKind::StreamClose` for an active stream.
+    fn on_stream_close(&self, _stream_id: u64) {}
 }
 
-/// Default Phase 1 `AgentCommand` router handling `InspectHost` and rejecting unimplemented variants cleanly.
-#[derive(Debug, Clone)]
+/// Phase 1 `AgentCommand` router handling host inspection, `4 MiB` log ring, `8 KB` scans, and log streaming.
 pub struct AgentDispatcher {
     pub hostname: String,
     pub host_shell_enabled: bool,
     pub docker_available: bool,
     pub swarm_active: bool,
     pub started_at: Instant,
+    telemetry: Arc<AgentTelemetryState>,
+    slab: Option<Arc<Mutex<LogRingSlab>>>,
+    log_sources: Vec<LogSourceSpec>,
+    stream_hub: LogStreamHub,
 }
 
 impl AgentDispatcher {
     pub fn from_config(config: &AgentConfig) -> Self {
+        let telemetry = Arc::new(AgentTelemetryState::new());
+        let slab = LogRingSlab::new(&config.hostname)
+            .ok()
+            .map(|s| Arc::new(Mutex::new(s)));
         Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
             docker_available: false,
             swarm_active: false,
             started_at: Instant::now(),
+            stream_hub: LogStreamHub::new(telemetry.clone()),
+            telemetry,
+            slab,
+            log_sources: Vec::new(),
         }
+    }
+
+    pub fn try_from_config(
+        config: &AgentConfig,
+        telemetry: Arc<AgentTelemetryState>,
+        log_sources: Vec<LogSourceSpec>,
+    ) -> anyhow::Result<Self> {
+        let slab = Arc::new(Mutex::new(LogRingSlab::new(&config.hostname)?));
+        Ok(Self {
+            hostname: config.hostname.clone(),
+            host_shell_enabled: config.enable_host_shell,
+            docker_available: false,
+            swarm_active: false,
+            started_at: Instant::now(),
+            stream_hub: LogStreamHub::new(telemetry.clone()),
+            telemetry,
+            slab: Some(slab),
+            log_sources,
+        })
+    }
+
+    /// Starts background `inotify`/poll watching and bounded `mpsc(512)` fanout until `shutdown`.
+    pub fn start_log_pipeline(
+        self: &Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<Option<JoinHandle<()>>> {
+        let Some(ref slab) = self.slab else {
+            return Ok(None);
+        };
+        if self.log_sources.is_empty() {
+            return Ok(None);
+        }
+        let (producer, mut rx) = LogProducer::new(self.telemetry.clone());
+        let watcher_handle = spawn_log_watcher(
+            self.hostname.clone(),
+            self.log_sources.clone(),
+            Arc::clone(slab),
+            producer,
+            shutdown.child_token(),
+        )?;
+        let disp = Arc::clone(self);
+        Ok(Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    maybe_item = rx.recv() => match maybe_item {
+                        Some(item) => disp.stream_hub.fanout_item(&item),
+                        None => break,
+                    }
+                }
+            }
+            if let Err(err) = watcher_handle.await {
+                tracing::debug!(error = %err, "log watcher join error");
+            }
+        })))
+    }
+
+    /// Scrubs a raw log line via `InStreamRedactor`, stores it in the `4 MiB` slab, and fans out via `try_send`.
+    pub fn ingest_raw_log(&self, ts: DateTime<Utc>, level: LogLevel, source: &str, raw_line: &str) {
+        let scrubbed = InStreamRedactor::redact_str(raw_line);
+        if let Some(ref slab) = self.slab {
+            let mut guard = slab.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push_scrubbed(ts, level, source, &scrubbed);
+        }
+        self.stream_hub.fanout_item(&LogBatchItem {
+            ts,
+            node: self.hostname.clone(),
+            source: source.to_owned(),
+            level,
+            line: scrubbed,
+        });
     }
 }
 
 impl CommandHandler for AgentDispatcher {
     async fn handle_command(
         &self,
-        _stream_id: u64,
+        stream_id: u64,
         cmd: AgentCommand,
-        _outbound: mpsc::Sender<TunnelFrame>,
+        outbound: mpsc::Sender<TunnelFrame>,
     ) -> AgentResponse {
+        if let Err(err) = cmd.validate() {
+            return AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: err.to_string(),
+            };
+        }
         match cmd {
             AgentCommand::InspectHost {} => AgentResponse::HostInspect(HostInspectInfo {
                 hostname: self.hostname.clone(),
@@ -82,6 +186,57 @@ impl CommandHandler for AgentDispatcher {
                 swarm_active: self.swarm_active,
                 host_shell_enabled: self.host_shell_enabled,
             }),
+            AgentCommand::QueryLogs {
+                source,
+                query,
+                limit,
+            } => {
+                execute_query_logs(
+                    self.slab.as_ref(),
+                    &self.log_sources,
+                    &self.hostname,
+                    source,
+                    query,
+                    limit,
+                )
+                .await
+            }
+            AgentCommand::QueryLogHistogram {
+                source,
+                query,
+                window_secs,
+                bucket_secs,
+            } => {
+                let buckets = match self.slab {
+                    Some(ref slab) => {
+                        let guard = slab.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.histogram(
+                            source.as_deref(),
+                            query.as_deref(),
+                            window_secs,
+                            bucket_secs,
+                            Utc::now(),
+                        )
+                    }
+                    None => Vec::new(),
+                };
+                AgentResponse::LogHistogramResult { buckets }
+            }
+            AgentCommand::StreamLogs {
+                source,
+                filter,
+                tail_lines,
+            } => {
+                self.stream_hub.open_stream(
+                    stream_id,
+                    self.slab.as_ref(),
+                    source,
+                    filter,
+                    tail_lines,
+                    outbound,
+                );
+                AgentResponse::StreamOpened { stream_id }
+            }
             other => {
                 tracing::debug!(?other, "unsupported agent command received");
                 AgentResponse::Error {
@@ -91,6 +246,10 @@ impl CommandHandler for AgentDispatcher {
                 }
             }
         }
+    }
+
+    fn on_stream_close(&self, stream_id: u64) {
+        self.stream_hub.cancel_stream(stream_id);
     }
 }
 

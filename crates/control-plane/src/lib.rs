@@ -8,6 +8,7 @@ pub mod db;
 pub mod error;
 pub mod http;
 pub mod inventory;
+pub mod logs;
 
 use core::fmt;
 use std::collections::HashMap;

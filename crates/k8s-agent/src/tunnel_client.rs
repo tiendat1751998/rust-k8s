@@ -441,6 +441,9 @@ fn handle_inbound_frame<H>(
         }
         FrameKind::StreamData | FrameKind::StreamClose => {
             let sid = frame.stream_id;
+            if frame.kind == FrameKind::StreamClose {
+                handler.on_stream_close(sid);
+            }
             let sender = {
                 let mut guard = active_streams
                     .lock()

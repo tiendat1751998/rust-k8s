@@ -14,10 +14,15 @@ anyhow = { workspace = true }
 argon2 = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+bytes = "1"
 chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -27,17 +32,25 @@ sqlx = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 tokio-util = { workspace = true }
 totp-rs = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = "2"
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
+rustls = { workspace = true }
+rustls-pki-types = "1"
 sqlx = { workspace = true, features = ["tls-rustls-ring"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = { workspace = true }
+webpki-roots = "0.26"
 
 [dev-dependencies]
 k8s-agent = { path = "../k8s-agent" }

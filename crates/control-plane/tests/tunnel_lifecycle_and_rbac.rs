@@ -8,7 +8,9 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
-use common::{NodeId, TunnelFrame, TunnelHeartbeat, UserId, WorkspaceId};
+use common::{
+    AgentCommand, AgentResponse, NodeId, TunnelFrame, TunnelHeartbeat, UserId, WorkspaceId,
+};
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
@@ -24,12 +26,13 @@ use control_plane::{
 use futures_util::SinkExt;
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::tunnel_client::{CommandHandler, TunnelClientConfig, connect_once};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -372,4 +375,95 @@ async fn delete_host_and_issue_token_enforce_rbac_and_step_up_gates_without_pg()
         .await
         .unwrap();
     assert_eq!(op_tok.status(), StatusCode::FORBIDDEN);
+}
+
+struct LeakingStreamHandler;
+
+impl CommandHandler for LeakingStreamHandler {
+    async fn handle_command(
+        &self,
+        stream_id: u64,
+        _cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+    ) -> AgentResponse {
+        // Hold a clone of `frame_tx` beyond disconnect (simulating T007/T008 background stream)
+        tokio::spawn(async move {
+            let _held = outbound;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        AgentResponse::StreamOpened { stream_id }
+    }
+}
+
+#[tokio::test]
+async fn agent_disconnect_unblocks_promptly_when_handler_retains_frame_tx_clone() {
+    let store = Arc::new(InMemoryNodeStore::new());
+    let ws = WorkspaceId::default_workspace();
+    let (node_id, token) = seed_in_memory_node(&store, ws, "edge-leak-01", RuntimeKind::Docker);
+    let (state, hub) = make_in_memory_state(store, HeartbeatTiming::default());
+    let addr = spawn_test_server(build_router(state.clone()), state.shutdown.child_token()).await;
+
+    let agent_cfg = Arc::new(
+        AgentConfig::from_vars([
+            (
+                "CONTROL_PLANE_URL",
+                format!("ws://{addr}/api/v1/agents/tunnel"),
+            ),
+            ("AGENT_AUTH_TOKEN", token),
+            ("AGENT_HOSTNAME", "edge-leak-01".to_owned()),
+        ])
+        .unwrap(),
+    );
+    let telemetry = Arc::new(AgentTelemetryState::new());
+    let handler = Arc::new(LeakingStreamHandler);
+    let shutdown = state.shutdown.child_token();
+
+    let client_task = tokio::spawn({
+        let agent_cfg = agent_cfg.clone();
+        let telemetry = telemetry.clone();
+        let handler = handler.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            connect_once(
+                &agent_cfg,
+                telemetry,
+                handler,
+                TunnelClientConfig::default(),
+                shutdown,
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !hub.is_connected_in_workspace(ws, node_id) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Trigger command that retains a cloned `frame_tx` inside a 30s background task
+    let _stream = hub
+        .open_stream(
+            node_id,
+            AgentCommand::StreamLogs {
+                source: Some("systemd".into()),
+                filter: Some("docker".into()),
+                tail_lines: 10,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(hub.disconnect_node(node_id).await);
+
+    // Must complete promptly (< 1s), NOT block 30s waiting for `_held` clone to drop
+    let res = tokio::time::timeout(Duration::from_secs(1), client_task)
+        .await
+        .expect("agent tunnel client hung waiting for held frame_tx clone")
+        .unwrap();
+    assert!(res.is_ok());
+
+    state.shutdown.cancel();
 }

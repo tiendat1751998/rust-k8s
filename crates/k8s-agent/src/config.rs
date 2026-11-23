@@ -87,18 +87,51 @@ fn parse_control_plane_url(raw: Option<String>) -> anyhow::Result<String> {
     let val = raw.context("CONTROL_PLANE_URL is required")?;
     let trimmed = val.trim();
     ensure!(!trimmed.is_empty(), "CONTROL_PLANE_URL must not be empty");
-    ensure!(
-        trimmed.starts_with("ws://") || trimmed.starts_with("wss://"),
-        "CONTROL_PLANE_URL must use ws:// or wss:// scheme"
-    );
     let uri: Uri = trimmed
         .parse()
         .context("CONTROL_PLANE_URL must be a valid WebSocket URI")?;
+    let scheme = uri
+        .scheme_str()
+        .context("CONTROL_PLANE_URL must use lowercase ws:// or wss:// scheme")?;
     ensure!(
-        uri.host().is_some_and(|h| !h.is_empty()),
-        "CONTROL_PLANE_URL must include a target host"
+        matches!(scheme, "ws" | "wss")
+            && (trimmed.starts_with("ws://") || trimmed.starts_with("wss://")),
+        "CONTROL_PLANE_URL must use lowercase ws:// or wss:// scheme"
     );
+    let authority = uri
+        .authority()
+        .context("CONTROL_PLANE_URL must include a target authority")?;
+    ensure!(
+        !authority.as_str().contains('@'),
+        "CONTROL_PLANE_URL must not contain userinfo"
+    );
+    ensure!(
+        uri.query().is_none(),
+        "CONTROL_PLANE_URL must not contain query parameters"
+    );
+    let host = uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .context("CONTROL_PLANE_URL must include a target host")?;
+    if scheme == "ws" {
+        ensure!(
+            is_loopback_host(host),
+            "CONTROL_PLANE_URL must use wss:// for non-loopback hosts; ws:// is restricted to loopback"
+        );
+    }
     Ok(trimmed.to_owned())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(ipv6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ipv6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn parse_auth_token(raw: Option<String>) -> anyhow::Result<SecretString> {
@@ -206,11 +239,35 @@ mod tests {
             assert!(AgentConfig::from_vars(vars).is_ok());
         }
 
-        let bad_url = vec![
-            ("CONTROL_PLANE_URL", "https://cp.internal:8080"),
-            ("AGENT_AUTH_TOKEN", "tok"),
+        let bad_urls = [
+            "https://cp.internal:8080/api/v1/agents/tunnel",
+            "ws://cp.internal:8080/api/v1/agents/tunnel",
+            "ws://10.0.0.5:8080/api/v1/agents/tunnel",
+            "wss://user:pass@cp.internal/api/v1/agents/tunnel",
+            "wss://cp.internal/api/v1/agents/tunnel?tok=secret",
+            "WS://127.0.0.1:8080/api/v1/agents/tunnel",
         ];
-        assert!(AgentConfig::from_vars(bad_url).is_err());
+        for bad_url in bad_urls {
+            let vars = vec![("CONTROL_PLANE_URL", bad_url), ("AGENT_AUTH_TOKEN", "tok")];
+            assert!(
+                AgentConfig::from_vars(vars).is_err(),
+                "expected CONTROL_PLANE_URL '{bad_url}' to be rejected"
+            );
+        }
+
+        let good_urls = [
+            "ws://127.0.0.1:8080/api/v1/agents/tunnel",
+            "ws://[::1]:8080/api/v1/agents/tunnel",
+            "ws://localhost:8080/api/v1/agents/tunnel",
+            "wss://cp.internal:8080/api/v1/agents/tunnel",
+        ];
+        for good_url in good_urls {
+            let vars = vec![("CONTROL_PLANE_URL", good_url), ("AGENT_AUTH_TOKEN", "tok")];
+            assert!(
+                AgentConfig::from_vars(vars).is_ok(),
+                "expected CONTROL_PLANE_URL '{good_url}' to be accepted"
+            );
+        }
 
         let missing_tok = vec![(
             "CONTROL_PLANE_URL",

@@ -99,7 +99,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WsControlItem>(32);
 
     let writer_node = node_id;
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
                 biased;
@@ -228,8 +228,15 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     }
 
     drop(ctrl_tx);
-    if let Err(err) = writer_handle.await {
-        tracing::debug!(node_id = %node_id, error = %err, "tunnel ws writer join error");
+    match tokio::time::timeout(Duration::from_secs(2), &mut writer_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(node_id = %node_id, error = %err, "tunnel ws writer join error");
+        }
+        Err(_) => {
+            tracing::warn!(node_id = %node_id, "tunnel ws writer teardown timed out; aborting task");
+            writer_handle.abort();
+        }
     }
 
     session.fail_all_pending();

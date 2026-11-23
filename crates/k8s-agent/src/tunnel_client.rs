@@ -205,8 +205,19 @@ where
         )));
     }
 
-    let writer_handle = tokio::spawn(async move {
-        while let Some(item) = out_rx.recv().await {
+    let writer_cancel = CancellationToken::new();
+    let bridge_cancel = writer_cancel.child_token();
+
+    let writer_task_cancel = writer_cancel.clone();
+    let mut writer_handle = tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                () = writer_task_cancel.cancelled() => break,
+                maybe_item = out_rx.recv() => match maybe_item {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
             let ws_msg = match item {
                 OutboundWsItem::Frame(frame) => match frame.encode() {
                     Ok(bytes) => Message::Binary(Bytes::from(bytes)),
@@ -218,24 +229,50 @@ where
                 OutboundWsItem::Ping(data) => Message::Ping(data),
                 OutboundWsItem::Pong(data) => Message::Pong(data),
                 OutboundWsItem::Close => {
-                    if let Err(err) = ws_write.send(Message::Close(None)).await {
-                        tracing::debug!(error = %err, "closing outbound tunnel writer");
+                    match tokio::time::timeout(
+                        Duration::from_secs(1),
+                        ws_write.send(Message::Close(None)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "closing outbound tunnel writer");
+                        }
+                        Err(_) => {
+                            tracing::debug!("outbound tunnel close frame send timed out");
+                        }
                     }
                     break;
                 }
             };
-            if let Err(err) = ws_write.send(ws_msg).await {
-                tracing::debug!(error = %err, "outbound tunnel writer error");
-                break;
+            tokio::select! {
+                () = writer_task_cancel.cancelled() => break,
+                send_res = ws_write.send(ws_msg) => {
+                    if let Err(err) = send_res {
+                        tracing::debug!(error = %err, "outbound tunnel writer error");
+                        break;
+                    }
+                }
             }
         }
     });
 
     let bridge_tx = out_tx.clone();
+    let bridge_task_cancel = bridge_cancel.clone();
     let bridge_handle = tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
-            if bridge_tx.send(OutboundWsItem::Frame(frame)).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                () = bridge_task_cancel.cancelled() => break,
+                maybe_frame = frame_rx.recv() => match maybe_frame {
+                    Some(frame) => {
+                        if bridge_tx.send(OutboundWsItem::Frame(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
             }
         }
     });
@@ -321,13 +358,25 @@ where
         }
     };
 
+    bridge_cancel.cancel();
+    if matches!(end_res, Ok(SessionEndReason::RemoteClosed) | Err(_)) {
+        writer_cancel.cancel();
+    }
     drop(frame_tx);
     drop(out_tx);
     if let Err(err) = bridge_handle.await {
         tracing::debug!(error = %err, "tunnel bridge task join error");
     }
-    if let Err(err) = writer_handle.await {
-        tracing::debug!(error = %err, "tunnel writer task join error");
+    match tokio::time::timeout(Duration::from_secs(2), &mut writer_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "tunnel writer task join error");
+        }
+        Err(_) => {
+            writer_cancel.cancel();
+            writer_handle.abort();
+            tracing::debug!("tunnel writer task timed out on teardown; aborted");
+        }
     }
     end_res
 }

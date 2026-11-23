@@ -1,15 +1,21 @@
 //! Bounded multiplexed tunnel framing and explicit encrypted-tunnel RPC wire codecs.
 
 mod command;
+mod dto;
 
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use command::{
-    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, HostDiskInfo,
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, RpcRequest, RpcResponse,
+    SecretRefName, SystemdAction, ValidatedUnitName,
+};
+pub use dto::{
+    BackupManifestInfo, DockerContainerInspect, DockerContainerSummary, HostDiskInfo,
     HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, MetricsBatch,
-    NodeMetricsSample, RpcRequest, RpcResponse, SecretRefName, SystemdAction, ValidatedUnitName,
+    NodeMetricsSample, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary,
+    TerminalStreamFrame,
 };
 
 use crate::error::DomainError;

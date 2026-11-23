@@ -1,7 +1,6 @@
 //! Persistent outbound WebSocket/WSS Keep-Alive client, backoff, and multiplexed RPC dispatcher.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -23,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AgentConfig;
 pub use crate::dispatcher::{
     AgentDispatcher, CommandHandler, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL,
-    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, TunnelClientConfig, TunnelConnectError,
-    next_backoff_duration,
+    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, StreamRegistry, TunnelClientConfig,
+    TunnelConnectError, next_backoff_duration,
 };
 use crate::health::AgentTelemetryState;
 
@@ -53,8 +52,8 @@ fn build_heartbeat_frame(
         host_shell_enabled: config.enable_host_shell,
         dropped_logs_total: telemetry.dropped_logs_total(),
         sent_at_ms: Some(Utc::now().timestamp_millis()),
-        docker_available: Some(false),
-        swarm_active: Some(false),
+        docker_available: Some(telemetry.docker_available()),
+        swarm_active: Some(telemetry.swarm_active()),
     };
     match TunnelFrame::encode_heartbeat(&hb) {
         Ok(frame) => Some(frame),
@@ -278,8 +277,8 @@ where
     });
 
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS));
-    let active_streams: Arc<Mutex<HashMap<u64, mpsc::Sender<TunnelFrame>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let session_cancel = CancellationToken::new();
+    let active_streams = StreamRegistry::new(session_cancel);
     let mut last_server_activity = Instant::now();
     let mut hb_interval = tokio::time::interval(client_cfg.heartbeat_interval);
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -359,6 +358,7 @@ where
     };
 
     bridge_cancel.cancel();
+    active_streams.close_all();
     if matches!(end_res, Ok(SessionEndReason::RemoteClosed) | Err(_)) {
         writer_cancel.cancel();
     }
@@ -386,7 +386,7 @@ fn handle_inbound_frame<H>(
     handler: &Arc<H>,
     frame_tx: &mpsc::Sender<TunnelFrame>,
     rpc_sem: &Arc<Semaphore>,
-    active_streams: &Arc<Mutex<HashMap<u64, mpsc::Sender<TunnelFrame>>>>,
+    active_streams: &StreamRegistry,
 ) where
     H: CommandHandler + 'static,
 {
@@ -422,9 +422,12 @@ fn handle_inbound_frame<H>(
             };
             let h = Arc::clone(handler);
             let tx = frame_tx.clone();
+            let reg = active_streams.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let resp = h.handle_command(stream_id, req.cmd, tx.clone()).await;
+                let resp = h
+                    .handle_command_with_context(stream_id, req.cmd, tx.clone(), &reg)
+                    .await;
                 let rpc_resp = RpcResponse { id: req.id, resp };
                 match TunnelFrame::encode_rpc_response(&rpc_resp) {
                     Ok(mut resp_frame) => {
@@ -440,22 +443,7 @@ fn handle_inbound_frame<H>(
             });
         }
         FrameKind::StreamData | FrameKind::StreamClose => {
-            let sid = frame.stream_id;
-            let sender = {
-                let mut guard = active_streams
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if frame.kind == FrameKind::StreamClose {
-                    guard.remove(&sid)
-                } else {
-                    guard.get(&sid).cloned()
-                }
-            };
-            if let Some(tx) = sender
-                && let Err(err) = tx.try_send(frame)
-            {
-                tracing::debug!(stream_id = sid, error = %err, "dropped stream input frame");
-            }
+            active_streams.dispatch_inbound(frame);
         }
         FrameKind::Heartbeat
         | FrameKind::MetricsBatch

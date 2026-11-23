@@ -1,0 +1,311 @@
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use axum::{Extension, Router};
+use common::{
+    AgentCommand, AgentResponse, ErrorCode, FrameKind, NodeId, TunnelFrame, UserId, WorkspaceId,
+};
+use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use control_plane::config::AppConfig;
+use control_plane::http::probes::ReadinessSnapshot;
+use control_plane::inventory::tokens::generate_agent_token;
+use control_plane::inventory::{
+    HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
+    stream_router as inventory_stream_router,
+};
+use control_plane::workloads::rest_router as workloads_rest_router;
+use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router_with};
+use k8s_agent::config::AgentConfig;
+use k8s_agent::dispatcher::{CommandHandler, StreamRegistry};
+use k8s_agent::health::AgentTelemetryState;
+use k8s_agent::pty_session::PtyCommandSpec;
+use k8s_agent::tunnel_client::{TunnelClientConfig, connect_once};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::postgres::PgPoolOptions;
+use std::sync::atomic::Ordering;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
+    AgentConfig {
+        control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
+        auth_token: SecretString::from("tok"),
+        health_bind: "127.0.0.1:9100".parse().unwrap(),
+        enable_host_shell: host_shell,
+        hostname: hostname.into(),
+    }
+}
+
+pub async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+pub async fn post_json(
+    app: Router,
+    uri: &str,
+    body: Option<Value>,
+    step_up: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(Method::POST).uri(uri);
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    if let Some(tok) = step_up {
+        b = b.header("x-step-up-token", tok);
+    }
+    let req = b
+        .body(match body {
+            Some(v) => Body::from(v.to_string()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+pub struct MockExecAgent {
+    pub closed_flag: Arc<AtomicBool>,
+}
+
+impl CommandHandler for MockExecAgent {
+    async fn handle_command(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+    ) -> AgentResponse {
+        let standalone = StreamRegistry::standalone();
+        self.handle_command_with_context(stream_id, cmd, outbound, &standalone)
+            .await
+    }
+
+    async fn handle_command_with_context(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
+        match cmd {
+            AgentCommand::ExecContainer { .. } => {
+                let (mut rx, cancel) = streams.register(stream_id, 16);
+                let closed = self.closed_flag.clone();
+                let reg = streams.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = cancel.cancelled() => {}
+                        frame = rx.recv() => { let _unused = frame; }
+                    }
+                    closed.store(true, Ordering::SeqCst);
+                    if let Err(err) = outbound
+                        .send(TunnelFrame {
+                            version: 1,
+                            stream_id,
+                            kind: FrameKind::StreamClose,
+                            payload: Vec::new(),
+                        })
+                        .await
+                    {
+                        tracing::debug!(?err, "mock exec stream close skipped");
+                    }
+                    reg.remove(stream_id);
+                });
+                AgentResponse::StreamOpened { stream_id }
+            }
+            _ => AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "unexpected".into(),
+            },
+        }
+    }
+}
+
+pub fn test_config() -> Arc<AppConfig> {
+    let cfg = AppConfig::from_vars([
+        (
+            "DATABASE_URL",
+            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
+        ),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+    ])
+    .unwrap();
+    Arc::new(cfg)
+}
+
+pub fn make_state(store: Arc<InMemoryNodeStore>) -> AppState {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+        .unwrap();
+    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    let (event_tx, _rx) = broadcast::channel(32);
+    let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
+    AppState {
+        pool,
+        config: test_config(),
+        readiness,
+        tunnel_liveness: Arc::new(AtomicBool::new(true)),
+        tunnel_hub: hub,
+        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        event_tx,
+        shutdown: CancellationToken::new(),
+    }
+}
+
+pub fn seed_node(
+    store: &InMemoryNodeStore,
+    ws: WorkspaceId,
+    hostname: &str,
+    host_shell_enabled: bool,
+) -> (NodeId, String) {
+    let node_id = NodeId::new_v4();
+    let token = generate_agent_token(ws);
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    store.insert(InMemoryNodeRecord {
+        id: node_id,
+        workspace_id: ws,
+        cluster_id: None,
+        hostname: hostname.to_owned(),
+        runtime_kind: RuntimeKind::BareMetal,
+        agent_token_hash: token_hash,
+        agent_version: None,
+        os_arch: None,
+        status: NodeStatus::Offline,
+        host_shell_enabled,
+        last_heartbeat_at: None,
+        checked_at: None,
+        metadata: json!({}),
+    });
+    (node_id, token)
+}
+
+pub async fn spawn_server(app: Router, shutdown: CancellationToken) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await;
+    });
+    addr
+}
+
+pub fn layered_app(
+    state: AppState,
+    user_id: UserId,
+    ws: WorkspaceId,
+    role: WorkspaceRole,
+    custom_streams: Option<Router<AppState>>,
+) -> Router {
+    let auth = AuthUser {
+        user_id,
+        is_superadmin: false,
+        session_id: Some(Uuid::new_v4()),
+    };
+    let wctx = WorkspaceContext {
+        workspace_id: ws,
+        role,
+    };
+    let rest = workloads_rest_router()
+        .nest("/api/v1/auth", control_plane::auth::router())
+        .layer(Extension(wctx))
+        .layer(Extension(auth.clone()));
+    let streams = custom_streams
+        .unwrap_or_else(inventory_stream_router)
+        .layer(Extension(wctx))
+        .layer(Extension(auth));
+    build_router_with(state, rest, streams)
+}
+
+pub fn pty_test_shell_spec(sleep_secs: u16) -> PtyCommandSpec {
+    #[cfg(windows)]
+    return PtyCommandSpec {
+        program: "powershell.exe".into(),
+        args: vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            format!(
+                "$l = [Console]::In.ReadLine(); if ($null -ne $l) {{ [Console]::Out.WriteLine($l); [Console]::Out.Flush() }}; Start-Sleep -Seconds {sleep_secs}"
+            ),
+        ],
+    };
+    #[cfg(unix)]
+    return PtyCommandSpec {
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+    };
+}
+
+pub async fn spawn_agent<H: CommandHandler + 'static>(
+    addr: SocketAddr,
+    token: String,
+    hostname: &str,
+    enable_host_shell: bool,
+    handler: Arc<H>,
+    shutdown: CancellationToken,
+) {
+    let cfg = AgentConfig {
+        control_plane_url: format!("ws://{addr}/api/v1/agents/tunnel"),
+        auth_token: SecretString::from(token),
+        health_bind: "127.0.0.1:9100".parse().unwrap(),
+        enable_host_shell,
+        hostname: hostname.to_owned(),
+    };
+    let telemetry = Arc::new(AgentTelemetryState::new());
+    tokio::spawn(async move {
+        let _ = connect_once(
+            &cfg,
+            telemetry,
+            handler,
+            TunnelClientConfig::default(),
+            shutdown,
+        )
+        .await;
+    });
+}
+
+pub async fn wait_agent_online(hub: &TunnelHub, ws: WorkspaceId, node_id: NodeId) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if hub.is_connected_in_workspace(ws, node_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

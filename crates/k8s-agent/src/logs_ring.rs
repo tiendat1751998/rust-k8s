@@ -141,13 +141,21 @@ impl LogRingSlab {
         query: Option<&str>,
         cap: usize,
     ) -> (Vec<LogBatchItem>, bool) {
+        struct SlabRecordRef {
+            pos: u64,
+            ts: DateTime<Utc>,
+            level: LogLevel,
+            src_len: usize,
+            line_len: usize,
+        }
+
         let src_filter = source_filter.map(str::trim).filter(|s| !s.is_empty());
         let needle = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|q| memmem::Finder::new(q.as_bytes()));
 
-        let mut matches = VecDeque::with_capacity(cap + 1);
+        let mut matches: VecDeque<SlabRecordRef> = VecDeque::with_capacity(cap);
         let mut has_more = false;
         let mut pos = self.tail;
         let mut hdr = [0u8; HEADER_LEN];
@@ -166,35 +174,60 @@ impl LogRingSlab {
             if pos + rec_len > self.head || src_len > MAX_LOG_SOURCE_BYTES {
                 break;
             }
-            self.read_ring_slice(pos + HEADER_LEN as u64, &mut src_buf[..src_len]);
-            let src_str = std::str::from_utf8(&src_buf[..src_len]).unwrap_or("");
-            let src_ok = src_filter.is_none_or(|f| src_str == f);
+
+            let src_ok = match src_filter {
+                Some(filter) => {
+                    self.read_ring_slice(pos + HEADER_LEN as u64, &mut src_buf[..src_len]);
+                    std::str::from_utf8(&src_buf[..src_len]).is_ok_and(|src| src == filter)
+                }
+                None => true,
+            };
 
             if src_ok {
-                line_buf.resize(line_len, 0);
-                self.read_ring_slice(pos + (HEADER_LEN + src_len) as u64, &mut line_buf);
-                let q_ok = needle
-                    .as_ref()
-                    .is_none_or(|finder| finder.find(&line_buf).is_some());
+                let q_ok = match needle.as_ref() {
+                    Some(finder) => {
+                        line_buf.resize(line_len, 0);
+                        self.read_ring_slice(pos + (HEADER_LEN + src_len) as u64, &mut line_buf);
+                        finder.find(&line_buf).is_some()
+                    }
+                    None => true,
+                };
                 if q_ok {
                     if matches.len() == cap {
                         matches.pop_front();
                         has_more = true;
                     }
-                    let line = String::from_utf8_lossy(&line_buf).into_owned();
-                    matches.push_back(LogBatchItem {
+                    matches.push_back(SlabRecordRef {
+                        pos,
                         ts,
-                        node: self.node_name.clone(),
-                        source: src_str.to_owned(),
                         level,
-                        line,
+                        src_len,
+                        line_len,
                     });
                 }
             }
             pos += rec_len;
         }
 
-        (matches.into_iter().collect(), has_more)
+        let mut items = Vec::with_capacity(matches.len());
+        for rec in matches {
+            self.read_ring_slice(rec.pos + HEADER_LEN as u64, &mut src_buf[..rec.src_len]);
+            let source = std::str::from_utf8(&src_buf[..rec.src_len])
+                .unwrap_or("")
+                .to_owned();
+            line_buf.resize(rec.line_len, 0);
+            self.read_ring_slice(rec.pos + (HEADER_LEN + rec.src_len) as u64, &mut line_buf);
+            let line = String::from_utf8_lossy(&line_buf).into_owned();
+            items.push(LogBatchItem {
+                ts: rec.ts,
+                node: self.node_name.clone(),
+                source,
+                level: rec.level,
+                line,
+            });
+        }
+
+        (items, has_more)
     }
 
     /// Aggregates `ERROR`, `WARN`, and `INFO` log counts into up to `240` time buckets.

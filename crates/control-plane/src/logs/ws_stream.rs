@@ -24,6 +24,8 @@ use crate::inventory::{AgentStreamHandle, StreamChunk};
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 const WS_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const WS_BATCH_MAX_LINES: usize = 200;
+const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TAIL_LINES: u16 = 50;
 const MAX_TAIL_LINES: u16 = 1000;
 
@@ -46,12 +48,12 @@ pub struct LogsStreamParams {
 }
 
 #[derive(Serialize)]
-struct WsLogBatchFrame {
+struct WsLogBatchFrame<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     seq: u64,
     dropped: u64,
-    items: Vec<LogBatchItem>,
+    items: &'a [LogBatchItem],
 }
 
 fn resolve_ws_workspace(
@@ -146,7 +148,10 @@ pub async fn logs_stream_ws(
         .await?;
 
     let shutdown = state.shutdown.child_token();
-    Ok(ws.on_upgrade(move |socket| run_logs_ws(socket, stream_handle, shutdown)))
+    Ok(ws
+        .max_message_size(WS_MAX_FRAME_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| run_logs_ws(socket, stream_handle, shutdown)))
 }
 
 async fn run_logs_ws(
@@ -200,7 +205,11 @@ async fn run_logs_ws(
             incoming = ws_read.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(p))) => {
-                        if ws_write.send(Message::Pong(p)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(WS_SEND_TIMEOUT, ws_write.send(Message::Pong(p)))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -244,7 +253,9 @@ async fn run_logs_ws(
 
     pump_cancel.cancel();
     drop(sub_rx);
-    if let Err(err) = ws_write.send(Message::Close(None)).await {
+    if let Ok(Err(err)) =
+        tokio::time::timeout(Duration::from_secs(1), ws_write.send(Message::Close(None))).await
+    {
         tracing::trace!(error = %err, "browser logs ws close send skipped");
     }
     match tokio::time::timeout(Duration::from_secs(1), &mut pump_handle).await {
@@ -269,13 +280,18 @@ where
         kind: "log_batch",
         seq: *seq,
         dropped,
-        items: core::mem::take(batch),
+        items: batch.as_slice(),
     };
-    let Ok(json) = serde_json::to_string(&frame) else {
+    let serialized = serde_json::to_string(&frame);
+    batch.clear();
+    let Ok(json) = serialized else {
         tracing::error!("failed to serialize WsLogBatchFrame");
         return false;
     };
-    ws_write.send(Message::Text(json.into())).await.is_ok()
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, ws_write.send(Message::Text(json.into()))).await,
+        Ok(Ok(()))
+    )
 }
 
 fn push_chunk_to_subscriber(

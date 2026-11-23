@@ -1,0 +1,26 @@
+# Git worktrees (isolated subagent branches)
+/.worktrees/
+/.superpowers/
+
+# Rust build & Cargo artifacts
+/target/
+**/*.rs.bk
+
+# Node / Vue 3 frontend artifacts
+/frontend-vue/node_modules/
+/frontend-vue/dist/
+/frontend-vue/.vite/
+
+# Environment & Secrets (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.age
+*.p12
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log

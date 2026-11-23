@@ -9,6 +9,7 @@ pub mod error;
 pub mod http;
 pub mod inventory;
 pub mod logs;
+pub mod telemetry;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub use error::AppError;
 pub use http::probes::{ReadinessChecks, ReadinessSnapshot};
 pub use http::{build_router, build_router_with};
 pub use inventory::TunnelHub;
+pub use telemetry::TelemetryIngestBuffer;
 
 const MAX_EPHEMERAL_TOKENS: usize = 16_384;
 const EVENT_BUS_CAPACITY: usize = 256;
@@ -269,6 +271,7 @@ pub struct AppState {
     pub tunnel_hub: Arc<TunnelHub>,
     pub ephemeral_tokens: Arc<EphemeralTokenStore>,
     pub event_tx: broadcast::Sender<SystemEvent>,
+    pub telemetry_ingest: TelemetryIngestBuffer,
     pub shutdown: CancellationToken,
 }
 
@@ -289,6 +292,7 @@ impl AppState {
             tunnel_hub: Arc::new(TunnelHub::new()),
             ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
             event_tx,
+            telemetry_ingest: TelemetryIngestBuffer::new(),
             shutdown,
         }
     }

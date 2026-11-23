@@ -12,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
 use k8s_agent::logs_watcher::LogSourceSpec;
+use k8s_agent::telemetry_proc::{DEFAULT_METRICS_INTERVAL, spawn_proc_collector};
 use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
 
 #[tokio::main(flavor = "current_thread")]
@@ -41,6 +42,14 @@ async fn main() -> anyhow::Result<()> {
         "k8s-agent initialized"
     );
 
+    let collector_handle = spawn_proc_collector(
+        PathBuf::from("/proc"),
+        PathBuf::from("/"),
+        telemetry.clone(),
+        DEFAULT_METRICS_INTERVAL,
+        shutdown.child_token(),
+    );
+
     let log_sources = default_log_sources();
     let dispatcher = Arc::new(
         AgentDispatcher::try_from_config(&config, telemetry.clone(), log_sources)
@@ -64,6 +73,9 @@ async fn main() -> anyhow::Result<()> {
         && let Err(err) = handle.await
     {
         tracing::warn!(error = %err, "log pipeline task join failed");
+    }
+    if let Err(err) = collector_handle.await {
+        tracing::warn!(error = %err, "proc telemetry collector task join failed");
     }
     if let Err(err) = tunnel_handle.await {
         tracing::warn!(error = %err, "tunnel client task join failed");

@@ -20,7 +20,9 @@ use control_plane::inventory::tokens::generate_agent_token;
 use control_plane::inventory::{
     HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
 };
-use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router_with};
+use control_plane::{
+    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router_with,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
@@ -94,6 +96,7 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> (AppState, Arc<TunnelHub>) {
         tunnel_hub: hub.clone(),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     };
     (state, hub)

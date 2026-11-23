@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 
+use core::fmt;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{DomainError, IncidentId, NodeId, RuleId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -81,10 +83,28 @@ struct EphemeralEntry {
     expires_at: Instant,
 }
 
+fn token_digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
 /// TTL-bounded atomic single-use store for `T004` `ws-ticket` and `30s` step-up tokens.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EphemeralTokenStore {
-    entries: Mutex<HashMap<String, EphemeralEntry>>,
+    entries: Mutex<HashMap<[u8; 32], EphemeralEntry>>,
+}
+
+impl fmt::Debug for EphemeralTokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entry_count = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        f.debug_struct("EphemeralTokenStore")
+            .field("entries", &"[REDACTED]")
+            .field("entry_count", &entry_count)
+            .finish()
+    }
 }
 
 impl EphemeralTokenStore {
@@ -97,7 +117,7 @@ impl EphemeralTokenStore {
     /// Inserts a token with the given TTL, pruning expired entries if the store reaches capacity.
     pub fn insert(
         &self,
-        token: impl Into<String>,
+        token: impl AsRef<str>,
         payload: EphemeralTokenPayload,
         ttl: Duration,
     ) -> Result<(), DomainError> {
@@ -106,11 +126,22 @@ impl EphemeralTokenStore {
 
     pub fn insert_at(
         &self,
-        token: impl Into<String>,
+        token: impl AsRef<str>,
         payload: EphemeralTokenPayload,
         ttl: Duration,
         now: Instant,
     ) -> Result<(), DomainError> {
+        let raw_token = token.as_ref();
+        if raw_token.trim().is_empty() {
+            return Err(DomainError::InvalidInput(
+                "ephemeral token must not be empty".to_owned(),
+            ));
+        }
+        let expires_at = now.checked_add(ttl).ok_or_else(|| {
+            DomainError::InvalidInput("ephemeral token TTL overflows Instant".to_owned())
+        })?;
+        let digest = token_digest(raw_token);
+
         let mut guard = self
             .entries
             .lock()
@@ -124,10 +155,10 @@ impl EphemeralTokenStore {
         }
 
         guard.insert(
-            token.into(),
+            digest,
             EphemeralEntry {
                 payload,
-                expires_at: now + ttl,
+                expires_at,
             },
         );
         Ok(())
@@ -148,25 +179,30 @@ impl EphemeralTokenStore {
         expected_kind: EphemeralTokenKind,
         now: Instant,
     ) -> Option<EphemeralTokenPayload> {
+        if token.trim().is_empty() {
+            return None;
+        }
+        let digest = token_digest(token);
+
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let (expired, kind_matches) = {
-            let entry = guard.get(token)?;
+            let entry = guard.get(&digest)?;
             (entry.expires_at <= now, entry.payload.kind == expected_kind)
         };
 
         if expired {
-            guard.remove(token);
+            guard.remove(&digest);
             return None;
         }
         if !kind_matches {
             return None;
         }
 
-        guard.remove(token).map(|entry| entry.payload)
+        guard.remove(&digest).map(|entry| entry.payload)
     }
 
     pub fn active_len(&self) -> usize {
@@ -276,6 +312,10 @@ mod tests {
         store
             .insert("ws-1", payload, Duration::from_secs(30))
             .unwrap();
+        let debug = format!("{store:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("entry_count: 1"));
+        assert!(!debug.contains("ws-1"));
         assert_eq!(store.active_len(), 1);
         assert!(
             store
@@ -323,5 +363,32 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ephemeral_store_rejects_empty_tokens_and_ttl_overflow() {
+        let store = EphemeralTokenStore::new();
+        let t0 = Instant::now();
+        let payload = EphemeralTokenPayload::ws_ticket(
+            UserId::new_v4(),
+            WorkspaceId::default_workspace(),
+            Uuid::new_v4(),
+            serde_json::json!({}),
+        );
+
+        assert!(matches!(
+            store.insert_at("", payload.clone(), Duration::from_secs(10), t0),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.insert_at("   \t", payload.clone(), Duration::from_secs(10), t0),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.insert_at("tok-overflow", payload, Duration::MAX, t0),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(store.consume("   ", EphemeralTokenKind::WsTicket).is_none());
+        assert_eq!(store.active_len(), 0);
     }
 }

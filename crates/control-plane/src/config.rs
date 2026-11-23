@@ -89,6 +89,11 @@ impl AppConfig {
             leftover.zeroize();
         }
 
+        ensure!(
+            s3_auditor_access_key_id.is_some() == s3_auditor_secret_access_key.is_some(),
+            "S3_AUDITOR_ACCESS_KEY_ID and S3_AUDITOR_SECRET_ACCESS_KEY must either both be set or both be omitted"
+        );
+
         Ok(Self {
             database_url,
             control_plane_addr,
@@ -340,5 +345,28 @@ mod tests {
             }
         });
         assert!(AppConfig::from_vars(wildcard_cors).is_err());
+
+        let only_s3_id = valid_env()
+            .into_iter()
+            .filter(|(k, _)| *k != "S3_AUDITOR_SECRET_ACCESS_KEY");
+        assert!(AppConfig::from_vars(only_s3_id).is_err());
+
+        let only_s3_secret = valid_env()
+            .into_iter()
+            .filter(|(k, _)| *k != "S3_AUDITOR_ACCESS_KEY_ID");
+        assert!(AppConfig::from_vars(only_s3_secret).is_err());
+
+        let blank_s3_secret = valid_env().into_iter().map(|(k, v)| {
+            if k == "S3_AUDITOR_SECRET_ACCESS_KEY" {
+                (k, "   ")
+            } else {
+                (k, v)
+            }
+        });
+        assert!(AppConfig::from_vars(blank_s3_secret).is_err());
+
+        let cfg = AppConfig::from_vars(valid_env()).unwrap();
+        assert!(cfg.s3_auditor_access_key_id.is_some());
+        assert!(cfg.s3_auditor_secret_access_key.is_some());
     }
 }

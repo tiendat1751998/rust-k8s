@@ -293,6 +293,7 @@ async fn app_error_maps_sqlx_and_domain_variants_without_leaking_sql_or_paths() 
             .await
             .unwrap();
         assert_eq!(res.status(), expected_status, "path {path}");
+        assert_security_headers(res.headers());
         assert_eq!(res.headers().get("x-request-id").unwrap(), &req_uuid);
         let raw_text = read_body_text(res).await;
         for forbidden in [
@@ -403,8 +404,14 @@ async fn middleware_sets_security_headers_request_id_cors_and_stream_exempt_from
 
     let timed_out = send_get(&app, "/api/v1/slow").await;
     assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_security_headers(timed_out.headers());
     let timeout_json: Value = serde_json::from_str(&read_body_text(timed_out).await).unwrap();
     assert_eq!(timeout_json["error"]["code"], "UPSTREAM_TIMEOUT");
+
+    let not_found = send_get(&app, "/api/v1/does-not-exist").await;
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    assert_security_headers(not_found.headers());
+    assert!(not_found.headers().get("x-request-id").is_some());
 
     let streamed = send_get(&app, "/api/v1/logs/stream").await;
     assert_eq!(streamed.status(), StatusCode::OK);

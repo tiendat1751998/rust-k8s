@@ -41,6 +41,8 @@ export const useAppStore = defineStore('app', () => {
   const commandPaletteOpen = ref<boolean>(false);
   const selectedClusterId = ref<string>('all');
   const selectedNamespace = ref<string>('all');
+  const availableClusters = ref<{ id: string; name: string }[]>([]);
+  const availableNamespaces = ref<string[]>([]);
   const alertCount = ref<number>(0);
   const stepUpPrompt = ref<StepUpPromptState | null>(null);
 
@@ -141,6 +143,8 @@ export const useAppStore = defineStore('app', () => {
     commandPaletteOpen,
     selectedClusterId,
     selectedNamespace,
+    availableClusters,
+    availableNamespaces,
     alertCount,
     stepUpPrompt,
     initTheme,

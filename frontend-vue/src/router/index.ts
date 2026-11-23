@@ -39,6 +39,10 @@ export function isSafeRedirect(target: unknown): target is string {
 }
 
 const LoginView = () => import('@/views/LoginView.vue');
+const OverviewView = () => import('@/views/OverviewView.vue');
+const HostsView = () => import('@/views/HostsView.vue');
+const WorkloadsView = () => import('@/views/WorkloadsView.vue');
+const LogsView = () => import('@/views/LogsView.vue');
 const OperationalHubStubView = () => import('@/views/OperationalHubStubView.vue');
 
 const routes: RouteRecordRaw[] = [
@@ -51,12 +55,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/',
     name: 'overview',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Fleet Overview',
-      description: 'Live fleet telemetry, tunnel health, and unhealthy-first node matrix.',
-      defaultTabs: [],
-    },
+    component: OverviewView,
     meta: {
       title: 'Fleet Overview',
       section: 'Operations',
@@ -66,15 +65,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/hosts',
     name: 'hosts',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Nodes & Clusters',
-      description: 'Zero-SSH outbound tunnel agents, Linux hosts, and registered clusters.',
-      defaultTabs: [
-        { id: 'hosts', label: 'Linux & Agent Nodes' },
-        { id: 'clusters', label: 'Kubernetes & Swarm Clusters' },
-      ],
-    },
+    component: HostsView,
     meta: {
       title: 'Nodes & Clusters',
       section: 'Operations',
@@ -84,16 +75,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/workloads',
     name: 'workloads',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Workloads',
-      description: 'Unified Kubernetes Deployments, Standalone Docker, and Swarm services.',
-      defaultTabs: [
-        { id: 'deployments', label: 'K8s Deployments' },
-        { id: 'containers', label: 'Docker & Swarm' },
-        { id: 'explorer', label: 'Cluster Explorer' },
-      ],
-    },
+    component: WorkloadsView,
     meta: {
       title: 'Workloads',
       section: 'Operations',
@@ -103,12 +85,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/logs',
     name: 'logs',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Log Stream',
-      description: '100 ms micro-batched log tailing and 4 MiB ring buffer reverse scans.',
-      defaultTabs: [],
-    },
+    component: LogsView,
     meta: {
       title: 'Log Stream',
       section: 'Operations',

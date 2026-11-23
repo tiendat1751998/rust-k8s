@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/control-plane",
+    "crates/k8s-agent",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[workspace.dependencies]
+# Workspace internal
+common = { path = "crates/common" }
+
+# Pure shared crates (crates/common + binaries)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = ">=1.11.1, <1.13", features = ["v4", "v7", "serde"] }
+chrono = { version = ">=0.4.38, <0.4.40", default-features = false, features = ["clock", "std", "serde"] }
+memchr = "2.8"
+secrecy = { version = "0.10", features = ["serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Error handling, diagnostics & async runtime
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json"] }
+tokio = { version = ">=1.44.0, <1.45", features = ["rt", "macros", "net", "time", "sync", "signal", "io-util", "process"] }
+tokio-util = { version = "0.7", features = ["rt", "io-util"] }
+futures-util = "0.3"
+
+# HTTP, WebSocket & pure-Rust TLS (rustls + ring; zero openssl, zero aws-lc-rs)
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["timeout", "util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "set-header"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "charset", "http2", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# PostgreSQL 16 (pure-Rust rustls-ring), Kubernetes & Docker
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "macros", "migrate", "json", "uuid", "chrono", "ipnet"] }
+kube = { version = "0.98", default-features = false, features = ["client", "config", "rustls-tls", "ws"] }
+bollard = "0.18"
+
+# Auth, cryptography, compression & host collectors
+argon2 = "0.5"
+totp-rs = { version = "5.7", features = ["gen_secret", "otpauth", "serde"] }
+jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
+subtle = "2.6"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+x25519-dalek = { version = "2.0", features = ["zeroize"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+zstd = "0.13"
+tar = "0.4"
+notify = "8.0"
+rust-embed = { version = "8.14", features = ["axum"] }
+rand = "0.8"

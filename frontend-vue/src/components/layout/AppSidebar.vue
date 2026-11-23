@@ -1,0 +1,192 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useAuthStore } from '@/stores/authStore';
+import { useAppStore } from '@/stores/appStore';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+
+interface NavGroup {
+  label: string;
+  items: { to: string; label: string; icon: string; adminOnly?: boolean }[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Operations',
+    items: [
+      { to: '/', label: 'Overview', icon: 'overview' },
+      { to: '/hosts', label: 'Nodes & Clusters', icon: 'hosts' },
+      { to: '/workloads', label: 'Workloads', icon: 'workloads' },
+      { to: '/logs', label: 'Log Stream', icon: 'logs' },
+    ],
+  },
+  {
+    label: 'Governance & Admin',
+    items: [
+      { to: '/alerts', label: 'Alerts & SLOs', icon: 'alerts' },
+      { to: '/backups', label: 'Backups', icon: 'backups' },
+      { to: '/automation', label: 'Automation', icon: 'automation' },
+      { to: '/settings', label: 'Settings', icon: 'settings', adminOnly: true },
+    ],
+  },
+];
+
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const app = useAppStore();
+
+const userDisplay = computed(
+  () => auth.user?.display_name || auth.user?.email || 'Operator',
+);
+
+function isActive(path: string): boolean {
+  if (path === '/') return route.path === '/';
+  return route.path === path || route.path.startsWith(`${path}/`);
+}
+
+function onWorkspaceChange(event: Event): void {
+  const nextId = (event.target as HTMLSelectElement).value;
+  auth.setWorkspaceId(nextId);
+}
+
+async function handleLogout(): Promise<void> {
+  app.closeMobileSidebar();
+  await auth.logout();
+  await router.push('/login');
+}
+</script>
+
+<template>
+  <div
+    v-if="app.mobileSidebarOpen"
+    class="sidebar-mobile-backdrop"
+    aria-hidden="true"
+    @click="app.closeMobileSidebar()"
+  />
+
+  <aside
+    class="app-sidebar"
+    :class="{
+      'is-collapsed': app.sidebarCollapsed,
+      'is-mobile-open': app.mobileSidebarOpen,
+    }"
+    aria-label="Primary Sidebar"
+  >
+    <div>
+      <div class="sidebar-brand">
+        <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
+          <BaseIcon name="shield" :size="18" class="brand-icon" />
+          <span v-if="!app.sidebarCollapsed" class="truncate">k8sagents-rust</span>
+        </router-link>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs collapse-btn"
+          :aria-label="app.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+          @click="app.toggleSidebar()"
+        >
+          <BaseIcon
+            :name="app.sidebarCollapsed ? 'chevron-right' : 'chevron-left'"
+            :size="15"
+          />
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Primary Navigation">
+        <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
+          <div v-if="!app.sidebarCollapsed" class="sidebar-group-label">
+            {{ group.label }}
+          </div>
+          <div class="sidebar-group-links">
+            <router-link
+              v-for="item in group.items"
+              :key="item.to"
+              :to="item.to"
+              class="sidebar-link"
+              :class="{ 'is-active': isActive(item.to) }"
+              :title="app.sidebarCollapsed ? item.label : undefined"
+              @click="app.closeMobileSidebar()"
+            >
+              <BaseIcon :name="item.icon" :size="16" />
+              <span v-if="!app.sidebarCollapsed" class="truncate">{{ item.label }}</span>
+            </router-link>
+          </div>
+        </div>
+      </nav>
+    </div>
+
+    <div class="sidebar-footer">
+      <div v-if="!app.sidebarCollapsed" class="ws-switcher">
+        <label for="sidebar-workspace-select" class="sr-only">Active Workspace</label>
+        <select
+          id="sidebar-workspace-select"
+          :value="auth.workspaceId"
+          class="select select-sm font-mono"
+          aria-label="Active Workspace"
+          @change="onWorkspaceChange"
+        >
+          <option
+            v-for="ws in auth.availableWorkspaces"
+            :key="ws.id"
+            :value="ws.id"
+          >
+            {{ ws.name }}
+          </option>
+        </select>
+      </div>
+
+      <div class="user-row">
+        <div v-if="!app.sidebarCollapsed" class="user-meta">
+          <span class="user-name truncate">{{ userDisplay }}</span>
+          <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs"
+          aria-label="Sign out"
+          title="Sign out"
+          @click="handleLogout"
+        >
+          <BaseIcon name="logout" :size="15" />
+        </button>
+      </div>
+    </div>
+  </aside>
+</template>
+
+<style scoped>
+.brand-icon {
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.ws-switcher {
+  width: 100%;
+}
+
+.user-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.user-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.user-name {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+@media (max-width: 767.98px) {
+  .collapse-btn {
+    display: none;
+  }
+}
+</style>

@@ -1,0 +1,158 @@
+import { ref } from 'vue';
+import { defineStore } from 'pinia';
+
+export type ThemeMode = 'dark' | 'light';
+
+export interface StepUpPromptState {
+  actionSummary: string;
+  resourceId?: string;
+  submitting: boolean;
+  error: string | null;
+  resolve: (token: string | null) => void;
+}
+
+const THEME_STORAGE_KEY = 'k8sagents_theme';
+
+function applyDocumentTheme(mode: ThemeMode): void {
+  if (typeof document === 'undefined') return;
+  if (mode === 'light') {
+    document.documentElement.setAttribute('data-theme', 'light');
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+  }
+}
+
+function loadSavedTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Fallback to dark theme when storage is restricted.
+  }
+  return 'dark';
+}
+
+export const useAppStore = defineStore('app', () => {
+  const theme = ref<ThemeMode>(loadSavedTheme());
+  const sidebarCollapsed = ref<boolean>(false);
+  const mobileSidebarOpen = ref<boolean>(false);
+  const commandPaletteOpen = ref<boolean>(false);
+  const selectedClusterId = ref<string>('all');
+  const selectedNamespace = ref<string>('all');
+  const alertCount = ref<number>(0);
+  const stepUpPrompt = ref<StepUpPromptState | null>(null);
+
+  function initTheme(): void {
+    const current = loadSavedTheme();
+    theme.value = current;
+    applyDocumentTheme(current);
+  }
+
+  function setTheme(mode: ThemeMode): void {
+    theme.value = mode;
+    applyDocumentTheme(mode);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage persistence errors.
+    }
+  }
+
+  function toggleTheme(): void {
+    setTheme(theme.value === 'dark' ? 'light' : 'dark');
+  }
+
+  function toggleSidebar(): void {
+    sidebarCollapsed.value = !sidebarCollapsed.value;
+  }
+
+  function openMobileSidebar(): void {
+    mobileSidebarOpen.value = true;
+  }
+
+  function closeMobileSidebar(): void {
+    mobileSidebarOpen.value = false;
+  }
+
+  function openCommandPalette(): void {
+    commandPaletteOpen.value = true;
+  }
+
+  function closeCommandPalette(): void {
+    commandPaletteOpen.value = false;
+  }
+
+  function requestStepUp(opts: {
+    actionSummary: string;
+    resourceId?: string;
+  }): Promise<string | null> {
+    if (stepUpPrompt.value) {
+      stepUpPrompt.value.resolve(null);
+      stepUpPrompt.value = null;
+    }
+
+    return new Promise((resolve) => {
+      stepUpPrompt.value = {
+        actionSummary: opts.actionSummary,
+        resourceId: opts.resourceId,
+        submitting: false,
+        error: null,
+        resolve,
+      };
+    });
+  }
+
+  async function submitStepUpCode(
+    code: string,
+    verifier: (totpCode: string) => Promise<string>,
+  ): Promise<void> {
+    const active = stepUpPrompt.value;
+    if (!active) return;
+
+    active.submitting = true;
+    active.error = null;
+    try {
+      const token = await verifier(code);
+      const resolver = active.resolve;
+      stepUpPrompt.value = null;
+      resolver(token);
+    } catch (err) {
+      active.submitting = false;
+      active.error =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Invalid or expired authenticator code.';
+    }
+  }
+
+  function cancelStepUp(): void {
+    const active = stepUpPrompt.value;
+    if (!active) return;
+    stepUpPrompt.value = null;
+    active.resolve(null);
+  }
+
+  return {
+    theme,
+    sidebarCollapsed,
+    mobileSidebarOpen,
+    commandPaletteOpen,
+    selectedClusterId,
+    selectedNamespace,
+    alertCount,
+    stepUpPrompt,
+    initTheme,
+    setTheme,
+    toggleTheme,
+    toggleSidebar,
+    openMobileSidebar,
+    closeMobileSidebar,
+    openCommandPalette,
+    closeCommandPalette,
+    requestStepUp,
+    submitStepUpCode,
+    cancelStepUp,
+  };
+});

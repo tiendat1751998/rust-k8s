@@ -1,0 +1,140 @@
+:root {
+  color-scheme: dark;
+
+  /* Surface ladder (Dark default) */
+  --bg-app: #0b0f17;
+  --bg-canvas: #0b0f17;
+  --bg-terminal: #0b0f17;
+  --bg-sidebar: #111827;
+  --bg-surface: #111827;
+  --color-surface-inset: #111827;
+  --bg-card: #161f30;
+  --bg-elevated: #222f46;
+  --bg-card-hover: #222f46;
+  --color-surface-active: #2a3952;
+  --bg-backdrop: rgba(11, 15, 23, 0.72);
+
+  /* Borders */
+  --color-border-subtle: rgba(255, 255, 255, 0.08);
+  --color-border-strong: #384b6e;
+
+  /* Brand & interactive */
+  --color-primary: #326ce5;
+  --color-primary-hover: #3b82f6;
+  --color-primary-contrast: #ffffff;
+  --color-primary-subtle: rgba(50, 108, 229, 0.16);
+
+  /* Typography colors */
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  /* Canonical semantic statuses ONLY (online, warning, offline) */
+  --color-status-online: #3fb950;
+  --color-status-online-bg: rgba(63, 185, 80, 0.12);
+  --color-status-warning: #f59e0b;
+  --color-status-warning-bg: rgba(245, 158, 11, 0.14);
+  --color-status-warning-border: rgba(245, 158, 11, 0.35);
+  --color-status-offline: #f85149;
+  --color-status-offline-bg: rgba(248, 81, 73, 0.14);
+  --color-status-offline-border: rgba(248, 81, 73, 0.35);
+
+  /* Runtime classification tokens */
+  --color-badge-k8s-fg: #58a6ff;
+  --color-badge-k8s-bg: rgba(88, 166, 255, 0.12);
+  --color-badge-k8s-border: rgba(88, 166, 255, 0.3);
+  --color-badge-agent-fg: #0284c7;
+  --color-badge-agent-text: #38bdf8;
+  --color-badge-agent-bg: rgba(2, 132, 199, 0.14);
+  --color-badge-agent-border: rgba(2, 132, 199, 0.35);
+  --color-badge-docker-fg: #60a5fa;
+  --color-badge-docker-bg: rgba(96, 165, 250, 0.12);
+  --color-badge-docker-border: rgba(96, 165, 250, 0.3);
+
+  /* Elevation shadows */
+  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.45);
+
+  /* Typography families & scale */
+  --font-sans: 'IBM Plex Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Segoe UI Mono', Consolas, Menlo, monospace;
+  --font-number: var(--font-mono);
+
+  --text-title-fluid: clamp(18px, 4.5vw, 24px);
+  --text-title-md: 20px;
+  --text-title-sm: 16px;
+  --text-body-md: 14px;
+  --text-body-sm: 13px;
+  --text-caption: 12px;
+  --text-desc-fluid: clamp(11.5px, 2.5vw, 13px);
+  --text-tag-fluid: clamp(9.5px, 2vw, 11px);
+
+  /* Geometry, layout & layering */
+  --sidebar-width: 240px;
+  --sidebar-collapsed-width: 64px;
+  --topbar-height: 56px;
+  --mobile-bar-height: 60px;
+
+  --rounded-sm: 4px;
+  --rounded-md: 6px;
+  --rounded-lg: 8px;
+
+  --z-sticky: 10;
+  --z-drawer: 40;
+  --z-modal: 100;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surface ladder (Light parity) */
+  --bg-app: #f8fafc;
+  --bg-canvas: #f8fafc;
+  --bg-terminal: #f8fafc;
+  --bg-sidebar: #f1f5f9;
+  --bg-surface: #f1f5f9;
+  --color-surface-inset: #f1f5f9;
+  --bg-card: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-card-hover: #f8fafc;
+  --color-surface-active: #e2e8f0;
+  --bg-backdrop: rgba(15, 23, 42, 0.45);
+
+  /* Borders */
+  --color-border-subtle: rgba(15, 23, 42, 0.12);
+  --color-border-strong: #cbd5e1;
+
+  /* Brand & interactive */
+  --color-primary: #1d4ed8;
+  --color-primary-hover: #2563eb;
+  --color-primary-contrast: #ffffff;
+  --color-primary-subtle: rgba(29, 78, 216, 0.1);
+
+  /* Typography colors */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+
+  /* Canonical semantic statuses ONLY (online, warning, offline) */
+  --color-status-online: #15803d;
+  --color-status-online-bg: rgba(21, 128, 61, 0.1);
+  --color-status-warning: #b45309;
+  --color-status-warning-bg: rgba(180, 83, 9, 0.1);
+  --color-status-warning-border: rgba(180, 83, 9, 0.3);
+  --color-status-offline: #b91c1c;
+  --color-status-offline-bg: rgba(185, 28, 28, 0.1);
+  --color-status-offline-border: rgba(185, 28, 28, 0.3);
+
+  /* Runtime classification tokens */
+  --color-badge-k8s-fg: #1d4ed8;
+  --color-badge-k8s-bg: rgba(29, 78, 216, 0.1);
+  --color-badge-k8s-border: rgba(29, 78, 216, 0.25);
+  --color-badge-agent-fg: #0284c7;
+  --color-badge-agent-text: #0369a1;
+  --color-badge-agent-bg: rgba(2, 132, 199, 0.1);
+  --color-badge-agent-border: rgba(2, 132, 199, 0.25);
+  --color-badge-docker-fg: #0369a1;
+  --color-badge-docker-bg: rgba(3, 105, 161, 0.1);
+  --color-badge-docker-border: rgba(3, 105, 161, 0.25);
+
+  --shadow-elevated: 0 12px 32px rgba(15, 23, 42, 0.14);
+}

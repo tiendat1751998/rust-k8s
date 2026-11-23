@@ -75,6 +75,7 @@ pub fn build_router_with(
         .route("/metrics", get(probes::metrics))
         .merge(apply_rest_timeout(rest_routes))
         .merge(stream_routes)
+        .fallback(crate::spa::spa_fallback)
         .with_state(state)
         .layer(Extension(metrics.clone()))
         .layer(cors);

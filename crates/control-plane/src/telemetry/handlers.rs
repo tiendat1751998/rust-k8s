@@ -204,19 +204,24 @@ pub async fn get_node_metrics(
         TelemetryTier::Rollup1m => {
             let step_secs = range.rollup_step_secs();
             let rows = sqlx::query(
-                "SELECT \
-                     date_bin(make_interval(secs => $5), bucket_at, TIMESTAMPTZ '2020-01-01T00:00:00Z') AS bucket_ts, \
-                     AVG(cpu_avg_pct)::real AS cpu_avg_pct, \
-                     MAX(cpu_max_pct)::real AS cpu_max_pct, \
-                     ROUND(AVG(mem_avg_bytes))::bigint AS mem_avg_bytes, \
-                     MAX(mem_max_bytes)::bigint AS mem_max_bytes, \
-                     MAX(disk_max_bytes)::bigint AS disk_max_bytes, \
-                     SUM(sample_count)::integer AS sample_count \
-                 FROM node_metrics_1m \
-                 WHERE workspace_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4 \
-                 GROUP BY 1 \
-                 ORDER BY 1 ASC \
-                 LIMIT $6",
+                "SELECT bucket_ts, cpu_avg_pct, cpu_max_pct, mem_avg_bytes, mem_max_bytes, \
+                        disk_max_bytes, sample_count \
+                 FROM ( \
+                     SELECT \
+                         date_bin(make_interval(secs => $5), bucket_at, TIMESTAMPTZ '2020-01-01T00:00:00Z') AS bucket_ts, \
+                         AVG(cpu_avg_pct)::real AS cpu_avg_pct, \
+                         MAX(cpu_max_pct)::real AS cpu_max_pct, \
+                         ROUND(AVG(mem_avg_bytes))::bigint AS mem_avg_bytes, \
+                         MAX(mem_max_bytes)::bigint AS mem_max_bytes, \
+                         MAX(disk_max_bytes)::bigint AS disk_max_bytes, \
+                         SUM(sample_count)::integer AS sample_count \
+                     FROM node_metrics_1m \
+                     WHERE workspace_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4 \
+                     GROUP BY 1 \
+                     ORDER BY 1 DESC \
+                     LIMIT $6 \
+                 ) sub \
+                 ORDER BY bucket_ts ASC",
             )
             .bind(ws.workspace_id.as_uuid())
             .bind(node_id.as_uuid())

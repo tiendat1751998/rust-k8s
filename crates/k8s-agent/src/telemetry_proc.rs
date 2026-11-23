@@ -37,7 +37,10 @@ struct NetCounters {
 
 /// Reusable-buffer `/proc/{stat,meminfo,net/dev,loadavg}` collector with zero per-tick allocations.
 pub struct ProcCollector {
-    proc_root: PathBuf,
+    stat_path: PathBuf,
+    meminfo_path: PathBuf,
+    netdev_path: PathBuf,
+    loadavg_path: PathBuf,
     disk_path: PathBuf,
     disk_reader: Option<DiskUsageReader>,
     stat_buf: String,
@@ -53,10 +56,13 @@ pub struct ProcCollector {
 }
 
 impl ProcCollector {
-    /// Creates a new collector allocating fixed `4 KiB` scratch buffers once at startup.
+    /// Creates a new collector allocating fixed `4 KiB` scratch buffers and precomputing `/proc` paths once.
     pub fn new(proc_root: PathBuf, disk_path: PathBuf) -> Self {
         Self {
-            proc_root,
+            stat_path: proc_root.join("stat"),
+            meminfo_path: proc_root.join("meminfo"),
+            netdev_path: proc_root.join("net").join("dev"),
+            loadavg_path: proc_root.join("loadavg"),
             disk_path,
             disk_reader: None,
             stat_buf: String::with_capacity(SCRATCH_BUF_CAPACITY),
@@ -105,26 +111,22 @@ impl ProcCollector {
         now_mono: Instant,
         dropped_logs_total: u64,
     ) -> anyhow::Result<NodeMetricsSample> {
+        read_into_buf(&self.stat_path, &mut self.stat_file, &mut self.stat_buf)
+            .context("reading /proc/stat")?;
         read_into_buf(
-            &self.proc_root.join("stat"),
-            &mut self.stat_file,
-            &mut self.stat_buf,
-        )
-        .context("reading /proc/stat")?;
-        read_into_buf(
-            &self.proc_root.join("meminfo"),
+            &self.meminfo_path,
             &mut self.meminfo_file,
             &mut self.meminfo_buf,
         )
         .context("reading /proc/meminfo")?;
         read_into_buf(
-            &self.proc_root.join("net").join("dev"),
+            &self.netdev_path,
             &mut self.netdev_file,
             &mut self.netdev_buf,
         )
         .context("reading /proc/net/dev")?;
         read_into_buf(
-            &self.proc_root.join("loadavg"),
+            &self.loadavg_path,
             &mut self.loadavg_file,
             &mut self.loadavg_buf,
         )

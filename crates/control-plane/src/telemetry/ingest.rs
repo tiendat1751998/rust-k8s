@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{MetricsBatch, NodeId, NodeMetricsSample, WorkspaceId};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -17,6 +17,8 @@ use crate::db::begin_workspace_tx;
 pub const INGEST_CHANNEL_CAPACITY: usize = 1024;
 pub const INGEST_BATCH_LIMIT: usize = 200;
 pub const INGEST_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const CLOCK_SKEW_MAX_PAST_MINUTES: i64 = 5;
+const CLOCK_SKEW_MAX_FUTURE_MINUTES: i64 = 1;
 const DB_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validated sample queued for bulk PostgreSQL `UNNEST` insertion into `node_metrics_raw`.
@@ -33,6 +35,7 @@ pub struct TelemetryIngestBuffer {
     tx: mpsc::Sender<QueuedMetricSample>,
     rx: Arc<Mutex<Option<mpsc::Receiver<QueuedMetricSample>>>>,
     dropped_samples_total: Arc<AtomicU64>,
+    rejected_samples_total: Arc<AtomicU64>,
     flushed_samples_total: Arc<AtomicU64>,
 }
 
@@ -43,7 +46,30 @@ impl TelemetryIngestBuffer {
             tx,
             rx: Arc::new(Mutex::new(Some(rx))),
             dropped_samples_total: Arc::new(AtomicU64::new(0)),
+            rejected_samples_total: Arc::new(AtomicU64::new(0)),
             flushed_samples_total: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn record_rejection(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        recorded_at: DateTime<Utc>,
+        checked_at: DateTime<Utc>,
+        reason: &'static str,
+    ) {
+        let rejected = self.rejected_samples_total.fetch_add(1, Ordering::Relaxed) + 1;
+        if rejected == 1 || rejected.is_multiple_of(100) {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                node_id = %node_id,
+                recorded_at = %recorded_at,
+                checked_at = %checked_at,
+                rejected_total = rejected,
+                reason,
+                "rejecting metric sample before UNNEST queue"
+            );
         }
     }
 
@@ -55,12 +81,27 @@ impl TelemetryIngestBuffer {
         batch: MetricsBatch,
     ) {
         let checked_at = Utc::now();
+        let min_recorded_at = checked_at - ChronoDuration::minutes(CLOCK_SKEW_MAX_PAST_MINUTES);
+        let max_recorded_at = checked_at + ChronoDuration::minutes(CLOCK_SKEW_MAX_FUTURE_MINUTES);
+
         for mut sample in batch.samples {
             if !sample.cpu_pct.is_finite() || !sample.load_1m.is_finite() {
-                tracing::warn!(
-                    workspace_id = %workspace_id,
-                    node_id = %node_id,
-                    "dropping metric sample with non-finite float value"
+                self.record_rejection(
+                    workspace_id,
+                    node_id,
+                    sample.recorded_at,
+                    checked_at,
+                    "non-finite float metric",
+                );
+                continue;
+            }
+            if sample.recorded_at < min_recorded_at || sample.recorded_at > max_recorded_at {
+                self.record_rejection(
+                    workspace_id,
+                    node_id,
+                    sample.recorded_at,
+                    checked_at,
+                    "clock skew outside [checked_at - 5m, checked_at + 1m]",
                 );
                 continue;
             }
@@ -105,6 +146,10 @@ impl TelemetryIngestBuffer {
 
     pub fn dropped_samples_total(&self) -> u64 {
         self.dropped_samples_total.load(Ordering::Relaxed)
+    }
+
+    pub fn rejected_samples_total(&self) -> u64 {
+        self.rejected_samples_total.load(Ordering::Relaxed)
     }
 
     pub fn flushed_samples_total(&self) -> u64 {
@@ -238,6 +283,21 @@ async fn flush_grouped_batch(pool: &PgPool, batch: &mut Vec<QueuedMetricSample>)
     total_written
 }
 
+fn take_chunk_from_rx(
+    rx: &mut mpsc::Receiver<QueuedMetricSample>,
+    batch: &mut Vec<QueuedMetricSample>,
+    limit: usize,
+) -> bool {
+    while batch.len() < limit {
+        match rx.try_recv() {
+            Ok(next) => batch.push(next),
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+            Err(mpsc::error::TryRecvError::Empty) => return false,
+        }
+    }
+    false
+}
+
 /// Spawns the `UNNEST` ingest background worker flushing at `200` samples or `1s` intervals.
 pub fn spawn_ingest_worker(
     pool: PgPool,
@@ -256,14 +316,18 @@ pub fn spawn_ingest_worker(
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
-                    while batch.len() < INGEST_BATCH_LIMIT {
-                        match rx.try_recv() {
-                            Ok(next) => batch.push(next),
-                            Err(_) => break,
+                    rx.close();
+                    loop {
+                        let disconnected = take_chunk_from_rx(&mut rx, &mut batch, INGEST_BATCH_LIMIT);
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let written = flush_grouped_batch(&pool, &mut batch).await;
+                        flushed_counter.fetch_add(written, Ordering::Relaxed);
+                        if disconnected {
+                            break;
                         }
                     }
-                    let written = flush_grouped_batch(&pool, &mut batch).await;
-                    flushed_counter.fetch_add(written, Ordering::Relaxed);
                     tracing::info!("telemetry UNNEST ingest worker shut down");
                     break;
                 }
@@ -277,12 +341,7 @@ pub fn spawn_ingest_worker(
                     match maybe {
                         Some(item) => {
                             batch.push(item);
-                            while batch.len() < INGEST_BATCH_LIMIT {
-                                match rx.try_recv() {
-                                    Ok(next) => batch.push(next),
-                                    Err(_) => break,
-                                }
-                            }
+                            let _ = take_chunk_from_rx(&mut rx, &mut batch, INGEST_BATCH_LIMIT);
                             if batch.len() >= INGEST_BATCH_LIMIT {
                                 let written = flush_grouped_batch(&pool, &mut batch).await;
                                 flushed_counter.fetch_add(written, Ordering::Relaxed);
@@ -340,6 +399,7 @@ mod tests {
                 samples: vec![sample_with_cpu(f32::NAN)],
             },
         );
+        assert_eq!(buf.rejected_samples_total(), 1);
         // Enqueue 1030 samples into 1024-slot bounded channel -> 6 dropped cleanly
         let mut s = sample_with_cpu(150.0);
         s.node_id = spoofed_node;
@@ -358,5 +418,72 @@ mod tests {
         let first = rx.try_recv().unwrap();
         assert_eq!(first.sample.node_id, real_node);
         assert_eq!(first.sample.cpu_pct, 100.0);
+    }
+
+    #[test]
+    fn skewed_recorded_at_rejected_without_dropping_valid_siblings() {
+        let buf = TelemetryIngestBuffer::new();
+        let ws = WorkspaceId::default_workspace();
+        let node = NodeId::new_v4();
+        let now = Utc::now();
+
+        let mut past_2019 = sample_with_cpu(11.0);
+        past_2019.recorded_at = now - ChronoDuration::days(365 * 5);
+        let mut future_2030 = sample_with_cpu(22.0);
+        future_2030.recorded_at = now + ChronoDuration::minutes(5);
+        let mut ok_recent = sample_with_cpu(33.0);
+        ok_recent.recorded_at = now - ChronoDuration::seconds(30);
+        let ok_now = sample_with_cpu(44.0);
+
+        buf.try_enqueue_batch(
+            ws,
+            node,
+            MetricsBatch {
+                samples: vec![past_2019, ok_recent, future_2030, ok_now],
+            },
+        );
+
+        assert_eq!(buf.rejected_samples_total(), 2);
+        assert_eq!(buf.dropped_samples_total(), 0);
+        let mut rx = buf.take_receiver().unwrap();
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(first.sample.cpu_pct, 33.0);
+        assert_eq!(second.sample.cpu_pct, 44.0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn shutdown_chunk_drain_empties_channel_in_chunks_of_at_most_200() {
+        let buf = TelemetryIngestBuffer::new();
+        let ws = WorkspaceId::default_workspace();
+        let node = NodeId::new_v4();
+        for _ in 0..450 {
+            buf.try_enqueue_batch(
+                ws,
+                node,
+                MetricsBatch {
+                    samples: vec![sample_with_cpu(50.0)],
+                },
+            );
+        }
+        let mut rx = buf.take_receiver().unwrap();
+        rx.close();
+
+        let mut chunk_sizes = Vec::new();
+        let mut batch = Vec::with_capacity(INGEST_BATCH_LIMIT);
+        loop {
+            let disconnected = take_chunk_from_rx(&mut rx, &mut batch, INGEST_BATCH_LIMIT);
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= INGEST_BATCH_LIMIT);
+            chunk_sizes.push(batch.len());
+            batch.clear();
+            if disconnected {
+                break;
+            }
+        }
+        assert_eq!(chunk_sizes, vec![200, 200, 50]);
     }
 }

@@ -11,6 +11,9 @@ use crate::error::AppError;
 pub const FRESH_METRIC_WINDOW_SECS: i64 = 300;
 pub const MAX_SERIES_POINTS: i64 = 1440;
 const RAW_TIER_MAX_SECS: i64 = 6 * 3600;
+const MAX_QUERY_WINDOW_SECS: i64 = 90 * 86_400;
+const MAX_WINDOW_1M_ROWS: i64 = 45_000;
+const TOTALS_LOOKBACK_DAYS: i64 = 7;
 
 /// Storage tier selected strictly by requested query window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,10 +269,10 @@ pub async fn query_node_window_at(
     now: DateTime<Utc>,
     window_secs: i64,
 ) -> Result<Vec<NodeWindowSample>, AppError> {
-    if window_secs <= 0 {
+    if window_secs <= 0 || window_secs > MAX_QUERY_WINDOW_SECS {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            "window_secs must be positive",
+            "window_secs must be between 1 and 7776000 (90 days)",
         ));
     }
 
@@ -280,14 +283,21 @@ pub async fn query_node_window_at(
         let rows = sqlx::query(
             "SELECT recorded_at, cpu_pct, mem_used_bytes, mem_total_bytes, \
                     disk_used_bytes, disk_total_bytes, load_1m \
-             FROM node_metrics_raw \
-             WHERE workspace_id = $1 AND node_id = $2 AND recorded_at >= $3 AND recorded_at <= $4 \
+             FROM ( \
+                 SELECT recorded_at, cpu_pct, mem_used_bytes, mem_total_bytes, \
+                        disk_used_bytes, disk_total_bytes, load_1m \
+                 FROM node_metrics_raw \
+                 WHERE workspace_id = $1 AND node_id = $2 AND recorded_at >= $3 AND recorded_at <= $4 \
+                 ORDER BY recorded_at DESC \
+                 LIMIT $5 \
+             ) sub \
              ORDER BY recorded_at ASC",
         )
         .bind(workspace_id.as_uuid())
         .bind(node_id.as_uuid())
         .bind(start)
         .bind(now)
+        .bind(MAX_WINDOW_1M_ROWS)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -306,15 +316,21 @@ pub async fn query_node_window_at(
         }
         out
     } else {
+        let totals_cutoff = now - ChronoDuration::days(TOTALS_LOOKBACK_DAYS);
         let totals = sqlx::query(
             "SELECT mem_total_bytes, disk_total_bytes \
              FROM node_metrics_raw \
-             WHERE workspace_id = $1 AND node_id = $2 \
+             WHERE workspace_id = $1 \
+               AND node_id = $2 \
+               AND recorded_at >= $3 \
+               AND recorded_at <= $4 \
              ORDER BY recorded_at DESC \
              LIMIT 1",
         )
         .bind(workspace_id.as_uuid())
         .bind(node_id.as_uuid())
+        .bind(totals_cutoff)
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
 
@@ -328,14 +344,20 @@ pub async fn query_node_window_at(
 
         let rows = sqlx::query(
             "SELECT bucket_at, cpu_avg_pct, mem_avg_bytes, disk_max_bytes \
-             FROM node_metrics_1m \
-             WHERE workspace_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4 \
+             FROM ( \
+                 SELECT bucket_at, cpu_avg_pct, mem_avg_bytes, disk_max_bytes \
+                 FROM node_metrics_1m \
+                 WHERE workspace_id = $1 AND node_id = $2 AND bucket_at >= $3 AND bucket_at <= $4 \
+                 ORDER BY bucket_at DESC \
+                 LIMIT $5 \
+             ) sub \
              ORDER BY bucket_at ASC",
         )
         .bind(workspace_id.as_uuid())
         .bind(node_id.as_uuid())
         .bind(start)
         .bind(now)
+        .bind(MAX_WINDOW_1M_ROWS)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -354,4 +376,29 @@ pub async fn query_node_window_at(
 
     tx.commit().await?;
     Ok(samples)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn query_node_window_at_rejects_zero_and_over_90_day_windows() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+            .unwrap();
+        let ws = WorkspaceId::default_workspace();
+        let node = NodeId::new_v4();
+        let now = Utc::now();
+
+        for bad in [0, -60, MAX_QUERY_WINDOW_SECS + 1] {
+            let err = query_node_window_at(&pool, ws, node, now, bad)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+        }
+    }
 }

@@ -23,8 +23,8 @@ pub use queries::{
     query_node_window_at,
 };
 pub use rollup::{
-    DEFAULT_ROLLUP_INTERVAL, rollup_and_maintain_once, rollup_workspace_window,
-    spawn_rollup_worker, truncate_to_minute,
+    DEFAULT_ROLLUP_INTERVAL, PARTITION_MAINTENANCE_INTERVAL, rollup_and_maintain_once,
+    rollup_cycle_once, rollup_workspace_window, spawn_rollup_worker, truncate_to_minute,
 };
 
 /// Timeout-protected Group 5 REST routes for `/api/v1/metrics/*`.

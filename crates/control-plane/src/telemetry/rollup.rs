@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::db::{begin_workspace_tx, ensure_upcoming_partitions, prune_expired_partitions};
 
 pub const DEFAULT_ROLLUP_INTERVAL: Duration = Duration::from_secs(60);
-const ROLLUP_LOOKBACK_MINUTES: i64 = 120;
+pub const PARTITION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
+const ROLLUP_INITIAL_LOOKBACK_MINUTES: i64 = 120;
+const ROLLUP_STEADY_LOOKBACK_MINUTES: i64 = 5;
 const ROLLUP_CYCLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Truncates a UTC timestamp down to its enclosing minute boundary.
@@ -20,6 +22,22 @@ pub fn truncate_to_minute(ts: DateTime<Utc>) -> DateTime<Utc> {
     ts.with_second(0)
         .and_then(|t| t.with_nanosecond(0))
         .unwrap_or(ts)
+}
+
+fn lookback_minutes_for_cycle(is_first_cycle: bool) -> i64 {
+    if is_first_cycle {
+        ROLLUP_INITIAL_LOOKBACK_MINUTES
+    } else {
+        ROLLUP_STEADY_LOOKBACK_MINUTES
+    }
+}
+
+fn should_run_partition_maintenance(
+    last_run: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    interval: Duration,
+) -> bool {
+    last_run.is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
 }
 
 /// Idempotently aggregates `[start, end)` `node_metrics_raw` into `node_metrics_1m` for `workspace_id`.
@@ -35,6 +53,16 @@ pub async fn rollup_workspace_window(
     }
 
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    let node_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE workspace_id = $1 ORDER BY id")
+            .bind(workspace_id.as_uuid())
+            .fetch_all(&mut *tx)
+            .await?;
+    if node_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+
     let res = sqlx::query(
         "INSERT INTO node_metrics_1m ( \
              workspace_id, node_id, bucket_at, cpu_avg_pct, cpu_max_pct, \
@@ -54,6 +82,7 @@ pub async fn rollup_workspace_window(
          WHERE workspace_id = $1 \
            AND recorded_at >= $2 \
            AND recorded_at < $3 \
+           AND node_id = ANY($4::uuid[]) \
          GROUP BY workspace_id, node_id, date_trunc('minute', recorded_at) \
          ON CONFLICT (workspace_id, node_id, bucket_at) DO UPDATE SET \
              cpu_avg_pct    = EXCLUDED.cpu_avg_pct, \
@@ -61,11 +90,27 @@ pub async fn rollup_workspace_window(
              mem_avg_bytes  = EXCLUDED.mem_avg_bytes, \
              mem_max_bytes  = EXCLUDED.mem_max_bytes, \
              disk_max_bytes = EXCLUDED.disk_max_bytes, \
-             sample_count   = EXCLUDED.sample_count",
+             sample_count   = EXCLUDED.sample_count \
+         WHERE ( \
+             node_metrics_1m.cpu_avg_pct, \
+             node_metrics_1m.cpu_max_pct, \
+             node_metrics_1m.mem_avg_bytes, \
+             node_metrics_1m.mem_max_bytes, \
+             node_metrics_1m.disk_max_bytes, \
+             node_metrics_1m.sample_count \
+         ) IS DISTINCT FROM ( \
+             EXCLUDED.cpu_avg_pct, \
+             EXCLUDED.cpu_max_pct, \
+             EXCLUDED.mem_avg_bytes, \
+             EXCLUDED.mem_max_bytes, \
+             EXCLUDED.disk_max_bytes, \
+             EXCLUDED.sample_count \
+         )",
     )
     .bind(workspace_id.as_uuid())
     .bind(start)
     .bind(end)
+    .bind(&node_ids)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -73,15 +118,36 @@ pub async fn rollup_workspace_window(
     Ok(res.rows_affected())
 }
 
-/// Runs one complete rollup pass across all workspaces plus partition pre-create / `DROP TABLE` pruning.
-#[tracing::instrument(skip(app_pool, migrator_pool), fields(now = %now))]
-pub async fn rollup_and_maintain_once(
+async fn maintain_partitions_isolated(migrator_pool: &PgPool, now: DateTime<Utc>) {
+    if let Err(err) = ensure_upcoming_partitions(migrator_pool, now).await {
+        tracing::warn!(error = %err, "failed ensuring upcoming PostgreSQL partitions");
+    }
+    match prune_expired_partitions(migrator_pool, now).await {
+        Ok(dropped) if dropped > 0 => {
+            tracing::info!(dropped, "pruned expired PostgreSQL partitions");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed pruning expired PostgreSQL partitions");
+        }
+    }
+}
+
+/// Runs partition maintenance (when enabled, strictly BEFORE and isolated from rollup) plus workspace rollups.
+#[tracing::instrument(skip(app_pool, migrator_pool), fields(now = %now, lookback_minutes, run_partition_maintenance))]
+pub async fn rollup_cycle_once(
     app_pool: &PgPool,
     migrator_pool: Option<&PgPool>,
     now: DateTime<Utc>,
+    lookback_minutes: i64,
+    run_partition_maintenance: bool,
 ) -> Result<u64, sqlx::Error> {
+    if run_partition_maintenance && let Some(mig_pool) = migrator_pool {
+        maintain_partitions_isolated(mig_pool, now).await;
+    }
+
     let end = truncate_to_minute(now);
-    let start = end - ChronoDuration::minutes(ROLLUP_LOOKBACK_MINUTES);
+    let start = end - ChronoDuration::minutes(lookback_minutes.max(1));
 
     let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
         .fetch_all(app_pool)
@@ -90,22 +156,39 @@ pub async fn rollup_and_maintain_once(
     let mut total_rows = 0_u64;
     for ws_uuid in ws_ids {
         let ws = WorkspaceId::from_uuid(ws_uuid);
-        let rows = rollup_workspace_window(app_pool, ws, start, end).await?;
-        total_rows = total_rows.saturating_add(rows);
-    }
-
-    if let Some(mig_pool) = migrator_pool {
-        ensure_upcoming_partitions(mig_pool, now).await?;
-        let dropped = prune_expired_partitions(mig_pool, now).await?;
-        if dropped > 0 {
-            tracing::info!(dropped, "pruned expired PostgreSQL partitions");
+        match rollup_workspace_window(app_pool, ws, start, end).await {
+            Ok(rows) => total_rows = total_rows.saturating_add(rows),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws,
+                    error = %err,
+                    "workspace telemetry 1m rollup failed; continuing remaining workspaces"
+                );
+            }
         }
     }
 
     Ok(total_rows)
 }
 
-/// Spawns the `60s` rollup & partition retention background worker bound to `CancellationToken`.
+/// Runs one complete startup-lookback rollup pass plus partition pre-create / `DROP TABLE` pruning.
+#[tracing::instrument(skip(app_pool, migrator_pool), fields(now = %now))]
+pub async fn rollup_and_maintain_once(
+    app_pool: &PgPool,
+    migrator_pool: Option<&PgPool>,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    rollup_cycle_once(
+        app_pool,
+        migrator_pool,
+        now,
+        ROLLUP_INITIAL_LOOKBACK_MINUTES,
+        true,
+    )
+    .await
+}
+
+/// Spawns the `60s` rollup & hourly partition retention background worker bound to `CancellationToken`.
 pub fn spawn_rollup_worker(
     app_pool: PgPool,
     migrator_pool: Option<PgPool>,
@@ -115,6 +198,8 @@ pub fn spawn_rollup_worker(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval_duration);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut first_cycle = true;
+        let mut last_partition_maint: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -124,10 +209,23 @@ pub fn spawn_rollup_worker(
                     break;
                 }
                 _ = tick.tick() => {
-                    let fut = rollup_and_maintain_once(
+                    let cycle_started = tokio::time::Instant::now();
+                    let run_maint = migrator_pool.is_some()
+                        && should_run_partition_maintenance(
+                            last_partition_maint,
+                            cycle_started,
+                            PARTITION_MAINTENANCE_INTERVAL,
+                        );
+                    if run_maint {
+                        last_partition_maint = Some(cycle_started);
+                    }
+                    let lookback = lookback_minutes_for_cycle(first_cycle);
+                    let fut = rollup_cycle_once(
                         &app_pool,
                         migrator_pool.as_ref(),
                         Utc::now(),
+                        lookback,
+                        run_maint,
                     );
                     tokio::select! {
                         biased;
@@ -137,7 +235,9 @@ pub fn spawn_rollup_worker(
                         }
                         res = tokio::time::timeout(ROLLUP_CYCLE_TIMEOUT, fut) => {
                             match res {
-                                Ok(Ok(_)) => {}
+                                Ok(Ok(_)) => {
+                                    first_cycle = false;
+                                }
                                 Ok(Err(err)) => {
                                     tracing::warn!(error = %err, "telemetry 1m rollup cycle failed");
                                 }
@@ -151,4 +251,38 @@ pub fn spawn_rollup_worker(
             }
         }
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookback_uses_120m_catchup_then_5m_and_throttles_partition_maintenance() {
+        assert_eq!(lookback_minutes_for_cycle(true), 120);
+        assert_eq!(lookback_minutes_for_cycle(false), 5);
+
+        let t0 = tokio::time::Instant::now();
+        assert!(should_run_partition_maintenance(
+            None,
+            t0,
+            PARTITION_MAINTENANCE_INTERVAL
+        ));
+        assert!(!should_run_partition_maintenance(
+            Some(t0),
+            t0 + Duration::from_secs(60),
+            PARTITION_MAINTENANCE_INTERVAL
+        ));
+        assert!(!should_run_partition_maintenance(
+            Some(t0),
+            t0 + Duration::from_secs(3599),
+            PARTITION_MAINTENANCE_INTERVAL
+        ));
+        assert!(should_run_partition_maintenance(
+            Some(t0),
+            t0 + Duration::from_secs(3600),
+            PARTITION_MAINTENANCE_INTERVAL
+        ));
+    }
 }

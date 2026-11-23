@@ -26,6 +26,7 @@ use control_plane::auth::{
 };
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
+use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
     AppState, EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub,
     build_router, build_router_with,
@@ -72,6 +73,7 @@ fn make_lazy_state() -> AppState {
         tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     }
 }

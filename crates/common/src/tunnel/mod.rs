@@ -259,4 +259,37 @@ impl TunnelFrame {
             .map(Some)
             .map_err(|err| DomainError::InvalidFrame(err.to_string()))
     }
+
+    /// Encodes a [`MetricsBatch`] payload into a `MetricsBatch` tunnel frame within `MAX_TUNNEL_FRAME_BYTES`.
+    pub fn encode_metrics_batch(batch: &MetricsBatch) -> Result<Self, DomainError> {
+        if batch.samples.len() > 1024 {
+            return Err(bad_frame("metrics batch exceeds 1024 samples"));
+        }
+        let payload =
+            serde_json::to_vec(batch).map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        let _len = frame_len_u32(payload.len())?;
+        Ok(Self {
+            version: TUNNEL_PROTOCOL_VERSION,
+            stream_id: 0,
+            kind: FrameKind::MetricsBatch,
+            payload,
+        })
+    }
+
+    /// Decodes a [`MetricsBatch`] from a `MetricsBatch` frame after enforcing version, kind, and size bounds.
+    pub fn decode_metrics_batch(&self) -> Result<MetricsBatch, DomainError> {
+        if self.version != TUNNEL_PROTOCOL_VERSION {
+            return Err(bad_frame(&format!("unsupported version {}", self.version)));
+        }
+        if self.kind != FrameKind::MetricsBatch {
+            return Err(bad_frame("expected MetricsBatch frame kind"));
+        }
+        let _len = frame_len_u32(self.payload.len())?;
+        let batch: MetricsBatch = serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        if batch.samples.len() > 1024 {
+            return Err(bad_frame("metrics batch exceeds 1024 samples"));
+        }
+        Ok(batch)
+    }
 }

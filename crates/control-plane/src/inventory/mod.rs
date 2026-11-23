@@ -2,6 +2,7 @@
 
 pub mod hosts;
 pub mod node_state;
+pub mod pty_proxy;
 pub mod tokens;
 pub mod tunnel_hub;
 pub mod tunnel_session;
@@ -119,12 +120,14 @@ pub fn rest_router() -> Router<AppState> {
         )
 }
 
-/// Timeout-exempt long-lived WebSocket route for outbound `k8s-agent` tunnels.
+/// Timeout-exempt long-lived WebSocket routes for outbound `k8s-agent` tunnels and triple-gated Host PTY.
 pub fn stream_router() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/agents/tunnel",
-        get(tunnel_session::agent_tunnel_ws),
-    )
+    Router::new()
+        .route(
+            "/api/v1/agents/tunnel",
+            get(tunnel_session::agent_tunnel_ws),
+        )
+        .route("/api/v1/hosts/{id}/pty", get(pty_proxy::host_pty_ws))
 }
 
 #[cfg(test)]

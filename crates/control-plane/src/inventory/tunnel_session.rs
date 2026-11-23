@@ -285,6 +285,8 @@ async fn handle_agent_binary_frame(
                 if let Some(ref info) = hb {
                     t.dropped_logs_total = info.dropped_logs_total;
                     t.host_shell_enabled = info.host_shell_enabled;
+                    t.docker_available = info.docker_available;
+                    t.swarm_active = info.swarm_active;
                     t.agent_version = Some(info.agent_version.clone());
                     t.os_arch = Some(info.os_arch.clone());
                 }

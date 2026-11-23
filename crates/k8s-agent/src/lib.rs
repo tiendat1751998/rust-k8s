@@ -4,10 +4,13 @@
 
 pub mod config;
 pub mod dispatcher;
+pub mod docker_ops;
 pub mod health;
+pub mod host_ops;
 pub mod logs_coalesce;
 pub mod logs_query;
 pub mod logs_ring;
 pub mod logs_watcher;
+pub mod pty_session;
 pub mod telemetry_proc;
 pub mod tunnel_client;

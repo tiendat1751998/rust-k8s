@@ -73,6 +73,8 @@ pub struct ConnectedAgentDto {
     pub rtt_ms: Option<u32>,
     pub dropped_logs_total: u64,
     pub host_shell_enabled: bool,
+    pub docker_available: Option<bool>,
+    pub swarm_active: Option<bool>,
     pub agent_version: Option<String>,
     pub os_arch: Option<String>,
     pub connected_at: DateTime<Utc>,
@@ -85,6 +87,9 @@ pub struct LiveNodeTelemetry {
     pub connected: bool,
     pub rtt_ms: Option<u32>,
     pub dropped_logs_total: u64,
+    pub host_shell_enabled: bool,
+    pub docker_available: Option<bool>,
+    pub swarm_active: Option<bool>,
 }
 
 /// In-memory node record used by PG-less integration tests to verify auth and `last_heartbeat_at` invariants.

@@ -1,4 +1,6 @@
-//! Edge agent command dispatch (`InspectHost`, `QueryLogs`, `QueryLogHistogram`, `StreamLogs`) and backoff math.
+//! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs) and backoff math.
+
+mod stream_registry;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -6,19 +8,23 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, HostInspectInfo, InStreamRedactor, LogBatchItem,
-    LogLevel, TunnelFrame,
+    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, TunnelFrame,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub use stream_registry::StreamRegistry;
+
 use crate::config::AgentConfig;
+use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
+use crate::host_ops;
 use crate::logs_coalesce::LogStreamHub;
 use crate::logs_query::execute_query_logs;
 use crate::logs_ring::LogRingSlab;
 use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
+use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyCommandSpec, PtyOpenOpts};
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -52,17 +58,28 @@ pub trait CommandHandler: Send + Sync {
         outbound: mpsc::Sender<TunnelFrame>,
     ) -> impl Future<Output = AgentResponse> + Send;
 
+    fn handle_command_with_context(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+        _streams: &StreamRegistry,
+    ) -> impl Future<Output = AgentResponse> + Send {
+        self.handle_command(stream_id, cmd, outbound)
+    }
+
     /// Invoked when `control-plane` sends `FrameKind::StreamClose` for an active stream.
     fn on_stream_close(&self, _stream_id: u64) {}
 }
 
-/// Phase 1 `AgentCommand` router handling host inspection, `4 MiB` log ring, `8 KB` scans, and log streaming.
+/// Phase 1 `AgentCommand` router handling bare-metal host ops, Docker/Swarm, gated PTY, and logs.
 pub struct AgentDispatcher {
     pub hostname: String,
     pub host_shell_enabled: bool,
-    pub docker_available: bool,
-    pub swarm_active: bool,
+    pub docker: DockerOps,
     pub started_at: Instant,
+    pub pty_command_override: Option<PtyCommandSpec>,
+    pub pty_max_duration: Duration,
     telemetry: Arc<AgentTelemetryState>,
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
@@ -71,6 +88,10 @@ pub struct AgentDispatcher {
 
 impl AgentDispatcher {
     pub fn from_config(config: &AgentConfig) -> Self {
+        Self::from_config_with_docker(config, DockerOps::unavailable())
+    }
+
+    pub fn from_config_with_docker(config: &AgentConfig, docker: DockerOps) -> Self {
         let telemetry = Arc::new(AgentTelemetryState::new());
         let slab = LogRingSlab::new(&config.hostname)
             .ok()
@@ -78,9 +99,10 @@ impl AgentDispatcher {
         Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
-            docker_available: false,
-            swarm_active: false,
+            docker,
             started_at: Instant::now(),
+            pty_command_override: None,
+            pty_max_duration: DEFAULT_PTY_MAX_DURATION,
             stream_hub: LogStreamHub::new(telemetry.clone()),
             telemetry,
             slab,
@@ -93,13 +115,23 @@ impl AgentDispatcher {
         telemetry: Arc<AgentTelemetryState>,
         log_sources: Vec<LogSourceSpec>,
     ) -> anyhow::Result<Self> {
+        Self::try_from_config_with_docker(config, telemetry, log_sources, DockerOps::unavailable())
+    }
+
+    pub fn try_from_config_with_docker(
+        config: &AgentConfig,
+        telemetry: Arc<AgentTelemetryState>,
+        log_sources: Vec<LogSourceSpec>,
+        docker: DockerOps,
+    ) -> anyhow::Result<Self> {
         let slab = Arc::new(Mutex::new(LogRingSlab::new(&config.hostname)?));
         Ok(Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
-            docker_available: false,
-            swarm_active: false,
+            docker,
             started_at: Instant::now(),
+            pty_command_override: None,
+            pty_max_duration: DEFAULT_PTY_MAX_DURATION,
             stream_hub: LogStreamHub::new(telemetry.clone()),
             telemetry,
             slab: Some(slab),
@@ -168,24 +200,92 @@ impl CommandHandler for AgentDispatcher {
         cmd: AgentCommand,
         outbound: mpsc::Sender<TunnelFrame>,
     ) -> AgentResponse {
+        let standalone = StreamRegistry::standalone();
+        self.handle_command_with_context(stream_id, cmd, outbound, &standalone)
+            .await
+    }
+
+    async fn handle_command_with_context(
+        &self,
+        stream_id: u64,
+        cmd: AgentCommand,
+        outbound: mpsc::Sender<TunnelFrame>,
+        streams: &StreamRegistry,
+    ) -> AgentResponse {
         if let Err(err) = cmd.validate() {
             return AgentResponse::Error {
                 code: ErrorCode::InvalidInput,
                 message: err.to_string(),
             };
         }
+        let (docker_available, swarm_active) = self.docker.status();
         match cmd {
-            AgentCommand::InspectHost {} => AgentResponse::HostInspect(HostInspectInfo {
-                hostname: self.hostname.clone(),
-                os_name: std::env::consts::OS.to_owned(),
-                os_arch: std::env::consts::ARCH.to_owned(),
-                kernel_version: String::new(),
-                uptime_secs: self.started_at.elapsed().as_secs(),
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                docker_available: self.docker_available,
-                swarm_active: self.swarm_active,
-                host_shell_enabled: self.host_shell_enabled,
-            }),
+            AgentCommand::InspectHost {} => {
+                host_ops::inspect_host(
+                    self.hostname.clone(),
+                    self.started_at,
+                    docker_available,
+                    swarm_active,
+                    self.host_shell_enabled,
+                )
+                .await
+            }
+            AgentCommand::ReadJournal { unit, lines } => host_ops::read_journal(&unit, lines).await,
+            AgentCommand::SystemdOp { unit, action } => host_ops::systemd_op(&unit, action).await,
+            AgentCommand::ListHostDisks {} => host_ops::list_host_disks().await,
+            AgentCommand::ListHostProcesses { limit } => host_ops::list_host_processes(limit).await,
+            AgentCommand::OpenHostPty { cols, rows } => {
+                pty_session::open_host_pty(
+                    stream_id,
+                    PtyOpenOpts {
+                        host_shell_enabled: self.host_shell_enabled,
+                        cols,
+                        rows,
+                        max_duration: self.pty_max_duration,
+                        cmd_override: self.pty_command_override.as_ref(),
+                    },
+                    outbound,
+                    streams,
+                )
+                .await
+            }
+            AgentCommand::ListContainers { all } => self.docker.list_containers(all).await,
+            AgentCommand::InspectContainer { container_id } => {
+                self.docker.inspect_container(&container_id).await
+            }
+            AgentCommand::RestartContainer { container_id } => {
+                self.docker.restart_container(&container_id).await
+            }
+            AgentCommand::ListSwarmServices {} => self.docker.list_swarm_services().await,
+            AgentCommand::InspectSwarmService { service_id } => {
+                self.docker.inspect_swarm_service(&service_id).await
+            }
+            AgentCommand::ScaleSwarmService {
+                service_id,
+                replicas,
+            } => self.docker.scale_swarm_service(&service_id, replicas).await,
+            AgentCommand::ListSwarmNodes {} => self.docker.list_swarm_nodes().await,
+            AgentCommand::DrainNode { target_node } => self.docker.drain_node(&target_node).await,
+            AgentCommand::ExecContainer {
+                container_id,
+                cmd: exec_cmd,
+                cols,
+                rows,
+            } => {
+                self.docker
+                    .exec_container(
+                        stream_id,
+                        ExecContainerOpts {
+                            container_id: &container_id,
+                            cmd: exec_cmd,
+                            cols,
+                            rows,
+                        },
+                        outbound,
+                        streams,
+                    )
+                    .await
+            }
             AgentCommand::QueryLogs {
                 source,
                 query,
@@ -284,6 +384,7 @@ pub fn next_backoff_duration(attempt: u32, jitter_unit: f64) -> Duration {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use common::{BackupDestKind, BackupDriver, BackupRunId, PolicyId, SecretRefName};
 
     #[test]
     fn backoff_scales_exponentially_with_30s_cap_and_jitter() {
@@ -324,11 +425,31 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
+        let logs = dispatcher
+            .handle_command(
+                0,
+                AgentCommand::QueryLogs {
+                    source: None,
+                    query: None,
+                    limit: 10,
+                },
+                tx.clone(),
+            )
+            .await;
+        assert!(matches!(logs, AgentResponse::LogQueryResult { .. }));
+
         let unsupported = dispatcher
             .handle_command(
                 0,
-                AgentCommand::DrainNode {
-                    target_node: "n1".into(),
+                AgentCommand::RunBackup {
+                    run_id: BackupRunId::new_v4(),
+                    policy_id: PolicyId::new_v4(),
+                    driver: BackupDriver::Postgres,
+                    target_path_or_db: "db".into(),
+                    secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
+                    x25519_public_key: "pub".into(),
+                    dest_kind: BackupDestKind::LocalNfs,
+                    dest_uri: "/backups".into(),
                 },
                 tx,
             )

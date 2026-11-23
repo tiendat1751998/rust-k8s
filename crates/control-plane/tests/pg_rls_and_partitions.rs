@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
+mod pg_test_helpers;
 
 use chrono::{Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
 use common::{NodeId, UserId, WorkspaceId};
@@ -9,196 +8,13 @@ use control_plane::db::{
     AuditEventInsert, begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions,
     prune_expired_partitions, record_audit_event, run_migrations,
 };
+use pg_test_helpers::{
+    live_db_urls, monthly_part_name, raw_part_name, regclass_exists, run_with_lifo_cleanup,
+    seed_tenant_rows, setup_ws_and_user, teardown_lifo,
+};
 use serde_json::json;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use uuid::Uuid;
-
-fn live_db_urls() -> Option<(String, String)> {
-    let m = std::env::var("MIGRATOR_DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let a = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (m, a) {
-        (Some(migrator), Some(app)) => Some((migrator, app)),
-        (None, None) => {
-            eprintln!(
-                "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
-            );
-            None
-        }
-        _ => panic!("both MIGRATOR_DATABASE_URL and DATABASE_URL must be set together"),
-    }
-}
-
-async fn run_with_lifo_cleanup<F, Fut, C, CFut>(test_fn: F, cleanup_fn: C)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-    C: FnOnce() -> CFut,
-    CFut: Future<Output = ()>,
-{
-    let result = test_fn().await;
-    cleanup_fn().await;
-    if let Err(err) = result {
-        panic!("{err}");
-    }
-}
-
-fn raw_part_name(d: NaiveDate) -> String {
-    format!(
-        "node_metrics_raw_{:04}_{:02}_{:02}",
-        d.year(),
-        d.month(),
-        d.day()
-    )
-}
-
-fn monthly_part_name(prefix: &str, d: NaiveDate) -> String {
-    format!("{prefix}_{:04}_{:02}", d.year(), d.month())
-}
-
-async fn setup_ws_and_user(
-    pool: &PgPool,
-    ws: WorkspaceId,
-    slug: &str,
-    user: Option<(UserId, &str)>,
-) -> Result<(), String> {
-    sqlx::query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, $3)")
-        .bind(ws.as_uuid())
-        .bind(slug)
-        .bind(format!("Test {slug}"))
-        .execute(pool)
-        .await
-        .map_err(|e| format!("insert workspace {slug}: {e}"))?;
-
-    if let Some((uid, email)) = user {
-        sqlx::query("INSERT INTO users (id, email, display_name, password_hash) VALUES ($1, $2, 'Test', $3)")
-            .bind(uid.as_uuid())
-            .bind(email)
-            .bind("$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-            .execute(pool)
-            .await
-            .map_err(|e| format!("insert user {email}: {e}"))?;
-
-        sqlx::query(
-            "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'admin')",
-        )
-        .bind(ws.as_uuid())
-        .bind(uid.as_uuid())
-        .execute(pool)
-        .await
-        .map_err(|e| format!("insert member: {e}"))?;
-    }
-    Ok(())
-}
-
-async fn regclass_exists(pool: &PgPool, name: &str) -> Result<bool, String> {
-    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(name)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| format!("to_regclass {name}: {e}"))
-}
-
-async fn seed_tenant_rows(
-    app_pool: &PgPool,
-    ws: WorkspaceId,
-    uid: UserId,
-    nid: NodeId,
-    suffix: Uuid,
-    tag: &str,
-) -> Result<(Uuid, Uuid), String> {
-    let (inc_id, bp_id) = (Uuid::new_v4(), Uuid::new_v4());
-    let mut tx = begin_workspace_tx(app_pool, ws)
-        .await
-        .map_err(|e| format!("begin tx: {e}"))?;
-
-    sqlx::query("INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, agent_token_hash) VALUES ($1, $2, $3, 'bare_metal', $4)")
-        .bind(nid.as_uuid())
-        .bind(ws.as_uuid())
-        .bind(format!("host-{tag}-{suffix}"))
-        .bind(format!("tok-{tag}-{suffix}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("insert node {tag}: {e}"))?;
-
-    sqlx::query("INSERT INTO incidents (id, workspace_id, node_id, fingerprint, severity, title, summary) VALUES ($1, $2, $3, $4, 'warning', $5, $6)")
-        .bind(inc_id)
-        .bind(ws.as_uuid())
-        .bind(nid.as_uuid())
-        .bind(format!("fp-{tag}-{suffix}"))
-        .bind(format!("Title {tag}"))
-        .bind(format!("Summary {tag}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("insert incident {tag}: {e}"))?;
-
-    sqlx::query("INSERT INTO backup_policies (id, workspace_id, node_id, name, driver, target_path_or_db, secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, next_run_at) VALUES ($1, $2, $3, $4, 'postgres', 'app_db', 'env:PG_BACKUP_DSN', 'x25519-pub', 's3_worm', 's3://bkt', '0 2 * * *', now())")
-        .bind(bp_id)
-        .bind(ws.as_uuid())
-        .bind(nid.as_uuid())
-        .bind(format!("policy-{tag}-{suffix}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("insert backup_policy {tag}: {e}"))?;
-
-    record_audit_event(
-        &mut tx,
-        AuditEventInsert {
-            workspace_id: ws,
-            actor_user_id: Some(uid),
-            request_id: Some(Uuid::new_v4()),
-            step_up: false,
-            action: "test.workspace.seed",
-            target_type: "node",
-            target_id: &nid.to_string(),
-            metadata: json!({ "tag": tag }),
-            ip_addr: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
-        },
-    )
-    .await
-    .map_err(|e| format!("record_audit_event {tag}: {e}"))?;
-
-    tx.commit()
-        .await
-        .map_err(|e| format!("commit {tag}: {e}"))?;
-    Ok((inc_id, bp_id))
-}
-
-async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<UserId>) {
-    let ws_uuids: Vec<Uuid> = ws_ids.into_iter().map(Uuid::from).collect();
-    let user_uuids: Vec<Uuid> = user_ids.into_iter().map(Uuid::from).collect();
-
-    for table in [
-        "audit_events",
-        "node_metrics_1m",
-        "node_metrics_raw",
-        "automation_playbooks",
-        "backup_runs",
-        "backup_policies",
-        "incidents",
-        "alert_rules",
-        "nodes",
-        "clusters",
-        "auth_sessions",
-        "workspace_members",
-    ] {
-        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE workspace_id = ANY($1)"))
-            .bind(&ws_uuids)
-            .execute(&pool)
-            .await;
-    }
-    let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-        .bind(&user_uuids)
-        .execute(&pool)
-        .await;
-}
 
 #[tokio::test]
 async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() {
@@ -290,8 +106,20 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
 
     run_with_lifo_cleanup(
         || async {
-            setup_ws_and_user(&migrator_pool, ws_a, &format!("ws-a-{suffix}"), Some((user_a, &format!("a-{suffix}@example.test")))).await?;
-            setup_ws_and_user(&migrator_pool, ws_b, &format!("ws-b-{suffix}"), Some((user_b, &format!("b-{suffix}@example.test")))).await?;
+            setup_ws_and_user(
+                &migrator_pool,
+                ws_a,
+                &format!("ws-a-{suffix}"),
+                Some((user_a, &format!("a-{suffix}@example.test"))),
+            )
+            .await?;
+            setup_ws_and_user(
+                &migrator_pool,
+                ws_b,
+                &format!("ws-b-{suffix}"),
+                Some((user_b, &format!("b-{suffix}@example.test"))),
+            )
+            .await?;
 
             let (inc_a, bp_a) = seed_tenant_rows(&app_pool, ws_a, user_a, node_a, suffix, "alpha").await?;
             let _ = seed_tenant_rows(&app_pool, ws_b, user_b, node_b, suffix, "beta").await?;
@@ -313,7 +141,6 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
             }
             tx_a.rollback().await.map_err(|e| format!("rollback tx_a: {e}"))?;
 
-            // Confirm `is_local = true` did not bleed onto subsequent transactions AND empty/unset setting returns 0 rows
             let mut raw_tx = app_pool.begin().await.map_err(|e| format!("raw_tx: {e}"))?;
             let leaked: Option<String> = sqlx::query_scalar("SELECT NULLIF(current_setting('app.workspace_id', true), '')")
                 .fetch_one(&mut *raw_tx).await.map_err(|e| format!("check leak: {e}"))?;
@@ -336,7 +163,7 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
 }
 
 #[tokio::test]
-async fn app_user_cannot_update_delete_or_truncate_audit_events() {
+async fn app_user_cannot_update_delete_truncate_or_access_child_audit_partitions() {
     let Some((migrator_url, app_url)) = live_db_urls() else {
         return;
     };
@@ -345,6 +172,7 @@ async fn app_user_cannot_update_delete_or_truncate_audit_events() {
     let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
     let app_pool = build_pg_pool(&app_url).await.expect("app pool");
     let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
+    let current_audit_part = monthly_part_name("audit_events", Utc::now().date_naive());
 
     run_with_lifo_cleanup(
         || async {
@@ -377,13 +205,15 @@ async fn app_user_cannot_update_delete_or_truncate_audit_events() {
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
 
             for stmt in [
-                "UPDATE audit_events SET action = 'tampered' WHERE workspace_id = $1",
-                "DELETE FROM audit_events WHERE workspace_id = $1",
+                "UPDATE audit_events SET action = 'tampered' WHERE workspace_id = $1".to_owned(),
+                "DELETE FROM audit_events WHERE workspace_id = $1".to_owned(),
+                format!("SELECT id FROM {current_audit_part} WHERE workspace_id = $1"),
+                format!("DELETE FROM {current_audit_part} WHERE workspace_id = $1"),
             ] {
                 let mut bad_tx = begin_workspace_tx(&app_pool, ws)
                     .await
                     .map_err(|e| format!("bad_tx: {e}"))?;
-                if sqlx::query(stmt)
+                if sqlx::query(&stmt)
                     .bind(ws.as_uuid())
                     .execute(&mut *bad_tx)
                     .await
@@ -444,17 +274,37 @@ async fn partition_precreation_and_instant_drop_pruning() {
     run_with_lifo_cleanup(
         || async {
             setup_ws_and_user(&migrator_pool, ws, &format!("ws-part-{suffix}"), None).await?;
-            ensure_upcoming_partitions(&migrator_pool, now).await.map_err(|e| format!("ensure_upcoming_partitions: {e}"))?;
+            ensure_upcoming_partitions(&migrator_pool, now)
+                .await
+                .map_err(|e| format!("ensure_upcoming_partitions: {e}"))?;
 
-            let month_2 = NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap().checked_add_months(Months::new(2)).unwrap();
+            let month_2 = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
+                .unwrap()
+                .checked_add_months(Months::new(2))
+                .unwrap();
+            let audit_future = monthly_part_name("audit_events", month_2);
             for part in [
                 raw_part_name(now.date_naive() + Duration::days(3)),
                 monthly_part_name("node_metrics_1m", month_2),
-                monthly_part_name("audit_events", month_2),
+                audit_future.clone(),
             ] {
                 if !regclass_exists(&migrator_pool, &part).await? {
                     return Err(format!("expected pre-created partition `{part}`"));
                 }
+            }
+
+            // Prove `app_user` cannot directly SELECT/DELETE newly pre-created child partitions
+            for stmt in [
+                format!("SELECT id FROM {audit_future}"),
+                format!("DELETE FROM {audit_future}"),
+            ] {
+                let mut child_tx = begin_workspace_tx(&app_pool, ws)
+                    .await
+                    .map_err(|e| format!("child_tx: {e}"))?;
+                if sqlx::query(&stmt).execute(&mut *child_tx).await.is_ok() {
+                    return Err(format!("expected child partition denial for `{stmt}`"));
+                }
+                let _ = child_tx.rollback().await;
             }
 
             let mut tx = begin_workspace_tx(&app_pool, ws).await.map_err(|e| format!("begin tx: {e}"))?;
@@ -471,7 +321,9 @@ async fn partition_precreation_and_instant_drop_pruning() {
                 sqlx::query(&ddl).execute(&migrator_pool).await.map_err(|e| format!("create part: {e}"))?;
             }
 
-            let dropped = prune_expired_partitions(&migrator_pool, now).await.map_err(|e| format!("prune: {e}"))?;
+            let dropped = prune_expired_partitions(&migrator_pool, now)
+                .await
+                .map_err(|e| format!("prune: {e}"))?;
             if dropped < 3 {
                 return Err(format!("expected >= 3 dropped partitions, got {dropped}"));
             }

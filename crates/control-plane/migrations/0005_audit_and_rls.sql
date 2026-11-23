@@ -38,6 +38,10 @@ BEGIN
       from_ts,
       to_ts
     );
+    EXECUTE format('REVOKE ALL ON %I FROM PUBLIC', part_name);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
+      EXECUTE format('REVOKE ALL ON %I FROM app_user', part_name);
+    END IF;
   END LOOP;
 END
 $$;

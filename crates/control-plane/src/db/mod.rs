@@ -209,6 +209,8 @@ mod tests {
                 .contains("(SELECT NULLIF(current_setting('app.workspace_id', true), '')::uuid)")
         );
         assert!(all_sql.contains("REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;"));
+        assert!(all_sql.contains("EXECUTE format('REVOKE ALL ON %I FROM PUBLIC', part_name);"));
+        assert!(all_sql.contains("EXECUTE format('REVOKE ALL ON %I FROM app_user', part_name);"));
     }
 
     #[tokio::test]

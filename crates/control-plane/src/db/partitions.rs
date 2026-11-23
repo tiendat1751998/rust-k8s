@@ -213,6 +213,20 @@ pub(crate) fn format_drop_partition_sql(valid_ident: &str) -> Result<String, sql
     Ok(format!("DROP TABLE IF EXISTS {valid_ident}"))
 }
 
+pub(crate) fn format_revoke_child_sqls(child_name: &str) -> Result<[String; 2], sqlx::Error> {
+    if !is_valid_partition_ident(child_name) {
+        return Err(date_err(
+            "invalid partition identifier for privilege revoke",
+        ));
+    }
+    Ok([
+        format!("REVOKE ALL ON {child_name} FROM PUBLIC"),
+        format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN EXECUTE 'REVOKE ALL ON {child_name} FROM app_user'; END IF; END $$;"
+        ),
+    ])
+}
+
 /// Pre-creates upcoming UTC daily (`+3d`) and monthly (`+2mo`) range partitions idempotently.
 #[tracing::instrument(skip(pool), fields(now = %now))]
 pub async fn ensure_upcoming_partitions(
@@ -223,6 +237,9 @@ pub async fn ensure_upcoming_partitions(
     for spec in &specs {
         let ddl = format_create_partition_sql(spec)?;
         sqlx::query(&ddl).execute(pool).await?;
+        for revoke_sql in format_revoke_child_sqls(&spec.child_name)? {
+            sqlx::query(&revoke_sql).execute(pool).await?;
+        }
     }
     Ok(())
 }
@@ -243,6 +260,7 @@ pub async fn prune_expired_partitions(
              JOIN pg_class child ON child.oid = inh.inhrelid \
              JOIN pg_namespace ns ON ns.oid = child.relnamespace \
              WHERE parent.relname = $1 \
+               AND parent.relnamespace = ns.oid \
                AND ns.nspname = current_schema() \
              ORDER BY child.relname",
         )
@@ -446,5 +464,10 @@ mod tests {
             "DROP TABLE IF EXISTS node_metrics_raw_2026_11_15"
         );
         assert!(format_drop_partition_sql("bad;drop").is_err());
+
+        let revokes = format_revoke_child_sqls("audit_events_2026_11").unwrap();
+        assert_eq!(revokes[0], "REVOKE ALL ON audit_events_2026_11 FROM PUBLIC");
+        assert!(revokes[1].contains("REVOKE ALL ON audit_events_2026_11 FROM app_user"));
+        assert!(format_revoke_child_sqls("audit_events_2026_11;drop").is_err());
     }
 }

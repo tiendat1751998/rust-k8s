@@ -1,0 +1,325 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, useId } from 'vue';
+import {
+  addWorkspaceMember,
+  createApiKey,
+  removeWorkspaceMember,
+  revokeApiKey,
+  updateWorkspaceMemberRole,
+  type ApiKeySummaryDto,
+  type CreatedApiKeyDto,
+  type WorkspaceMemberDto,
+} from '@/api/settings';
+import type { WorkspaceRole } from '@/stores/authStore';
+import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
+import StatusDot from '@/components/common/StatusDot.vue';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import { formatRelativeTime } from '@/utils/format';
+
+const props = defineProps<{
+  members: WorkspaceMemberDto[];
+  apiKeys: ApiKeySummaryDto[];
+  loading: boolean;
+  error: string | null;
+}>();
+
+const emit = defineEmits<{
+  reload: [];
+}>();
+
+const inviteEmailId = `rbac-email-${useId()}`;
+const inviteRoleId = `rbac-role-${useId()}`;
+const keyLabelId = `ak-label-${useId()}`;
+
+const search = ref('');
+const roleFilter = ref<'all' | WorkspaceRole>('all');
+const inviteOpen = ref(false);
+const inviteEmail = ref('');
+const inviteRole = ref<WorkspaceRole>('operator');
+const keyFormOpen = ref(false);
+const keyLabel = ref('');
+const createdApiKey = ref<CreatedApiKeyDto | null>(null);
+const copiedKey = ref(false);
+const busyId = ref<string | null>(null);
+const localError = ref<string | null>(null);
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+const asMember = (row: Record<string, unknown>): WorkspaceMemberDto => row as unknown as WorkspaceMemberDto;
+const asKey = (row: Record<string, unknown>): ApiKeySummaryDto => row as unknown as ApiKeySummaryDto;
+
+const memberColumns: TableColumn[] = [
+  { key: 'user', label: 'User Email & Display Name' },
+  { key: 'role', label: 'Role' },
+  { key: 'totp', label: '2FA Status' },
+  { key: 'actions', label: 'Actions', align: 'right' },
+];
+
+const keyColumns: TableColumn[] = [
+  { key: 'label', label: 'Label' },
+  { key: 'key_preview', label: 'Key Preview', mono: true },
+  { key: 'expires_at', label: 'Expires', mono: true },
+  { key: 'status', label: 'Status' },
+  { key: 'actions', label: 'Actions', align: 'right' },
+];
+
+const filteredMembers = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  return props.members.filter((m) => {
+    if (roleFilter.value !== 'all' && m.role !== roleFilter.value) return false;
+    return !q || m.email.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q);
+  });
+});
+
+async function submitInvite(): Promise<void> {
+  if (!inviteEmail.value.trim()) return;
+  localError.value = null;
+  busyId.value = 'invite';
+  try {
+    await addWorkspaceMember({ email: inviteEmail.value.trim(), role: inviteRole.value });
+    inviteEmail.value = '';
+    inviteOpen.value = false;
+    emit('reload');
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : 'Failed to add workspace member.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function onRoleChange(member: WorkspaceMemberDto, event: Event): Promise<void> {
+  const select = event.target as HTMLSelectElement;
+  const nextRole = select.value as WorkspaceRole;
+  if (nextRole === member.role) return;
+  localError.value = null;
+  busyId.value = member.user_id;
+  try {
+    await updateWorkspaceMemberRole(member.user_id, nextRole);
+    emit('reload');
+  } catch (err) {
+    select.value = member.role;
+    localError.value = err instanceof Error ? err.message : 'Failed to update member role.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleRemoveMember(member: WorkspaceMemberDto): Promise<void> {
+  localError.value = null;
+  busyId.value = member.user_id;
+  try {
+    await removeWorkspaceMember(member.user_id);
+    emit('reload');
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : 'Failed to remove workspace member.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function submitCreateKey(): Promise<void> {
+  if (!keyLabel.value.trim()) return;
+  localError.value = null;
+  busyId.value = 'create-key';
+  try {
+    const res = await createApiKey({ label: keyLabel.value.trim() });
+    createdApiKey.value = res.data;
+    keyLabel.value = '';
+    keyFormOpen.value = false;
+    emit('reload');
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : 'Failed to create API key.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleRevokeKey(key: ApiKeySummaryDto): Promise<void> {
+  localError.value = null;
+  busyId.value = key.id;
+  try {
+    await revokeApiKey(key.id);
+    emit('reload');
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : 'Failed to revoke API key.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function copyNewKey(): Promise<void> {
+  if (!createdApiKey.value) return;
+  try {
+    await navigator.clipboard.writeText(createdApiKey.value.api_key);
+    copiedKey.value = true;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedKey.value = false;
+    }, 2000);
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : 'Clipboard copy unavailable.';
+  }
+}
+
+onUnmounted(() => {
+  if (copyTimer) clearTimeout(copyTimer);
+  createdApiKey.value = null;
+});
+</script>
+
+<template>
+  <div class="rbac-stack">
+    <div v-if="localError" class="alert-banner" role="alert">
+      <BaseIcon name="alert-circle" :size="16" /><span>{{ localError }}</span>
+    </div>
+
+    <FilterToolbar v-model:search="search" search-placeholder="Search members by email or name...">
+      <template #filters>
+        <select v-model="roleFilter" class="select select-sm role-sel" aria-label="Filter by role">
+          <option value="all">All Roles</option>
+          <option value="admin">admin</option>
+          <option value="operator">operator</option>
+          <option value="viewer">viewer</option>
+        </select>
+      </template>
+      <template #actions>
+        <button type="button" class="btn btn-secondary btn-sm" @click="inviteOpen = !inviteOpen">
+          Add Member
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" @click="keyFormOpen = !keyFormOpen">
+          Create API Key
+        </button>
+      </template>
+    </FilterToolbar>
+
+    <form v-if="inviteOpen" class="card inline-form" @submit.prevent="submitInvite">
+      <div class="field-group inline-grow">
+        <label :for="inviteEmailId" class="field-label">Existing User Email</label>
+        <input :id="inviteEmailId" v-model="inviteEmail" type="email" class="input input-sm" placeholder="operator@local" required />
+      </div>
+      <div class="field-group">
+        <label :for="inviteRoleId" class="field-label">Role</label>
+        <select :id="inviteRoleId" v-model="inviteRole" class="select select-sm">
+          <option value="viewer">viewer</option>
+          <option value="operator">operator</option>
+          <option value="admin">admin</option>
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'invite'">Add</button>
+    </form>
+
+    <form v-if="keyFormOpen" class="card inline-form" @submit.prevent="submitCreateKey">
+      <div class="field-group inline-grow">
+        <label :for="keyLabelId" class="field-label">API Key Label</label>
+        <input :id="keyLabelId" v-model="keyLabel" type="text" class="input input-sm" placeholder="ci-deploy-readonly" required />
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'create-key'">Issue Key</button>
+    </form>
+
+    <div v-if="createdApiKey" class="card reveal-box" role="status">
+      <div class="reveal-head">
+        <span class="font-semibold">New API Key Issued (shown once): {{ createdApiKey.label }}</span>
+        <button type="button" class="btn btn-ghost btn-xs" @click="createdApiKey = null">Dismiss</button>
+      </div>
+      <div class="reveal-row">
+        <code class="font-mono key-plain">{{ createdApiKey.api_key }}</code>
+        <button type="button" class="btn btn-secondary btn-xs" @click="copyNewKey">
+          <BaseIcon :name="copiedKey ? 'check' : 'copy'" :size="13" /><span>{{ copiedKey ? 'Copied' : 'Copy' }}</span>
+        </button>
+      </div>
+    </div>
+
+    <OperationalTable
+      :columns="memberColumns"
+      :rows="(filteredMembers as unknown as Record<string, unknown>[])"
+      row-key="user_id"
+      :loading="loading"
+      :error="error"
+      empty-title="No workspace members"
+      empty-description="Add an existing user to grant workspace RBAC access."
+      @retry="emit('reload')"
+    >
+      <template #cell-user="{ row }">
+        <div class="cell-col">
+          <span class="font-semibold">{{ asMember(row).display_name }}</span>
+          <span class="sub-copy font-mono">{{ asMember(row).email }}</span>
+        </div>
+      </template>
+      <template #cell-role="{ row }">
+        <select
+          :value="asMember(row).role"
+          class="select select-sm role-sel font-mono"
+          :aria-label="`Role for ${asMember(row).email}`"
+          :disabled="busyId === asMember(row).user_id"
+          @change="onRoleChange(asMember(row), $event)"
+        >
+          <option value="admin">admin</option>
+          <option value="operator">operator</option>
+          <option value="viewer">viewer</option>
+        </select>
+      </template>
+      <template #cell-totp="{ row }">
+        <StatusDot
+          :status="asMember(row).totp_enabled ? 'enrolled' : 'pending'"
+          :label="asMember(row).totp_enabled ? 'Enrolled' : 'Pending'"
+        />
+      </template>
+      <template #cell-actions="{ row }">
+        <button
+          type="button"
+          class="btn btn-danger btn-xs"
+          data-testid="remove-member-btn"
+          :disabled="busyId === asMember(row).user_id"
+          @click="handleRemoveMember(asMember(row))"
+        >
+          Remove Member
+        </button>
+      </template>
+    </OperationalTable>
+
+    <section class="keys-section">
+      <h2 class="section-heading">Scoped Workspace API Keys</h2>
+      <OperationalTable
+        :columns="keyColumns"
+        :rows="(apiKeys as unknown as Record<string, unknown>[])"
+        :loading="loading"
+        empty-title="No scoped API keys"
+        empty-description="Issue a revocable workspace-scoped API key for CLI or CI automation."
+      >
+        <template #cell-label="{ row }"><span class="font-semibold">{{ asKey(row).label }}</span></template>
+        <template #cell-expires_at="{ row }">{{ formatRelativeTime(asKey(row).expires_at) }}</template>
+        <template #cell-status="{ row }">
+          <StatusDot
+            :status="asKey(row).revoked_at ? 'neutral' : 'online'"
+            :label="asKey(row).revoked_at ? 'Revoked' : 'Active'"
+          />
+        </template>
+        <template #cell-actions="{ row }">
+          <button
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="Boolean(asKey(row).revoked_at) || busyId === asKey(row).id"
+            @click="handleRevokeKey(asKey(row))"
+          >
+            {{ asKey(row).revoked_at ? 'Revoked' : 'Revoke' }}
+          </button>
+        </template>
+      </OperationalTable>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.rbac-stack { display: flex; flex-direction: column; gap: 14px; }
+.role-sel { width: auto; min-width: 112px; }
+.inline-form { padding: 12px; display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.inline-grow { flex: 1; min-width: 220px; }
+.reveal-box { padding: 12px; display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); }
+.reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.key-plain { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; }
+.cell-col { display: flex; flex-direction: column; gap: 2px; }
+.sub-copy { font-size: 11px; color: var(--text-muted); }
+.keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.section-heading { font-size: var(--text-title-sm); font-weight: 600; }
+</style>

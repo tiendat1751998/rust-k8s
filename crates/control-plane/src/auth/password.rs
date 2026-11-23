@@ -16,7 +16,7 @@ pub const ARGON2_ITERATIONS: u32 = 3;
 pub const ARGON2_PARALLELISM: u32 = 1;
 pub const ARGON2_OUTPUT_LEN: usize = 32;
 pub const ARGON2_SALT_LEN: usize = 16;
-const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 
 // Valid `$argon2id$v=19$m=65536,t=3,p=1$` PHC sentinel used on unknown/inactive accounts
 // so attackers cannot distinguish valid vs missing emails by response latency.

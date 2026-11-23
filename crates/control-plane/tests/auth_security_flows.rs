@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use axum::{Extension, Router};
 use chrono::Utc;
 use common::{ErrorCode, UserId, WorkspaceId};
 use control_plane::auth::jwt::{
@@ -21,8 +21,8 @@ use control_plane::auth::totp::{
     generate_totp_enrollment, verify_totp_code_with_step,
 };
 use control_plane::auth::{
-    AuthRateLimiter, AuthRuntime, RateLimitConfig, StepUpVerified, WorkspaceRole, WsScope,
-    consume_ws_ticket, router_with_runtime,
+    AuthRateLimiter, AuthRuntime, AuthUser, RateLimitConfig, StepUpVerified, WorkspaceRole,
+    WsScope, consume_ws_ticket, router_with_runtime,
 };
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
@@ -106,6 +106,10 @@ async fn req_json(
         resp_headers,
         serde_json::from_slice(&raw).unwrap_or(Value::Null),
     )
+}
+
+async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
+    req_json(app, Method::POST, uri, vec![], Some(body)).await
 }
 
 #[tokio::test]
@@ -355,4 +359,125 @@ async fn step_up_ws_ticket_and_rate_limiter_work_without_pg() {
             && WorkspaceRole::Operator > WorkspaceRole::Viewer
     );
     assert!(encrypt_totp_secret(&[1u8; 32], uid, &[2u8; 20]).is_ok());
+}
+
+#[tokio::test]
+async fn login_bounds_and_totp_verify_rate_limit_work_without_pg() {
+    let runtime = Arc::new(AuthRuntime::with_rate_limiter(AuthRateLimiter::new(
+        RateLimitConfig {
+            login_ip_max: 2,
+            login_email_max: 1,
+            mfa_max: 2,
+            step_up_max: 2,
+            window: Duration::from_secs(60),
+        },
+    )));
+    let authed_user = AuthUser {
+        user_id: UserId::new_v4(),
+        is_superadmin: false,
+        session_id: Some(Uuid::new_v4()),
+    };
+    let app = build_router_with(
+        make_lazy_state(),
+        Router::new().nest(
+            "/api/v1/auth",
+            router_with_runtime(Arc::clone(&runtime)).layer(Extension(authed_user)),
+        ),
+        Router::new(),
+    );
+
+    // Oversized email (> 254 bytes) & oversized password (> 1024 bytes) reject before email-key allocation,
+    // while still incrementing IP bucket so repeated spam hits 429 RATE_LIMITED.
+    let (big_email, big_pw) = (format!("{}@local", "a".repeat(250)), "p".repeat(1025));
+    let (st1, _, b1) = post_json(
+        &app,
+        "/api/v1/auth/login",
+        json!({ "email": big_email, "password": "pw" }),
+    )
+    .await;
+    assert_eq!(
+        (st1, b1["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+    );
+    let (st2, _, b2) = post_json(
+        &app,
+        "/api/v1/auth/login",
+        json!({ "email": "valid@local", "password": big_pw }),
+    )
+    .await;
+    assert_eq!(
+        (st2, b2["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+    );
+    let (st3, h3, b3) = post_json(
+        &app,
+        "/api/v1/auth/login",
+        json!({ "email": "valid@local", "password": "pw" }),
+    )
+    .await;
+    assert_eq!(
+        (st3, b3["error"]["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("RATE_LIMITED"))
+    );
+    assert!(h3.get(header::RETRY_AFTER).is_some());
+
+    // Ensure oversized email never touches email rate-limiter bucket (400 even past login_email_max: 1).
+    let email_app = build_router_with(
+        make_lazy_state(),
+        Router::new().nest(
+            "/api/v1/auth",
+            router_with_runtime(Arc::new(AuthRuntime::with_rate_limiter(
+                AuthRateLimiter::new(RateLimitConfig {
+                    login_ip_max: 10,
+                    login_email_max: 1,
+                    mfa_max: 2,
+                    step_up_max: 2,
+                    window: Duration::from_secs(60),
+                }),
+            ))),
+        ),
+        Router::new(),
+    );
+    for _ in 0..2 {
+        let (st, _, b) = post_json(
+            &email_app,
+            "/api/v1/auth/login",
+            json!({ "email": big_email, "password": "pw" }),
+        )
+        .await;
+        assert_eq!(
+            (st, b["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+        );
+    }
+
+    // POST /api/v1/auth/totp/verify: disable password > 1024 rejects before DB, and 3rd attempt hits 429 RATE_LIMITED + Retry-After.
+    let (tv1, _, tv1_b) = post_json(
+        &app,
+        "/api/v1/auth/totp/verify",
+        json!({ "code": "123456", "disable": true, "password": big_pw }),
+    )
+    .await;
+    assert_eq!(
+        (tv1, tv1_b["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+    );
+    let (tv2, _, _) = post_json(
+        &app,
+        "/api/v1/auth/totp/verify",
+        json!({ "code": "123456" }),
+    )
+    .await;
+    assert_ne!(tv2, StatusCode::TOO_MANY_REQUESTS);
+    let (tv3, tv3_h, tv3_b) = post_json(
+        &app,
+        "/api/v1/auth/totp/verify",
+        json!({ "code": "123456" }),
+    )
+    .await;
+    assert_eq!(
+        (tv3, tv3_b["error"]["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("RATE_LIMITED"))
+    );
+    assert!(tv3_h.get(header::RETRY_AFTER).is_some());
 }

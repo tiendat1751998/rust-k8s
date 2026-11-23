@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{STEP_UP_TTL_SECS, WS_TICKET_TTL_SECS, WsScope, issue_ws_ticket};
-use crate::auth::password::verify_password;
+use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password};
 use crate::auth::profile::{ClientIp, resolve_user_workspace};
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, X_STEP_UP_TOKEN_HEADER,
@@ -104,15 +104,31 @@ pub async fn totp_enroll(
 }
 
 /// `POST /api/v1/auth/totp/verify` — Confirms enrollment or disables TOTP (`password + code`).
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id))]
+#[tracing::instrument(skip(state, runtime, headers, payload), fields(user_id = %auth.user_id))]
 pub async fn totp_verify(
     State(state): State<AppState>,
+    Extension(runtime): Extension<Arc<AuthRuntime>>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     headers: HeaderMap,
     Json(payload): Json<TotpVerifyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    runtime.rate_limiter.check_step_up(ip_key, auth.user_id)?;
+
+    let disable = payload.disable.unwrap_or(false);
+    if disable
+        && payload.password.as_ref().is_some_and(|pw| {
+            pw.expose_secret().is_empty() || pw.expose_secret().len() > MAX_PASSWORD_BYTES
+        })
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "password length must be between 1 and 1024 bytes",
+        ));
+    }
+
     let (audit_ws, _) =
         resolve_user_workspace(&state.pool, &headers, auth.user_id, auth.is_superadmin).await?;
 
@@ -130,7 +146,6 @@ pub async fn totp_verify(
     let totp_enabled: bool = row.try_get("totp_enabled")?;
     let last_step: Option<i64> = row.try_get("totp_last_step")?;
 
-    let disable = payload.disable.unwrap_or(false);
     if disable {
         if !totp_enabled {
             tx.rollback().await?;

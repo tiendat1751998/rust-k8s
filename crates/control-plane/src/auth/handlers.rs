@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{sign_access_token, sign_mfa_challenge_token, verify_mfa_challenge_token};
-use crate::auth::password::verify_password_or_dummy;
+use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password_or_dummy};
 use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
     AuthUser, WorkspaceContext, WorkspaceRole, generate_opaque_token, sha256_hex,
@@ -35,6 +35,8 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+
+const MAX_EMAIL_BYTES: usize = 254;
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -145,13 +147,21 @@ pub async fn login(
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     runtime.rate_limiter.check_login_ip(ip_key)?;
 
-    let normalized_email = payload.email.trim().to_ascii_lowercase();
-    if normalized_email.is_empty() || payload.password.expose_secret().is_empty() {
+    let email_trimmed = payload.email.trim();
+    let pw = payload.password.expose_secret();
+    if email_trimmed.is_empty() || pw.is_empty() {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "email and password are required",
         ));
     }
+    if email_trimmed.len() > MAX_EMAIL_BYTES || pw.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "email must be <= 254 bytes and password <= 1024 bytes",
+        ));
+    }
+    let normalized_email = email_trimmed.to_ascii_lowercase();
     runtime.rate_limiter.check_login_email(&normalized_email)?;
 
     let row = sqlx::query(

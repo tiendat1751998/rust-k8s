@@ -1,0 +1,73 @@
+# Architecture Decision Records (ADRs)
+
+> Binding architectural rationale for `k8sagents-rust`. Every decision targets a single-binary self-hosted deployment managing **1–200 nodes** with minimal operational dependencies.
+
+## Summary Matrix
+
+- **Workspace**: **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`), **2 binaries** (`control-plane :8080`, `k8s-agent` `127.0.0.1:9100`).
+- **Backend & Data**: **8 domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`), **14 PostgreSQL 16 core tables** (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`).
+- **Frontend**: **9 routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
+
+---
+
+## ADR-001: 3-Crate Rust 2024 Monorepo over Polyglot Microservices
+
+- **Decision**: Organize the system into **3 Cargo crates** producing **2 static/self-contained binaries** (`control-plane` and `k8s-agent`) sharing pure DTOs and typed RPC contracts in `crates/common`.
+- **Rationale**:
+  - Compile-time checking across `AgentCommand`, `AgentResponse`, and `TunnelFrame` eliminates schema drift between server and agent.
+  - Rust 2024 eliminates runtime garbage-collection pauses and lets `k8s-agent` hit `< 20 MiB` RSS and `< 0.5%` idle CPU as a static `musl` binary.
+- **Rejected Alternative**: Splitting into independent microservices per domain or running separate language runtimes; introduces serialization overhead, operational sprawl, and zero benefit at 1–200 nodes.
+
+## ADR-002: PostgreSQL 16 as Sole Store (Partitions + `SKIP LOCKED` + RLS)
+
+- **Decision**: Use **PostgreSQL 16** (14 core tables via `sqlx::migrate!`) for relational inventory, daily/monthly partitioned telemetry, `SKIP LOCKED` job scheduling, and append-only audit logs—with **zero** external time-series databases, distributed message brokers, external search clusters, or in-memory cache daemons.
+- **Rationale**:
+  - At `1–200` nodes (`15s` batch inserts = `~13` rows/sec peak), native PostgreSQL 16 declarative range partitioning (`node_metrics_raw` 7-day, `node_metrics_1m` 90-day, `audit_events` 365-day) keeps ingestion flat and drops expired partitions instantaneously via `DROP TABLE`.
+  - `FOR UPDATE SKIP LOCKED` provides atomic, lock-free job claiming for `backups` and `automation` without operating an external queue broker.
+- **Trade-off**: Scales cleanly to `<= 200` nodes; beyond `200` nodes, Phase 2 adds optional S3 `.zst` cold log archiving rather than changing the Phase 1 database topology.
+
+## ADR-003: Outbound-Only Agent Tunnel & Disabled-by-Default Host PTY
+
+- **Decision**: `k8s-agent` exposes **zero external listening ports** (only loopback `127.0.0.1:9100` for local health checks) and dials an outbound Keep-Alive WSS/TLS stream to `control-plane :8080/api/v1/agents/tunnel`. Interactive Host PTY is **off by default** (`AGENT_ENABLE_HOST_SHELL=false`).
+- **Rationale**:
+  - Eliminates SSH keys, bastion hosts, and inbound firewall holes on managed bare-metal or edge nodes.
+  - Typed `AgentCommand` enums enforce allowlisted `systemd`/disk/process/Docker actions; even if a user account is compromised, Host PTY cannot execute unless explicitly opted in on the target host and authorized via `admin` + TOTP step-up.
+
+## ADR-004: Direct LAN `:6443` `kube-rs` vs Agent-Tunneled `bollard`
+
+- **Decision**: `control-plane` connects directly to LAN Kubernetes API servers on `:6443` via `Option<kube::Client>`, while Bare-Metal and Docker (Standalone & Swarm) workloads execute through `k8s-agent` (`bollard` over `/var/run/docker.sock`).
+- **Rationale**:
+  - Direct `kube-rs` avoids proxying multi-megabyte Pod exec/log streams and K8s watch lists through a second WebSocket hop in Phase 1 LAN deployments.
+  - Keeping the client optional (`Option<kube::Client>`) allows bare-metal/Docker-only environments to run cleanly without K8s dependencies.
+- **Upgrade Path**: NATted Kubernetes clusters without LAN reachability are deferred to **Phase 2** (K8s-over-Tunnel relay).
+
+## ADR-005: Fixed `4 MiB` `dmesg`-Style Ring Buffer & `memchr` SIMD Scanner
+
+- **Decision**: Pre-allocate a single `Box<[u8; 4 * 1024 * 1024]>` circular byte slab in `k8s-agent` (`#[tokio::main(flavor = "current_thread")]`), watch logs via `inotify` (`notify`), scan history backwards in `8 KB` chunks using `memchr::memmem`, coalesce storms (`[repeated xN]`), and bound forwarding with `mpsc::channel(512)` + `try_send` (`dropped_logs_total`).
+- **Rationale**:
+  - Prevents heap fragmentation and OOM kills during container crash-loops or verbose log bursts while maintaining `< 20 MiB` RSS.
+  - `InStreamRedactor` scrubs bearer tokens and secrets inline before micro-batching (`100ms`, `<= 200` lines/tick).
+
+## ADR-006: One-Way `X25519 + AES-256-GCM` Backups & Agent-Local Secret Refs
+
+- **Decision**: Backup policies store only Agent-Local Secret Refs (`env:...`) and an `X25519` public key. `k8s-agent` pipes `pg_dump` or `.tar.zst` through `zstd` + ephemeral `AES-256-GCM` wrapped with `X25519`, uploading artifacts and a `SHA-256` manifest to S3 Write-Only/WORM or Local/NFS.
+- **Rationale**:
+  - Neither `control-plane` nor PostgreSQL ever stores raw target database passwords or backup decryption keys.
+  - Compromising a running host cannot decrypt historical WORM snapshots; restore requires an authorized operator providing the `X25519` private key behind TOTP step-up verification.
+
+## ADR-007: Embedded Vue 3 SPA & Workspace-Scoped RLS from Day 1
+
+- **Decision**: Embed `frontend-vue` inside `control-plane :8080` via `rust-embed` (Vite dev server `:3000`) using the Calm Operational Design System (`tokens.css`), and seed default workspace `00000000-0000-0000-0000-000000000001` behind PostgreSQL RLS.
+- **Rationale**:
+  - Single-binary deployment requires zero extra web containers or static CDN setup.
+  - Seeding one default workspace makes single-organization self-hosting zero-friction while guaranteeing zero-migration multi-tenant / multi-environment isolation later.
+
+## Phase 1 Core vs Phase 2 Future Backlog
+
+- **Phase 1 Core**: All 3 crates (2 binaries), 8 domain modules, 14 tables, 9 frontend routes, and `PostgreSQL` + `Volume/Directory` streaming encrypted backups.
+- **Phase 2 Future Backlog** *(after Phase 1 stabilizes & demand warrants)*:
+  1. `MySQL/MariaDB`, `MongoDB`, and `Valkey` (in-memory RDB snapshot) backup drivers on the shared `zstd + X25519 + AES-256-GCM` streaming pipeline.
+  2. Helm v3 Release UI/API.
+  3. Async LLM Incident RCA assistant.
+  4. GitOps auto-PR & interactive Telegram callback bot.
+  5. Optional S3 `.zst` cold log archive (>200 nodes) & K8s-over-Tunnel relay (NATted K8s clusters without LAN).

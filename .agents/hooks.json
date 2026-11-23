@@ -1,0 +1,11 @@
+{
+  "orchestrator-role-enforcer": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -Command \"@{ injectSteps = @(@{ ephemeralMessage = 'ORCHESTRATOR INVARIANT (k8sagents-rust): You are the orchestrator. NEVER edit .rs/.toml/.sql/.vue/.ts/.css/.sh directly. Route ALL Rust tasks EXCLUSIVELY to rust-backend-coder; delegate specialist work to database-engineer, frontend-coder, devops, reviewer, security-engineer, qa-test-engineer. Prioritize rust-analyzer-mcp + codegraph before grep/read and enforce <500L/file + cargo fmt/clippy/test.' }) } | ConvertTo-Json -Depth 3 -Compress\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

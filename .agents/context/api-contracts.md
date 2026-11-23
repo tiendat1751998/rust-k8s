@@ -1,0 +1,182 @@
+# API Contracts — `k8sagents-rust`
+
+> **Single Source of Truth (Slice 3)** — Control Plane (`crates/control-plane :8080`, `rust-embed` Vue 3 SPA; dev `:3000`), Edge Agent (`crates/k8s-agent 127.0.0.1:9100`), Shared Wire Types (`crates/common`).
+> Grounded against [architecture.md](./architecture.md), [database-schema.md](./database-schema.md), and [coding-standards.md](./coding-standards.md).
+
+---
+
+## 1. Transport, Base URLs & Scope
+
+- **Control Plane HTTP/WS**: `http(s)://<control-plane-host>:8080/api/v1/*`
+- **Agent Local Loopback**: `http://127.0.0.1:9100/{healthz,metrics}` (strictly `127.0.0.1`; zero public/LAN listening ports on managed nodes).
+- **8 Backend Domain Modules** (`crates/control-plane`): `auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`.
+- **14 PostgreSQL 16 Core Tables**: `workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`.
+
+---
+
+## 2. Standard Headers, Envelopes & Pagination
+
+### Required & Contextual Headers
+| Header | Required | Default / Semantics |
+| :--- | :--- | :--- |
+| `Authorization` | Yes (`/api/v1/*`, except `/auth/login`, `/auth/refresh`, `/agents/tunnel` handshake) | `Bearer <short-lived-jwt>` (`15m` TTL) or `Bearer <api_key>` (`auth_sessions`) |
+| `X-Workspace-Id` | Optional | UUID; defaults to `00000000-0000-0000-0000-000000000001`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
+| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
+| `X-Request-Id` | Optional | Client UUID echoed back; generated server-side if omitted. |
+
+### Success Response Envelope
+```json
+{
+  "data": { "...": "..." },
+  "meta": {
+    "request_id": "01935a7b-4f10-7000-8000-000000000042",
+    "next_cursor": "eyJpZCI6IjAxOTM1YTdiIn0=",
+    "has_more": true,
+    "limit": 50
+  }
+}
+```
+- **Cursor/Limit Pagination**: Query params `?cursor=<opaque_base64>&limit=<1..100>`.
+  - Default `limit = 50`; **hard ceiling `limit <= 100`** (see [coding-standards.md](./coding-standards.md)). Requests with `limit < 1` or `limit > 100` fail fast with `400 INVALID_INPUT`.
+
+### Sanitized Error Envelope
+Axum `AppError` implements `IntoResponse`; internal SQLx/filesystem causes are logged via `tracing::error!` and NEVER exposed (see [coding-standards.md](./coding-standards.md)):
+```json
+{
+  "error": {
+    "code": "STEP_UP_REQUIRED",
+    "message": "Fresh 30s TOTP verification required for this operation.",
+    "request_id": "01935a7b-4f10-7000-8000-000000000042",
+    "details": { "action": "restore_backup" }
+  }
+}
+```
+| HTTP Status | Canonical `error.code` | Retryable |
+| :--- | :--- | :--- |
+| `400` | `INVALID_INPUT`, `INVALID_CURSOR` | No |
+| `401` | `UNAUTHORIZED`, `TOKEN_EXPIRED`, `MFA_REQUIRED` | Re-auth |
+| `403` | `FORBIDDEN`, `STEP_UP_REQUIRED`, `HOST_SHELL_DISABLED` | After step-up |
+| `404` | `NOT_FOUND` | No |
+| `409` | `CONFLICT`, `TUNNEL_ALREADY_ACTIVE` | No |
+| `429` | `RATE_LIMITED` | After `Retry-After` |
+| `502`/`504` | `AGENT_UNREACHABLE`, `UPSTREAM_TIMEOUT` | Yes (backoff) |
+| `500` | `INTERNAL_ERROR` | No |
+
+---
+
+## 3. Unauthenticated Probes (Zero Per-Request Blocking)
+
+| Endpoint | Behavior & Payload | SLA |
+| :--- | :--- | :--- |
+| `GET /healthz` | Process event-loop liveness only (`200 OK`). Zero DB or network calls. `{"status":"ok","service":"control-plane","version":"0.1.0"}` | `< 1 ms` p50 / `< 5 ms` p99 |
+| `GET /readyz` | Reads lock-free in-memory snapshot updated by a **10-second background Tokio probe loop** (`postgres` + `tunnel_hub`). Zero per-request DB blocking. Returns `200` or `503`. | `< 1 ms` p50 / `< 5 ms` p99 |
+| `GET /metrics` | Prometheus text exposition (`crates/control-plane` on `:8080`, `crates/k8s-agent` on `127.0.0.1:9100`). | `< 5 ms` |
+
+Example `/readyz` response:
+```json
+{
+  "status": "ready",
+  "checks": { "postgres": "ok", "tunnel_hub": "ok" },
+  "checked_at": "2026-11-23T08:30:00Z",
+  "stale": false
+}
+```
+
+---
+
+## 4. Nine Canonical `/api/v1/*` Route Groups
+
+### Group 1 — `auth` (`auth` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/auth/login` | Public | Verify email + Argon2id password; returns JWT+Refresh or `mfa_challenge_token`. |
+| `POST` | `/api/v1/auth/login/mfa` | `mfa_challenge` | Verify 6-digit TOTP or recovery code; issues JWT + rotating refresh cookie. |
+| `POST` | `/api/v1/auth/refresh` | Refresh Cookie | Constant-time SHA-256 session lookup + atomic token rotation in `auth_sessions`. |
+| `POST` | `/api/v1/auth/logout` | Any auth | Revoke `auth_sessions` row (`revoked_at = now()`) & clear refresh cookie. |
+| `GET` | `/api/v1/auth/me` | Any auth | Current user profile, active workspace (`X-Workspace-Id`), role (`admin|operator|viewer`), TOTP status. |
+| `POST` | `/api/v1/auth/totp/enroll` | Any auth | Generate encrypted `totp_secret_enc` (`otpauth://`) + hashed recovery codes. |
+| `POST` | `/api/v1/auth/totp/verify` | Any auth | Confirm TOTP enrollment or disable (`password + totp_code`). |
+| `POST` | `/api/v1/auth/step-up` | Any auth | Verify fresh 6-digit TOTP; stamps `totp_verified_at` and issues **`30s`** `X-Step-Up-Token`. |
+| `POST` | `/api/v1/auth/ws-ticket` | Any auth | Issue single-use `30s` WebSocket ticket (prevents JWT in URL logs). |
+| `GET` | `/api/v1/auth/api-keys` | `admin` | List workspace-scoped API keys (`auth_sessions` `token_kind = 'api_key'`, masked metadata only). |
+| `POST` | `/api/v1/auth/api-keys` | `admin` | Issue scoped API key (`label`, `expires_at`); returns secret **once**, stores `SHA-256(token)`. |
+| `DELETE` | `/api/v1/auth/api-keys/{id}` | `admin` | Revoke scoped API key (`revoked_at = now()`). |
+
+### Group 2 — `agents/tunnel` (`inventory` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/agents/tunnel` | Agent Token (WSS) | Outbound Keep-Alive WSS/TLS tunnel carrying multiplexed `TunnelFrame` RPCs. |
+| `POST` | `/api/v1/agents/tokens` | `admin` | Issue single-use node enrollment token for `{"hostname": "...", "runtime_kind": "bare_metal\|docker\|docker_swarm\|kubernetes", "cluster_id": null}`; creates the pending `'offline'` row in `nodes` with SHA-256 `agent_token_hash`. |
+| `GET` | `/api/v1/agents` | `viewer+` | List active tunnel sessions, runtime kind (`bare_metal|docker|docker_swarm|kubernetes`), RTT, `dropped_logs_total`. |
+
+### Group 3 — `hosts` & `clusters` (`inventory` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/hosts` | `viewer+` | Cursor list of `nodes`; filter by `status` (`online|degraded|offline`), `runtime_kind`, `q`. |
+| `GET` | `/api/v1/hosts/{id}` | `viewer+` | Node hardware metadata, `os_arch`, `agent_version`, `last_heartbeat_at`, `checked_at`. |
+| `POST` | `/api/v1/hosts/{id}/drain` | `operator+` + **Step-Up 30s** | Cordon/drain K8s (`kube-rs`) or Swarm node via typed `AgentCommand`. |
+| `DELETE` | `/api/v1/hosts/{id}` | `admin` + **Step-Up 30s** | Revoke agent tunnel and remove `nodes` row from workspace. |
+| `GET` | `/api/v1/hosts/{id}/pty` | `admin` + **Step-Up 30s** (WS) | Interactive host PTY; fails `403 HOST_SHELL_DISABLED` unless `AGENT_ENABLE_HOST_SHELL=true`. |
+| `GET`/`POST` | `/api/v1/clusters` | `viewer+` / `admin` | List or register `kubernetes` / `docker_swarm` clusters (`kubeconfig_enc` encrypted AES-256-GCM). |
+| `POST` | `/api/v1/clusters/{id}/test` | `operator+` | Direct LAN `:6443` / Swarm probe (`800 ms` dial timeout, `5s` deadline), stamps `checked_at`. |
+| `DELETE` | `/api/v1/clusters/{id}` | `admin` + **Step-Up 30s** | Remove cluster registration and encrypted credentials. |
+
+### Group 4 — `workloads` (`workloads` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/workloads` | `viewer+` | Unified cursor list across K8s (`Option<kube::Client>` `:6443`) & Docker/Swarm (`bollard` via tunnel). |
+| `GET` | `/api/v1/workloads/{runtime}/{id}` | `viewer+` | Inspect workload spec, conditions, endpoints, and sanitized YAML/JSON. |
+| `POST` | `/api/v1/workloads/{runtime}/{id}/scale` | `operator+` | Scale K8s Deployment or Docker Swarm service (`0..500`). |
+| `POST` | `/api/v1/workloads/{runtime}/{id}/restart` | `operator+` | Rolling restart (K8s) or Docker container restart via `AgentCommand`. |
+| `POST` | `/api/v1/workloads/k8s/{id}/rollback` | `operator+` | Roll back K8s Deployment to target `revision`. |
+| `POST` | `/api/v1/workloads/k8s/apply` | `operator+` | Apply validated K8s YAML manifest (`800 ms` dial fail-fast). |
+| `GET` | `/api/v1/workloads/k8s/pods/{ns}/{pod}/logs` | `viewer+` (SSE) | Direct LAN K8s Pod log SSE stream via `kube-rs`. |
+| `GET` | `/api/v1/workloads/{runtime}/{id}/exec` | `operator+` (WS) | Interactive Pod (`kube-rs`) or Container (`bollard` + `TunnelFrame`) exec WebSocket. |
+
+### Group 5 — `metrics` (`telemetry` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/metrics/overview` | `viewer+` | Workspace fleet summary (online/total nodes, CPU/RAM/disk totals, recent trends, `checked_at`; offline nodes render `--`). |
+| `GET` | `/api/v1/metrics/nodes/{id}` | `viewer+` | Time-series query (`range=15m|1h|6h|24h|7d|30d`); routes `<= 6h` to `node_metrics_raw`, `> 6h` to `node_metrics_1m`. |
+
+### Group 6 — `logs` (`logs` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/logs/query` | `viewer+` | Query agent `4 MiB` circular byte slab (`memchr::memmem` `8 KB` reverse scan), `limit <= 100`. |
+| `GET` | `/api/v1/logs/histogram` | `viewer+` | Time-bucketed log counts (`ERROR`, `WARN`, `INFO`) from agent ring window. |
+| `GET` | `/api/v1/logs/stream` | `viewer+` (WS) | Real-time `100 ms` micro-batched tail (`<= 200` lines/batch), scrubbed by `InStreamRedactor` + `[repeated xN]`. |
+
+### Group 7 — `alerts` & `incidents` (`alerts` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/alerts/rules` (`/{id}`) | `viewer+` / `operator+` | Manage `alert_rules` (`window_secs` validated `15..=86400` at API boundary, `severity IN ('info','warning','critical')`, `silenced_until`, `notify_channels`). |
+| `GET` | `/api/v1/alerts/slos` | `viewer+` | 30-day availability & error-budget rollups computed from `incidents` + `node_metrics_1m`. |
+| `GET` | `/api/v1/incidents` (`/{id}`) | `viewer+` | Cursor-paginated `incidents` filtered by `status` (`open|acknowledged|resolved`), `severity`. |
+| `POST` | `/api/v1/incidents/{id}/{ack,resolve}` | `operator+` | Transition `incidents.status` (`open -> acknowledged -> resolved`) + `audit_events` entry. |
+
+### Group 8 — `backups` (`backups` module)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`). |
+| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Dispatch manual backup (`AgentCommand::RunBackup`) over `TunnelFrame`. |
+| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued|running|succeeded|failed`, `sha256_manifest`, `bytes_compressed`). |
+| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses a dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) to verify object presence, Object Lock status, `X25519` envelope header, and `sha256_manifest` (never granting edge nodes read/delete access). |
+| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Dispatch `dry_run` or live restore via `TunnelFrame` (user-supplied transient `X25519` private key, never stored). |
+
+### Group 9 — `automation` & `settings`/`audit` (`automation` & `auth` modules)
+| Method | Path | Role Gate | Description |
+| :--- | :--- | :--- | :--- |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/automation/playbooks` (`/{id}`) | `viewer+` / `admin` | Manage `automation_playbooks` (`trigger_kind IN ('incident','node_offline','cron')`, typed `compiled_command`). |
+| `POST` | `/api/v1/automation/playbooks/{id}/trigger` | `operator+` | Execute typed `AgentCommand` playbook on target node and record in `audit_events`. |
+| `GET`/`PUT` | `/api/v1/settings` | `admin` | Manage `workspaces.settings` JSONB (retention, `X25519` backup public key, Webhook & Telegram channels). |
+| `POST` | `/api/v1/settings/channels/test` | `admin` | Send synthetic test alert to configured Webhook or Telegram bot channel. |
+| `GET`/`POST`/`PATCH`/`DELETE` | `/api/v1/workspaces/members` (`/{user_id}`) | `admin` | Manage `workspace_members` RBAC (`admin`, `operator`, `viewer`) & workspace `api_key` tokens. |
+| `GET` | `/api/v1/audit` | `admin` | Cursor-paginated immutable `audit_events` (`actor_user_id`, `action`, `target_type`, `metadata`, `occurred_at`). |
+
+---
+
+## 5. WebSocket & Multiplexed `TunnelFrame` Contracts
+
+- **Log Stream `100 ms` Batch (`/api/v1/logs/stream`)**: Emits `{"type":"log_batch","seq":1042,"dropped":0,"items":[{"ts":"...","node":"edge-01","source":"docker:api","level":"WARN","line":"... [REDACTED]"}]}` every **`100 ms`** or **`200` lines**, whichever comes first.
+- **Exec & Step-Up Host PTY WS**: Client sends `{"type":"stdin","data_b64":"..."}` / `{"type":"resize","cols":120,"rows":36}`; server emits `stdout`/`stderr`/`exit`. Idle timeouts: `15m` (Exec), `30m` max (`Host PTY`).
+- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch`, `LogBatch`, `RpcRequest { id, cmd: AgentCommand }`, `RpcResponse { id, resp: AgentResponse }`, `StreamData`, and `StreamClose` (`<= 1 MiB` frame cap).

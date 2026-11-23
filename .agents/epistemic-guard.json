@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schemaVersion": "2.0.0",
+  "enabled": true,
+  "orchestratorSourceGuard": {
+    "enabled": true,
+    "allowedOrchestratorPrefixes": [
+      ".agents/",
+      ".agent/",
+      "docs/superpowers/",
+      "docs/plans/"
+    ],
+    "protectedPathPrefixes": [],
+    "guardedExtensions": [
+      ".rs",
+      ".toml",
+      ".sql",
+      ".vue",
+      ".ts",
+      ".css",
+      ".sh"
+    ]
+  },
+  "readBeforeEditGate": {
+    "enabled": true,
+    "guardedExtensions": [
+      ".rs",
+      ".toml",
+      ".sql",
+      ".vue",
+      ".ts",
+      ".css",
+      ".sh"
+    ],
+    "guardedFilenames": [
+      "cargo.toml",
+      "cargo.lock",
+      "package.json",
+      "dockerfile",
+      "justfile"
+    ]
+  }
+}

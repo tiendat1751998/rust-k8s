@@ -4,6 +4,7 @@
 
 pub mod alerts;
 pub mod auth;
+pub mod automation;
 pub mod backups;
 pub mod config;
 pub mod db;

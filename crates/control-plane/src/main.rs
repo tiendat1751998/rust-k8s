@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
     let backup_handles = spawn_backup_workers(&state);
     let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);
     let alerts_handle = control_plane::alerts::spawn_evaluator(&state);
+    let automation_handle = control_plane::automation::spawn_runner(&state);
     let router = build_router(state);
 
     let listener = TcpListener::bind(config.control_plane_addr)
@@ -100,6 +101,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(err) = alerts_handle.await {
         tracing::warn!(error = %err, "alerts evaluator worker join failed");
+    }
+    if let Err(err) = automation_handle.await {
+        tracing::warn!(error = %err, "automation runner worker join failed");
     }
     if let Err(err) = probe_handle.await {
         tracing::warn!(error = %err, "readiness probe task join failed");

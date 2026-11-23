@@ -10,7 +10,7 @@ const MAX_CHANNEL_SECRET_LEN: usize = 512;
 const MAX_TELEGRAM_CHAT_ID_LEN: usize = 128;
 const MAX_TELEGRAM_TOKEN_LEN: usize = 256;
 
-fn mask_channel_secret(raw: &str) -> String {
+pub(crate) fn mask_channel_secret(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() >= 8 {
         let tail: String = trimmed
@@ -27,7 +27,7 @@ fn mask_channel_secret(raw: &str) -> String {
     }
 }
 
-fn is_masked_secret_placeholder(raw: &str) -> bool {
+pub(crate) fn is_masked_secret_placeholder(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed == "[REDACTED]" || trimmed.starts_with("****")
 }
@@ -149,15 +149,7 @@ pub fn merge_preserved_channel_secrets(
     Ok(incoming)
 }
 
-fn validate_webhook_channel_obj(
-    map: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), AppError> {
-    let Some(raw_url) = map.get("url").and_then(|v| v.as_str()) else {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "webhook channel object must include string field 'url'",
-        ));
-    };
+pub(crate) fn validate_webhook_url_str(raw_url: &str) -> Result<String, AppError> {
     let trimmed_url = raw_url.trim();
     if trimmed_url.is_empty() || trimmed_url.len() > MAX_CHANNEL_URL_BYTES {
         return Err(AppError::new(
@@ -170,12 +162,81 @@ fn validate_webhook_channel_obj(
     if !matches!(parsed.scheme(), "https" | "http")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.host_str().is_none()
+        || parsed.port_or_known_default().is_none()
     {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "webhook URL must use http/https without userinfo",
         ));
     }
+    Ok(trimmed_url.to_owned())
+}
+
+pub(crate) fn validate_webhook_secret_str(raw_secret: &str) -> Result<String, AppError> {
+    let secret = raw_secret.trim();
+    if is_masked_secret_placeholder(secret) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "webhook 'secret' must not use a redacted placeholder",
+        ));
+    }
+    if secret.chars().count() > MAX_CHANNEL_SECRET_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "webhook 'secret' exceeds maximum length of 512 characters",
+        ));
+    }
+    Ok(secret.to_owned())
+}
+
+pub(crate) fn validate_telegram_chat_id_str(raw_chat: &str) -> Result<String, AppError> {
+    let chat_id = raw_chat.trim();
+    if chat_id.is_empty() || chat_id.chars().count() > MAX_TELEGRAM_CHAT_ID_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "telegram 'chat_id' must be 1..=128 characters",
+        ));
+    }
+    Ok(chat_id.to_owned())
+}
+
+pub(crate) fn validate_telegram_bot_token_str(raw_tok: &str) -> Result<String, AppError> {
+    let tok = raw_tok.trim();
+    if tok.is_empty() || tok.chars().count() > MAX_TELEGRAM_TOKEN_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "telegram 'bot_token' must be 1..=256 characters",
+        ));
+    }
+    if is_masked_secret_placeholder(tok) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "telegram 'bot_token' must not use a redacted placeholder",
+        ));
+    }
+    if tok
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "telegram 'bot_token' contains invalid URL or whitespace characters",
+        ));
+    }
+    Ok(tok.to_owned())
+}
+
+fn validate_webhook_channel_obj(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    let Some(raw_url) = map.get("url").and_then(|v| v.as_str()) else {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "webhook channel object must include string field 'url'",
+        ));
+    };
+    validate_webhook_url_str(raw_url)?;
     if let Some(secret_val) = map.get("secret")
         && !secret_val.is_null()
     {
@@ -185,19 +246,7 @@ fn validate_webhook_channel_obj(
                 "webhook channel 'secret' must be a string",
             ));
         };
-        let secret = raw_secret.trim();
-        if is_masked_secret_placeholder(secret) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "webhook 'secret' must not use a redacted placeholder",
-            ));
-        }
-        if secret.chars().count() > MAX_CHANNEL_SECRET_LEN {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "webhook 'secret' exceeds maximum length of 512 characters",
-            ));
-        }
+        validate_webhook_secret_str(raw_secret)?;
     }
     Ok(())
 }
@@ -211,13 +260,7 @@ fn validate_telegram_channel_obj(
             "telegram channel object must include string field 'chat_id'",
         ));
     };
-    let chat_id = raw_chat.trim();
-    if chat_id.is_empty() || chat_id.chars().count() > MAX_TELEGRAM_CHAT_ID_LEN {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "telegram 'chat_id' must be 1..=128 characters",
-        ));
-    }
+    validate_telegram_chat_id_str(raw_chat)?;
     if let Some(tok_val) = map.get("bot_token")
         && !tok_val.is_null()
     {
@@ -227,28 +270,7 @@ fn validate_telegram_channel_obj(
                 "telegram channel 'bot_token' must be a string",
             ));
         };
-        let tok = raw_tok.trim();
-        if tok.is_empty() || tok.chars().count() > MAX_TELEGRAM_TOKEN_LEN {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "telegram 'bot_token' must be 1..=256 characters",
-            ));
-        }
-        if is_masked_secret_placeholder(tok) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "telegram 'bot_token' must not use a redacted placeholder",
-            ));
-        }
-        if tok
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
-        {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "telegram 'bot_token' contains invalid URL or whitespace characters",
-            ));
-        }
+        validate_telegram_bot_token_str(raw_tok)?;
     }
     Ok(())
 }

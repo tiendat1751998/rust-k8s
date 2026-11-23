@@ -38,7 +38,7 @@ pub fn paginated_json<T: Serialize>(
     ))
 }
 
-/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/agents/*`, `/api/v1/hosts/*`, `/api/v1/backups/*`, and hardened middleware.
+/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/agents/*`, `/api/v1/hosts/*`, `/api/v1/backups/*`, `/api/v1/automation/*`, `/api/v1/settings*`, `/api/v1/workspaces/members*`, `/api/v1/audit`, and hardened middleware.
 pub fn build_router(state: AppState) -> Router {
     let rest_routes = Router::new()
         .nest("/api/v1/auth", crate::auth::router())
@@ -47,7 +47,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::logs::rest_router())
         .merge(crate::backups::router())
         .merge(crate::workloads::rest_router())
-        .merge(crate::alerts::router());
+        .merge(crate::alerts::router())
+        .merge(crate::automation::router());
     let long_backup_routes =
         apply_rest_timeout_with(crate::backups::long_ops_router(), Duration::from_secs(300));
     let stream_routes = crate::inventory::stream_router()

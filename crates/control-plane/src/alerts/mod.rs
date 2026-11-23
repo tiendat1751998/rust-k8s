@@ -1,5 +1,6 @@
 //! Alerts domain module: threshold rules, continuous hysteresis evaluator, incidents, SLOs, and SSRF-safe notifiers.
 
+pub mod channel_validation;
 pub mod evaluator;
 pub mod incidents;
 pub mod notifiers;

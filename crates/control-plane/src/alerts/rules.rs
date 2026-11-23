@@ -20,7 +20,8 @@ use crate::{AlertSeverity, AppState};
 use super::rule_validation::map_json_rejection;
 pub use super::rule_validation::{
     AlertRuleDto, CreateAlertRuleRequest, ListRulesQuery, MAX_WINDOW_SECS, MIN_WINDOW_SECS,
-    UpdateAlertRuleRequest, ValidatedRuleInput, validate_rule_input,
+    UpdateAlertRuleRequest, ValidatedRuleInput, merge_preserved_channel_secrets,
+    redact_notify_channels, validate_rule_input,
 };
 
 fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
@@ -36,7 +37,7 @@ fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
         window_secs: row.try_get("window_secs")?,
         severity: row.try_get::<String, _>("severity")?.parse()?,
         target_scope: target_scope.0,
-        notify_channels: notify_channels.0,
+        notify_channels: redact_notify_channels(&notify_channels.0),
         silenced_until: row.try_get("silenced_until")?,
         enabled: row.try_get("enabled")?,
         created_at: row.try_get("created_at")?,
@@ -275,7 +276,14 @@ pub async fn update_rule(
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "alert rule not found"));
     };
+    let raw_existing_channels = existing_row
+        .try_get::<sqlx::types::Json<serde_json::Value>, _>("notify_channels")?
+        .0;
     let cur = map_rule_row(&existing_row)?;
+    let merged_notify_channels = match req.notify_channels {
+        Some(incoming) => merge_preserved_channel_secrets(&raw_existing_channels, incoming)?,
+        None => raw_existing_channels,
+    };
 
     let v = validate_rule_input(
         req.name.as_deref().unwrap_or(&cur.name),
@@ -287,7 +295,7 @@ pub async fn update_rule(
         req.window_secs.unwrap_or(cur.window_secs),
         req.severity.as_deref().unwrap_or(cur.severity.as_str()),
         req.target_scope.unwrap_or(cur.target_scope),
-        req.notify_channels.unwrap_or(cur.notify_channels),
+        merged_notify_channels,
         req.silenced_until.unwrap_or(cur.silenced_until),
         req.enabled.unwrap_or(cur.enabled),
     )?;

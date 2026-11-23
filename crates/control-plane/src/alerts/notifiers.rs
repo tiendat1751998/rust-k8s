@@ -43,6 +43,20 @@ pub enum PendingNotification {
     },
 }
 
+fn redact_webhook_url_for_debug(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return "[REDACTED_INVALID_URL]".to_owned();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "[REDACTED_INVALID_URL]".to_owned();
+    };
+    let scheme = parsed.scheme();
+    match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}/[REDACTED]"),
+        None => format!("{scheme}://{host}/[REDACTED]"),
+    }
+}
+
 impl fmt::Debug for PendingNotification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -53,7 +67,7 @@ impl fmt::Debug for PendingNotification {
                 ..
             } => f
                 .debug_struct("Webhook")
-                .field("url", url)
+                .field("url", &redact_webhook_url_for_debug(url))
                 .field("has_secret", &secret.is_some())
                 .field("incident_id", incident_id)
                 .finish(),

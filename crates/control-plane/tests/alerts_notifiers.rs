@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use common::IncidentId;
-use control_plane::alerts::{NotifierClient, NotifierError};
+use control_plane::alerts::{NotifierClient, NotifierError, PendingNotification};
 use control_plane::config::{AppConfig, IpCidr};
 use hmac::{Hmac, Mac};
 use secrecy::SecretString;
@@ -235,4 +235,46 @@ async fn live_notifier_signs_hmac_blocks_302_redirect_and_caps_response() {
     assert_eq!(size_err, NotifierError::ResponseTooLarge);
 
     shutdown.cancel();
+}
+
+#[test]
+fn pending_notification_debug_redacts_webhook_path_and_query_and_telegram_token() {
+    let webhook = PendingNotification::Webhook {
+        url: "https://hooks.slack.com:8443/services/T000/B000/SECRET_BEARER?token=abc123"
+            .to_owned(),
+        secret: Some(SecretString::from("my-hmac-secret".to_owned())),
+        incident_id: IncidentId::new_v4(),
+        payload: json!({ "event": "incident.fired" }),
+    };
+    let debug_webhook = format!("{webhook:?}");
+    assert!(
+        debug_webhook.contains("https://hooks.slack.com:8443/[REDACTED]"),
+        "expected scheme://host:port/[REDACTED], got {debug_webhook}"
+    );
+    assert!(!debug_webhook.contains("SECRET_BEARER"));
+    assert!(!debug_webhook.contains("abc123"));
+    assert!(!debug_webhook.contains("/services/"));
+    assert!(!debug_webhook.contains("my-hmac-secret"));
+
+    let webhook_default_port = PendingNotification::Webhook {
+        url: "https://discord.com/api/webhooks/123456/secret-webhook-token".to_owned(),
+        secret: None,
+        incident_id: IncidentId::new_v4(),
+        payload: json!({ "event": "incident.fired" }),
+    };
+    let debug_default = format!("{webhook_default_port:?}");
+    assert!(
+        debug_default.contains("https://discord.com/[REDACTED]"),
+        "expected https://discord.com/[REDACTED], got {debug_default}"
+    );
+    assert!(!debug_default.contains("secret-webhook-token"));
+
+    let telegram = PendingNotification::Telegram {
+        bot_token: SecretString::from("123456:ABC-DEF-SECRET-BOT-TOKEN".to_owned()),
+        chat_id: "-10012345".to_owned(),
+        message: "node offline".to_owned(),
+    };
+    let debug_tg = format!("{telegram:?}");
+    assert!(!debug_tg.contains("ABC-DEF-SECRET-BOT-TOKEN"));
+    assert!(debug_tg.contains("[REDACTED]"));
 }

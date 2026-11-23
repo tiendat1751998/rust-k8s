@@ -9,7 +9,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{NodeId, RuleId, UserId, WorkspaceId};
-use control_plane::alerts::rules::validate_rule_input;
+use control_plane::alerts::rules::{
+    merge_preserved_channel_secrets, redact_notify_channels, validate_rule_input,
+};
 use control_plane::alerts::{
     AlertOperator, IncidentStatus, MetricKind, compute_incident_fingerprint, compute_slo_summary,
     evaluate_metric_hysteresis, evaluate_node_offline_hysteresis,
@@ -250,6 +252,118 @@ async fn alert_rule_boundary_validation_rejects_invalid_inputs_and_viewer_mutati
         compute_incident_fingerprint(r1, Some(n1), MetricKind::CpuPct)
     );
     assert_eq!(IncidentStatus::Open.as_str(), "open");
+}
+
+#[tokio::test]
+async fn inline_channel_secrets_mask_preserve_on_update_and_validate_telegram_fields() {
+    let stored = json!([
+        {
+            "kind": "webhook",
+            "url": "https://hooks.example.com/services/T1/B1/secret_path",
+            "secret": "whsec_live_super_secret_9876"
+        },
+        {
+            "kind": "telegram",
+            "chat_id": "-10099887766",
+            "bot_token": "987654:ABC-LIVE-TELEGRAM-TOKEN-1234"
+        }
+    ]);
+
+    // Redaction must hide inline secret and bot_token while keeping non-secret metadata
+    let redacted = redact_notify_channels(&stored);
+    assert_eq!(redacted[0]["secret"], "****9876");
+    assert_eq!(redacted[1]["bot_token"], "****1234");
+    assert!(
+        !redacted
+            .to_string()
+            .contains("whsec_live_super_secret_9876")
+    );
+    assert!(
+        !redacted
+            .to_string()
+            .contains("ABC-LIVE-TELEGRAM-TOKEN-1234")
+    );
+
+    // Create must reject masked placeholders and invalid telegram/webhook fields
+    let op_app = lazy_authed_alerts_router(WorkspaceRole::Operator);
+    let reject_cases = [
+        json!({
+            "name": "masked-wh-create",
+            "metric_name": "cpu_pct",
+            "operator": "gt",
+            "threshold": 90.0,
+            "window_secs": 60,
+            "severity": "warning",
+            "notify_channels": [{ "kind": "webhook", "url": "https://hooks.example.com/a", "secret": "****9876" }]
+        }),
+        json!({
+            "name": "redacted-tg-create",
+            "metric_name": "cpu_pct",
+            "operator": "gt",
+            "threshold": 90.0,
+            "window_secs": 60,
+            "severity": "warning",
+            "notify_channels": [{ "kind": "telegram", "chat_id": "-100123", "bot_token": "[REDACTED]" }]
+        }),
+        json!({
+            "name": "missing-tg-chat",
+            "metric_name": "cpu_pct",
+            "operator": "gt",
+            "threshold": 90.0,
+            "window_secs": 60,
+            "severity": "warning",
+            "notify_channels": [{ "kind": "telegram", "chat_id": "   " }]
+        }),
+        json!({
+            "name": "bad-tg-token-chars",
+            "metric_name": "cpu_pct",
+            "operator": "gt",
+            "threshold": 90.0,
+            "window_secs": 60,
+            "severity": "warning",
+            "notify_channels": [{ "kind": "telegram", "chat_id": "-100123", "bot_token": "123:abc/evil?x=1" }]
+        }),
+        json!({
+            "name": "oversize-wh-url",
+            "metric_name": "cpu_pct",
+            "operator": "gt",
+            "threshold": 90.0,
+            "window_secs": 60,
+            "severity": "warning",
+            "notify_channels": [{ "kind": "webhook", "url": format!("https://hooks.example.com/{}", "a".repeat(2040)) }]
+        }),
+    ];
+    for payload in reject_cases {
+        let (st, err) = send_json(&op_app, Method::POST, "/api/v1/alerts/rules", payload).await;
+        assert_eq!(
+            (st, err["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+        );
+    }
+
+    // Update preserving masked placeholders keeps real DB secrets intact
+    let incoming_masked = json!([
+        {
+            "kind": "webhook",
+            "url": "https://hooks.example.com/services/T1/B1/secret_path",
+            "secret": "****9876"
+        },
+        {
+            "kind": "telegram",
+            "chat_id": "-10099887766",
+            "bot_token": "[REDACTED]"
+        }
+    ]);
+    let merged = merge_preserved_channel_secrets(&stored, incoming_masked).unwrap();
+    assert_eq!(merged[0]["secret"], "whsec_live_super_secret_9876");
+    assert_eq!(
+        merged[1]["bot_token"],
+        "987654:ABC-LIVE-TELEGRAM-TOKEN-1234"
+    );
+
+    // New channel on update with masked placeholder (no stored secret to preserve) must fail
+    let unmatched = json!([{ "kind": "webhook", "url": "https://other.example.com/hook", "secret": "****1111" }]);
+    assert!(merge_preserved_channel_secrets(&stored, unmatched).is_err());
 }
 
 #[test]

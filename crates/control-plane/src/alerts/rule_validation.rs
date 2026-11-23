@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use common::{ClusterId, ErrorCode, NodeId, RuleId, WorkspaceId};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::channel_validation::validate_notify_channels;
+pub use super::channel_validation::{merge_preserved_channel_secrets, redact_notify_channels};
 use crate::AlertSeverity;
 use crate::alerts::{AlertOperator, MetricKind};
 use crate::error::AppError;
@@ -14,7 +16,6 @@ pub const MIN_WINDOW_SECS: i32 = 15;
 pub const MAX_WINDOW_SECS: i32 = 86_400;
 const MAX_RULE_NAME_LEN: usize = 128;
 const MAX_SCOPE_NODE_IDS: usize = 200;
-const MAX_NOTIFY_CHANNELS: usize = 16;
 
 const fn default_window_secs() -> i32 {
     60
@@ -227,68 +228,6 @@ fn validate_target_scope(scope: &serde_json::Value) -> Result<(), AppError> {
                 )
             })?;
             let _: NodeId = raw.parse()?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_notify_channels(channels: &serde_json::Value) -> Result<(), AppError> {
-    let Some(arr) = channels.as_array() else {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "notify_channels must be a JSON array",
-        ));
-    };
-    if arr.len() > MAX_NOTIFY_CHANNELS {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "notify_channels exceeds maximum of 16 channels",
-        ));
-    }
-    for entry in arr {
-        match entry {
-            serde_json::Value::String(kind) => {
-                if !matches!(kind.trim(), "webhook" | "telegram") {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        format!("unsupported notify channel '{kind}'"),
-                    ));
-                }
-            }
-            serde_json::Value::Object(map) => {
-                let kind = map.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                match kind {
-                    "webhook" => {
-                        if let Some(raw_url) = map.get("url").and_then(|v| v.as_str()) {
-                            let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|_| {
-                                AppError::new(ErrorCode::InvalidInput, "invalid webhook URL syntax")
-                            })?;
-                            if !matches!(parsed.scheme(), "https" | "http")
-                                || !parsed.username().is_empty()
-                                || parsed.password().is_some()
-                            {
-                                return Err(AppError::new(
-                                    ErrorCode::InvalidInput,
-                                    "webhook URL must use http/https without userinfo",
-                                ));
-                            }
-                        }
-                    }
-                    "telegram" => {}
-                    _ => {
-                        return Err(AppError::new(
-                            ErrorCode::InvalidInput,
-                            "channel object kind must be 'webhook' or 'telegram'",
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "notify_channels entries must be channel names or objects",
-                ));
-            }
         }
     }
     Ok(())

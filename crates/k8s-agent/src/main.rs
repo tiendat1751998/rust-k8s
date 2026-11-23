@@ -1,18 +1,94 @@
-//! Wave 0 k8s-agent binary entrypoint (single-threaded Tokio runtime, zero inbound ports).
+//! Edge daemon binary entrypoint (`current_thread` Tokio runtime, loopback-only diagnostics, outbound tunnel).
 
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+
+use k8s_agent::config::AgentConfig;
+use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,k8s_agent=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let config = Arc::new(AgentConfig::from_env().context("loading k8s-agent configuration")?);
+    let telemetry = Arc::new(AgentTelemetryState::new());
+    let shutdown = CancellationToken::new();
+
+    let (health_addr, health_handle) = bind_health_server(
+        config.health_bind,
+        telemetry.clone(),
+        shutdown.child_token(),
+    )
+    .await
+    .context("starting loopback health/metrics endpoint")?;
 
     tracing::info!(
         service = "k8s-agent",
         version = env!("CARGO_PKG_VERSION"),
-        max_frame_bytes = common::MAX_TUNNEL_FRAME_BYTES,
-        "k8s-agent Wave 0 shell initialized"
+        health_bind = %health_addr,
+        control_plane_url = %config.control_plane_url,
+        host_shell_enabled = config.enable_host_shell,
+        "k8s-agent initialized"
     );
 
+    let dispatcher = Arc::new(AgentDispatcher::from_config(&config));
+    let tunnel_handle = tokio::spawn(run_tunnel_client(
+        config,
+        telemetry,
+        dispatcher,
+        TunnelClientConfig::default(),
+        shutdown.child_token(),
+    ));
+
+    wait_for_shutdown(shutdown.clone()).await;
+    shutdown.cancel();
+
+    if let Err(err) = tunnel_handle.await {
+        tracing::warn!(error = %err, "tunnel client task join failed");
+    }
+    if let Err(err) = health_handle.await {
+        tracing::warn!(error = %err, "health server task join failed");
+    }
+    tracing::info!("k8s-agent shutdown complete");
     Ok(())
+}
+
+async fn wait_for_shutdown(shutdown: CancellationToken) {
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        res = tokio::signal::ctrl_c() => {
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "failed to listen for Ctrl+C signal");
+            }
+            tracing::info!("received SIGINT/Ctrl+C, initiating k8s-agent shutdown");
+        }
+        () = terminate => {
+            tracing::info!("received SIGTERM, initiating k8s-agent shutdown");
+        }
+    }
 }

@@ -15,6 +15,7 @@ argon2 = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }
@@ -37,3 +38,7 @@ zeroize = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 sqlx = { workspace = true, features = ["tls-rustls-ring"] }
+
+[dev-dependencies]
+k8s-agent = { path = "../k8s-agent" }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }

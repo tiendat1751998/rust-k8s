@@ -146,6 +146,9 @@ pub async fn metrics(
     let errors_5xx_total = metrics.errors_5xx_total();
     let uptime_secs = metrics.uptime_seconds();
     let ephemeral_active = state.ephemeral_tokens.active_len();
+    let tunnel_agents_connected = state.tunnel_hub.connected_count();
+    let tunnel_rpc_requests_total = state.tunnel_hub.rpc_requests_total();
+    let tunnel_rpc_timeouts_total = state.tunnel_hub.rpc_timeouts_total();
 
     let body = format!(
         "# HELP control_plane_up Process liveness gauge.\n\
@@ -160,6 +163,15 @@ pub async fn metrics(
          # HELP control_plane_tunnel_hub_up Tunnel hub liveness status.\n\
          # TYPE control_plane_tunnel_hub_up gauge\n\
          control_plane_tunnel_hub_up {tunnel_up}\n\
+         # HELP control_plane_tunnel_agents_connected Active edge agent WebSocket tunnels.\n\
+         # TYPE control_plane_tunnel_agents_connected gauge\n\
+         control_plane_tunnel_agents_connected {tunnel_agents_connected}\n\
+         # HELP control_plane_tunnel_rpc_requests_total Total RPC and stream requests dispatched over tunnels.\n\
+         # TYPE control_plane_tunnel_rpc_requests_total counter\n\
+         control_plane_tunnel_rpc_requests_total {tunnel_rpc_requests_total}\n\
+         # HELP control_plane_tunnel_rpc_timeouts_total Total timed-out agent RPC requests.\n\
+         # TYPE control_plane_tunnel_rpc_timeouts_total counter\n\
+         control_plane_tunnel_rpc_timeouts_total {tunnel_rpc_timeouts_total}\n\
          # HELP control_plane_http_requests_total Total HTTP requests processed.\n\
          # TYPE control_plane_http_requests_total counter\n\
          control_plane_http_requests_total {requests_total}\n\

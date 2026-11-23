@@ -1,0 +1,174 @@
+//! Host inventory, outbound agent WebSocket tunnel hub, and per-node enrollment tokens.
+
+pub mod hosts;
+pub mod node_state;
+pub mod tokens;
+pub mod tunnel_hub;
+pub mod tunnel_session;
+pub mod tunnel_stream;
+
+use core::fmt;
+use core::str::FromStr;
+
+use axum::Router;
+use axum::routing::{get, post};
+use common::DomainError;
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+
+pub use node_state::{
+    ConnectedAgentDto, HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, LiveNodeTelemetry,
+    StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness,
+};
+pub use tunnel_hub::TunnelHub;
+pub use tunnel_stream::AgentStreamHandle;
+
+/// Canonical node runtime kind matching `nodes.runtime_kind` PostgreSQL constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    BareMetal,
+    Docker,
+    DockerSwarm,
+    Kubernetes,
+}
+
+impl RuntimeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BareMetal => "bare_metal",
+            Self::Docker => "docker",
+            Self::DockerSwarm => "docker_swarm",
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RuntimeKind {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "bare_metal" => Ok(Self::BareMetal),
+            "docker" => Ok(Self::Docker),
+            "docker_swarm" => Ok(Self::DockerSwarm),
+            "kubernetes" => Ok(Self::Kubernetes),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid runtime_kind '{other}'; expected bare_metal, docker, docker_swarm, or kubernetes"
+            ))),
+        }
+    }
+}
+
+/// Canonical node tunnel lifecycle status matching `nodes.status` PostgreSQL constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatus {
+    Online,
+    Degraded,
+    Offline,
+}
+
+impl NodeStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Degraded => "degraded",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+impl fmt::Display for NodeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NodeStatus {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "online" => Ok(Self::Online),
+            "degraded" => Ok(Self::Degraded),
+            "offline" => Ok(Self::Offline),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid node status '{other}'; expected online, degraded, or offline"
+            ))),
+        }
+    }
+}
+
+/// Timeout-protected REST routes for `/api/v1/agents/*` and `/api/v1/hosts/*`.
+pub fn rest_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/agents/tokens", post(tokens::issue_agent_token))
+        .route("/api/v1/agents", get(hosts::list_connected_agents))
+        .route("/api/v1/hosts", get(hosts::list_hosts))
+        .route(
+            "/api/v1/hosts/{id}",
+            get(hosts::get_host).delete(hosts::delete_host),
+        )
+}
+
+/// Timeout-exempt long-lived WebSocket route for outbound `k8s-agent` tunnels.
+pub fn stream_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/agents/tunnel",
+        get(tunnel_session::agent_tunnel_ws),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::Arc;
+
+    use common::{ErrorCode, NodeId, WorkspaceId};
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use super::{RuntimeKind, TunnelHub, tokens::AuthenticatedNode};
+
+    #[test]
+    fn slot_reservation_rejects_duplicate_and_prevents_stale_drop_eviction() {
+        let hub = Arc::new(TunnelHub::new());
+        let node = AuthenticatedNode {
+            node_id: NodeId::new_v4(),
+            workspace_id: WorkspaceId::default_workspace(),
+            hostname: "edge-01".into(),
+            runtime_kind: RuntimeKind::Docker,
+        };
+
+        let first = hub
+            .reserve_session(node.clone(), CancellationToken::new())
+            .unwrap();
+        assert_eq!(hub.connected_count(), 1);
+
+        let dup = hub.reserve_session(node.clone(), CancellationToken::new());
+        assert!(matches!(dup, Err(err) if err.code() == ErrorCode::TunnelAlreadyActive));
+        assert_eq!(hub.connected_count(), 1);
+
+        first.guard.release_now();
+        assert_eq!(hub.connected_count(), 0);
+
+        let second = hub
+            .reserve_session(node.clone(), CancellationToken::new())
+            .unwrap();
+        assert_eq!(hub.connected_count(), 1);
+
+        hub.release_slot_if_matches(node.node_id, Uuid::new_v4());
+        assert_eq!(hub.connected_count(), 1);
+
+        drop(second.guard);
+        assert_eq!(hub.connected_count(), 0);
+    }
+}

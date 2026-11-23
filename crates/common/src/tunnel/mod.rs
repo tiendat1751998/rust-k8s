@@ -53,6 +53,22 @@ pub struct TunnelFrame {
     pub payload: Vec<u8>,
 }
 
+/// Handshake and periodic keep-alive metadata carried inside `FrameKind::Heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelHeartbeat {
+    pub agent_version: String,
+    pub os_arch: String,
+    pub host_shell_enabled: bool,
+    pub dropped_logs_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_active: Option<bool>,
+}
+
 fn bad_frame(msg: &str) -> DomainError {
     DomainError::InvalidFrame(msg.to_owned())
 }
@@ -186,5 +202,61 @@ impl TunnelFrame {
         let _len = frame_len_u32(self.payload.len())?;
         serde_json::from_slice(&self.payload)
             .map_err(|err| DomainError::InvalidInput(err.to_string()))
+    }
+
+    /// Encodes an [`RpcResponse`] into an `RpcResponse` tunnel frame within `MAX_TUNNEL_FRAME_BYTES`.
+    pub fn encode_rpc_response(resp: &RpcResponse) -> Result<Self, DomainError> {
+        let payload =
+            serde_json::to_vec(resp).map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        let _len = frame_len_u32(payload.len())?;
+        Ok(Self {
+            version: TUNNEL_PROTOCOL_VERSION,
+            stream_id: 0,
+            kind: FrameKind::RpcResponse,
+            payload,
+        })
+    }
+
+    /// Decodes an [`RpcResponse`] from an `RpcResponse` frame after enforcing frame size bounds.
+    pub fn decode_rpc_response(&self) -> Result<RpcResponse, DomainError> {
+        if self.version != TUNNEL_PROTOCOL_VERSION {
+            return Err(bad_frame(&format!("unsupported version {}", self.version)));
+        }
+        if self.kind != FrameKind::RpcResponse {
+            return Err(bad_frame("expected RpcResponse frame kind"));
+        }
+        let _len = frame_len_u32(self.payload.len())?;
+        serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))
+    }
+
+    /// Encodes a [`TunnelHeartbeat`] payload into a `Heartbeat` tunnel frame.
+    pub fn encode_heartbeat(hb: &TunnelHeartbeat) -> Result<Self, DomainError> {
+        let payload =
+            serde_json::to_vec(hb).map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        let _len = frame_len_u32(payload.len())?;
+        Ok(Self {
+            version: TUNNEL_PROTOCOL_VERSION,
+            stream_id: 0,
+            kind: FrameKind::Heartbeat,
+            payload,
+        })
+    }
+
+    /// Decodes an optional [`TunnelHeartbeat`] from a `Heartbeat` frame (`Ok(None)` when payload is empty).
+    pub fn decode_heartbeat(&self) -> Result<Option<TunnelHeartbeat>, DomainError> {
+        if self.version != TUNNEL_PROTOCOL_VERSION {
+            return Err(bad_frame(&format!("unsupported version {}", self.version)));
+        }
+        if self.kind != FrameKind::Heartbeat {
+            return Err(bad_frame("expected Heartbeat frame kind"));
+        }
+        let _len = frame_len_u32(self.payload.len())?;
+        if self.payload.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&self.payload)
+            .map(Some)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))
     }
 }

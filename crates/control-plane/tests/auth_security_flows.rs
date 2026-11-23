@@ -27,8 +27,8 @@ use control_plane::auth::{
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{
-    AppState, EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore, build_router,
-    build_router_with,
+    AppState, EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub,
+    build_router, build_router_with,
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
@@ -69,6 +69,7 @@ fn make_lazy_state() -> AppState {
         config: test_config(),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
+        tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
         shutdown: CancellationToken::new(),

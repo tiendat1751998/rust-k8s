@@ -342,8 +342,10 @@ dependencies = [
  "base64",
  "chrono",
  "common",
+ "futures-util",
  "hex",
  "hmac",
+ "k8s-agent",
  "rand",
  "secrecy",
  "serde",
@@ -353,6 +355,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "totp-rs",
  "tower",
@@ -997,10 +1000,21 @@ name = "k8s-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "common",
+ "futures-util",
+ "rand",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2002,6 +2016,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2020,8 +2044,12 @@ checksum = "5c14b3e8ebea4eb2577de77903e6c008d9ac80b5aae1f9ae781c5229ae935a44"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -2175,6 +2203,8 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror",
  "utf-8",

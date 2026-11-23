@@ -22,8 +22,8 @@ use control_plane::http::probes::{
     ReadinessChecks, ReadinessSnapshot, probe_once, spawn_readiness_probe,
 };
 use control_plane::{
-    AlertSeverity, AppState, EphemeralTokenStore, IncidentEventPayload, SystemEvent, build_router,
-    build_router_with,
+    AlertSeverity, AppState, EphemeralTokenStore, IncidentEventPayload, SystemEvent, TunnelHub,
+    build_router, build_router_with,
 };
 use serde_json::Value;
 use sqlx::error::{DatabaseError, ErrorKind};
@@ -65,6 +65,7 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         config: test_config(),
         readiness: readiness_rx,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
+        tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
         shutdown: CancellationToken::new(),

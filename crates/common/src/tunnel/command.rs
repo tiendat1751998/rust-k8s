@@ -1,4 +1,4 @@
-//! Bounded multiplexed tunnel framing and closed typed `AgentCommand` / `AgentResponse` RPCs.
+//! Closed `AgentCommand` / `AgentResponse` RPC enums, validated wrappers, and telemetry DTOs.
 
 use core::fmt;
 
@@ -10,101 +10,8 @@ use uuid::Uuid;
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
 
-pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
-pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
-const FRAME_HEADER_LEN: usize = 14;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum FrameKind {
-    Heartbeat = 1,
-    MetricsBatch = 2,
-    LogBatch = 3,
-    RpcRequest = 4,
-    RpcResponse = 5,
-    StreamData = 6,
-    StreamClose = 7,
-}
-
-impl FrameKind {
-    fn from_u8(byte: u8) -> Result<Self, DomainError> {
-        Ok(match byte {
-            1 => Self::Heartbeat,
-            2 => Self::MetricsBatch,
-            3 => Self::LogBatch,
-            4 => Self::RpcRequest,
-            5 => Self::RpcResponse,
-            6 => Self::StreamData,
-            7 => Self::StreamClose,
-            _ => return Err(bad_frame(&format!("unknown frame kind: {byte}"))),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunnelFrame {
-    pub version: u8,
-    pub stream_id: u64,
-    pub kind: FrameKind,
-    pub payload: Vec<u8>,
-}
-
-fn bad_frame(msg: &str) -> DomainError {
-    DomainError::InvalidFrame(msg.to_owned())
-}
-
 fn bad_in(msg: &'static str) -> DomainError {
     DomainError::InvalidInput(msg.to_owned())
-}
-
-fn frame_len_u32(len: usize) -> Result<u32, DomainError> {
-    u32::try_from(len)
-        .ok()
-        .filter(|_| len <= MAX_TUNNEL_FRAME_BYTES)
-        .ok_or(DomainError::FrameTooLarge {
-            size: len,
-            max: MAX_TUNNEL_FRAME_BYTES,
-        })
-}
-
-impl TunnelFrame {
-    /// Serializes a frame after verifying payload length fits within `MAX_TUNNEL_FRAME_BYTES`.
-    pub fn encode(&self) -> Result<Vec<u8>, DomainError> {
-        if self.version != TUNNEL_PROTOCOL_VERSION {
-            return Err(bad_frame(&format!("unsupported version {}", self.version)));
-        }
-        let payload_len = frame_len_u32(self.payload.len())?;
-        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + self.payload.len());
-        out.extend_from_slice(&[self.version, self.kind as u8]);
-        out.extend_from_slice(&self.stream_id.to_be_bytes());
-        out.extend_from_slice(&payload_len.to_be_bytes());
-        out.extend_from_slice(&self.payload);
-        Ok(out)
-    }
-
-    /// Decodes a wire frame, rejecting oversize payload lengths before allocating buffers.
-    pub fn decode(bytes: &[u8]) -> Result<Self, DomainError> {
-        let Some((hdr, body)) = bytes.split_first_chunk::<FRAME_HEADER_LEN>() else {
-            return Err(bad_frame("frame shorter than 14-byte header"));
-        };
-        let [ver, kb, s0, s1, s2, s3, s4, s5, s6, s7, l0, l1, l2, l3] = *hdr;
-        if ver != TUNNEL_PROTOCOL_VERSION {
-            return Err(bad_frame(&format!("unsupported version {ver}")));
-        }
-        let kind = FrameKind::from_u8(kb)?;
-        let stream_id = u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
-        let payload_len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
-        let expected = frame_len_u32(payload_len)? as usize;
-        if body.len() != expected {
-            return Err(bad_frame("frame length mismatch"));
-        }
-        Ok(Self {
-            version: ver,
-            stream_id,
-            kind,
-            payload: body.to_vec(),
-        })
-    }
 }
 
 /// Strictly validated `systemd` unit name (`[A-Za-z0-9@._-]{1,128}`, no `..` or leading `-`).
@@ -200,15 +107,12 @@ pub enum BackupDestKind {
     LocalNfs,
 }
 
-fn serialize_secret_string<S: serde::Serializer>(
-    s: &SecretString,
-    ser: S,
-) -> Result<S::Ok, S::Error> {
-    ser.serialize_str(s.expose_secret())
+fn serialize_redacted<S: serde::Serializer>(_: &SecretString, ser: S) -> Result<S::Ok, S::Error> {
+    ser.serialize_str("[REDACTED]")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentCommand {
     InspectHost {},
     ReadJournal {
@@ -265,7 +169,7 @@ pub enum AgentCommand {
         dest_kind: BackupDestKind,
         artifact_uri: String,
         dry_run: bool,
-        #[serde(serialize_with = "serialize_secret_string")]
+        #[serde(serialize_with = "serialize_redacted")]
         x25519_private_key: SecretString,
     },
     OpenHostPty {
@@ -280,6 +184,93 @@ pub enum AgentCommand {
     ListHostProcesses {
         limit: u16,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "AgentCommand",
+    tag = "kind",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum AgentCommandDef {
+    InspectHost {},
+    ReadJournal {
+        unit: ValidatedUnitName,
+        lines: u16,
+    },
+    StreamLogs {
+        source: Option<String>,
+        filter: Option<String>,
+        tail_lines: u16,
+    },
+    QueryLogs {
+        source: Option<String>,
+        query: Option<String>,
+        limit: u16,
+    },
+    QueryLogHistogram {
+        source: Option<String>,
+        query: Option<String>,
+        window_secs: u32,
+        bucket_secs: u32,
+    },
+    RestartContainer {
+        container_id: String,
+    },
+    ScaleSwarmService {
+        service_id: String,
+        replicas: u16,
+    },
+    DrainNode {
+        target_node: String,
+    },
+    ExecContainer {
+        container_id: String,
+        cmd: Vec<String>,
+        cols: u16,
+        rows: u16,
+    },
+    RunBackup {
+        run_id: BackupRunId,
+        policy_id: PolicyId,
+        driver: BackupDriver,
+        target_path_or_db: String,
+        secret_ref: SecretRefName,
+        x25519_public_key: String,
+        dest_kind: BackupDestKind,
+        dest_uri: String,
+    },
+    RunRestore {
+        run_id: BackupRunId,
+        driver: BackupDriver,
+        target_path_or_db: String,
+        secret_ref: SecretRefName,
+        dest_kind: BackupDestKind,
+        artifact_uri: String,
+        dry_run: bool,
+        x25519_private_key: SecretString,
+    },
+    OpenHostPty {
+        cols: u16,
+        rows: u16,
+    },
+    SystemdOp {
+        unit: ValidatedUnitName,
+        action: SystemdAction,
+    },
+    ListHostDisks {},
+    ListHostProcesses {
+        limit: u16,
+    },
+}
+
+impl<'de> Deserialize<'de> for AgentCommand {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let cmd = AgentCommandDef::deserialize(deserializer)?;
+        cmd.validate().map_err(serde::de::Error::custom)?;
+        Ok(cmd)
+    }
 }
 
 fn blank(s: &str) -> bool {
@@ -312,7 +303,9 @@ impl AgentCommand {
                 cmd,
                 cols: c,
                 rows: r,
-            } if blank(id) || cmd.is_empty() || !valid_pty(*c, *r) => "bad exec params",
+            } if blank(id) || cmd.first().is_none_or(|arg| blank(arg)) || !valid_pty(*c, *r) => {
+                "bad exec params"
+            }
             Self::RunBackup {
                 target_path_or_db: t,
                 x25519_public_key: k,

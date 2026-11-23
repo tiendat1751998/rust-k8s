@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use chrono::Utc;
 use common::{
-    AgentCommand, BackupDestKind, BackupDriver, BackupRunId, DomainError, ErrorCode, FrameKind,
-    InStreamRedactor, MAX_TUNNEL_FRAME_BYTES, REDACTOR_TAIL_CAPACITY, SecretRefName,
-    TUNNEL_PROTOCOL_VERSION, TunnelFrame, ValidatedUnitName,
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, BackupRunId,
+    DomainError, ErrorCode, FrameKind, HostDiskInfo, HostInspectInfo, HostProcessInfo,
+    InStreamRedactor, LogBatchItem, LogHistogramBucket, LogLevel, MAX_TUNNEL_FRAME_BYTES, NodeId,
+    REDACTOR_TAIL_CAPACITY, RpcRequest, RpcResponse, SecretRefName, TUNNEL_PROTOCOL_VERSION,
+    TunnelFrame, ValidatedUnitName,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
 
 fn mk_frame(payload: Vec<u8>) -> TunnelFrame {
     TunnelFrame {
@@ -83,7 +87,7 @@ fn validated_unit_name_and_secret_ref_enforce_allowlists() {
 }
 
 #[test]
-fn run_restore_debug_and_command_validation_enforce_security() {
+fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     let raw_key = "AGE-SECRET-KEY-1TESTPRIVATEKEYMATERIAL999999";
     let cmd = AgentCommand::RunRestore {
         run_id: BackupRunId::new_v4(),
@@ -97,40 +101,158 @@ fn run_restore_debug_and_command_validation_enforce_security() {
     };
     let dbg = format!("{cmd:?}");
     assert!(dbg.contains("[REDACTED]") && !dbg.contains(raw_key));
+
+    let audit_json = serde_json::to_string(&cmd).unwrap();
+    assert!(audit_json.contains(r#""x25519_private_key":"[REDACTED]""#));
+    assert!(!audit_json.contains(raw_key));
+
+    let req = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd,
+    };
+    let req_json = serde_json::to_string(&req).unwrap();
+    assert!(req_json.contains("[REDACTED]") && !req_json.contains(raw_key));
+
+    let wire = TunnelFrame::encode_rpc_request(&req)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded_frame = TunnelFrame::decode(&wire).unwrap();
+    assert_eq!(decoded_frame.kind, FrameKind::RpcRequest);
+    let decoded_req = decoded_frame.decode_rpc_request().unwrap();
+    assert_eq!(decoded_req.id, req.id);
+    match decoded_req.cmd {
+        AgentCommand::RunRestore {
+            x25519_private_key, ..
+        } => assert_eq!(x25519_private_key.expose_secret(), raw_key),
+        _ => panic!("expected RunRestore variant"),
+    }
+
+    let wrong_kind = TunnelFrame {
+        kind: FrameKind::Heartbeat,
+        ..decoded_frame
+    };
+    assert!(wrong_kind.decode_rpc_request().is_err());
+}
+
+#[test]
+fn agent_command_deserialize_enforces_validate_and_unknown_field_rejection() {
     assert!(
         serde_json::from_str::<AgentCommand>(r#"{"kind":"inspect_host","shell":"id"}"#).is_err()
     );
     let ok: AgentCommand = serde_json::from_str(r#"{"kind":"inspect_host"}"#).unwrap();
     assert!(matches!(ok, AgentCommand::InspectHost {}));
 
-    let invalid = [
-        AgentCommand::ScaleSwarmService {
-            service_id: "w".into(),
-            replicas: 501,
-        },
-        AgentCommand::QueryLogs {
-            source: None,
-            query: None,
-            limit: 101,
-        },
-        AgentCommand::QueryLogHistogram {
-            source: None,
-            query: None,
-            window_secs: 3600,
-            bucket_secs: 10,
-        },
+    let invalid_json = [
+        r#"{"kind":"scale_swarm_service","service_id":"web","replicas":501}"#,
+        r#"{"kind":"query_logs","source":null,"query":null,"limit":101}"#,
+        r#"{"kind":"query_log_histogram","source":null,"query":null,"window_secs":3600,"bucket_secs":0}"#,
+        r#"{"kind":"query_log_histogram","source":null,"query":null,"window_secs":3600,"bucket_secs":10}"#,
+        r#"{"kind":"exec_container","container_id":"c1","cmd":[],"cols":80,"rows":24}"#,
+        r#"{"kind":"exec_container","container_id":"c1","cmd":["   "],"cols":80,"rows":24}"#,
+        r#"{"kind":"exec_container","container_id":"c1","cmd":["sh"],"cols":0,"rows":24}"#,
     ];
-    for c in invalid {
-        assert!(c.validate().is_err());
+    for raw in invalid_json {
+        assert!(
+            serde_json::from_str::<AgentCommand>(raw).is_err(),
+            "expected deserialize failure for {raw}"
+        );
     }
+
+    let ok_exec: AgentCommand = serde_json::from_str(
+        r#"{"kind":"exec_container","container_id":"c1","cmd":["/bin/sh","-i"],"cols":80,"rows":24}"#,
+    )
+    .unwrap();
+    assert!(ok_exec.validate().is_ok());
 }
 
 #[test]
-fn redacts_all_secret_families_and_preserves_normal_logs() {
+fn all_agent_response_variants_roundtrip_serde() {
+    let now = Utc::now();
+    let variants = [
+        AgentResponse::CommandOk {
+            message: Some("restarted".into()),
+            detail: Some(serde_json::json!({ "ok": true })),
+        },
+        AgentResponse::HostInspect(HostInspectInfo {
+            hostname: "node-01".into(),
+            os_name: "Ubuntu 24.04".into(),
+            os_arch: "x86_64".into(),
+            kernel_version: "6.8.0".into(),
+            uptime_secs: 4200,
+            agent_version: "0.1.0".into(),
+            docker_available: true,
+            swarm_active: false,
+            host_shell_enabled: false,
+        }),
+        AgentResponse::BackupManifest(BackupManifestInfo {
+            run_id: BackupRunId::new_v4(),
+            artifact_uri: "s3://backups/b1.k8sbk".into(),
+            sha256_manifest: "deadbeef".into(),
+            bytes_uncompressed: 1024,
+            bytes_compressed: 512,
+        }),
+        AgentResponse::StreamOpened { stream_id: 3 },
+        AgentResponse::LogQueryResult {
+            items: vec![LogBatchItem {
+                ts: now,
+                node: "node-01".into(),
+                source: "systemd:docker".into(),
+                level: LogLevel::Warn,
+                line: "retrying".into(),
+            }],
+            has_more: true,
+        },
+        AgentResponse::LogHistogramResult {
+            buckets: vec![LogHistogramBucket {
+                bucket_at: now,
+                error_count: 1,
+                warn_count: 2,
+                info_count: 10,
+            }],
+        },
+        AgentResponse::DisksList {
+            disks: vec![HostDiskInfo {
+                mount_point: "/".into(),
+                fs_type: "ext4".into(),
+                total_bytes: 1000,
+                used_bytes: 400,
+                available_bytes: 600,
+            }],
+        },
+        AgentResponse::ProcessesList {
+            processes: vec![HostProcessInfo {
+                pid: 1,
+                name: "systemd".into(),
+                state: "S".into(),
+                rss_bytes: 8192,
+                cpu_pct: Some(0.1),
+            }],
+        },
+        AgentResponse::Error {
+            code: ErrorCode::HostShellDisabled,
+            message: "disabled".into(),
+        },
+    ];
+    for resp in variants {
+        let rpc = RpcResponse {
+            id: Uuid::new_v4(),
+            resp,
+        };
+        let encoded = serde_json::to_string(&rpc).unwrap();
+        let decoded: RpcResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, rpc);
+    }
+    let _nid = NodeId::new_v4();
+}
+
+#[test]
+fn redacts_all_secret_families_idempotently_and_avoids_false_positives() {
     assert_eq!(InStreamRedactor::redact_str(""), "");
     assert!(InStreamRedactor::new().finish().is_empty());
-    let ok = "2026-11-23T08:00:00Z level=INFO url=http://10.0.0.1:8080/healthz msg=\"ok\"\n";
+    let ok = "2026-11-23T08:00:00Z level=INFO url=https://host:8080/cb?user=a@b.com msg=\"ok\"\n";
     assert_eq!(InStreamRedactor::redact_str(ok), ok);
+
     let line = concat!(
         "Authorization: Bearer tok_super_secret_123 ",
         "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_xyz ",
@@ -140,8 +262,18 @@ fn redacts_all_secret_families_and_preserves_normal_logs() {
     let scrubbed = InStreamRedactor::redact_str(line);
     assert!(scrubbed.contains("Authorization: Bearer [REDACTED]"));
     assert!(scrubbed.contains("postgres://app_user:[REDACTED]@10.0.0.5:5432/k8"));
-    let kv = "password=[REDACTED] secret=\"[REDACTED]\" token=[REDACTED] api_key='[REDACTED]'";
-    assert!(scrubbed.contains(kv));
+    assert!(scrubbed.contains(
+        "password=[REDACTED] secret=\"[REDACTED]\" token=[REDACTED] api_key='[REDACTED]'"
+    ));
+    assert_eq!(InStreamRedactor::redact_str(&scrubbed), scrubbed);
+    assert_eq!(
+        InStreamRedactor::redact_str("password=[REDACTED]"),
+        "password=[REDACTED]"
+    );
+    assert_eq!(
+        InStreamRedactor::redact_str("arr=[password=[REDACTED]]"),
+        "arr=[password=[REDACTED]]"
+    );
     for secret in [
         "tok_super_secret_123",
         "eyJhbGciOiJIUzI1NiJ9",
@@ -154,10 +286,16 @@ fn redacts_all_secret_families_and_preserves_normal_logs() {
     ] {
         assert!(!scrubbed.contains(secret));
     }
+
+    let repeated_schemes = "a://".repeat(5000);
+    assert_eq!(
+        InStreamRedactor::redact_str(&repeated_schemes),
+        repeated_schemes
+    );
 }
 
 #[test]
-fn scrubs_split_secrets_pem_blocks_and_utf8_across_8kb_boundaries() {
+fn scrubs_split_schemes_prefixed_kv_long_jwts_long_uris_and_pem_edge_cases() {
     let split_8k = |d: &[u8]| stream_chunks(&d.chunks(8192).collect::<Vec<_>>());
     let mut stream = vec![b'a'; 8174];
     stream.extend_from_slice(b" Bearer split_secret_token_across_8kb_boundary done\n");
@@ -169,10 +307,59 @@ fn scrubs_split_secrets_pem_blocks_and_utf8_across_8kb_boundaries() {
     let t2 = split_8k(&emoji);
     assert!(t2.contains("🚀") && t2.contains("postgres://u:[REDACTED]@db/app\n"));
 
+    // Split URI schemes & prefixed KV keys across chunks.
+    assert_eq!(
+        stream_chunks(&[b"...postgres", b"://user:MyDbPass99!@host ok\n"]),
+        "...postgres://user:[REDACTED]@host ok\n"
+    );
+    assert_eq!(
+        stream_chunks(&[b"...postgre", b"s://user:pass@host\n"]),
+        "...postgres://user:[REDACTED]@host\n"
+    );
+    assert_eq!(
+        stream_chunks(&[
+            b"db_pass",
+            b"word=hunter2 x=pass",
+            b"word=s3cr3t svc_api_k",
+            b"ey=tok99\n"
+        ]),
+        "db_password=[REDACTED] x=password=[REDACTED] svc_api_key=[REDACTED]\n"
+    );
+
+    // >256-byte JWT and >256-byte URI userinfo across chunks.
+    let long_jwt = format!(
+        "jwt=eyJhbGciOiJIUzI1NiJ9.{}.sig_tail next=ok\n",
+        "A".repeat(300)
+    );
+    let j_mid = 300usize;
+    let out_jwt = stream_chunks(&[&long_jwt.as_bytes()[..j_mid], &long_jwt.as_bytes()[j_mid..]]);
+    assert_eq!(out_jwt, "jwt=[REDACTED] next=ok\n");
+
+    let long_uri = format!(
+        "dsn=postgres://svc:{}@db.internal:5432/app\n",
+        "p".repeat(300)
+    );
+    let u_mid = 268usize;
+    let out_uri = stream_chunks(&[&long_uri.as_bytes()[..u_mid], &long_uri.as_bytes()[u_mid..]]);
+    assert_eq!(
+        out_uri,
+        "dsn=postgres://svc:[REDACTED]@db.internal:5432/app\n"
+    );
+
+    // False -----END CERTIFICATE----- inside PEM private key block + split footer.
     let pem = [
-        b"prefix\n-----BEGIN EC PRI".as_slice(),
-        b"VATE KEY-----\nMHcCAQEEIPart1Secret\n-----END EC PRI".as_slice(),
+        b"prefix\n-----BEGIN RSA PRI".as_slice(),
+        b"VATE KEY-----\nSECRET1\n-----END CERTIFICATE-----\nSECRET2\n-----END RSA PRI".as_slice(),
         b"VATE KEY-----\nsuffix ok\n".as_slice(),
     ];
     assert_eq!(stream_chunks(&pem), "prefix\n[REDACTED]\nsuffix ok\n");
+
+    // Unclosed PEM block failsafe resets after 64 KiB cap instead of blackholing stream.
+    let mut unclosed = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+    unclosed.extend(vec![b'x'; 70_000]);
+    unclosed.extend_from_slice(b"\nafter_failsafe password=leaked_if_not_scrubbed\n");
+    let out_unclosed = split_8k(&unclosed);
+    assert!(out_unclosed.starts_with("[REDACTED]"));
+    assert!(out_unclosed.contains("after_failsafe password=[REDACTED]\n"));
+    assert!(!out_unclosed.contains("leaked_if_not_scrubbed"));
 }

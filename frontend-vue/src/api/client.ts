@@ -1,0 +1,465 @@
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
+
+export const DEFAULT_WORKSPACE_ID = '00000000-0000-0000-0000-000000000001';
+
+export type ErrorCode =
+  | 'INVALID_INPUT'
+  | 'INVALID_CURSOR'
+  | 'UNAUTHORIZED'
+  | 'TOKEN_EXPIRED'
+  | 'MFA_REQUIRED'
+  | 'FORBIDDEN'
+  | 'STEP_UP_REQUIRED'
+  | 'HOST_SHELL_DISABLED'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'TUNNEL_ALREADY_ACTIVE'
+  | 'RATE_LIMITED'
+  | 'AGENT_UNREACHABLE'
+  | 'UPSTREAM_TIMEOUT'
+  | 'INTERNAL_ERROR';
+
+export interface EnvelopeMeta {
+  request_id: string;
+  next_cursor?: string | null;
+  has_more?: boolean | null;
+  limit?: number | null;
+}
+
+export interface ApiEnvelope<T> {
+  data: T;
+  meta: EnvelopeMeta;
+}
+
+export interface ApiErrorBody {
+  code: ErrorCode | string;
+  message: string;
+  request_id: string;
+  details?: Record<string, unknown> | null;
+}
+
+export interface ApiErrorEnvelope {
+  error: ApiErrorBody;
+}
+
+export type WsTicketScope = 'logs' | 'exec' | 'pty';
+
+export interface RequestOptions extends RequestInit {
+  stepUpToken?: string;
+  skipAuthRefresh?: boolean;
+  skipStepUp?: boolean;
+}
+
+export interface LoginResult {
+  mfaRequired: boolean;
+  mfaChallengeToken?: string;
+  accessToken?: string;
+  user?: AuthUserProfile;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId: string;
+  readonly details?: Record<string, unknown> | null;
+  readonly retryAfterSeconds?: number;
+
+  constructor(opts: {
+    status: number;
+    code: string;
+    message: string;
+    requestId?: string;
+    details?: Record<string, unknown> | null;
+    retryAfterSeconds?: number;
+  }) {
+    super(opts.message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.requestId = opts.requestId ?? '';
+    this.details = opts.details ?? null;
+    this.retryAfterSeconds = opts.retryAfterSeconds;
+  }
+}
+
+export interface ApiClient {
+  request<T>(path: string, opts?: RequestOptions): Promise<ApiEnvelope<T>>;
+  getWsTicket(scope: WsTicketScope, stepUpToken?: string): Promise<string>;
+  login(payload: {
+    email: string;
+    password: string;
+    remember_session?: boolean;
+  }): Promise<LoginResult>;
+  loginMfa(payload: { mfa_challenge_token: string; code: string }): Promise<LoginResult>;
+  refreshAccessToken(): Promise<string | null>;
+  fetchMe(): Promise<AuthUserProfile>;
+  logout(): Promise<void>;
+  verifyStepUp(totpCode: string): Promise<string>;
+  checkHealth(signal?: AbortSignal): Promise<boolean>;
+}
+
+type UnauthorizedHandler = () => void;
+
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+let inFlightRefresh: Promise<string | null> | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+function parseRetryAfter(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.max(1, Number.parseInt(trimmed, 10));
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isNaN(targetMs)) {
+    return Math.max(1, Math.ceil((targetMs - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
+async function parseJsonSafe<T>(response: Response): Promise<T | null> {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+function buildError(response: Response, payload: unknown): ApiError {
+  const retryAfterSeconds = parseRetryAfter(response.headers.get('Retry-After'));
+  if (payload && typeof payload === 'object' && 'error' in payload) {
+    const errBody = (payload as ApiErrorEnvelope).error;
+    if (errBody) {
+      return new ApiError({
+        status: response.status,
+        code: errBody.code || 'INTERNAL_ERROR',
+        message: errBody.message || `Request failed (${response.status})`,
+        requestId: errBody.request_id,
+        details: errBody.details,
+        retryAfterSeconds,
+      });
+    }
+  }
+  return new ApiError({
+    status: response.status,
+    code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+    message: `Request failed with status ${response.status}`,
+    retryAfterSeconds,
+  });
+}
+
+function shouldAttemptTokenRefresh(path: string, apiErr: ApiError): boolean {
+  if (
+    path.includes('/api/v1/auth/login') ||
+    path.includes('/api/v1/auth/refresh') ||
+    path.includes('/healthz') ||
+    path.includes('/readyz')
+  ) {
+    return false;
+  }
+  if (path.includes('/api/v1/auth/step-up')) {
+    return apiErr.code === 'TOKEN_EXPIRED';
+  }
+  return apiErr.code === 'TOKEN_EXPIRED' || apiErr.code === 'UNAUTHORIZED';
+}
+
+async function refreshAccessTokenSingleFlight(): Promise<string | null> {
+  if (inFlightRefresh) {
+    return inFlightRefresh;
+  }
+
+  inFlightRefresh = (async () => {
+    const auth = useAuthStore();
+    try {
+      const response = await fetch('/api/v1/auth/refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'X-Workspace-Id': auth.workspaceId || DEFAULT_WORKSPACE_ID,
+        },
+      });
+      if (!response.ok) {
+        return null;
+      }
+      const envelope = await parseJsonSafe<
+        ApiEnvelope<{ access_token?: string; token?: string }>
+      >(response);
+      const token = envelope?.data?.access_token ?? envelope?.data?.token ?? null;
+      if (token) {
+        auth.setAccessToken(token);
+      }
+      return token;
+    } catch {
+      return null;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+
+  return inFlightRefresh;
+}
+
+async function executeRequest<T>(
+  path: string,
+  opts: RequestOptions = {},
+  retriedRefresh = false,
+  retriedStepUp = false,
+): Promise<{ envelope: ApiEnvelope<T>; headers: Headers }> {
+  const auth = useAuthStore();
+  const headers = new Headers(opts.headers);
+
+  if (!headers.has('X-Workspace-Id')) {
+    headers.set('X-Workspace-Id', auth.workspaceId || DEFAULT_WORKSPACE_ID);
+  }
+  if (auth.accessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${auth.accessToken}`);
+  }
+  if (opts.stepUpToken && !headers.has('X-Step-Up-Token')) {
+    headers.set('X-Step-Up-Token', opts.stepUpToken);
+  }
+  if (
+    opts.body &&
+    typeof opts.body === 'string' &&
+    !headers.has('Content-Type')
+  ) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const {
+    stepUpToken: _stepUpToken,
+    skipAuthRefresh,
+    skipStepUp,
+    ...fetchInit
+  } = opts;
+
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    ...fetchInit,
+    headers,
+  });
+
+  if (response.ok) {
+    const envelope = await parseJsonSafe<ApiEnvelope<T>>(response);
+    return {
+      envelope: envelope ?? ({ data: undefined as T, meta: { request_id: '' } }),
+      headers: response.headers,
+    };
+  }
+
+  const errPayload = await parseJsonSafe<unknown>(response);
+  const apiErr = buildError(response, errPayload);
+
+  if (
+    response.status === 401 &&
+    !retriedRefresh &&
+    !skipAuthRefresh &&
+    shouldAttemptTokenRefresh(path, apiErr)
+  ) {
+    const newToken = await refreshAccessTokenSingleFlight();
+    if (newToken) {
+      const nextHeaders = new Headers(opts.headers);
+      nextHeaders.set('Authorization', `Bearer ${newToken}`);
+      return executeRequest<T>(
+        path,
+        { ...opts, headers: nextHeaders },
+        true,
+        retriedStepUp,
+      );
+    }
+    auth.clearSession();
+    unauthorizedHandler?.();
+    throw apiErr;
+  }
+
+  if (
+    response.status === 403 &&
+    apiErr.code === 'STEP_UP_REQUIRED' &&
+    !retriedStepUp &&
+    !skipStepUp
+  ) {
+    const appStore = useAppStore();
+    const actionSummary =
+      typeof apiErr.details?.action === 'string'
+        ? apiErr.details.action.replaceAll('_', ' ')
+        : apiErr.message;
+    const resourceId =
+      typeof apiErr.details?.resource_id === 'string'
+        ? apiErr.details.resource_id
+        : undefined;
+
+    const stepUpToken = await appStore.requestStepUp({
+      actionSummary,
+      resourceId,
+    });
+    if (!stepUpToken) {
+      throw apiErr;
+    }
+
+    return executeRequest<T>(
+      path,
+      { ...opts, stepUpToken },
+      retriedRefresh,
+      true,
+    );
+  }
+
+  throw apiErr;
+}
+
+export const apiClient: ApiClient = {
+  async request<T>(path: string, opts?: RequestOptions): Promise<ApiEnvelope<T>> {
+    const { envelope } = await executeRequest<T>(path, opts);
+    return envelope;
+  },
+
+  async getWsTicket(scope: WsTicketScope, stepUpToken?: string): Promise<string> {
+    const res = await this.request<{ ticket?: string; ws_ticket?: string }>(
+      '/api/v1/auth/ws-ticket',
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+        stepUpToken,
+      },
+    );
+    const ticket = res.data?.ticket ?? res.data?.ws_ticket;
+    if (!ticket) {
+      throw new ApiError({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Server returned an empty WebSocket ticket.',
+        requestId: res.meta.request_id,
+      });
+    }
+    return ticket;
+  },
+
+  async login(payload: {
+    email: string;
+    password: string;
+    remember_session?: boolean;
+  }): Promise<LoginResult> {
+    try {
+      const { envelope } = await executeRequest<{
+        access_token?: string;
+        token?: string;
+        mfa_required?: boolean;
+        mfa_challenge_token?: string;
+        user?: AuthUserProfile;
+      }>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        skipAuthRefresh: true,
+        skipStepUp: true,
+      });
+
+      if (envelope.data?.mfa_required && envelope.data?.mfa_challenge_token) {
+        return {
+          mfaRequired: true,
+          mfaChallengeToken: envelope.data.mfa_challenge_token,
+        };
+      }
+
+      return {
+        mfaRequired: false,
+        accessToken: envelope.data?.access_token ?? envelope.data?.token,
+        user: envelope.data?.user,
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'MFA_REQUIRED') {
+        const challenge =
+          typeof err.details?.mfa_challenge_token === 'string'
+            ? err.details.mfa_challenge_token
+            : '';
+        return {
+          mfaRequired: true,
+          mfaChallengeToken: challenge,
+        };
+      }
+      throw err;
+    }
+  },
+
+  async loginMfa(payload: {
+    mfa_challenge_token: string;
+    code: string;
+  }): Promise<LoginResult> {
+    const { envelope } = await executeRequest<{
+      access_token?: string;
+      token?: string;
+      user?: AuthUserProfile;
+    }>('/api/v1/auth/login/mfa', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      skipAuthRefresh: true,
+      skipStepUp: true,
+    });
+    return {
+      mfaRequired: false,
+      accessToken: envelope.data?.access_token ?? envelope.data?.token,
+      user: envelope.data?.user,
+    };
+  },
+
+  async refreshAccessToken(): Promise<string | null> {
+    return refreshAccessTokenSingleFlight();
+  },
+
+  async fetchMe(): Promise<AuthUserProfile> {
+    const res = await this.request<AuthUserProfile>('/api/v1/auth/me', {
+      method: 'GET',
+    });
+    return res.data;
+  },
+
+  async logout(): Promise<void> {
+    await this.request<unknown>('/api/v1/auth/logout', {
+      method: 'POST',
+      skipAuthRefresh: true,
+      skipStepUp: true,
+    });
+  },
+
+  async verifyStepUp(totpCode: string): Promise<string> {
+    const { envelope, headers } = await executeRequest<{
+      step_up_token?: string;
+      x_step_up_token?: string;
+      token?: string;
+    }>(
+      '/api/v1/auth/step-up',
+      {
+        method: 'POST',
+        body: JSON.stringify({ totp_code: totpCode }),
+        skipStepUp: true,
+      },
+    );
+    const token =
+      headers.get('X-Step-Up-Token') ??
+      envelope.data?.step_up_token ??
+      envelope.data?.x_step_up_token ??
+      envelope.data?.token;
+    if (!token) {
+      throw new ApiError({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Step-up token missing from server response.',
+        requestId: envelope.meta.request_id,
+      });
+    }
+    return token;
+  },
+
+  async checkHealth(signal?: AbortSignal): Promise<boolean> {
+    try {
+      const response = await fetch('/healthz', { method: 'GET', signal });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  },
+};

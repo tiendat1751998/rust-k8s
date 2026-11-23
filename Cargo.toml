@@ -65,8 +65,7 @@ bollard = "0.18"
 
 # Auth, cryptography, compression & host collectors
 argon2 = "0.5"
-totp-rs = { version = "5.7", features = ["gen_secret", "otpauth", "serde"] }
-jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
+totp-rs = { version = "5.7", default-features = false, features = ["otpauth", "serde_support", "zeroize"] }
 subtle = "2.6"
 sha2 = "0.10"
 hmac = "0.12"

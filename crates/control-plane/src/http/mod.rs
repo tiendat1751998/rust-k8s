@@ -37,9 +37,10 @@ pub fn paginated_json<T: Serialize>(
     ))
 }
 
-/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, and hardened middleware.
+/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, and hardened middleware.
 pub fn build_router(state: AppState) -> Router {
-    build_router_with(state, Router::new(), Router::new())
+    let rest_routes = Router::new().nest("/api/v1/auth", crate::auth::router());
+    build_router_with(state, rest_routes, Router::new())
 }
 
 /// Composes probes, `15s`-timeout REST routes, and timeout-exempt WebSocket/SSE routes.

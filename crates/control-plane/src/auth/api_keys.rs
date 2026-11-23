@@ -1,0 +1,254 @@
+//! Workspace-scoped API key lifecycle handlers (`GET`, `POST`, `DELETE /api/v1/auth/api-keys`).
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use common::{ErrorCode, UserId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::profile::ClientIp;
+use crate::auth::rbac::{
+    AuthUser, WorkspaceContext, WorkspaceRole, generate_opaque_token, sha256_hex,
+};
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::error::AppError;
+use crate::http::middleware::RequestId;
+use crate::http::ok_json;
+
+const DEFAULT_API_KEY_TTL_DAYS: i64 = 90;
+const MAX_API_KEY_TTL_DAYS: i64 = 3650;
+const MAX_API_KEY_LIST: i64 = 100;
+const MAX_LABEL_LEN: usize = 128;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateApiKeyRequest {
+    pub label: String,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiKeySummary {
+    pub id: Uuid,
+    pub label: String,
+    pub user_id: UserId,
+    pub workspace_id: WorkspaceId,
+    pub key_preview: String,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub struct CreatedApiKeyResponse {
+    pub id: Uuid,
+    pub label: String,
+    pub api_key: String,
+    pub workspace_id: WorkspaceId,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl core::fmt::Debug for CreatedApiKeyResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CreatedApiKeyResponse")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("api_key", &"[REDACTED]")
+            .field("workspace_id", &self.workspace_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// `GET /api/v1/auth/api-keys` (`admin`) — Lists masked workspace-scoped API keys.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+
+    let rows = sqlx::query(
+        "SELECT id, user_id, workspace_id, token_hash, label, expires_at, revoked_at, created_at \
+         FROM auth_sessions \
+         WHERE workspace_id = $1 AND token_kind = 'api_key' \
+         ORDER BY created_at DESC \
+         LIMIT $2",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .bind(MAX_API_KEY_LIST)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let token_hash: String = row.try_get("token_hash")?;
+        let suffix = token_hash.get(..6).unwrap_or("000000");
+        items.push(ApiKeySummary {
+            id: row.try_get("id")?,
+            label: row
+                .try_get::<Option<String>, _>("label")?
+                .unwrap_or_else(|| "unnamed-key".to_owned()),
+            user_id: UserId::from_uuid(row.try_get("user_id")?),
+            workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
+            key_preview: format!("k8s_••••{suffix}"),
+            expires_at: row.try_get("expires_at")?,
+            revoked_at: row.try_get("revoked_at")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+
+    Ok(ok_json(&req_id, items))
+}
+
+/// `POST /api/v1/auth/api-keys` (`admin`) — Issues a workspace-scoped API key, returning raw secret once.
+#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Json(payload): Json<CreateApiKeyRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+
+    let label = payload.label.trim();
+    if label.is_empty() || label.len() > MAX_LABEL_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "API key label must be between 1 and 128 characters",
+        ));
+    }
+
+    let now = Utc::now();
+    let max_expiry = now + ChronoDuration::days(MAX_API_KEY_TTL_DAYS);
+    let expires_at = payload
+        .expires_at
+        .unwrap_or_else(|| now + ChronoDuration::days(DEFAULT_API_KEY_TTL_DAYS));
+    if expires_at <= now || expires_at > max_expiry {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "API key expires_at must be in the future and at most 3650 days out",
+        ));
+    }
+
+    let raw_key = generate_opaque_token("k8s_");
+    let token_hash = sha256_hex(&raw_key);
+    let key_id = Uuid::new_v4();
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let created_at: DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO auth_sessions \
+         (id, user_id, workspace_id, token_kind, token_hash, label, expires_at) \
+         VALUES ($1, $2, $3, 'api_key', $4, $5, $6) \
+         RETURNING created_at",
+    )
+    .bind(key_id)
+    .bind(auth.user_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .bind(&token_hash)
+    .bind(label)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    record_audit_event(
+        &mut tx,
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action: "auth.api_key.created",
+            target_type: "api_key",
+            target_id: &key_id.to_string(),
+            metadata: serde_json::json!({ "label": label, "expires_at": expires_at }),
+            ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::CREATED,
+        ok_json(
+            &req_id,
+            CreatedApiKeyResponse {
+                id: key_id,
+                label: label.to_owned(),
+                api_key: raw_key,
+                workspace_id: ws.workspace_id,
+                expires_at,
+                created_at,
+            },
+        ),
+    ))
+}
+
+/// `DELETE /api/v1/auth/api-keys/{id}` (`admin`) — Revokes a workspace-scoped API key.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, key_id = %id))]
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let existing: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "SELECT revoked_at FROM auth_sessions \
+         WHERE id = $1 AND workspace_id = $2 AND token_kind = 'api_key' \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(revoked_at) = existing else {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "API key not found"));
+    };
+
+    if revoked_at.is_none() {
+        sqlx::query("UPDATE auth_sessions SET revoked_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        record_audit_event(
+            &mut tx,
+            AuditEventInsert {
+                workspace_id: ws.workspace_id,
+                actor_user_id: Some(auth.user_id),
+                request_id: req_id.as_uuid(),
+                step_up: false,
+                action: "auth.api_key.revoked",
+                target_type: "api_key",
+                target_id: &id.to_string(),
+                metadata: serde_json::json!({}),
+                ip_addr,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(ok_json(
+        &req_id,
+        serde_json::json!({ "id": id, "revoked": true }),
+    ))
+}

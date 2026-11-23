@@ -1,0 +1,426 @@
+//! Axum RBAC extractors (`AuthUser`, `WorkspaceContext`, `StepUpVerified`) and session revocation helpers.
+
+use core::fmt;
+use core::str::FromStr;
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use common::{DomainError, ErrorCode, UserId, WorkspaceId};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, Postgres, Row};
+use uuid::Uuid;
+
+use crate::auth::jwt::verify_access_token;
+use crate::error::AppError;
+use crate::{AppState, EphemeralTokenKind, EphemeralTokenStore};
+
+pub const X_WORKSPACE_ID_HEADER: HeaderName = HeaderName::from_static("x-workspace-id");
+pub const X_STEP_UP_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-step-up-token");
+
+/// Ordered workspace RBAC roles (`Viewer < Operator < Admin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceRole {
+    Viewer = 1,
+    Operator = 2,
+    Admin = 3,
+}
+
+impl WorkspaceRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub const fn satisfies(self, min_role: Self) -> bool {
+        (self as u8) >= (min_role as u8)
+    }
+
+    pub fn from_db_str(raw: &str) -> Result<Self, DomainError> {
+        raw.parse()
+    }
+}
+
+impl fmt::Display for WorkspaceRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkspaceRole {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "admin" => Ok(Self::Admin),
+            "operator" => Ok(Self::Operator),
+            "viewer" => Ok(Self::Viewer),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid workspace role '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Lowercase SHA-256 hex digest used for `auth_sessions.token_hash` persistence and lookup.
+pub fn sha256_hex(raw: &str) -> String {
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
+/// Generates a 256-bit CSPRNG opaque token prefixed with `prefix`.
+pub fn generate_opaque_token(prefix: &str) -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Internal per-request marker locking an `api_key` bearer principal to its bound workspace.
+#[derive(Clone, Copy)]
+struct ApiKeyWorkspaceScope(WorkspaceId);
+
+/// Authenticated principal extracted from a Bearer `15m` access JWT or scoped `api_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthUser {
+    pub user_id: UserId,
+    pub is_superadmin: bool,
+    pub session_id: Option<Uuid>,
+}
+
+/// Verified workspace scope and RBAC role extracted after membership/superadmin validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceContext {
+    pub workspace_id: WorkspaceId,
+    pub role: WorkspaceRole,
+}
+
+impl WorkspaceContext {
+    /// Rejects requests whose workspace role is lower than `min_role` with `403 FORBIDDEN`.
+    pub fn require(self, min_role: WorkspaceRole) -> Result<(), AppError> {
+        if self.role.satisfies(min_role) {
+            Ok(())
+        } else {
+            Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!("requires workspace role '{}' or higher", min_role.as_str()),
+            ))
+        }
+    }
+}
+
+/// Single-use `30s` TOTP step-up authorization proof consumed from `X-Step-Up-Token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepUpVerified {
+    pub user_id: UserId,
+    pub workspace_id: WorkspaceId,
+}
+
+impl StepUpVerified {
+    /// Atomically validates and consumes `X-Step-Up-Token` bound to `(user_id, workspace_id)`.
+    #[tracing::instrument(skip(store, headers), fields(user_id = %user_id, workspace_id = %workspace_id))]
+    pub fn consume_from_headers(
+        store: &EphemeralTokenStore,
+        headers: &HeaderMap,
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+    ) -> Result<Self, AppError> {
+        let raw_token = headers
+            .get(&X_STEP_UP_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "fresh 30s TOTP verification required for this operation",
+                )
+            })?;
+
+        let payload = store
+            .consume(raw_token, EphemeralTokenKind::StepUp)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token missing, expired, or already used",
+                )
+            })?;
+
+        if payload.user_id != user_id || payload.workspace_id != workspace_id {
+            return Err(AppError::new(
+                ErrorCode::StepUpRequired,
+                "step-up token does not match current user or workspace",
+            ));
+        }
+
+        Ok(Self {
+            user_id,
+            workspace_id,
+        })
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing Authorization header"))?;
+
+    let (scheme, token) = raw.split_once(' ').ok_or_else(|| {
+        AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid Authorization header format",
+        )
+    })?;
+    if !scheme.eq_ignore_ascii_case("Bearer") || token.trim().is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "Authorization header must use Bearer scheme",
+        ));
+    }
+    Ok(token.trim())
+}
+
+pub(crate) fn parse_workspace_header(headers: &HeaderMap) -> Result<WorkspaceId, AppError> {
+    let Some(raw_hdr) = headers.get(&X_WORKSPACE_ID_HEADER) else {
+        return Ok(WorkspaceId::default_workspace());
+    };
+    let raw_str = raw_hdr
+        .to_str()
+        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid X-Workspace-Id header"))?
+        .trim();
+    if raw_str.is_empty() {
+        return Ok(WorkspaceId::default_workspace());
+    }
+    raw_str.parse::<WorkspaceId>().map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "X-Workspace-Id must be a valid UUID",
+        )
+    })
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(cached) = parts.extensions.get::<AuthUser>() {
+            return Ok(cached.clone());
+        }
+
+        let token = extract_bearer_token(&parts.headers)?;
+        let (auth_user, api_key_workspace) = if !token.starts_with("k8s_")
+            && token.matches('.').count() == 2
+        {
+            let claims = verify_access_token(state.config.jwt_secret(), token)?;
+            let is_superadmin = if let Some(sid) = claims.sid {
+                let row = sqlx::query(
+                    "SELECT u.is_active, u.is_superadmin, s.revoked_at, s.expires_at \
+                         FROM users u \
+                         LEFT JOIN auth_sessions s ON s.id = $2 AND s.user_id = u.id \
+                         WHERE u.id = $1",
+                )
+                .bind(claims.sub.as_uuid())
+                .bind(sid)
+                .fetch_optional(&state.pool)
+                .await?
+                .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
+
+                let is_active: bool = row.try_get("is_active")?;
+                let is_superadmin: bool = row.try_get("is_superadmin")?;
+                let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+                let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
+                let session_valid = expires_at.is_some_and(|exp| exp > Utc::now());
+                if !is_active || revoked_at.is_some() || !session_valid {
+                    return Err(AppError::new(
+                        ErrorCode::Unauthorized,
+                        "session revoked or expired",
+                    ));
+                }
+                is_superadmin
+            } else {
+                let row = sqlx::query("SELECT is_active, is_superadmin FROM users WHERE id = $1")
+                    .bind(claims.sub.as_uuid())
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::new(ErrorCode::Unauthorized, "user account not found")
+                    })?;
+                let is_active: bool = row.try_get("is_active")?;
+                if !is_active {
+                    return Err(AppError::new(
+                        ErrorCode::Unauthorized,
+                        "user account is inactive",
+                    ));
+                }
+                row.try_get("is_superadmin")?
+            };
+
+            (
+                AuthUser {
+                    user_id: claims.sub,
+                    is_superadmin,
+                    session_id: claims.sid,
+                },
+                None,
+            )
+        } else {
+            let token_hash = sha256_hex(token);
+            let row = sqlx::query(
+                "SELECT s.user_id, s.workspace_id, s.expires_at, s.revoked_at, \
+                            u.is_superadmin, u.is_active \
+                     FROM auth_sessions s \
+                     JOIN users u ON u.id = s.user_id \
+                     WHERE s.token_hash = $1 AND s.token_kind = 'api_key'",
+            )
+            .bind(token_hash)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "invalid API key"))?;
+
+            let is_active: bool = row.try_get("is_active")?;
+            let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+            let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+            if !is_active || revoked_at.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "API key revoked or account inactive",
+                ));
+            }
+            if expires_at <= Utc::now() {
+                return Err(AppError::new(ErrorCode::TokenExpired, "API key expired"));
+            }
+
+            let user_id = UserId::from_uuid(row.try_get("user_id")?);
+            let workspace_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
+            let is_superadmin: bool = row.try_get("is_superadmin")?;
+            (
+                AuthUser {
+                    user_id,
+                    is_superadmin,
+                    session_id: None,
+                },
+                Some(ApiKeyWorkspaceScope(workspace_id)),
+            )
+        };
+
+        if let Some(scope) = api_key_workspace {
+            parts.extensions.insert(scope);
+        }
+        parts.extensions.insert(auth_user.clone());
+        Ok(auth_user)
+    }
+}
+
+impl FromRequestParts<AppState> for WorkspaceContext {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(cached) = parts.extensions.get::<WorkspaceContext>() {
+            return Ok(*cached);
+        }
+
+        let auth_user = AuthUser::from_request_parts(parts, state).await?;
+        let workspace_id = parse_workspace_header(&parts.headers)?;
+
+        if let Some(scoped) = parts.extensions.get::<ApiKeyWorkspaceScope>()
+            && scoped.0 != workspace_id
+        {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "API key is not authorized for this workspace",
+            ));
+        }
+
+        let member_role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(auth_user.user_id.as_uuid())
+        .fetch_optional(&state.pool)
+        .await?;
+
+        let role = match member_role {
+            Some(raw) => WorkspaceRole::from_db_str(&raw)?,
+            None if auth_user.is_superadmin => {
+                let ws_exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
+                        .bind(workspace_id.as_uuid())
+                        .fetch_one(&state.pool)
+                        .await?;
+                if !ws_exists {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "workspace access denied",
+                    ));
+                }
+                WorkspaceRole::Admin
+            }
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "user is not a member of the requested workspace",
+                ));
+            }
+        };
+
+        let ctx = WorkspaceContext { workspace_id, role };
+        parts.extensions.insert(ctx);
+        Ok(ctx)
+    }
+}
+
+impl FromRequestParts<AppState> for StepUpVerified {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_user = AuthUser::from_request_parts(parts, state).await?;
+        let workspace = WorkspaceContext::from_request_parts(parts, state).await?;
+        Self::consume_from_headers(
+            &state.ephemeral_tokens,
+            &parts.headers,
+            auth_user.user_id,
+            workspace.workspace_id,
+        )
+    }
+}
+
+/// Revokes all active sessions and API keys for `(workspace_id, user_id)` (consumed by `T012`).
+#[tracing::instrument(skip(executor), fields(workspace_id = %workspace_id, user_id = %user_id))]
+pub async fn revoke_workspace_user_sessions<'e, E>(
+    executor: E,
+    workspace_id: WorkspaceId,
+    user_id: UserId,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let res = sqlx::query(
+        "UPDATE auth_sessions \
+         SET revoked_at = now() \
+         WHERE workspace_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected())
+}

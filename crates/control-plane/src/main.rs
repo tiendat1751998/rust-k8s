@@ -32,6 +32,9 @@ async fn main() -> anyhow::Result<()> {
     let pool = build_pg_pool(config.database_url())
         .await
         .context("connecting PostgreSQL 16 runtime pool")?;
+    control_plane::auth::bootstrap_first_admin_from_env(&pool)
+        .await
+        .context("bootstrapping optional initial admin account")?;
 
     let shutdown = CancellationToken::new();
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());

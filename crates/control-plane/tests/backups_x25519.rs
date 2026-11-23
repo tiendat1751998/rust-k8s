@@ -260,6 +260,26 @@ fn volume_tar_rejects_zip_slip_absolute_paths_and_escaping_symlinks_on_dry_run_a
         assert!(unpack_volume_dir(Cursor::new(&evil_tar), &dst, true).is_err());
         assert!(unpack_volume_dir(Cursor::new(&evil_tar), &dst, false).is_err());
     }
+
+    // Chained symlink escape: `a/b/up -> ../..` (ok lexically) followed by `a/b/out -> up/../../etc/passwd`
+    let mut chained_tar = Vec::new();
+    {
+        let mut raw_1 = build_malicious_tar_bytes("a/b/up", EntryType::Symlink, Some("../.."));
+        raw_1.truncate(raw_1.len().saturating_sub(1024));
+        let raw_2 =
+            build_malicious_tar_bytes("a/b/out", EntryType::Symlink, Some("up/../../etc/passwd"));
+        chained_tar.extend_from_slice(&raw_1);
+        chained_tar.extend_from_slice(&raw_2);
+    }
+    let chain_dst = tmp.path().join("chain_dst");
+    assert!(
+        unpack_volume_dir(Cursor::new(&chained_tar), &chain_dst, true).is_err(),
+        "dry_run must reject chained symlink escape"
+    );
+    assert!(
+        unpack_volume_dir(Cursor::new(&chained_tar), &chain_dst, false).is_err(),
+        "live unpack must reject chained symlink escape"
+    );
 }
 
 #[test]
@@ -286,6 +306,7 @@ fn secret_ref_permissions_and_pg_subprocess_specs_enforce_isolation() {
 
     let dump_spec = build_pg_dump_spec("prod_db", &resolved).unwrap();
     assert_eq!(dump_spec.program, "pg_dump");
+    assert!(!format!("{dump_spec:?}").contains("Secret99"));
     assert!(!dump_spec.args.iter().any(|a| a.contains("Secret99")));
     assert!(!dump_spec.args.iter().any(|a| a == "-c" || a == "sh"));
     assert!(

@@ -1,13 +1,15 @@
 //! `FOR UPDATE SKIP LOCKED` backup cron scheduler & safe retention pruner (`>= 1` `succeeded` kept).
 
-use std::path::{Component, Path as FsPath, PathBuf};
+use std::path::{Component, Path as FsPath};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{BackupDestKind, BackupRunId, ErrorCode, PolicyId, WorkspaceId};
+use common::{BackupDestKind, BackupRunId, PolicyId, WorkspaceId};
 use serde_json::json;
 use sqlx::{PgPool, Row};
-use tokio::task::JoinHandle;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -87,50 +89,64 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
     }
 
     let total = claimed_all.len();
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set = JoinSet::new();
     for claimed in claimed_all {
-        let dispatch_res = execute_dispatched_backup_run(
-            state,
-            claimed.workspace_id,
-            &claimed.policy,
-            claimed.run_id,
-            BACKUP_RPC_TIMEOUT,
-        )
-        .await;
-        if let Err(err) = dispatch_res {
-            tracing::warn!(
-                workspace_id = %claimed.workspace_id,
-                policy_id = %claimed.policy.id,
-                run_id = %claimed.run_id,
-                error = ?err,
-                "scheduled backup dispatch failed"
-            );
-        }
+        let state_run = state.clone();
+        let sem_run = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_run.acquire_owned().await else {
+                return;
+            };
+            let dispatch_res = execute_dispatched_backup_run(
+                &state_run,
+                claimed.workspace_id,
+                &claimed.policy,
+                claimed.run_id,
+                BACKUP_RPC_TIMEOUT,
+            )
+            .await;
+            if let Err(err) = dispatch_res {
+                tracing::warn!(
+                    workspace_id = %claimed.workspace_id,
+                    policy_id = %claimed.policy.id,
+                    run_id = %claimed.run_id,
+                    error = ?err,
+                    "scheduled backup dispatch failed"
+                );
+            }
 
-        if let Err(err) =
-            release_policy_lock(&state.pool, claimed.workspace_id, claimed.policy.id).await
-        {
-            tracing::warn!(
-                workspace_id = %claimed.workspace_id,
-                policy_id = %claimed.policy.id,
-                error = ?err,
-                "clearing backup policy lock failed"
-            );
-        }
+            if let Err(err) =
+                release_policy_lock(&state_run.pool, claimed.workspace_id, claimed.policy.id).await
+            {
+                tracing::warn!(
+                    workspace_id = %claimed.workspace_id,
+                    policy_id = %claimed.policy.id,
+                    error = ?err,
+                    "clearing backup policy lock failed"
+                );
+            }
 
-        if let Err(err) = prune_policy_retention(
-            &state.pool,
-            claimed.workspace_id,
-            claimed.policy.id,
-            claimed.policy.retention_count,
-        )
-        .await
-        {
-            tracing::warn!(
-                workspace_id = %claimed.workspace_id,
-                policy_id = %claimed.policy.id,
-                error = ?err,
-                "backup retention pruning failed"
-            );
+            if let Err(err) = prune_policy_retention(
+                &state_run.pool,
+                claimed.workspace_id,
+                claimed.policy.id,
+                claimed.policy.retention_count,
+            )
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %claimed.workspace_id,
+                    policy_id = %claimed.policy.id,
+                    error = ?err,
+                    "backup retention pruning failed"
+                );
+            }
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Err(err) = res {
+            tracing::warn!(error = %err, "scheduled backup worker task panicked");
         }
     }
 
@@ -346,21 +362,4 @@ async fn cleanup_local_nfs_artifacts(dest_dir: String, paths: Vec<String>) {
     if let Err(err) = join_res {
         tracing::warn!(error = %err, "local_nfs cleanup task join error");
     }
-}
-
-/// Helper validating local NFS path containment (exposed cleanly for retention unit tests if needed).
-#[allow(dead_code)]
-fn _contained_nfs_file(base: &FsPath, raw: &FsPath) -> Result<PathBuf, AppError> {
-    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "parent traversal rejected",
-        ));
-    }
-    let canon = std::fs::canonicalize(raw)
-        .map_err(|err| AppError::new(ErrorCode::NotFound, format!("missing nfs path: {err}")))?;
-    if !canon.starts_with(base) {
-        return Err(AppError::new(ErrorCode::Forbidden, "path outside dest_uri"));
-    }
-    Ok(canon)
 }

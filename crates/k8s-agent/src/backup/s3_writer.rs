@@ -1,4 +1,4 @@
-//! Write-Only AWS SigV4 S3 multipart uploader (`PutObject`/`Multipart`) and safe `local_nfs` writer.
+//! Write-Only AWS SigV4 S3 async multipart uploader (`PutObject`/`Multipart`) and safe `local_nfs` writer.
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -11,6 +11,7 @@ use common::{BackupRunId, PolicyId};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Method, Url};
 use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 pub use super::sigv4::{
@@ -19,8 +20,11 @@ pub use super::sigv4::{
 };
 
 pub const DEFAULT_S3_PART_SIZE_BYTES: usize = 5 * 1024 * 1024;
-const S3_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const S3_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_S3_PART_SIZE_BYTES: usize = 1024;
+const MAX_S3_ERR_BODY_BYTES: usize = 16 * 1024;
+const MAX_S3_XML_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct S3WriterConfig {
@@ -54,8 +58,10 @@ pub struct S3WriteOnlyClient {
 impl S3WriteOnlyClient {
     pub fn new(cfg: S3WriterConfig) -> Result<Self, S3WriterError> {
         let http = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(S3_HTTP_TIMEOUT)
+            .connect_timeout(S3_CONNECT_TIMEOUT)
+            .read_timeout(S3_READ_TIMEOUT)
             .build()
             .map_err(|e| S3WriterError::Client(e.to_string()))?;
         Ok(Self { http, cfg })
@@ -252,15 +258,39 @@ impl S3WriteOnlyClient {
     }
 }
 
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, S3WriterError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| S3WriterError::Client(e.to_string()))?
+    {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 async fn ensure_s3_success(resp: reqwest::Response) -> Result<String, S3WriterError> {
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
     if status.is_success() {
-        Ok(text)
+        read_bounded_body(resp, MAX_S3_XML_BODY_BYTES).await
     } else {
+        let body = read_bounded_body(resp, MAX_S3_ERR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         Err(S3WriterError::HttpStatus {
             status: status.as_u16(),
-            body: text.chars().take(512).collect(),
+            body: body.chars().take(512).collect(),
         })
     }
 }
@@ -273,137 +303,118 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..start + end].trim().to_owned())
 }
 
-/// Bounded streaming `std::io::Write` sink flushing encrypted chunks directly to S3 multipart/PutObject.
-pub struct S3PartWriter {
+/// Streams encrypted chunks from `rx` into S3 Multipart/PutObject, keeping peak RAM `<= 1x part_size` and aborting on error.
+pub async fn upload_s3_from_receiver(
     client: S3WriteOnlyClient,
-    handle: tokio::runtime::Handle,
     bucket: String,
     key: String,
-    part_size: usize,
-    buf: Zeroizing<Vec<u8>>,
-    upload_id: Option<String>,
-    parts: Vec<(u32, String)>,
-}
+    mut rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    commit_rx: oneshot::Receiver<bool>,
+) -> Result<(), S3WriterError> {
+    let part_size = client.part_size_bytes();
+    let mut buf = Zeroizing::new(Vec::with_capacity(part_size));
+    let mut upload_id: Option<String> = None;
+    let mut parts: Vec<(u32, String)> = Vec::new();
 
-impl S3PartWriter {
-    pub fn new(
-        client: S3WriteOnlyClient,
-        handle: tokio::runtime::Handle,
-        bucket: String,
-        key: String,
-    ) -> Self {
-        let part_size = client.part_size_bytes();
-        Self {
-            client,
-            handle,
-            bucket,
-            key,
-            part_size,
-            buf: Zeroizing::new(Vec::with_capacity(part_size)),
-            upload_id: None,
-            parts: Vec::new(),
+    while let Some(chunk) = rx.recv().await {
+        let mut slice = chunk.as_slice();
+        while !slice.is_empty() {
+            let space = part_size.saturating_sub(buf.len());
+            let take = space.min(slice.len());
+            buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if buf.len() >= part_size {
+                if let Err(err) =
+                    flush_s3_part(&client, &bucket, &key, &mut upload_id, &mut parts, &mut buf)
+                        .await
+                {
+                    abort_if_started(&client, &bucket, &key, upload_id.as_deref()).await;
+                    return Err(err);
+                }
+                // Reserve only AFTER `flush_s3_part` finishes & drops the previous `payload` (`<= 5 MiB` peak).
+                buf.reserve(part_size);
+            }
         }
     }
 
-    fn upload_buffered_part(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let upload_id = match self.upload_id.clone() {
-            Some(id) => id,
-            None => {
-                let id = self
-                    .handle
-                    .block_on(self.client.create_multipart_upload(&self.bucket, &self.key))
-                    .map_err(io::Error::other)?;
-                self.upload_id = Some(id.clone());
-                id
-            }
-        };
-        let part_num = u32::try_from(self.parts.len() + 1)
-            .map_err(|_| io::Error::other("S3 multipart exceeded u32 part limit"))?;
-        let payload = std::mem::take(&mut *self.buf);
-        self.buf.reserve(self.part_size);
-        let etag = match self.handle.block_on(self.client.upload_part(
-            &self.bucket,
-            &self.key,
-            &upload_id,
-            part_num,
-            payload,
-        )) {
-            Ok(e) => e,
-            Err(err) => {
-                self.abort_upload_best_effort(&upload_id);
-                return Err(io::Error::other(err));
-            }
-        };
-        self.parts.push((part_num, etag));
-        Ok(())
+    let ok_to_commit = commit_rx.await.unwrap_or(false);
+    if !ok_to_commit {
+        abort_if_started(&client, &bucket, &key, upload_id.as_deref()).await;
+        return Err(S3WriterError::Client(
+            "backup pipeline aborted before S3 commit".to_owned(),
+        ));
     }
 
-    pub fn finish(mut self) -> Result<(), S3WriterError> {
-        if let Some(ref upload_id) = self.upload_id.clone() {
-            if !self.buf.is_empty()
-                && let Err(err) = self.upload_buffered_part()
+    if let Some(ref uid) = upload_id {
+        if !buf.is_empty() {
+            let part_num = u32::try_from(parts.len() + 1).map_err(|_| {
+                S3WriterError::Client("S3 multipart exceeded u32 part limit".to_owned())
+            })?;
+            let payload = std::mem::take(&mut *buf);
+            match client
+                .upload_part(&bucket, &key, uid, part_num, payload)
+                .await
             {
-                self.abort_upload_best_effort(upload_id);
-                return Err(S3WriterError::Client(err.to_string()));
+                Ok(etag) => parts.push((part_num, etag)),
+                Err(err) => {
+                    abort_if_started(&client, &bucket, &key, Some(uid.as_str())).await;
+                    return Err(err);
+                }
             }
-            if let Err(err) = self.handle.block_on(self.client.complete_multipart_upload(
-                &self.bucket,
-                &self.key,
-                upload_id,
-                &self.parts,
-            )) {
-                self.abort_upload_best_effort(upload_id);
-                return Err(err);
-            }
-            Ok(())
-        } else {
-            let payload = std::mem::take(&mut *self.buf);
-            self.handle
-                .block_on(self.client.put_object(&self.bucket, &self.key, payload))
         }
-    }
-
-    pub fn abort_if_started(&mut self) {
-        if let Some(upload_id) = self.upload_id.take() {
-            self.abort_upload_best_effort(&upload_id);
+        if let Err(err) = client
+            .complete_multipart_upload(&bucket, &key, uid, &parts)
+            .await
+        {
+            abort_if_started(&client, &bucket, &key, Some(uid.as_str())).await;
+            return Err(err);
         }
-    }
-
-    fn abort_upload_best_effort(&self, upload_id: &str) {
-        if let Err(err) = self.handle.block_on(self.client.abort_multipart_upload(
-            &self.bucket,
-            &self.key,
-            upload_id,
-        )) {
-            tracing::warn!(upload_id, error = %err, "S3 AbortMultipartUpload failed");
-        }
+        Ok(())
+    } else {
+        let payload = std::mem::take(&mut *buf);
+        client.put_object(&bucket, &key, payload).await
     }
 }
 
-impl Write for S3PartWriter {
-    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
-        let total = src.len();
-        while !src.is_empty() {
-            let space = self.part_size.saturating_sub(self.buf.len());
-            if space == 0 {
-                self.upload_buffered_part()?;
-                continue;
-            }
-            let take = space.min(src.len());
-            self.buf.extend_from_slice(&src[..take]);
-            src = &src[take..];
-            if self.buf.len() >= self.part_size {
-                self.upload_buffered_part()?;
-            }
-        }
-        Ok(total)
+async fn flush_s3_part(
+    client: &S3WriteOnlyClient,
+    bucket: &str,
+    key: &str,
+    upload_id: &mut Option<String>,
+    parts: &mut Vec<(u32, String)>,
+    buf: &mut Zeroizing<Vec<u8>>,
+) -> Result<(), S3WriterError> {
+    if buf.is_empty() {
+        return Ok(());
     }
+    let uid = match upload_id {
+        Some(existing) => existing.clone(),
+        None => {
+            let created = client.create_multipart_upload(bucket, key).await?;
+            *upload_id = Some(created.clone());
+            created
+        }
+    };
+    let part_num = u32::try_from(parts.len() + 1)
+        .map_err(|_| S3WriterError::Client("S3 multipart exceeded u32 part limit".to_owned()))?;
+    let payload = std::mem::take(&mut **buf);
+    let etag = client
+        .upload_part(bucket, key, &uid, part_num, payload)
+        .await?;
+    parts.push((part_num, etag));
+    Ok(())
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+async fn abort_if_started(
+    client: &S3WriteOnlyClient,
+    bucket: &str,
+    key: &str,
+    upload_id: Option<&str>,
+) {
+    if let Some(uid) = upload_id
+        && let Err(err) = client.abort_multipart_upload(bucket, key, uid).await
+    {
+        tracing::warn!(upload_id = uid, error = %err, "S3 AbortMultipartUpload failed");
     }
 }
 
@@ -450,7 +461,11 @@ impl Drop for LocalNfsFileWriter {
         if self.inner.is_some() {
             self.inner.take();
             if let Err(err) = fs::remove_file(&self.tmp_path) {
-                tracing::debug!(path = %self.tmp_path.display(), error = %err, "cleanup temp backup file failed");
+                tracing::debug!(
+                    path = %self.tmp_path.display(),
+                    error = %err,
+                    "cleanup temp backup file failed"
+                );
             }
         }
     }

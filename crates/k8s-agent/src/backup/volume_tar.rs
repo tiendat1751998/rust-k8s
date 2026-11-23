@@ -1,189 +1,17 @@
 //! Zip-Slip and symlink-escape safe tar streaming pack & unpack for `volume_dir` backups.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use tar::{Archive, Builder, EntryType, Header};
-use thiserror::Error;
 
-#[derive(Debug, Error)]
-pub enum VolumeTarError {
-    #[error("unsafe archive path '{0}': {1}")]
-    UnsafePath(String, &'static str),
-    #[error("unsafe symlink or hardlink target '{0}': {1}")]
-    UnsafeLink(String, &'static str),
-    #[error("unsupported tar entry type for '{0}'")]
-    UnsupportedEntry(String),
-    #[error("volume directory error: {0}")]
-    InvalidRoot(String),
-    #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
-}
-
-fn validate_rel_archive_path(raw: &[u8]) -> Result<PathBuf, VolumeTarError> {
-    let s = std::str::from_utf8(raw)
-        .map_err(|_| VolumeTarError::UnsafePath("<non-utf8>".to_owned(), "non-UTF-8 path"))?;
-    if s.is_empty() || s.contains('\0') {
-        return Err(VolumeTarError::UnsafePath(
-            s.to_owned(),
-            "empty or contains NUL",
-        ));
-    }
-    if s.starts_with('/') || s.starts_with('\\') {
-        return Err(VolumeTarError::UnsafePath(
-            s.to_owned(),
-            "absolute path prefix rejected",
-        ));
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(VolumeTarError::UnsafePath(
-            s.to_owned(),
-            "Windows drive prefix rejected",
-        ));
-    }
-
-    let mut clean = PathBuf::new();
-    for seg in s.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                return Err(VolumeTarError::UnsafePath(
-                    s.to_owned(),
-                    "parent directory traversal '..' rejected",
-                ));
-            }
-            part => clean.push(part),
-        }
-    }
-
-    for comp in clean.components() {
-        match comp {
-            Component::Normal(_) => {}
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(VolumeTarError::UnsafePath(
-                    s.to_owned(),
-                    "disallowed path component",
-                ));
-            }
-        }
-    }
-
-    if clean.as_os_str().is_empty() {
-        return Err(VolumeTarError::UnsafePath(
-            s.to_owned(),
-            "empty normalized archive path",
-        ));
-    }
-    Ok(clean)
-}
-
-fn validate_link_target(
-    entry_rel: &Path,
-    raw_target: &[u8],
-    is_hardlink: bool,
-) -> Result<PathBuf, VolumeTarError> {
-    let s = std::str::from_utf8(raw_target)
-        .map_err(|_| VolumeTarError::UnsafeLink("<non-utf8>".to_owned(), "non-UTF-8 target"))?;
-    if s.is_empty() || s.contains('\0') {
-        return Err(VolumeTarError::UnsafeLink(
-            s.to_owned(),
-            "empty or NUL link target",
-        ));
-    }
-    if s.starts_with('/') || s.starts_with('\\') {
-        return Err(VolumeTarError::UnsafeLink(
-            s.to_owned(),
-            "absolute link target escapes archive root",
-        ));
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(VolumeTarError::UnsafeLink(
-            s.to_owned(),
-            "drive-prefixed link target rejected",
-        ));
-    }
-
-    let mut stack: Vec<&str> = if is_hardlink {
-        Vec::new()
-    } else {
-        entry_rel
-            .parent()
-            .into_iter()
-            .flat_map(|p| p.components())
-            .filter_map(|c| match c {
-                Component::Normal(os) => os.to_str(),
-                _ => None,
-            })
-            .collect()
-    };
-
-    for seg in s.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if stack.pop().is_none() {
-                    return Err(VolumeTarError::UnsafeLink(
-                        s.to_owned(),
-                        "link target resolves outside base directory",
-                    ));
-                }
-            }
-            part => stack.push(part),
-        }
-    }
-
-    if stack.is_empty() && is_hardlink {
-        return Err(VolumeTarError::UnsafeLink(
-            s.to_owned(),
-            "hardlink cannot point to root directory",
-        ));
-    }
-    let mut normalized = PathBuf::new();
-    for seg in s.split(['/', '\\']) {
-        if !seg.is_empty() {
-            normalized.push(seg);
-        }
-    }
-    Ok(normalized)
-}
-
-fn to_tar_slash_path(rel: &Path) -> Result<String, VolumeTarError> {
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => {
-                let piece = s.to_str().ok_or_else(|| {
-                    VolumeTarError::UnsafePath("<non-utf8>".to_owned(), "non-UTF-8 segment")
-                })?;
-                if piece == ".." || piece.contains('\0') {
-                    return Err(VolumeTarError::UnsafePath(
-                        piece.to_owned(),
-                        "unsafe path segment",
-                    ));
-                }
-                parts.push(piece);
-            }
-            Component::CurDir => {}
-            _ => {
-                return Err(VolumeTarError::UnsafePath(
-                    rel.display().to_string(),
-                    "non-relative path segment",
-                ));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err(VolumeTarError::UnsafePath(
-            rel.display().to_string(),
-            "empty tar path",
-        ));
-    }
-    Ok(parts.join("/"))
-}
+pub use super::tar_guard::VolumeTarError;
+use super::tar_guard::{
+    ensure_ancestors_confined, to_tar_slash_path, validate_link_target, validate_rel_archive_path,
+    verify_disk_symlink_confined, verify_virtual_symlink_chain_confined,
+};
 
 fn pack_recursive<W: Write>(
     canonical_base: &Path,
@@ -193,8 +21,7 @@ fn pack_recursive<W: Write>(
 ) -> Result<(), VolumeTarError> {
     let mut children = Vec::new();
     for entry in fs::read_dir(cur_dir)? {
-        let entry = entry?;
-        children.push(entry.path());
+        children.push(entry?.path());
     }
     children.sort();
 
@@ -213,14 +40,7 @@ fn pack_recursive<W: Write>(
                 VolumeTarError::UnsafeLink("<non-utf8>".to_owned(), "non-UTF-8 symlink target")
             })?;
             let _ = validate_link_target(&rel_path, target_str.as_bytes(), false)?;
-            if let Ok(canon_target) = fs::canonicalize(&path)
-                && !canon_target.starts_with(canonical_base)
-            {
-                return Err(VolumeTarError::UnsafeLink(
-                    target_str.to_owned(),
-                    "canonical symlink target escapes base directory",
-                ));
-            }
+            verify_disk_symlink_confined(canonical_base, &path)?;
             let mut hdr = Header::new_ustar();
             hdr.set_entry_type(EntryType::Symlink);
             hdr.set_size(0);
@@ -276,41 +96,6 @@ pub fn pack_volume_dir<W: Write>(base_dir: &Path, writer: W) -> Result<(), Volum
     Ok(())
 }
 
-fn ensure_ancestors_confined(canonical_base: &Path, dest: &Path) -> Result<(), VolumeTarError> {
-    let rel = dest.strip_prefix(canonical_base).map_err(|_| {
-        VolumeTarError::UnsafePath(dest.display().to_string(), "escapes target root")
-    })?;
-    let mut cur = canonical_base.to_path_buf();
-    let components: Vec<_> = rel.components().collect();
-    if components.len() <= 1 {
-        return Ok(());
-    }
-    for comp in &components[..components.len() - 1] {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(VolumeTarError::UnsafeLink(
-                        cur.display().to_string(),
-                        "existing parent component is a symlink",
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(VolumeTarError::UnsafePath(
-                        cur.display().to_string(),
-                        "parent path is not a directory",
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
-            }
-            Err(err) => return Err(VolumeTarError::Io(err)),
-        }
-    }
-    Ok(())
-}
-
 fn create_symlink_safe(
     target: &Path,
     dest: &Path,
@@ -347,11 +132,14 @@ pub fn unpack_volume_dir<R: Read>(
     };
 
     let mut archive = Archive::new(reader);
+    let mut pending_symlinks: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut count = 0_u64;
+
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
         let raw_path = entry.path_bytes().into_owned();
         let rel_path = validate_rel_archive_path(&raw_path)?;
+        verify_virtual_symlink_chain_confined(&pending_symlinks, &rel_path, None)?;
         let entry_type = entry.header().entry_type();
 
         match entry_type {
@@ -367,6 +155,11 @@ pub fn unpack_volume_dir<R: Read>(
                     })?
                     .into_owned();
                 let safe_link = validate_link_target(&rel_path, &raw_link, false)?;
+                verify_virtual_symlink_chain_confined(
+                    &pending_symlinks,
+                    &rel_path,
+                    Some(&safe_link),
+                )?;
                 if !dry_run {
                     let dest = canonical_base.join(&rel_path);
                     ensure_ancestors_confined(&canonical_base, &dest)?;
@@ -378,7 +171,14 @@ pub fn unpack_volume_dir<R: Read>(
                         .map(|p| p.join(&safe_link).is_dir())
                         .unwrap_or(false);
                     create_symlink_safe(&safe_link, &dest, hint)?;
+                    if let Err(err) = verify_disk_symlink_confined(&canonical_base, &dest) {
+                        if let Err(rm_err) = fs::remove_file(&dest) {
+                            tracing::debug!(error = %rm_err, "failed removing unsafe symlink");
+                        }
+                        return Err(err);
+                    }
                 }
+                pending_symlinks.insert(rel_path, safe_link);
                 count += 1;
                 continue;
             }
@@ -393,10 +193,12 @@ pub fn unpack_volume_dir<R: Read>(
                     })?
                     .into_owned();
                 let safe_link = validate_link_target(&rel_path, &raw_link, true)?;
+                verify_virtual_symlink_chain_confined(&pending_symlinks, &safe_link, None)?;
                 if !dry_run {
                     let src = canonical_base.join(&safe_link);
                     let dest = canonical_base.join(&rel_path);
                     ensure_ancestors_confined(&canonical_base, &dest)?;
+                    verify_disk_symlink_confined(&canonical_base, &src)?;
                     let canon_src = fs::canonicalize(&src)?;
                     if !canon_src.starts_with(&canonical_base) {
                         return Err(VolumeTarError::UnsafeLink(

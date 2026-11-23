@@ -89,8 +89,11 @@ fn validated_unit_name_and_secret_ref_enforce_allowlists() {
 #[test]
 fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     let raw_key = "AGE-SECRET-KEY-1TESTPRIVATEKEYMATERIAL999999";
+    let raw_url = "https://s3.example.com/backups/run-1.k8sbk?X-Amz-Signature=deadbeef999";
+    let src_id = BackupRunId::new_v4();
     let cmd = AgentCommand::RunRestore {
         run_id: BackupRunId::new_v4(),
+        source_run_id: src_id,
         driver: BackupDriver::Postgres,
         target_path_or_db: "prod_db".into(),
         secret_ref: SecretRefName::parse("env:PG_BACKUP_DSN").unwrap(),
@@ -98,13 +101,15 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         artifact_uri: "s3://backups/run-1.k8sbk".into(),
         dry_run: true,
         x25519_private_key: SecretString::from(raw_key),
+        presigned_get_url: Some(SecretString::from(raw_url)),
     };
     let dbg = format!("{cmd:?}");
-    assert!(dbg.contains("[REDACTED]") && !dbg.contains(raw_key));
+    assert!(dbg.contains("[REDACTED]") && !dbg.contains(raw_key) && !dbg.contains("deadbeef999"));
 
     let audit_json = serde_json::to_string(&cmd).unwrap();
     assert!(audit_json.contains(r#""x25519_private_key":"[REDACTED]""#));
-    assert!(!audit_json.contains(raw_key));
+    assert!(audit_json.contains(r#""presigned_get_url":"[REDACTED]""#));
+    assert!(!audit_json.contains(raw_key) && !audit_json.contains("deadbeef999"));
 
     let req = RpcRequest {
         id: Uuid::new_v4(),
@@ -123,8 +128,15 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     assert_eq!(decoded_req.id, req.id);
     match decoded_req.cmd {
         AgentCommand::RunRestore {
-            x25519_private_key, ..
-        } => assert_eq!(x25519_private_key.expose_secret(), raw_key),
+            source_run_id,
+            x25519_private_key,
+            presigned_get_url,
+            ..
+        } => {
+            assert_eq!(source_run_id, src_id);
+            assert_eq!(x25519_private_key.expose_secret(), raw_key);
+            assert_eq!(presigned_get_url.unwrap().expose_secret(), raw_url);
+        }
         _ => panic!("expected RunRestore variant"),
     }
 

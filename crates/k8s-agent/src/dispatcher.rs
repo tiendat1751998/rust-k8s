@@ -9,7 +9,7 @@ use common::{
     AgentCommand, AgentResponse, ErrorCode, HostInspectInfo, InStreamRedactor, LogBatchItem,
     LogLevel, TunnelFrame,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +71,7 @@ pub struct AgentDispatcher {
     log_sources: Vec<LogSourceSpec>,
     stream_hub: LogStreamHub,
     backup_cfg: BackupRuntimeConfig,
+    backup_sem: Arc<Semaphore>,
 }
 
 impl AgentDispatcher {
@@ -95,6 +96,7 @@ impl AgentDispatcher {
                 s3_writer: config.s3_writer.clone(),
                 secret_overrides: Default::default(),
             },
+            backup_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -120,6 +122,7 @@ impl AgentDispatcher {
                 s3_writer: config.s3_writer.clone(),
                 secret_overrides: Default::default(),
             },
+            backup_sem: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -269,6 +272,12 @@ impl CommandHandler for AgentDispatcher {
                 dest_kind,
                 dest_uri,
             } => {
+                let Ok(_permit) = self.backup_sem.clone().acquire_owned().await else {
+                    return AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: "backup execution semaphore closed".to_owned(),
+                    };
+                };
                 let req = BackupRequest {
                     run_id,
                     policy_id,
@@ -289,6 +298,7 @@ impl CommandHandler for AgentDispatcher {
             }
             AgentCommand::RunRestore {
                 run_id,
+                source_run_id,
                 driver,
                 target_path_or_db,
                 secret_ref,
@@ -296,9 +306,17 @@ impl CommandHandler for AgentDispatcher {
                 artifact_uri,
                 dry_run,
                 x25519_private_key,
+                presigned_get_url,
             } => {
+                let Ok(_permit) = self.backup_sem.clone().acquire_owned().await else {
+                    return AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: "backup execution semaphore closed".to_owned(),
+                    };
+                };
                 let req = RestoreExecRequest {
                     run_id,
+                    source_run_id,
                     driver,
                     target_path_or_db,
                     secret_ref,
@@ -306,6 +324,7 @@ impl CommandHandler for AgentDispatcher {
                     artifact_uri,
                     dry_run,
                     x25519_private_key,
+                    presigned_get_url,
                 };
                 match execute_run_restore(&self.backup_cfg, req).await {
                     Ok(message) => AgentResponse::CommandOk {

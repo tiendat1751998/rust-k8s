@@ -1,26 +1,49 @@
 //! Shell-free `pg_dump` and `pg_restore` subprocess streaming drivers with child-env credential isolation.
 
+use core::fmt;
 use std::io;
 use std::process::Stdio;
-use std::sync::mpsc::{Receiver, sync_channel};
 
 use common::{BackupManifestInfo, InStreamRedactor};
 use reqwest::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::crypto_stream::decrypt_stream;
 use super::{
-    BackupExecError, BackupRequest, BackupRuntimeConfig, ChannelReader, ChannelWriter,
-    RestoreExecRequest, resolve_agent_secret, stream_encrypt_to_dest,
+    BackupExecError, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
+    BlockingChannelWriter, RestoreExecRequest, execute_backup_sink_pipeline, resolve_agent_secret,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PgCommandSpec {
     pub program: &'static str,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+impl fmt::Debug for PgCommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let upper = k.to_ascii_uppercase();
+                if upper.contains("PASS") || upper.contains("SECRET") || upper.contains("TOKEN") {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("PgCommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .finish()
+    }
 }
 
 fn validate_pg_db_name(target: &str) -> Result<&str, BackupExecError> {
@@ -137,7 +160,7 @@ pub(crate) async fn execute_postgres_backup(
         .take()
         .ok_or_else(|| BackupExecError::Process("pg_dump stdout unavailable".to_owned()))?;
 
-    let (tx, rx) = sync_channel::<Zeroizing<Vec<u8>>>(4);
+    let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let pump = tokio::spawn(async move {
         let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
         loop {
@@ -145,63 +168,40 @@ pub(crate) async fn execute_postgres_backup(
             if n == 0 {
                 break;
             }
-            if tx.send(Zeroizing::new(buf[..n].to_vec())).is_err() {
+            if tx.send(Zeroizing::new(buf[..n].to_vec())).await.is_err() {
                 break;
             }
         }
         Ok::<(), io::Error>(())
     });
 
-    let dest_kind = req.dest_kind;
-    let dest_uri = req.dest_uri.clone();
-    let ws_id = cfg.workspace_id;
-    let run_id = req.run_id;
-    let policy_id = req.policy_id;
-    let s3_cfg = cfg.s3_writer.clone();
-    let rt_handle = tokio::runtime::Handle::current();
+    let producer_check = async move {
+        let status_out = child
+            .wait_with_output()
+            .await
+            .map_err(|e| BackupExecError::Process(format!("waiting on pg_dump: {e}")))?;
+        let pump_res = pump
+            .await
+            .map_err(|e| BackupExecError::Process(format!("pg_dump pump join failed: {e}")))?;
+        pump_res?;
+        if !status_out.status.success() {
+            let stderr = InStreamRedactor::redact_str(&String::from_utf8_lossy(&status_out.stderr));
+            return Err(BackupExecError::Process(format!(
+                "pg_dump exited with {}: {}",
+                status_out.status,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    };
 
-    let enc_task = tokio::task::spawn_blocking(move || {
-        stream_encrypt_to_dest(
-            ChannelReader::new(rx),
-            dest_kind,
-            &dest_uri,
-            ws_id,
-            policy_id,
-            run_id,
-            &pub_key,
-            s3_cfg,
-            rt_handle,
-        )
-    });
-
-    let status_out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| BackupExecError::Process(format!("waiting on pg_dump: {e}")))?;
-    match pump.await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::debug!(error = %err, "pg_dump stdout pipe ended"),
-        Err(err) => tracing::warn!(error = %err, "pg_dump stdout pump task join failed"),
-    }
-    let manifest = enc_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("encrypt task failed: {e}")))??;
-
-    if !status_out.status.success() {
-        let stderr = InStreamRedactor::redact_str(&String::from_utf8_lossy(&status_out.stderr));
-        return Err(BackupExecError::Process(format!(
-            "pg_dump exited with {}: {}",
-            status_out.status,
-            stderr.trim()
-        )));
-    }
-    Ok(manifest)
+    execute_backup_sink_pipeline(cfg, req, pub_key, rx, producer_check).await
 }
 
 pub(crate) async fn execute_postgres_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
-    rx_in: Receiver<Zeroizing<Vec<u8>>>,
+    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
     priv_key: Zeroizing<[u8; 32]>,
 ) -> Result<String, BackupExecError> {
     let dsn = resolve_agent_secret(
@@ -225,20 +225,20 @@ pub(crate) async fn execute_postgres_restore(
         .take()
         .ok_or_else(|| BackupExecError::Process("pg_restore stdin missing".to_owned()))?;
 
-    let (tx_plain, rx_plain) = sync_channel::<Zeroizing<Vec<u8>>>(4);
+    let (tx_plain, mut rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let ws_id = cfg.workspace_id;
-    let run_id = req.run_id;
+    let source_run_id = req.source_run_id;
     let dec_task = tokio::task::spawn_blocking(move || {
         decrypt_stream(
-            ChannelReader::new(rx_in),
-            ChannelWriter(tx_plain),
+            BlockingChannelReader::new(rx_in),
+            BlockingChannelWriter(tx_plain),
             ws_id,
-            run_id,
+            source_run_id,
             &priv_key,
         )
     });
     let write_task = tokio::spawn(async move {
-        while let Ok(chunk) = rx_plain.recv() {
+        while let Some(chunk) = rx_plain.recv().await {
             stdin.write_all(&chunk).await?;
         }
         stdin.shutdown().await
@@ -248,10 +248,13 @@ pub(crate) async fn execute_postgres_restore(
         .wait_with_output()
         .await
         .map_err(|e| BackupExecError::Process(format!("waiting on pg_restore: {e}")))?;
-    match write_task.await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::debug!(error = %err, "pg_restore stdin pipe ended"),
-        Err(err) => tracing::warn!(error = %err, "pg_restore stdin writer task join failed"),
+    let write_res = write_task
+        .await
+        .map_err(|e| BackupExecError::Process(format!("pg_restore writer join failed: {e}")))?;
+    if let Err(err) = write_res
+        && output.status.success()
+    {
+        return Err(BackupExecError::Io(err));
     }
     dec_task
         .await

@@ -1,7 +1,5 @@
 //! Boundary input validators, `X25519` key parsers, and 5-field UTC cron schedule evaluator.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
@@ -350,49 +348,4 @@ pub fn validate_cron_expr(raw: &str) -> Result<CronSchedule, AppError> {
 
 pub fn next_cron_after(raw: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, AppError> {
     CronSchedule::parse(raw)?.next_after(after)
-}
-
-pub(crate) fn check_ip_public(ip: IpAddr) -> Result<(), AppError> {
-    let blocked = match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    };
-    if blocked {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "S3 auditor resolved IP is private/loopback/link-local",
-        ));
-    }
-    Ok(())
-}
-
-const fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
-}
-
-pub(crate) fn is_blocked_domain(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
 }

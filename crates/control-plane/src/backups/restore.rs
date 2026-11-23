@@ -19,8 +19,10 @@ use crate::AppState;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::dispatch::{BACKUP_RPC_TIMEOUT, mark_run_failed};
+use crate::backups::net_guard::validate_contained_artifact_uri;
 use crate::backups::policies::row_to_run_dto;
 use crate::backups::runs::RUN_COLUMNS;
+use crate::backups::verify::build_s3_auditor_from_config;
 use crate::backups::{
     BackupRunDto, BackupRunStatus, BackupTriggerKind, parse_dest_kind, parse_driver,
     parse_x25519_key_b32,
@@ -103,10 +105,14 @@ pub async fn restore_run(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "backup run not found"))?;
     let source_run = row_to_run_dto(&source_row)?;
 
-    if source_run.status != BackupRunStatus::Succeeded {
+    if !matches!(
+        source_run.trigger_kind,
+        BackupTriggerKind::Cron | BackupTriggerKind::Manual
+    ) || source_run.status != BackupRunStatus::Succeeded
+    {
         return Err(AppError::new(
             ErrorCode::Conflict,
-            "only succeeded backup runs can be restored",
+            "only succeeded snapshot runs (cron or manual) can be restored",
         ));
     }
     let artifact_uri = source_run
@@ -115,7 +121,7 @@ pub async fn restore_run(
         .ok_or_else(|| AppError::new(ErrorCode::Conflict, "backup run has no artifact_uri"))?;
 
     let policy_row = sqlx::query(
-        "SELECT id, node_id, driver, target_path_or_db, secret_ref, dest_kind \
+        "SELECT id, node_id, driver, target_path_or_db, secret_ref, dest_kind, dest_uri \
          FROM backup_policies WHERE id = $1 AND workspace_id = $2",
     )
     .bind(source_run.policy_id.as_uuid())
@@ -131,9 +137,24 @@ pub async fn restore_run(
     let policy_secret_ref: String = policy_row.try_get("secret_ref")?;
     let dest_raw: String = policy_row.try_get("dest_kind")?;
     let dest_kind: BackupDestKind = parse_dest_kind(&dest_raw)?;
+    let dest_uri: String = policy_row.try_get("dest_uri")?;
+    validate_contained_artifact_uri(dest_kind, &dest_uri, &artifact_uri)?;
     let secret_ref = match override_secret_ref {
         Some(s) => s,
         None => SecretRefName::parse(&policy_secret_ref)?,
+    };
+
+    let presigned_get_url = match dest_kind {
+        BackupDestKind::S3Worm => {
+            let auditor = build_s3_auditor_from_config(&state)?.ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InternalError,
+                    "S3 auditor credentials not configured on control-plane",
+                )
+            })?;
+            Some(auditor.presign_get_url(&artifact_uri, 300)?)
+        }
+        BackupDestKind::LocalNfs => None,
     };
 
     let restore_run_id = BackupRunId::new_v4();
@@ -182,6 +203,7 @@ pub async fn restore_run(
 
     let cmd = AgentCommand::RunRestore {
         run_id: restore_run_id,
+        source_run_id,
         driver,
         target_path_or_db,
         secret_ref,
@@ -189,49 +211,61 @@ pub async fn restore_run(
         artifact_uri,
         dry_run: req.dry_run,
         x25519_private_key: wire_private_key,
+        presigned_get_url,
     };
 
-    let rpc_res = state
-        .tunnel_hub
-        .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, BACKUP_RPC_TIMEOUT)
-        .await;
+    let state_bg = state.clone();
+    let ws_id = ws.workspace_id;
+    let dry_run = req.dry_run;
+    let resp = tokio::spawn(async move {
+        let rpc_res = state_bg
+            .tunnel_hub
+            .dispatch_rpc_in_workspace(ws_id, node_id, cmd, BACKUP_RPC_TIMEOUT)
+            .await;
 
-    match rpc_res {
-        Ok(AgentResponse::CommandOk { message, detail }) => {
-            let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-            let row = sqlx::query(&format!(
-                "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
-                 WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
-            ))
-            .bind(restore_run_id.as_uuid())
-            .bind(ws.workspace_id.as_uuid())
-            .fetch_one(&mut *tx2)
-            .await?;
-            tx2.commit().await?;
-            Ok(ok_json(
-                &req_id,
-                RestoreRunResponse {
+        match rpc_res {
+            Ok(AgentResponse::CommandOk { message, detail }) => {
+                let mut tx2 = begin_workspace_tx(&state_bg.pool, ws_id).await?;
+                let row = sqlx::query(&format!(
+                    "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
+                     WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
+                ))
+                .bind(restore_run_id.as_uuid())
+                .bind(ws_id.as_uuid())
+                .fetch_one(&mut *tx2)
+                .await?;
+                tx2.commit().await?;
+                Ok(RestoreRunResponse {
                     run: row_to_run_dto(&row)?,
-                    dry_run: req.dry_run,
+                    dry_run,
                     message,
                     detail,
-                },
-            ))
+                })
+            }
+            Ok(AgentResponse::Error { code, message }) => {
+                let truncated: String = message.chars().take(500).collect();
+                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, &truncated).await?;
+                Err(AppError::new(code, truncated))
+            }
+            Ok(_) => {
+                let msg = "agent returned unexpected response variant for RunRestore";
+                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, msg).await?;
+                Err(AppError::new(ErrorCode::InternalError, msg))
+            }
+            Err(err) => {
+                let safe_msg = format!("restore dispatch failed ({})", err.code());
+                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, &safe_msg).await?;
+                Err(err)
+            }
         }
-        Ok(AgentResponse::Error { code, message }) => {
-            let truncated: String = message.chars().take(500).collect();
-            mark_run_failed(&state.pool, ws.workspace_id, restore_run_id, &truncated).await?;
-            Err(AppError::new(code, truncated))
-        }
-        Ok(_) => {
-            let msg = "agent returned unexpected response variant for RunRestore";
-            mark_run_failed(&state.pool, ws.workspace_id, restore_run_id, msg).await?;
-            Err(AppError::new(ErrorCode::InternalError, msg))
-        }
-        Err(err) => {
-            let safe_msg = format!("restore dispatch failed ({})", err.code());
-            mark_run_failed(&state.pool, ws.workspace_id, restore_run_id, &safe_msg).await?;
-            Err(err)
-        }
-    }
+    })
+    .await
+    .map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("restore task join failed: {err}"),
+        )
+    })??;
+
+    Ok(ok_json(&req_id, resp))
 }

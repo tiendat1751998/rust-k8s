@@ -10,6 +10,7 @@ use common::{
 use serde_json::json;
 
 use crate::AppState;
+use crate::backups::net_guard::validate_contained_artifact_uri;
 use crate::backups::policies::{POLICY_COLUMNS, row_to_policy_dto, row_to_run_dto};
 use crate::backups::runs::RUN_COLUMNS;
 use crate::backups::{BackupPolicyDto, BackupRunDto, BackupRunStatus, BackupTriggerKind};
@@ -77,7 +78,18 @@ pub async fn dispatch_backup_policy(
     .await?;
     tx.commit().await?;
 
-    execute_dispatched_backup_run(state, workspace_id, &policy, run_id, BACKUP_RPC_TIMEOUT).await
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        execute_dispatched_backup_run(&state_bg, workspace_id, &policy, run_id, BACKUP_RPC_TIMEOUT)
+            .await
+    })
+    .await
+    .map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("backup dispatch task failed: {err}"),
+        )
+    })?
 }
 
 /// Executes an already-committed queued backup run strictly outside any open PostgreSQL transaction.
@@ -121,6 +133,13 @@ pub(crate) async fn execute_dispatched_backup_run(
                 let msg = "agent returned invalid BackupManifest payload";
                 mark_run_failed(&state.pool, workspace_id, run_id, msg).await?;
                 return Err(AppError::new(ErrorCode::InternalError, msg));
+            }
+            if let Err(err) =
+                validate_contained_artifact_uri(policy.dest_kind, &policy.dest_uri, &m.artifact_uri)
+            {
+                let msg = "agent returned artifact_uri outside policy dest_uri";
+                mark_run_failed(&state.pool, workspace_id, run_id, msg).await?;
+                return Err(err);
             }
             let bytes_uncompressed = i64::try_from(m.bytes_uncompressed).unwrap_or(i64::MAX);
             let bytes_compressed = i64::try_from(m.bytes_compressed).unwrap_or(i64::MAX);

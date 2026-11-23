@@ -2,10 +2,12 @@
 
 pub mod dispatch;
 pub mod dto;
+pub mod net_guard;
 pub mod policies;
 pub mod restore;
 pub mod runs;
 pub mod s3_auditor;
+pub mod s3_sigv4;
 pub mod scheduler;
 pub mod validation;
 pub mod verify;
@@ -195,7 +197,7 @@ pub struct BackupRunDto {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// Timeout-protected Group 8 REST routes for `/api/v1/backups/*`.
+/// Timeout-protected (`15s`) Group 8 policy CRUD and run ledger REST routes.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -208,12 +210,17 @@ pub fn router() -> Router<AppState> {
                 .put(policies::update_policy)
                 .delete(policies::delete_policy),
         )
+        .route("/api/v1/backups/runs", get(runs::list_runs))
+        .route("/api/v1/backups/runs/{id}", get(runs::get_run))
+}
+
+/// Long-running (`300s`-timeout) Group 8 backup/verify/restore trigger routes.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/backups/policies/{id}/trigger",
             post(policies::trigger_policy),
         )
-        .route("/api/v1/backups/runs", get(runs::list_runs))
-        .route("/api/v1/backups/runs/{id}", get(runs::get_run))
         .route("/api/v1/backups/runs/{id}/verify", post(verify::verify_run))
         .route(
             "/api/v1/backups/runs/{id}/restore",

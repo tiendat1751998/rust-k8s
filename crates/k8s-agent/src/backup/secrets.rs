@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-#[cfg(unix)]
-use std::io;
 use std::path::Path;
 
 use common::SecretRefName;
@@ -23,24 +21,28 @@ pub fn check_unix_mode(mode: u32) -> Result<(), BackupExecError> {
     Ok(())
 }
 
-/// Checks `/etc/k8s-agent/secrets.env` permissions when present on Unix (`(mode & 0o077) == 0`).
+/// Checks `/etc/k8s-agent/secrets.env` permissions when present on Unix (`!is_symlink` + `(mode & 0o077) == 0`).
 pub fn check_secrets_env_permissions(path: &Path) -> Result<(), BackupExecError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match fs::metadata(path) {
-            Ok(meta) => check_unix_mode(meta.permissions().mode()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(BackupExecError::InsecureSecretsFile(format!(
-                "cannot stat {}: {err}",
-                path.display()
-            ))),
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BackupExecError::InsecureSecretsFile(format!(
+                    "{} must not be a symlink",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                check_unix_mode(meta.permissions().mode())?;
+            }
+            Ok(())
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(BackupExecError::InsecureSecretsFile(format!(
+            "cannot stat {}: {err}",
+            path.display()
+        ))),
     }
 }
 

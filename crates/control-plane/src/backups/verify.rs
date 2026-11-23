@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::backups::net_guard::validate_contained_artifact_uri;
 use crate::backups::policies::row_to_run_dto;
 use crate::backups::runs::RUN_COLUMNS;
 use crate::backups::s3_auditor::{BACKUP_HEADER_LEN, verify_k8sbk1_header, verify_sha256_ct};
@@ -64,7 +65,9 @@ pub async fn verify_run(
     Ok(ok_json(&req_id, resp))
 }
 
-fn build_s3_auditor_from_config(state: &AppState) -> Result<Option<S3AuditorClient>, AppError> {
+pub(crate) fn build_s3_auditor_from_config(
+    state: &AppState,
+) -> Result<Option<S3AuditorClient>, AppError> {
     let (Some(ak), Some(sk)) = (
         state.config.s3_auditor_access_key_id.clone(),
         state.config.s3_auditor_secret_access_key.clone(),
@@ -80,7 +83,7 @@ fn build_s3_auditor_from_config(state: &AppState) -> Result<Option<S3AuditorClie
             .unwrap_or_else(|| "us-east-1".to_owned()),
         access_key_id: ak,
         secret_access_key: sk,
-        allow_insecure_http_for_tests: false,
+        allow_insecure_http_for_tests: state.config.allow_insecure_s3_for_tests,
     };
     Ok(Some(S3AuditorClient::new(cfg)?))
 }
@@ -131,6 +134,7 @@ pub async fn execute_verify_run(
     let dest_kind_raw: String = policy_row.try_get("dest_kind")?;
     let dest_kind = parse_dest_kind(&dest_kind_raw)?;
     let dest_uri: String = policy_row.try_get("dest_uri")?;
+    validate_contained_artifact_uri(dest_kind, &dest_uri, &artifact_uri)?;
     let pubkey_raw: String = policy_row.try_get("x25519_public_key")?;
     let expected_pub = parse_x25519_key_b32(&pubkey_raw, "x25519_public_key")?;
 
@@ -155,92 +159,109 @@ pub async fn execute_verify_run(
     .await?;
     tx.commit().await?;
 
-    let verify_res = match dest_kind {
-        BackupDestKind::S3Worm => {
-            if let Some(client) = s3_auditor {
-                verify_s3_artifact_with_client(client, &artifact_uri, &expected_sha, &expected_pub)
+    let pool_bg = pool.clone();
+    let auditor_bg = s3_auditor.cloned();
+    tokio::spawn(async move {
+        let verify_res = match dest_kind {
+            BackupDestKind::S3Worm => {
+                if let Some(ref client) = auditor_bg {
+                    verify_s3_artifact_with_client(
+                        client,
+                        &artifact_uri,
+                        &expected_sha,
+                        &expected_pub,
+                    )
                     .await
-            } else {
-                Err(AppError::new(
-                    ErrorCode::InternalError,
-                    "S3 auditor credentials not configured on control-plane",
+                } else {
+                    Err(AppError::new(
+                        ErrorCode::InternalError,
+                        "S3 auditor credentials not configured on control-plane",
+                    ))
+                }
+            }
+            BackupDestKind::LocalNfs => {
+                verify_local_nfs_artifact(&dest_uri, &artifact_uri, &expected_sha, &expected_pub)
+                    .await
+            }
+        };
+
+        let mut tx2 = begin_workspace_tx(&pool_bg, workspace_id).await?;
+        match verify_res {
+            Ok(report) => {
+                let row = sqlx::query(&format!(
+                    "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
+                     WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
                 ))
+                .bind(verify_run_id.as_uuid())
+                .bind(workspace_id.as_uuid())
+                .fetch_one(&mut *tx2)
+                .await?;
+                let dto = row_to_run_dto(&row)?;
+                record_audit_event(
+                    &mut tx2,
+                    AuditEventInsert {
+                        workspace_id,
+                        actor_user_id,
+                        request_id,
+                        step_up: false,
+                        action: "backup_run.verified",
+                        target_type: "backup_run",
+                        target_id: &dto.id.to_string(),
+                        metadata: json!({
+                            "source_run_id": source_run_id,
+                            "object_lock_mode": report.object_lock_mode,
+                            "content_length": report.content_length,
+                        }),
+                        ip_addr,
+                    },
+                )
+                .await?;
+                tx2.commit().await?;
+                Ok(VerifyRunResponse {
+                    verified: true,
+                    run: dto,
+                    object_lock_mode: report.object_lock_mode,
+                    object_lock_retain_until: report.object_lock_retain_until,
+                })
+            }
+            Err(err) => {
+                let msg = format!("verification failed ({})", err.code());
+                sqlx::query(
+                    "UPDATE backup_runs SET status = 'failed', error_message = $3, finished_at = now() \
+                     WHERE id = $1 AND workspace_id = $2",
+                )
+                .bind(verify_run_id.as_uuid())
+                .bind(workspace_id.as_uuid())
+                .bind(&msg)
+                .execute(&mut *tx2)
+                .await?;
+                record_audit_event(
+                    &mut tx2,
+                    AuditEventInsert {
+                        workspace_id,
+                        actor_user_id,
+                        request_id,
+                        step_up: false,
+                        action: "backup_run.verify_failed",
+                        target_type: "backup_run",
+                        target_id: &verify_run_id.to_string(),
+                        metadata: json!({ "source_run_id": source_run_id, "code": err.code() }),
+                        ip_addr,
+                    },
+                )
+                .await?;
+                tx2.commit().await?;
+                Err(err)
             }
         }
-        BackupDestKind::LocalNfs => {
-            verify_local_nfs_artifact(&dest_uri, &artifact_uri, &expected_sha, &expected_pub).await
-        }
-    };
-
-    let mut tx2 = begin_workspace_tx(pool, workspace_id).await?;
-    match verify_res {
-        Ok(report) => {
-            let row = sqlx::query(&format!(
-                "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
-                 WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
-            ))
-            .bind(verify_run_id.as_uuid())
-            .bind(workspace_id.as_uuid())
-            .fetch_one(&mut *tx2)
-            .await?;
-            let dto = row_to_run_dto(&row)?;
-            record_audit_event(
-                &mut tx2,
-                AuditEventInsert {
-                    workspace_id,
-                    actor_user_id,
-                    request_id,
-                    step_up: false,
-                    action: "backup_run.verified",
-                    target_type: "backup_run",
-                    target_id: &dto.id.to_string(),
-                    metadata: json!({
-                        "source_run_id": source_run_id,
-                        "object_lock_mode": report.object_lock_mode,
-                        "content_length": report.content_length,
-                    }),
-                    ip_addr,
-                },
-            )
-            .await?;
-            tx2.commit().await?;
-            Ok(VerifyRunResponse {
-                verified: true,
-                run: dto,
-                object_lock_mode: report.object_lock_mode,
-                object_lock_retain_until: report.object_lock_retain_until,
-            })
-        }
-        Err(err) => {
-            let msg = format!("verification failed ({})", err.code());
-            sqlx::query(
-                "UPDATE backup_runs SET status = 'failed', error_message = $3, finished_at = now() \
-                 WHERE id = $1 AND workspace_id = $2",
-            )
-            .bind(verify_run_id.as_uuid())
-            .bind(workspace_id.as_uuid())
-            .bind(&msg)
-            .execute(&mut *tx2)
-            .await?;
-            record_audit_event(
-                &mut tx2,
-                AuditEventInsert {
-                    workspace_id,
-                    actor_user_id,
-                    request_id,
-                    step_up: false,
-                    action: "backup_run.verify_failed",
-                    target_type: "backup_run",
-                    target_id: &verify_run_id.to_string(),
-                    metadata: json!({ "source_run_id": source_run_id, "code": err.code() }),
-                    ip_addr,
-                },
-            )
-            .await?;
-            tx2.commit().await?;
-            Err(err)
-        }
-    }
+    })
+    .await
+    .map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("verify task join failed: {err}"),
+        )
+    })?
 }
 
 /// Verifies a `local_nfs` backup file's `K8SBK1` header + streaming `SHA-256` without whole-file RAM buffering.

@@ -214,6 +214,7 @@ async fn mock_s3_head(
 async fn mock_s3_get(
     AxumState(store): AxumState<Arc<MockS3Store>>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
+    Query(q): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let auth = headers
@@ -221,9 +222,15 @@ async fn mock_s3_get(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
+    let presigned_ok = q
+        .get("X-Amz-Algorithm")
+        .is_some_and(|v| v == "AWS4-HMAC-SHA256")
+        && q.get("X-Amz-Signature").is_some_and(|v| !v.is_empty())
+        && q.get("X-Amz-Credential")
+            .is_some_and(|c| c.starts_with("AKIAREADONLYAUDITOR1/"));
     assert!(
-        auth.starts_with("AWS4-HMAC-SHA256 "),
-        "expected SigV4 on GET"
+        auth.starts_with("AWS4-HMAC-SHA256 ") || presigned_ok,
+        "expected SigV4 header or Read-Only Auditor pre-signed GET"
     );
     let full_key = format!("{bucket}/{key}");
     let objs = store.objects.lock().unwrap();
@@ -381,10 +388,32 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
         parse_x25519_private_key,
     );
     let priv_hex_str = Zeroizing::new(hex::encode(*priv_bytes));
+    // Verify S3Worm restore fails fast without control-plane presigned_get_url (no s3:GetObject on agent)
+    assert!(
+        execute_run_restore(
+            &agent_cfg,
+            RestoreExecRequest {
+                run_id: BackupRunId::new_v4(),
+                source_run_id: run_id,
+                driver: BackupDriver::VolumeDir,
+                target_path_or_db: restore_dir.to_string_lossy().into_owned(),
+                secret_ref: SecretRefName::parse("env:VOLUME_BACKUP_REF").unwrap(),
+                dest_kind: BackupDestKind::S3Worm,
+                artifact_uri: manifest.artifact_uri,
+                dry_run: true,
+                x25519_private_key: SecretString::from(priv_hex_str.to_string()),
+                presigned_get_url: None,
+            },
+        )
+        .await
+        .is_err()
+    );
+
     execute_run_restore(
         &agent_cfg,
         RestoreExecRequest {
-            run_id: nfs_run_id,
+            run_id: BackupRunId::new_v4(),
+            source_run_id: nfs_run_id,
             driver: BackupDriver::VolumeDir,
             target_path_or_db: restore_dir.to_string_lossy().into_owned(),
             secret_ref: SecretRefName::parse("env:VOLUME_BACKUP_REF").unwrap(),
@@ -392,6 +421,7 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
             artifact_uri: nfs_manifest.artifact_uri,
             dry_run: false,
             x25519_private_key: SecretString::from(priv_hex_str.to_string()),
+            presigned_get_url: None,
         },
     )
     .await

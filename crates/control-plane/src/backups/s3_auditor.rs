@@ -1,27 +1,28 @@
-//! Dedicated Read-Only S3 Auditor SigV4 client (`HEAD`, range `GET 0-255`, streaming `GET` SHA-256) with SSRF guards.
+//! Dedicated Read-Only S3 Auditor (`HEAD`, bounded range `GET 0-255`, streaming `GET` SHA-256) with DNS pinning.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-
-use crate::backups::validation::{check_ip_public, is_blocked_domain};
 
 use chrono::Utc;
 use common::ErrorCode;
-use hmac::{Hmac, Mac};
 use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::backups::net_guard::{check_ip_public, is_blocked_domain, parse_strict_s3_uri};
+use crate::backups::s3_sigv4::{
+    EMPTY_SHA256, build_object_url, build_sigv4_auth_header, presign_s3_get_url,
+};
 use crate::error::AppError;
-
-type HmacSha256 = Hmac<Sha256>;
 
 pub const ENVELOPE_MAGIC: &[u8; 8] = b"K8SBK1\0\x01";
 pub const BACKUP_HEADER_LEN: usize = 152;
 pub const EXPECTED_CHUNK_SIZE: u32 = 65_536;
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const AUDITOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const AUDITOR_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const RANGE_HEADER_MAX_BYTES: usize = 256;
 
 /// Configuration for `control-plane`'s strictly Read-Only S3 Auditor credentials.
 #[derive(Clone)]
@@ -57,7 +58,7 @@ pub struct VerifiedArtifactReport {
     pub object_lock_retain_until: Option<String>,
 }
 
-/// Read-Only S3 SigV4 HTTP client (`HeadObject` + `GetObject` only; zero write/delete methods).
+/// Read-Only S3 SigV4 HTTP client (`HeadObject` + `GetObject` + pre-sign `GET` only; zero write/delete methods).
 #[derive(Clone)]
 pub struct S3AuditorClient {
     http: reqwest::Client,
@@ -84,10 +85,7 @@ impl S3AuditorClient {
             .map(|raw| validate_auditor_endpoint(raw, config.allow_insecure_http_for_tests))
             .transpose()?;
 
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
+        let http = base_client_builder()
             .build()
             .map_err(|err| AppError::new(ErrorCode::InternalError, format!("http init: {err}")))?;
 
@@ -99,86 +97,91 @@ impl S3AuditorClient {
     }
 
     fn build_object_url(&self, bucket: &str, key: &str) -> Result<Url, AppError> {
-        let mut url = match &self.base_url {
-            Some(base) => base.clone(),
-            None => Url::parse(&format!(
-                "https://{bucket}.s3.{}.amazonaws.com/",
-                self.config.region.trim()
-            ))
-            .map_err(|err| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    format!("invalid S3 host URL: {err}"),
-                )
-            })?,
-        };
-        let mut path = url.path().trim_end_matches('/').to_owned();
-        if self.base_url.is_some() {
-            path.push('/');
-            path.push_str(bucket);
-        }
-        for seg in key.split('/').filter(|s| !s.is_empty()) {
-            path.push('/');
-            path.push_str(&encode_uri_component(seg));
-        }
-        url.set_path(&path);
-        Ok(url)
+        build_object_url(
+            self.base_url.as_ref(),
+            self.config.region.trim(),
+            bucket,
+            key,
+        )
     }
 
-    async fn send_signed(
+    /// Issues a short-lived (`<= 300s`) AWS SigV4 pre-signed `GET` URL using Read-Only auditor credentials.
+    pub fn presign_get_url(
         &self,
+        artifact_uri: &str,
+        expires_secs: u64,
+    ) -> Result<SecretString, AppError> {
+        let (bucket, key) = parse_strict_s3_uri(artifact_uri, true)?;
+        presign_s3_get_url(
+            self.base_url.as_ref(),
+            self.config.region.trim(),
+            self.config.access_key_id.expose_secret(),
+            self.config.secret_access_key.expose_secret(),
+            &bucket,
+            &key,
+            expires_secs,
+        )
+    }
+
+    async fn resolve_pinned_client(&self, url: &Url) -> Result<reqwest::Client, AppError> {
+        if self.config.allow_insecure_http_for_tests {
+            return Ok(self.http.clone());
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "missing S3 host"))?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            check_ip_public(ip)?;
+            return Ok(self.http.clone());
+        }
+        if is_blocked_domain(host) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "S3 endpoint domain is blocked by SSRF guard",
+            ));
+        }
+        let raw_addrs = tokio::net::lookup_host((host, port)).await.map_err(|err| {
+            AppError::new(
+                ErrorCode::AgentUnreachable,
+                format!("DNS lookup failed for S3 host: {err}"),
+            )
+        })?;
+        let mut pinned_addrs: Vec<SocketAddr> = Vec::new();
+        for addr in raw_addrs {
+            check_ip_public(addr.ip())?;
+            pinned_addrs.push(addr);
+        }
+        if pinned_addrs.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::AgentUnreachable,
+                "DNS lookup returned zero addresses for S3 host",
+            ));
+        }
+        base_client_builder()
+            .resolve_to_addrs(host, &pinned_addrs)
+            .build()
+            .map_err(|err| AppError::new(ErrorCode::InternalError, format!("http init: {err}")))
+    }
+
+    async fn send_signed_with(
+        &self,
+        http: &reqwest::Client,
         method: reqwest::Method,
         url: &Url,
         range_header: Option<&str>,
     ) -> Result<reqwest::Response, AppError> {
-        if !self.config.allow_insecure_http_for_tests {
-            verify_public_dns(url).await?;
-        }
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
-        let host = host_header(url)?;
-
-        let mut canonical_headers = format!("host:{host}\n");
-        let signed_headers = if let Some(range) = range_header {
-            canonical_headers.push_str(&format!("range:{range}\n"));
-            canonical_headers.push_str(&format!("x-amz-content-sha256:{EMPTY_SHA256}\n"));
-            canonical_headers.push_str(&format!("x-amz-date:{amz_date}\n"));
-            "host;range;x-amz-content-sha256;x-amz-date"
-        } else {
-            canonical_headers.push_str(&format!("x-amz-content-sha256:{EMPTY_SHA256}\n"));
-            canonical_headers.push_str(&format!("x-amz-date:{amz_date}\n"));
-            "host;x-amz-content-sha256;x-amz-date"
-        };
-
-        let canonical_request = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            method.as_str(),
-            url.path(),
-            url.query().unwrap_or(""),
-            canonical_headers,
-            signed_headers,
-            EMPTY_SHA256
-        );
-        let region = self.config.region.trim();
-        let scope = format!("{date_stamp}/{region}/s3/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-            hex::encode(Sha256::digest(canonical_request.as_bytes()))
-        );
-        let sig = sign_sigv4(
+        let (host, amz_date, auth) = build_sigv4_auth_header(
+            &method,
+            url,
+            self.config.region.trim(),
+            self.config.access_key_id.expose_secret().trim(),
             self.config.secret_access_key.expose_secret(),
-            &date_stamp,
-            region,
-            &string_to_sign,
+            range_header,
+            Utc::now(),
         )?;
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
-            self.config.access_key_id.expose_secret().trim()
-        );
 
-        let mut req = self
-            .http
+        let mut req = http
             .request(method, url.clone())
             .header("host", &host)
             .header("x-amz-date", &amz_date)
@@ -197,18 +200,27 @@ impl S3AuditorClient {
     }
 }
 
-/// Verifies an S3 backup object via Read-Only `HEAD`, range `GET 0-255` (`K8SBK1`), and streaming `SHA-256`.
+fn base_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(AUDITOR_CONNECT_TIMEOUT)
+        .read_timeout(AUDITOR_READ_TIMEOUT)
+}
+
+/// Verifies an S3 backup object via Read-Only `HEAD`, bounded range `GET 0-255` (`K8SBK1`), and streaming `SHA-256`.
 pub async fn verify_s3_artifact_with_client(
     client: &S3AuditorClient,
     artifact_uri: &str,
     expected_sha256_hex: &str,
     expected_recipient_pubkey: &[u8; 32],
 ) -> Result<VerifiedArtifactReport, AppError> {
-    let (bucket, key) = parse_s3_uri(artifact_uri)?;
+    let (bucket, key) = parse_strict_s3_uri(artifact_uri, true)?;
     let url = client.build_object_url(&bucket, &key)?;
+    let pinned_http = client.resolve_pinned_client(&url).await?;
 
     let head_resp = client
-        .send_signed(reqwest::Method::HEAD, &url, None)
+        .send_signed_with(&pinned_http, reqwest::Method::HEAD, &url, None)
         .await?;
     if !head_resp.status().is_success() {
         return Err(AppError::new(
@@ -233,8 +245,13 @@ pub async fn verify_s3_artifact_with_client(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let range_resp = client
-        .send_signed(reqwest::Method::GET, &url, Some("bytes=0-255"))
+    let mut range_resp = client
+        .send_signed_with(
+            &pinned_http,
+            reqwest::Method::GET,
+            &url,
+            Some("bytes=0-255"),
+        )
         .await?;
     if !(range_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
         || range_resp.status().is_success())
@@ -244,15 +261,28 @@ pub async fn verify_s3_artifact_with_client(
             format!("S3 range GET failed with status {}", range_resp.status()),
         ));
     }
-    let header_bytes = range_resp.bytes().await.map_err(|err| {
+    let mut header_bytes = Vec::with_capacity(RANGE_HEADER_MAX_BYTES);
+    while let Some(chunk) = range_resp.chunk().await.map_err(|err| {
         AppError::new(
             ErrorCode::Conflict,
             format!("reading S3 header range failed: {err}"),
         )
-    })?;
+    })? {
+        let remaining = RANGE_HEADER_MAX_BYTES.saturating_sub(header_bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        header_bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+        if header_bytes.len() >= RANGE_HEADER_MAX_BYTES {
+            break;
+        }
+    }
+    drop(range_resp);
     verify_k8sbk1_header(&header_bytes, expected_recipient_pubkey)?;
 
-    let mut full_resp = client.send_signed(reqwest::Method::GET, &url, None).await?;
+    let mut full_resp = client
+        .send_signed_with(&pinned_http, reqwest::Method::GET, &url, None)
+        .await?;
     if !full_resp.status().is_success() {
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -325,25 +355,6 @@ pub(crate) fn verify_sha256_ct(expected_hex: &str, actual_hex: &str) -> Result<(
     Ok(())
 }
 
-fn parse_s3_uri(raw: &str) -> Result<(String, String), AppError> {
-    let rest = raw.trim().strip_prefix("s3://").ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidInput,
-            "artifact_uri must start with s3://",
-        )
-    })?;
-    let (bucket, key) = rest
-        .split_once('/')
-        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "s3:// URI missing object key"))?;
-    if bucket.is_empty() || key.is_empty() {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "s3:// URI bucket and key must be non-empty",
-        ));
-    }
-    Ok((bucket.to_owned(), key.to_owned()))
-}
-
 fn validate_auditor_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Url, AppError> {
     let url = Url::parse(raw)
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid S3 auditor endpoint URL"))?;
@@ -380,75 +391,4 @@ fn validate_auditor_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Url
         ));
     }
     Ok(url)
-}
-
-async fn verify_public_dns(url: &Url) -> Result<(), AppError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "missing URL host"))?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return check_ip_public(ip);
-    }
-    if is_blocked_domain(host) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "S3 endpoint domain is blocked by SSRF guard",
-        ));
-    }
-    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|err| {
-        AppError::new(
-            ErrorCode::AgentUnreachable,
-            format!("DNS lookup failed for S3 host: {err}"),
-        )
-    })?;
-    for addr in addrs {
-        check_ip_public(addr.ip())?;
-    }
-    Ok(())
-}
-
-fn host_header(url: &Url) -> Result<String, AppError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "S3 URL missing host"))?;
-    Ok(match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_owned(),
-    })
-}
-
-fn encode_uri_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn sign_sigv4(
-    secret: &str,
-    date_stamp: &str,
-    region: &str,
-    string_to_sign: &str,
-) -> Result<String, AppError> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"s3")?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    Ok(hex::encode(hmac_sha256(
-        &k_signing,
-        string_to_sign.as_bytes(),
-    )?))
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], AppError> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|_| AppError::new(ErrorCode::InternalError, "HMAC key error"))?;
-    mac.update(data);
-    Ok(mac.finalize().into_bytes().into())
 }

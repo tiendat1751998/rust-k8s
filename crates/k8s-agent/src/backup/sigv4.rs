@@ -37,21 +37,34 @@ impl ParsedS3Uri {
         let rest = trimmed
             .strip_prefix("s3://")
             .ok_or_else(|| S3WriterError::InvalidUri("S3 URI must start with s3://".to_owned()))?;
-        if rest.contains('@') || rest.contains('?') || rest.contains('#') || rest.contains('\0') {
+        if rest.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains(':')
+            || rest.contains('\0')
+            || rest.chars().any(char::is_control)
+        {
             return Err(S3WriterError::InvalidUri(
-                "S3 URI contains forbidden userinfo, query, fragment, or NUL".to_owned(),
+                "S3 URI contains forbidden characters".to_owned(),
             ));
         }
         let (bucket, raw_key) = match rest.split_once('/') {
             Some((b, k)) => (b, k),
             None => (rest, ""),
         };
-        if bucket.is_empty()
-            || bucket.contains("..")
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-        {
+        let b_bytes = bucket.as_bytes();
+        let valid_bucket = (3..=63).contains(&b_bytes.len())
+            && !bucket.contains("..")
+            && b_bytes
+                .first()
+                .is_some_and(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
+            && b_bytes
+                .last()
+                .is_some_and(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
+            && b_bytes
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
+        if !valid_bucket {
             return Err(S3WriterError::InvalidUri(
                 "invalid S3 bucket name".to_owned(),
             ));
@@ -81,16 +94,22 @@ impl ParsedS3Uri {
     }
 }
 
-/// Validates a `local_nfs` destination directory path (`file://` optional, zero `..` traversal).
+/// Validates a `local_nfs` destination directory path (zero `..`, query, fragment, or URL scheme).
 pub fn validate_local_nfs_dir(raw: &str) -> Result<PathBuf, S3WriterError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains("://")
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(S3WriterError::InvalidUri(
-            "local_nfs destination URI is empty or contains NUL".to_owned(),
+            "local_nfs destination path contains forbidden characters".to_owned(),
         ));
     }
-    let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-    let path = PathBuf::from(stripped);
+    let path = PathBuf::from(trimmed);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(S3WriterError::InvalidUri(
             "local_nfs destination URI must not contain '..'".to_owned(),

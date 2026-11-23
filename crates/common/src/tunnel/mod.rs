@@ -106,6 +106,7 @@ struct WireCmd<'a>(&'a AgentCommand);
 enum WireRunRestore<'a> {
     RunRestore {
         run_id: crate::ids::BackupRunId,
+        source_run_id: crate::ids::BackupRunId,
         driver: BackupDriver,
         target_path_or_db: &'a str,
         secret_ref: &'a SecretRefName,
@@ -113,6 +114,8 @@ enum WireRunRestore<'a> {
         artifact_uri: &'a str,
         dry_run: bool,
         x25519_private_key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        presigned_get_url: Option<&'a str>,
     },
 }
 
@@ -121,6 +124,7 @@ impl serde::Serialize for WireCmd<'_> {
         match self.0 {
             AgentCommand::RunRestore {
                 run_id,
+                source_run_id,
                 driver,
                 target_path_or_db,
                 secret_ref,
@@ -128,8 +132,10 @@ impl serde::Serialize for WireCmd<'_> {
                 artifact_uri,
                 dry_run,
                 x25519_private_key,
+                presigned_get_url,
             } => WireRunRestore::RunRestore {
                 run_id: *run_id,
+                source_run_id: *source_run_id,
                 driver: *driver,
                 target_path_or_db,
                 secret_ref,
@@ -137,6 +143,7 @@ impl serde::Serialize for WireCmd<'_> {
                 artifact_uri,
                 dry_run: *dry_run,
                 x25519_private_key: x25519_private_key.expose_secret(),
+                presigned_get_url: presigned_get_url.as_ref().map(ExposeSecret::expose_secret),
             }
             .serialize(serializer),
             other => other.serialize(serializer),

@@ -89,6 +89,7 @@ fn authed_backup_router(
     role: WorkspaceRole,
 ) -> Router {
     let routes = control_plane::backups::router()
+        .merge(control_plane::backups::long_ops_router())
         .layer(Extension(WorkspaceContext {
             workspace_id: ws,
             role,

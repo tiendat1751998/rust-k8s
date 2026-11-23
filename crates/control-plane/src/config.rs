@@ -57,6 +57,9 @@ pub struct AppConfig {
     pub s3_auditor_secret_access_key: Option<SecretString>,
     pub s3_auditor_endpoint_url: Option<String>,
     pub s3_auditor_region: Option<String>,
+    /// Integration-test-only toggle (never parsed from environment; always `false` in production).
+    #[doc(hidden)]
+    pub allow_insecure_s3_for_tests: bool,
 }
 
 impl AppConfig {
@@ -108,6 +111,7 @@ impl AppConfig {
             s3_auditor_secret_access_key,
             s3_auditor_endpoint_url,
             s3_auditor_region,
+            allow_insecure_s3_for_tests: false,
         })
     }
 

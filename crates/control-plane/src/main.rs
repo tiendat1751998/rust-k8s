@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
+use control_plane::backups::spawn_workers as spawn_backup_workers;
 use control_plane::db::{
     POOL_ACQUIRE_TIMEOUT, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
@@ -56,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     );
     let telemetry_handles = spawn_telemetry_workers(&state, migrator_pool.clone());
+    let backup_handles = spawn_backup_workers(&state);
     let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);
     let alerts_handle = control_plane::alerts::spawn_evaluator(&state);
     let router = build_router(state);
@@ -86,6 +88,11 @@ async fn main() -> anyhow::Result<()> {
     for handle in telemetry_handles {
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "telemetry background worker join failed");
+        }
+    }
+    for handle in backup_handles {
+        if let Err(err) = handle.await {
+            tracing::warn!(error = %err, "backup background worker join failed");
         }
     }
     if let Err(err) = cluster_probe_handle.await {

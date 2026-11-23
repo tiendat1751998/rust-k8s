@@ -1,5 +1,7 @@
 //! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs) and backoff math.
 
+mod backoff;
+mod backup_exec;
 mod stream_registry;
 
 use std::future::Future;
@@ -10,12 +12,15 @@ use chrono::{DateTime, Utc};
 use common::{
     AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, TunnelFrame,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub use backoff::{SessionEndReason, TunnelConnectError, next_backoff_duration};
+use backup_exec::{RunBackupInput, RunRestoreInput, execute_backup_cmd, execute_restore_cmd};
 pub use stream_registry::StreamRegistry;
 
+use crate::backup::BackupRuntimeConfig;
 use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
@@ -29,7 +34,6 @@ use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyCommandSpec, PtyOpen
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_BACKOFF_SECS: u64 = 30;
 
 /// Timing configuration governing agent keep-alive pings and reconnect checks.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +88,8 @@ pub struct AgentDispatcher {
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
     stream_hub: LogStreamHub,
+    backup_cfg: BackupRuntimeConfig,
+    backup_sem: Arc<Semaphore>,
 }
 
 impl AgentDispatcher {
@@ -107,6 +113,13 @@ impl AgentDispatcher {
             telemetry,
             slab,
             log_sources: Vec::new(),
+            backup_cfg: BackupRuntimeConfig {
+                workspace_id: config.workspace_id,
+                secrets_env_path: config.secrets_env_path.clone(),
+                s3_writer: config.s3_writer.clone(),
+                secret_overrides: Default::default(),
+            },
+            backup_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -136,7 +149,20 @@ impl AgentDispatcher {
             telemetry,
             slab: Some(slab),
             log_sources,
+            backup_cfg: BackupRuntimeConfig {
+                workspace_id: config.workspace_id,
+                secrets_env_path: config.secrets_env_path.clone(),
+                s3_writer: config.s3_writer.clone(),
+                secret_overrides: Default::default(),
+            },
+            backup_sem: Arc::new(Semaphore::new(1)),
         })
+    }
+
+    /// Overrides the backup runtime configuration (used by isolated integration tests).
+    pub fn with_backup_config(mut self, backup_cfg: BackupRuntimeConfig) -> Self {
+        self.backup_cfg = backup_cfg;
+        self
     }
 
     /// Starts background `inotify`/poll watching and bounded `mpsc(512)` fanout until `shutdown`.
@@ -337,129 +363,66 @@ impl CommandHandler for AgentDispatcher {
                 );
                 AgentResponse::StreamOpened { stream_id }
             }
-            other => {
-                tracing::debug!(?other, "unsupported agent command received");
-                AgentResponse::Error {
-                    code: ErrorCode::InvalidInput,
-                    message: "ERR_UNSUPPORTED_COMMAND: command is not enabled on this agent"
-                        .to_owned(),
-                }
+            AgentCommand::RunBackup {
+                run_id,
+                policy_id,
+                driver,
+                target_path_or_db,
+                secret_ref,
+                x25519_public_key,
+                dest_kind,
+                dest_uri,
+            } => {
+                execute_backup_cmd(
+                    &self.backup_cfg,
+                    &self.backup_sem,
+                    RunBackupInput {
+                        run_id,
+                        policy_id,
+                        driver,
+                        target_path_or_db,
+                        secret_ref,
+                        x25519_public_key,
+                        dest_kind,
+                        dest_uri,
+                    },
+                )
+                .await
+            }
+            AgentCommand::RunRestore {
+                run_id,
+                source_run_id,
+                driver,
+                target_path_or_db,
+                secret_ref,
+                dest_kind,
+                artifact_uri,
+                dry_run,
+                x25519_private_key,
+                presigned_get_url,
+            } => {
+                execute_restore_cmd(
+                    &self.backup_cfg,
+                    &self.backup_sem,
+                    RunRestoreInput {
+                        run_id,
+                        source_run_id,
+                        driver,
+                        target_path_or_db,
+                        secret_ref,
+                        dest_kind,
+                        artifact_uri,
+                        dry_run,
+                        x25519_private_key,
+                        presigned_get_url,
+                    },
+                )
+                .await
             }
         }
     }
 
     fn on_stream_close(&self, stream_id: u64) {
         self.stream_hub.cancel_stream(stream_id);
-    }
-}
-
-/// Reason a single outbound tunnel session ended cleanly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionEndReason {
-    Shutdown,
-    RemoteClosed,
-    HeartbeatTimeout,
-}
-
-/// Error returned by a single outbound tunnel connection attempt.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TunnelConnectError {
-    #[error("control-plane rejected tunnel handshake with HTTP {status}")]
-    HttpRejected { status: u16, body: String },
-    #[error("tunnel transport error: {0}")]
-    Transport(String),
-}
-
-/// Computes jittered exponential backoff clamped between `500 ms` and `30s` (`1s -> 30s` base).
-pub fn next_backoff_duration(attempt: u32, jitter_unit: f64) -> Duration {
-    let base_secs = 1u64.checked_shl(attempt.min(5)).unwrap_or(MAX_BACKOFF_SECS);
-    let capped_secs = base_secs.min(MAX_BACKOFF_SECS);
-    let base_ms = capped_secs.saturating_mul(1000) as f64;
-    let clamped = jitter_unit.clamp(0.0, 1.0);
-    let jittered_ms = (base_ms * (0.5 + 0.5 * clamped)).round() as u64;
-    Duration::from_millis(jittered_ms.clamp(500, MAX_BACKOFF_SECS * 1000))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use common::{BackupDestKind, BackupDriver, BackupRunId, PolicyId, SecretRefName};
-
-    #[test]
-    fn backoff_scales_exponentially_with_30s_cap_and_jitter() {
-        assert_eq!(next_backoff_duration(0, 0.0), Duration::from_millis(500));
-        assert_eq!(next_backoff_duration(0, 1.0), Duration::from_secs(1));
-        assert_eq!(next_backoff_duration(1, 1.0), Duration::from_secs(2));
-        assert_eq!(next_backoff_duration(2, 1.0), Duration::from_secs(4));
-        assert_eq!(next_backoff_duration(5, 0.0), Duration::from_secs(15));
-        assert_eq!(next_backoff_duration(5, 1.0), Duration::from_secs(30));
-        assert_eq!(next_backoff_duration(20, 1.0), Duration::from_secs(30));
-    }
-
-    #[tokio::test]
-    async fn dispatcher_handles_inspect_and_rejects_unsupported_commands() {
-        let cfg = AgentConfig::from_vars([
-            (
-                "CONTROL_PLANE_URL",
-                "ws://127.0.0.1:8080/api/v1/agents/tunnel",
-            ),
-            (
-                "AGENT_AUTH_TOKEN",
-                "k8sa_00000000-0000-0000-0000-000000000001_00",
-            ),
-            ("AGENT_HOSTNAME", "edge-test-01"),
-        ])
-        .unwrap();
-        let dispatcher = AgentDispatcher::from_config(&cfg);
-        let (tx, _rx) = mpsc::channel(4);
-
-        let ok = dispatcher
-            .handle_command(0, AgentCommand::InspectHost {}, tx.clone())
-            .await;
-        match ok {
-            AgentResponse::HostInspect(info) => {
-                assert_eq!(info.hostname, "edge-test-01");
-                assert!(!info.host_shell_enabled);
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-
-        let logs = dispatcher
-            .handle_command(
-                0,
-                AgentCommand::QueryLogs {
-                    source: None,
-                    query: None,
-                    limit: 10,
-                },
-                tx.clone(),
-            )
-            .await;
-        assert!(matches!(logs, AgentResponse::LogQueryResult { .. }));
-
-        let unsupported = dispatcher
-            .handle_command(
-                0,
-                AgentCommand::RunBackup {
-                    run_id: BackupRunId::new_v4(),
-                    policy_id: PolicyId::new_v4(),
-                    driver: BackupDriver::Postgres,
-                    target_path_or_db: "db".into(),
-                    secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
-                    x25519_public_key: "pub".into(),
-                    dest_kind: BackupDestKind::LocalNfs,
-                    dest_uri: "/backups".into(),
-                },
-                tx,
-            )
-            .await;
-        match unsupported {
-            AgentResponse::Error { code, message } => {
-                assert_eq!(code, ErrorCode::InvalidInput);
-                assert!(message.contains("ERR_UNSUPPORTED_COMMAND"));
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
     }
 }

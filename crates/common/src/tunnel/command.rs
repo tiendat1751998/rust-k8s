@@ -116,6 +116,16 @@ fn serialize_redacted<S: serde::Serializer>(_: &SecretString, ser: S) -> Result<
     ser.serialize_str("[REDACTED]")
 }
 
+fn serialize_redacted_opt<S: serde::Serializer>(
+    val: &Option<SecretString>,
+    ser: S,
+) -> Result<S::Ok, S::Error> {
+    match val {
+        Some(_) => ser.serialize_str("[REDACTED]"),
+        None => ser.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentCommand {
@@ -168,6 +178,7 @@ pub enum AgentCommand {
     },
     RunRestore {
         run_id: BackupRunId,
+        source_run_id: BackupRunId,
         driver: BackupDriver,
         target_path_or_db: String,
         secret_ref: SecretRefName,
@@ -176,6 +187,12 @@ pub enum AgentCommand {
         dry_run: bool,
         #[serde(serialize_with = "serialize_redacted")]
         x25519_private_key: SecretString,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_redacted_opt"
+        )]
+        presigned_get_url: Option<SecretString>,
     },
     OpenHostPty {
         cols: u16,
@@ -259,6 +276,7 @@ enum AgentCommandDef {
     },
     RunRestore {
         run_id: BackupRunId,
+        source_run_id: BackupRunId,
         driver: BackupDriver,
         target_path_or_db: String,
         secret_ref: SecretRefName,
@@ -266,6 +284,8 @@ enum AgentCommandDef {
         artifact_uri: String,
         dry_run: bool,
         x25519_private_key: SecretString,
+        #[serde(default)]
+        presigned_get_url: Option<SecretString>,
     },
     OpenHostPty {
         cols: u16,
@@ -369,8 +389,18 @@ impl AgentCommand {
                 target_path_or_db: t,
                 artifact_uri: u,
                 x25519_private_key: k,
+                presigned_get_url: p,
                 ..
-            } if blank(t) || blank(u) || blank(k.expose_secret()) => "restore fields empty",
+            } if blank(t)
+                || blank(u)
+                || blank(k.expose_secret())
+                || p.as_ref().is_some_and(|s| {
+                    let v = s.expose_secret().trim();
+                    v.is_empty() || (!v.starts_with("https://") && !v.starts_with("http://"))
+                }) =>
+            {
+                "restore fields empty or invalid"
+            }
             Self::OpenHostPty { cols: c, rows: r } if !valid_pty(*c, *r) => "invalid pty dims",
             Self::ListHostProcesses { limit: n } if !(1..=200).contains(n) => "limit 1..=200",
             _ => return Ok(()),

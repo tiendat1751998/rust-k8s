@@ -1,6 +1,7 @@
 //! Root Axum router composition, timeout isolation, and JSON response envelope helpers.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::Extension;
 use axum::routing::get;
@@ -10,8 +11,8 @@ use serde::Serialize;
 
 use crate::AppState;
 use crate::http::middleware::{
-    RequestId, apply_rest_timeout, apply_security_headers, build_cors_layer,
-    request_context_middleware,
+    RequestId, apply_rest_timeout, apply_rest_timeout_with, apply_security_headers,
+    build_cors_layer, request_context_middleware,
 };
 use crate::http::probes::HttpMetrics;
 
@@ -37,18 +38,22 @@ pub fn paginated_json<T: Serialize>(
     ))
 }
 
-/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/agents/*`, `/api/v1/hosts/*`, and hardened middleware.
+/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/agents/*`, `/api/v1/hosts/*`, `/api/v1/backups/*`, and hardened middleware.
 pub fn build_router(state: AppState) -> Router {
     let rest_routes = Router::new()
         .nest("/api/v1/auth", crate::auth::router())
         .merge(crate::inventory::rest_router())
         .merge(crate::telemetry::router())
         .merge(crate::logs::rest_router())
+        .merge(crate::backups::router())
         .merge(crate::workloads::rest_router())
         .merge(crate::alerts::router());
+    let long_backup_routes =
+        apply_rest_timeout_with(crate::backups::long_ops_router(), Duration::from_secs(300));
     let stream_routes = crate::inventory::stream_router()
         .merge(crate::logs::stream_router())
-        .merge(crate::workloads::stream_router());
+        .merge(crate::workloads::stream_router())
+        .merge(long_backup_routes);
     build_router_with(state, rest_routes, stream_routes)
 }
 

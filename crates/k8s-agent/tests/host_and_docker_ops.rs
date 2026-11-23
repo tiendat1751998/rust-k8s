@@ -75,9 +75,12 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
     let cfg_off = AgentConfig {
         control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
         auth_token: SecretString::from("tok"),
+        workspace_id: common::WorkspaceId::default(),
         health_bind: "127.0.0.1:9100".parse().unwrap(),
         enable_host_shell: false,
         hostname: "bare-metal-01".into(),
+        secrets_env_path: None,
+        s3_writer: None,
     };
     let dispatcher_off =
         AgentDispatcher::from_config_with_docker(&cfg_off, DockerOps::unavailable());
@@ -264,9 +267,12 @@ async fn docker_ops_degrades_gracefully_when_socket_absent_and_masks_secret_env(
     let cfg = AgentConfig {
         control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
         auth_token: SecretString::from("tok"),
+        workspace_id: common::WorkspaceId::default(),
         health_bind: "127.0.0.1:9100".parse().unwrap(),
         enable_host_shell: false,
         hostname: "bare-metal-01".into(),
+        secrets_env_path: None,
+        s3_writer: None,
     };
     let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, DockerOps::unavailable());
     let (tx, _rx) = mpsc::channel(8);

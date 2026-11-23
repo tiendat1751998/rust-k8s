@@ -116,6 +116,11 @@ pub struct AppConfig {
     pub allow_private_webhook_cidrs: Vec<IpCidr>,
     pub s3_auditor_access_key_id: Option<SecretString>,
     pub s3_auditor_secret_access_key: Option<SecretString>,
+    pub s3_auditor_endpoint_url: Option<String>,
+    pub s3_auditor_region: Option<String>,
+    /// Integration-test-only toggle (never parsed from environment; always `false` in production).
+    #[doc(hidden)]
+    pub allow_insecure_s3_for_tests: bool,
 }
 
 impl AppConfig {
@@ -147,6 +152,8 @@ impl AppConfig {
             parse_optional_secret(map.remove("S3_AUDITOR_ACCESS_KEY_ID"));
         let s3_auditor_secret_access_key =
             parse_optional_secret(map.remove("S3_AUDITOR_SECRET_ACCESS_KEY"));
+        let s3_auditor_endpoint_url = parse_optional_trimmed(map.remove("S3_AUDITOR_ENDPOINT_URL"));
+        let s3_auditor_region = parse_optional_trimmed(map.remove("S3_AUDITOR_REGION"));
 
         for mut leftover in map.into_values() {
             leftover.zeroize();
@@ -166,6 +173,9 @@ impl AppConfig {
             allow_private_webhook_cidrs,
             s3_auditor_access_key_id,
             s3_auditor_secret_access_key,
+            s3_auditor_endpoint_url,
+            s3_auditor_region,
+            allow_insecure_s3_for_tests: false,
         })
     }
 
@@ -209,6 +219,8 @@ impl fmt::Debug for AppConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("s3_auditor_endpoint_url", &self.s3_auditor_endpoint_url)
+            .field("s3_auditor_region", &self.s3_auditor_region)
             .finish()
     }
 }
@@ -325,6 +337,16 @@ fn parse_optional_secret(raw: Option<String>) -> Option<SecretString> {
         let owned = trimmed.to_owned();
         val.zeroize();
         Some(SecretString::from(owned))
+    }
+}
+
+fn parse_optional_trimmed(raw: Option<String>) -> Option<String> {
+    let val = raw?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 

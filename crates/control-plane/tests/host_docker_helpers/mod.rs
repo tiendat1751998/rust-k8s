@@ -68,9 +68,12 @@ pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
     AgentConfig {
         control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
         auth_token: SecretString::from("tok"),
+        workspace_id: WorkspaceId::default(),
         health_bind: "127.0.0.1:9100".parse().unwrap(),
         enable_host_shell: host_shell,
         hostname: hostname.into(),
+        secrets_env_path: None,
+        s3_writer: None,
     }
 }
 
@@ -307,9 +310,12 @@ pub async fn spawn_agent<H: CommandHandler + 'static>(
     let cfg = AgentConfig {
         control_plane_url: format!("ws://{addr}/api/v1/agents/tunnel"),
         auth_token: SecretString::from(token),
+        workspace_id: WorkspaceId::default(),
         health_bind: "127.0.0.1:9100".parse().unwrap(),
         enable_host_shell,
         hostname: hostname.to_owned(),
+        secrets_env_path: None,
+        s3_writer: None,
     };
     let telemetry = Arc::new(AgentTelemetryState::new());
     tokio::spawn(async move {

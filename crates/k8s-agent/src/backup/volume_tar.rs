@@ -1,0 +1,263 @@
+//! Zip-Slip and symlink-escape safe tar streaming pack & unpack for `volume_dir` backups.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use tar::{Archive, Builder, EntryType, Header};
+
+pub use super::tar_guard::VolumeTarError;
+use super::tar_guard::{
+    ensure_ancestors_confined, to_tar_slash_path, validate_link_target, validate_rel_archive_path,
+    verify_disk_symlink_confined, verify_virtual_symlink_chain_confined,
+};
+
+fn pack_recursive<W: Write>(
+    canonical_base: &Path,
+    cur_dir: &Path,
+    rel_prefix: &Path,
+    builder: &mut Builder<W>,
+) -> Result<(), VolumeTarError> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(cur_dir)? {
+        children.push(entry?.path());
+    }
+    children.sort();
+
+    for path in children {
+        let name = path
+            .file_name()
+            .ok_or_else(|| VolumeTarError::InvalidRoot("missing entry filename".to_owned()))?;
+        let rel_path = rel_prefix.join(name);
+        let tar_path = to_tar_slash_path(&rel_path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let ftype = meta.file_type();
+
+        if ftype.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let target_str = target.to_str().ok_or_else(|| {
+                VolumeTarError::UnsafeLink("<non-utf8>".to_owned(), "non-UTF-8 symlink target")
+            })?;
+            let _ = validate_link_target(&rel_path, target_str.as_bytes(), false)?;
+            verify_disk_symlink_confined(canonical_base, &path)?;
+            let mut hdr = Header::new_ustar();
+            hdr.set_entry_type(EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            builder.append_link(&mut hdr, &tar_path, &target)?;
+        } else if ftype.is_dir() {
+            let canon_dir = fs::canonicalize(&path)?;
+            if !canon_dir.starts_with(canonical_base) {
+                return Err(VolumeTarError::UnsafePath(
+                    tar_path,
+                    "directory escapes canonical base",
+                ));
+            }
+            let mut hdr = Header::new_ustar();
+            hdr.set_metadata(&meta);
+            hdr.set_entry_type(EntryType::Directory);
+            hdr.set_size(0);
+            builder.append_data(&mut hdr, &tar_path, io::empty())?;
+            pack_recursive(canonical_base, &path, &rel_path, builder)?;
+        } else if ftype.is_file() {
+            let mut hdr = Header::new_ustar();
+            hdr.set_metadata(&meta);
+            hdr.set_entry_type(EntryType::Regular);
+            let mut f = File::open(&path)?;
+            builder.append_data(&mut hdr, &tar_path, &mut f)?;
+        } else {
+            return Err(VolumeTarError::UnsupportedEntry(tar_path));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically packs `base_dir` into a streaming tar archive without following escaping symlinks.
+pub fn pack_volume_dir<W: Write>(base_dir: &Path, writer: W) -> Result<(), VolumeTarError> {
+    let canonical_base = fs::canonicalize(base_dir).map_err(|err| {
+        VolumeTarError::InvalidRoot(format!("cannot resolve {}: {err}", base_dir.display()))
+    })?;
+    if !canonical_base.is_dir() {
+        return Err(VolumeTarError::InvalidRoot(format!(
+            "{} is not a directory",
+            canonical_base.display()
+        )));
+    }
+    let mut builder = Builder::new(writer);
+    builder.follow_symlinks(false);
+    pack_recursive(
+        &canonical_base,
+        &canonical_base,
+        Path::new(""),
+        &mut builder,
+    )?;
+    builder.finish()?;
+    Ok(())
+}
+
+fn create_symlink_safe(
+    target: &Path,
+    dest: &Path,
+    is_dir_hint: bool,
+) -> Result<(), VolumeTarError> {
+    #[cfg(unix)]
+    {
+        let _ = is_dir_hint;
+        std::os::unix::fs::symlink(target, dest)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        if is_dir_hint {
+            std::os::windows::fs::symlink_dir(target, dest)?;
+        } else {
+            std::os::windows::fs::symlink_file(target, dest)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates and unpacks a tar stream into `target_dir` (`dry_run` verifies full stream without disk writes).
+pub fn unpack_volume_dir<R: Read>(
+    reader: R,
+    target_dir: &Path,
+    dry_run: bool,
+) -> Result<u64, VolumeTarError> {
+    let canonical_base = if dry_run {
+        target_dir.to_path_buf()
+    } else {
+        fs::create_dir_all(target_dir)?;
+        fs::canonicalize(target_dir)?
+    };
+
+    let mut archive = Archive::new(reader);
+    let mut pending_symlinks: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut count = 0_u64;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path_bytes().into_owned();
+        let rel_path = validate_rel_archive_path(&raw_path)?;
+        verify_virtual_symlink_chain_confined(&pending_symlinks, &rel_path, None)?;
+        let entry_type = entry.header().entry_type();
+
+        match entry_type {
+            EntryType::Regular | EntryType::Directory => {}
+            EntryType::Symlink => {
+                let raw_link = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        VolumeTarError::UnsafeLink(
+                            rel_path.display().to_string(),
+                            "symlink entry missing link target",
+                        )
+                    })?
+                    .into_owned();
+                let safe_link = validate_link_target(&rel_path, &raw_link, false)?;
+                verify_virtual_symlink_chain_confined(
+                    &pending_symlinks,
+                    &rel_path,
+                    Some(&safe_link),
+                )?;
+                if !dry_run {
+                    let dest = canonical_base.join(&rel_path);
+                    ensure_ancestors_confined(&canonical_base, &dest)?;
+                    if fs::symlink_metadata(&dest).is_ok() {
+                        fs::remove_file(&dest)?;
+                    }
+                    let hint = dest
+                        .parent()
+                        .map(|p| p.join(&safe_link).is_dir())
+                        .unwrap_or(false);
+                    create_symlink_safe(&safe_link, &dest, hint)?;
+                    if let Err(err) = verify_disk_symlink_confined(&canonical_base, &dest) {
+                        if let Err(rm_err) = fs::remove_file(&dest) {
+                            tracing::debug!(error = %rm_err, "failed removing unsafe symlink");
+                        }
+                        return Err(err);
+                    }
+                }
+                pending_symlinks.insert(rel_path, safe_link);
+                count += 1;
+                continue;
+            }
+            EntryType::Link => {
+                let raw_link = entry
+                    .link_name_bytes()
+                    .ok_or_else(|| {
+                        VolumeTarError::UnsafeLink(
+                            rel_path.display().to_string(),
+                            "hardlink entry missing link target",
+                        )
+                    })?
+                    .into_owned();
+                let safe_link = validate_link_target(&rel_path, &raw_link, true)?;
+                verify_virtual_symlink_chain_confined(&pending_symlinks, &safe_link, None)?;
+                if !dry_run {
+                    let src = canonical_base.join(&safe_link);
+                    let dest = canonical_base.join(&rel_path);
+                    ensure_ancestors_confined(&canonical_base, &dest)?;
+                    verify_disk_symlink_confined(&canonical_base, &src)?;
+                    let canon_src = fs::canonicalize(&src)?;
+                    if !canon_src.starts_with(&canonical_base) {
+                        return Err(VolumeTarError::UnsafeLink(
+                            safe_link.display().to_string(),
+                            "hardlink source outside target root",
+                        ));
+                    }
+                    if fs::symlink_metadata(&dest).is_ok() {
+                        fs::remove_file(&dest)?;
+                    }
+                    fs::hard_link(&canon_src, &dest)?;
+                }
+                count += 1;
+                continue;
+            }
+            _ => {
+                return Err(VolumeTarError::UnsupportedEntry(
+                    rel_path.display().to_string(),
+                ));
+            }
+        }
+
+        if dry_run {
+            io::copy(&mut entry, &mut io::sink())?;
+        } else {
+            let dest = canonical_base.join(&rel_path);
+            ensure_ancestors_confined(&canonical_base, &dest)?;
+            if entry_type == EntryType::Directory {
+                match fs::symlink_metadata(&dest) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(VolumeTarError::UnsafeLink(
+                            dest.display().to_string(),
+                            "target directory is an existing symlink",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&dest)?,
+                    Err(err) => return Err(VolumeTarError::Io(err)),
+                }
+            } else {
+                if let Ok(meta) = fs::symlink_metadata(&dest)
+                    && meta.file_type().is_symlink()
+                {
+                    fs::remove_file(&dest)?;
+                }
+                let mut opts = OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let safe_mode = entry.header().mode().unwrap_or(0o600) & 0o777;
+                    opts.mode(safe_mode);
+                }
+                let mut out_file = opts.open(&dest)?;
+                io::copy(&mut entry, &mut out_file)?;
+                out_file.flush()?;
+            }
+        }
+        count += 1;
+    }
+    Ok(count)
+}

@@ -1,0 +1,357 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
+import {
+  deleteBackupPolicy,
+  listBackupPolicies,
+  listBackupRuns,
+  triggerBackupPolicy,
+  updateBackupPolicy,
+  verifyBackupRun,
+  type BackupPolicyDto,
+  type BackupRunDto,
+  type BackupRunStatus,
+  type RestoreRunResponse,
+} from '@/api/backups';
+import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
+import { useAuthStore } from '@/stores/authStore';
+import PageHeader from '@/components/common/PageHeader.vue';
+import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import SnapshotsTab from '@/components/backups/SnapshotsTab.vue';
+import PoliciesTab from '@/components/backups/PoliciesTab.vue';
+import StorageTab from '@/components/backups/StorageTab.vue';
+import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
+import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
+import { formatBytes, isAbortError } from '@/utils/format';
+
+type BackupsTab = 'snapshots' | 'policies' | 'storage';
+
+const route = useRoute();
+const auth = useAuthStore();
+
+const activeTab = ref<BackupsTab>(
+  route.query.tab === 'policies' || route.query.tab === 'storage' ? route.query.tab : 'snapshots',
+);
+const runs = ref<BackupRunDto[]>([]);
+const runsCursor = ref<string | null>(null);
+const runsHasMore = ref(false);
+const policies = ref<BackupPolicyDto[]>([]);
+const hosts = ref<HostSummaryDto[]>([]);
+const settings = ref<WorkspaceSettingsDto | null>(null);
+
+const loading = ref(true);
+const busyId = ref<string | null>(null);
+const errorMessage = ref<string | null>(null);
+const actionNotice = ref<string | null>(null);
+const search = ref('');
+const statusFilter = ref<'all' | BackupRunStatus>('all');
+const policyDrawerOpen = ref(false);
+const editingPolicy = ref<BackupPolicyDto | null>(null);
+const restoreTarget = ref<BackupRunDto | null>(null);
+
+let controller: AbortController | null = null;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollInFlight = false;
+
+watch(
+  () => route.query.tab,
+  (q) => {
+    if (q === 'snapshots' || q === 'policies' || q === 'storage') activeTab.value = q;
+  },
+);
+
+const hostNames = computed(() => {
+  const m = new Map<string, string>();
+  for (const h of hosts.value) m.set(h.id, h.hostname);
+  return m;
+});
+
+const policiesById = computed(() => {
+  const m = new Map<string, BackupPolicyDto>();
+  for (const p of policies.value) m.set(p.id, p);
+  return m;
+});
+
+const hasActiveRuns = computed(() => runs.value.some((r) => r.status === 'queued' || r.status === 'running'));
+
+watch(hasActiveRuns, (active) => {
+  if (active && !pollTimer) {
+    pollTimer = setInterval(() => {
+      void refreshRunsOnly();
+    }, 3000);
+  } else if (!active && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+});
+
+const summaryItems = computed<SummaryStripItem[]>(() => {
+  const succeeded = runs.value.filter((r) => r.status === 'succeeded').length;
+  const failed = runs.value.filter((r) => r.status === 'failed').length;
+  const enabledPols = policies.value.filter((p) => p.enabled).length;
+  const s3Count = policies.value.filter((p) => p.dest_kind === 's3_worm').length;
+  const nfsCount = policies.value.filter((p) => p.dest_kind === 'local_nfs').length;
+  const totalBytes = runs.value.reduce((acc, r) => acc + (r.bytes_compressed ?? 0), 0);
+  return [
+    {
+      key: 'runs',
+      label: 'Succeeded Runs',
+      value: `${succeeded} / ${runs.value.length}`,
+      tone: failed > 0 ? 'warning' : succeeded > 0 ? 'success' : 'neutral',
+    },
+    { key: 'policies', label: 'Active Policies', value: `${enabledPols} / ${policies.value.length}`, tone: 'neutral' },
+    { key: 'dests', label: 'Destinations', value: `${s3Count} S3 / ${nfsCount} NFS`, tone: 'neutral' },
+    { key: 'bytes', label: 'Total Compressed', value: totalBytes > 0 ? formatBytes(totalBytes) : '--', tone: 'neutral' },
+  ];
+});
+
+const tabs = computed(() => [
+  { id: 'snapshots', label: 'Snapshots', count: runs.value.length },
+  { id: 'policies', label: 'Policies', count: policies.value.length },
+  { id: 'storage', label: 'Targets & X25519 Keys' },
+]);
+
+async function refreshRunsOnly(): Promise<void> {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const res = await listBackupRuns({ limit: 100 }, controller?.signal);
+    runs.value = Array.isArray(res.data) ? res.data : [];
+    runsCursor.value = res.meta.next_cursor ?? null;
+    runsHasMore.value = Boolean(res.meta.has_more);
+  } catch (err) {
+    if (!isAbortError(err)) {
+      errorMessage.value = err instanceof Error ? err.message : 'Failed to refresh backup runs.';
+    }
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+async function loadAll(): Promise<void> {
+  controller?.abort();
+  controller = new AbortController();
+  loading.value = true;
+  errorMessage.value = null;
+  try {
+    const [runRes, polRes, hostRes, setRes] = await Promise.all([
+      listBackupRuns({ limit: 100 }, controller.signal),
+      listBackupPolicies({ limit: 100 }, controller.signal),
+      listHosts({ limit: 100 }, controller.signal).catch(() => null),
+      auth.isAdmin ? getWorkspaceSettings(controller.signal).catch(() => null) : Promise.resolve(null),
+    ]);
+    runs.value = Array.isArray(runRes.data) ? runRes.data : [];
+    runsCursor.value = runRes.meta.next_cursor ?? null;
+    runsHasMore.value = Boolean(runRes.meta.has_more);
+    policies.value = Array.isArray(polRes.data) ? polRes.data : [];
+    if (hostRes?.data) hosts.value = hostRes.data;
+    settings.value = setRes?.data ?? null;
+  } catch (err) {
+    if (isAbortError(err)) return;
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to load backup vault.';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadMoreRuns(): Promise<void> {
+  if (!runsCursor.value) return;
+  try {
+    const res = await listBackupRuns({ cursor: runsCursor.value, limit: 100 });
+    runs.value = [...runs.value, ...(res.data ?? [])];
+    runsCursor.value = res.meta.next_cursor ?? null;
+    runsHasMore.value = Boolean(res.meta.has_more);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to load older runs.';
+  }
+}
+
+async function handleVerify(run: BackupRunDto): Promise<void> {
+  busyId.value = run.id;
+  errorMessage.value = null;
+  try {
+    const res = await verifyBackupRun(run.id);
+    const lockInfo = res.data.object_lock_mode ? ` (Object Lock: ${res.data.object_lock_mode})` : '';
+    actionNotice.value = `Verified snapshot ${run.id.slice(0, 8)}${lockInfo}.`;
+    await refreshRunsOnly();
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Snapshot verification failed.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleTriggerPolicy(pol: BackupPolicyDto): Promise<void> {
+  busyId.value = pol.id;
+  errorMessage.value = null;
+  try {
+    const res = await triggerBackupPolicy(pol.id);
+    actionNotice.value = `Dispatched backup run ${res.data.id.slice(0, 8)} for "${pol.name}".`;
+    await refreshRunsOnly();
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to trigger backup policy.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleTogglePolicy(pol: BackupPolicyDto): Promise<void> {
+  busyId.value = pol.id;
+  errorMessage.value = null;
+  try {
+    const res = await updateBackupPolicy(pol.id, { enabled: !pol.enabled });
+    policies.value = policies.value.map((p) => (p.id === pol.id ? res.data : p));
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to update backup policy.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleDeletePolicy(pol: BackupPolicyDto): Promise<void> {
+  busyId.value = pol.id;
+  errorMessage.value = null;
+  try {
+    await deleteBackupPolicy(pol.id);
+    policies.value = policies.value.filter((p) => p.id !== pol.id);
+    actionNotice.value = `Deleted backup policy "${pol.name}".`;
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to delete backup policy.';
+  } finally {
+    busyId.value = null;
+  }
+}
+
+function handleRestored(res: RestoreRunResponse): void {
+  actionNotice.value = `${res.dry_run ? 'Dry-run' : 'Live'} restore ${res.run.status}: ${res.message ?? res.run.id}`;
+  void refreshRunsOnly();
+}
+
+function openCreatePolicy(): void {
+  editingPolicy.value = null;
+  policyDrawerOpen.value = true;
+}
+
+function openEditPolicy(pol: BackupPolicyDto): void {
+  editingPolicy.value = pol;
+  policyDrawerOpen.value = true;
+}
+
+onMounted(() => void loadAll());
+onUnmounted(() => {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  controller?.abort();
+});
+</script>
+
+<template>
+  <div class="view-container">
+    <PageHeader
+      title="Backups"
+      description="PostgreSQL (pg_dump) & Volume/Directory (.tar.zst) backups with env:* secret refs, X25519+AES-256-GCM, and S3 WORM / NFS targets."
+    >
+      <template #actions>
+        <button
+          v-if="auth.isAdmin && activeTab === 'policies'"
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="new-policy-btn"
+          @click="openCreatePolicy"
+        >
+          <BaseIcon name="plus" :size="14" /><span>New Policy</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadAll">
+          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
+          <span>Sync Vault</span>
+        </button>
+      </template>
+    </PageHeader>
+
+    <div v-if="actionNotice" class="notice-banner" role="status">
+      <span>{{ actionNotice }}</span>
+      <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
+    </div>
+
+    <div v-if="errorMessage" class="alert-banner" role="alert">
+      <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
+      <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
+    </div>
+
+    <CompactSummaryStrip :items="summaryItems" />
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+
+    <SnapshotsTab
+      v-if="activeTab === 'snapshots'"
+      :runs="runs"
+      :policies-by-id="policiesById"
+      :host-names="hostNames"
+      :loading="loading"
+      :error="errorMessage"
+      :has-more="runsHasMore"
+      :busy-run-id="busyId"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :search="search"
+      :status-filter="statusFilter"
+      @update:search="search = $event"
+      @update:status-filter="statusFilter = $event"
+      @verify="handleVerify"
+      @restore="restoreTarget = $event"
+      @open-policies="activeTab = 'policies'; openCreatePolicy()"
+      @retry="loadAll"
+      @load-more="loadMoreRuns"
+    />
+
+    <PoliciesTab
+      v-else-if="activeTab === 'policies'"
+      :policies="policies"
+      :host-names="hostNames"
+      :loading="loading"
+      :error="errorMessage"
+      :busy-policy-id="busyId"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :search="search"
+      @update:search="search = $event"
+      @create="openCreatePolicy"
+      @edit="openEditPolicy"
+      @delete="handleDeletePolicy"
+      @trigger="handleTriggerPolicy"
+      @toggle-enabled="handleTogglePolicy"
+      @retry="loadAll"
+    />
+
+    <StorageTab v-else :policies="policies" :settings="settings" />
+
+    <BackupPolicyDrawer
+      :open="policyDrawerOpen"
+      :policy="editingPolicy"
+      :hosts="hosts"
+      :default-public-key="settings?.x25519_public_key"
+      @close="policyDrawerOpen = false"
+      @saved="loadAll"
+    />
+
+    <RestoreBackupModal
+      :open="Boolean(restoreTarget)"
+      :run="restoreTarget"
+      @close="restoreTarget = null"
+      @restored="handleRestored"
+    />
+  </div>
+</template>
+
+<style scoped>
+.notice-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg);
+  border: 1px solid var(--color-border-subtle); font-size: var(--text-caption);
+}
+.err-copy { flex: 1; }
+</style>

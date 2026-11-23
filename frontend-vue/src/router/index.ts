@@ -43,7 +43,10 @@ const OverviewView = () => import('@/views/OverviewView.vue');
 const HostsView = () => import('@/views/HostsView.vue');
 const WorkloadsView = () => import('@/views/WorkloadsView.vue');
 const LogsView = () => import('@/views/LogsView.vue');
-const OperationalHubStubView = () => import('@/views/OperationalHubStubView.vue');
+const AlertsView = () => import('@/views/AlertsView.vue');
+const BackupsView = () => import('@/views/BackupsView.vue');
+const AutomationView = () => import('@/views/AutomationView.vue');
+const SettingsView = () => import('@/views/SettingsView.vue');
 
 const routes: RouteRecordRaw[] = [
   {
@@ -96,16 +99,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/alerts',
     name: 'alerts',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Alerts & SLOs',
-      description: 'Threshold alert rules, active operational incidents, and 30-day SLOs.',
-      defaultTabs: [
-        { id: 'incidents', label: 'Incidents' },
-        { id: 'rules', label: 'Alert Rules' },
-        { id: 'slo', label: 'SLOs & Uptime' },
-      ],
-    },
+    component: AlertsView,
     meta: {
       title: 'Alerts & SLOs',
       section: 'Governance & Admin',
@@ -114,16 +108,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/backups',
     name: 'backups',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Backups',
-      description: 'PostgreSQL and volume backups with env:* secret refs and X25519+AES-256-GCM.',
-      defaultTabs: [
-        { id: 'snapshots', label: 'Snapshots' },
-        { id: 'policies', label: 'Policies' },
-        { id: 'storage', label: 'Targets & X25519 Keys' },
-      ],
-    },
+    component: BackupsView,
     meta: {
       title: 'Backups',
       section: 'Governance & Admin',
@@ -132,15 +117,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/automation',
     name: 'automation',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Automation',
-      description: 'Typed AgentCommand playbooks triggered by incidents, offline nodes, or cron.',
-      defaultTabs: [
-        { id: 'playbooks', label: 'Playbooks' },
-        { id: 'history', label: 'Execution History' },
-      ],
-    },
+    component: AutomationView,
     meta: {
       title: 'Automation',
       section: 'Governance & Admin',
@@ -149,17 +126,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/settings',
     name: 'settings',
-    component: OperationalHubStubView,
-    props: {
-      title: 'Settings',
-      description: 'Workspace defaults, TOTP 2FA enrollment, RBAC members, channels, and audit ledger.',
-      defaultTabs: [
-        { id: 'general', label: 'General & Security' },
-        { id: 'access', label: 'Users & RBAC' },
-        { id: 'channels', label: 'Notification Channels' },
-        { id: 'audit', label: 'Audit Ledger' },
-      ],
-    },
+    component: SettingsView,
     meta: {
       title: 'Settings',
       section: 'Governance & Admin',

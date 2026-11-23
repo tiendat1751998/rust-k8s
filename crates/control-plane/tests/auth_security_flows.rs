@@ -1,0 +1,358 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use chrono::Utc;
+use common::{ErrorCode, UserId, WorkspaceId};
+use control_plane::auth::jwt::{
+    ACCESS_TOKEN_TTL_SECS, issue_ws_ticket, sign_access_token, sign_mfa_challenge_token,
+    verify_access_token, verify_access_token_at,
+};
+use control_plane::auth::password::{
+    argon2_semaphore, hash_password, verify_password, verify_password_or_dummy,
+};
+use control_plane::auth::totp::{
+    consume_recovery_code, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes,
+    generate_totp_enrollment, verify_totp_code_with_step,
+};
+use control_plane::auth::{
+    AuthRateLimiter, AuthRuntime, RateLimitConfig, StepUpVerified, WorkspaceRole, WsScope,
+    consume_ws_ticket, router_with_runtime,
+};
+use control_plane::config::AppConfig;
+use control_plane::http::probes::ReadinessSnapshot;
+use control_plane::{
+    AppState, EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore, build_router,
+    build_router_with,
+};
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+use totp_rs::{Algorithm, Secret, TOTP};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const TEST_JWT_SECRET: &str = "test-jwt-secret-must-be-at-least-32-bytes";
+const TEST_MASTER_KEY_HEX: &str =
+    "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+fn test_config() -> Arc<AppConfig> {
+    let cfg = AppConfig::from_vars([
+        (
+            "DATABASE_URL",
+            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
+        ),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+        ("JWT_SECRET", TEST_JWT_SECRET),
+        ("MASTER_ENCRYPTION_KEY", TEST_MASTER_KEY_HEX),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+    ])
+    .unwrap();
+    Arc::new(cfg)
+}
+
+fn make_lazy_state() -> AppState {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+        .unwrap();
+    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    let (event_tx, _rx) = broadcast::channel(16);
+    AppState {
+        pool,
+        config: test_config(),
+        readiness,
+        tunnel_liveness: Arc::new(AtomicBool::new(true)),
+        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        event_tx,
+        shutdown: CancellationToken::new(),
+    }
+}
+
+async fn req_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: Vec<(&str, &str)>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let body_bytes = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body_bytes).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let raw = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    (
+        status,
+        resp_headers,
+        serde_json::from_slice(&raw).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn argon2id_semaphore_and_dummy_verify_enforce_bounds() {
+    assert!(argon2_semaphore().available_permits() >= 2);
+    let hash = hash_password("correct-horse-battery-staple").await.unwrap();
+    assert!(hash.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
+    assert!(
+        verify_password("correct-horse-battery-staple", &hash)
+            .await
+            .unwrap()
+    );
+    assert!(!verify_password("wrong-password", &hash).await.unwrap());
+    assert!(
+        !verify_password_or_dummy("any-password", None)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn jwt_rejects_alg_none_wrong_alg_expired_nbf_and_mfa_challenge_bearer() {
+    let app = build_router(make_lazy_state());
+    let uid = UserId::new_v4();
+    let sid = Some(Uuid::new_v4());
+
+    let token = sign_access_token(TEST_JWT_SECRET, uid, false, sid).unwrap();
+    let claims = verify_access_token(TEST_JWT_SECRET, &token).unwrap();
+    assert_eq!((claims.sub, claims.sid), (uid, sid));
+
+    let future = Utc::now().timestamp() + ACCESS_TOKEN_TTL_SECS + 5;
+    assert_eq!(
+        verify_access_token_at(TEST_JWT_SECRET, &token, future)
+            .unwrap_err()
+            .code(),
+        ErrorCode::TokenExpired
+    );
+    let early = Utc::now().timestamp() - 10;
+    assert_eq!(
+        verify_access_token_at(TEST_JWT_SECRET, &token, early)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Unauthorized
+    );
+
+    // alg=none & HS384 must be rejected before DB
+    let alg_none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIwMTkzNWE3Yi00ZjEwLTcwMDAtODAwMC0wMDAwMDAwMDAwNDIifQ.";
+    let alg_hs384 = "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMTkzNWE3Yi00ZjEwLTcwMDAtODAwMC0wMDAwMDAwMDAwNDIifQ.AAAA";
+    for bad in [alg_none, alg_hs384] {
+        let (st, _, body) = req_json(
+            &app,
+            Method::GET,
+            "/api/v1/auth/me",
+            vec![("authorization", &format!("Bearer {bad}"))],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "UNAUTHORIZED");
+    }
+
+    // mfa_challenge_token MUST NOT pass Bearer auth
+    let mfa_chal = sign_mfa_challenge_token(TEST_JWT_SECRET, uid, false).unwrap();
+    assert!(verify_access_token(TEST_JWT_SECRET, &mfa_chal).is_err());
+    let (st, _, _) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        vec![("authorization", &format!("Bearer {mfa_chal}"))],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn totp_aes_gcm_aad_tamper_and_recovery_codes_work() {
+    let key = [0x42u8; 32];
+    let (uid, other_uid) = (UserId::new_v4(), UserId::new_v4());
+    let enrolled = generate_totp_enrollment(&key, uid, "admin@example.local").unwrap();
+    assert!(enrolled.otpauth_uri.starts_with("otpauth://totp/"));
+
+    let decrypted = decrypt_totp_secret(&key, uid, &enrolled.secret_enc).unwrap();
+    assert!(decrypt_totp_secret(&key, other_uid, &enrolled.secret_enc).is_err());
+    let mut tampered = enrolled.secret_enc.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    assert!(decrypt_totp_secret(&key, uid, &tampered).is_err());
+
+    let raw_b32 = Secret::Encoded(enrolled.secret_base32.clone())
+        .to_bytes()
+        .unwrap();
+    assert_eq!(&*decrypted, raw_b32.as_slice());
+
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, raw_b32, None, String::new()).unwrap();
+    let step_now = 57_000_000i64;
+    let code = totp.generate((step_now * 30) as u64);
+    assert_eq!(
+        verify_totp_code_with_step(&decrypted, &code, step_now * 30, None).unwrap(),
+        step_now
+    );
+    assert!(verify_totp_code_with_step(&decrypted, &code, step_now * 30, Some(step_now)).is_err());
+
+    let (plain_codes, mut hashed_codes) = generate_recovery_codes().unwrap();
+    assert_eq!(plain_codes.len(), 8);
+    assert!(consume_recovery_code(&mut hashed_codes, &plain_codes[0]).unwrap());
+    assert_eq!(hashed_codes.len(), 7);
+    assert!(!consume_recovery_code(&mut hashed_codes, &plain_codes[0]).unwrap());
+}
+
+#[tokio::test]
+async fn step_up_ws_ticket_and_rate_limiter_work_without_pg() {
+    let state = make_lazy_state();
+    let (uid, other_uid) = (UserId::new_v4(), UserId::new_v4());
+    let (ws1, ws2) = (WorkspaceId::default_workspace(), WorkspaceId::new_v4());
+    let sid = Uuid::new_v4();
+
+    // StepUpVerified single-use, replay, cross-kind WsTicket, and wrong-user rejection
+    state
+        .ephemeral_tokens
+        .insert(
+            "su-1",
+            EphemeralTokenPayload::step_up(uid, ws1, sid),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-step-up-token", HeaderValue::from_static("su-1"));
+    assert!(
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1).is_ok()
+    );
+    assert_eq!(
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::StepUpRequired
+    );
+
+    let t_pty = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Pty, true).unwrap();
+    headers.insert("x-step-up-token", HeaderValue::from_str(&t_pty).unwrap());
+    assert_eq!(
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::StepUpRequired
+    );
+    let (pty_user, pty_step) = consume_ws_ticket(&state, &t_pty, WsScope::Pty, ws1)
+        .await
+        .unwrap();
+    assert_eq!(pty_user.user_id, uid);
+    assert!(pty_step);
+
+    state
+        .ephemeral_tokens
+        .insert(
+            "su-2",
+            EphemeralTokenPayload::step_up(uid, ws1, sid),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    headers.insert("x-step-up-token", HeaderValue::from_static("su-2"));
+    assert_eq!(
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, other_uid, ws1)
+            .unwrap_err()
+            .code(),
+        ErrorCode::StepUpRequired
+    );
+
+    // ws-ticket single-use + scope/workspace mismatch + cross-kind
+    let t_logs = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false).unwrap();
+    let (auth_user, step_up) = consume_ws_ticket(&state, &t_logs, WsScope::Logs, ws1)
+        .await
+        .unwrap();
+    assert_eq!(auth_user.user_id, uid);
+    assert!(!step_up);
+    assert_eq!(
+        consume_ws_ticket(&state, &t_logs, WsScope::Logs, ws1)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::Unauthorized
+    );
+
+    let t_exec = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Exec, false).unwrap();
+    assert_eq!(
+        consume_ws_ticket(&state, &t_exec, WsScope::Pty, ws1)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::Forbidden
+    );
+    let t_ws = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false).unwrap();
+    assert_eq!(
+        consume_ws_ticket(&state, &t_ws, WsScope::Logs, ws2)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::Forbidden
+    );
+    state
+        .ephemeral_tokens
+        .insert(
+            "su-kind",
+            EphemeralTokenPayload::step_up(uid, ws1, sid),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    let kind_check = state
+        .ephemeral_tokens
+        .consume("su-kind", EphemeralTokenKind::WsTicket);
+    assert!(kind_check.is_none());
+
+    // Rate-limiter 429 RATE_LIMITED + Retry-After on POST /api/v1/auth/login
+    let runtime = Arc::new(AuthRuntime::with_rate_limiter(AuthRateLimiter::new(
+        RateLimitConfig {
+            login_ip_max: 2,
+            login_email_max: 2,
+            mfa_max: 2,
+            step_up_max: 2,
+            window: Duration::from_secs(60),
+        },
+    )));
+    let app = build_router_with(
+        state,
+        Router::new().nest("/api/v1/auth", router_with_runtime(runtime)),
+        Router::new(),
+    );
+    for idx in 0..3 {
+        let (st, hdrs, body) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            vec![],
+            Some(json!({ "email": format!("user{idx}@local"), "password": "pw" })),
+        )
+        .await;
+        if idx < 2 {
+            assert_ne!(st, StatusCode::TOO_MANY_REQUESTS);
+        } else {
+            assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["error"]["code"], "RATE_LIMITED");
+            assert!(hdrs.get(header::RETRY_AFTER).is_some());
+        }
+    }
+    assert!(
+        WorkspaceRole::Admin > WorkspaceRole::Operator
+            && WorkspaceRole::Operator > WorkspaceRole::Viewer
+    );
+    assert!(encrypt_totp_secret(&[1u8; 32], uid, &[2u8; 20]).is_ok());
+}

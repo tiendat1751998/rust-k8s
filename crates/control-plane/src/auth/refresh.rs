@@ -1,0 +1,234 @@
+//! Rotating `SHA-256` refresh token handler (`POST /api/v1/auth/refresh`) with reuse family revocation.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use common::{ErrorCode, UserId, WorkspaceId};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::jwt::sign_access_token;
+use crate::auth::profile::ClientIp;
+use crate::auth::rbac::{generate_opaque_token, sha256_hex};
+use crate::db::{AuditEventInsert, record_audit_event};
+use crate::error::AppError;
+use crate::http::middleware::RequestId;
+use crate::http::ok_json;
+
+pub(crate) const REFRESH_COOKIE_NAME: &str = "k8sagents_refresh";
+pub(crate) const DEFAULT_REFRESH_TTL_SECS: i64 = 24 * 60 * 60;
+pub(crate) const REMEMBER_REFRESH_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+pub(crate) const REMEMBER_SESSION_LABEL: &str = "remember";
+
+pub(crate) fn build_refresh_cookie(
+    token: &str,
+    max_age_secs: i64,
+) -> Result<HeaderValue, AppError> {
+    let raw = format!(
+        "{REFRESH_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age={max_age_secs}"
+    );
+    HeaderValue::from_str(&raw).map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "failed to build session cookie header",
+        )
+    })
+}
+
+pub(crate) fn clear_refresh_cookie() -> HeaderValue {
+    HeaderValue::from_static(
+        "k8sagents_refresh=; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    )
+}
+
+pub(crate) fn extract_refresh_cookie(headers: &HeaderMap) -> Option<String> {
+    for hdr in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((name, val)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() == REFRESH_COOKIE_NAME {
+                let token = val.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cleared_error(code: ErrorCode, msg: &str) -> Response {
+    let mut resp = AppError::new(code, msg).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, clear_refresh_cookie());
+    resp
+}
+
+/// `POST /api/v1/auth/refresh` — Atomic `FOR UPDATE` refresh rotation with family reuse revocation.
+#[tracing::instrument(skip(state, headers))]
+pub async fn refresh(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let Some(raw_refresh) = extract_refresh_cookie(&headers) else {
+        return Ok(cleared_error(
+            ErrorCode::Unauthorized,
+            "missing refresh token",
+        ));
+    };
+
+    let old_hash = sha256_hex(&raw_refresh);
+    let mut tx = state.pool.begin().await?;
+    let session_row = sqlx::query(
+        "SELECT id, user_id, workspace_id, label, totp_verified_at, expires_at, revoked_at \
+         FROM auth_sessions \
+         WHERE token_hash = $1 AND token_kind = 'refresh' \
+         FOR UPDATE",
+    )
+    .bind(&old_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = session_row else {
+        tx.rollback().await?;
+        return Ok(cleared_error(
+            ErrorCode::Unauthorized,
+            "invalid refresh session",
+        ));
+    };
+
+    let session_id: Uuid = row.try_get("id")?;
+    let user_id = UserId::from_uuid(row.try_get("user_id")?);
+    let workspace_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
+    let label: Option<String> = row.try_get("label")?;
+    let totp_verified_at: Option<DateTime<Utc>> = row.try_get("totp_verified_at")?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+    let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+
+    if revoked_at.is_some() {
+        sqlx::query(
+            "UPDATE auth_sessions SET revoked_at = now() \
+             WHERE user_id = $1 AND token_kind = 'refresh' AND revoked_at IS NULL",
+        )
+        .bind(user_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+            .bind(workspace_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        record_audit_event(
+            &mut tx,
+            AuditEventInsert {
+                workspace_id,
+                actor_user_id: Some(user_id),
+                request_id: req_id.as_uuid(),
+                step_up: false,
+                action: "auth.refresh.reuse_detected",
+                target_type: "auth_session",
+                target_id: &session_id.to_string(),
+                metadata: serde_json::json!({ "reused_session_id": session_id }),
+                ip_addr,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(cleared_error(
+            ErrorCode::Unauthorized,
+            "refresh token reuse detected",
+        ));
+    }
+
+    if expires_at <= Utc::now() {
+        sqlx::query("UPDATE auth_sessions SET revoked_at = now() WHERE id = $1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(cleared_error(
+            ErrorCode::TokenExpired,
+            "refresh session expired",
+        ));
+    }
+
+    let user_row = sqlx::query("SELECT is_superadmin, is_active FROM users WHERE id = $1")
+        .bind(user_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(u) = user_row else {
+        tx.rollback().await?;
+        return Ok(cleared_error(
+            ErrorCode::Unauthorized,
+            "user account not found",
+        ));
+    };
+    let is_active: bool = u.try_get("is_active")?;
+    let is_superadmin: bool = u.try_get("is_superadmin")?;
+    if !is_active {
+        sqlx::query(
+            "UPDATE auth_sessions SET revoked_at = now() \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(cleared_error(
+            ErrorCode::Unauthorized,
+            "user account inactive",
+        ));
+    }
+
+    sqlx::query("UPDATE auth_sessions SET revoked_at = now() WHERE id = $1")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let new_refresh = generate_opaque_token("k8sr_");
+    let new_hash = sha256_hex(&new_refresh);
+    let new_session_id = Uuid::new_v4();
+    let ttl_secs = if label.as_deref() == Some(REMEMBER_SESSION_LABEL) {
+        REMEMBER_REFRESH_TTL_SECS
+    } else {
+        DEFAULT_REFRESH_TTL_SECS
+    };
+    let new_expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
+
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id, user_id, workspace_id, token_kind, token_hash, label, totp_verified_at, expires_at) \
+         VALUES ($1, $2, $3, 'refresh', $4, $5, $6, $7)",
+    )
+    .bind(new_session_id)
+    .bind(user_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .bind(&new_hash)
+    .bind(label.as_deref())
+    .bind(totp_verified_at)
+    .bind(new_expires_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let access_token = sign_access_token(
+        state.config.jwt_secret(),
+        user_id,
+        is_superadmin,
+        Some(new_session_id),
+    )?;
+    let cookie = build_refresh_cookie(&new_refresh, ttl_secs)?;
+    let mut resp =
+        ok_json(&req_id, serde_json::json!({ "access_token": access_token })).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    Ok(resp)
+}

@@ -1,0 +1,324 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use chrono::Utc;
+use common::{UserId, WorkspaceId};
+use control_plane::auth::password::hash_password;
+use control_plane::auth::revoke_workspace_user_sessions;
+use control_plane::config::AppConfig;
+use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::http::probes::ReadinessSnapshot;
+use control_plane::{AppState, build_router};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use totp_rs::{Algorithm, Secret, TOTP};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn test_config() -> Arc<AppConfig> {
+    let cfg = AppConfig::from_vars([
+        (
+            "DATABASE_URL",
+            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
+        ),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+    ])
+    .unwrap();
+    Arc::new(cfg)
+}
+
+fn live_db_urls() -> Option<(String, String)> {
+    let m = std::env::var("MIGRATOR_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let a = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    match (m, a) {
+        (Some(migrator), Some(app)) => Some((migrator, app)),
+        (None, None) => {
+            eprintln!(
+                "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
+            );
+            None
+        }
+        _ => panic!("both MIGRATOR_DATABASE_URL and DATABASE_URL must be set together"),
+    }
+}
+
+async fn req_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: Vec<(&str, &str)>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let body_bytes = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body_bytes).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let raw = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    (
+        status,
+        resp_headers,
+        serde_json::from_slice(&raw).unwrap_or(Value::Null),
+    )
+}
+
+async fn authed_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    bearer: &str,
+    ws: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let auth = format!("Bearer {bearer}");
+    let hdrs = vec![("authorization", auth.as_str()), ("x-workspace-id", ws)];
+    let (st, _, res) = req_json(app, method, uri, hdrs, body).await;
+    (st, res)
+}
+
+fn extract_cookie_pair(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let first = raw.split(';').next()?.trim();
+            first
+                .starts_with(&format!("{name}="))
+                .then(|| first.to_owned())
+        })
+}
+
+async fn setup_workspace(pool: &PgPool, ws: WorkspaceId, slug: &str) -> Result<(), String> {
+    sqlx::query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, $3)")
+        .bind(ws.as_uuid())
+        .bind(slug)
+        .bind(format!("Test {slug}"))
+        .execute(pool)
+        .await
+        .map_err(|e| format!("insert workspace {slug}: {e}"))?;
+    Ok(())
+}
+
+async fn cleanup_auth_pg(pool: &PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<UserId>) {
+    for ws_id in &ws_ids {
+        if let Ok(mut tx) = begin_workspace_tx(pool, *ws_id).await {
+            let _ = sqlx::query("DELETE FROM audit_events WHERE workspace_id = $1")
+                .bind(ws_id.as_uuid())
+                .execute(&mut *tx)
+                .await;
+            let _ = tx.commit().await;
+        }
+    }
+    let ws_uuids: Vec<Uuid> = ws_ids.into_iter().map(Uuid::from).collect();
+    let user_uuids: Vec<Uuid> = user_ids.into_iter().map(Uuid::from).collect();
+    for sql in [
+        "DELETE FROM auth_sessions WHERE workspace_id = ANY($1)",
+        "DELETE FROM workspace_members WHERE workspace_id = ANY($1)",
+        "DELETE FROM workspaces WHERE id = ANY($1)",
+    ] {
+        let _ = sqlx::query(sql).bind(&ws_uuids).execute(pool).await;
+    }
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&user_uuids)
+        .execute(pool)
+        .await;
+}
+
+#[tokio::test]
+async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
+    let Some((migrator_url, app_url)) = live_db_urls() else {
+        return;
+    };
+    run_migrations(&migrator_url).await.unwrap();
+    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
+    let app_pool = build_pg_pool(&app_url).await.unwrap();
+
+    let (suffix, ws_a, ws_b) = (Uuid::new_v4(), WorkspaceId::new_v4(), WorkspaceId::new_v4());
+    let (user_a, user_op) = (UserId::new_v4(), UserId::new_v4());
+    let (email_a, email_op) = (
+        format!("admin-{suffix}@example.test"),
+        format!("op-{suffix}@example.test"),
+    );
+    let pw = "CorrectHorseBattery99!";
+
+    let result: Result<(), String> = async {
+        setup_workspace(&migrator_pool, ws_a, &format!("ws-a-{suffix}")).await?;
+        setup_workspace(&migrator_pool, ws_b, &format!("ws-b-{suffix}")).await?;
+        let pw_hash = hash_password(pw).await.map_err(|e| format!("hash: {e:?}"))?;
+        for (uid, email, role) in [(user_a, &email_a, "admin"), (user_op, &email_op, "operator")] {
+            sqlx::query(
+                "INSERT INTO users (id, email, display_name, password_hash) VALUES ($1, $2, 'User', $3)",
+            )
+            .bind(uid.as_uuid())
+            .bind(email)
+            .bind(&pw_hash)
+            .execute(&migrator_pool)
+            .await
+            .map_err(|e| format!("insert user: {e}"))?;
+            sqlx::query(
+                "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)",
+            )
+            .bind(ws_a.as_uuid())
+            .bind(uid.as_uuid())
+            .bind(role)
+            .execute(&migrator_pool)
+            .await
+            .map_err(|e| format!("insert member: {e}"))?;
+        }
+
+        let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+        let state = AppState::new(
+            app_pool.clone(),
+            test_config(),
+            readiness,
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+        );
+        let app = build_router(state);
+        let (ws_a_s, ws_b_s) = (ws_a.to_string(), ws_b.to_string());
+
+        let (st, _, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            vec![("x-workspace-id", &ws_a_s)],
+            Some(json!({ "email": "missing@example.test", "password": pw })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, hdrs, body) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            vec![("x-workspace-id", &ws_a_s)],
+            Some(json!({ "email": email_a, "password": pw })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let jwt1 = body["data"]["access_token"].as_str().unwrap().to_owned();
+        let cookie1 = extract_cookie_pair(&hdrs, "k8sagents_refresh").unwrap();
+
+        let (st, me) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt1, &ws_a_s, None).await;
+        assert_eq!((st, me["data"]["role"].as_str()), (StatusCode::OK, Some("admin")));
+
+        let (st, err_ws) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt1, &ws_b_s, None).await;
+        assert_eq!(
+            (st, err_ws["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+        );
+
+        let (st, hdrs2, body2) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body2["data"]["access_token"].as_str().is_some());
+        let cookie2 = extract_cookie_pair(&hdrs2, "k8sagents_refresh").unwrap();
+        assert_ne!(cookie1, cookie2);
+
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie2)], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let reuse_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'auth.refresh.reuse_detected'",
+        )
+        .bind(ws_a.as_uuid())
+        .fetch_one(&migrator_pool)
+        .await
+        .map_err(|e| format!("audit cnt: {e}"))?;
+        assert_eq!(reuse_cnt, 1);
+
+        let (_, _, body) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_a, "password": pw }))).await;
+        let jwt = body["data"]["access_token"].as_str().unwrap().to_owned();
+        let (st, enroll) = authed_json(&app, Method::POST, "/api/v1/auth/totp/enroll", &jwt, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let b32 = enroll["data"]["secret_base32"].as_str().unwrap().to_owned();
+        let recovery = enroll["data"]["recovery_codes"][0].as_str().unwrap().to_owned();
+        let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, Secret::Encoded(b32).to_bytes().unwrap(), None, String::new()).unwrap();
+        let now_step = Utc::now().timestamp() / 30;
+        let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/totp/verify", &jwt, &ws_a_s, Some(json!({ "code": totp.generate(((now_step - 1) * 30) as u64) }))).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, mfa_err) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_a, "password": pw }))).await;
+        assert_eq!((st, mfa_err["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("MFA_REQUIRED")));
+        let chal = mfa_err["error"]["details"]["mfa_challenge_token"].as_str().unwrap().to_owned();
+        let code_cur = totp.generate((now_step * 30) as u64);
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/login/mfa", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "mfa_challenge_token": chal, "code": code_cur }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/step-up", &jwt, &ws_a_s, Some(json!({ "totp_code": code_cur }))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, su_body) = authed_json(&app, Method::POST, "/api/v1/auth/step-up", &jwt, &ws_a_s, Some(json!({ "totp_code": totp.generate(((now_step + 1) * 30) as u64) }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let su_tok = su_body["data"]["step_up_token"].as_str().unwrap().to_owned();
+        let (st, _, ws_body) = req_json(&app, Method::POST, "/api/v1/auth/ws-ticket", vec![("authorization", &format!("Bearer {jwt}")), ("x-workspace-id", &ws_a_s), ("x-step-up-token", &su_tok)], Some(json!({ "scope": "pty" }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(ws_body["data"]["ticket"].as_str().is_some());
+
+        let (_, _, mfa2) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_a, "password": pw }))).await;
+        let chal2 = mfa2["error"]["details"]["mfa_challenge_token"].as_str().unwrap().to_owned();
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/login/mfa", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "mfa_challenge_token": chal2, "code": recovery }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/login/mfa", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "mfa_challenge_token": chal2, "code": recovery }))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, ak) = authed_json(&app, Method::POST, "/api/v1/auth/api-keys", &jwt, &ws_a_s, Some(json!({ "label": "ci-key" }))).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (raw_key, key_id) = (ak["data"]["api_key"].as_str().unwrap().to_owned(), ak["data"]["id"].as_str().unwrap().to_owned());
+        let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = authed_json(&app, Method::DELETE, &format!("/api/v1/auth/api-keys/{key_id}"), &jwt, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (_, _, op_login) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_op, "password": pw }))).await;
+        let op_jwt = op_login["data"]["access_token"].as_str().unwrap().to_owned();
+        let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/api-keys", &op_jwt, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(revoke_workspace_user_sessions(&app_pool, ws_a, user_op).await.unwrap() >= 1);
+        let active_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_sessions WHERE user_id = $1 AND revoked_at IS NULL").bind(user_op.as_uuid()).fetch_one(&app_pool).await.unwrap();
+        assert_eq!(active_cnt, 0);
+
+        let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/logout", &jwt, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+    .await;
+
+    cleanup_auth_pg(&migrator_pool, vec![ws_a, ws_b], vec![user_a, user_op]).await;
+    if let Err(err) = result {
+        panic!("{err}");
+    }
+}

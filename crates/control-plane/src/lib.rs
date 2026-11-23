@@ -1,4 +1,6 @@
-//! Wave 0 control-plane library shell.
+//! Control-plane core library modules.
+
+pub mod db;
 
 /// Returns the service metadata string used during bootstrap diagnostics.
 pub fn service_info() -> (&'static str, &'static str) {

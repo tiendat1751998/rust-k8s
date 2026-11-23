@@ -58,8 +58,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
-# PostgreSQL 16 (pure-Rust rustls-ring), Kubernetes & Docker
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "macros", "migrate", "json", "uuid", "chrono", "ipnet"] }
+# PostgreSQL 16 (pure-Rust runtime-tokio; TLS via reverse proxy / tunnel or feature-flagged on Linux), Kubernetes & Docker
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate", "json", "uuid", "chrono", "ipnet"] }
 kube = { version = "0.98", default-features = false, features = ["client", "config", "rustls-tls", "ws"] }
 bollard = "0.18"
 

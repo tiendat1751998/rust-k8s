@@ -60,7 +60,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 # PostgreSQL 16 (pure-Rust runtime-tokio; TLS via reverse proxy / tunnel or feature-flagged on Linux), Kubernetes & Docker
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "macros", "migrate", "json", "uuid", "chrono", "ipnet"] }
-kube = { version = "0.98", default-features = false, features = ["client", "config", "rustls-tls", "ws"] }
 bollard = "0.18"
 
 # Auth, cryptography, compression & host collectors
@@ -77,5 +76,5 @@ hkdf = "0.12"
 zstd = "0.13"
 tar = "0.4"
 notify = "8.0"
-rust-embed = { version = "8.14", features = ["axum"] }
+rust-embed = { version = "8.14", features = ["mime-guess", "debug-embed"] }
 rand = "0.8"

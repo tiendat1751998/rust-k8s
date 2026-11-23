@@ -1,0 +1,22 @@
+[Unit]
+Description=k8sagents-rust Edge Agent
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=AGENT_ENABLE_HOST_SHELL=false
+EnvironmentFile=/etc/k8s-agent/secrets.env
+ExecStart=/usr/local/bin/k8s-agent
+Restart=always
+RestartSec=5
+MemoryMax=64M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+ReadOnlyPaths=/proc
+ReadWritePaths=-/var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target

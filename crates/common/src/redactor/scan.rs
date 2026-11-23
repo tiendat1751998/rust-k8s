@@ -139,9 +139,8 @@ fn match_uri_password(buf: &[u8], idx: usize) -> Match {
         return m;
     }
     let body_start = idx + 3;
-    let limit = buf.len().min(body_start + REDACTOR_TAIL_CAPACITY);
     let (mut scan, mut colon_pos) = (body_start, None);
-    while scan < limit {
+    while scan < buf.len() {
         match buf[scan] {
             b'@' => {
                 return match colon_pos {
@@ -167,24 +166,21 @@ fn match_uri_password(buf: &[u8], idx: usize) -> Match {
         }
         scan += 1;
     }
-    if scan == buf.len() {
-        if let Some(c) = colon_pos
-            && scan > c + 1
-            && buf.len() - start > REDACTOR_TAIL_CAPACITY
-        {
-            return Match::Sub {
-                hold: start,
-                start: c + 1,
-                end: scan,
-                open: true,
-                cont: Some(ContState::UriUserinfo {
-                    bytes: scan - (c + 1),
-                }),
-            };
-        }
-        return Match::Hold(start);
+    if let Some(c) = colon_pos
+        && scan > c + 1
+        && buf.len() - start > REDACTOR_TAIL_CAPACITY
+    {
+        return Match::Sub {
+            hold: start,
+            start: c + 1,
+            end: scan,
+            open: true,
+            cont: Some(ContState::UriUserinfo {
+                bytes: scan - (c + 1),
+            }),
+        };
     }
-    Match::None
+    Match::Hold(start)
 }
 
 fn match_bearer(buf: &[u8], idx: usize) -> Match {

@@ -339,12 +339,18 @@ fn scrubs_split_schemes_prefixed_kv_long_jwts_long_uris_and_pem_edge_cases() {
         "dsn=postgres://svc:{}@db.internal:5432/app\n",
         "p".repeat(300)
     );
-    let u_mid = 268usize;
-    let out_uri = stream_chunks(&[&long_uri.as_bytes()[..u_mid], &long_uri.as_bytes()[u_mid..]]);
     assert_eq!(
-        out_uri,
+        InStreamRedactor::redact_str(&long_uri),
         "dsn=postgres://svc:[REDACTED]@db.internal:5432/app\n"
     );
+    for u_mid in [268usize, 275usize] {
+        let out_uri =
+            stream_chunks(&[&long_uri.as_bytes()[..u_mid], &long_uri.as_bytes()[u_mid..]]);
+        assert_eq!(
+            out_uri,
+            "dsn=postgres://svc:[REDACTED]@db.internal:5432/app\n"
+        );
+    }
 
     // False -----END CERTIFICATE----- inside PEM private key block + split footer.
     let pem = [

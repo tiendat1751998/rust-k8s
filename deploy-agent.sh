@@ -7,13 +7,15 @@ TARGET_TRIPLE="x86_64-unknown-linux-musl"
 BIN_PATH="${SCRIPT_DIR}/target/${TARGET_TRIPLE}/release/k8s-agent"
 UNIT_PATH="${SCRIPT_DIR}/deploy/systemd/k8s-agent.service"
 BUILDER="${BUILDER:-zigbuild}"
-STAGE_BIN="/tmp/k8s-agent.new.$$"
-STAGE_UNIT="/tmp/k8s-agent.service.new.$$"
+STAGE_REGEX='^/tmp/k8s-agent-deploy\.[A-Za-z0-9_-]+$'
 
 BUILD_ONLY=0
 LOCAL_MODE=0
+STAGE_DIR=""
 ACTIVE_TARGET=""
+REMOTE_STAGE_DIR=""
 LOCAL_SHA=""
+UNIT_SHA=""
 
 die() {
   echo "ERROR: $*" >&2
@@ -35,11 +37,11 @@ EOF
 }
 
 cleanup() {
-  if [[ "$LOCAL_MODE" -eq 1 ]]; then
-    rm -f /tmp/k8s-agent.new.* /tmp/k8s-agent.service.new.* 2>/dev/null || true
-  elif [[ -n "$ACTIVE_TARGET" ]]; then
+  if [[ "$LOCAL_MODE" -eq 1 && -n "$STAGE_DIR" && "$STAGE_DIR" =~ $STAGE_REGEX ]]; then
+    rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+  elif [[ -n "$ACTIVE_TARGET" && -n "$REMOTE_STAGE_DIR" && "$REMOTE_STAGE_DIR" =~ $STAGE_REGEX ]]; then
     ssh -o ConnectTimeout=5 -o BatchMode=yes -- "$ACTIVE_TARGET" \
-      'rm -f /tmp/k8s-agent.new.* /tmp/k8s-agent.service.new.*' 2>/dev/null || true
+      "rm -rf -- $(printf '%q' "$REMOTE_STAGE_DIR")" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -102,20 +104,34 @@ IFS= read -r -d '' REMOTE_SCRIPT <<'REMOTE_EOF' || true
 set -euo pipefail
 umask 077
 
-expected_sha="$1"
-stage_bin="$2"
-stage_unit="$3"
+expected_bin_sha="$1"
+expected_unit_sha="$2"
+stage_dir="$3"
+stage_bin="${stage_dir}/k8s-agent"
+stage_unit="${stage_dir}/k8s-agent.service"
 SUDO=""; [[ "$(id -u)" -ne 0 ]] && SUDO="sudo"
 
 remote_cleanup() {
-  rm -f /tmp/k8s-agent.new.* /tmp/k8s-agent.service.new.* 2>/dev/null || true
-  $SUDO rm -f /usr/local/bin/.k8s-agent.new.* 2>/dev/null || true
+  if [[ -n "$stage_dir" && "$stage_dir" =~ ^/tmp/k8s-agent-deploy\.[A-Za-z0-9_-]+$ ]]; then
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+  fi
+  $SUDO rm -f /usr/local/bin/.k8s-agent.new.* /etc/systemd/system/.k8s-agent.service.new.* 2>/dev/null || true
 }
 trap remote_cleanup EXIT INT TERM
 
-remote_sha="$(sha256sum "$stage_bin" | awk '{print $1}')"
-[[ "$remote_sha" == "$expected_sha" ]] || {
-  echo "ERROR: SHA-256 mismatch on staged binary ($remote_sha != $expected_sha)" >&2
+[[ "$stage_dir" =~ ^/tmp/k8s-agent-deploy\.[A-Za-z0-9_-]+$ ]] || { echo "ERROR: invalid stage_dir" >&2; exit 1; }
+[[ -d "$stage_dir" && ! -L "$stage_dir" ]] || { echo "ERROR: staging dir missing or symlink: $stage_dir" >&2; exit 1; }
+[[ -f "$stage_bin" && ! -L "$stage_bin" ]] || { echo "ERROR: staged binary missing or symlink: $stage_bin" >&2; exit 1; }
+[[ -f "$stage_unit" && ! -L "$stage_unit" ]] || { echo "ERROR: staged unit missing or symlink: $stage_unit" >&2; exit 1; }
+
+remote_bin_sha="$(sha256sum "$stage_bin" | awk '{print $1}')"
+[[ "$remote_bin_sha" == "$expected_bin_sha" ]] || {
+  echo "ERROR: SHA-256 mismatch on staged binary ($remote_bin_sha != $expected_bin_sha)" >&2
+  exit 1
+}
+remote_unit_sha="$(sha256sum "$stage_unit" | awk '{print $1}')"
+[[ "$remote_unit_sha" == "$expected_unit_sha" ]] || {
+  echo "ERROR: SHA-256 mismatch on staged unit ($remote_unit_sha != $expected_unit_sha)" >&2
   exit 1
 }
 
@@ -131,7 +147,9 @@ else
 fi
 
 if ! $SUDO test -f /etc/systemd/system/k8s-agent.service || ! $SUDO cmp -s "$stage_unit" /etc/systemd/system/k8s-agent.service; then
-  $SUDO install -o root -g root -m 0644 "$stage_unit" /etc/systemd/system/k8s-agent.service
+  unit_stage_target="/etc/systemd/system/.k8s-agent.service.new.$$"
+  $SUDO install -o root -g root -m 0644 "$stage_unit" "$unit_stage_target"
+  $SUDO mv -f "$unit_stage_target" /etc/systemd/system/k8s-agent.service
 fi
 
 bin_stage_target="/usr/local/bin/.k8s-agent.new.$$"
@@ -175,11 +193,14 @@ REMOTE_EOF
 
 deploy_local() {
   [[ "$(uname -s)" == "Linux" ]] || die "Local rollout requires Linux (use --build-only or specify <user>@<host>)"
+  find /tmp -maxdepth 1 -mindepth 1 -user "$(id -u)" -type d -name 'k8s-agent-deploy.*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null || true
   LOCAL_MODE=1
-  rm -f /tmp/k8s-agent.new.* /tmp/k8s-agent.service.new.*
-  cp -f -- "$BIN_PATH" "$STAGE_BIN"
-  cp -f -- "$UNIT_PATH" "$STAGE_UNIT"
-  bash -s -- "$LOCAL_SHA" "$STAGE_BIN" "$STAGE_UNIT" <<<"$REMOTE_SCRIPT"
+  STAGE_DIR="$(umask 077 && mktemp -d /tmp/k8s-agent-deploy.XXXXXX)"
+  [[ "$STAGE_DIR" =~ $STAGE_REGEX && -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]] || die "Invalid local staging dir '$STAGE_DIR'"
+  cp -f -- "$BIN_PATH" "${STAGE_DIR}/k8s-agent"
+  cp -f -- "$UNIT_PATH" "${STAGE_DIR}/k8s-agent.service"
+  bash -s -- "$LOCAL_SHA" "$UNIT_SHA" "$STAGE_DIR" <<<"$REMOTE_SCRIPT"
+  STAGE_DIR=""
   LOCAL_MODE=0
 }
 
@@ -187,10 +208,12 @@ deploy_remote() {
   local target="$1"
   echo "==> Deploying k8s-agent to $target"
   ACTIVE_TARGET="$target"
-  ssh -- "$target" 'rm -f /tmp/k8s-agent.new.* /tmp/k8s-agent.service.new.*'
-  scp -p -- "$BIN_PATH" "${target}:${STAGE_BIN}"
-  scp -p -- "$UNIT_PATH" "${target}:${STAGE_UNIT}"
-  ssh -- "$target" "bash -s -- $(printf '%q %q %q' "$LOCAL_SHA" "$STAGE_BIN" "$STAGE_UNIT")" <<<"$REMOTE_SCRIPT"
+  REMOTE_STAGE_DIR="$(ssh -- "$target" 'find /tmp -maxdepth 1 -mindepth 1 -user "$(id -u)" -type d -name "k8s-agent-deploy.*" -mmin +60 -exec rm -rf -- {} + 2>/dev/null || true; umask 077 && mktemp -d /tmp/k8s-agent-deploy.XXXXXX')"
+  [[ "$REMOTE_STAGE_DIR" =~ $STAGE_REGEX ]] || die "Invalid remote staging dir '$REMOTE_STAGE_DIR' on $target"
+  scp -p -- "$BIN_PATH" "${target}:${REMOTE_STAGE_DIR}/k8s-agent"
+  scp -p -- "$UNIT_PATH" "${target}:${REMOTE_STAGE_DIR}/k8s-agent.service"
+  ssh -- "$target" "bash -s -- $(printf '%q %q %q' "$LOCAL_SHA" "$UNIT_SHA" "$REMOTE_STAGE_DIR")" <<<"$REMOTE_SCRIPT"
+  REMOTE_STAGE_DIR=""
   ACTIVE_TARGET=""
 }
 
@@ -210,7 +233,9 @@ for t in "${TARGETS[@]}"; do validate_target "$t"; done
 
 build_and_verify
 [[ "$BUILD_ONLY" -eq 1 ]] && exit 0
-[[ -f "$UNIT_PATH" ]] || die "Missing systemd unit file at $UNIT_PATH"
+[[ -f "$UNIT_PATH" && ! -L "$UNIT_PATH" ]] || die "Missing or symlinked systemd unit file at $UNIT_PATH"
+UNIT_SHA="$(compute_sha256 "$UNIT_PATH")"
+[[ "$UNIT_SHA" =~ ^[0-9a-f]{64}$ ]] || die "Invalid unit SHA-256 digest '$UNIT_SHA'"
 
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
   deploy_local

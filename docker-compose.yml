@@ -45,6 +45,8 @@ services:
       S3_AUDITOR_REGION: "${S3_AUDITOR_REGION:-}"
       RUST_LOG: "${RUST_LOG:-info,control_plane=info}"
     mem_limit: 256m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     read_only: true

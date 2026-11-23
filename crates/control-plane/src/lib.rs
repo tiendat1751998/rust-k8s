@@ -1,8 +1,9 @@
-//! Core `control-plane` HTTP kernel, configuration, error mapping, and cross-module state.
+//! Core `control-plane` HTTP kernel, database runtime, configuration, error mapping, and cross-module state.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod db;
 pub mod error;
 pub mod http;
 

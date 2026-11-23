@@ -1,0 +1,229 @@
+//! PostgreSQL 16 connection pool, embedded `sqlx::migrate!`, RLS transactions, and audit writer.
+
+pub mod partitions;
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use anyhow::Context;
+use common::{UserId, WorkspaceId};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+pub use partitions::{ensure_upcoming_partitions, prune_expired_partitions};
+
+pub const POOL_MIN_CONNECTIONS: u32 = 5;
+pub const POOL_MAX_CONNECTIONS: u32 = 25;
+pub const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1800);
+
+/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0005_*.sql`.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Immutable audit row payload inserted via [`record_audit_event`] inside an active RLS transaction.
+#[derive(Debug, Clone)]
+pub struct AuditEventInsert<'a> {
+    pub workspace_id: WorkspaceId,
+    pub actor_user_id: Option<UserId>,
+    pub request_id: Option<Uuid>,
+    pub step_up: bool,
+    pub action: &'a str,
+    pub target_type: &'a str,
+    pub target_id: &'a str,
+    pub metadata: serde_json::Value,
+    pub ip_addr: Option<IpAddr>,
+}
+
+fn parse_pg_connect_options(database_url: &str) -> anyhow::Result<PgConnectOptions> {
+    database_url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))
+}
+
+/// Builds the runtime PostgreSQL 16 connection pool (`min=5`, `max=25`, `acquire_timeout=3s`).
+#[tracing::instrument(skip(database_url))]
+pub async fn build_pg_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    let options = parse_pg_connect_options(database_url)?;
+    PgPoolOptions::new()
+        .min_connections(POOL_MIN_CONNECTIONS)
+        .max_connections(POOL_MAX_CONNECTIONS)
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .max_lifetime(Some(POOL_MAX_LIFETIME))
+        .test_before_acquire(true)
+        .connect_with(options)
+        .await
+        .map_err(|err| anyhow::anyhow!("connecting PostgreSQL pool: {err}"))
+}
+
+/// Applies all embedded schema migrations using the dedicated `k8sagents_migrator` connection URL.
+#[tracing::instrument(skip(migrator_url))]
+pub async fn run_migrations(migrator_url: &str) -> anyhow::Result<()> {
+    let options = parse_pg_connect_options(migrator_url)?;
+    let pool = PgPoolOptions::new()
+        .min_connections(1)
+        .max_connections(2)
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .connect_with(options)
+        .await
+        .map_err(|err| anyhow::anyhow!("connecting PostgreSQL migrator pool: {err}"))?;
+
+    let result = MIGRATOR
+        .run(&pool)
+        .await
+        .context("applying embedded PostgreSQL schema migrations");
+    pool.close().await;
+    result
+}
+
+/// Begins a short PostgreSQL transaction scoped locally (`is_local = true`) to `workspace_id` for RLS.
+#[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id))]
+pub async fn begin_workspace_tx(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+        .bind(workspace_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Appends an immutable row to `audit_events` within the caller's active workspace transaction.
+#[tracing::instrument(
+    skip(tx, input),
+    fields(
+        workspace_id = %input.workspace_id,
+        action = input.action,
+        target_type = input.target_type,
+        step_up = input.step_up
+    )
+)]
+pub async fn record_audit_event(
+    tx: &mut Transaction<'_, Postgres>,
+    input: AuditEventInsert<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_events \
+         (workspace_id, actor_user_id, request_id, step_up, action, target_type, target_id, metadata, ip_addr) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(input.workspace_id.as_uuid())
+    .bind(input.actor_user_id.map(Uuid::from))
+    .bind(input.request_id)
+    .bind(input.step_up)
+    .bind(input.action)
+    .bind(input.target_type)
+    .bind(input.target_id)
+    .bind(sqlx::types::Json(&input.metadata))
+    .bind(input.ip_addr)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrator_resolves_all_five_canonical_migrations() {
+        let migrations: Vec<(i64, &str)> = MIGRATOR
+            .iter()
+            .map(|m| (m.version, m.description.as_ref()))
+            .collect();
+        assert_eq!(
+            migrations,
+            vec![
+                (1, "identity and rbac"),
+                (2, "inventory clusters nodes"),
+                (3, "telemetry partitioned"),
+                (4, "alerts backups automation"),
+                (5, "audit and rls"),
+            ]
+        );
+    }
+
+    #[test]
+    fn embedded_migrations_define_14_tables_10_rls_policies_seed_and_revokes() {
+        let all_sql: String = MIGRATOR
+            .iter()
+            .map(|m| m.sql.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let expected_tables = [
+            "workspaces",
+            "users",
+            "workspace_members",
+            "auth_sessions",
+            "clusters",
+            "nodes",
+            "node_metrics_raw",
+            "node_metrics_1m",
+            "alert_rules",
+            "incidents",
+            "backup_policies",
+            "backup_runs",
+            "automation_playbooks",
+            "audit_events",
+        ];
+        assert_eq!(expected_tables.len(), 14);
+        for table in expected_tables {
+            assert!(
+                all_sql.contains(&format!("CREATE TABLE {table} (")),
+                "missing CREATE TABLE for {table}"
+            );
+        }
+
+        // Critical columns, indexes, and default workspace seed
+        assert!(all_sql.contains("'00000000-0000-0000-0000-000000000001', 'default'"));
+        assert!(all_sql.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(all_sql.contains("is_superadmin"));
+        assert!(all_sql.contains("recovery_codes_hash JSONB NOT NULL DEFAULT '[]'::jsonb"));
+        assert!(all_sql.contains("totp_last_step      BIGINT"));
+        assert!(
+            all_sql.contains("window_secs     INTEGER NOT NULL DEFAULT 60 CHECK (window_secs > 0)")
+        );
+        assert!(all_sql.contains("idx_incidents_open_fp"));
+        assert!(
+            all_sql.contains("secret_ref        TEXT NOT NULL CHECK (secret_ref LIKE 'env:%')")
+        );
+        assert!(all_sql.contains("idx_backup_policies_due"));
+        assert!(all_sql.contains("('cron', 'manual', 'verify', 'restore')"));
+
+        // All 10 workspace-scoped tables enforce ENABLE + FORCE ROW LEVEL SECURITY
+        let rls_tables = &expected_tables[4..];
+        assert_eq!(rls_tables.len(), 10);
+        for table in rls_tables {
+            assert!(all_sql.contains(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;")));
+            assert!(all_sql.contains(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;")));
+            assert!(all_sql.contains(&format!("CREATE POLICY {table}_ws_isolation ON {table}")));
+        }
+        assert!(
+            all_sql
+                .contains("(SELECT NULLIF(current_setting('app.workspace_id', true), '')::uuid)")
+        );
+        assert!(all_sql.contains("REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;"));
+        assert!(all_sql.contains("EXECUTE format('REVOKE ALL ON %I FROM PUBLIC', part_name);"));
+        assert!(all_sql.contains("EXECUTE format('REVOKE ALL ON %I FROM app_user', part_name);"));
+    }
+
+    #[tokio::test]
+    async fn pool_and_migration_errors_never_leak_dsn_passwords() {
+        let secret = "SuperSecretDbPass_9981";
+        let malformed_url = format!("://user:{secret}@127.0.0.1/db");
+        let parse_err = build_pg_pool(&malformed_url).await.unwrap_err();
+        assert!(!parse_err.to_string().contains(secret));
+        assert!(!format!("{parse_err:?}").contains(secret));
+
+        let unreachable_url = format!("postgres://app_user:{secret}@127.0.0.1:1/k8sagents");
+        let conn_err = run_migrations(&unreachable_url).await.unwrap_err();
+        assert!(!conn_err.to_string().contains(secret));
+        assert!(!format!("{conn_err:?}").contains(secret));
+    }
+}

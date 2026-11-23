@@ -46,6 +46,9 @@ function onNamespaceChange(event: Event): void {
       @change="onClusterChange"
     >
       <option value="all">cluster: all</option>
+      <option v-for="c in app.availableClusters" :key="c.id" :value="c.id">
+        cluster: {{ c.name }}
+      </option>
     </select>
 
     <label for="hud-namespace-select" class="sr-only">Namespace</label>
@@ -57,6 +60,9 @@ function onNamespaceChange(event: Event): void {
       @change="onNamespaceChange"
     >
       <option value="all">ns: all</option>
+      <option v-for="ns in app.availableNamespaces" :key="ns" :value="ns">
+        ns: {{ ns }}
+      </option>
     </select>
   </div>
 </template>

@@ -69,6 +69,15 @@ pub struct TunnelHeartbeat {
     pub swarm_active: Option<bool>,
 }
 
+/// Scrubbed live log chunk carried inside `FrameKind::StreamData` for `AgentCommand::StreamLogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogStreamChunk {
+    pub items: Vec<LogBatchItem>,
+    #[serde(default)]
+    pub dropped: u64,
+}
+
 fn bad_frame(msg: &str) -> DomainError {
     DomainError::InvalidFrame(msg.to_owned())
 }

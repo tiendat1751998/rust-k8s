@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::logs_watcher::LogSourceSpec;
 use k8s_agent::telemetry_proc::{DEFAULT_METRICS_INTERVAL, spawn_proc_collector};
 use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
 
@@ -49,7 +50,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown.child_token(),
     );
 
-    let dispatcher = Arc::new(AgentDispatcher::from_config(&config));
+    let log_sources = default_log_sources();
+    let dispatcher = Arc::new(
+        AgentDispatcher::try_from_config(&config, telemetry.clone(), log_sources)
+            .context("initializing k8s-agent 4 MiB log ring slab")?,
+    );
+    let log_handle = dispatcher
+        .start_log_pipeline(shutdown.child_token())
+        .context("starting k8s-agent log watcher pipeline")?;
     let tunnel_handle = tokio::spawn(run_tunnel_client(
         config,
         telemetry,
@@ -61,10 +69,14 @@ async fn main() -> anyhow::Result<()> {
     wait_for_shutdown(shutdown.clone()).await;
     shutdown.cancel();
 
+    if let Some(handle) = log_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "log pipeline task join failed");
+    }
     if let Err(err) = collector_handle.await {
         tracing::warn!(error = %err, "proc telemetry collector task join failed");
     }
-
     if let Err(err) = tunnel_handle.await {
         tracing::warn!(error = %err, "tunnel client task join failed");
     }
@@ -105,4 +117,36 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
             tracing::info!("received SIGTERM, initiating k8s-agent shutdown");
         }
     }
+}
+
+fn default_log_sources() -> Vec<LogSourceSpec> {
+    if let Ok(raw) = std::env::var("AGENT_LOG_PATHS") {
+        let parsed: Vec<LogSourceSpec> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|entry| match entry.split_once('=') {
+                Some((src, path)) => LogSourceSpec {
+                    source: src.trim().to_owned(),
+                    path: PathBuf::from(path.trim()),
+                },
+                None => LogSourceSpec {
+                    source: format!("host:{entry}"),
+                    path: PathBuf::from(entry),
+                },
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    ["/var/log/syslog", "/var/log/messages"]
+        .into_iter()
+        .filter(|p| std::path::Path::new(p).exists())
+        .map(|p| LogSourceSpec {
+            source: format!("host:{p}"),
+            path: PathBuf::from(p),
+        })
+        .collect()
 }

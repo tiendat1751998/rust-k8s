@@ -12,6 +12,7 @@ common = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
+memchr = { workspace = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -32,6 +33,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+notify = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }

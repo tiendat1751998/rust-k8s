@@ -20,7 +20,9 @@ use control_plane::inventory::{
     stream_router as inventory_stream_router,
 };
 use control_plane::workloads::rest_router as workloads_rest_router;
-use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router_with};
+use control_plane::{
+    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router_with,
+};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::dispatcher::{CommandHandler, StreamRegistry};
 use k8s_agent::health::AgentTelemetryState;
@@ -204,6 +206,7 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> AppState {
         tunnel_hub: hub,
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     }
 }

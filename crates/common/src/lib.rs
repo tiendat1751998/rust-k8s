@@ -19,8 +19,9 @@ pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo,
     DockerContainerInspect, DockerContainerSummary, FrameKind, HostDiskInfo, HostInspectInfo,
-    HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, MAX_TERMINAL_STDIN_B64_LEN,
-    MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample, RpcRequest, RpcResponse,
-    SecretRefName, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary, SystemdAction,
-    TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame, TunnelHeartbeat, ValidatedUnitName,
+    HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, LogStreamChunk,
+    MAX_TERMINAL_STDIN_B64_LEN, MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample,
+    RpcRequest, RpcResponse, SecretRefName, SwarmNodeSummary, SwarmServiceInspect,
+    SwarmServiceSummary, SystemdAction, TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame,
+    TunnelHeartbeat, ValidatedUnitName,
 };

@@ -19,6 +19,7 @@ use control_plane::db::{
     POOL_ACQUIRE_TIMEOUT, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
 use control_plane::http::probes::spawn_readiness_probe;
+use control_plane::telemetry::spawn_workers as spawn_telemetry_workers;
 use control_plane::{AppConfig, AppState, ReadinessSnapshot, build_router, service_info};
 
 #[tokio::main]
@@ -28,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let config = Arc::new(AppConfig::from_env().context("loading control-plane configuration")?);
-    run_optional_migrator_boot().await?;
+    let migrator_pool = run_optional_migrator_boot().await?;
     let pool = build_pg_pool(config.database_url())
         .await
         .context("connecting PostgreSQL 16 runtime pool")?;
@@ -54,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         tunnel_liveness.clone(),
         shutdown.clone(),
     );
+    let telemetry_handles = spawn_telemetry_workers(&state, migrator_pool.clone());
     let router = build_router(state);
 
     let listener = TcpListener::bind(config.control_plane_addr)
@@ -79,8 +81,16 @@ async fn main() -> anyhow::Result<()> {
     tunnel_liveness.store(false, Ordering::Relaxed);
     shutdown.cancel();
 
+    for handle in telemetry_handles {
+        if let Err(err) = handle.await {
+            tracing::warn!(error = %err, "telemetry background worker join failed");
+        }
+    }
     if let Err(err) = probe_handle.await {
         tracing::warn!(error = %err, "readiness probe task join failed");
+    }
+    if let Some(mig_pool) = migrator_pool {
+        mig_pool.close().await;
     }
     pool.close().await;
 
@@ -123,10 +133,10 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
     }
 }
 
-async fn run_optional_migrator_boot() -> anyhow::Result<()> {
+async fn run_optional_migrator_boot() -> anyhow::Result<Option<sqlx::PgPool>> {
     let mut raw = match std::env::var("MIGRATOR_DATABASE_URL") {
         Ok(val) => val,
-        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             anyhow::bail!("MIGRATOR_DATABASE_URL must be valid UTF-8");
         }
@@ -136,9 +146,9 @@ async fn run_optional_migrator_boot() -> anyhow::Result<()> {
     res
 }
 
-async fn run_migrator_boot_with_url(raw_url: Option<&str>) -> anyhow::Result<()> {
+async fn run_migrator_boot_with_url(raw_url: Option<&str>) -> anyhow::Result<Option<sqlx::PgPool>> {
     let Some(trimmed) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+        return Ok(None);
     };
     let migrator_url = SecretString::from(trimmed.to_owned());
 
@@ -159,11 +169,14 @@ async fn run_migrator_boot_with_url(raw_url: Option<&str>) -> anyhow::Result<()>
         .await
         .map_err(|err| anyhow::anyhow!("connecting PostgreSQL migrator pool: {err}"))?;
 
-    let partition_res = ensure_upcoming_partitions(&migrator_pool, chrono::Utc::now())
+    if let Err(err) = ensure_upcoming_partitions(&migrator_pool, chrono::Utc::now())
         .await
-        .context("pre-creating upcoming PostgreSQL partitions");
-    migrator_pool.close().await;
-    partition_res
+        .context("pre-creating upcoming PostgreSQL partitions")
+    {
+        migrator_pool.close().await;
+        return Err(err);
+    }
+    Ok(Some(migrator_pool))
 }
 
 #[cfg(test)]
@@ -173,8 +186,13 @@ mod tests {
 
     #[tokio::test]
     async fn migrator_boot_skips_when_unset_or_blank_and_redacts_invalid_dsn() {
-        run_migrator_boot_with_url(None).await.unwrap();
-        run_migrator_boot_with_url(Some("   \t")).await.unwrap();
+        assert!(run_migrator_boot_with_url(None).await.unwrap().is_none());
+        assert!(
+            run_migrator_boot_with_url(Some("   \t"))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let secret = "MigratorBootSecret_8821";
         let malformed = format!("://k8sagents_migrator:{secret}@127.0.0.1/k8sagents");

@@ -235,6 +235,14 @@ pub async fn ensure_upcoming_partitions(
 ) -> Result<(), sqlx::Error> {
     let specs = build_upcoming_partitions(now)?;
     for spec in &specs {
+        // Check catalog existence first so already-created partitions acquire ZERO parent locks.
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&spec.child_name)
+            .fetch_one(pool)
+            .await?;
+        if exists {
+            continue;
+        }
         let ddl = format_create_partition_sql(spec)?;
         sqlx::query(&ddl).execute(pool).await?;
         for revoke_sql in format_revoke_child_sqls(&spec.child_name)? {

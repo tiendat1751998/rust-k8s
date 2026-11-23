@@ -6,16 +6,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
+use common::NodeMetricsSample;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const HTTP_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Lock-free atomic telemetry counters exposed by the loopback `/healthz` and `/metrics` endpoints.
+/// Lock-free atomic telemetry counters and latest `/proc` snapshot exposed by `k8s-agent`.
 #[derive(Debug)]
 pub struct AgentTelemetryState {
     tunnel_connected: AtomicBool,
@@ -24,10 +26,12 @@ pub struct AgentTelemetryState {
     tunnel_reconnects_total: AtomicU64,
     dropped_logs_total: AtomicU64,
     started_at: Instant,
+    metrics_tx: watch::Sender<Option<NodeMetricsSample>>,
 }
 
 impl AgentTelemetryState {
     pub fn new() -> Self {
+        let (metrics_tx, _metrics_rx) = watch::channel(None);
         Self {
             tunnel_connected: AtomicBool::new(false),
             docker_available: AtomicBool::new(false),
@@ -35,7 +39,23 @@ impl AgentTelemetryState {
             tunnel_reconnects_total: AtomicU64::new(0),
             dropped_logs_total: AtomicU64::new(0),
             started_at: Instant::now(),
+            metrics_tx,
         }
+    }
+
+    /// Overwrites the single latest `/proc` metrics snapshot without queuing unbounded backlog.
+    pub fn publish_metrics_sample(&self, sample: NodeMetricsSample) {
+        let _prev = self.metrics_tx.send_replace(Some(sample));
+    }
+
+    /// Subscribes to newly published `/proc` metrics snapshots over `tokio::sync::watch`.
+    pub fn subscribe_metrics(&self) -> watch::Receiver<Option<NodeMetricsSample>> {
+        self.metrics_tx.subscribe()
+    }
+
+    /// Returns a clone of the most recent `/proc` metrics snapshot, if any.
+    pub fn latest_metrics_sample(&self) -> Option<NodeMetricsSample> {
+        self.metrics_tx.borrow().clone()
     }
 
     pub fn set_tunnel_connected(&self, connected: bool) {

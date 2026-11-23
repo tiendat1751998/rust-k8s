@@ -1,17 +1,29 @@
-//! Edge agent command dispatch contract, backoff math, and reconnect configuration.
+//! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs) and backoff math.
 
-use std::collections::HashMap;
+mod stream_registry;
+
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{AgentCommand, AgentResponse, ErrorCode, TunnelFrame};
+use chrono::{DateTime, Utc};
+use common::{
+    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, TunnelFrame,
+};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+pub use stream_registry::StreamRegistry;
 
 use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
+use crate::health::AgentTelemetryState;
 use crate::host_ops;
+use crate::logs_coalesce::LogStreamHub;
+use crate::logs_query::execute_query_logs;
+use crate::logs_ring::LogRingSlab;
+use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyCommandSpec, PtyOpenOpts};
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -37,99 +49,6 @@ impl Default for TunnelClientConfig {
     }
 }
 
-#[derive(Clone)]
-struct StreamEntry {
-    tx: mpsc::Sender<TunnelFrame>,
-    cancel: CancellationToken,
-}
-
-/// Active multiplexed stream registry scoped to one tunnel session (`StreamData` / `StreamClose`).
-#[derive(Clone)]
-pub struct StreamRegistry {
-    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
-    session_cancel: CancellationToken,
-}
-
-impl StreamRegistry {
-    pub fn new(session_cancel: CancellationToken) -> Self {
-        Self {
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            session_cancel,
-        }
-    }
-
-    pub fn standalone() -> Self {
-        Self::new(CancellationToken::new())
-    }
-
-    pub fn register(
-        &self,
-        stream_id: u64,
-        capacity: usize,
-    ) -> (mpsc::Receiver<TunnelFrame>, CancellationToken) {
-        let (tx, rx) = mpsc::channel(capacity.max(1));
-        let cancel = self.session_cancel.child_token();
-        let entry = StreamEntry {
-            tx,
-            cancel: cancel.clone(),
-        };
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(stream_id, entry);
-        (rx, cancel)
-    }
-
-    pub fn dispatch_inbound(&self, frame: TunnelFrame) {
-        let sid = frame.stream_id;
-        let entry = {
-            let mut guard = self
-                .streams
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if frame.kind == common::FrameKind::StreamClose {
-                guard.remove(&sid)
-            } else {
-                guard.get(&sid).cloned()
-            }
-        };
-        if let Some(entry) = entry {
-            if frame.kind == common::FrameKind::StreamClose {
-                entry.cancel.cancel();
-            }
-            if let Err(err) = entry.tx.try_send(frame) {
-                tracing::debug!(stream_id = sid, error = %err, "dropped stream input frame");
-            }
-        }
-    }
-
-    pub fn remove(&self, stream_id: u64) {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.remove(&stream_id) {
-            entry.cancel.cancel();
-        }
-    }
-
-    pub fn close_all(&self) {
-        self.session_cancel.cancel();
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, entry) in guard.drain() {
-            entry.cancel.cancel();
-        }
-    }
-
-    pub fn session_token(&self) -> &CancellationToken {
-        &self.session_cancel
-    }
-}
-
 /// Pluggable RPC/stream handler invoked on validated `AgentCommand` requests from `control-plane`.
 pub trait CommandHandler: Send + Sync {
     fn handle_command(
@@ -148,10 +67,12 @@ pub trait CommandHandler: Send + Sync {
     ) -> impl Future<Output = AgentResponse> + Send {
         self.handle_command(stream_id, cmd, outbound)
     }
+
+    /// Invoked when `control-plane` sends `FrameKind::StreamClose` for an active stream.
+    fn on_stream_close(&self, _stream_id: u64) {}
 }
 
-/// Default Phase 1 `AgentCommand` router handling bare-metal host ops, Docker/Swarm, and gated Host PTY.
-#[derive(Debug, Clone)]
+/// Phase 1 `AgentCommand` router handling bare-metal host ops, Docker/Swarm, gated PTY, and logs.
 pub struct AgentDispatcher {
     pub hostname: String,
     pub host_shell_enabled: bool,
@@ -159,6 +80,10 @@ pub struct AgentDispatcher {
     pub started_at: Instant,
     pub pty_command_override: Option<PtyCommandSpec>,
     pub pty_max_duration: Duration,
+    telemetry: Arc<AgentTelemetryState>,
+    slab: Option<Arc<Mutex<LogRingSlab>>>,
+    log_sources: Vec<LogSourceSpec>,
+    stream_hub: LogStreamHub,
 }
 
 impl AgentDispatcher {
@@ -167,6 +92,10 @@ impl AgentDispatcher {
     }
 
     pub fn from_config_with_docker(config: &AgentConfig, docker: DockerOps) -> Self {
+        let telemetry = Arc::new(AgentTelemetryState::new());
+        let slab = LogRingSlab::new(&config.hostname)
+            .ok()
+            .map(|s| Arc::new(Mutex::new(s)));
         Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
@@ -174,7 +103,93 @@ impl AgentDispatcher {
             started_at: Instant::now(),
             pty_command_override: None,
             pty_max_duration: DEFAULT_PTY_MAX_DURATION,
+            stream_hub: LogStreamHub::new(telemetry.clone()),
+            telemetry,
+            slab,
+            log_sources: Vec::new(),
         }
+    }
+
+    pub fn try_from_config(
+        config: &AgentConfig,
+        telemetry: Arc<AgentTelemetryState>,
+        log_sources: Vec<LogSourceSpec>,
+    ) -> anyhow::Result<Self> {
+        Self::try_from_config_with_docker(config, telemetry, log_sources, DockerOps::unavailable())
+    }
+
+    pub fn try_from_config_with_docker(
+        config: &AgentConfig,
+        telemetry: Arc<AgentTelemetryState>,
+        log_sources: Vec<LogSourceSpec>,
+        docker: DockerOps,
+    ) -> anyhow::Result<Self> {
+        let slab = Arc::new(Mutex::new(LogRingSlab::new(&config.hostname)?));
+        Ok(Self {
+            hostname: config.hostname.clone(),
+            host_shell_enabled: config.enable_host_shell,
+            docker,
+            started_at: Instant::now(),
+            pty_command_override: None,
+            pty_max_duration: DEFAULT_PTY_MAX_DURATION,
+            stream_hub: LogStreamHub::new(telemetry.clone()),
+            telemetry,
+            slab: Some(slab),
+            log_sources,
+        })
+    }
+
+    /// Starts background `inotify`/poll watching and bounded `mpsc(512)` fanout until `shutdown`.
+    pub fn start_log_pipeline(
+        self: &Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<Option<JoinHandle<()>>> {
+        let Some(ref slab) = self.slab else {
+            return Ok(None);
+        };
+        if self.log_sources.is_empty() {
+            return Ok(None);
+        }
+        let (producer, mut rx) = LogProducer::new(self.telemetry.clone());
+        let watcher_handle = spawn_log_watcher(
+            self.hostname.clone(),
+            self.log_sources.clone(),
+            Arc::clone(slab),
+            producer,
+            shutdown.child_token(),
+        )?;
+        let disp = Arc::clone(self);
+        Ok(Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    maybe_item = rx.recv() => match maybe_item {
+                        Some(item) => disp.stream_hub.fanout_item(&item),
+                        None => break,
+                    }
+                }
+            }
+            if let Err(err) = watcher_handle.await {
+                tracing::debug!(error = %err, "log watcher join error");
+            }
+        })))
+    }
+
+    /// Scrubs a raw log line via `InStreamRedactor`, stores it in the `4 MiB` slab, and fans out via `try_send`.
+    pub fn ingest_raw_log(&self, ts: DateTime<Utc>, level: LogLevel, source: &str, raw_line: &str) {
+        let scrubbed = InStreamRedactor::redact_str(raw_line);
+        if let Some(ref slab) = self.slab {
+            let mut guard = slab.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push_scrubbed(ts, level, source, &scrubbed);
+        }
+        self.stream_hub.fanout_item(&LogBatchItem {
+            ts,
+            node: self.hostname.clone(),
+            source: source.to_owned(),
+            level,
+            line: scrubbed,
+        });
     }
 }
 
@@ -197,6 +212,12 @@ impl CommandHandler for AgentDispatcher {
         outbound: mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> AgentResponse {
+        if let Err(err) = cmd.validate() {
+            return AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: err.to_string(),
+            };
+        }
         let (docker_available, swarm_active) = self.docker.status();
         match cmd {
             AgentCommand::InspectHost {} => {
@@ -265,6 +286,57 @@ impl CommandHandler for AgentDispatcher {
                     )
                     .await
             }
+            AgentCommand::QueryLogs {
+                source,
+                query,
+                limit,
+            } => {
+                execute_query_logs(
+                    self.slab.as_ref(),
+                    &self.log_sources,
+                    &self.hostname,
+                    source,
+                    query,
+                    limit,
+                )
+                .await
+            }
+            AgentCommand::QueryLogHistogram {
+                source,
+                query,
+                window_secs,
+                bucket_secs,
+            } => {
+                let buckets = match self.slab {
+                    Some(ref slab) => {
+                        let guard = slab.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.histogram(
+                            source.as_deref(),
+                            query.as_deref(),
+                            window_secs,
+                            bucket_secs,
+                            Utc::now(),
+                        )
+                    }
+                    None => Vec::new(),
+                };
+                AgentResponse::LogHistogramResult { buckets }
+            }
+            AgentCommand::StreamLogs {
+                source,
+                filter,
+                tail_lines,
+            } => {
+                self.stream_hub.open_stream(
+                    stream_id,
+                    self.slab.as_ref(),
+                    source,
+                    filter,
+                    tail_lines,
+                    outbound,
+                );
+                AgentResponse::StreamOpened { stream_id }
+            }
             other => {
                 tracing::debug!(?other, "unsupported agent command received");
                 AgentResponse::Error {
@@ -274,6 +346,10 @@ impl CommandHandler for AgentDispatcher {
                 }
             }
         }
+    }
+
+    fn on_stream_close(&self, stream_id: u64) {
+        self.stream_hub.cancel_stream(stream_id);
     }
 }
 
@@ -308,6 +384,7 @@ pub fn next_backoff_duration(attempt: u32, jitter_unit: f64) -> Duration {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use common::{BackupDestKind, BackupDriver, BackupRunId, PolicyId, SecretRefName};
 
     #[test]
     fn backoff_scales_exponentially_with_30s_cap_and_jitter() {
@@ -348,13 +425,31 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
-        let unsupported = dispatcher
+        let logs = dispatcher
             .handle_command(
                 0,
                 AgentCommand::QueryLogs {
                     source: None,
                     query: None,
                     limit: 10,
+                },
+                tx.clone(),
+            )
+            .await;
+        assert!(matches!(logs, AgentResponse::LogQueryResult { .. }));
+
+        let unsupported = dispatcher
+            .handle_command(
+                0,
+                AgentCommand::RunBackup {
+                    run_id: BackupRunId::new_v4(),
+                    policy_id: PolicyId::new_v4(),
+                    driver: BackupDriver::Postgres,
+                    target_path_or_db: "db".into(),
+                    secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
+                    x25519_public_key: "pub".into(),
+                    dest_kind: BackupDestKind::LocalNfs,
+                    dest_uri: "/backups".into(),
                 },
                 tx,
             )

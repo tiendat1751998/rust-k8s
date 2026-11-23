@@ -20,6 +20,7 @@ use control_plane::inventory::{
     HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind, StreamChunk,
     rest_router, stream_router,
 };
+use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router, build_router_with};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::AgentTelemetryState;
@@ -71,6 +72,7 @@ fn make_in_memory_state(
         tunnel_hub: hub.clone(),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
         event_tx,
+        telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
     };
     (state, hub)

@@ -21,6 +21,8 @@ const HTTP_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct AgentTelemetryState {
     tunnel_connected: AtomicBool,
+    docker_available: AtomicBool,
+    swarm_active: AtomicBool,
     tunnel_reconnects_total: AtomicU64,
     dropped_logs_total: AtomicU64,
     started_at: Instant,
@@ -32,6 +34,8 @@ impl AgentTelemetryState {
         let (metrics_tx, _metrics_rx) = watch::channel(None);
         Self {
             tunnel_connected: AtomicBool::new(false),
+            docker_available: AtomicBool::new(false),
+            swarm_active: AtomicBool::new(false),
             tunnel_reconnects_total: AtomicU64::new(0),
             dropped_logs_total: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -60,6 +64,20 @@ impl AgentTelemetryState {
 
     pub fn is_tunnel_connected(&self) -> bool {
         self.tunnel_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_docker_status(&self, docker_available: bool, swarm_active: bool) {
+        self.docker_available
+            .store(docker_available, Ordering::Relaxed);
+        self.swarm_active.store(swarm_active, Ordering::Relaxed);
+    }
+
+    pub fn docker_available(&self) -> bool {
+        self.docker_available.load(Ordering::Relaxed)
+    }
+
+    pub fn swarm_active(&self) -> bool {
+        self.swarm_active.load(Ordering::Relaxed)
     }
 
     pub fn inc_reconnects(&self) {

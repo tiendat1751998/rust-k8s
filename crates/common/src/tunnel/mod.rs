@@ -1,15 +1,21 @@
 //! Bounded multiplexed tunnel framing and explicit encrypted-tunnel RPC wire codecs.
 
 mod command;
+mod dto;
 
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use command::{
-    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, HostDiskInfo,
-    HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, MetricsBatch,
-    NodeMetricsSample, RpcRequest, RpcResponse, SecretRefName, SystemdAction, ValidatedUnitName,
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, RpcRequest, RpcResponse,
+    SecretRefName, SystemdAction, ValidatedUnitName,
+};
+pub use dto::{
+    BackupManifestInfo, DockerContainerInspect, DockerContainerSummary, HostDiskInfo,
+    HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
+    MAX_TERMINAL_STDIN_B64_LEN, MetricsBatch, NodeMetricsSample, SwarmNodeSummary,
+    SwarmServiceInspect, SwarmServiceSummary, TerminalStreamFrame,
 };
 
 use crate::error::DomainError;
@@ -67,6 +73,15 @@ pub struct TunnelHeartbeat {
     pub docker_available: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_active: Option<bool>,
+}
+
+/// Scrubbed live log chunk carried inside `FrameKind::StreamData` for `AgentCommand::StreamLogs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogStreamChunk {
+    pub items: Vec<LogBatchItem>,
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 fn bad_frame(msg: &str) -> DomainError {

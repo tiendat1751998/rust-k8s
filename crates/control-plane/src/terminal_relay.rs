@@ -1,0 +1,230 @@
+//! Shared WebSocket <-> `AgentStreamHandle` terminal relay and WS ticket auth helpers.
+
+use std::convert::Infallible;
+use std::time::{Duration, Instant};
+
+use axum::extract::FromRequestParts;
+use axum::extract::ws::{Message, WebSocket};
+use axum::http::HeaderMap;
+use axum::http::request::Parts;
+use common::{ErrorCode, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId};
+use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+/// Optional [`WorkspaceContext`] extractor for WebSocket endpoints that also work in PG-less test harnesses.
+#[derive(Clone, Copy, Debug)]
+pub struct OptionalWorkspaceContext(pub Option<WorkspaceContext>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalWorkspaceContext {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<WorkspaceContext>().copied()))
+    }
+}
+
+use crate::AppState;
+use crate::auth::rbac::parse_workspace_header;
+use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole, WsScope, consume_ws_ticket};
+use crate::error::AppError;
+use crate::inventory::{AgentStreamHandle, StreamChunk};
+
+#[derive(Debug, Clone, Copy)]
+pub enum RelayTimeoutMode {
+    HardCap(Duration),
+    IdleTimeout(Duration),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayOutcome {
+    pub duration_secs: u64,
+    pub exit_code: i32,
+}
+
+/// Resolves workspace ID from `?workspace_id=`, `X-Workspace-Id` header, or injected test extension.
+pub fn resolve_ws_workspace_id(
+    query_ws: Option<WorkspaceId>,
+    headers: &HeaderMap,
+    ext_ws: Option<WorkspaceContext>,
+) -> Result<WorkspaceId, AppError> {
+    if let Some(ws) = query_ws {
+        return Ok(ws);
+    }
+    if headers.contains_key(crate::auth::rbac::X_WORKSPACE_ID_HEADER) {
+        return parse_workspace_header(headers);
+    }
+    if let Some(ctx) = ext_ws {
+        return Ok(ctx.workspace_id);
+    }
+    Err(AppError::new(
+        ErrorCode::InvalidInput,
+        "missing workspace_id query parameter or X-Workspace-Id header",
+    ))
+}
+
+/// Consumes a single-use scoped WS ticket and resolves the caller's `WorkspaceRole`.
+pub async fn authenticate_ws_ticket_and_role(
+    state: &AppState,
+    ticket: Option<&str>,
+    scope: WsScope,
+    workspace_id: WorkspaceId,
+    ext_ws: Option<WorkspaceContext>,
+) -> Result<(AuthUser, WorkspaceRole, bool), AppError> {
+    let raw_ticket = ticket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
+
+    let (auth_user, step_up_verified) =
+        consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
+
+    let role = resolve_member_role(state, &auth_user, workspace_id, ext_ws).await?;
+    Ok((auth_user, role, step_up_verified))
+}
+
+async fn resolve_member_role(
+    state: &AppState,
+    auth_user: &AuthUser,
+    workspace_id: WorkspaceId,
+    ext_ws: Option<WorkspaceContext>,
+) -> Result<WorkspaceRole, AppError> {
+    if let Some(ctx) = ext_ws
+        && ctx.workspace_id == workspace_id
+    {
+        return Ok(ctx.role);
+    }
+
+    if state.tunnel_hub.in_memory_store().is_some() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "workspace access denied",
+        ));
+    }
+
+    let member_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(auth_user.user_id.as_uuid())
+    .fetch_optional(&state.pool)
+    .await?;
+
+    match member_role {
+        Some(raw) => Ok(WorkspaceRole::from_db_str(&raw)?),
+        None if auth_user.is_superadmin => {
+            let ws_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
+                    .bind(workspace_id.as_uuid())
+                    .fetch_one(&state.pool)
+                    .await?;
+            if !ws_exists {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "workspace access denied",
+                ));
+            }
+            Ok(WorkspaceRole::Admin)
+        }
+        None => Err(AppError::new(
+            ErrorCode::Forbidden,
+            "user is not a member of the requested workspace",
+        )),
+    }
+}
+
+/// Bridges a browser WebSocket and an [`AgentStreamHandle`] under a strict hard or idle timeout.
+pub async fn relay_ws_to_agent_stream(
+    mut ws: WebSocket,
+    mut stream: AgentStreamHandle,
+    mode: RelayTimeoutMode,
+    shutdown: CancellationToken,
+) -> RelayOutcome {
+    let started = Instant::now();
+    let mut exit_code = 0_i32;
+
+    let initial_dur = match mode {
+        RelayTimeoutMode::HardCap(d) | RelayTimeoutMode::IdleTimeout(d) => d,
+    };
+    let timer = tokio::time::sleep(initial_dur);
+    tokio::pin!(timer);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = &mut timer => break,
+            chunk = stream.recv() => {
+                match chunk {
+                    Some(StreamChunk::Data(bytes)) => {
+                        if let RelayTimeoutMode::IdleTimeout(d) = mode {
+                            timer.as_mut().reset(tokio::time::Instant::now() + d);
+                        }
+                        if let Ok(parsed) = serde_json::from_slice::<TerminalStreamFrame>(&bytes) {
+                            if let TerminalStreamFrame::Exit { code } = parsed {
+                                exit_code = code;
+                            }
+                            if let Ok(text) = serde_json::to_string(&parsed)
+                                && ws.send(Message::Text(text.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(StreamChunk::Closed) | None => break,
+                }
+            }
+            incoming = ws.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(frame) = serde_json::from_str::<TerminalStreamFrame>(&txt) else {
+                            continue;
+                        };
+                        let normalized = match frame {
+                            TerminalStreamFrame::Stdin { data_b64 } => {
+                                if data_b64.len() > MAX_TERMINAL_STDIN_B64_LEN {
+                                    continue;
+                                }
+                                TerminalStreamFrame::Stdin { data_b64 }
+                            }
+                            TerminalStreamFrame::Resize { cols, rows } => {
+                                let (c, r) = TerminalStreamFrame::clamped_dims(cols, rows);
+                                TerminalStreamFrame::Resize { cols: c, rows: r }
+                            }
+                            TerminalStreamFrame::Stdout { .. }
+                            | TerminalStreamFrame::Stderr { .. }
+                            | TerminalStreamFrame::Exit { .. } => continue,
+                        };
+                        if let RelayTimeoutMode::IdleTimeout(d) = mode {
+                            timer.as_mut().reset(tokio::time::Instant::now() + d);
+                        }
+                        if let Ok(bytes) = serde_json::to_vec(&normalized)
+                            && stream.send_data(bytes).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+
+    if let Err(err) = ws.send(Message::Close(None)).await {
+        tracing::trace!(error = %err, "WS close frame send skipped");
+    }
+    if let Err(err) = stream.close().await {
+        tracing::trace!(error = ?err, "agent stream close skipped on tunnel teardown");
+    }
+
+    RelayOutcome {
+        duration_secs: started.elapsed().as_secs(),
+        exit_code,
+    }
+}

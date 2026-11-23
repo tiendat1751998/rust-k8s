@@ -1,0 +1,400 @@
+//! Allowlisted zero-SSH host operations: `InspectHost`, `ReadJournal`, `SystemdOp`, disk, and process scans.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+pub use common::ValidatedUnitName;
+use common::{
+    AgentResponse, ErrorCode, HostDiskInfo, HostInspectInfo, HostProcessInfo, InStreamRedactor,
+    SystemdAction,
+};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CMD_BYTES: usize = 512 * 1024;
+const MAX_ENTRIES: usize = 200;
+
+/// Builds bounded non-shell arguments for `journalctl`.
+pub fn build_journalctl_args(unit: &ValidatedUnitName, lines: u16) -> Vec<String> {
+    let clamped = lines.clamp(1, 200);
+    vec![
+        "-u".to_owned(),
+        unit.as_str().to_owned(),
+        "-n".to_owned(),
+        clamped.to_string(),
+        "--no-pager".to_owned(),
+    ]
+}
+
+/// Builds bounded non-shell arguments for `systemctl`.
+pub fn build_systemctl_args(unit: &ValidatedUnitName, action: SystemdAction) -> [&str; 2] {
+    let op = match action {
+        SystemdAction::Start => "start",
+        SystemdAction::Stop => "stop",
+        SystemdAction::Restart => "restart",
+        SystemdAction::Status => "status",
+    };
+    [op, unit.as_str()]
+}
+
+/// Parses `PRETTY_NAME` or `NAME`+`VERSION_ID` from Linux `/etc/os-release`.
+pub fn parse_os_release(raw: &str) -> Option<String> {
+    let mut pretty = None;
+    let mut name = None;
+    let mut version = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let val = v.trim().trim_matches('"').to_owned();
+            match k.trim() {
+                "PRETTY_NAME" if !val.is_empty() => pretty = Some(val),
+                "NAME" if !val.is_empty() => name = Some(val),
+                "VERSION_ID" if !val.is_empty() => version = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    pretty.or_else(|| match (name, version) {
+        (Some(n), Some(v)) => Some(format!("{n} {v}")),
+        (Some(n), None) => Some(n),
+        _ => None,
+    })
+}
+
+/// Parses whole uptime seconds from `/proc/uptime`.
+pub fn parse_proc_uptime(raw: &str) -> u64 {
+    raw.split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .map(|secs| secs as u64)
+        .unwrap_or(0)
+}
+
+/// Parses one `/proc/<pid>/stat` line (handling spaces/parentheses inside process `comm`).
+pub fn parse_proc_stat_line(line: &str, page_size_bytes: u64) -> Option<HostProcessInfo> {
+    let open = line.find('(')?;
+    let close = line.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+
+    let pid: u32 = line[..open].trim().parse().ok()?;
+    let name = line[open + 1..close].to_owned();
+    let rest: Vec<&str> = line[close + 1..].split_whitespace().collect();
+    // Fields after `(comm)`: index 0 is `state` (field 3), index 21 is `rss` pages (field 24).
+    let state = (*rest.first()?).to_owned();
+    let rss_pages: u64 = rest.get(21).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    Some(HostProcessInfo {
+        pid,
+        name,
+        state,
+        rss_bytes: rss_pages.saturating_mul(page_size_bytes),
+        cpu_pct: None,
+    })
+}
+
+/// Parses POSIX `df -B1 -P` (or scaled) table output into bounded [`HostDiskInfo`] entries (`<= 200`).
+pub fn parse_df_output(raw: &str, fs_types: &HashMap<String, String>) -> Vec<HostDiskInfo> {
+    parse_df_with_scale(raw, fs_types, 1)
+}
+
+fn parse_df_with_scale(
+    raw: &str,
+    fs_types: &HashMap<String, String>,
+    unit_bytes: u64,
+) -> Vec<HostDiskInfo> {
+    let mut disks = Vec::new();
+    for line in raw.lines().skip(1) {
+        if disks.len() >= MAX_ENTRIES {
+            break;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let total = cols[1]
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_mul(unit_bytes);
+        let used = cols[2]
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_mul(unit_bytes);
+        let avail = cols[3]
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_mul(unit_bytes);
+        let mount_point = cols[5..].join(" ");
+        let fs_type = fs_types
+            .get(&mount_point)
+            .cloned()
+            .unwrap_or_else(|| cols[0].to_owned());
+        disks.push(HostDiskInfo {
+            mount_point,
+            fs_type,
+            total_bytes: total,
+            used_bytes: used,
+            available_bytes: avail,
+        });
+    }
+    disks
+}
+
+/// Read-only host OS/kernel/uptime inspection (offloaded to `spawn_blocking`, zero subprocesses).
+pub async fn inspect_host(
+    hostname: String,
+    started_at: Instant,
+    docker_available: bool,
+    swarm_active: bool,
+    host_shell_enabled: bool,
+) -> AgentResponse {
+    let fallback_uptime = started_at.elapsed().as_secs();
+    let inspected = tokio::task::spawn_blocking(move || {
+        let os_name = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| parse_os_release(&raw))
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+        let kernel_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let uptime_secs = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .map(|raw| parse_proc_uptime(&raw))
+            .filter(|secs| *secs > 0)
+            .unwrap_or(fallback_uptime);
+
+        HostInspectInfo {
+            hostname,
+            os_name,
+            os_arch: std::env::consts::ARCH.to_owned(),
+            kernel_version,
+            uptime_secs,
+            agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            docker_available,
+            swarm_active,
+            host_shell_enabled,
+        }
+    })
+    .await;
+
+    match inspected {
+        Ok(info) => AgentResponse::HostInspect(info),
+        Err(err) => AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("host inspection join failure: {err}"),
+        },
+    }
+}
+
+pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse {
+    let args = build_journalctl_args(unit, lines);
+    match run_allowlisted_cmd("journalctl", &args).await {
+        Ok(output) => AgentResponse::CommandOk {
+            message: Some(output),
+            detail: Some(serde_json::json!({
+                "unit": unit.as_str(),
+                "lines": lines.clamp(1, 200),
+            })),
+        },
+        Err((code, message)) => AgentResponse::Error { code, message },
+    }
+}
+
+pub async fn systemd_op(unit: &ValidatedUnitName, action: SystemdAction) -> AgentResponse {
+    let arg_refs = build_systemctl_args(unit, action);
+    let args = [arg_refs[0].to_owned(), arg_refs[1].to_owned()];
+    match run_allowlisted_cmd("systemctl", &args).await {
+        Ok(output) => AgentResponse::CommandOk {
+            message: Some(output),
+            detail: Some(serde_json::json!({
+                "unit": unit.as_str(),
+                "action": arg_refs[0],
+            })),
+        },
+        Err((code, message)) => AgentResponse::Error { code, message },
+    }
+}
+
+pub async fn list_host_disks() -> AgentResponse {
+    let fs_types = tokio::task::spawn_blocking(read_proc_mounts)
+        .await
+        .unwrap_or_default();
+
+    let args_bytes = [
+        "-B1".to_owned(),
+        "-P".to_owned(),
+        "-x".to_owned(),
+        "tmpfs".to_owned(),
+        "-x".to_owned(),
+        "devtmpfs".to_owned(),
+        "-x".to_owned(),
+        "squashfs".to_owned(),
+    ];
+    match run_allowlisted_cmd("df", &args_bytes).await {
+        Ok(raw) => AgentResponse::DisksList {
+            disks: parse_df_with_scale(&raw, &fs_types, 1),
+        },
+        Err((ErrorCode::AgentUnreachable, _)) => AgentResponse::DisksList { disks: Vec::new() },
+        Err(_) => match run_allowlisted_cmd("df", &["-k".to_owned(), "-P".to_owned()]).await {
+            Ok(raw) => AgentResponse::DisksList {
+                disks: parse_df_with_scale(&raw, &fs_types, 1024),
+            },
+            Err((ErrorCode::AgentUnreachable, _)) => AgentResponse::DisksList { disks: Vec::new() },
+            Err((code, message)) => AgentResponse::Error { code, message },
+        },
+    }
+}
+
+pub async fn list_host_processes(limit: u16) -> AgentResponse {
+    let clamped = (limit as usize).clamp(1, MAX_ENTRIES);
+    let res = tokio::task::spawn_blocking(move || scan_proc_processes(clamped)).await;
+    match res {
+        Ok(processes) => AgentResponse::ProcessesList { processes },
+        Err(err) => AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("process scan failed: {err}"),
+        },
+    }
+}
+
+fn read_proc_mounts() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string("/proc/mounts") else {
+        return map;
+    };
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        if let (Some(mount), Some(fs)) = (parts.next(), parts.next()) {
+            map.insert(mount.to_owned(), fs.to_owned());
+        }
+    }
+    map
+}
+
+fn scan_proc_processes(limit: usize) -> Vec<HostProcessInfo> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut processes = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let Ok(raw) = std::fs::read_to_string(stat_path) else {
+            continue;
+        };
+        if let Some(proc_info) = parse_proc_stat_line(&raw, 4096) {
+            processes.push(proc_info);
+        }
+    }
+    processes.sort_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes).then(a.pid.cmp(&b.pid)));
+    processes.truncate(limit);
+    processes
+}
+
+async fn run_allowlisted_cmd(
+    program: &str,
+    args: &[String],
+) -> Result<String, (ErrorCode, String)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err((
+                ErrorCode::AgentUnreachable,
+                format!("RUNTIME_UNAVAILABLE: {program} is not installed"),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                ErrorCode::InternalError,
+                format!("failed to spawn {program}: {err}"),
+            ));
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let exec_fut = async {
+        let stdout_task = tokio::spawn(read_bounded_pipe(stdout_pipe));
+        let stderr_task = tokio::spawn(read_bounded_pipe(stderr_pipe));
+        let status = child.wait().await?;
+        let out = stdout_task.await.unwrap_or_default();
+        let err = stderr_task.await.unwrap_or_default();
+        Ok::<_, std::io::Error>((status, out, err))
+    };
+
+    let (status, out_raw, err_raw) = match tokio::time::timeout(CMD_TIMEOUT, exec_fut).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return Err((
+                ErrorCode::InternalError,
+                format!("{program} wait error: {err}"),
+            ));
+        }
+        Err(_) => {
+            if let Err(err) = child.kill().await {
+                tracing::debug!(program, error = %err, "failed to kill timed-out command");
+            }
+            if let Err(err) = child.wait().await {
+                tracing::debug!(program, error = %err, "failed to reap timed-out command");
+            }
+            return Err((
+                ErrorCode::UpstreamTimeout,
+                format!("{program} timed out after {}s", CMD_TIMEOUT.as_secs()),
+            ));
+        }
+    };
+
+    let scrubbed_out = InStreamRedactor::redact_str(&out_raw);
+    let scrubbed_err = InStreamRedactor::redact_str(&err_raw);
+    if status.success() {
+        Ok(scrubbed_out)
+    } else {
+        let detail = if scrubbed_err.trim().is_empty() {
+            scrubbed_out
+        } else {
+            scrubbed_err
+        };
+        let capped: String = detail.chars().take(1024).collect();
+        Err((
+            ErrorCode::InternalError,
+            format!(
+                "{program} exited with code {}: {}",
+                status.code().unwrap_or(-1),
+                capped.trim()
+            ),
+        ))
+    }
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String {
+    let Some(reader) = pipe else {
+        return String::new();
+    };
+    let mut limited = reader.take(MAX_CMD_BYTES as u64);
+    let mut buf = Vec::new();
+    if let Err(err) = limited.read_to_end(&mut buf).await {
+        tracing::debug!(error = %err, "command pipe read error");
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}

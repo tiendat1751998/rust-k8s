@@ -45,11 +45,14 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::inventory::rest_router())
         .merge(crate::telemetry::router())
         .merge(crate::logs::rest_router())
-        .merge(crate::backups::router());
+        .merge(crate::backups::router())
+        .merge(crate::workloads::rest_router())
+        .merge(crate::alerts::router());
     let long_backup_routes =
         apply_rest_timeout_with(crate::backups::long_ops_router(), Duration::from_secs(300));
     let stream_routes = crate::inventory::stream_router()
         .merge(crate::logs::stream_router())
+        .merge(crate::workloads::stream_router())
         .merge(long_backup_routes);
     build_router_with(state, rest_routes, stream_routes)
 }

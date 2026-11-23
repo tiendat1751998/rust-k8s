@@ -37,6 +37,11 @@ x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+bollard = { workspace = true }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 notify = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]

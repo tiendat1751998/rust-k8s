@@ -1,7 +1,10 @@
 //! Host inventory, outbound agent WebSocket tunnel hub, and per-node enrollment tokens.
 
+pub mod cluster_crypto;
+pub mod clusters;
 pub mod hosts;
 pub mod node_state;
+pub mod pty_proxy;
 pub mod tokens;
 pub mod tunnel_hub;
 pub mod tunnel_session;
@@ -17,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 
+pub use clusters::spawn_cluster_probe_worker;
 pub use node_state::{
     ConnectedAgentDto, HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, LiveNodeTelemetry,
     StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness,
@@ -107,7 +111,7 @@ impl FromStr for NodeStatus {
     }
 }
 
-/// Timeout-protected REST routes for `/api/v1/agents/*` and `/api/v1/hosts/*`.
+/// Timeout-protected REST routes for `/api/v1/agents/*`, `/api/v1/hosts/*`, and `/api/v1/clusters*`.
 pub fn rest_router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/agents/tokens", post(tokens::issue_agent_token))
@@ -117,14 +121,25 @@ pub fn rest_router() -> Router<AppState> {
             "/api/v1/hosts/{id}",
             get(hosts::get_host).delete(hosts::delete_host),
         )
+        .route(
+            "/api/v1/clusters",
+            get(clusters::list_clusters).post(clusters::create_cluster),
+        )
+        .route(
+            "/api/v1/clusters/{id}",
+            get(clusters::get_cluster).delete(clusters::delete_cluster),
+        )
+        .route("/api/v1/clusters/{id}/test", post(clusters::test_cluster))
 }
 
-/// Timeout-exempt long-lived WebSocket route for outbound `k8s-agent` tunnels.
+/// Timeout-exempt long-lived WebSocket routes for outbound `k8s-agent` tunnels and triple-gated Host PTY.
 pub fn stream_router() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/agents/tunnel",
-        get(tunnel_session::agent_tunnel_ws),
-    )
+    Router::new()
+        .route(
+            "/api/v1/agents/tunnel",
+            get(tunnel_session::agent_tunnel_ws),
+        )
+        .route("/api/v1/hosts/{id}/pty", get(pty_proxy::host_pty_ws))
 }
 
 #[cfg(test)]

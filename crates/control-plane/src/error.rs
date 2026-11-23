@@ -77,6 +77,10 @@ impl AppError {
     pub const fn status(&self) -> StatusCode {
         self.0.status
     }
+
+    pub fn message(&self) -> &str {
+        &self.0.client_message
+    }
 }
 
 const fn status_for_code(code: ErrorCode) -> StatusCode {

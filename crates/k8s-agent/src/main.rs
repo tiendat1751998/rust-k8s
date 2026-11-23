@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
+use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
 use k8s_agent::logs_watcher::LogSourceSpec;
 use k8s_agent::telemetry_proc::{DEFAULT_METRICS_INTERVAL, spawn_proc_collector};
@@ -23,6 +24,8 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Arc::new(AgentConfig::from_env().context("loading k8s-agent configuration")?);
     let telemetry = Arc::new(AgentTelemetryState::new());
+    let docker = DockerOps::connect_default().await;
+    telemetry.set_docker_status(docker.is_available(), docker.is_swarm_active());
     let shutdown = CancellationToken::new();
 
     let (health_addr, health_handle) = bind_health_server(
@@ -39,6 +42,8 @@ async fn main() -> anyhow::Result<()> {
         health_bind = %health_addr,
         control_plane_url = %config.control_plane_url,
         host_shell_enabled = config.enable_host_shell,
+        docker_available = docker.is_available(),
+        swarm_active = docker.is_swarm_active(),
         "k8s-agent initialized"
     );
 
@@ -52,8 +57,13 @@ async fn main() -> anyhow::Result<()> {
 
     let log_sources = default_log_sources();
     let dispatcher = Arc::new(
-        AgentDispatcher::try_from_config(&config, telemetry.clone(), log_sources)
-            .context("initializing k8s-agent 4 MiB log ring slab")?,
+        AgentDispatcher::try_from_config_with_docker(
+            &config,
+            telemetry.clone(),
+            log_sources,
+            docker,
+        )
+        .context("initializing k8s-agent 4 MiB log ring slab")?,
     );
     let log_handle = dispatcher
         .start_log_pipeline(shutdown.child_token())

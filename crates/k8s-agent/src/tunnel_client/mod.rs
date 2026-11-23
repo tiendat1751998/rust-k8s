@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AgentConfig;
 pub use crate::dispatcher::{
     AgentDispatcher, CommandHandler, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL,
-    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, TunnelClientConfig, TunnelConnectError,
-    next_backoff_duration,
+    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, StreamRegistry, TunnelClientConfig,
+    TunnelConnectError, next_backoff_duration,
 };
 use crate::health::AgentTelemetryState;
 
@@ -40,8 +40,8 @@ pub(super) fn build_heartbeat_frame(
         host_shell_enabled: config.enable_host_shell,
         dropped_logs_total: telemetry.dropped_logs_total(),
         sent_at_ms: Some(Utc::now().timestamp_millis()),
-        docker_available: Some(false),
-        swarm_active: Some(false),
+        docker_available: Some(telemetry.docker_available()),
+        swarm_active: Some(telemetry.swarm_active()),
     };
     match TunnelFrame::encode_heartbeat(&hb) {
         Ok(frame) => Some(frame),

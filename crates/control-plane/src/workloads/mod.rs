@@ -1,0 +1,228 @@
+//! Workloads REST & streaming router (`/api/v1/workloads/*`, `/api/v1/hosts/{id}/drain`).
+
+pub mod docker;
+pub mod docker_exec;
+pub mod k8s;
+pub mod k8s_client;
+pub mod k8s_ops;
+pub mod k8s_redact;
+pub mod k8s_ssrf;
+pub mod k8s_streams;
+pub mod k8s_tls;
+pub mod unified;
+pub mod unified_actions;
+pub mod yaml_subset;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use common::NodeId;
+use serde::Deserialize;
+
+use crate::AppState;
+use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::error::AppError;
+use crate::http::{middleware::RequestId, ok_json};
+
+use docker::DockerWorkloadsAdapter;
+use k8s_streams::pod_logs_sse;
+use unified::{inspect_unified_workload, list_unified_workloads};
+use unified_actions::{
+    apply_k8s_workload, drain_host, exec_unified_ws, restart_unified_workload,
+    rollback_k8s_workload, scale_unified_workload,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct NodeFilterQuery {
+    pub node_id: Option<NodeId>,
+    pub all: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NodeTargetQuery {
+    pub node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleSwarmRequest {
+    pub replicas: i64,
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
+}
+
+async fn list_docker_containers(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Query(query): Query<NodeFilterQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .list_containers(ws.workspace_id, query.node_id, query.all.unwrap_or(true))
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn inspect_docker_container(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(container_id): Path<String>,
+    Query(query): Query<NodeTargetQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .inspect_container(ws.workspace_id, query.node_id, &container_id)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn restart_docker_container(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(container_id): Path<String>,
+    Query(query): Query<NodeTargetQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Operator)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .restart_container(ws.workspace_id, query.node_id, &container_id)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn list_swarm_services(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Query(query): Query<NodeTargetQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .list_swarm_services(ws.workspace_id, query.node_id)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn inspect_swarm_service(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(service_id): Path<String>,
+    Query(query): Query<NodeTargetQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .inspect_swarm_service(ws.workspace_id, query.node_id, &service_id)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn scale_swarm_service(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(service_id): Path<String>,
+    Json(body): Json<ScaleSwarmRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Operator)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .scale_swarm_service(ws.workspace_id, body.node_id, &service_id, body.replicas)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+async fn list_swarm_nodes(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    _auth: AuthUser,
+    ws: WorkspaceContext,
+    Query(query): Query<NodeTargetQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let adapter = DockerWorkloadsAdapter::new(state);
+    let data = adapter
+        .list_swarm_nodes(ws.workspace_id, query.node_id)
+        .await?;
+    Ok(ok_json(&req_id, data))
+}
+
+/// Timeout-protected REST routes for unified Kubernetes + Docker/Swarm orchestration & host drain.
+pub fn rest_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/workloads", get(list_unified_workloads))
+        .route(
+            "/api/v1/workloads/{runtime}/{id}",
+            get(inspect_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/scale",
+            post(scale_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/restart",
+            post(restart_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/k8s/{id}/rollback",
+            post(rollback_k8s_workload),
+        )
+        .route(
+            "/api/v1/workloads/k8s/apply",
+            post(apply_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route("/api/v1/hosts/{id}/drain", post(drain_host))
+        .route(
+            "/api/v1/workloads/docker/containers",
+            get(list_docker_containers),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}",
+            get(inspect_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/restart",
+            post(restart_docker_container),
+        )
+        .route("/api/v1/workloads/swarm/services", get(list_swarm_services))
+        .route(
+            "/api/v1/workloads/swarm/services/{id}",
+            get(inspect_swarm_service),
+        )
+        .route(
+            "/api/v1/workloads/swarm/services/{id}/scale",
+            post(scale_swarm_service),
+        )
+        .route("/api/v1/workloads/swarm/nodes", get(list_swarm_nodes))
+}
+
+/// Timeout-exempt streaming routes for Pod SSE logs and Kubernetes/Docker interactive Exec WS.
+pub fn stream_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/workloads/k8s/pods/{ns}/{pod}/logs",
+            get(pod_logs_sse),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/exec",
+            get(exec_unified_ws),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/exec",
+            get(docker::exec_container_ws),
+        )
+}

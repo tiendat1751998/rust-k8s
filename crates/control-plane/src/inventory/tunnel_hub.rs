@@ -395,6 +395,9 @@ impl TunnelHub {
             connected: true,
             rtt_ms: tel.rtt_ms,
             dropped_logs_total: tel.dropped_logs_total,
+            host_shell_enabled: tel.host_shell_enabled,
+            docker_available: tel.docker_available,
+            swarm_active: tel.swarm_active,
         })
     }
 
@@ -425,6 +428,8 @@ impl TunnelHub {
                 rtt_ms: tel.rtt_ms,
                 dropped_logs_total: tel.dropped_logs_total,
                 host_shell_enabled: tel.host_shell_enabled,
+                docker_available: tel.docker_available,
+                swarm_active: tel.swarm_active,
                 agent_version: tel.agent_version,
                 os_arch: tel.os_arch,
                 connected_at: s.connected_at,

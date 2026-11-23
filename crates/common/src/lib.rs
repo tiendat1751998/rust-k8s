@@ -1,0 +1,24 @@
+//! Pure shared contracts, domain IDs, error envelopes, tunnel framing, and stream redaction.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod ids;
+pub mod redactor;
+pub mod tunnel;
+
+pub use error::{
+    ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,
+    ErrorCode, MAX_PAGE_LIMIT, PageCursor, clamp_limit,
+};
+pub use ids::{
+    BackupRunId, ClusterId, DEFAULT_WORKSPACE_ID, IncidentId, NodeId, PlaybookId, PolicyId, RuleId,
+    UserId, WorkspaceId,
+};
+pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
+pub use tunnel::{
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, FrameKind,
+    HostDiskInfo, HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
+    MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample, RpcRequest, RpcResponse,
+    SecretRefName, SystemdAction, TUNNEL_PROTOCOL_VERSION, TunnelFrame, ValidatedUnitName,
+};

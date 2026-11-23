@@ -69,17 +69,26 @@ export function formatRateBytes(bytesPerSec: number | null | undefined): string 
   return `${Math.round(bytesPerSec)} B/s`;
 }
 
+function formatDurationUnit(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '--';
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return '--';
-  const diffSecs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSecs < 60) return `${diffSecs}s ago`;
-  const diffMins = Math.floor(diffSecs / 60);
-  if (diffMins < 60) return `${diffMins}m ago`;
-  const diffHours = Math.floor(diffMins / 60);
-  if (diffHours < 24) return `${diffHours}h ago`;
-  return `${Math.floor(diffHours / 24)}d ago`;
+  const now = Date.now();
+  if (ms > now) {
+    const futureSecs = Math.max(1, Math.ceil((ms - now) / 1000));
+    return `in ${formatDurationUnit(futureSecs)}`;
+  }
+  const pastSecs = Math.max(0, Math.floor((now - ms) / 1000));
+  return `${formatDurationUnit(pastSecs)} ago`;
 }
 
 export function formatTimeHms(iso: string | null | undefined): string {

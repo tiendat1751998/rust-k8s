@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import {
   deleteBackupPolicy,
   listBackupPolicies,
@@ -30,6 +30,7 @@ import { formatBytes, isAbortError } from '@/utils/format';
 type BackupsTab = 'snapshots' | 'policies' | 'storage';
 
 const route = useRoute();
+const router = useRouter();
 const auth = useAuthStore();
 
 const activeTab = ref<BackupsTab>(
@@ -235,6 +236,12 @@ function openCreatePolicy(): void {
   policyDrawerOpen.value = true;
 }
 
+function openPoliciesFromEmptyState(): void {
+  activeTab.value = 'policies';
+  openCreatePolicy();
+  void router.replace({ query: { ...route.query, tab: 'policies' } });
+}
+
 function openEditPolicy(pol: BackupPolicyDto): void {
   editingPolicy.value = pol;
   policyDrawerOpen.value = true;
@@ -303,7 +310,7 @@ onUnmounted(() => {
       @update:status-filter="statusFilter = $event"
       @verify="handleVerify"
       @restore="restoreTarget = $event"
-      @open-policies="activeTab = 'policies'; openCreatePolicy()"
+      @open-policies="openPoliciesFromEmptyState"
       @retry="loadAll"
       @load-more="loadMoreRuns"
     />

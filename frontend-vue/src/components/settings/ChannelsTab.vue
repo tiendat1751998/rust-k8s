@@ -50,11 +50,13 @@ async function saveChannels(): Promise<void> {
   errorMessage.value = null;
   noticeMessage.value = null;
   try {
+    const nextWebhookUrl = webhookUrl.value.trim();
+    const nextTelegramChatId = telegramChatId.value.trim();
     const res = await updateWorkspaceSettings({
-      webhook_url: webhookUrl.value.trim() || null,
-      webhook_secret: webhookSecret.value.trim() || null,
-      telegram_chat_id: telegramChatId.value.trim() || null,
-      telegram_bot_token: telegramBotToken.value.trim() || null,
+      webhook_url: nextWebhookUrl || null,
+      webhook_secret: nextWebhookUrl ? (webhookSecret.value.trim() || null) : '',
+      telegram_chat_id: nextTelegramChatId || null,
+      telegram_bot_token: nextTelegramChatId ? (telegramBotToken.value.trim() || null) : '',
     });
     emit('updated', res.data);
     noticeMessage.value = 'Notification channel settings saved (masked secrets preserved when unchanged).';

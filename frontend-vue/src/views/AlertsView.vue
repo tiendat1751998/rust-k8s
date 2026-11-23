@@ -184,6 +184,7 @@ async function handleAck(inc: IncidentDto): Promise<void> {
     const res = await ackIncident(inc.id);
     incidents.value = incidents.value.map((i) => (i.id === inc.id ? res.data : i));
     if (inspectIncident.value?.id === inc.id) inspectIncident.value = res.data;
+    app.alertCount = incidents.value.filter((i) => i.status === 'open').length;
     actionNotice.value = `Acknowledged "${inc.title}".`;
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Failed to acknowledge incident.';

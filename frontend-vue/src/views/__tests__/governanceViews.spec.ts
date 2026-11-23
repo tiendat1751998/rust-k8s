@@ -5,6 +5,7 @@ import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
 import { DEFAULT_WORKSPACE_ID } from '@/api/client';
 import type { IncidentDto } from '@/api/alerts';
+import { formatRelativeTime } from '@/utils/format';
 import { useAuthStore } from '@/stores/authStore';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
@@ -262,23 +263,35 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     expect(captured.runFetchCount).toBe(fetchesAfterUnmount);
   });
 
-  it('AutomationView enforces closed AgentCommand <select> with zero shell <textarea> and reads audit_events execution history', async () => {
+  it('AutomationView enforces closed AgentCommand <select> with zero shell <textarea>, renders future next_run_at, and avoids duplicate admin Trigger Now history rows', async () => {
+    expect(formatRelativeTime(new Date(Date.now() + 30_000).toISOString())).toMatch(/^in \d+s$/);
+    expect(formatRelativeTime(new Date(Date.now() + 90 * 86_400_000).toISOString())).toBe('in 90d');
+
     useAuthStore().setSession('jwt-adm', makeUser('admin'));
     const router = createAppRouter(createMemoryHistory());
     await router.push('/automation?tab=playbooks');
     await router.isReady();
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const nowIso = new Date().toISOString();
+    const nextRunIso = new Date(Date.now() + 3_600_000).toISOString();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/v1/automation/playbooks/pb-1/trigger') && method === 'POST') {
+        return jsonRes({
+          data: { execution_id: 'aud-1', playbook_id: 'pb-1', playbook_name: 'Restart Nginx', command_kind: 'restart_container', status: 'succeeded', trigger_source: 'manual', duration_ms: 42, output: 'container restarted cleanly', detail: 'ok' },
+          meta: { request_id: 'r-trig' },
+        });
+      }
       if (url.includes('/api/v1/automation/playbooks')) {
         return jsonRes({
-          data: [{ id: 'pb-1', workspace_id: DEFAULT_WORKSPACE_ID, name: 'Restart Nginx', trigger_kind: 'incident', trigger_filter: { cooldown_secs: 300, severity: 'critical' }, compiled_command: { kind: 'restart_container', node_id: 'node-1', container_id: 'nginx-web' }, pre_approved: true, enabled: true, next_run_at: null, locked_until: null, last_triggered_at: '2026-11-23T14:00:00Z', created_at: '2026-11-23T00:00:00Z' }],
+          data: [{ id: 'pb-1', workspace_id: DEFAULT_WORKSPACE_ID, name: 'Restart Nginx', trigger_kind: 'cron', trigger_filter: { cooldown_secs: 300, cron_expr: '0 * * * *' }, compiled_command: { kind: 'restart_container', node_id: 'node-1', container_id: 'nginx-web' }, pre_approved: true, enabled: true, next_run_at: nextRunIso, locked_until: null, last_triggered_at: nowIso, created_at: '2026-11-23T00:00:00Z' }],
           meta: { request_id: 'r-pb', has_more: false },
         });
       }
       if (url.includes('/api/v1/audit')) {
         return jsonRes({
-          data: [{ id: 'aud-1', workspace_id: DEFAULT_WORKSPACE_ID, actor_user_id: 'u-admin', actor_email: 'admin@local', actor_display_name: 'Admin', request_id: 'req-1', step_up: false, action: 'automation.playbook.executed', target_type: 'automation_playbook', target_id: 'pb-1', metadata: { playbook_name: 'Restart Nginx', trigger_source: 'manual', command_kind: 'restart_container', node_id: 'node-1', duration_ms: 42, status: 'succeeded', output: 'container restarted cleanly', compiled_command: { kind: 'restart_container', node_id: 'node-1', container_id: 'nginx-web' } }, ip_addr: '127.0.0.1', occurred_at: '2026-11-23T14:00:00Z' }],
+          data: [{ id: 'aud-1', workspace_id: DEFAULT_WORKSPACE_ID, actor_user_id: 'u-admin', actor_email: 'admin@local', actor_display_name: 'Admin', request_id: 'req-1', step_up: false, action: 'automation.playbook.executed', target_type: 'automation_playbook', target_id: 'pb-1', metadata: { playbook_name: 'Restart Nginx', trigger_source: 'manual', command_kind: 'restart_container', node_id: 'node-1', duration_ms: 42, status: 'succeeded', output: 'container restarted cleanly', compiled_command: { kind: 'restart_container', node_id: 'node-1', container_id: 'nginx-web' } }, ip_addr: '127.0.0.1', occurred_at: nowIso }],
           meta: { request_id: 'r-aud', has_more: false },
         });
       }
@@ -288,6 +301,7 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
 
     const wrapper = mount(AutomationView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
+    expect(wrapper.text()).toContain('in 1h');
 
     await wrapper.find('[data-testid="new-playbook-btn"]').trigger('click');
     await nextTick();
@@ -303,9 +317,16 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
     await nextTick();
 
+    const trigBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Trigger Now');
+    await trigBtn?.trigger('click');
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
+    await nextTick();
+
     await wrapper.findAll('[role="tab"]')[1].trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.query.tab).toBe('history');
+    expect(wrapper.findAll('table.operational-table tbody tr')).toHaveLength(1);
     expect(wrapper.text()).toContain('Restart Nginx');
     expect(wrapper.text()).toContain('42 ms');
 

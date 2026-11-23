@@ -100,12 +100,12 @@ function populateFromRule(rule: AlertRuleDto | null): void {
 
   const wh = rule.notify_channels.find((c) => c === 'webhook' || (typeof c === 'object' && c.kind === 'webhook'));
   webhookEnabled.value = Boolean(wh);
-  webhookUrl.value = typeof wh === 'object' ? wh.url : '';
+  webhookUrl.value = typeof wh === 'object' ? (wh.url ?? '') : '';
   webhookSecret.value = typeof wh === 'object' ? (wh.secret ?? '') : '';
 
   const tg = rule.notify_channels.find((c) => c === 'telegram' || (typeof c === 'object' && c.kind === 'telegram'));
   telegramEnabled.value = Boolean(tg);
-  telegramChat.value = typeof tg === 'object' ? tg.chat_id : '';
+  telegramChat.value = typeof tg === 'object' ? (tg.chat_id ?? '') : '';
   telegramToken.value = typeof tg === 'object' ? (tg.bot_token ?? '') : '';
 }
 
@@ -179,6 +179,12 @@ async function submitRule(): Promise<void> {
   const silencedIso = silencedUntilLocal.value.trim()
     ? new Date(silencedUntilLocal.value.trim()).toISOString()
     : null;
+  const nextScope = { ...(props.rule?.target_scope ?? {}) };
+  if (targetNodeId.value) {
+    nextScope.node_id = targetNodeId.value;
+  } else {
+    delete nextScope.node_id;
+  }
   const payload = {
     name: name.value.trim(),
     metric_name: metricName.value,
@@ -186,7 +192,7 @@ async function submitRule(): Promise<void> {
     threshold: Number(thresholdRaw.value),
     window_secs: Number(windowRaw.value),
     severity: severity.value,
-    target_scope: targetNodeId.value ? { node_id: targetNodeId.value } : {},
+    target_scope: nextScope,
     notify_channels: buildChannels(),
     silenced_until: silencedIso,
     enabled: enabled.value,

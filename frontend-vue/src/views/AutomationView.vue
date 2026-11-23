@@ -190,7 +190,9 @@ async function handleTrigger(pb: PlaybookDto): Promise<void> {
       error: null,
       detail: ex.detail,
     };
-    sessionRuns.value = [entry, ...sessionRuns.value].slice(0, 20);
+    if (!auth.isAdmin) {
+      sessionRuns.value = [entry, ...sessionRuns.value].slice(0, 20);
+    }
     outputEntry.value = entry;
     actionNotice.value = `Executed "${pb.name}" (${ex.duration_ms} ms).`;
     await loadAll();

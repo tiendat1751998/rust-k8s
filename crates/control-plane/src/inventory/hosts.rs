@@ -1,0 +1,326 @@
+//! Connected agent telemetry & workspace-scoped host inventory CRUD handlers (`/api/v1/agents`, `/api/v1/hosts*`).
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use chrono::{DateTime, Utc};
+use common::{ClusterId, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
+use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, QueryBuilder, Row};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::profile::ClientIp;
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::error::AppError;
+use crate::http::middleware::RequestId;
+use crate::http::{ok_json, paginated_json};
+use crate::inventory::{NodeStatus, RuntimeKind};
+
+#[derive(Debug, Deserialize)]
+pub struct ListHostsQuery {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u16>,
+    #[serde(default)]
+    pub status: Option<NodeStatus>,
+    #[serde(default)]
+    pub runtime_kind: Option<RuntimeKind>,
+    #[serde(default)]
+    pub cluster_id: Option<ClusterId>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// Host summary / detail DTO merging persisted PostgreSQL state with live `TunnelHub` telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostSummaryDto {
+    pub id: NodeId,
+    pub workspace_id: WorkspaceId,
+    pub cluster_id: Option<ClusterId>,
+    pub hostname: String,
+    pub runtime_kind: RuntimeKind,
+    pub status: NodeStatus,
+    pub agent_version: Option<String>,
+    pub os_arch: Option<String>,
+    pub host_shell_enabled: bool,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub checked_at: Option<DateTime<Utc>>,
+    pub metadata: serde_json::Value,
+    pub tunnel_connected: bool,
+    pub tunnel_rtt_ms: Option<u32>,
+    pub dropped_logs_total: Option<u64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Escapes SQL `ILIKE` special wildcard characters (`\`, `%`, `_`) safely.
+pub fn escape_ilike_pattern(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    out.push('%');
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+/// `GET /api/v1/agents` (`viewer+`) — Lists live connected agent sessions in the active workspace.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn list_connected_agents(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let agents = state
+        .tunnel_hub
+        .connected_agents_for_workspace(ws.workspace_id);
+    Ok(ok_json(&req_id, agents))
+}
+
+/// `GET /api/v1/hosts` (`viewer+`) — Cursor-paginated (`limit <= 100`) workspace host list merged with live RTT.
+#[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn list_hosts(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Query(query): Query<ListHostsQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let limit = clamp_limit(query.limit)?;
+
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => {
+            let decoded = PageCursor::decode(raw)?;
+            let sort_key = decoded.sort_key.ok_or_else(|| {
+                DomainError::InvalidCursor("cursor missing hostname sort_key".to_owned())
+            })?;
+            Some((sort_key, decoded.id))
+        }
+        None => None,
+    };
+
+    let search_pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_ilike_pattern);
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
+                agent_version, os_arch, host_shell_enabled, last_heartbeat_at, \
+                checked_at, metadata, created_at, updated_at \
+         FROM nodes WHERE workspace_id = ",
+    );
+    qb.push_bind(ws.workspace_id.as_uuid());
+
+    if let Some(status) = query.status {
+        qb.push(" AND status = ");
+        qb.push_bind(status.as_str());
+    }
+    if let Some(kind) = query.runtime_kind {
+        qb.push(" AND runtime_kind = ");
+        qb.push_bind(kind.as_str());
+    }
+    if let Some(cid) = query.cluster_id {
+        qb.push(" AND cluster_id = ");
+        qb.push_bind(cid.as_uuid());
+    }
+    if let Some(ref pat) = search_pattern {
+        qb.push(" AND hostname ILIKE ");
+        qb.push_bind(pat.as_str());
+        qb.push(" ESCAPE '\\'");
+    }
+    if let Some((ref cur_host, cur_id)) = cursor {
+        qb.push(" AND (hostname > ");
+        qb.push_bind(cur_host.as_str());
+        qb.push(" OR (hostname = ");
+        qb.push_bind(cur_host.as_str());
+        qb.push(" AND id > ");
+        qb.push_bind(cur_id);
+        qb.push("))");
+    }
+
+    let fetch_limit = i64::from(limit) + 1;
+    qb.push(" ORDER BY hostname ASC, id ASC LIMIT ");
+    qb.push_bind(fetch_limit);
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let rows = qb.build().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+
+    let has_more = rows.len() > usize::from(limit);
+    let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
+    for row in rows.into_iter().take(usize::from(limit)) {
+        items.push(map_host_row(&row, &state, ws.workspace_id)?);
+    }
+
+    let next_cursor = if has_more {
+        items
+            .last()
+            .map(|last| {
+                PageCursor {
+                    ts: None,
+                    sort_key: Some(last.hostname.clone()),
+                    id: last.id.as_uuid(),
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    Ok(paginated_json(&req_id, items, next_cursor, has_more, limit))
+}
+
+/// `GET /api/v1/hosts/{id}` (`viewer+`) — Returns host hardware specs, status, and live tunnel telemetry.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, host_id = %raw_id))]
+pub async fn get_host(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(raw_id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let node_id: NodeId = raw_id.parse()?;
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let row = sqlx::query(
+        "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
+                agent_version, os_arch, host_shell_enabled, last_heartbeat_at, \
+                checked_at, metadata, created_at, updated_at \
+         FROM nodes WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(node_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        return Err(AppError::new(ErrorCode::NotFound, "host not found"));
+    };
+    let host = map_host_row(&row, &state, ws.workspace_id)?;
+    Ok(ok_json(&req_id, host))
+}
+
+/// `DELETE /api/v1/hosts/{id}` (`admin` + `30s` `StepUpVerified`) — Closes tunnel, deletes node, writes audit row.
+#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, host_id = %raw_id))]
+pub async fn delete_host(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+    let node_id: NodeId = raw_id.parse()?;
+    let _step_up = StepUpVerified::consume_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+    )?;
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let deleted_hostname: Option<String> = sqlx::query_scalar(
+        "DELETE FROM nodes WHERE id = $1 AND workspace_id = $2 RETURNING hostname",
+    )
+    .bind(node_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(hostname) = deleted_hostname else {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "host not found"));
+    };
+
+    record_audit_event(
+        &mut tx,
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: true,
+            action: "host.deleted",
+            target_type: "node",
+            target_id: &node_id.to_string(),
+            metadata: serde_json::json!({ "hostname": hostname }),
+            ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    state.tunnel_hub.disconnect_node(node_id).await;
+
+    Ok(ok_json(
+        &req_id,
+        serde_json::json!({ "id": node_id, "deleted": true }),
+    ))
+}
+
+fn map_host_row(
+    row: &sqlx::postgres::PgRow,
+    state: &AppState,
+    workspace_id: WorkspaceId,
+) -> Result<HostSummaryDto, AppError> {
+    let node_id = NodeId::from_uuid(row.try_get("id")?);
+    let cluster_id = row
+        .try_get::<Option<Uuid>, _>("cluster_id")?
+        .map(ClusterId::from_uuid);
+    let runtime_kind = row.try_get::<String, _>("runtime_kind")?.parse()?;
+    let status = row.try_get::<String, _>("status")?.parse()?;
+    let metadata: sqlx::types::Json<serde_json::Value> = row.try_get("metadata")?;
+
+    let live = state.tunnel_hub.session_telemetry(workspace_id, node_id);
+    Ok(HostSummaryDto {
+        id: node_id,
+        workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
+        cluster_id,
+        hostname: row.try_get("hostname")?,
+        runtime_kind,
+        status,
+        agent_version: row.try_get("agent_version")?,
+        os_arch: row.try_get("os_arch")?,
+        host_shell_enabled: row.try_get("host_shell_enabled")?,
+        last_heartbeat_at: row.try_get("last_heartbeat_at")?,
+        checked_at: row.try_get("checked_at")?,
+        metadata: metadata.0,
+        tunnel_connected: live.is_some_and(|l| l.connected),
+        tunnel_rtt_ms: live.and_then(|l| l.rtt_ms),
+        dropped_logs_total: live.map(|l| l.dropped_logs_total),
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ilike_escapes_sql_wildcards_and_backslashes() {
+        assert_eq!(escape_ilike_pattern("node-01"), "%node-01%");
+        assert_eq!(escape_ilike_pattern("  100%_a\\b "), "%100\\%\\_a\\\\b%");
+    }
+}

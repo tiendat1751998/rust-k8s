@@ -1,0 +1,376 @@
+//! RLS-compatible agent enrollment token issuance (`POST /api/v1/agents/tokens`) and constant-time verification.
+
+use core::fmt;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use chrono::{DateTime, Utc};
+use common::{ClusterId, ErrorCode, NodeId, WorkspaceId};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use subtle::ConstantTimeEq;
+
+use crate::AppState;
+use crate::auth::profile::ClientIp;
+use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::error::AppError;
+use crate::http::middleware::RequestId;
+use crate::http::ok_json;
+use crate::inventory::RuntimeKind;
+use crate::inventory::node_state::InMemoryNodeStore;
+
+const AGENT_TOKEN_PREFIX: &str = "k8sa_";
+const AGENT_TOKEN_SECRET_BYTES: usize = 32;
+const AGENT_TOKEN_HEX_LEN: usize = AGENT_TOKEN_SECRET_BYTES * 2;
+const MAX_HOSTNAME_LEN: usize = 253;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueAgentTokenRequest {
+    pub hostname: String,
+    pub runtime_kind: RuntimeKind,
+    #[serde(default)]
+    pub cluster_id: Option<ClusterId>,
+}
+
+/// Single-use enrollment token payload returned once by `POST /api/v1/agents/tokens` (redacted in `Debug`).
+#[derive(Serialize)]
+pub struct IssuedAgentTokenResponse {
+    pub node_id: NodeId,
+    pub workspace_id: WorkspaceId,
+    pub hostname: String,
+    pub runtime_kind: RuntimeKind,
+    pub cluster_id: Option<ClusterId>,
+    pub token: String,
+    pub enroll_snippet: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for IssuedAgentTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedAgentTokenResponse")
+            .field("node_id", &self.node_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("hostname", &self.hostname)
+            .field("runtime_kind", &self.runtime_kind)
+            .field("cluster_id", &self.cluster_id)
+            .field("token", &"[REDACTED]")
+            .field("enroll_snippet", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// Authenticated edge node identity resolved from an enrollment bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedNode {
+    pub node_id: NodeId,
+    pub workspace_id: WorkspaceId,
+    pub hostname: String,
+    pub runtime_kind: RuntimeKind,
+}
+
+/// Generates an RLS-routable CSPRNG token `k8sa_<workspace_uuid>_<64_lower_hex_bytes>`.
+pub fn generate_agent_token(workspace_id: WorkspaceId) -> String {
+    let mut secret_bytes = [0u8; AGENT_TOKEN_SECRET_BYTES];
+    OsRng.fill_bytes(&mut secret_bytes);
+    format!(
+        "{AGENT_TOKEN_PREFIX}{}_{}",
+        workspace_id.as_uuid(),
+        hex::encode(secret_bytes)
+    )
+}
+
+/// Parses `k8sa_<workspace_uuid>_<64_lower_hex_bytes>` and computes its 32-byte `SHA-256` digest.
+pub fn parse_agent_token(raw: &str) -> Option<(WorkspaceId, [u8; 32])> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(AGENT_TOKEN_PREFIX)?;
+    let (ws_str, hex_secret) = rest.split_once('_')?;
+    if ws_str.len() != 36 || hex_secret.len() != AGENT_TOKEN_HEX_LEN {
+        return None;
+    }
+    if !hex_secret
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let workspace_id = ws_str.parse::<WorkspaceId>().ok()?;
+    let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+    Some((workspace_id, digest))
+}
+
+/// Verifies a 32-byte `SHA-256` token digest against a stored hex digest in constant time.
+pub fn verify_token_digest_ct(expected_digest: &[u8; 32], stored_hex: &str) -> bool {
+    let mut stored_bytes = [0u8; 32];
+    if hex::decode_to_slice(stored_hex.trim(), &mut stored_bytes).is_err() {
+        let _dummy = expected_digest.ct_eq(&[0u8; 32]);
+        return false;
+    }
+    bool::from(expected_digest.ct_eq(&stored_bytes))
+}
+
+/// Validates and normalizes an edge host name (`1..=253`, safe ASCII `[A-Za-z0-9._-]`).
+pub fn validate_hostname(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_HOSTNAME_LEN {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "hostname must be between 1 and 253 characters",
+        ));
+    }
+    let safe_chars = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !safe_chars
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with('-')
+        || trimmed.contains("..")
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "hostname contains invalid characters or path segments",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// `POST /api/v1/agents/tokens` (`admin`) — Mints a single-use enrollment token (`SHA-256` persisted).
+#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, hostname = %payload.hostname))]
+pub async fn issue_agent_token(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Json(payload): Json<IssueAgentTokenRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+    let hostname = validate_hostname(&payload.hostname)?;
+
+    let raw_token = generate_agent_token(ws.workspace_id);
+    let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+    let token_hash_hex = hex::encode(digest);
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+
+    if let Some(cid) = payload.cluster_id {
+        let cluster_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = $1 AND workspace_id = $2)",
+        )
+        .bind(cid.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !cluster_exists {
+            tx.rollback().await?;
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "cluster not found in workspace",
+            ));
+        }
+    }
+
+    let row = sqlx::query(
+        "INSERT INTO nodes \
+         (workspace_id, cluster_id, hostname, runtime_kind, agent_token_hash, status, host_shell_enabled) \
+         VALUES ($1, $2, $3, $4, $5, 'offline', false) \
+         ON CONFLICT (workspace_id, hostname) DO UPDATE SET \
+           runtime_kind = EXCLUDED.runtime_kind, \
+           cluster_id = EXCLUDED.cluster_id, \
+           agent_token_hash = EXCLUDED.agent_token_hash, \
+           status = 'offline', \
+           host_shell_enabled = false, \
+           updated_at = now() \
+         RETURNING id, created_at",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .bind(payload.cluster_id.map(|c| c.as_uuid()))
+    .bind(&hostname)
+    .bind(payload.runtime_kind.as_str())
+    .bind(&token_hash_hex)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let node_id = NodeId::from_uuid(row.try_get("id")?);
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+
+    record_audit_event(
+        &mut tx,
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action: "agent.token.issued",
+            target_type: "node",
+            target_id: &node_id.to_string(),
+            metadata: serde_json::json!({
+                "hostname": hostname,
+                "runtime_kind": payload.runtime_kind.as_str(),
+                "cluster_id": payload.cluster_id,
+            }),
+            ip_addr,
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+    state.tunnel_hub.disconnect_node(node_id).await;
+
+    let enroll_snippet = format!(
+        "CONTROL_PLANE_URL=wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel \\\n\
+         AGENT_AUTH_TOKEN={raw_token} \\\n\
+         AGENT_HEALTH_BIND=127.0.0.1:9100 \\\n\
+         AGENT_ENABLE_HOST_SHELL=false \\\n\
+         ./deploy-agent.sh <user>@{hostname}"
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        ok_json(
+            &req_id,
+            IssuedAgentTokenResponse {
+                node_id,
+                workspace_id: ws.workspace_id,
+                hostname,
+                runtime_kind: payload.runtime_kind,
+                cluster_id: payload.cluster_id,
+                token: raw_token,
+                enroll_snippet,
+                created_at,
+            },
+        ),
+    ))
+}
+
+/// Authenticates an edge agent bearer token under workspace RLS using `subtle::ConstantTimeEq`.
+#[tracing::instrument(skip(pool, in_memory, bearer_token))]
+pub async fn authenticate_agent_token(
+    pool: &PgPool,
+    in_memory: Option<&InMemoryNodeStore>,
+    bearer_token: &str,
+) -> Result<AuthenticatedNode, AppError> {
+    let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
+        let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid agent authentication token",
+        ));
+    };
+    let digest_hex = hex::encode(expected_digest);
+
+    if let Some(store) = in_memory {
+        let Some(rec) = store.find_by_hash(workspace_id, &digest_hex) else {
+            let _dummy = expected_digest.ct_eq(&[0u8; 32]);
+            return Err(AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid agent authentication token",
+            ));
+        };
+        if !verify_token_digest_ct(&expected_digest, &rec.agent_token_hash) {
+            return Err(AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid agent authentication token",
+            ));
+        }
+        return Ok(AuthenticatedNode {
+            node_id: rec.id,
+            workspace_id: rec.workspace_id,
+            hostname: rec.hostname,
+            runtime_kind: rec.runtime_kind,
+        });
+    }
+
+    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    let row = sqlx::query(
+        "SELECT id, workspace_id, hostname, runtime_kind, agent_token_hash \
+         FROM nodes \
+         WHERE workspace_id = $1 AND agent_token_hash = $2",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(&digest_hex)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        let _dummy = expected_digest.ct_eq(&[0u8; 32]);
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid agent authentication token",
+        ));
+    };
+
+    let stored_hash: String = row.try_get("agent_token_hash")?;
+    if !verify_token_digest_ct(&expected_digest, &stored_hash) {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid agent authentication token",
+        ));
+    }
+
+    let raw_kind: String = row.try_get("runtime_kind")?;
+    let runtime_kind = raw_kind.parse::<RuntimeKind>()?;
+    Ok(AuthenticatedNode {
+        node_id: NodeId::from_uuid(row.try_get("id")?),
+        workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
+        hostname: row.try_get("hostname")?,
+        runtime_kind,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_format_parses_and_verifies_constant_time() {
+        let ws = WorkspaceId::default_workspace();
+        let tok = generate_agent_token(ws);
+        assert!(tok.starts_with("k8sa_00000000-0000-0000-0000-000000000001_"));
+        assert_eq!(tok.len(), 5 + 36 + 1 + 64);
+
+        let (parsed_ws, digest) = parse_agent_token(&tok).unwrap();
+        assert_eq!(parsed_ws, ws);
+
+        let stored_hex = hex::encode(digest);
+        assert!(verify_token_digest_ct(&digest, &stored_hex));
+        let mut tampered = digest;
+        tampered[0] ^= 0x01;
+        assert!(!verify_token_digest_ct(&tampered, &stored_hex));
+        assert!(!verify_token_digest_ct(&digest, "not-valid-hex"));
+
+        assert!(parse_agent_token("invalid_token").is_none());
+        assert!(parse_agent_token("k8sa_not-a-uuid_0123").is_none());
+        assert!(parse_agent_token(&format!("k8sa_{}_UPPER", ws.as_uuid())).is_none());
+    }
+
+    #[test]
+    fn hostname_validation_rejects_empty_traversal_and_unsafe_chars() {
+        assert_eq!(
+            validate_hostname(" edge-node-01.lan ").unwrap(),
+            "edge-node-01.lan"
+        );
+        for bad in [
+            "",
+            "   ",
+            "../evil",
+            "-leading",
+            "trailing-",
+            "has space",
+            "a;rm",
+        ] {
+            assert!(validate_hostname(bad).is_err(), "expected error for {bad}");
+        }
+    }
+}

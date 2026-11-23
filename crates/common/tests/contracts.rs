@@ -133,6 +133,46 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         ..decoded_frame
     };
     assert!(wrong_kind.decode_rpc_request().is_err());
+
+    let hb = common::TunnelHeartbeat {
+        agent_version: "0.1.0".into(),
+        os_arch: "x86_64".into(),
+        host_shell_enabled: false,
+        dropped_logs_total: 42,
+        sent_at_ms: Some(1_732_350_000_000),
+        docker_available: Some(true),
+        swarm_active: Some(false),
+    };
+    let hb_wire = TunnelFrame::encode_heartbeat(&hb)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded_hb_frame = TunnelFrame::decode(&hb_wire).unwrap();
+    assert_eq!(decoded_hb_frame.kind, FrameKind::Heartbeat);
+    assert_eq!(decoded_hb_frame.decode_heartbeat().unwrap(), Some(hb));
+
+    let empty_hb = TunnelFrame {
+        version: TUNNEL_PROTOCOL_VERSION,
+        stream_id: 0,
+        kind: FrameKind::Heartbeat,
+        payload: Vec::new(),
+    };
+    assert_eq!(empty_hb.decode_heartbeat().unwrap(), None);
+
+    let rpc_resp = RpcResponse {
+        id: req.id,
+        resp: AgentResponse::CommandOk {
+            message: Some("ok".into()),
+            detail: None,
+        },
+    };
+    let resp_wire = TunnelFrame::encode_rpc_response(&rpc_resp)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded_resp_frame = TunnelFrame::decode(&resp_wire).unwrap();
+    assert_eq!(decoded_resp_frame.kind, FrameKind::RpcResponse);
+    assert_eq!(decoded_resp_frame.decode_rpc_response().unwrap(), rpc_resp);
 }
 
 #[test]

@@ -20,5 +20,6 @@ pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, FrameKind,
     HostDiskInfo, HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel,
     MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample, RpcRequest, RpcResponse,
-    SecretRefName, SystemdAction, TUNNEL_PROTOCOL_VERSION, TunnelFrame, ValidatedUnitName,
+    SecretRefName, SystemdAction, TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat,
+    ValidatedUnitName,
 };

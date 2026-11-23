@@ -1,0 +1,467 @@
+//! Persistent outbound WebSocket/WSS Keep-Alive client, backoff, and multiplexed RPC dispatcher.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use common::{
+    AgentResponse, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, RpcResponse,
+    TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat,
+};
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng as _;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::Bytes;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::Error as WsError;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::AgentConfig;
+pub use crate::dispatcher::{
+    AgentDispatcher, CommandHandler, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, TunnelClientConfig, TunnelConnectError,
+    next_backoff_duration,
+};
+use crate::health::AgentTelemetryState;
+
+pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
+const MAX_CONCURRENT_RPCS: usize = 64;
+
+enum OutboundWsItem {
+    Frame(TunnelFrame),
+    Ping(Bytes),
+    Pong(Bytes),
+    Close,
+}
+
+fn sample_backoff(attempt: u32) -> Duration {
+    let jitter: f64 = rand::thread_rng().gen_range(0.0..=1.0);
+    next_backoff_duration(attempt, jitter)
+}
+
+fn build_heartbeat_frame(
+    config: &AgentConfig,
+    telemetry: &AgentTelemetryState,
+) -> Option<TunnelFrame> {
+    let hb = TunnelHeartbeat {
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        os_arch: std::env::consts::ARCH.to_owned(),
+        host_shell_enabled: config.enable_host_shell,
+        dropped_logs_total: telemetry.dropped_logs_total(),
+        sent_at_ms: Some(Utc::now().timestamp_millis()),
+        docker_available: Some(false),
+        swarm_active: Some(false),
+    };
+    match TunnelFrame::encode_heartbeat(&hb) {
+        Ok(frame) => Some(frame),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to encode TunnelHeartbeat frame");
+            None
+        }
+    }
+}
+
+/// Runs the persistent outbound WebSocket tunnel loop with jittered `1s -> 30s` backoff until cancelled.
+pub async fn run_tunnel_client<H>(
+    config: Arc<AgentConfig>,
+    telemetry: Arc<AgentTelemetryState>,
+    handler: Arc<H>,
+    client_cfg: TunnelClientConfig,
+    shutdown: CancellationToken,
+) where
+    H: CommandHandler + 'static,
+{
+    let mut attempt: u32 = 0;
+
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+
+        let connected_start = Instant::now();
+        match connect_once(
+            &config,
+            telemetry.clone(),
+            handler.clone(),
+            client_cfg,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(SessionEndReason::Shutdown) => break,
+            Ok(reason) => {
+                tracing::info!(
+                    ?reason,
+                    "outbound tunnel session ended; scheduling reconnect"
+                );
+                if connected_start.elapsed() >= client_cfg.heartbeat_interval {
+                    attempt = 0;
+                }
+            }
+            Err(TunnelConnectError::HttpRejected { status, ref body }) => {
+                tracing::warn!(status, body = %body, "control-plane rejected tunnel handshake");
+            }
+            Err(TunnelConnectError::Transport(ref msg)) => {
+                tracing::warn!(error = %msg, attempt, "outbound tunnel connection error");
+            }
+        }
+
+        if shutdown.is_cancelled() {
+            break;
+        }
+
+        telemetry.inc_reconnects();
+        let delay = sample_backoff(attempt);
+        attempt = attempt.saturating_add(1);
+
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+/// Establishes a single authenticated outbound WebSocket session and runs it until close or error.
+#[tracing::instrument(skip(config, telemetry, handler), fields(url = %config.control_plane_url))]
+pub async fn connect_once<H>(
+    config: &AgentConfig,
+    telemetry: Arc<AgentTelemetryState>,
+    handler: Arc<H>,
+    client_cfg: TunnelClientConfig,
+    shutdown: CancellationToken,
+) -> Result<SessionEndReason, TunnelConnectError>
+where
+    H: CommandHandler + 'static,
+{
+    let mut request = config
+        .control_plane_url
+        .as_str()
+        .into_client_request()
+        .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
+    let auth_header = HeaderValue::from_str(&format!("Bearer {}", config.auth_token()))
+        .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
+    request.headers_mut().insert(AUTHORIZATION, auth_header);
+
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_TUNNEL_FRAME_BYTES))
+        .max_frame_size(Some(MAX_TUNNEL_FRAME_BYTES));
+
+    let connect_res = tokio::time::timeout(
+        client_cfg.connect_timeout,
+        connect_async_with_config(request, Some(ws_cfg), true),
+    )
+    .await
+    .map_err(|_| TunnelConnectError::Transport("WebSocket connect timed out".to_owned()))?;
+
+    let (ws_stream, _resp) = match connect_res {
+        Ok(ok) => ok,
+        Err(WsError::Http(resp)) => {
+            let status = resp.status().as_u16();
+            let body = resp
+                .body()
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            return Err(TunnelConnectError::HttpRejected { status, body });
+        }
+        Err(err) => return Err(TunnelConnectError::Transport(err.to_string())),
+    };
+
+    telemetry.set_tunnel_connected(true);
+    tracing::info!("outbound agent tunnel connected");
+
+    let result =
+        run_active_session(ws_stream, config, &telemetry, handler, client_cfg, shutdown).await;
+    telemetry.set_tunnel_connected(false);
+    result
+}
+
+async fn run_active_session<S, H>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
+    config: &AgentConfig,
+    telemetry: &AgentTelemetryState,
+    handler: Arc<H>,
+    client_cfg: TunnelClientConfig,
+    shutdown: CancellationToken,
+) -> Result<SessionEndReason, TunnelConnectError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    H: CommandHandler + 'static,
+{
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<OutboundWsItem>(OUTBOUND_CHANNEL_CAPACITY);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<TunnelFrame>(OUTBOUND_CHANNEL_CAPACITY);
+
+    if let Some(hello) = build_heartbeat_frame(config, telemetry)
+        && let Err(err) = out_tx.send(OutboundWsItem::Frame(hello)).await
+    {
+        return Err(TunnelConnectError::Transport(format!(
+            "enqueue initial heartbeat failed: {err}"
+        )));
+    }
+
+    let writer_cancel = CancellationToken::new();
+    let bridge_cancel = writer_cancel.child_token();
+
+    let writer_task_cancel = writer_cancel.clone();
+    let mut writer_handle = tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                () = writer_task_cancel.cancelled() => break,
+                maybe_item = out_rx.recv() => match maybe_item {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
+            let ws_msg = match item {
+                OutboundWsItem::Frame(frame) => match frame.encode() {
+                    Ok(bytes) => Message::Binary(Bytes::from(bytes)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "dropping invalid/oversize outbound TunnelFrame");
+                        continue;
+                    }
+                },
+                OutboundWsItem::Ping(data) => Message::Ping(data),
+                OutboundWsItem::Pong(data) => Message::Pong(data),
+                OutboundWsItem::Close => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(1),
+                        ws_write.send(Message::Close(None)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "closing outbound tunnel writer");
+                        }
+                        Err(_) => {
+                            tracing::debug!("outbound tunnel close frame send timed out");
+                        }
+                    }
+                    break;
+                }
+            };
+            tokio::select! {
+                () = writer_task_cancel.cancelled() => break,
+                send_res = ws_write.send(ws_msg) => {
+                    if let Err(err) = send_res {
+                        tracing::debug!(error = %err, "outbound tunnel writer error");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let bridge_tx = out_tx.clone();
+    let bridge_task_cancel = bridge_cancel.clone();
+    let bridge_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = bridge_task_cancel.cancelled() => break,
+                maybe_frame = frame_rx.recv() => match maybe_frame {
+                    Some(frame) => {
+                        if bridge_tx.send(OutboundWsItem::Frame(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    });
+
+    let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS));
+    let active_streams: Arc<Mutex<HashMap<u64, mpsc::Sender<TunnelFrame>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut last_server_activity = Instant::now();
+    let mut hb_interval = tokio::time::interval(client_cfg.heartbeat_interval);
+    hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let end_res = loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                if let Err(err) = out_tx.try_send(OutboundWsItem::Close) {
+                    tracing::debug!(error = %err, "failed to queue close frame on shutdown");
+                }
+                break Ok(SessionEndReason::Shutdown);
+            }
+            _ = hb_interval.tick() => {
+                if last_server_activity.elapsed() > client_cfg.silence_timeout {
+                    tracing::warn!(
+                        silence_ms = last_server_activity.elapsed().as_millis(),
+                        "control-plane heartbeat silence exceeded timeout"
+                    );
+                    if let Err(err) = out_tx.try_send(OutboundWsItem::Close) {
+                        tracing::debug!(error = %err, "failed to queue close on heartbeat timeout");
+                    }
+                    break Ok(SessionEndReason::HeartbeatTimeout);
+                }
+                if let Some(hb_frame) = build_heartbeat_frame(config, telemetry)
+                    && let Err(err) = out_tx.try_send(OutboundWsItem::Frame(hb_frame))
+                {
+                    tracing::debug!(error = %err, "outbound tunnel saturated skipping heartbeat frame");
+                }
+                let ping_bytes = Bytes::from(Utc::now().timestamp_millis().to_be_bytes().to_vec());
+                if let Err(err) = out_tx.try_send(OutboundWsItem::Ping(ping_bytes)) {
+                    tracing::debug!(error = %err, "outbound tunnel saturated skipping WS ping");
+                }
+            }
+            incoming = ws_read.next() => {
+                match incoming {
+                    Some(Ok(Message::Binary(raw))) => {
+                        last_server_activity = Instant::now();
+                        if raw.len() > MAX_TUNNEL_FRAME_BYTES {
+                            tracing::warn!(len = raw.len(), "dropping oversize inbound WS binary frame");
+                            continue;
+                        }
+                        match TunnelFrame::decode(&raw) {
+                            Ok(frame) => {
+                                handle_inbound_frame(
+                                    frame,
+                                    &handler,
+                                    &frame_tx,
+                                    &rpc_sem,
+                                    &active_streams,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "invalid TunnelFrame received from control-plane");
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_server_activity = Instant::now();
+                        if let Err(err) = out_tx.try_send(OutboundWsItem::Pong(payload)) {
+                            tracing::debug!(error = %err, "failed to queue WS pong");
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
+                        last_server_activity = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        break Ok(SessionEndReason::RemoteClosed);
+                    }
+                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Err(err)) => {
+                        break Err(TunnelConnectError::Transport(err.to_string()));
+                    }
+                }
+            }
+        }
+    };
+
+    bridge_cancel.cancel();
+    if matches!(end_res, Ok(SessionEndReason::RemoteClosed) | Err(_)) {
+        writer_cancel.cancel();
+    }
+    drop(frame_tx);
+    drop(out_tx);
+    if let Err(err) = bridge_handle.await {
+        tracing::debug!(error = %err, "tunnel bridge task join error");
+    }
+    match tokio::time::timeout(Duration::from_secs(2), &mut writer_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "tunnel writer task join error");
+        }
+        Err(_) => {
+            writer_cancel.cancel();
+            writer_handle.abort();
+            tracing::debug!("tunnel writer task timed out on teardown; aborted");
+        }
+    }
+    end_res
+}
+
+fn handle_inbound_frame<H>(
+    frame: TunnelFrame,
+    handler: &Arc<H>,
+    frame_tx: &mpsc::Sender<TunnelFrame>,
+    rpc_sem: &Arc<Semaphore>,
+    active_streams: &Arc<Mutex<HashMap<u64, mpsc::Sender<TunnelFrame>>>>,
+) where
+    H: CommandHandler + 'static,
+{
+    match frame.kind {
+        FrameKind::RpcRequest => {
+            let stream_id = frame.stream_id;
+            let req = match frame.decode_rpc_request() {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(error = %err, "invalid RpcRequest received");
+                    return;
+                }
+            };
+            let permit = match Arc::clone(rpc_sem).try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    tracing::warn!(rpc_id = %req.id, "agent RPC concurrency limit reached");
+                    let busy = RpcResponse {
+                        id: req.id,
+                        resp: AgentResponse::Error {
+                            code: ErrorCode::RateLimited,
+                            message: "agent RPC concurrency limit exceeded".to_owned(),
+                        },
+                    };
+                    if let Ok(mut resp_frame) = TunnelFrame::encode_rpc_response(&busy) {
+                        resp_frame.stream_id = stream_id;
+                        if let Err(err) = frame_tx.try_send(resp_frame) {
+                            tracing::debug!(error = %err, "failed to send busy RPC response");
+                        }
+                    }
+                    return;
+                }
+            };
+            let h = Arc::clone(handler);
+            let tx = frame_tx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let resp = h.handle_command(stream_id, req.cmd, tx.clone()).await;
+                let rpc_resp = RpcResponse { id: req.id, resp };
+                match TunnelFrame::encode_rpc_response(&rpc_resp) {
+                    Ok(mut resp_frame) => {
+                        resp_frame.stream_id = stream_id;
+                        if let Err(err) = tx.send(resp_frame).await {
+                            tracing::debug!(error = %err, "tunnel closed before RPC response sent");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to encode RpcResponse");
+                    }
+                }
+            });
+        }
+        FrameKind::StreamData | FrameKind::StreamClose => {
+            let sid = frame.stream_id;
+            let sender = {
+                let mut guard = active_streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if frame.kind == FrameKind::StreamClose {
+                    guard.remove(&sid)
+                } else {
+                    guard.get(&sid).cloned()
+                }
+            };
+            if let Some(tx) = sender
+                && let Err(err) = tx.try_send(frame)
+            {
+                tracing::debug!(stream_id = sid, error = %err, "dropped stream input frame");
+            }
+        }
+        FrameKind::Heartbeat
+        | FrameKind::MetricsBatch
+        | FrameKind::LogBatch
+        | FrameKind::RpcResponse => {
+            let _unused = TUNNEL_PROTOCOL_VERSION;
+        }
+    }
+}

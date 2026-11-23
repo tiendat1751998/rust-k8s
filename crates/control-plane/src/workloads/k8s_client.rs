@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::ErrorCode;
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use secrecy::{ExposeSecret, SecretString};
@@ -168,21 +168,25 @@ impl K8sClient {
                 AppError::new(ErrorCode::AgentUnreachable, "Kubernetes API request failed")
             })?;
             let status = resp.status();
-            let collected = resp.into_body().collect().await.map_err(|err| {
-                tracing::warn!(error = %err, "k8s response body read failed");
-                AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "Kubernetes API response read failed",
-                )
-            })?;
+            let collected = Limited::new(resp.into_body(), MAX_K8S_JSON_BYTES)
+                .collect()
+                .await
+                .map_err(|err| {
+                    if err.is::<LengthLimitError>() {
+                        AppError::new(
+                            ErrorCode::AgentUnreachable,
+                            "Kubernetes API response exceeded 4 MiB safety limit",
+                        )
+                    } else {
+                        tracing::warn!(error = %err, "k8s response body read failed");
+                        AppError::new(
+                            ErrorCode::AgentUnreachable,
+                            "Kubernetes API response read failed",
+                        )
+                    }
+                })?;
             req_cancel.cancel();
             let bytes = collected.to_bytes();
-            if bytes.len() > MAX_K8S_JSON_BYTES {
-                return Err(AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    "Kubernetes API response exceeded 4 MiB safety limit",
-                ));
-            }
             let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             Ok((status, json))
         })

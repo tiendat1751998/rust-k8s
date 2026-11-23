@@ -8,6 +8,7 @@ use axum::response::IntoResponse;
 use common::{ClusterId, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::profile::ClientIp;
@@ -15,7 +16,9 @@ use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
-use crate::http::ok_json;
+use crate::http::{ok_json, paginated_json};
+
+const K8S_UNIFIED_FETCH_CAP: u16 = 500;
 use crate::workloads::docker::DockerWorkloadsAdapter;
 use crate::workloads::k8s::{
     K8sResourceKind, K8sTestOverride, OptionalK8sOverride, WorkloadDetail, WorkloadSummary,
@@ -229,7 +232,7 @@ pub async fn list_unified_workloads(
             client,
             query.namespace.as_deref(),
             query.kind.as_deref(),
-            limit,
+            K8S_UNIFIED_FETCH_CAP,
         )
         .await?;
         items.append(&mut k8s_items);
@@ -308,14 +311,33 @@ pub async fn list_unified_workloads(
         })?;
         items.retain(|w| w.id.as_str() > sort_key.as_str());
     }
+    let has_more = items.len() > usize::from(limit);
     items.truncate(usize::from(limit));
+    let next_cursor = if has_more {
+        items
+            .last()
+            .map(|w| {
+                PageCursor {
+                    ts: None,
+                    sort_key: Some(w.id.clone()),
+                    id: Uuid::nil(),
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
 
-    Ok(ok_json(
+    Ok(paginated_json(
         &req_id,
         WorkloadsListResponse {
             k8s_configured,
             items,
         },
+        next_cursor,
+        has_more,
+        limit,
     ))
 }
 

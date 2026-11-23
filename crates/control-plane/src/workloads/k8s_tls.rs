@@ -205,7 +205,9 @@ impl rustls::client::danger::ServerCertVerifier for InsecureSkipVerifier {
 
 #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
 fn build_rustls_config(creds: &KubeconfigCredentials) -> Result<rustls::ClientConfig, AppError> {
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
+    use rustls_pki_types::{
+        CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    };
 
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca) = &creds.ca_pem {
@@ -241,6 +243,7 @@ fn build_rustls_config(creds: &KubeconfigCredentials) -> Result<rustls::ClientCo
             .find_map(|(l, d)| match l.as_str() {
                 "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(d))),
                 "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(d))),
+                "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(d))),
                 _ => None,
             })
             .ok_or_else(|| {

@@ -179,6 +179,12 @@ pub async fn rollback_k8s_workload(
         Some("deployment"),
         K8sResourceKind::Deployment,
     )?;
+    if target.kind != K8sResourceKind::Deployment {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "only Kubernetes Deployments support rollback",
+        ));
+    }
     let outcome =
         rollback_k8s_deployment(&client, &target.namespace, &target.name, req.revision).await?;
     audit_if_pg(

@@ -50,6 +50,9 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     assert_eq!(st_unconf, StatusCode::OK);
     assert_eq!(body_unconf["data"]["k8s_configured"], false);
     assert_eq!(body_unconf["data"]["items"], json!([]));
+    assert_eq!(body_unconf["meta"]["has_more"], false);
+    assert_eq!(body_unconf["meta"]["limit"], 50);
+    assert!(body_unconf["meta"]["next_cursor"].is_null());
 
     // 2. Live mock :6443 server
     let mock_state = MockK8sState::new(Some("k8s-lan-token-1"));
@@ -74,17 +77,35 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         None,
     );
 
-    let (st_list, list_b) = req_json(
+    // List workloads with limit=2 & cursor pagination -> emits meta.next_cursor & meta.has_more
+    let (st_p1, p1) = req_json(
         viewer_app.clone(),
         Method::GET,
-        "/api/v1/workloads?limit=10",
+        "/api/v1/workloads?limit=2",
         None,
         None,
     )
     .await;
-    assert_eq!(st_list, StatusCode::OK);
-    assert_eq!(list_b["data"]["k8s_configured"], true);
-    assert!(!list_b["data"]["items"].as_array().unwrap().is_empty());
+    assert_eq!(st_p1, StatusCode::OK);
+    assert_eq!(p1["data"]["k8s_configured"], true);
+    assert_eq!(p1["data"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["meta"]["has_more"], true);
+    assert_eq!(p1["meta"]["limit"], 2);
+    let cursor = p1["meta"]["next_cursor"].as_str().unwrap();
+
+    let (st_p2, p2) = req_json(
+        viewer_app.clone(),
+        Method::GET,
+        &format!("/api/v1/workloads?limit=2&cursor={cursor}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK);
+    assert_eq!(p2["data"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["meta"]["has_more"], false);
+    assert!(p2["meta"]["next_cursor"].is_null());
+    assert_ne!(p1["data"]["items"][1]["id"], p2["data"]["items"][0]["id"]);
 
     // Inspect Deployment -> sensitive env vars masked "***", last-applied stripped
     let (st_dep, dep_b) = req_json(
@@ -192,6 +213,19 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     assert_eq!(st_rst, StatusCode::OK);
     assert_eq!(mock_state.restarted_annotations.lock().unwrap().len(), 1);
 
+    let (st_rb_pod, b_rb_pod) = req_json(
+        op_app.clone(),
+        Method::POST,
+        "/api/v1/workloads/k8s/pod:default:web-pod-1/rollback",
+        Some(json!({ "revision": 1 })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st_rb_pod, b_rb_pod["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+    );
+
     let (st_rb, _) = req_json(
         op_app.clone(),
         Method::POST,
@@ -206,12 +240,13 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         "ghcr.io/acme/api:v1"
     );
 
-    // Apply manifest kind allowlist & privileged rejection
+    // Apply manifest kind allowlist & privileged / CAP_SYS_ADMIN rejection
     for forbidden_yaml in [
         "apiVersion: v1\nkind: Secret\nmetadata:\n  name: bad\n",
         "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: bad-crb\n",
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: priv\nspec:\n  template:\n    spec:\n      hostNetwork: true\n      containers:\n      - name: c\n        image: alpine\n",
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: priv2\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        image: alpine\n        securityContext:\n          privileged: true\n",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cap\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        image: alpine\n        securityContext:\n          capabilities:\n            add:\n            - CAP_SYS_ADMIN\n",
     ] {
         let (st_bad, b_bad) = req_json(
             op_app.clone(),

@@ -257,6 +257,16 @@ pub(crate) async fn probe_cluster_outside_tx(
     client.probe_version().await
 }
 
+/// Maps cluster probe error codes consistently across manual `POST /test` and background probes.
+pub const fn status_for_probe_error(code: ErrorCode) -> ClusterStatus {
+    match code {
+        ErrorCode::UpstreamTimeout | ErrorCode::AgentUnreachable | ErrorCode::InvalidInput => {
+            ClusterStatus::Unreachable
+        }
+        _ => ClusterStatus::Degraded,
+    }
+}
+
 /// Probes all Kubernetes clusters outside open DB transactions; preserves `nodes.cluster_id` on timeout.
 pub async fn probe_kubernetes_clusters_once(
     pool: &PgPool,
@@ -300,16 +310,7 @@ pub async fn probe_kubernetes_clusters_once(
             let (status, last_err) = match res {
                 Ok(_) => (ClusterStatus::Healthy, None),
                 Err(err) => {
-                    let st = if matches!(
-                        err.code(),
-                        ErrorCode::UpstreamTimeout
-                            | ErrorCode::AgentUnreachable
-                            | ErrorCode::InvalidInput
-                    ) {
-                        ClusterStatus::Unreachable
-                    } else {
-                        ClusterStatus::Degraded
-                    };
+                    let st = status_for_probe_error(err.code());
                     (
                         st,
                         Some(sanitize_cluster_error(&format!(

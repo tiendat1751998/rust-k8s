@@ -286,8 +286,10 @@ fn reject_privileged_pod_spec(pod_spec: &Value) -> Result<(), AppError> {
                 }
                 if let Some(caps) = sc.pointer("/capabilities/add").and_then(Value::as_array) {
                     for cap in caps.iter().filter_map(Value::as_str) {
+                        let upper = cap.trim().to_ascii_uppercase();
+                        let stripped = upper.strip_prefix("CAP_").unwrap_or(&upper);
                         if matches!(
-                            cap.to_ascii_uppercase().as_str(),
+                            stripped,
                             "ALL" | "SYS_ADMIN" | "NET_ADMIN" | "SYS_PTRACE" | "SYS_MODULE"
                         ) {
                             return Err(AppError::new(
@@ -401,13 +403,15 @@ pub async fn drain_k8s_node(
                 skipped += 1;
                 continue;
             }
-            let Some(p_name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
+            let Some(raw_name) = pod.pointer("/metadata/name").and_then(Value::as_str) else {
                 continue;
             };
-            let p_ns = pod
+            let p_name = validate_k8s_ident(raw_name, "pod name")?;
+            let raw_ns = pod
                 .pointer("/metadata/namespace")
                 .and_then(Value::as_str)
                 .unwrap_or("default");
+            let p_ns = validate_k8s_ident(raw_ns, "pod namespace")?;
             let evict_body = serde_json::to_vec(&json!({
                 "apiVersion": "policy/v1",
                 "kind": "Eviction",

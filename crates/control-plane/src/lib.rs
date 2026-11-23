@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alerts;
 pub mod auth;
 pub mod config;
 pub mod db;
@@ -232,6 +233,37 @@ pub enum AlertSeverity {
     Info,
     Warning,
     Critical,
+}
+
+impl AlertSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+impl fmt::Display for AlertSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for AlertSeverity {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "info" => Ok(Self::Info),
+            "warning" => Ok(Self::Warning),
+            "critical" => Ok(Self::Critical),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid alert severity '{other}'; expected info, warning, or critical"
+            ))),
+        }
+    }
 }
 
 /// Payload emitted when `alerts` opens a new deduplicated incident row.

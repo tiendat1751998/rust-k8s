@@ -274,15 +274,18 @@ pub async fn list_k8s_workloads(
         ],
     };
 
+    let fetch_limit = limit.clamp(1, 500);
     let mut out = Vec::new();
     for kind in kinds {
         let path = match kind {
             K8sResourceKind::Deployment => {
-                format!("/apis/apps/v1{ns_prefix}/deployments?limit={limit}")
+                format!("/apis/apps/v1{ns_prefix}/deployments?limit={fetch_limit}")
             }
-            K8sResourceKind::Pod => format!("/api/v1{ns_prefix}/pods?limit={limit}"),
-            K8sResourceKind::Service => format!("/api/v1{ns_prefix}/services?limit={limit}"),
-            K8sResourceKind::ConfigMap => format!("/api/v1{ns_prefix}/configmaps?limit={limit}"),
+            K8sResourceKind::Pod => format!("/api/v1{ns_prefix}/pods?limit={fetch_limit}"),
+            K8sResourceKind::Service => format!("/api/v1{ns_prefix}/services?limit={fetch_limit}"),
+            K8sResourceKind::ConfigMap => {
+                format!("/api/v1{ns_prefix}/configmaps?limit={fetch_limit}")
+            }
             K8sResourceKind::Secret => continue,
         };
         let (st, val) = client.request_json(Method::GET, &path, None, None).await?;

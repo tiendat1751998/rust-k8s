@@ -15,7 +15,7 @@ use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::inventory::InMemoryNodeStore;
 use control_plane::inventory::clusters::{
     ClusterKind, ClusterStatus, ClusterSummary, decrypt_kubeconfig, encrypt_kubeconfig,
-    probe_kubernetes_clusters_once,
+    probe_kubernetes_clusters_once, status_for_probe_error,
 };
 use control_plane::workloads::k8s_client::{
     K8S_CONNECT_TIMEOUT, K8sClient, K8sEndpointPolicy, is_ssrf_blocked_ip, resolve_and_pin,
@@ -68,6 +68,23 @@ fn kubeconfig_aes_gcm_aad_roundtrip_tamper_and_cluster_summary_masking() {
     assert!(json_text.contains("\"has_credentials\":true"));
     assert!(!json_text.contains("super-secret-k8s-token-9988"));
     assert!(!json_text.contains("kubeconfig_enc"));
+
+    assert_eq!(
+        status_for_probe_error(ErrorCode::UpstreamTimeout),
+        ClusterStatus::Unreachable
+    );
+    assert_eq!(
+        status_for_probe_error(ErrorCode::AgentUnreachable),
+        ClusterStatus::Unreachable
+    );
+    assert_eq!(
+        status_for_probe_error(ErrorCode::InvalidInput),
+        ClusterStatus::Unreachable
+    );
+    assert_eq!(
+        status_for_probe_error(ErrorCode::Unauthorized),
+        ClusterStatus::Degraded
+    );
 }
 
 #[tokio::test]

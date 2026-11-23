@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     );
     let telemetry_handles = spawn_telemetry_workers(&state, migrator_pool.clone());
+    let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);
     let alerts_handle = control_plane::alerts::spawn_evaluator(&state);
     let router = build_router(state);
 
@@ -86,6 +87,9 @@ async fn main() -> anyhow::Result<()> {
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "telemetry background worker join failed");
         }
+    }
+    if let Err(err) = cluster_probe_handle.await {
+        tracing::warn!(error = %err, "cluster probe background worker join failed");
     }
     if let Err(err) = alerts_handle.await {
         tracing::warn!(error = %err, "alerts evaluator worker join failed");

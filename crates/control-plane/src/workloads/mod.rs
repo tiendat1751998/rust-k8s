@@ -1,9 +1,19 @@
-//! Workloads REST & streaming router (`/api/v1/workloads/docker/*`, `/api/v1/workloads/swarm/*`).
+//! Workloads REST & streaming router (`/api/v1/workloads/*`, `/api/v1/hosts/{id}/drain`).
 
 pub mod docker;
 pub mod docker_exec;
+pub mod k8s;
+pub mod k8s_client;
+pub mod k8s_ops;
+pub mod k8s_redact;
+pub mod k8s_ssrf;
+pub mod k8s_streams;
+pub mod k8s_tls;
+pub mod unified;
+pub mod unified_actions;
+pub mod yaml_subset;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,6 +26,12 @@ use crate::error::AppError;
 use crate::http::{middleware::RequestId, ok_json};
 
 use docker::DockerWorkloadsAdapter;
+use k8s_streams::pod_logs_sse;
+use unified::{inspect_unified_workload, list_unified_workloads};
+use unified_actions::{
+    apply_k8s_workload, drain_host, exec_unified_ws, restart_unified_workload,
+    rollback_k8s_workload, scale_unified_workload,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct NodeFilterQuery {
@@ -29,8 +45,10 @@ pub struct NodeTargetQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScaleSwarmRequest {
     pub replicas: i64,
+    #[serde(default)]
     pub node_id: Option<NodeId>,
 }
 
@@ -143,9 +161,31 @@ async fn list_swarm_nodes(
     Ok(ok_json(&req_id, data))
 }
 
-/// Timeout-protected REST routes for Docker Standalone & Docker Swarm orchestration (`T008`).
+/// Timeout-protected REST routes for unified Kubernetes + Docker/Swarm orchestration & host drain.
 pub fn rest_router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/workloads", get(list_unified_workloads))
+        .route(
+            "/api/v1/workloads/{runtime}/{id}",
+            get(inspect_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/scale",
+            post(scale_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/restart",
+            post(restart_unified_workload),
+        )
+        .route(
+            "/api/v1/workloads/k8s/{id}/rollback",
+            post(rollback_k8s_workload),
+        )
+        .route(
+            "/api/v1/workloads/k8s/apply",
+            post(apply_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route("/api/v1/hosts/{id}/drain", post(drain_host))
         .route(
             "/api/v1/workloads/docker/containers",
             get(list_docker_containers),
@@ -170,10 +210,19 @@ pub fn rest_router() -> Router<AppState> {
         .route("/api/v1/workloads/swarm/nodes", get(list_swarm_nodes))
 }
 
-/// Timeout-exempt long-lived WebSocket route for Docker container interactive exec (`15m` idle timeout).
+/// Timeout-exempt streaming routes for Pod SSE logs and Kubernetes/Docker interactive Exec WS.
 pub fn stream_router() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/workloads/docker/containers/{id}/exec",
-        get(docker::exec_container_ws),
-    )
+    Router::new()
+        .route(
+            "/api/v1/workloads/k8s/pods/{ns}/{pod}/logs",
+            get(pod_logs_sse),
+        )
+        .route(
+            "/api/v1/workloads/{runtime}/{id}/exec",
+            get(exec_unified_ws),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/exec",
+            get(docker::exec_container_ws),
+        )
 }

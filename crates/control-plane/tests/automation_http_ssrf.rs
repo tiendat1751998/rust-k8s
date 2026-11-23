@@ -72,17 +72,22 @@ fn authed_automation_router(
     ws: WorkspaceId,
     role: WorkspaceRole,
 ) -> Router {
+    let auth_layer = Extension(AuthUser {
+        user_id,
+        is_superadmin: false,
+        session_id: Some(Uuid::new_v4()),
+    });
+    let ws_layer = Extension(WorkspaceContext {
+        workspace_id: ws,
+        role,
+    });
     let routes = control_plane::automation::router()
-        .layer(Extension(WorkspaceContext {
-            workspace_id: ws,
-            role,
-        }))
-        .layer(Extension(AuthUser {
-            user_id,
-            is_superadmin: false,
-            session_id: Some(Uuid::new_v4()),
-        }));
-    build_router_with(state, routes, Router::new())
+        .layer(ws_layer)
+        .layer(auth_layer.clone());
+    let long_ops = control_plane::automation::long_ops_router()
+        .layer(ws_layer)
+        .layer(auth_layer);
+    build_router_with(state, routes, long_ops)
 }
 
 async fn send_req(
@@ -343,6 +348,16 @@ async fn rbac_audit_immutability_and_http_boundary_rejections() {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "INVALID_INPUT");
+    }
+
+    for bad_audit_uri in [
+        "/api/v1/audit?limit=0",
+        "/api/v1/audit?limit=101",
+        "/api/v1/audit?step_up=true&actor_user_id=not-a-uuid",
+    ] {
+        let (st, err) = send_req(&admin_app, Method::GET, bad_audit_uri, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "uri={bad_audit_uri}");
         assert_eq!(err["error"]["code"], "INVALID_INPUT");
     }
 }

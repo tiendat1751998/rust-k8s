@@ -96,6 +96,33 @@ async fn insert_user(pool: &PgPool, uid: UserId, email: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn build_pg_state(app_pool: PgPool) -> (AppState, Router, watch::Sender<ReadinessSnapshot>) {
+    let (rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    let state = AppState::new(
+        app_pool,
+        test_config(),
+        readiness,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    );
+    let app = build_router(state.clone());
+    (state, app, rtx)
+}
+
+async fn create_pb(app: &Router, jwt: &str, ws_s: &str, payload: Value) -> String {
+    let (st, res) = authed_req(
+        app,
+        Method::POST,
+        "/api/v1/automation/playbooks",
+        jwt,
+        ws_s,
+        Some(payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    res["data"]["id"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
     let Some((migrator_url, app_url)) = live_db_urls() else {
@@ -126,37 +153,25 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
                 .map_err(|e| format!("insert node: {e}"))?;
             tx.commit().await.unwrap();
 
-            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let state = AppState::new(
-                app_pool.clone(),
-                test_config(),
-                readiness,
-                Arc::new(AtomicBool::new(true)),
-                CancellationToken::new(),
-            );
-            let app = build_router(state.clone());
+            let (state, app, _rtx) = build_pg_state(app_pool.clone());
             let jwt = sign_access_token(state.config.jwt_secret(), admin_id, false, None).unwrap();
             let ws_s = ws.to_string();
 
             // 1. Unapproved incident playbook -> skipped_unapproved audit row, zero execution
-            let (st1, unapproved_res) = authed_req(
+            let unapproved_id = create_pb(
                 &app,
-                Method::POST,
-                "/api/v1/automation/playbooks",
                 &jwt,
                 &ws_s,
-                Some(json!({
+                json!({
                     "name": "unapproved-inspect",
                     "trigger_kind": "incident",
                     "trigger_filter": { "severity": "critical", "cooldown_secs": 60 },
                     "compiled_command": { "kind": "inspect_host", "node_id": node_id },
                     "pre_approved": false,
                     "enabled": true
-                })),
+                }),
             )
             .await;
-            assert_eq!(st1, StatusCode::CREATED);
-            let unapproved_id = unapproved_res["data"]["id"].as_str().unwrap().to_owned();
 
             let ev = SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id: ws,
@@ -169,47 +184,41 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
             assert_eq!(handle_system_event(&state, &ev).await.unwrap(), 0);
 
             // 2. Approved incident playbook -> executes once then atomic cooldown blocks repeat within 60s
-            let (st2, approved_res) = authed_req(
+            let approved_id = create_pb(
                 &app,
-                Method::POST,
-                "/api/v1/automation/playbooks",
                 &jwt,
                 &ws_s,
-                Some(json!({
+                json!({
                     "name": "approved-inspect",
                     "trigger_kind": "incident",
                     "trigger_filter": { "severity": "critical", "cooldown_secs": 60 },
                     "compiled_command": { "kind": "inspect_host", "node_id": node_id },
                     "pre_approved": true,
                     "enabled": true
-                })),
+                }),
             )
             .await;
-            assert_eq!(st2, StatusCode::CREATED);
-            let approved_id = approved_res["data"]["id"].as_str().unwrap().to_owned();
 
             assert_eq!(handle_system_event(&state, &ev).await.unwrap(), 1);
             assert_eq!(handle_system_event(&state, &ev).await.unwrap(), 0);
 
             // 3. Cron playbook FOR UPDATE SKIP LOCKED race + manual trigger
-            let (st3, cron_res) = authed_req(
+            let cron_id: Uuid = create_pb(
                 &app,
-                Method::POST,
-                "/api/v1/automation/playbooks",
                 &jwt,
                 &ws_s,
-                Some(json!({
+                json!({
                     "name": "cron-inspect",
                     "trigger_kind": "cron",
                     "trigger_filter": { "cron_expr": "* * * * *", "cooldown_secs": 60 },
                     "compiled_command": { "kind": "inspect_host", "node_id": node_id },
                     "pre_approved": true,
                     "enabled": true
-                })),
+                }),
             )
-            .await;
-            assert_eq!(st3, StatusCode::CREATED);
-            let cron_id: Uuid = cron_res["data"]["id"].as_str().unwrap().parse().unwrap();
+            .await
+            .parse()
+            .unwrap();
 
             let mut tx_cron = begin_workspace_tx(&app_pool, ws).await.unwrap();
             sqlx::query("UPDATE automation_playbooks SET next_run_at = now() - interval '5 minutes' WHERE id = $1 AND workspace_id = $2")
@@ -311,15 +320,7 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
                 .await
                 .map_err(|e| format!("partitions: {e}"))?;
 
-            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let state = AppState::new(
-                app_pool.clone(),
-                test_config(),
-                readiness,
-                Arc::new(AtomicBool::new(true)),
-                CancellationToken::new(),
-            );
-            let app = build_router(state.clone());
+            let (state, app, _rtx) = build_pg_state(app_pool.clone());
             let jwt1 = sign_access_token(state.config.jwt_secret(), admin1_id, false, None).unwrap();
             let jwt2 = sign_access_token(state.config.jwt_secret(), admin2_id, false, None).unwrap();
             let ws_s = ws.to_string();
@@ -447,33 +448,45 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             assert_eq!(st_demote, StatusCode::CONFLICT);
             assert_eq!(demote_err["error"]["code"], "CONFLICT");
 
-            // 3. Audit cursor pagination + PG append-only immutability
+            // 3. Audit cursor pagination + PG append-only immutability under FORCE RLS
             let (st_aud1, aud_p1) =
                 authed_req(&app, Method::GET, "/api/v1/audit?limit=2&step_up=false", survivor_jwt, &ws_s, None).await;
             assert_eq!(st_aud1, StatusCode::OK);
+            assert_eq!(aud_p1["meta"]["has_more"], true);
+            assert_eq!(aud_p1["meta"]["limit"], 2);
             let p1_rows = aud_p1["data"].as_array().unwrap();
             assert_eq!(p1_rows.len(), 2);
-            let cursor = aud_p1["next_cursor"].as_str().unwrap();
+            let cursor = aud_p1["meta"]["next_cursor"].as_str().unwrap();
             let aud2_uri = format!("/api/v1/audit?limit=2&cursor={cursor}");
             let (st_aud2, aud_p2) =
                 authed_req(&app, Method::GET, &aud2_uri, survivor_jwt, &ws_s, None).await;
             assert_eq!(st_aud2, StatusCode::OK);
             assert_ne!(p1_rows[0]["id"], aud_p2["data"][0]["id"]);
+            let (st_su, aud_su) =
+                authed_req(&app, Method::GET, "/api/v1/audit?step_up=true", survivor_jwt, &ws_s, None).await;
+            assert_eq!(st_su, StatusCode::OK);
+            assert_eq!(aud_su["data"].as_array().unwrap().len(), 0);
 
-            // app_user must fail to DELETE/UPDATE audit_events
-            let mut tx_imm = begin_workspace_tx(&app_pool, ws).await.unwrap();
-            let del_res = sqlx::query("DELETE FROM audit_events WHERE workspace_id = $1")
-                .bind(ws.as_uuid())
-                .execute(&mut *tx_imm)
-                .await;
-            assert!(del_res.is_err(), "app_user must not DELETE audit_events");
-            tx_imm.rollback().await.unwrap();
+            // app_user cannot DELETE or UPDATE audit_events; reads require begin_workspace_tx (FORCE RLS)
+            for mut_sql in [
+                "DELETE FROM audit_events WHERE workspace_id = $1",
+                "UPDATE audit_events SET action = 'tamper' WHERE workspace_id = $1",
+            ] {
+                let mut tx_imm = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                let res = sqlx::query(mut_sql).bind(ws.as_uuid()).execute(&mut *tx_imm).await;
+                assert!(res.is_err(), "app_user must fail: {mut_sql}");
+                tx_imm.rollback().await.unwrap();
+            }
 
-            let audit_row = sqlx::query("SELECT host(ip_addr) AS ip_str FROM audit_events WHERE workspace_id = $1 LIMIT 1")
-                .bind(ws.as_uuid())
-                .fetch_one(&migrator_pool)
-                .await;
-            assert!(audit_row.is_ok());
+            let mut tx_rls = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            let audit_ip_res: Result<Option<Option<String>>, _> = sqlx::query_scalar(
+                "SELECT host(ip_addr) AS ip_str FROM audit_events WHERE workspace_id = $1 LIMIT 1",
+            )
+            .bind(ws.as_uuid())
+            .fetch_optional(&mut *tx_rls)
+            .await;
+            assert!(audit_ip_res.is_ok());
+            tx_rls.commit().await.unwrap();
 
             Ok(())
         },

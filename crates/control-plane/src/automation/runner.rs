@@ -248,31 +248,7 @@ pub async fn claim_due_playbooks_for_workspace(
         let mut pb = match parse_row_for_runner(&row) {
             Ok(p) => p,
             Err((pb_id, err_msg)) => {
-                record_audit_event(
-                    &mut tx,
-                    AuditEventInsert {
-                        workspace_id,
-                        actor_user_id: None,
-                        request_id: None,
-                        step_up: false,
-                        action: "automation.playbook.failed",
-                        target_type: "automation_playbook",
-                        target_id: &pb_id.to_string(),
-                        metadata: json!({
-                            "playbook_id": pb_id,
-                            "trigger_source": "cron",
-                            "status": "failed",
-                            "error": err_msg,
-                        }),
-                        ip_addr: None,
-                    },
-                )
-                .await?;
-                sqlx::query("UPDATE automation_playbooks SET enabled = false WHERE id = $1 AND workspace_id = $2")
-                    .bind(pb_id.as_uuid())
-                    .bind(workspace_id.as_uuid())
-                    .execute(&mut *tx)
-                    .await?;
+                disable_broken_cron_playbook(&mut tx, workspace_id, pb_id, &err_msg).await?;
                 continue;
             }
         };
@@ -284,10 +260,29 @@ pub async fn claim_due_playbooks_for_workspace(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
+            disable_broken_cron_playbook(
+                &mut tx,
+                workspace_id,
+                pb.id,
+                "cron playbook missing trigger_filter.cron_expr",
+            )
+            .await?;
             continue;
         };
-        let next_run_at = next_cron_after(cron_expr, now)?;
-        let cooldown = extract_cooldown_secs(&pb.trigger_filter)?;
+        let next_run_at = match next_cron_after(cron_expr, now) {
+            Ok(ts) => ts,
+            Err(err) => {
+                disable_broken_cron_playbook(&mut tx, workspace_id, pb.id, err.message()).await?;
+                continue;
+            }
+        };
+        let cooldown = match extract_cooldown_secs(&pb.trigger_filter) {
+            Ok(secs) => secs,
+            Err(err) => {
+                disable_broken_cron_playbook(&mut tx, workspace_id, pb.id, err.message()).await?;
+                continue;
+            }
+        };
 
         if !pb.pre_approved {
             sqlx::query(
@@ -363,6 +358,48 @@ pub async fn claim_due_playbooks_for_workspace(
     Ok(claimed)
 }
 
+async fn disable_broken_cron_playbook(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: WorkspaceId,
+    playbook_id: PlaybookId,
+    err_msg: &str,
+) -> Result<(), AppError> {
+    tracing::warn!(
+        %workspace_id,
+        %playbook_id,
+        error = %err_msg,
+        "disabling malformed cron playbook"
+    );
+    record_audit_event(
+        tx,
+        AuditEventInsert {
+            workspace_id,
+            actor_user_id: None,
+            request_id: None,
+            step_up: false,
+            action: "automation.playbook.failed",
+            target_type: "automation_playbook",
+            target_id: &playbook_id.to_string(),
+            metadata: json!({
+                "playbook_id": playbook_id,
+                "trigger_source": "cron",
+                "status": "failed",
+                "error": err_msg,
+            }),
+            ip_addr: None,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE automation_playbooks SET enabled = false WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(playbook_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn claim_event_cooldown_slot(
     pool: &PgPool,
     workspace_id: WorkspaceId,
@@ -377,7 +414,7 @@ async fn claim_event_cooldown_slot(
            AND enabled = true \
            AND pre_approved = true \
            AND (last_triggered_at IS NULL \
-                OR last_triggered_at <= now() - (COALESCE((trigger_filter->>'cooldown_secs')::int, 300) * interval '1 second')) \
+                OR last_triggered_at <= now() - (GREATEST(COALESCE((trigger_filter->>'cooldown_secs')::int, 300), 60) * interval '1 second')) \
          RETURNING id",
     )
     .bind(playbook_id.as_uuid())

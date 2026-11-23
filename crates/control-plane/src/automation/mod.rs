@@ -47,10 +47,6 @@ pub fn router() -> Router<AppState> {
                 .delete(playbooks::delete_playbook),
         )
         .route(
-            "/api/v1/automation/playbooks/{id}/trigger",
-            post(playbooks::trigger_playbook),
-        )
-        .route(
             "/api/v1/settings",
             get(settings::get_settings).put(settings::update_settings),
         )
@@ -67,6 +63,14 @@ pub fn router() -> Router<AppState> {
             patch(members::update_member_role).delete(members::remove_member),
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
+}
+
+/// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/automation/playbooks/{id}/trigger",
+        post(playbooks::trigger_playbook),
+    )
 }
 
 /// Spawns the `SystemEvent` subscriber and `FOR UPDATE SKIP LOCKED` cron runner bound to `state.shutdown`.

@@ -316,7 +316,7 @@ pub async fn update_member_role(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let admin_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' FOR UPDATE",
+        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' ORDER BY user_id ASC FOR UPDATE",
     )
     .bind(ws.workspace_id.as_uuid())
     .fetch_all(&mut *tx)
@@ -403,7 +403,7 @@ pub async fn remove_member(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let admin_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' FOR UPDATE",
+        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' ORDER BY user_id ASC FOR UPDATE",
     )
     .bind(ws.workspace_id.as_uuid())
     .fetch_all(&mut *tx)

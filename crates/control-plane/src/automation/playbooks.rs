@@ -401,18 +401,34 @@ pub async fn trigger_playbook(
     .await?;
     tx.commit().await?;
 
-    let outcome = execute_playbook_command(
-        &state,
-        ws.workspace_id,
-        Some(auth.user_id),
-        Some(&req_id),
-        ip_addr,
-        playbook.id,
-        &playbook.name,
-        "manual",
-        BackupTriggerKind::Manual,
-        &playbook.compiled_command,
-    )
-    .await?;
+    let state_bg = state.clone();
+    let ws_id = ws.workspace_id;
+    let actor_uid = auth.user_id;
+    let req_id_bg = req_id.clone();
+    let pb_id = playbook.id;
+    let pb_name = playbook.name.clone();
+    let pb_cmd = playbook.compiled_command.clone();
+    let outcome = tokio::spawn(async move {
+        execute_playbook_command(
+            &state_bg,
+            ws_id,
+            Some(actor_uid),
+            Some(&req_id_bg),
+            ip_addr,
+            pb_id,
+            &pb_name,
+            "manual",
+            BackupTriggerKind::Manual,
+            &pb_cmd,
+        )
+        .await
+    })
+    .await
+    .map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("playbook trigger task failed: {err}"),
+        )
+    })??;
     Ok(ok_json(&req_id, outcome))
 }

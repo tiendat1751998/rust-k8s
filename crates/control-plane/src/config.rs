@@ -14,6 +14,66 @@ const MASTER_KEY_BYTES: usize = 32;
 const MASTER_KEY_HEX_LEN: usize = MASTER_KEY_BYTES * 2;
 const DEFAULT_CORS_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:8080"];
 
+/// Parsed IPv4/IPv6 CIDR block used for `ALLOW_PRIVATE_WEBHOOK_CIDRS` SSRF exceptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+}
+
+impl IpCidr {
+    /// Parses `"10.0.0.0/8"` or bare `"10.1.2.3"` (normalized to `/32` or `/128`).
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        let (addr_part, prefix_part) = match trimmed.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let addr: IpAddr = addr_part
+            .parse()
+            .with_context(|| format!("invalid IP address in CIDR '{trimmed}'"))?;
+        let max_prefix: u8 = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix_len = match prefix_part {
+            Some(p) => p
+                .parse::<u8>()
+                .with_context(|| format!("invalid prefix length in CIDR '{trimmed}'"))?,
+            None => max_prefix,
+        };
+        ensure!(
+            prefix_len <= max_prefix,
+            "CIDR prefix length {prefix_len} exceeds max {max_prefix} in '{trimmed}'"
+        );
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// Returns true if `ip` (including IPv4-mapped IPv6 addresses) falls within this CIDR.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let normalized = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        match (self.addr, normalized) {
+            (IpAddr::V4(net), IpAddr::V4(cand)) => {
+                let mask = if self.prefix_len == 0 {
+                    0_u32
+                } else {
+                    !0_u32 << (32 - u32::from(self.prefix_len))
+                };
+                (u32::from(net) & mask) == (u32::from(cand) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(cand)) => {
+                let mask = if self.prefix_len == 0 {
+                    0_u128
+                } else {
+                    !0_u128 << (128 - u32::from(self.prefix_len))
+                };
+                (u128::from(net) & mask) == (u128::from(cand) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// 32-byte AES-256-GCM master key zeroized on drop and redacted in `Debug`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterEncryptionKey([u8; MASTER_KEY_BYTES]);
@@ -53,6 +113,7 @@ pub struct AppConfig {
     pub jwt_secret: SecretString,
     pub master_encryption_key: MasterEncryptionKey,
     pub cors_origins: Vec<HeaderValue>,
+    pub allow_private_webhook_cidrs: Vec<IpCidr>,
     pub s3_auditor_access_key_id: Option<SecretString>,
     pub s3_auditor_secret_access_key: Option<SecretString>,
 }
@@ -80,6 +141,8 @@ impl AppConfig {
         let jwt_secret = parse_jwt_secret(map.remove("JWT_SECRET"))?;
         let master_encryption_key = parse_master_key(map.remove("MASTER_ENCRYPTION_KEY"))?;
         let cors_origins = parse_cors_origins(map.remove("APP_CORS_ORIGINS"))?;
+        let allow_private_webhook_cidrs =
+            parse_private_webhook_cidrs(map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"))?;
         let s3_auditor_access_key_id =
             parse_optional_secret(map.remove("S3_AUDITOR_ACCESS_KEY_ID"));
         let s3_auditor_secret_access_key =
@@ -100,6 +163,7 @@ impl AppConfig {
             jwt_secret,
             master_encryption_key,
             cors_origins,
+            allow_private_webhook_cidrs,
             s3_auditor_access_key_id,
             s3_auditor_secret_access_key,
         })
@@ -130,6 +194,10 @@ impl fmt::Debug for AppConfig {
             .field("jwt_secret", &"[REDACTED]")
             .field("master_encryption_key", &self.master_encryption_key)
             .field("cors_origins", &self.cors_origins)
+            .field(
+                "allow_private_webhook_cidrs",
+                &self.allow_private_webhook_cidrs,
+            )
             .field(
                 "s3_auditor_access_key_id",
                 &self.s3_auditor_access_key_id.as_ref().map(|_| "[REDACTED]"),
@@ -228,6 +296,20 @@ fn parse_cors_origins(raw: Option<String>) -> anyhow::Result<Vec<HeaderValue>> {
         origins.push(header_val);
     }
     Ok(origins)
+}
+
+fn parse_private_webhook_cidrs(raw: Option<String>) -> anyhow::Result<Vec<IpCidr>> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    trimmed
+        .split(',')
+        .map(IpCidr::parse)
+        .collect::<anyhow::Result<Vec<_>>>()
 }
 
 fn parse_optional_secret(raw: Option<String>) -> Option<SecretString> {

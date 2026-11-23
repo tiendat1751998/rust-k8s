@@ -1,0 +1,68 @@
+//! Root Axum router composition, timeout isolation, and JSON response envelope helpers.
+
+use std::sync::Arc;
+
+use axum::extract::Extension;
+use axum::routing::get;
+use axum::{Json, Router, middleware as axum_mw};
+use common::{ApiEnvelope, EnvelopeMeta};
+use serde::Serialize;
+
+use crate::AppState;
+use crate::http::middleware::{
+    RequestId, apply_rest_timeout, apply_security_headers, build_cors_layer,
+    request_context_middleware,
+};
+use crate::http::probes::HttpMetrics;
+
+pub mod middleware;
+pub mod probes;
+
+/// Wraps a payload inside the canonical `{ "data": ..., "meta": { "request_id": ... } }` envelope.
+pub fn ok_json<T: Serialize>(request_id: &RequestId, data: T) -> Json<ApiEnvelope<T>> {
+    Json(ApiEnvelope::ok(data, request_id.as_str()))
+}
+
+/// Wraps a cursor-paginated list payload inside [`ApiEnvelope`].
+pub fn paginated_json<T: Serialize>(
+    request_id: &RequestId,
+    data: T,
+    next_cursor: Option<String>,
+    has_more: bool,
+    limit: u16,
+) -> Json<ApiEnvelope<T>> {
+    Json(ApiEnvelope::new(
+        data,
+        EnvelopeMeta::paginated(request_id.as_str(), next_cursor, has_more, limit),
+    ))
+}
+
+/// Builds the base HTTP router with `/healthz`, `/readyz`, `/metrics`, and hardened middleware.
+pub fn build_router(state: AppState) -> Router {
+    build_router_with(state, Router::new(), Router::new())
+}
+
+/// Composes probes, `15s`-timeout REST routes, and timeout-exempt WebSocket/SSE routes.
+pub fn build_router_with(
+    state: AppState,
+    rest_routes: Router<AppState>,
+    stream_routes: Router<AppState>,
+) -> Router {
+    let cors = build_cors_layer(state.config.cors_origins());
+    let metrics = Arc::new(HttpMetrics::new());
+
+    let core_router = Router::new()
+        .route("/healthz", get(probes::healthz))
+        .route("/readyz", get(probes::readyz))
+        .route("/metrics", get(probes::metrics))
+        .merge(apply_rest_timeout(rest_routes))
+        .merge(stream_routes)
+        .with_state(state)
+        .layer(Extension(metrics.clone()))
+        .layer(cors);
+
+    apply_security_headers(core_router).layer(axum_mw::from_fn_with_state(
+        metrics,
+        request_context_middleware,
+    ))
+}

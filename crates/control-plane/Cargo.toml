@@ -10,6 +10,19 @@ workspace = true
 [dependencies]
 common = { workspace = true }
 anyhow = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }

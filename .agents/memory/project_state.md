@@ -1,27 +1,28 @@
-# Project State — Greenfield Baseline (10 Context Specs, Guardrails & 16 Atomic Tasks Complete)
+# Project State — Phase 1 Core Complete (`16/16` Atomic Tasks Merged on `main`)
 
-> Last Updated: `2026-11-23` | Branch: `main` (greenfield) | Phase: **Phase 0/1 — Architecture, Business Rules, Topology, Guardrails & `T001..T016` Backlog Locked**
+> Last Updated: `2026-11-24` | Branch: `main` | Phase: **Phase 1 Core Complete (`T001`–`T016` `16/16` Merged & Archived; Ready for Linux/PG16 Production Rollout)**
 
 ## 1. Current Workspace State
-- **SSoT Documentation & Planning Status**:
-  - **10 `.agents/context/*.md` specs** complete (`api-contracts.md`, `architecture.md`, `architecture-decisions.md`, `business-rules.md`, `coding-standards.md`, `database-schema.md`, `deployment-topology.md`, `performance-budgets.md`, `product-spec.md`, `security-policies.md`).
-  - **Runtime Guardrails**: `.agents/epistemic-guard.json` (`orchestratorSourceGuard` + `readBeforeEditGate`) and `.agents/hooks.json` (exclusive `rust-backend-coder` routing) active.
-  - **Task Backlog**: **16 Atomic Tasks (`T001..T016`) across 6 Waves** under [`.agents/tasks/000-MASTER-TASK-INDEX.md`](../tasks/000-MASTER-TASK-INDEX.md) complete.
-  - **Core Docs & Design System**: `AGENTS.md`, `MASTER_ARCHITECTURE.md`, `README.md`, `docs/DEPLOYMENT.md`, `.agents/rules/01..03`, `.agents/memory/*`, and `design-system/k8sselfhost/*` (`MASTER.md` + 9 `pages/*.md`) locked.
-- **Source Code Status**: `0` app source files (`crates/*`, `migrations/*`, `frontend-vue/*`, `deploy-agent.sh`) implemented yet on greenfield `main` — ready for code execution plan.
+- **Task Backlog (`16/16` Completed)**:
+  - All 16 atomic tasks (`T001`–`T016`) across Waves `0` through `5B` are implemented, reviewed (`reviewer`, `security-engineer`, `performance-engineer`, `qa-test-engineer`), merged (`--no-ff`) into `main`, and archived under [`.agents/tasks/done/`](../tasks/done/). Zero stranded git worktrees or feature branches remain.
+- **Delivered Phase 1 Codebase (`< 500` LOC/file; `.vue <= 450` LOC; `#![forbid(unsafe_code)]`)**:
+  1. **`crates/common`**: 9 typed UUID domain IDs (`WorkspaceId` default `00000000-0000-0000-0000-000000000001`), 15 `ErrorCode`s, bounded `<= 1 MiB` `TunnelFrame`, closed `AgentCommand` / `AgentResponse` enums, and streaming `InStreamRedactor`.
+  2. **`crates/control-plane` (`:8080`)**:
+     - **14 PostgreSQL 16 Core Tables** (`migrations/0001..0005_*.sql`) separating `k8sagents_migrator` (`MIGRATOR_DATABASE_URL`) from `app_user` (`DATABASE_URL`, `NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` (`app.workspace_id`), range-partitioned `node_metrics_raw` / `node_metrics_1m` / `audit_events`, and append-only `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events`.
+     - **8 Backend Domain Modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + **9 `/api/v1/*` Route Groups** + lock-free `/healthz`, `/readyz` (`10s` background probe), `/metrics`, and `rust-embed` SPA serving (`crates/control-plane/src/spa.rs`).
+  3. **`crates/k8s-agent` (`127.0.0.1:9100` loopback health only, zero external inbound ports)**:
+     - `#[tokio::main(flavor = "current_thread")]`, persistent Outbound WSS/TLS tunnel (`wss://` enforced off-loopback), `/proc` `watch` sampler, `4 MiB` `Box<[u8; 4_194_304]>` `dmesg` ring slab + `inotify` + `8 KB` SIMD `memchr` reverse scanner + `mpsc::channel(512)` `try_send`, `bollard` Docker Standalone & Swarm ops (`drain_swarm_node`), `64 KB` streaming `zstd` + one-way `X25519 + HKDF-SHA256 + AES-256-GCM` backup executor (`env:PG_BACKUP_DSN`), and opt-in triple-gated Host PTY (`AGENT_ENABLE_HOST_SHELL=false` default).
+  4. **`frontend-vue` (9 Canonical Routes)**:
+     - Calm operational UI (`tokens.css` Dark & Light, zero hardcoded hex/rgba outside `tokens.css`) across `/login`, `/`, `/hosts`, `/workloads`, `/logs` (`VirtualWindow.vue` 60 FPS), `/alerts`, `/backups`, `/automation`, and `/settings`, embedded into `control-plane` via `rust-embed`.
+  5. **Production Rollout & Packaging**:
+     - Canonical `./deploy-agent.sh` (`0700` `mktemp -d` staging, dual SHA-256 binary+unit verification, `0600` `/etc/k8s-agent/secrets.env` preservation, `127.0.0.1:9100`-only listener check, `< 20 MiB` RSS check), hardened `deploy/systemd/{k8s-control-plane,k8s-agent}.service`, SQLi-safe `deploy/postgres/init-roles.sh`, multi-stage `Dockerfile` (`UID 10001`), zero-broker `docker-compose.yml` (`cap_drop: [ALL]`, `read_only: true`), and `.env.example`.
 
-## 2. Locked Canonical Architecture Blueprint
-- **Target Scale**: Self-hosted infrastructure control plane for **1–200** Bare-Metal Linux hosts, Docker (Standalone & Swarm), and Kubernetes clusters.
-- **Cargo Workspace (Rust 2024, 3 crates, 2 binaries)**:
-  1. `crates/common`: shared DTOs, domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), compiled `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`.
-  2. `crates/control-plane`: `:8080` (`axum` + `tower` + `sqlx` PG16 + `kube-rs` direct LAN `:6443` + Outbound Agent Tunnel Hub + `rust-embed` Vue 3 UI; dev Vite `:3000`).
-  3. `crates/k8s-agent`: static `musl` binary, `#[tokio::main(flavor = "current_thread")]`, `< 20 MiB` RSS, `< 0.5%` idle CPU, loopback-only `127.0.0.1:9100` health/metrics, zero public inbound ports, Outbound Keep-Alive WSS/TLS stream to `:8080/api/v1/agents/tunnel`, `/proc` via `tokio::sync::watch`, `bollard` over `/var/run/docker.sock`, `4 MiB` byte-ring + `inotify` + `memchr` SIMD `8 KB` scanner + `mpsc::channel(512)` `try_send`, `AGENT_ENABLE_HOST_SHELL=false` default.
-- **Exact Inventory Targets**:
-  - **8 Backend Domain Modules**: `auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`.
-  - **14 PostgreSQL 16 Core Tables**: 4 global identity + 10 workspace-scoped RLS / partitioned tables via `sqlx::migrate!` (zero external brokers/caches).
-  - **9 Canonical `/api/v1/*` Route Groups** + `/healthz`, `/readyz` & `/metrics`.
-  - **9 Total Frontend Routes**: `/login` + **8 Operational Sidebar Screens** (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
-
-## 3. Next Planned Steps
-1. Scaffold Cargo workspace (`crates/common`, `crates/control-plane`, `crates/k8s-agent`), `migrations/*` (`sqlx::migrate!`), `frontend-vue/*`, and canonical Phase 1 rollout script `./deploy-agent.sh` via `rust-backend-coder` / `frontend-coder` / `database-engineer` / `devops`.
-2. Execute `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets` and 5-Gate E2E verification on `:8080` + PG16.
+## 2. Verification Status & Host Environment Boundary
+- **Verified on Windows Workstation (`x86_64-pc-windows-gnu`)**:
+  - `cd frontend-vue && npm ci && npm run type-check && npm run build && npx vitest run`: **PASS** (`208` Vite modules, `5/5` spec files, `19/19` real mounted component/router/Pinia tests, `0` `fs.readFileSync` theater).
+  - `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets`: **PASS** (`0` warnings, `120+` unit & integration tests including `spa_routing`, `http_kernel_probes`, `auth`, `tunnel`, `telemetry`, `logs`, `host/docker/pty`, `k8s`, `alerts`, `backups`, `automation`).
+  - Live `chrome-devtools-mcp` production bundle (`/login` across `1440x900`, `768x1024`, `375x812` Dark & Light + `F5` theme persistence): **PASS** (`docs/qa-evidence/2026-11-24/phase1-e2e/*.png`).
+- **Pending Target Linux / PostgreSQL 16 Environment Execution**:
+  - Because this Windows workstation has no PostgreSQL 16 (`:5432`), Docker/Podman, WSL, or `cargo-zigbuild`/`zig`, execute on the target Linux/Docker host before production cutover:
+    1. `docker compose up -d` + `MIGRATOR_DATABASE_URL=... DATABASE_URL=... cargo test --all-targets` (runs the live PG16 RLS/partition/audit integration suites and boots `:8080` for authenticated 8/8 screen + `F5` DB mutation E2E).
+    2. `./deploy-agent.sh --build-only` (or `./deploy-agent.sh <user>@<node-ip>`) to cross-compile static `x86_64-unknown-linux-musl` `k8s-agent` and validate live Linux `< 20 MiB` RSS.

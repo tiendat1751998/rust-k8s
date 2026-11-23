@@ -6,15 +6,15 @@
 
 | Wave | Task IDs | Concurrency | Gate / Exit Criteria |
 | :--- | :--- | :--- | :--- |
-| **Wave 0** | [T001](./001-cargo-workspace-and-common-contracts.md) | 1 (`rust-backend-coder`) | Workspace compiles; `crates/common` DTOs, `TunnelFrame`, `AgentCommand`, `InStreamRedactor` tested. |
-| **Wave 1** | [T002](./002-postgres16-migrations-rls-and-partitions.md), [T003](./003-control-plane-http-kernel-and-probes.md) | 2 (`database-engineer`, `rust-backend-coder`) | 14 PG16 tables + RLS (`app_user` `NOBYPASSRLS`) + `db::record_audit_event`; `/healthz`, `/readyz` (`10s` loop), `AppError` green. |
-| **Wave 2** | [T004](./004-auth-argon2id-jwt-totp-stepup-and-rbac.md), [T013](./013-vue3-shell-tokens-primitives-and-login.md) | 2 (`rust-backend-coder`, `frontend-coder`) | Argon2id + JWT/refresh reuse detection + TOTP `30s` Step-Up; Vue 3 shell + `tokens.css` + `/login`. |
-| **Wave 3** | [T005](./005-agent-outbound-tunnel-and-node-registry.md) | 1 (`rust-backend-coder`) | Agent WSS tunnel (`127.0.0.1:9100`, `CONTROL_PLANE_URL`/`AGENT_AUTH_TOKEN`) & `nodes` registry ready. |
-| **Wave 4A** | [T006](./006-telemetry-proc-watch-unnest-and-rollup.md), [T007](./007-logs-4mib-slab-memchr-and-ws-batching.md), [T008](./008-zero-ssh-host-ops-docker-swarm-and-pty.md) | 3 (`rust-backend-coder` x3, disjoint files) | `15s` `/proc` + `UNNEST` + `1m` rollup; `4 MiB` `memchr` log ring + `100ms` WS; Docker/Swarm adapter + triple-gated PTY. |
-| **Wave 4B** | [T009](./009-kubernetes-clusters-and-workloads-ops.md), [T010](./010-alerts-hysteresis-incidents-and-notifiers.md), [T011](./011-backups-x25519-streaming-verify-and-restore.md) | 3 (`rust-backend-coder` x3, disjoint files) | LAN `:6443` `kube-rs` + unified `/hosts/{id}/drain`; `alerts` hysteresis + notifiers; `X25519` backups + auditor verify + restore. |
-| **Wave 4C** | [T012](./012-automation-playbooks-settings-and-audit.md) | 1 (`rust-backend-coder`) | Typed `automation` playbooks, masked settings, `/api/v1/workspaces/members*`, read-only `/api/v1/audit`. |
-| **Wave 5A** | [T014](./014-vue3-operations-views-overview-hosts-workloads-logs.md), [T015](./015-vue3-governance-views-alerts-backups-automation-settings.md) | 2 (`frontend-coder` x2) | All 8 operational screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`). |
-| **Wave 5B** | [T016](./016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md) | 1 (`devops` + `qa-test-engineer`) | `rust-embed` SPA in `:8080`, static `musl` `./deploy-agent.sh`, 5-Gate E2E across 3 viewports Dark/Light. |
+| **Wave 0** (`DONE`) | [T001](./done/001-cargo-workspace-and-common-contracts.md) | 1 (`rust-backend-coder`) | Workspace compiles; `crates/common` DTOs, `TunnelFrame`, `AgentCommand`, `InStreamRedactor` tested. |
+| **Wave 1** (`DONE`) | [T002](./done/002-postgres16-migrations-rls-and-partitions.md), [T003](./done/003-control-plane-http-kernel-and-probes.md) | 2 (`database-engineer`, `rust-backend-coder`) | 14 PG16 tables + RLS (`app_user` `NOBYPASSRLS`) + `db::record_audit_event`; `/healthz`, `/readyz` (`10s` loop), `AppError` green. |
+| **Wave 2** (`DONE`) | [T004](./done/004-auth-argon2id-jwt-totp-stepup-and-rbac.md), [T013](./done/013-vue3-shell-tokens-primitives-and-login.md) | 2 (`rust-backend-coder`, `frontend-coder`) | Argon2id + JWT/refresh reuse detection + TOTP `30s` Step-Up; Vue 3 shell + `tokens.css` + `/login`. |
+| **Wave 3** (`DONE`) | [T005](./done/005-agent-outbound-tunnel-and-node-registry.md) | 1 (`rust-backend-coder`) | Agent WSS tunnel (`127.0.0.1:9100`, `CONTROL_PLANE_URL`/`AGENT_AUTH_TOKEN`) & `nodes` registry ready. |
+| **Wave 4A** (`DONE`) | [T006](./done/006-telemetry-proc-watch-unnest-and-rollup.md), [T007](./done/007-logs-4mib-slab-memchr-and-ws-batching.md), [T008](./done/008-zero-ssh-host-ops-docker-swarm-and-pty.md) | 3 (`rust-backend-coder` x3, disjoint files) | `15s` `/proc` + `UNNEST` + `1m` rollup; `4 MiB` `memchr` log ring + `100ms` WS; Docker/Swarm adapter + triple-gated PTY. |
+| **Wave 4B** (`DONE`) | [T009](./done/009-kubernetes-clusters-and-workloads-ops.md), [T010](./done/010-alerts-hysteresis-incidents-and-notifiers.md), [T011](./done/011-backups-x25519-streaming-verify-and-restore.md) | 3 (`rust-backend-coder` x3, disjoint files) | LAN `:6443` `kube-rs` + unified `/hosts/{id}/drain`; `alerts` hysteresis + notifiers; `X25519` backups + auditor verify + restore. |
+| **Wave 4C** (`DONE`) | [T012](./done/012-automation-playbooks-settings-and-audit.md) | 1 (`rust-backend-coder`) | Typed `automation` playbooks, masked settings, `/api/v1/workspaces/members*`, read-only `/api/v1/audit`. |
+| **Wave 5A** (`DONE`) | [T014](./done/014-vue3-operations-views-overview-hosts-workloads-logs.md), [T015](./done/015-vue3-governance-views-alerts-backups-automation-settings.md) | 2 (`frontend-coder` x2) | All 8 operational screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`). |
+| **Wave 5B** (`DONE`) | [T016](./done/016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md) | 1 (`devops` + `rust-backend-coder` + `qa-test-engineer`) | `rust-embed` SPA in `:8080`, static `musl` `./deploy-agent.sh`, `systemd`/Docker stack & QA evidence. |
 
 ## 2. Dependency DAG
 
@@ -119,21 +119,21 @@ k8sagents-rust/
 2. **Routing**: Rust tasks route exclusively to `rust-backend-coder`; PostgreSQL DDL to `database-engineer`/`rust-backend-coder`; UI to `frontend-coder`; packaging to `devops`; E2E to `qa-test-engineer`.
 3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets` with zero panics, zero mock theater, and `< 500` LOC/file (`<= 450` `.vue`).
 
-### Task Catalog (`001`–`016`)
+### Task Catalog (`001`–`016` — All `16/16` Completed & Archived in `done/`)
 
-1. [001-cargo-workspace-and-common-contracts.md](./001-cargo-workspace-and-common-contracts.md)
-2. [002-postgres16-migrations-rls-and-partitions.md](./002-postgres16-migrations-rls-and-partitions.md)
-3. [003-control-plane-http-kernel-and-probes.md](./003-control-plane-http-kernel-and-probes.md)
-4. [004-auth-argon2id-jwt-totp-stepup-and-rbac.md](./004-auth-argon2id-jwt-totp-stepup-and-rbac.md)
-5. [005-agent-outbound-tunnel-and-node-registry.md](./005-agent-outbound-tunnel-and-node-registry.md)
-6. [006-telemetry-proc-watch-unnest-and-rollup.md](./006-telemetry-proc-watch-unnest-and-rollup.md)
-7. [007-logs-4mib-slab-memchr-and-ws-batching.md](./007-logs-4mib-slab-memchr-and-ws-batching.md)
-8. [008-zero-ssh-host-ops-docker-swarm-and-pty.md](./008-zero-ssh-host-ops-docker-swarm-and-pty.md)
-9. [009-kubernetes-clusters-and-workloads-ops.md](./009-kubernetes-clusters-and-workloads-ops.md)
-10. [010-alerts-hysteresis-incidents-and-notifiers.md](./010-alerts-hysteresis-incidents-and-notifiers.md)
-11. [011-backups-x25519-streaming-verify-and-restore.md](./011-backups-x25519-streaming-verify-and-restore.md)
-12. [012-automation-playbooks-settings-and-audit.md](./012-automation-playbooks-settings-and-audit.md)
-13. [013-vue3-shell-tokens-primitives-and-login.md](./013-vue3-shell-tokens-primitives-and-login.md)
-14. [014-vue3-operations-views-overview-hosts-workloads-logs.md](./014-vue3-operations-views-overview-hosts-workloads-logs.md)
-15. [015-vue3-governance-views-alerts-backups-automation-settings.md](./015-vue3-governance-views-alerts-backups-automation-settings.md)
-16. [016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md](./016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md)
+1. [001-cargo-workspace-and-common-contracts.md](./done/001-cargo-workspace-and-common-contracts.md)
+2. [002-postgres16-migrations-rls-and-partitions.md](./done/002-postgres16-migrations-rls-and-partitions.md)
+3. [003-control-plane-http-kernel-and-probes.md](./done/003-control-plane-http-kernel-and-probes.md)
+4. [004-auth-argon2id-jwt-totp-stepup-and-rbac.md](./done/004-auth-argon2id-jwt-totp-stepup-and-rbac.md)
+5. [005-agent-outbound-tunnel-and-node-registry.md](./done/005-agent-outbound-tunnel-and-node-registry.md)
+6. [006-telemetry-proc-watch-unnest-and-rollup.md](./done/006-telemetry-proc-watch-unnest-and-rollup.md)
+7. [007-logs-4mib-slab-memchr-and-ws-batching.md](./done/007-logs-4mib-slab-memchr-and-ws-batching.md)
+8. [008-zero-ssh-host-ops-docker-swarm-and-pty.md](./done/008-zero-ssh-host-ops-docker-swarm-and-pty.md)
+9. [009-kubernetes-clusters-and-workloads-ops.md](./done/009-kubernetes-clusters-and-workloads-ops.md)
+10. [010-alerts-hysteresis-incidents-and-notifiers.md](./done/010-alerts-hysteresis-incidents-and-notifiers.md)
+11. [011-backups-x25519-streaming-verify-and-restore.md](./done/011-backups-x25519-streaming-verify-and-restore.md)
+12. [012-automation-playbooks-settings-and-audit.md](./done/012-automation-playbooks-settings-and-audit.md)
+13. [013-vue3-shell-tokens-primitives-and-login.md](./done/013-vue3-shell-tokens-primitives-and-login.md)
+14. [014-vue3-operations-views-overview-hosts-workloads-logs.md](./done/014-vue3-operations-views-overview-hosts-workloads-logs.md)
+15. [015-vue3-governance-views-alerts-backups-automation-settings.md](./done/015-vue3-governance-views-alerts-backups-automation-settings.md)
+16. [016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md](./done/016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md)

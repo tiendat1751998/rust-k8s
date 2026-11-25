@@ -15,6 +15,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=yes
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
 ReadOnlyPaths=/proc
 ReadWritePaths=-/var/run/docker.sock
 

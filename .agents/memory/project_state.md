@@ -1,6 +1,6 @@
 # Project State — Phase 1 Verified (`16/16`), ADR-009 Production Hardened & Phase 2.1 (`T017`–`T022`) Ready
 
-> Last Updated: `2026-11-25` | Base `main` `HEAD`: `bb702e1` | Active Docs Branch: `docs/wave3b-production-docs-and-specs` | Phase: **Phase 1 + ADR-009 Production Hardening Verified -> Phase 2.1 Enterprise Backup & Safe-Recovery (`T017`–`T022`) Pending Execution**
+> Last Updated: `2026-11-25` | Branch: `main` (`d095ff1`+) | Phase: **Phase 1 (`16/16`) + ADR-009 Production Hardening 100% Live PG16 & 5-Gate E2E Verified -> Phase 2.1 (`T017`–`T022`) Ready**
 
 ## 1. Current Workspace & Database State
 - **Phase 1 Task Backlog (`16/16` Completed)**:
@@ -17,13 +17,14 @@
 
 ## 2. Complete Verification Matrix (Post-ADR-009 Baseline)
 1. **Rust Workspace + All 9 Live-PG16 Integration Suites**:
-   - `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features -- --test-threads=1` -> **PASS** (`0` Clippy warnings, **`147/147` tests passed**, `0` skipped across all 9 live-PG16 integration suites plus `common`, `control-plane`, and `k8s-agent` unit suites).
-   - Release builds (`cargo build --release --bin control-plane` and `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) compile cleanly **without** `test-support` (zero test hooks in production binaries).
+   - `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features -- --test-threads=1` -> **PASS** (`0` Clippy warnings, **`148/148` tests passed**, `0` skipped across all 9 live-PG16 integration suites plus `common`, `control-plane`, and `k8s-agent` unit suites).
+   - Release builds (`cargo build --release --bin control-plane` and `cargo build --release --bin k8s-agent` / `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) compile cleanly **without** `test-support` (zero test hooks in production binaries).
 2. **Vue 3 SPA (`frontend-vue`)**:
-   - `npm ci && npm run build && npm test` -> **PASS** (Vite production assets embedded via `rust-embed`, **`5/5` spec files, `23/23` mounted Vitest tests passed**).
-3. **Live 5-Gate Zero-Theater E2E Sweep (Phase 1 Baseline)**:
-   - **27/27 (`9 routes × 3 viewports`) `scrollWidth <= clientWidth` PASS** across Desktop `1440x900`, Tablet `768x1024`, and Mobile `375x812` in Dark & Light modes with stateful `F5` reload persistence and 37 unblurred PNGs stored under [`docs/qa-evidence/2026-11-25/phase1-e2e/`](../../docs/qa-evidence/2026-11-25/phase1-e2e/).
+   - `npm ci && npm run type-check && npm run build && npm test` -> **PASS** (Vite production assets embedded via `rust-embed`, **`5/5` spec files, `24/24` mounted Vitest tests passed**).
+3. **Live 5-Gate Zero-Theater E2E Sweeps (`http://127.0.0.1:8080` + `10.10.10.133:5432/k8sagents`)**:
+   - **27/27 (`9 routes × 3 viewports`) `scrollWidth <= clientWidth` PASS** across Desktop `1440x900`, Tablet `768x1024`, and Mobile `375x812` in Dark & Light modes (`0` console errors, `0` unexpected `4xx/5xx`), verifying `APP_COOKIE_SECURE=false` + `APP_HSTS_ENABLED=false` local HTTP profile, `400 INVALID_INPUT` on missing `X-Workspace-Id`, dynamic DB workspace hydration on `/login`, `slo_target_pct = 99.95%` & `slo_window_days = 14` `F5` reload persistence + `/alerts?tab=slo` precision (`14D ACTUAL`), and `EnrollAgentModal` `/etc/k8s-agent/secrets.env` (`chmod 0600`) + `./deploy-agent.sh` flow.
+   - **Evidence Stored**: 37 Phase-1 PNGs under [`docs/qa-evidence/2026-11-25/phase1-e2e/`](../../docs/qa-evidence/2026-11-25/phase1-e2e/) + **18 ADR-009 Production Hardening PNGs** under [`docs/qa-evidence/2026-11-25/adr009-production-hardening/`](../../docs/qa-evidence/2026-11-25/adr009-production-hardening/).
 
 ## 3. Next Operational & Development Steps
-- Complete Wave 3A runtime/deploy packaging sync and execute Phase 2.1 Wave `6A` (`T017`) sequentially through `T022`.
+- Execute Phase 2.1 Wave `6A` (`T017`) sequentially through `T022`.
 - Cross-compile static `x86_64-unknown-linux-musl` `k8s-agent` (without `test-support`) and roll out to target Linux nodes via canonical [`./deploy-agent.sh`](../../deploy-agent.sh) (see [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md)).

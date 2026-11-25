@@ -66,5 +66,5 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 
 At Phase 1 ceiling (`200` nodes):
 - **Metric Ingestion**: `200 nodes / 15s` = `~13.3` batch inserts/sec (`~1.15M` raw rows/day; 7-day daily partitions pruned via instant `DROP TABLE`).
-- **WSS Control Connections**: `200` persistent outbound TLS WebSockets (`~12–16 MiB` Tokio socket/task state on `control-plane`, safely inside the `256 MiB` container limit).
+- **WSS Control Connections**: `200` persistent outbound TLS WebSockets (`~12–16 MiB` Tokio socket/task state on `control-plane`, safely inside the `512 MiB` container/systemd limit).
 - **Recommended Host Specs (Control Plane + PG16)**: `2 vCPU`, `1–2 GiB RAM`, NVMe SSD.

@@ -184,13 +184,13 @@ CREATE TABLE incidents (
 CREATE UNIQUE INDEX idx_incidents_open_fp ON incidents (workspace_id, fingerprint) WHERE status <> 'resolved';
 CREATE INDEX idx_incidents_feed ON incidents (workspace_id, status, opened_at DESC);
 
--- 11. backup_policies (Phase 2.1 drivers: postgres, volume_dir, mysql, mongodb, valkey; scheduled via SKIP LOCKED)
+-- 11. backup_policies (LIVE on HEAD: 'postgres','volume_dir'; Phase 2.1 Target T017 migration 0006 adds 3 drivers + columns marked below)
 CREATE TABLE backup_policies (
   id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id      UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   node_id           UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
   name              TEXT NOT NULL,
-  driver            TEXT NOT NULL CHECK (driver IN ('postgres', 'volume_dir', 'mysql', 'mongodb', 'valkey')),
+  driver            TEXT NOT NULL CHECK (driver IN ('postgres', 'volume_dir' /* Phase 2.1 Target (T017 0006): 'mysql', 'mongodb', 'valkey' */)),
   target_path_or_db TEXT NOT NULL,
   secret_ref        TEXT NOT NULL CHECK (secret_ref LIKE 'env:%'),
   x25519_public_key TEXT NOT NULL,
@@ -198,11 +198,13 @@ CREATE TABLE backup_policies (
   dest_uri          TEXT NOT NULL,
   cron_expr         TEXT NOT NULL,
   retention_count   INTEGER NOT NULL DEFAULT 14 CHECK (retention_count >= 1),
+  -- Phase 2.1 Target (T017 migration 0006, PENDING — not yet in 0001..0005 on HEAD):
   timeout_secs      INTEGER NOT NULL DEFAULT 1800 CHECK (timeout_secs BETWEEN 60 AND 14400),
   bwlimit_kbps      INTEGER CHECK (bwlimit_kbps IS NULL OR bwlimit_kbps BETWEEN 256 AND 10485760),
   auto_verify       BOOLEAN NOT NULL DEFAULT true,
   retention_policy  JSONB NOT NULL DEFAULT '{}'::jsonb,
   driver_options    JSONB NOT NULL DEFAULT '{}'::jsonb,
+  -- LIVE on HEAD (0004):
   enabled           BOOLEAN NOT NULL DEFAULT true,
   next_run_at       TIMESTAMPTZ NOT NULL,
   locked_until      TIMESTAMPTZ,
@@ -210,33 +212,38 @@ CREATE TABLE backup_policies (
 );
 CREATE INDEX idx_backup_policies_due ON backup_policies (next_run_at) WHERE enabled = true;
 
--- 12. backup_runs (11-stage phase, live progress, verification timestamp & pre-restore lineage)
+-- 12. backup_runs (LIVE on HEAD: 0004 columns; Phase 2.1 Target T017 migration 0006 adds pre_restore + progress/lineage columns marked below)
 CREATE TABLE backup_runs (
   id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id       UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   policy_id          UUID NOT NULL REFERENCES backup_policies(id) ON DELETE CASCADE,
   node_id            UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  trigger_kind       TEXT NOT NULL CHECK (trigger_kind IN ('cron', 'manual', 'verify', 'restore', 'pre_restore')),
+  trigger_kind       TEXT NOT NULL CHECK (trigger_kind IN ('cron', 'manual', 'verify', 'restore' /* Phase 2.1 Target (T017 0006): 'pre_restore' */)),
   status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+  -- Phase 2.1 Target (T017 migration 0006, PENDING — not yet in 0001..0005 on HEAD):
   phase              TEXT NOT NULL DEFAULT 'queued' CHECK (phase IN (
     'queued', 'preflight', 'dumping', 'encrypting', 'uploading',
     'verifying', 'restoring', 'swapping', 'rolled_back', 'completed', 'failed'
   )),
   progress_bytes     BIGINT NOT NULL DEFAULT 0 CHECK (progress_bytes >= 0),
   throughput_bps     BIGINT CHECK (throughput_bps IS NULL OR throughput_bps >= 0),
+  -- LIVE on HEAD (0004):
   artifact_uri       TEXT,
   sha256_manifest    TEXT,
   bytes_uncompressed BIGINT,
   bytes_compressed   BIGINT,
+  -- Phase 2.1 Target (T017 migration 0006, PENDING):
   verified_at        TIMESTAMPTZ,
   source_run_id      UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
   pre_restore_run_id UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
   run_metadata       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  -- LIVE on HEAD (0004):
   error_message      TEXT,
   started_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   finished_at        TIMESTAMPTZ
 );
 CREATE INDEX idx_backup_runs_policy ON backup_runs (workspace_id, policy_id, started_at DESC);
+-- Phase 2.1 Target (T017 migration 0006, PENDING):
 CREATE INDEX idx_backup_runs_active ON backup_runs (workspace_id, status, started_at DESC)
   WHERE status IN ('queued', 'running');
 CREATE INDEX idx_backup_runs_verified ON backup_runs (workspace_id, policy_id, verified_at DESC)
@@ -305,6 +312,6 @@ REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;
 
 The `control-plane` maintenance loop pre-creates partitions 3 days/2 months ahead and claims due `backup_policies` / `automation_playbooks` rows via `FOR UPDATE SKIP LOCKED`.
 
-## 6. Phase 2 Schema Evolution Note (`0006_phase2_1_enterprise_backups.sql`)
+## 6. Phase 2 Schema Evolution Note (`0006_phase2_1_enterprise_backups.sql` — `Phase 2.1 Target: T017, PENDING`)
 
-Migration `0006_phase2_1_enterprise_backups.sql` adds the Phase 2.1 multi-DB drivers (`mysql`, `mongodb`, `valkey`), `pre_restore` / `phase` / progress / lineage columns, `bwlimit_kbps`, `timeout_secs`, `auto_verify`, and `retention_policy` / `driver_options` JSONB directly onto `backup_policies` (table 11) and `backup_runs` (table 12) while keeping the exact **14-table** core architecture unchanged.
+On `HEAD`, migrations `0001..0005` are implemented. Upcoming migration `0006_phase2_1_enterprise_backups.sql` (`Phase 2.1 Target: T017`, `PENDING`) will add the Phase 2.1 multi-DB drivers (`mysql`, `mongodb`, `valkey`), `pre_restore` / `phase` / progress / lineage columns, `bwlimit_kbps`, `timeout_secs`, `auto_verify`, and `retention_policy` / `driver_options` JSONB directly onto `backup_policies` (table 11) and `backup_runs` (table 12) while preserving the exact **14-table** core architecture.

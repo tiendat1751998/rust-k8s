@@ -20,7 +20,7 @@
 | Header | Required | Default / Semantics |
 | :--- | :--- | :--- |
 | `Authorization` | Yes (`/api/v1/*`, except `/auth/login`, `/auth/refresh`, `/agents/tunnel` handshake) | `Bearer <short-lived-jwt>` (`15m` TTL) or `Bearer <api_key>` (`auth_sessions`) |
-| `X-Workspace-Id` | Optional | UUID; defaults to `00000000-0000-0000-0000-000000000001`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
+| `X-Workspace-Id` | Required on tenant routes | Explicit UUID (zero silent fallback to `00000000-0000-0000-0000-000000000001`; missing or blank header fails fast with `400 INVALID_INPUT`). Scoped API keys validate against their bound `workspace_id`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
 | `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Rollback Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
 | `X-Request-Id` | Optional | Client UUID echoed back; generated server-side if omitted. |
 
@@ -69,7 +69,7 @@ Axum `AppError` implements `IntoResponse`; internal SQLx/filesystem causes are l
 | Endpoint | Behavior & Payload | SLA |
 | :--- | :--- | :--- |
 | `GET /healthz` | Process event-loop liveness only (`200 OK`). Zero DB or network calls. `{"status":"ok","service":"control-plane","version":"0.1.0"}` | `< 1 ms` p50 / `< 5 ms` p99 |
-| `GET /readyz` | Reads lock-free in-memory snapshot updated by a **10-second background Tokio probe loop** (`postgres` + `tunnel_hub`). Zero per-request DB blocking. Returns `200` or `503`. | `< 1 ms` p50 / `< 5 ms` p99 |
+| `GET /readyz` | Reads lock-free watch snapshot updated by a background Tokio probe loop (`READINESS_PROBE_INTERVAL_SECS=10` default; dynamic stale cutoff `max(interval * 3, 30s)`, checking `postgres` + `tunnel_hub`). Zero per-request DB blocking. Returns `200` or `503`. | `< 1 ms` p50 / `< 5 ms` p99 |
 | `GET /metrics` | Prometheus text exposition (`crates/control-plane` on `:8080`, `crates/k8s-agent` on `127.0.0.1:9100`). | `< 5 ms` |
 
 Example `/readyz` response:
@@ -89,13 +89,13 @@ Example `/readyz` response:
 ### Group 1 — `auth` (`auth` module)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/login` | Public | Verify email + Argon2id password; returns JWT+Refresh or `mfa_challenge_token`. |
-| `POST` | `/api/v1/auth/login/mfa` | `mfa_challenge` | Verify 6-digit TOTP or recovery code; issues JWT + rotating refresh cookie. |
-| `POST` | `/api/v1/auth/refresh` | Refresh Cookie | Constant-time SHA-256 session lookup + atomic token rotation in `auth_sessions`. |
-| `POST` | `/api/v1/auth/logout` | Any auth | Revoke `auth_sessions` row (`revoked_at = now()`) & clear refresh cookie. |
-| `GET` | `/api/v1/auth/me` | Any auth | Current user profile, active workspace (`X-Workspace-Id`), role (`admin|operator|viewer`), TOTP status. |
-| `POST` | `/api/v1/auth/totp/enroll` | Any auth | Generate encrypted `totp_secret_enc` (`otpauth://`) + hashed recovery codes. |
-| `POST` | `/api/v1/auth/totp/verify` | Any auth | Confirm TOTP enrollment or disable (`password + totp_code`). |
+| `POST` | `/api/v1/auth/login` | Public | Verify email + Argon2id password; resolves active workspace from `workspace_members` in PostgreSQL (`403 FORBIDDEN` if zero memberships); returns JWT+Refresh or `mfa_challenge_token`. |
+| `POST` | `/api/v1/auth/login/mfa` | `mfa_challenge` | Verify 6-digit TOTP or recovery code; resolves workspace from `workspace_members` (`403 FORBIDDEN` if none); issues JWT + rotating refresh cookie. |
+| `POST` | `/api/v1/auth/refresh` | Refresh Cookie | Constant-time SHA-256 session lookup + atomic token rotation in `auth_sessions` using DB-bound `workspace_id`. |
+| `POST` | `/api/v1/auth/logout` | Any auth | Revoke `auth_sessions` row (`revoked_at = now()`) & clear refresh cookie (`APP_COOKIE_SECURE`-aware). |
+| `GET` | `/api/v1/auth/me` | Any auth | Current user profile, active workspace resolved from DB (`workspace_members`) or explicit `X-Workspace-Id`, role (`admin|operator|viewer`), TOTP status; scoped API keys narrow `profile.workspaces` strictly to the key's bound workspace. |
+| `POST` | `/api/v1/auth/totp/enroll` | Session auth only | Generate encrypted `totp_secret_enc` (`otpauth://`) + hashed recovery codes. Scoped API keys / non-session callers fail with `403 FORBIDDEN`. |
+| `POST` | `/api/v1/auth/totp/verify` | Session auth only | Confirm TOTP enrollment or disable (`password + totp_code`). Scoped API keys / non-session callers fail with `403 FORBIDDEN`. |
 | `POST` | `/api/v1/auth/step-up` | Any auth | Verify fresh 6-digit TOTP; stamps `totp_verified_at` and issues **`30s`** `X-Step-Up-Token`. |
 | `POST` | `/api/v1/auth/ws-ticket` | Any auth | Issue single-use `30s` WebSocket ticket (prevents JWT in URL logs). |
 | `GET` | `/api/v1/auth/api-keys` | `admin` | List workspace-scoped API keys (`auth_sessions` `token_kind = 'api_key'`, masked metadata only). |
@@ -150,27 +150,27 @@ Example `/readyz` response:
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
 | `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/alerts/rules` (`/{id}`) | `viewer+` / `operator+` | Manage `alert_rules` (`window_secs` validated `15..=86400` at API boundary, `severity IN ('info','warning','critical')`, `silenced_until`, `notify_channels`). |
-| `GET` | `/api/v1/alerts/slos` | `viewer+` | 30-day availability & error-budget rollups computed from `incidents` + `node_metrics_1m`. |
+| `GET` | `/api/v1/alerts/slos` | `viewer+` | Error-budget & availability rollups computed from `incidents` + `node_metrics_1m` using effective workspace `slo_target_pct` and `slo_window_days` (`workspaces.settings` overriding `AppConfig` `SLO_DEFAULT_TARGET_PCT=99.9` / `SLO_WINDOW_DAYS=30`). |
 | `GET` | `/api/v1/incidents` (`/{id}`) | `viewer+` | Cursor-paginated `incidents` filtered by `status` (`open|acknowledged|resolved`), `severity`. |
 | `POST` | `/api/v1/incidents/{id}/{ack,resolve}` | `operator+` | Transition `incidents.status` (`open -> acknowledged -> resolved`) + `audit_events` entry. |
 
 ### Group 8 — `backups` (`backups` module)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir','mysql','mongodb','valkey')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`); per-driver `target_path_or_db` (`<db>` \| `docker:<container>/<db>` for SQL/Mongo, `<abs_dir>` for `volume_dir`, `[systemd:<unit>:]<abs_rdb_path>` \| `docker:<container>:<container_rdb_path>` for `valkey`). |
-| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Returns **`202 Accepted`** `ApiEnvelope<BackupRunDto>` (`status = 'queued'`, `phase = 'queued'`); dispatches `AgentCommand::RunBackup` asynchronously over `TunnelFrame`. |
-| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued\|running\|succeeded\|failed`, `phase`, `progress_bytes`, `throughput_bps`, `verified_at`, `source_run_id`, `pre_restore_run_id`, `run_metadata`, `sha256_manifest`). |
-| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) or `local_nfs` reader to verify object lock, `X25519` header, and `sha256_manifest`, stamping `verified_at`. |
-| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`{ run: BackupRunDto, dry_run, message, detail }` with `run.status = 'queued'`, `run.phase = 'queued'`); preserves `secret_ref` alongside `target_node_id`, `target_path_or_db_override`, `create_pre_restore_snapshot`, transient `X25519` private key, and pre-signed S3 `GET` TTL `policy.timeout_secs.clamp(300, 3600)` (`s3_sigv4` max `3600s`). |
-| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`run.status = 'queued'`, `run.phase = 'queued'`); restores linked `pre_restore_run_id` (`trigger_kind = 'pre_restore'`) onto persisted `effective_target_path_or_db` & `effective_secret_ref`. |
-| `GET` | `/api/v1/backups/storage/summary` | `viewer+` | Aggregated storage telemetry per `dest_kind` (`s3_worm`, `local_nfs`): compressed bytes, snapshot counts, verified ratio, and `last_verified_at`. |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | **LIVE on `HEAD`**: CRUD `backup_policies` (`driver IN ('postgres','volume_dir')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `retention_count`). **`(Phase 2.1 Target: T017–T022)`**: adds `mysql`, `mongodb`, `valkey`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`, and `docker:<container>/...` / `[systemd:<unit>:]...` targets. |
+| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | **LIVE on `HEAD`**: Synchronous `200 OK` `ApiEnvelope<BackupRunDto>` awaiting `AgentCommand::RunBackup`. **`(Phase 2.1 Target: T020)`**: async **`202 Accepted`** `ApiEnvelope<BackupRunDto>` (`status = 'queued'`, `phase = 'queued'`). |
+| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | **LIVE on `HEAD`**: Cursor ledger of `backup_runs` (`trigger_kind IN ('cron','manual','verify','restore')`, `status IN ('queued','running','succeeded','failed')`, `artifact_uri`, `sha256_manifest`, `bytes_*`). **`(Phase 2.1 Target: T017/T020)`**: adds `pre_restore`, `phase`, `progress_bytes`, `throughput_bps`, `verified_at`, `source_run_id`, `pre_restore_run_id`, `run_metadata`. |
+| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | **LIVE on `HEAD`**: `control-plane` uses dedicated read-only S3 auditor credential (`S3_AUDITOR_ACCESS_KEY_ID` + `S3_AUDITOR_SECRET_ACCESS_KEY` + mandatory `S3_AUDITOR_REGION`, validated via shared `common::s3`) or `local_nfs` reader to verify object lock, `X25519` header, and `sha256_manifest`. **`(Phase 2.1 Target: T020)`**: stamps `verified_at` and runs `auto_verify`. |
+| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | **LIVE on `HEAD`**: Synchronous `200 OK` `ApiEnvelope<RestoreRunResponse>` (`{ run, dry_run, message, detail }`) using single-object pre-signed S3 `GET` URL (`<= 300s` in `s3_sigv4.rs:90`). **`(Phase 2.1 Target: T020)`**: async **`202 Accepted`**, `target_node_id`, `target_path_or_db_override`, `create_pre_restore_snapshot`, and presigned TTL `policy.timeout_secs.clamp(300, 3600)`. |
+| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | **`(Phase 2.1 Target: T020 — not yet mounted on HEAD)`**: Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>`; restores linked `pre_restore_run_id` (`trigger_kind = 'pre_restore'`) onto persisted `effective_target_path_or_db` & `effective_secret_ref`. |
+| `GET` | `/api/v1/backups/storage/summary` | `viewer+` | **`(Phase 2.1 Target: T020 — not yet mounted on HEAD)`**: Aggregated storage telemetry per `dest_kind` (`s3_worm`, `local_nfs`): compressed bytes, snapshot counts, verified ratio, and `last_verified_at`. |
 
 ### Group 9 — `automation` & `settings`/`audit` (`automation` & `auth` modules)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
 | `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/automation/playbooks` (`/{id}`) | `viewer+` / `admin` | Manage `automation_playbooks` (`trigger_kind IN ('incident','node_offline','cron')`, typed `compiled_command`). |
 | `POST` | `/api/v1/automation/playbooks/{id}/trigger` | `operator+` | Execute typed `AgentCommand` playbook on target node and record in `audit_events`. |
-| `GET`/`PUT` | `/api/v1/settings` | `admin` | Manage `workspaces.settings` JSONB (retention, `X25519` backup public key, Webhook & Telegram channels). |
+| `GET`/`PUT` | `/api/v1/settings` | `admin` | Manage `workspaces.settings` JSONB (retention, raw 32-byte `X25519` backup public key, `slo_target_pct` in `(0.0, 100.0]`, `slo_window_days` in `1..=365`, Webhook & Telegram channels). |
 | `POST` | `/api/v1/settings/channels/test` | `admin` | Send synthetic test alert to configured Webhook or Telegram bot channel. |
 | `GET`/`POST`/`PATCH`/`DELETE` | `/api/v1/workspaces/members` (`/{user_id}`) | `admin` | Manage `workspace_members` RBAC (`admin`, `operator`, `viewer`) & workspace `api_key` tokens. |
 | `GET` | `/api/v1/audit` | `admin` | Cursor-paginated immutable `audit_events` (`actor_user_id`, `action`, `target_type`, `metadata`, `occurred_at`). |
@@ -181,4 +181,4 @@ Example `/readyz` response:
 
 - **Log Stream `100 ms` Batch (`/api/v1/logs/stream`)**: Emits `{"type":"log_batch","seq":1042,"dropped":0,"items":[{"ts":"...","node":"edge-01","source":"docker:api","level":"WARN","line":"... [REDACTED]"}]}` every **`100 ms`** or **`200` lines**, whichever comes first.
 - **Exec & Step-Up Host PTY WS**: Client sends `{"type":"stdin","data_b64":"..."}` / `{"type":"resize","cols":120,"rows":36}`; server emits `stdout`/`stderr`/`exit`. Idle timeouts: `15m` (Exec), `30m` max (`Host PTY`).
-- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat = 1` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch = 2`, `LogBatch = 3`, `RpcRequest = 4`, `RpcResponse = 5`, `StreamData = 6`, `StreamClose = 7`, and `BackupProgress = 8` (`BackupProgressFrame { run_id, phase, bytes_processed, throughput_bps, log_line }` scrubbed by `InStreamRedactor`, renewing `backup_policies.locked_until`; `<= 1 MiB` frame cap).
+- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: **LIVE on `HEAD`**: Multiplexes `Heartbeat = 1` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch = 2`, `LogBatch = 3`, `RpcRequest = 4`, `RpcResponse = 5`, `StreamData = 6`, and `StreamClose = 7` (`<= 1 MiB` frame cap). **`(Phase 2.1 Target: T017/T020)`**: adds `BackupProgress = 8` (`BackupProgressFrame { run_id, phase, bytes_processed, throughput_bps, log_line }` scrubbed by `InStreamRedactor`, renewing `backup_policies.locked_until`).

@@ -5,7 +5,7 @@
 ## 1. Canonical System Specification (Locked)
 - **Mission**: Zero-SSH Self-Hosted Infrastructure Control Plane for Bare-Metal Linux Hosts, Docker (Standalone & Swarm), and Kubernetes Clusters (target scale: **1–200 nodes**).
 - **Cargo Workspace (Rust 2024, 3 crates, 2 binaries)**:
-  - `crates/common` — Shared DTOs, domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), compiled `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`.
+  - `crates/common` — Shared DTOs, domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), compiled `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, shared `common::s3` canonicalization/validation helpers.
   - `crates/control-plane` — Binary on `:8080` (`axum` + `tower` + `sqlx` PostgreSQL 16 + `kube-rs` direct LAN `:6443` + Outbound Agent Tunnel Hub + `rust-embed` Vue 3 UI; dev Vite UI on `:3000`).
   - `crates/k8s-agent` — Static `musl` Linux binary (`#[tokio::main(flavor = "current_thread")]`, `< 20 MiB` RSS, `< 0.5%` idle CPU); loopback-only health on `127.0.0.1:9100`, **zero public inbound ports**; persistent Outbound Keep-Alive WSS/TLS stream to `control-plane :8080/api/v1/agents/tunnel`; `/proc` metrics via `tokio::sync::watch`, `bollard` over `/var/run/docker.sock` (Docker Standalone & Swarm), `4 MiB` `dmesg`-style byte-ring + `inotify` + `memchr` SIMD `8 KB` log scanner + `mpsc::channel(512)` `try_send`; opt-in TOTP-gated Host PTY **off by default** (`AGENT_ENABLE_HOST_SHELL=false`).
 - **Exact Phase-1 Counts**:
@@ -27,9 +27,10 @@
 ## 3. Hard Rust, Architecture & Quality Invariants
 - **`ponytail` & Readable Rust 2024**: Write clear, boring Rust readable by developers new to Rust. Prefer concrete structs/enums and plain functions over single-implementation traits, `macro_rules!`/proc-macro magic, lifetime gymnastics, or `Pin<Box<dyn Future>>`.
 - **Zero Production Panics & Zero Theater (`LES-001`, `LES-002`)**: Strictly forbid `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `let _ = fallible()`, unjustified `unsafe` (requires explicit necessity + `// SAFETY:` proof), and ALL mock/fake/seed-theater data in production.
+- **Configuration Discipline, Zero Silent Fallbacks & `test-support` Isolation (`LES-007`)**: Parse env vars exclusively in `config/` modules (`AppConfig` / `AgentConfig`) with fail-fast validation and zero orphaned `::default()` wiring; forbid silent `DEFAULT_WORKSPACE_ID` / `00000000-0000-0000-0000-000000000001` runtime fallbacks (tenant routes return `400 INVALID_INPUT` when `X-Workspace-Id` is omitted); isolate test-only TLS/SSRF/loopback overrides behind `#[cfg(any(test, feature = "test-support"))]` so `--release` builds omit `test-support`; derive Linux page size dynamically from `/proc/self/auxv` (`AT_PAGESZ`).
 - **Mandatory Pre-Merge Rust Gate**:
   ```bash
-  cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets
+  cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
   ```
 - **Strict `< 500 lines/file` Ceiling**: Across `.rs`, `.vue`, `.ts`, and `.css`. `.vue` single-file components keep template + script + `<style scoped>` together `<= 450` lines.
 - **Calm Operational UI (`tokens.css`) & 5-Gate E2E QA (`LES-003`)**: Dual-theme tokens only (zero neon hex or `rgba(15, 23, 42, ...)` outside `tokens.css`), `6px` dot + neutral text for healthy states, `<Teleport to="body">` modals. `qa-test-engineer` sweeps **8/8** screens + `/login` live against `:8080` + PG16 across `1440x900`, `768x1024`, `375x812` Dark & Light, verifies `F5` reload persistence, and resets viewport to `1440x900`.

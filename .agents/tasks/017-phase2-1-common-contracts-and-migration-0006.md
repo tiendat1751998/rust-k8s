@@ -27,7 +27,7 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
   - `crates/common/src/tunnel/command.rs` — Re-export `BackupDriver`/`BackupDriverOptions`/`RetentionPolicySpec`, extend `AgentCommand::{RunBackup, RunRestore}` with `bwlimit_kbps`, `timeout_secs`, `driver_options` + `validate()`.
   - `crates/common/src/tunnel/mod.rs` — Add `FrameKind::BackupProgress = 8` (`from_u8`, encode/decode helpers) and extend `WireRunRestore` (`bwlimit_kbps`, `timeout_secs`, `driver_options`).
   - `crates/common/src/tunnel/dto.rs` — Add `#[serde(default)] run_metadata: serde_json::Value` to `BackupManifestInfo`.
-  - `crates/control-plane/src/backups/{mod,validation,dispatch,restore}.rs`, `crates/control-plane/src/inventory/tunnel_session.rs`, `crates/k8s-agent/src/{tunnel_client/io.rs,dispatcher/mod.rs,backup/mod.rs}` *(minimal workspace-compatibility match arms)* — Handle new `BackupDriver::{Mysql, Mongodb, Valkey}` variants with `InvalidInput("driver pending Wave 6B")` and `FrameKind::BackupProgress` as a no-op until `T018`–`T020` land, so `T017`'s `cargo test --all-targets` compiles and passes cleanly.
+  - `crates/control-plane/src/backups/{mod,validation,dispatch,restore}.rs`, `crates/control-plane/src/inventory/tunnel_session.rs`, `crates/k8s-agent/src/{tunnel_client/io.rs,dispatcher/mod.rs,backup/mod.rs}` *(minimal workspace-compatibility match arms)* — Handle new `BackupDriver::{Mysql, Mongodb, Valkey}` variants with `InvalidInput("driver pending Wave 6B")` and `FrameKind::BackupProgress` as a no-op until `T018`–`T020` land, so `T017`'s `cargo test --workspace --all-targets --all-features` compiles and passes cleanly.
   - `crates/common/tests/contracts.rs` — Contract round-trip, `#[serde(deny_unknown_fields)]`, `BackupProgressFrame` redaction, and `FrameKind::BackupProgress = 8` decode tests.
 - **Produces**:
 
@@ -74,7 +74,7 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
 
 Run from `D:\project\k8sagents-rust`:
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets
+cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 - [ ] `TunnelFrame` binary encode/decode test verifies `FrameKind::BackupProgress = 8` round-trip and rejects unknown kind `9` or oversize frames (`> 1 MiB`).
 - [ ] `BackupDriverOptions` and `RetentionPolicySpec` tests reject unknown fields (`deny_unknown_fields`), out-of-range `timeout_secs` (`< 60` / `> 14400`), and out-of-range `bwlimit_kbps` (`< 256` / `> 10_485_760`).

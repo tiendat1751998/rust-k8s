@@ -77,7 +77,7 @@ tx.commit().await?;
 
 ## 6. Security, Secrets & Anti-Theater Rules
 
-- **Secret redaction**: Wrap secrets in `secrecy::SecretString` or custom `Debug` redaction; list sensitive args in `#[tracing::instrument(skip(self, pool, secret, token))]`. Pass log streams through `InStreamRedactor`.
+- **Secret redaction & Config Discipline (`LES-007`)**: Parse all environment variables solely inside `config/` (`AppConfig` / `AgentConfig`) with fail-fast startup validation and zero silent `DEFAULT_WORKSPACE_ID` tenant fallbacks (`400 INVALID_INPUT` when `X-Workspace-Id` is missing). Wrap secrets in `secrecy::SecretString` or custom `Debug` redaction; list sensitive args in `#[tracing::instrument(skip(self, pool, secret, token))]`. Pass log streams through `InStreamRedactor`, and gate all test-only TLS/SSRF/loopback relaxations behind `#[cfg(any(test, feature = "test-support"))]`.
 - **Backup & shell isolation**: Reference target DB credentials exclusively via Agent-Local Secret Refs (`env:...`); keep `AGENT_ENABLE_HOST_SHELL=false` by default and gate Host PTY + Backup Restore behind TOTP step-up verification.
 - **Zero mock/fake theater**: Never fabricate `100%` metrics, synthetic nodes, or fake healthy statuses. Offline or unmeasured hosts/clusters explicitly display `--` and preserve real `checked_at` timestamps.
 
@@ -89,10 +89,10 @@ tx.commit().await?;
 
 ## 8. Pre-Merge Verification Gate & Phase Boundary
 
-Every Rust change must pass locally before `reviewer` sign-off:
+Every Rust change must pass locally before `reviewer` sign-off (production `--release` binaries compile separately **without** `test-support`):
 
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets
+cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 
-Keep Phase 1 strictly within the locked scope (`PostgreSQL` + `Volume/Directory` backups); Phase 2 backlog items (`MySQL/MariaDB`, `MongoDB`, and `Valkey` in-memory RDB snapshot backup drivers, Helm v3 UI/API, async LLM RCA, GitOps/Telegram bot, S3 `.zst` cold logs, K8s-over-Tunnel relay) remain out of scope until Phase 1 stabilizes.
+Phase 1 (`PostgreSQL` + `Volume/Directory` encrypted backups) plus `ADR-009` hardening are complete on `HEAD`. Phase 2.1 (`T017`–`T022`: `MySQL/MariaDB`, `MongoDB`, and `Valkey` RDB snapshot drivers, `docker:<container>/...` exec, async `202` jobs, `pre_restore`/rollback, GFS retention, and failure alerts) is the active `PENDING` Wave 6 backlog; Phases 2.2–2.5 (`Helm v3` UI/API, async LLM RCA, GitOps/Telegram callbacks, S3 `.zst` cold logs, K8s-over-Tunnel relay) remain future roadmap epics.

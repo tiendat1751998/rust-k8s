@@ -24,7 +24,7 @@
 | Persona | Canonical Role | Fleet Size | Primary Goals & Workflows |
 | :--- | :--- | :--- | :--- |
 | **Solo Self-Hoster / Platform Owner** | `admin` | `1–15` nodes | Deploy single binary + PG16 in 5 minutes; enroll VPS/homelab nodes; configure encrypted `postgres` & `volume_dir` backups to S3 WORM or NFS; manage users & Host PTY. |
-| **DevOps / SRE Lead** | `admin` | `15–200` nodes | Isolate environments via PostgreSQL RLS workspaces (`default: 00000000-0000-0000-0000-000000000001`); enforce TOTP 2FA & 30s Step-Up gates; manage alert rules, playbooks, and audit exports. |
+| **DevOps / SRE Lead** | `admin` | `15–200` nodes | Isolate environments via PostgreSQL RLS workspaces (migration `0001` seeds initial `default` workspace `00000000-0000-0000-0000-000000000001`; all tenant routes require explicit `X-Workspace-Id` with zero silent runtime fallback); enforce TOTP 2FA & 30s Step-Up gates; manage alert rules, playbooks, and audit exports. |
 | **On-Call Engineer** | `operator` | `1–200` nodes | Triage active incidents (`ack`/`resolve`); inspect live `100 ms` micro-batched logs; scale/restart/rollback K8s & Docker workloads; drain nodes (with Step-Up); run Container Exec WS. |
 | **Auditor / Read-Only Reviewer** | `viewer` | `1–200` nodes | Inspect overview telemetry, host health, workload status, logs, alert history, and backup verification ledger without mutation permissions. |
 
@@ -50,7 +50,7 @@
 | 4 | `/workloads` | Operations | `?tab=deployments\|containers\|explorer`; K8s Deployments/Pods/Explorer (`:6443`) + Standalone Docker & Swarm (`bollard`); scale/restart/rollback/YAML apply + Exec WS + Pod SSE logs. |
 | 5 | `/logs` | Operations | `100 ms` micro-batch WS stream (`<= 200` lines/batch), `VirtualWindow` 60 FPS scroll, `InStreamRedactor` + `[repeated xN]`, `journalctl` + ring history query, dropped-frame alert banner. |
 | 6 | `/alerts` | Governance | `?tab=incidents\|rules\|slo`; `info`/`warning`/`critical` incident triage (`open -> acknowledged -> resolved`), alert threshold rules & silences, 30d SLO error-budget rollup. |
-| 7 | `/backups` | Governance | `?tab=snapshots\|policies\|storage`; `postgres`, `mysql`, `mongodb`, `valkey` & `volume_dir` via Host CLI or `docker:<container>/...` + `env:*` refs, `zstd`+`X25519`+`AES-256-GCM`, async `202` progress, `statvfs` guard, GFS retention, `auto_verify`, 3-layer rollback & Step-Up cross-node/clone restore. |
+| 7 | `/backups` | Governance | `?tab=snapshots\|policies\|storage`; **LIVE on `HEAD`**: `postgres` + `volume_dir` + `env:*` refs, `zstd`+`X25519`+`AES-256-GCM`, S3 verify & Step-Up restore; **`(Phase 2.1 Target: T017–T021)`**: `mysql`/`mongodb`/`valkey`, `docker:<container>/...`, async `202` progress, `statvfs`, GFS, `auto_verify`, 3-layer rollback & cross-node/clone restore. |
 | 8 | `/automation` | Governance | `?tab=playbooks\|history`; `incident`/`node_offline`/`cron` triggers bound strictly to compiled `AgentCommand` enum variants (zero arbitrary shell scripts); execution output drawer. |
 | 9 | `/settings` | Governance | `?tab=general\|access\|channels\|audit`; workspace prefs, TOTP 2FA setup, X25519 public key config, RBAC (`admin|operator|viewer`), Webhook/Telegram channels, `audit_events` ledger. |
 

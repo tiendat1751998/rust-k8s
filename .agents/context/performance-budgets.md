@@ -28,7 +28,7 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 
 | Metric | Target | Hard Limit | Notes |
 | :--- | :--- | :--- | :--- |
-| **Control Plane RSS (Idle)** | **`40–120 MiB`** | **`256 MiB` limit** | Includes embedded Vue 3 SPA (`rust-embed`); `512 MiB` burst recommended for `> 100` concurrent WS log viewers. |
+| **Control Plane RSS (Idle)** | **`40–120 MiB`** | **`512 MiB` limit** | Includes embedded Vue 3 SPA (`rust-embed`) + concurrent 64 MiB Argon2id KDF lanes (`MemoryMax=512M` in `systemd`). |
 | **Cold Start Time** | **`< 500 ms`** | `1000 ms` | Process launch -> `sqlx::migrate!` -> PgPool init -> `:8080` bind -> background 10s probe started. |
 | **PostgreSQL 16 Pool** | `min = 5`, `max = 25` | `acquire_timeout = 3s` | Zero HTTP/RPC calls inside open DB transactions ([coding-standards.md](./coding-standards.md)). |
 | **Slow Query Warning** | `> 100 ms` | Logged via `tracing::warn!` | Logs query label + `request_id`; never logs bound secret parameters. |
@@ -41,7 +41,7 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 | Operation | p50 | p99 | Timeout / Failure Policy |
 | :--- | :--- | :--- | :--- |
 | **`GET /healthz`** | **`< 1 ms`** | **`< 5 ms`** | Pure in-memory Axum handler; zero DB/network calls. |
-| **`GET /readyz`** | **`< 1 ms`** | **`< 5 ms`** | Reads lock-free atomic/in-memory state refreshed every **`10s`** by background probe worker (zero per-request blocking; zero fake 5-minute TTL masks). |
+| **`GET /readyz`** | **`< 1 ms`** | **`< 5 ms`** | Reads lock-free watch snapshot refreshed every **`10s`** (`READINESS_PROBE_INTERVAL_SECS`; stale cutoff `max(interval * 3, 30s)`) by background probe worker (zero per-request blocking; zero fake masks). |
 | **PG16 Point Read (`PK`/`UUID` + RLS)** | **`< 3 ms`** | **`< 15 ms`** | Indexed lookup on LAN PostgreSQL 16 (`SELECT NULLIF(current_setting(...))` evaluated once per query). |
 | **PG16 Filtered List (`LIMIT <= 100`)** | **`< 10 ms`** | **`< 40 ms`** | Keyset cursor pagination + composite `(workspace_id, ...)` indexes. |
 | **Argon2id Login (`64 MiB`, `t=3`, `p=1`)** | **`50–150 ms`** | **`< 250 ms`** | Offloaded to `spawn_blocking` + semaphore concurrency guard to protect executor & RAM. |

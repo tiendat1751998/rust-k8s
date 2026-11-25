@@ -36,7 +36,7 @@
 2. **Agent Enrollment**: In `/hosts`, `admin` issues a short-lived hashed enrollment token (`POST /api/v1/agents/tokens`) and installs `k8s-agent` on Linux/Docker/K8s nodes.
 3. **Outbound Connection**: `k8s-agent` binds only `127.0.0.1:9100` (zero open edge ports) and establishes an outbound WSS tunnel to `/api/v1/agents/tunnel`, streaming telemetry (`15s`) and scrubbed `memchr` logs (`4 MiB` slab).
 4. **Daily Operations**: Operators monitor `/` (`Overview`), inspect `/workloads` & `/logs`, respond to `/alerts`, schedule encrypted `/backups`, and run `/automation` typed playbooks (`FOR UPDATE SKIP LOCKED`).
-5. **Step-Up Privilege Gate**: High-risk actions (**Restore Backup**, **Delete Cluster/Node**, **Drain Node**, **Host PTY**) require fresh `30s` TOTP confirmation (`StepUpTotpModal`) and log an immutable `audit_events` record.
+5. **Step-Up Privilege Gate**: High-risk actions (**Restore Backup**, **Rollback Backup**, **Delete Cluster/Node**, **Drain Node**, **Host PTY**) require fresh `30s` TOTP confirmation (`StepUpTotpModal`) and log an immutable `audit_events` record.
 
 ---
 

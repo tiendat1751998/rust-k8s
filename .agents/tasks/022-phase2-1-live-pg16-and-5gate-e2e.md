@@ -34,7 +34,7 @@ Execute end-to-end verification of Phase 2.1 across live PostgreSQL 16 (`10.10.1
 1. **Live PG16 Migration & LIFO Hygiene (`10.10.10.133:5432/k8sagents`)**:
    - Run `0006_phase2_1_enterprise_backups.sql` via `k8sagents_migrator`, verify `app_user` (`NOBYPASSRLS`) obeys `FORCE ROW LEVEL SECURITY` on extended `backup_policies` and `backup_runs`, and verify all integration tests register `t.Cleanup(pool.Close)` (or safe cleanup order) so zero ephemeral test rows remain in `10.10.10.133:5432/k8sagents` after `cargo test`.
 2. **Comprehensive Phase 2.1 Behavioral Matrix**:
-   - **5 Drivers & Exec Transport**: Assert `postgres`, `volume_dir`, `mysql`, `mongodb`, `valkey` command specs + `docker:<container>/<db>` exec + zero secrets in CLI args.
+   - **5 Drivers & Exec Transport**: Assert `postgres`, `volume_dir`, `mysql`, `mongodb`, `valkey` command specs + `docker:<container>/<db>` (`postgres|mysql|mongodb`) and `docker:<container>:<container_rdb_path>` (`valkey`) exec + zero secrets in CLI args.
    - **CRC-64/Jones & Valkey Rollback**: Assert 1-bit tampered RDB fails verification; assert live swap `PING` failure restores `.pre-restore.<run_id>/` (`dump.rdb` + `appendonlydir/`) and restarts service.
    - **Async Progress & Lease Renewal**: Assert `POST /trigger`, `/restore`, `/rollback` return `202 Accepted`; `BackupProgressFrame` extends `locked_until` and updates `progress_bytes`, `throughput_bps`, `phase`, `run_metadata.log_tail`.
    - **GFS & Alert Bridge**: Assert GFS retains exact daily/weekly/monthly buckets (`>= 1` `succeeded` always kept); failed backup opens deduplicated Critical `Incident` (`backup_policy_failed:<policy_id>`) and next `succeeded` run sets `status = 'resolved'`.

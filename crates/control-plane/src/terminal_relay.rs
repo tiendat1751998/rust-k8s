@@ -1,20 +1,25 @@
 //! Shared WebSocket <-> `AgentStreamHandle` terminal relay and WS ticket auth helpers.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, feature = "test-support"))]
 use axum::extract::FromRequestParts;
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::HeaderMap;
+#[cfg(any(test, feature = "test-support"))]
 use axum::http::request::Parts;
 use common::{ErrorCode, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 /// Optional [`WorkspaceContext`] extractor for WebSocket endpoints that also work in PG-less test harnesses.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug)]
 pub struct OptionalWorkspaceContext(pub Option<WorkspaceContext>);
 
+#[cfg(any(test, feature = "test-support"))]
 impl<S: Send + Sync> FromRequestParts<S> for OptionalWorkspaceContext {
     type Rejection = Infallible;
 
@@ -24,8 +29,10 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalWorkspaceContext {
 }
 
 use crate::AppState;
+#[cfg(any(test, feature = "test-support"))]
+use crate::auth::WorkspaceContext;
 use crate::auth::rbac::parse_workspace_header;
-use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole, WsScope, consume_ws_ticket};
+use crate::auth::{AuthUser, WorkspaceRole, WsScope, consume_ws_ticket};
 use crate::error::AppError;
 use crate::inventory::{AgentStreamHandle, StreamChunk};
 
@@ -41,11 +48,10 @@ pub struct RelayOutcome {
     pub exit_code: i32,
 }
 
-/// Resolves workspace ID from `?workspace_id=`, `X-Workspace-Id` header, or injected test extension.
-pub fn resolve_ws_workspace_id(
+/// Resolves workspace ID strictly from `?workspace_id=` or the `X-Workspace-Id` header.
+pub fn resolve_ws_workspace_id_strict(
     query_ws: Option<WorkspaceId>,
     headers: &HeaderMap,
-    ext_ws: Option<WorkspaceContext>,
 ) -> Result<WorkspaceId, AppError> {
     if let Some(ws) = query_ws {
         return Ok(ws);
@@ -53,16 +59,50 @@ pub fn resolve_ws_workspace_id(
     if headers.contains_key(crate::auth::rbac::X_WORKSPACE_ID_HEADER) {
         return parse_workspace_header(headers);
     }
-    if let Some(ctx) = ext_ws {
-        return Ok(ctx.workspace_id);
-    }
     Err(AppError::new(
         ErrorCode::InvalidInput,
         "missing workspace_id query parameter or X-Workspace-Id header",
     ))
 }
 
+/// Resolves workspace ID from `?workspace_id=`, `X-Workspace-Id` header, or injected test extension.
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_ws_workspace_id(
+    query_ws: Option<WorkspaceId>,
+    headers: &HeaderMap,
+    ext_ws: Option<WorkspaceContext>,
+) -> Result<WorkspaceId, AppError> {
+    if query_ws.is_some() || headers.contains_key(crate::auth::rbac::X_WORKSPACE_ID_HEADER) {
+        return resolve_ws_workspace_id_strict(query_ws, headers);
+    }
+    if let Some(ctx) = ext_ws {
+        return Ok(ctx.workspace_id);
+    }
+    resolve_ws_workspace_id_strict(query_ws, headers)
+}
+
+/// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership.
+#[cfg(not(any(test, feature = "test-support")))]
+pub async fn authenticate_ws_ticket_and_role_pg(
+    state: &AppState,
+    ticket: Option<&str>,
+    scope: WsScope,
+    workspace_id: WorkspaceId,
+) -> Result<(AuthUser, WorkspaceRole, bool), AppError> {
+    let raw_ticket = ticket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
+
+    let (auth_user, step_up_verified) =
+        consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
+
+    let role = resolve_member_role_pg(state, &auth_user, workspace_id).await?;
+    Ok((auth_user, role, step_up_verified))
+}
+
 /// Consumes a single-use scoped WS ticket and resolves the caller's `WorkspaceRole`.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn authenticate_ws_ticket_and_role(
     state: &AppState,
     ticket: Option<&str>,
@@ -82,6 +122,7 @@ pub async fn authenticate_ws_ticket_and_role(
     Ok((auth_user, role, step_up_verified))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn resolve_member_role(
     state: &AppState,
     auth_user: &AuthUser,
@@ -101,6 +142,14 @@ async fn resolve_member_role(
         ));
     }
 
+    resolve_member_role_pg(state, auth_user, workspace_id).await
+}
+
+async fn resolve_member_role_pg(
+    state: &AppState,
+    auth_user: &AuthUser,
+    workspace_id: WorkspaceId,
+) -> Result<WorkspaceRole, AppError> {
     let member_role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
     )

@@ -11,13 +11,12 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::automation::settings::extract_effective_slo;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
-pub const DEFAULT_SLO_TARGET_PCT: f64 = 99.9;
-const SLO_WINDOW_DAYS: i64 = 30;
 const MAX_CLUSTER_SLOS: i64 = 100;
 
 type TimeInterval = (DateTime<Utc>, DateTime<Utc>);
@@ -109,7 +108,7 @@ pub fn compute_slo_summary(
     }
 }
 
-/// `GET /api/v1/alerts/slos` (`viewer+`) — Computes honest 30d workspace & cluster SLOs from PG16.
+/// `GET /api/v1/alerts/slos` (`viewer+`) — Computes honest workspace & cluster SLOs from PG16.
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn get_slos(
     State(state): State<AppState>,
@@ -118,8 +117,21 @@ pub async fn get_slos(
     ws: WorkspaceContext,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Viewer)?;
+    let ws_settings: Option<sqlx::types::Json<serde_json::Value>> =
+        sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&state.pool)
+            .await?;
+    let (target_pct, window_days) = match ws_settings {
+        Some(json) => extract_effective_slo(&json.0, &state.config.slo),
+        None => (
+            state.config.slo.default_target_pct,
+            state.config.slo.window_days,
+        ),
+    };
+
     let now = Utc::now();
-    let window_start = now - ChronoDuration::days(SLO_WINDOW_DAYS);
+    let window_start = now - ChronoDuration::days(window_days);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let ws_cov = sqlx::query(
@@ -193,7 +205,7 @@ pub async fn get_slos(
     let mut slos = Vec::with_capacity(1 + cluster_rows.len());
     slos.push(compute_slo_summary(
         "workspace",
-        DEFAULT_SLO_TARGET_PCT,
+        target_pct,
         ws_samples,
         ws_minutes,
         &all_intervals,
@@ -209,7 +221,7 @@ pub async fn get_slos(
         let intervals = by_cluster.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
         slos.push(compute_slo_summary(
             format!("cluster:{cname}"),
-            DEFAULT_SLO_TARGET_PCT,
+            target_pct,
             samples,
             minutes,
             intervals,

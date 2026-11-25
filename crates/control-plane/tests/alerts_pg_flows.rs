@@ -16,7 +16,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::alerts::{NotifierClient, evaluate_workspace_alerts_at};
 use control_plane::auth::jwt::sign_access_token;
-use control_plane::config::AppConfig;
+use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
@@ -124,7 +124,9 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
         || async {
             setup_ws_and_user(&migrator_pool, ws, &format!("alerts-{suffix}"), Some((user_id, &email))).await?;
             let now = Utc::now();
-            ensure_upcoming_partitions(&migrator_pool, now).await.map_err(|e| format!("parts: {e}"))?;
+            ensure_upcoming_partitions(&migrator_pool, now, &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("parts: {e}"))?;
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let hook_addr = listener.local_addr().unwrap();
@@ -159,11 +161,29 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
             let jwt = sign_access_token(state.config.jwt_secret(), user_id, false, None).unwrap();
             let ws_s = ws.to_string();
 
-            // Empty SLO must report measured_samples: 0, actual_pct: null
+            // Empty SLO must report measured_samples: 0, actual_pct: null and reflect updated workspace SLO
             let (st_slo, slo_empty) = authed_req(&app, Method::GET, "/api/v1/alerts/slos", &jwt, &ws_s, None).await;
             assert_eq!(st_slo, StatusCode::OK);
             assert_eq!(slo_empty["data"][0]["measured_samples"], 0);
             assert!(slo_empty["data"][0]["actual_pct"].is_null());
+
+            let (st_put_slo, put_slo_res) = authed_req(&app, Method::PUT, "/api/v1/settings", &jwt, &ws_s, Some(json!({
+                "slo_target_pct": 99.95,
+                "slo_window_days": 14
+            }))).await;
+            assert_eq!(st_put_slo, StatusCode::OK);
+            assert_eq!(put_slo_res["data"]["slo_target_pct"], 99.95);
+            assert_eq!(put_slo_res["data"]["slo_window_days"], 14);
+            assert_eq!(put_slo_res["data"]["retention"]["raw_metrics_days"], 7);
+
+            let (st_slo2, slo_updated) = authed_req(&app, Method::GET, "/api/v1/alerts/slos", &jwt, &ws_s, None).await;
+            assert_eq!(st_slo2, StatusCode::OK);
+            assert!((slo_updated["data"][0]["target_pct"].as_f64().unwrap() - 99.95).abs() < 1e-6);
+
+            let (st_bad_slo, err_bad_slo) = authed_req(&app, Method::PUT, "/api/v1/settings", &jwt, &ws_s, Some(json!({
+                "slo_target_pct": 101.0
+            }))).await;
+            assert_eq!((st_bad_slo, err_bad_slo["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("INVALID_INPUT")));
 
             // Create rule via API
             let (st_rule, created_rule) = authed_req(&app, Method::POST, "/api/v1/alerts/rules", &jwt, &ws_s, Some(json!({

@@ -4,6 +4,7 @@ mod pg_test_helpers;
 
 use chrono::{Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
 use common::{NodeId, UserId, WorkspaceId};
+use control_plane::config::RetentionConfig;
 use control_plane::db::{
     AuditEventInsert, begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions,
     prune_expired_partitions, record_audit_event, run_migrations,
@@ -64,7 +65,7 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
     }
 
     let slug: String = sqlx::query_scalar("SELECT slug FROM workspaces WHERE id = $1")
-        .bind(WorkspaceId::default_workspace().as_uuid())
+        .bind(Uuid::from_u128(1))
         .fetch_one(&migrator_pool)
         .await
         .expect("default workspace seeded");
@@ -274,7 +275,7 @@ async fn partition_precreation_and_instant_drop_pruning() {
     run_with_lifo_cleanup(
         || async {
             setup_ws_and_user(&migrator_pool, ws, &format!("ws-part-{suffix}"), None).await?;
-            ensure_upcoming_partitions(&migrator_pool, now)
+            ensure_upcoming_partitions(&migrator_pool, now, &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("ensure_upcoming_partitions: {e}"))?;
 
@@ -321,7 +322,7 @@ async fn partition_precreation_and_instant_drop_pruning() {
                 sqlx::query(&ddl).execute(&migrator_pool).await.map_err(|e| format!("create part: {e}"))?;
             }
 
-            let dropped = prune_expired_partitions(&migrator_pool, now)
+            let dropped = prune_expired_partitions(&migrator_pool, now, &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("prune: {e}"))?;
             if dropped < 3 {

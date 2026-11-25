@@ -5,6 +5,7 @@ use control_plane::automation::{
     CreatePlaybookRequest, PlaybookCommand, PlaybookTriggerKind, UpdateWorkspaceSettingsRequest,
     mask_workspace_settings, merge_settings_json, validate_create_playbook_request,
 };
+use control_plane::config::{RetentionConfig, SloConfig};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::json;
@@ -145,7 +146,13 @@ fn settings_masking_secret_preservation_and_x25519_key_validation() {
         "telegram_bot_token": "123456:ABC-DEF-BOT-TOKEN-XYZ9",
         "telegram_chat_id": "-100999888"
     });
-    let dto = mask_workspace_settings(WorkspaceId::default_workspace(), "Default", &stored);
+    let dto = mask_workspace_settings(
+        WorkspaceId::new_v4(),
+        "Default",
+        &stored,
+        &RetentionConfig::for_test(),
+        &SloConfig::for_test(),
+    );
     assert_eq!(dto.webhook_secret_masked.as_deref(), Some("****9876"));
     assert_eq!(dto.telegram_bot_token_masked.as_deref(), Some("****XYZ9"));
     assert!(

@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::http::probes::HttpMetrics;
 
+#[cfg(any(test, feature = "test-support"))]
 pub const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -100,12 +101,12 @@ pub async fn request_context_middleware(
     response
 }
 
-/// Attaches the 5 mandatory security headers across every HTTP response.
-pub fn apply_security_headers<S>(router: Router<S>) -> Router<S>
+/// Attaches the security headers across every HTTP response, optionally disabling HSTS.
+pub fn apply_security_headers_with<S>(router: Router<S>, hsts_enabled: bool) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    router
+    let secured = router
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -119,15 +120,28 @@ where
             HeaderValue::from_static("strict-origin-when-cross-origin"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
-            header::STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
                 "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
             ),
+        ));
+    if hsts_enabled {
+        secured.layer(SetResponseHeaderLayer::overriding(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         ))
+    } else {
+        secured
+    }
+}
+
+/// Attaches all 5 mandatory security headers including HSTS (test-support convenience wrapper).
+#[cfg(any(test, feature = "test-support"))]
+pub fn apply_security_headers<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    apply_security_headers_with(router, true)
 }
 
 /// Configures an explicit-origin `CorsLayer` allowlist with credentials enabled.
@@ -155,6 +169,7 @@ pub fn build_cors_layer(origins: &[HeaderValue]) -> CorsLayer {
 }
 
 /// Wraps standard REST routes in the default `15s` request timeout returning `504 UPSTREAM_TIMEOUT`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn apply_rest_timeout<S>(router: Router<S>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,

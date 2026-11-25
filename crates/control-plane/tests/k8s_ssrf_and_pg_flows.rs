@@ -147,7 +147,7 @@ async fn ssrf_dns_pinning_blocks_loopback_metadata_cgnat_allows_lan_and_fails_fa
 
     let state = make_in_memory_state(Arc::new(InMemoryNodeStore::new()));
     let uid = UserId::new_v4();
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None, None);
     let (op_st, _) = req_json(
         op_app,

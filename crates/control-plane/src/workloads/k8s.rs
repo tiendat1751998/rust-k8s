@@ -1,8 +1,11 @@
 //! Kubernetes `:6443` client resolution, workload listing/inspection, and Secret/env redaction.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::convert::Infallible;
 
+#[cfg(any(test, feature = "test-support"))]
 use axum::extract::FromRequestParts;
+#[cfg(any(test, feature = "test-support"))]
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use common::{ClusterId, ErrorCode, NodeId, WorkspaceId};
@@ -29,15 +32,18 @@ pub use crate::workloads::k8s_redact::{
     collect_masked_env, is_sensitive_k8s_key, mask_env_pairs, mask_k8s_resource_secrets,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub enum K8sTestOverride {
     Unconfigured,
     Client(K8sClient),
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub struct OptionalK8sOverride(pub Option<K8sTestOverride>);
 
+#[cfg(any(test, feature = "test-support"))]
 impl<S: Send + Sync> FromRequestParts<S> for OptionalK8sOverride {
     type Rejection = Infallible;
 
@@ -180,7 +186,8 @@ pub fn parse_k8s_target(
     })
 }
 
-/// Resolves workspace `Option<K8sClient>` in a short RLS transaction (closes TX before network I/O).
+/// Resolves workspace `Option<K8sClient>` with optional test override or PG-less early return.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn resolve_workspace_k8s_client(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -195,7 +202,15 @@ pub async fn resolve_workspace_k8s_client(
     if state.tunnel_hub.in_memory_store().is_some() {
         return Ok(None);
     }
+    resolve_workspace_k8s_client_pg(state, workspace_id, cluster_id).await
+}
 
+/// Resolves workspace `Option<K8sClient>` in a short RLS transaction (closes TX before network I/O).
+pub async fn resolve_workspace_k8s_client_pg(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    cluster_id: Option<ClusterId>,
+) -> Result<Option<K8sClient>, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let row = match cluster_id {
         Some(cid) => {

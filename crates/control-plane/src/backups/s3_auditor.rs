@@ -31,21 +31,23 @@ pub struct S3AuditorConfig {
     pub region: String,
     pub access_key_id: SecretString,
     pub secret_access_key: SecretString,
+    #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_http_for_tests: bool,
 }
 
 impl core::fmt::Debug for S3AuditorConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("S3AuditorConfig")
-            .field("endpoint_url", &self.endpoint_url)
+        let mut dbg = f.debug_struct("S3AuditorConfig");
+        dbg.field("endpoint_url", &self.endpoint_url)
             .field("region", &self.region)
             .field("access_key_id", &"[REDACTED]")
-            .field("secret_access_key", &"[REDACTED]")
-            .field(
-                "allow_insecure_http_for_tests",
-                &self.allow_insecure_http_for_tests,
-            )
-            .finish()
+            .field("secret_access_key", &"[REDACTED]");
+        #[cfg(any(test, feature = "test-support"))]
+        dbg.field(
+            "allow_insecure_http_for_tests",
+            &self.allow_insecure_http_for_tests,
+        );
+        dbg.finish()
     }
 }
 
@@ -77,12 +79,16 @@ impl S3AuditorClient {
                 "S3 auditor region and credentials must be non-empty",
             ));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let allow_http = config.allow_insecure_http_for_tests;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let allow_http = false;
         let base_url = config
             .endpoint_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| validate_auditor_endpoint(raw, config.allow_insecure_http_for_tests))
+            .map(|raw| validate_auditor_endpoint(raw, allow_http))
             .transpose()?;
 
         let http = base_client_builder()
@@ -124,6 +130,7 @@ impl S3AuditorClient {
     }
 
     async fn resolve_pinned_client(&self, url: &Url) -> Result<reqwest::Client, AppError> {
+        #[cfg(any(test, feature = "test-support"))]
         if self.config.allow_insecure_http_for_tests {
             return Ok(self.http.clone());
         }
@@ -364,6 +371,12 @@ fn validate_auditor_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Url
             "S3 auditor endpoint URL must not contain embedded credentials",
         ));
     }
+    if url.query().is_some() || url.fragment().is_some() || raw.contains('?') || raw.contains('#') {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "S3 auditor endpoint URL must not contain query or fragment",
+        ));
+    }
     if allow_insecure_http {
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err(AppError::new(
@@ -391,4 +404,17 @@ fn validate_auditor_endpoint(raw: &str, allow_insecure_http: bool) -> Result<Url
         ));
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_auditor_endpoint;
+
+    #[test]
+    fn rejects_query_fragment_and_userinfo_in_auditor_endpoint() {
+        assert!(validate_auditor_endpoint("https://s3.example.com?foo=bar", false).is_err());
+        assert!(validate_auditor_endpoint("https://s3.example.com#frag", false).is_err());
+        assert!(validate_auditor_endpoint("https://user:pass@s3.example.com", false).is_err());
+        assert!(validate_auditor_endpoint("https://s3.example.com/custom", false).is_ok());
+    }
 }

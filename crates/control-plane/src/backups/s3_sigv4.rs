@@ -19,28 +19,16 @@ pub(crate) fn build_object_url(
     bucket: &str,
     key: &str,
 ) -> Result<Url, AppError> {
-    let mut url = match base_url {
-        Some(base) => base.clone(),
-        None => {
-            Url::parse(&format!("https://{bucket}.s3.{region}.amazonaws.com/")).map_err(|err| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    format!("invalid S3 host URL: {err}"),
-                )
-            })?
-        }
-    };
-    let mut path = url.path().trim_end_matches('/').to_owned();
-    if base_url.is_some() {
-        path.push('/');
-        path.push_str(bucket);
-    }
-    for seg in key.split('/').filter(|s| !s.is_empty()) {
-        path.push('/');
-        path.push_str(&aws_pct_encode(seg));
-    }
-    url.set_path(&path);
-    Ok(url)
+    let clean_key = common::validate_s3_key(key, false)
+        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
+    let endpoint_str = base_url.map(|u| u.as_str().trim_end_matches('/'));
+    let raw = common::build_s3_object_url(endpoint_str, region, bucket, &clean_key);
+    Url::parse(&raw).map_err(|err| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid S3 host URL: {err}"),
+        )
+    })
 }
 
 pub(crate) fn build_sigv4_auth_header(
@@ -118,7 +106,13 @@ pub(crate) fn presign_s3_get_url(
 
     let canonical_query: String = pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", aws_pct_encode(k), aws_pct_encode(v)))
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                common::aws_pct_encode(k),
+                common::aws_pct_encode(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&");
 
@@ -143,18 +137,6 @@ pub(crate) fn host_header(url: &Url) -> Result<String, AppError> {
         Some(p) => format!("{host}:{p}"),
         None => host.to_owned(),
     })
-}
-
-pub(crate) fn aws_pct_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn sign_sigv4(

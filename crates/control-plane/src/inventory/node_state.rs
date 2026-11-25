@@ -1,17 +1,24 @@
 //! Node heartbeat staleness evaluation, telemetry DTOs, and PG-less test directory.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashMap;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::RwLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use common::{ClusterId, FrameKind, NodeId, TunnelHeartbeat, WorkspaceId};
+#[cfg(any(test, feature = "test-support"))]
+use common::{ClusterId, TunnelHeartbeat};
+use common::{FrameKind, NodeId, WorkspaceId};
 use serde::Serialize;
 
 use crate::inventory::{NodeStatus, RuntimeKind};
 
+#[cfg(any(test, feature = "test-support"))]
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(any(test, feature = "test-support"))]
 pub const DEFAULT_DEGRADED_AFTER: Duration = Duration::from_secs(30);
+#[cfg(any(test, feature = "test-support"))]
 pub const DEFAULT_OFFLINE_AFTER: Duration = Duration::from_secs(45);
 
 /// Configurable heartbeat cadence and staleness thresholds (`15s` ping, `30s` degraded, `45s` offline).
@@ -22,6 +29,7 @@ pub struct HeartbeatTiming {
     pub offline_after: Duration,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Default for HeartbeatTiming {
     fn default() -> Self {
         Self {
@@ -93,6 +101,7 @@ pub struct LiveNodeTelemetry {
 }
 
 /// In-memory node record used by PG-less integration tests to verify auth and `last_heartbeat_at` invariants.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct InMemoryNodeRecord {
     pub id: NodeId,
@@ -111,11 +120,13 @@ pub struct InMemoryNodeRecord {
 }
 
 /// Thread-safe in-memory node directory mirroring PostgreSQL `nodes` state transitions for unit/WS tests.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct InMemoryNodeStore {
     nodes: RwLock<HashMap<NodeId, InMemoryNodeRecord>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryNodeStore {
     pub fn new() -> Self {
         Self {

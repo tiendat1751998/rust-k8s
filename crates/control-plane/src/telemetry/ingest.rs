@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn bounded_ingest_buffer_drops_overflow_and_overrides_spoofed_node_id() {
         let buf = TelemetryIngestBuffer::new();
-        let ws = WorkspaceId::default_workspace();
+        let ws = WorkspaceId::new_v4();
         let real_node = NodeId::new_v4();
         let spoofed_node = NodeId::new_v4();
 
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn skewed_recorded_at_rejected_without_dropping_valid_siblings() {
         let buf = TelemetryIngestBuffer::new();
-        let ws = WorkspaceId::default_workspace();
+        let ws = WorkspaceId::new_v4();
         let node = NodeId::new_v4();
         let now = Utc::now();
 
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn shutdown_chunk_drain_empties_channel_in_chunks_of_at_most_200() {
         let buf = TelemetryIngestBuffer::new();
-        let ws = WorkspaceId::default_workspace();
+        let ws = WorkspaceId::new_v4();
         let node = NodeId::new_v4();
         for _ in 0..450 {
             buf.try_enqueue_batch(

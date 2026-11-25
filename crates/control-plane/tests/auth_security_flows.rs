@@ -227,7 +227,7 @@ fn totp_aes_gcm_aad_tamper_and_recovery_codes_work() {
 async fn step_up_ws_ticket_and_rate_limiter_work_without_pg() {
     let state = make_lazy_state();
     let (uid, other_uid) = (UserId::new_v4(), UserId::new_v4());
-    let (ws1, ws2) = (WorkspaceId::default_workspace(), WorkspaceId::new_v4());
+    let (ws1, ws2) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let sid = Uuid::new_v4();
 
     // StepUpVerified single-use, replay, cross-kind WsTicket, and wrong-user rejection

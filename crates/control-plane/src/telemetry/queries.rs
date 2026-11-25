@@ -390,7 +390,7 @@ mod tests {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
             .unwrap();
-        let ws = WorkspaceId::default_workspace();
+        let ws = WorkspaceId::new_v4();
         let node = NodeId::new_v4();
         let now = Utc::now();
 

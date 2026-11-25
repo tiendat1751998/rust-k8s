@@ -3,9 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { defineComponent, h, nextTick } from 'vue';
-import { DEFAULT_WORKSPACE_ID } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
+
+const TEST_WORKSPACE_ID = 'dddddddd-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -144,7 +145,7 @@ describe('T013 Calm Operational Shell & Primitives', () => {
       email: 'adm@local',
       display_name: 'Admin',
       role: 'admin',
-      workspace_id: DEFAULT_WORKSPACE_ID,
+      workspace_id: TEST_WORKSPACE_ID,
       totp_enabled: true,
     });
 
@@ -214,7 +215,7 @@ describe('T013 Calm Operational Shell & Primitives', () => {
       email: 'op@local',
       display_name: 'Operator',
       role: 'operator',
-      workspace_id: DEFAULT_WORKSPACE_ID,
+      workspace_id: TEST_WORKSPACE_ID,
       totp_enabled: false,
     });
     await nextTick();

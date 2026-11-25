@@ -6,12 +6,13 @@ use std::time::Duration;
 use reqwest::Url;
 use thiserror::Error;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::config::DEFAULT_TELEGRAM_API_BASE_URL;
 use crate::config::IpCidr;
 
 pub const DEFAULT_NOTIFIER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_NOTIFIER_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_URL_BYTES: usize = 2048;
-const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
 /// Errors produced during outbound URL validation, DNS IP-pinning, or HTTP notification delivery.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,17 +47,18 @@ pub struct NotifierConfig {
 }
 
 impl NotifierConfig {
-    pub fn production(allow_private_cidrs: Vec<IpCidr>) -> Self {
+    pub fn production(allow_private_cidrs: Vec<IpCidr>, telegram_api_base: String) -> Self {
         Self {
             allow_http: false,
             allow_loopback: false,
             allow_private_cidrs,
             request_timeout: DEFAULT_NOTIFIER_TIMEOUT,
             max_response_bytes: MAX_NOTIFIER_RESPONSE_BYTES,
-            telegram_api_base: DEFAULT_TELEGRAM_API_BASE.to_owned(),
+            telegram_api_base,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(allow_private_cidrs: Vec<IpCidr>) -> Self {
         Self {
             allow_http: true,
@@ -64,7 +66,7 @@ impl NotifierConfig {
             allow_private_cidrs,
             request_timeout: DEFAULT_NOTIFIER_TIMEOUT,
             max_response_bytes: MAX_NOTIFIER_RESPONSE_BYTES,
-            telegram_api_base: DEFAULT_TELEGRAM_API_BASE.to_owned(),
+            telegram_api_base: DEFAULT_TELEGRAM_API_BASE_URL.to_owned(),
         }
     }
 }

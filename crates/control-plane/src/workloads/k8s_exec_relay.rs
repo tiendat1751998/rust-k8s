@@ -1,0 +1,151 @@
+//! WebSocket bidirectional relay between browser WS and Kubernetes `v4.channel.k8s.io` Exec WS.
+
+use std::time::Duration;
+
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::{InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Bytes as TungBytes;
+use tokio_tungstenite::tungstenite::protocol::Message as TungMsg;
+use tokio_util::sync::CancellationToken;
+
+use crate::workloads::k8s_client::PinnedStream;
+
+pub(crate) async fn relay_k8s_exec_ws(
+    mut client_ws: WebSocket,
+    mut k8s_ws: WebSocketStream<PinnedStream>,
+    idle_timeout: Duration,
+    shutdown: CancellationToken,
+) {
+    let mut redactor_out = InStreamRedactor::new();
+    let mut redactor_err = InStreamRedactor::new();
+    let timer = tokio::time::sleep(idle_timeout);
+    tokio::pin!(timer);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = &mut timer => break,
+            up_msg = k8s_ws.next() => {
+                match up_msg {
+                    Some(Ok(TungMsg::Binary(bytes))) if !bytes.is_empty() => {
+                        timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        let ch = bytes[0];
+                        let body = &bytes[1..];
+                        let frame_opt = match ch {
+                            1 => {
+                                let scrubbed = redactor_out.redact_chunk(body);
+                                (!scrubbed.is_empty()).then(|| TerminalStreamFrame::Stdout {
+                                    data_b64: B64.encode(&scrubbed),
+                                })
+                            }
+                            2 => {
+                                let scrubbed = redactor_err.redact_chunk(body);
+                                (!scrubbed.is_empty()).then(|| TerminalStreamFrame::Stderr {
+                                    data_b64: B64.encode(&scrubbed),
+                                })
+                            }
+                            3 => {
+                                let code = parse_k8s_exec_exit_code(body);
+                                Some(TerminalStreamFrame::Exit { code })
+                            }
+                            _ => None,
+                        };
+                        if let Some(frame) = frame_opt
+                            && let Ok(txt) = serde_json::to_string(&frame)
+                            && client_ws.send(AxumWsMsg::Text(txt.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(TungMsg::Ping(p))) => {
+                        if k8s_ws.send(TungMsg::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TungMsg::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+            cli_msg = client_ws.next() => {
+                match cli_msg {
+                    Some(Ok(AxumWsMsg::Text(txt))) => {
+                        let Ok(frame) = serde_json::from_str::<TerminalStreamFrame>(&txt) else {
+                            continue;
+                        };
+                        let payload_opt = match frame {
+                            TerminalStreamFrame::Stdin { data_b64 } => {
+                                if data_b64.len() <= MAX_TERMINAL_STDIN_B64_LEN
+                                    && let Ok(raw) = B64.decode(data_b64.as_bytes())
+                                    && raw.len() <= 64 * 1024
+                                {
+                                    let mut buf = Vec::with_capacity(1 + raw.len());
+                                    buf.push(0);
+                                    buf.extend_from_slice(&raw);
+                                    Some(buf)
+                                } else {
+                                    None
+                                }
+                            }
+                            TerminalStreamFrame::Resize { cols, rows } => {
+                                let (c, r) = TerminalStreamFrame::clamped_dims(cols, rows);
+                                let resize_json = serde_json::to_vec(&json!({ "Width": c, "Height": r }))
+                                    .unwrap_or_default();
+                                let mut buf = Vec::with_capacity(1 + resize_json.len());
+                                buf.push(4);
+                                buf.extend_from_slice(&resize_json);
+                                Some(buf)
+                            }
+                            _ => None,
+                        };
+                        if let Some(payload) = payload_opt {
+                            timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                            if k8s_ws.send(TungMsg::Binary(TungBytes::from(payload))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Ping(p))) => {
+                        if client_ws.send(AxumWsMsg::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Err(err) = client_ws.send(AxumWsMsg::Close(None)).await {
+        tracing::trace!(error = %err, "k8s exec browser ws close skipped");
+    }
+    if let Err(err) = k8s_ws.close(None).await {
+        tracing::trace!(error = %err, "k8s exec upstream ws close skipped");
+    }
+}
+
+fn parse_k8s_exec_exit_code(raw: &[u8]) -> i32 {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return 0;
+    };
+    if v.get("status").and_then(Value::as_str) == Some("Success") {
+        return 0;
+    }
+    v.pointer("/details/causes")
+        .and_then(Value::as_array)
+        .and_then(|causes| {
+            causes.iter().find_map(|c| {
+                (c.get("reason").and_then(Value::as_str) == Some("ExitCode"))
+                    .then(|| c.get("message").and_then(Value::as_str))
+                    .flatten()
+                    .and_then(|m| m.parse::<i32>().ok())
+            })
+        })
+        .unwrap_or(1)
+}

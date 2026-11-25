@@ -246,8 +246,6 @@ async fn pg16_live_http_trigger_verify_and_presigned_restore_over_tunnel() {
                 b"e2e-live-http-tunnel"
             );
 
-            let tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
-            tx.commit().await.unwrap();
             shutdown.cancel();
             let _ = agent_thread.join();
             Ok(())

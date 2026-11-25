@@ -3,6 +3,7 @@
 pub mod partitions;
 
 use std::net::IpAddr;
+#[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
 use anyhow::Context;
@@ -13,11 +14,7 @@ use uuid::Uuid;
 
 pub use partitions::{ensure_upcoming_partitions, prune_expired_partitions};
 
-pub const POOL_MIN_CONNECTIONS: u32 = 5;
-pub const POOL_MAX_CONNECTIONS: u32 = 25;
-pub const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1800);
+use crate::config::DatabasePoolConfig;
 
 /// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0005_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -42,40 +39,77 @@ fn parse_pg_connect_options(database_url: &str) -> anyhow::Result<PgConnectOptio
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))
 }
 
-/// Builds the runtime PostgreSQL 16 connection pool (`min=5`, `max=25`, `acquire_timeout=3s`).
-#[tracing::instrument(skip(database_url))]
-pub async fn build_pg_pool(database_url: &str) -> anyhow::Result<PgPool> {
+/// Builds the runtime PostgreSQL 16 connection pool from [`DatabasePoolConfig`].
+#[tracing::instrument(skip(database_url, cfg))]
+pub async fn connect_pool(database_url: &str, cfg: &DatabasePoolConfig) -> anyhow::Result<PgPool> {
     let options = parse_pg_connect_options(database_url)?;
     PgPoolOptions::new()
-        .min_connections(POOL_MIN_CONNECTIONS)
-        .max_connections(POOL_MAX_CONNECTIONS)
-        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-        .idle_timeout(Some(POOL_IDLE_TIMEOUT))
-        .max_lifetime(Some(POOL_MAX_LIFETIME))
+        .min_connections(cfg.min_connections)
+        .max_connections(cfg.max_connections)
+        .acquire_timeout(cfg.acquire_timeout)
+        .idle_timeout(Some(cfg.idle_timeout))
+        .max_lifetime(Some(cfg.max_lifetime))
         .test_before_acquire(true)
         .connect_with(options)
         .await
         .map_err(|err| anyhow::anyhow!("connecting PostgreSQL pool: {err}"))
 }
 
-/// Applies all embedded schema migrations using the dedicated `k8sagents_migrator` connection URL.
-#[tracing::instrument(skip(migrator_url))]
-pub async fn run_migrations(migrator_url: &str) -> anyhow::Result<()> {
+/// Builds the dedicated migrator PostgreSQL 16 pool from [`DatabasePoolConfig`].
+#[tracing::instrument(skip(migrator_url, cfg))]
+pub async fn connect_migrator_pool(
+    migrator_url: &str,
+    cfg: &DatabasePoolConfig,
+) -> anyhow::Result<PgPool> {
     let options = parse_pg_connect_options(migrator_url)?;
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .min_connections(1)
-        .max_connections(2)
-        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .max_connections(cfg.migrator_max_connections)
+        .acquire_timeout(cfg.acquire_timeout)
         .connect_with(options)
         .await
-        .map_err(|err| anyhow::anyhow!("connecting PostgreSQL migrator pool: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("connecting PostgreSQL migrator pool: {err}"))
+}
 
+/// Applies all embedded schema migrations using [`DatabasePoolConfig`].
+#[tracing::instrument(skip(migrator_url, cfg))]
+pub async fn run_migrations_with_config(
+    migrator_url: &str,
+    cfg: &DatabasePoolConfig,
+) -> anyhow::Result<()> {
+    let pool = connect_migrator_pool(migrator_url, cfg).await?;
     let result = MIGRATOR
         .run(&pool)
         .await
         .context("applying embedded PostgreSQL schema migrations");
     pool.close().await;
     result
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn default_test_pool_config() -> DatabasePoolConfig {
+    DatabasePoolConfig {
+        min_connections: 5,
+        max_connections: 25,
+        acquire_timeout: Duration::from_secs(3),
+        idle_timeout: Duration::from_secs(600),
+        max_lifetime: Duration::from_secs(1800),
+        migrator_max_connections: 2,
+    }
+}
+
+/// Integration-test pool builder using default pool bounds.
+#[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(skip(database_url))]
+pub async fn build_pg_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    connect_pool(database_url, &default_test_pool_config()).await
+}
+
+/// Integration-test migration helper using default migrator bounds.
+#[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(skip(migrator_url))]
+pub async fn run_migrations(migrator_url: &str) -> anyhow::Result<()> {
+    run_migrations_with_config(migrator_url, &default_test_pool_config()).await
 }
 
 /// Begins a short PostgreSQL transaction scoped locally (`is_local = true`) to `workspace_id` for RLS.

@@ -19,7 +19,6 @@ use crate::error::AppError;
 use crate::telemetry::{NodeWindowSample, query_node_window_at};
 use crate::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent};
 
-pub const DEFAULT_EVALUATION_INTERVAL: Duration = Duration::from_secs(15);
 const CYCLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

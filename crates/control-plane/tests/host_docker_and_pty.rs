@@ -51,7 +51,7 @@ async fn validated_unit_name_and_swarm_scale_enforce_strict_bounds() {
 
     let store = Arc::new(InMemoryNodeStore::new());
     let state = make_state(store);
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let uid = UserId::new_v4();
 
     for bad_replicas in [-1_i64, 501] {
@@ -79,7 +79,7 @@ async fn validated_unit_name_and_swarm_scale_enforce_strict_bounds() {
 #[tokio::test]
 async fn bare_metal_missing_docker_socket_degrades_gracefully_across_rest_and_adapter() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_id, token) = seed_node(&store, ws, "bare-metal-01", false);
     let state = make_state(store);
     let uid = UserId::new_v4();
@@ -143,7 +143,7 @@ async fn bare_metal_missing_docker_socket_degrades_gracefully_across_rest_and_ad
 #[tokio::test]
 async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_off, _) = seed_node(&store, ws, "host-off", false);
     let (node_on, tok_on) = seed_node(&store, ws, "host-on", true);
     let state = make_state(store);
@@ -364,7 +364,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
 #[tokio::test]
 async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_id, tok) = seed_node(&store, ws, "host-life", true);
     let state = make_state(store);
     let admin_id = UserId::new_v4();

@@ -4,6 +4,7 @@ pub mod docker;
 pub mod docker_exec;
 pub mod k8s;
 pub mod k8s_client;
+mod k8s_exec_relay;
 pub mod k8s_ops;
 pub mod k8s_redact;
 pub mod k8s_ssrf;

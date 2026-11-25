@@ -3,13 +3,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
-use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use common::{ErrorCode, UserId, WorkspaceId};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
 
-use crate::auth::rbac::{WorkspaceRole, X_WORKSPACE_ID_HEADER, parse_workspace_header};
+use crate::auth::rbac::WorkspaceRole;
 use crate::error::AppError;
 
 /// Optional remote client IP extractor supporting both TCP listeners and `oneshot` tests.
@@ -53,17 +52,11 @@ pub struct AuthUserProfile {
 
 pub(crate) async fn resolve_user_workspace(
     pool: &PgPool,
-    headers: &HeaderMap,
     user_id: UserId,
     is_superadmin: bool,
+    explicit_ws: Option<WorkspaceId>,
 ) -> Result<(WorkspaceId, WorkspaceRole), AppError> {
-    let has_header = headers
-        .get(&X_WORKSPACE_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
-
-    if has_header {
-        let ws_id = parse_workspace_header(headers)?;
+    if let Some(ws_id) = explicit_ws {
         let role_opt: Option<String> = sqlx::query_scalar(
             "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
         )
@@ -91,18 +84,6 @@ pub(crate) async fn resolve_user_workspace(
         ));
     }
 
-    let default_ws = WorkspaceId::default_workspace();
-    if let Some(raw_role) = sqlx::query_scalar::<_, String>(
-        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
-    )
-    .bind(default_ws.as_uuid())
-    .bind(user_id.as_uuid())
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok((default_ws, WorkspaceRole::from_db_str(&raw_role)?));
-    }
-
     if let Some(row) = sqlx::query(
         "SELECT workspace_id, role FROM workspace_members \
          WHERE user_id = $1 ORDER BY created_at ASC, workspace_id ASC LIMIT 1",
@@ -114,10 +95,6 @@ pub(crate) async fn resolve_user_workspace(
         let ws_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
         let role = WorkspaceRole::from_db_str(&row.try_get::<String, _>("role")?)?;
         return Ok((ws_id, role));
-    }
-
-    if is_superadmin {
-        return Ok((default_ws, WorkspaceRole::Admin));
     }
 
     Err(AppError::new(

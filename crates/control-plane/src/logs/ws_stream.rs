@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
-use crate::auth::rbac::{X_WORKSPACE_ID_HEADER, parse_workspace_header};
+use crate::auth::rbac::parse_optional_workspace_header;
 use crate::auth::{WsScope, consume_ws_ticket};
 use crate::error::AppError;
 use crate::inventory::{AgentStreamHandle, StreamChunk};
@@ -60,25 +60,29 @@ fn resolve_ws_workspace(
     headers: &HeaderMap,
     query_ws: Option<&str>,
 ) -> Result<WorkspaceId, AppError> {
-    let hdr_ws = parse_workspace_header(headers)?;
-    let has_hdr = headers
-        .get(&X_WORKSPACE_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
+    let hdr_ws = parse_optional_workspace_header(headers)?;
+    let query_parsed = query_ws
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            raw.parse::<WorkspaceId>().map_err(|_| {
+                AppError::new(ErrorCode::InvalidInput, "workspace_id must be a valid UUID")
+            })
+        })
+        .transpose()?;
 
-    let Some(raw) = query_ws.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(hdr_ws);
-    };
-    let parsed: WorkspaceId = raw
-        .parse()
-        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "workspace_id must be a valid UUID"))?;
-    if has_hdr && parsed != hdr_ws {
-        return Err(AppError::new(
+    match (hdr_ws, query_parsed) {
+        (Some(h), Some(q)) if h != q => Err(AppError::new(
             ErrorCode::InvalidInput,
             "workspace_id query param conflicts with X-Workspace-Id header",
-        ));
+        )),
+        (Some(h), _) => Ok(h),
+        (None, Some(q)) => Ok(q),
+        (None, None) => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "missing X-Workspace-Id header or workspace_id query parameter",
+        )),
     }
-    Ok(parsed)
 }
 
 /// `GET /api/v1/logs/stream` — Single-use `WsScope::Logs` ticket auth and `100 ms` / `<= 200`-line WS micro-batching.

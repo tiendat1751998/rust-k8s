@@ -1,5 +1,5 @@
 import { computed, onUnmounted, ref } from 'vue';
-import { apiClient, ApiError, DEFAULT_WORKSPACE_ID } from '@/api/client';
+import { apiClient, ApiError, requireWorkspaceId } from '@/api/client';
 import {
   fetchLogHistogram,
   queryLogs,
@@ -108,12 +108,13 @@ export function useLogStream() {
     filter?: string;
     tailLines?: number;
   }): Promise<void> {
+    const workspaceId = requireWorkspaceId(auth.workspaceId);
     const ticket = await apiClient.getWsTicket('logs');
     if (disposed) return;
 
     const params = new URLSearchParams({
       ticket,
-      workspace_id: auth.workspaceId || DEFAULT_WORKSPACE_ID,
+      workspace_id: workspaceId,
       node_id: opts.nodeId,
       tail_lines: String(opts.tailLines ?? 100),
     });

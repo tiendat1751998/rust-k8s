@@ -9,7 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::jwt::sign_access_token;
+use crate::auth::jwt::sign_access_token_with_config;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{generate_opaque_token, sha256_hex};
 use crate::db::{AuditEventInsert, record_audit_event};
@@ -18,16 +18,16 @@ use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
 pub(crate) const REFRESH_COOKIE_NAME: &str = "k8sagents_refresh";
-pub(crate) const DEFAULT_REFRESH_TTL_SECS: i64 = 24 * 60 * 60;
-pub(crate) const REMEMBER_REFRESH_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub(crate) const REMEMBER_SESSION_LABEL: &str = "remember";
 
 pub(crate) fn build_refresh_cookie(
     token: &str,
     max_age_secs: i64,
+    cookie_secure: bool,
 ) -> Result<HeaderValue, AppError> {
+    let secure_attr = if cookie_secure { "; Secure" } else { "" };
     let raw = format!(
-        "{REFRESH_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age={max_age_secs}"
+        "{REFRESH_COOKIE_NAME}={token}; HttpOnly{secure_attr}; SameSite=Strict; Path=/api/v1/auth; Max-Age={max_age_secs}"
     );
     HeaderValue::from_str(&raw).map_err(|_| {
         AppError::new(
@@ -37,10 +37,16 @@ pub(crate) fn build_refresh_cookie(
     })
 }
 
-pub(crate) fn clear_refresh_cookie() -> HeaderValue {
-    HeaderValue::from_static(
-        "k8sagents_refresh=; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-    )
+pub(crate) fn clear_refresh_cookie(cookie_secure: bool) -> HeaderValue {
+    if cookie_secure {
+        HeaderValue::from_static(
+            "k8sagents_refresh=; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+    } else {
+        HeaderValue::from_static(
+            "k8sagents_refresh=; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+    }
 }
 
 pub(crate) fn extract_refresh_cookie(headers: &HeaderMap) -> Option<String> {
@@ -63,10 +69,10 @@ pub(crate) fn extract_refresh_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn cleared_error(code: ErrorCode, msg: &str) -> Response {
+fn cleared_error(code: ErrorCode, msg: &str, cookie_secure: bool) -> Response {
     let mut resp = AppError::new(code, msg).into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, clear_refresh_cookie());
+        .insert(header::SET_COOKIE, clear_refresh_cookie(cookie_secure));
     resp
 }
 
@@ -78,10 +84,12 @@ pub async fn refresh(
     ClientIp(ip_addr): ClientIp,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    let cookie_secure = state.config.security.cookie_secure;
     let Some(raw_refresh) = extract_refresh_cookie(&headers) else {
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "missing refresh token",
+            cookie_secure,
         ));
     };
 
@@ -102,6 +110,7 @@ pub async fn refresh(
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "invalid refresh session",
+            cookie_secure,
         ));
     };
 
@@ -146,6 +155,7 @@ pub async fn refresh(
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "refresh token reuse detected",
+            cookie_secure,
         ));
     }
 
@@ -158,6 +168,7 @@ pub async fn refresh(
         return Ok(cleared_error(
             ErrorCode::TokenExpired,
             "refresh session expired",
+            cookie_secure,
         ));
     }
 
@@ -170,6 +181,7 @@ pub async fn refresh(
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "user account not found",
+            cookie_secure,
         ));
     };
     let is_active: bool = u.try_get("is_active")?;
@@ -186,6 +198,7 @@ pub async fn refresh(
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "user account inactive",
+            cookie_secure,
         ));
     }
 
@@ -198,9 +211,9 @@ pub async fn refresh(
     let new_hash = sha256_hex(&new_refresh);
     let new_session_id = Uuid::new_v4();
     let ttl_secs = if label.as_deref() == Some(REMEMBER_SESSION_LABEL) {
-        REMEMBER_REFRESH_TTL_SECS
+        state.config.jwt_and_totp.refresh_remember_ttl_secs
     } else {
-        DEFAULT_REFRESH_TTL_SECS
+        state.config.jwt_and_totp.refresh_ttl_secs
     };
     let new_expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
 
@@ -220,13 +233,14 @@ pub async fn refresh(
     .await?;
     tx.commit().await?;
 
-    let access_token = sign_access_token(
+    let access_token = sign_access_token_with_config(
         state.config.jwt_secret(),
+        &state.config.jwt_and_totp,
         user_id,
         is_superadmin,
         Some(new_session_id),
     )?;
-    let cookie = build_refresh_cookie(&new_refresh, ttl_secs)?;
+    let cookie = build_refresh_cookie(&new_refresh, ttl_secs, cookie_secure)?;
     let mut resp =
         ok_json(&req_id, serde_json::json!({ "access_token": access_token })).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);

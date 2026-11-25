@@ -12,9 +12,10 @@ use crate::AppState;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use super::docker_exec::exec_stream_router_with_timeout;
 pub use super::docker_exec::{
-    DEFAULT_EXEC_IDLE_TIMEOUT, ExecContainerWsQuery, exec_container_ws,
-    exec_stream_router_with_timeout, map_agent_err,
+    DEFAULT_EXEC_IDLE_TIMEOUT, ExecContainerWsQuery, exec_container_ws, map_agent_err,
 };
 use super::docker_exec::{map_command_ok, unexpected_resp_err};
 
@@ -443,6 +444,7 @@ impl DockerWorkloadsAdapter {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     ) -> Result<String, AppError> {
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(mem) = self.state.tunnel_hub.in_memory_store() {
             let rec = mem
                 .get(node_id)

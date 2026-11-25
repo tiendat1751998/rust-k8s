@@ -70,7 +70,7 @@ async function finishLogin(res: LoginResult): Promise<void> {
     errorMessage.value = 'Invalid credentials or expired code.';
     return;
   }
-  auth.setSession(res.accessToken);
+  auth.setSession(res.accessToken, res.user);
   try {
     auth.setUser(await apiClient.fetchMe());
   } catch (err) {

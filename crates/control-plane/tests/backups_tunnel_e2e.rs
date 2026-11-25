@@ -44,7 +44,7 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
     let s3_ep = format!("http://{s3_addr}");
 
     let mem_store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let node_id = NodeId::new_v4();
     let token = generate_agent_token(ws);
     mem_store.insert(InMemoryNodeRecord {

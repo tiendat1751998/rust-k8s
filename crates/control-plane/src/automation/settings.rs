@@ -21,6 +21,7 @@ use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::channel_test::{non_empty_str, resolve_masked_secret};
 use crate::backups::validate_x25519_public_key;
+use crate::config::{RetentionConfig, SloConfig};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -35,17 +36,17 @@ pub struct RetentionPolicySummary {
     pub audit_events_days: u16,
 }
 
-impl Default for RetentionPolicySummary {
-    fn default() -> Self {
+impl RetentionPolicySummary {
+    pub fn from_config(retention: &RetentionConfig) -> Self {
         Self {
-            raw_metrics_days: 7,
-            metrics_1m_days: 90,
-            audit_events_days: 365,
+            raw_metrics_days: u16::try_from(retention.raw_metrics_days).unwrap_or(u16::MAX),
+            metrics_1m_days: u16::try_from(retention.metrics_1m_days).unwrap_or(u16::MAX),
+            audit_events_days: u16::try_from(retention.audit_events_days).unwrap_or(u16::MAX),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceSettingsDto {
     pub workspace_id: WorkspaceId,
     pub name: String,
@@ -55,6 +56,8 @@ pub struct WorkspaceSettingsDto {
     pub telegram_bot_token_masked: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub retention: RetentionPolicySummary,
+    pub slo_target_pct: f64,
+    pub slo_window_days: i64,
 }
 
 fn deserialize_double_option_str<'de, D>(
@@ -98,6 +101,10 @@ pub struct UpdateWorkspaceSettingsRequest {
     pub telegram_bot_token: Option<Option<SecretString>>,
     #[serde(default, deserialize_with = "deserialize_double_option_str")]
     pub telegram_chat_id: Option<Option<String>>,
+    #[serde(default)]
+    pub slo_target_pct: Option<f64>,
+    #[serde(default)]
+    pub slo_window_days: Option<i64>,
 }
 
 impl fmt::Debug for UpdateWorkspaceSettingsRequest {
@@ -121,8 +128,28 @@ impl fmt::Debug for UpdateWorkspaceSettingsRequest {
                     .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
             )
             .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("slo_target_pct", &self.slo_target_pct)
+            .field("slo_window_days", &self.slo_window_days)
             .finish()
     }
+}
+
+/// Resolves effective `(slo_target_pct, slo_window_days)` from `workspaces.settings` JSONB with [`SloConfig`] defaults.
+pub(crate) fn extract_effective_slo(
+    settings: &serde_json::Value,
+    defaults: &SloConfig,
+) -> (f64, i64) {
+    let target = settings
+        .get("slo_target_pct")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v.is_finite() && v > 0.0 && v <= 100.0)
+        .unwrap_or(defaults.default_target_pct);
+    let window = settings
+        .get("slo_window_days")
+        .and_then(|v| v.as_i64())
+        .filter(|&d| (1..=365).contains(&d))
+        .unwrap_or(defaults.window_days);
+    (target, window)
 }
 
 /// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`], masking all secrets.
@@ -130,11 +157,14 @@ pub fn mask_workspace_settings(
     workspace_id: WorkspaceId,
     name: &str,
     settings: &serde_json::Value,
+    retention: &RetentionConfig,
+    slo: &SloConfig,
 ) -> WorkspaceSettingsDto {
     let webhook_secret_masked =
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
         non_empty_str(settings.get("telegram_bot_token")).map(|s| mask_channel_secret(&s));
+    let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
         name: name.to_owned(),
@@ -143,7 +173,9 @@ pub fn mask_workspace_settings(
         webhook_secret_masked,
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
-        retention: RetentionPolicySummary::default(),
+        retention: RetentionPolicySummary::from_config(retention),
+        slo_target_pct,
+        slo_window_days,
     }
 }
 
@@ -210,6 +242,25 @@ pub fn merge_settings_json(
     set_opt_json(&mut map, "telegram_chat_id", next_chat);
     set_opt_json(&mut map, "telegram_bot_token", next_tok);
 
+    if let Some(target_pct) = req.slo_target_pct {
+        if !target_pct.is_finite() || target_pct <= 0.0 || target_pct > 100.0 {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "slo_target_pct must be finite in (0.0, 100.0]",
+            ));
+        }
+        map.insert("slo_target_pct".to_owned(), serde_json::json!(target_pct));
+    }
+    if let Some(window_days) = req.slo_window_days {
+        if !(1..=365).contains(&window_days) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "slo_window_days must be between 1 and 365",
+            ));
+        }
+        map.insert("slo_window_days".to_owned(), serde_json::json!(window_days));
+    }
+
     Ok(serde_json::Value::Object(map))
 }
 
@@ -246,7 +297,13 @@ pub async fn get_settings(
     let settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(ws.workspace_id, &name, &settings.0),
+        mask_workspace_settings(
+            ws.workspace_id,
+            &name,
+            &settings.0,
+            &state.config.retention,
+            &state.config.slo,
+        ),
     ))
 }
 
@@ -333,6 +390,12 @@ pub async fn update_settings(
 
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(ws.workspace_id, &next_name, &next_settings),
+        mask_workspace_settings(
+            ws.workspace_id,
+            &next_name,
+            &next_settings,
+            &state.config.retention,
+            &state.config.slo,
+        ),
     ))
 }

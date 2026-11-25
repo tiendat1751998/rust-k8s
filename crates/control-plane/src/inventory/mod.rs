@@ -22,9 +22,11 @@ use crate::AppState;
 
 pub use clusters::spawn_cluster_probe_worker;
 pub use node_state::{
-    ConnectedAgentDto, HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, LiveNodeTelemetry,
-    StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness,
+    ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, StreamChunk, TunnelPushEvent,
+    evaluate_heartbeat_staleness,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use node_state::{InMemoryNodeRecord, InMemoryNodeStore};
 pub use tunnel_hub::TunnelHub;
 pub use tunnel_stream::AgentStreamHandle;
 
@@ -158,7 +160,7 @@ mod tests {
         let hub = Arc::new(TunnelHub::new());
         let node = AuthenticatedNode {
             node_id: NodeId::new_v4(),
-            workspace_id: WorkspaceId::default_workspace(),
+            workspace_id: WorkspaceId::new_v4(),
             hostname: "edge-01".into(),
             runtime_kind: RuntimeKind::Docker,
         };

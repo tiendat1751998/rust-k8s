@@ -30,7 +30,7 @@ use uuid::Uuid;
 #[tokio::test]
 async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain_sse_exec() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let uid = UserId::new_v4();
     let k8s_node = seed_in_memory_node(&store, ws, "k8s-worker-01", RuntimeKind::Kubernetes);
     let bare_node = seed_in_memory_node(&store, ws, "bare-01", RuntimeKind::BareMetal);

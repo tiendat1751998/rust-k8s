@@ -17,15 +17,18 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::AuthRuntime;
-use crate::auth::jwt::{sign_access_token, sign_mfa_challenge_token, verify_mfa_challenge_token};
+use crate::auth::jwt::{
+    sign_access_token_with_config, sign_mfa_challenge_token_with_issuer,
+    verify_mfa_challenge_token_with_issuer,
+};
 use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password_or_dummy};
 use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
-    AuthUser, WorkspaceContext, WorkspaceRole, generate_opaque_token, sha256_hex,
+    AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceRole, generate_opaque_token,
+    parse_optional_workspace_header, sha256_hex,
 };
 use crate::auth::refresh::{
-    DEFAULT_REFRESH_TTL_SECS, REMEMBER_REFRESH_TTL_SECS, REMEMBER_SESSION_LABEL,
-    build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
+    REMEMBER_SESSION_LABEL, build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
 };
 use crate::auth::totp::{
     HashedRecoveryCode, consume_recovery_code, consume_totp_step_atomic, decrypt_totp_secret,
@@ -88,9 +91,9 @@ async fn create_refresh_session(
     remember_session: bool,
 ) -> Result<Response, AppError> {
     let ttl_secs = if remember_session {
-        REMEMBER_REFRESH_TTL_SECS
+        state.config.jwt_and_totp.refresh_remember_ttl_secs
     } else {
-        DEFAULT_REFRESH_TTL_SECS
+        state.config.jwt_and_totp.refresh_ttl_secs
     };
     let raw_refresh = generate_opaque_token("k8sr_");
     let token_hash = sha256_hex(&raw_refresh);
@@ -112,14 +115,15 @@ async fn create_refresh_session(
     .execute(&state.pool)
     .await?;
 
-    let access_token = sign_access_token(
+    let access_token = sign_access_token_with_config(
         state.config.jwt_secret(),
+        &state.config.jwt_and_totp,
         user_id,
         is_superadmin,
         Some(session_id),
     )?;
     let profile = load_user_profile(&state.pool, user_id, workspace_id, active_role).await?;
-    let cookie = build_refresh_cookie(&raw_refresh, ttl_secs)?;
+    let cookie = build_refresh_cookie(&raw_refresh, ttl_secs, state.config.security.cookie_secure)?;
 
     let mut resp = ok_json(
         req_id,
@@ -198,12 +202,17 @@ pub async fn login(
     let user_id = UserId::from_uuid(user_row.try_get("id")?);
     let is_superadmin: bool = user_row.try_get("is_superadmin")?;
     let totp_enabled: bool = user_row.try_get("totp_enabled")?;
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
     let (workspace_id, role) =
-        resolve_user_workspace(&state.pool, &headers, user_id, is_superadmin).await?;
+        resolve_user_workspace(&state.pool, user_id, is_superadmin, explicit_ws).await?;
 
     if totp_enabled {
-        let challenge =
-            sign_mfa_challenge_token(state.config.jwt_secret(), user_id, payload.remember_session)?;
+        let challenge = sign_mfa_challenge_token_with_issuer(
+            state.config.jwt_secret(),
+            &state.config.jwt_and_totp.jwt_issuer,
+            user_id,
+            payload.remember_session,
+        )?;
         return Err(
             AppError::new(ErrorCode::MfaRequired, "TOTP verification required")
                 .with_details(serde_json::json!({ "mfa_challenge_token": challenge })),
@@ -233,8 +242,9 @@ pub async fn login_mfa(
     Json(payload): Json<LoginMfaRequest>,
 ) -> Result<Response, AppError> {
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let claims = verify_mfa_challenge_token(
+    let claims = verify_mfa_challenge_token_with_issuer(
         state.config.jwt_secret(),
+        &state.config.jwt_and_totp.jwt_issuer,
         payload.mfa_challenge_token.expose_secret(),
     )?;
     runtime.rate_limiter.check_mfa(ip_key, claims.sub)?;
@@ -246,8 +256,9 @@ pub async fn login_mfa(
             .await?;
     let is_superadmin_pre = superadmin_flag
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
     let (workspace_id, role) =
-        resolve_user_workspace(&state.pool, &headers, claims.sub, is_superadmin_pre).await?;
+        resolve_user_workspace(&state.pool, claims.sub, is_superadmin_pre, explicit_ws).await?;
 
     let mut tx: Transaction<'_, Postgres> = begin_workspace_tx(&state.pool, workspace_id).await?;
     let user_row = sqlx::query(
@@ -369,19 +380,42 @@ pub async fn logout(
     }
 
     let mut resp = ok_json(&req_id, serde_json::json!({ "logged_out": true })).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, clear_refresh_cookie());
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        clear_refresh_cookie(state.config.security.cookie_secure),
+    );
     Ok(resp)
 }
 
 /// `GET /api/v1/auth/me` — Returns current profile, active `workspace_id`, `role`, and workspaces.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+#[tracing::instrument(skip(state, headers, scoped_ws), fields(user_id = %auth.user_id))]
 pub async fn me(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
-    ws: WorkspaceContext,
+    headers: HeaderMap,
+    OptionalApiKeyWorkspaceScope(scoped_ws): OptionalApiKeyWorkspaceScope,
 ) -> Result<impl IntoResponse, AppError> {
-    let profile = load_user_profile(&state.pool, auth.user_id, ws.workspace_id, ws.role).await?;
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
+    let target_ws = match scoped_ws {
+        Some(key_ws) => {
+            if let Some(req_ws) = explicit_ws
+                && req_ws != key_ws
+            {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "API key is not authorized for this workspace",
+                ));
+            }
+            Some(key_ws)
+        }
+        None => explicit_ws,
+    };
+    let (workspace_id, role) =
+        resolve_user_workspace(&state.pool, auth.user_id, auth.is_superadmin, target_ws).await?;
+    let mut profile = load_user_profile(&state.pool, auth.user_id, workspace_id, role).await?;
+    if let Some(key_ws) = scoped_ws {
+        profile.workspaces.retain(|w| w.id == key_ws);
+    }
     Ok(ok_json(&req_id, profile))
 }

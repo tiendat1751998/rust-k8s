@@ -4,7 +4,7 @@ use core::fmt;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{ClusterId, ErrorCode, NodeId, WorkspaceId};
@@ -23,6 +23,7 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::inventory::RuntimeKind;
+#[cfg(any(test, feature = "test-support"))]
 use crate::inventory::node_state::InMemoryNodeStore;
 
 const AGENT_TOKEN_PREFIX: &str = "k8sa_";
@@ -143,14 +144,38 @@ pub fn validate_hostname(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
+fn derive_tunnel_url(public_url: Option<&str>, headers: &HeaderMap) -> String {
+    if let Some(base) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = base.trim_end_matches('/');
+        let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            trimmed.to_owned()
+        };
+        return format!("{}/api/v1/agents/tunnel", ws_base.trim_end_matches('/'));
+    }
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+    {
+        return format!("wss://{host}/api/v1/agents/tunnel");
+    }
+    "wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel".to_owned()
+}
+
 /// `POST /api/v1/agents/tokens` (`admin`) — Mints a single-use enrollment token (`SHA-256` persisted).
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, hostname = %payload.hostname))]
+#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, hostname = %payload.hostname))]
 pub async fn issue_agent_token(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    headers: HeaderMap,
     Json(payload): Json<IssueAgentTokenRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
@@ -226,11 +251,15 @@ pub async fn issue_agent_token(
     tx.commit().await?;
     state.tunnel_hub.disconnect_node(node_id).await;
 
+    let tunnel_url = derive_tunnel_url(state.config.public_control_plane_url.as_deref(), &headers);
     let enroll_snippet = format!(
-        "CONTROL_PLANE_URL=wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel \\\n\
-         AGENT_AUTH_TOKEN={raw_token} \\\n\
-         AGENT_HEALTH_BIND=127.0.0.1:9100 \\\n\
-         AGENT_ENABLE_HOST_SHELL=false \\\n\
+        "sudo mkdir -p /etc/k8s-agent && sudo tee /etc/k8s-agent/secrets.env >/dev/null <<'EOF'\n\
+         CONTROL_PLANE_URL={tunnel_url}\n\
+         AGENT_AUTH_TOKEN={raw_token}\n\
+         AGENT_HEALTH_BIND=127.0.0.1:9100\n\
+         AGENT_ENABLE_HOST_SHELL=false\n\
+         EOF\n\
+         sudo chmod 0600 /etc/k8s-agent/secrets.env\n\
          ./deploy-agent.sh <user>@{hostname}"
     );
 
@@ -252,23 +281,23 @@ pub async fn issue_agent_token(
     ))
 }
 
-/// Authenticates an edge agent bearer token under workspace RLS using `subtle::ConstantTimeEq`.
+/// Authenticates an edge agent bearer token under workspace RLS (with test-only `InMemoryNodeStore` hook).
+#[cfg(any(test, feature = "test-support"))]
 #[tracing::instrument(skip(pool, in_memory, bearer_token))]
 pub async fn authenticate_agent_token(
     pool: &PgPool,
     in_memory: Option<&InMemoryNodeStore>,
     bearer_token: &str,
 ) -> Result<AuthenticatedNode, AppError> {
-    let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
-        let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
-        return Err(AppError::new(
-            ErrorCode::Unauthorized,
-            "invalid agent authentication token",
-        ));
-    };
-    let digest_hex = hex::encode(expected_digest);
-
     if let Some(store) = in_memory {
+        let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
+            let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
+            return Err(AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid agent authentication token",
+            ));
+        };
+        let digest_hex = hex::encode(expected_digest);
         let Some(rec) = store.find_by_hash(workspace_id, &digest_hex) else {
             let _dummy = expected_digest.ct_eq(&[0u8; 32]);
             return Err(AppError::new(
@@ -289,6 +318,23 @@ pub async fn authenticate_agent_token(
             runtime_kind: rec.runtime_kind,
         });
     }
+    authenticate_agent_token_pg(pool, bearer_token).await
+}
+
+/// Authenticates an edge agent bearer token under PostgreSQL workspace RLS using `subtle::ConstantTimeEq`.
+#[tracing::instrument(skip(pool, bearer_token))]
+pub async fn authenticate_agent_token_pg(
+    pool: &PgPool,
+    bearer_token: &str,
+) -> Result<AuthenticatedNode, AppError> {
+    let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
+        let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid agent authentication token",
+        ));
+    };
+    let digest_hex = hex::encode(expected_digest);
 
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
     let row = sqlx::query(
@@ -335,9 +381,10 @@ mod tests {
 
     #[test]
     fn token_format_parses_and_verifies_constant_time() {
-        let ws = WorkspaceId::default_workspace();
+        let raw_uuid = uuid::uuid!("01935a7b-4f10-7000-8000-000000000001");
+        let ws = WorkspaceId::from_uuid(raw_uuid);
         let tok = generate_agent_token(ws);
-        assert!(tok.starts_with("k8sa_00000000-0000-0000-0000-000000000001_"));
+        assert!(tok.starts_with("k8sa_01935a7b-4f10-7000-8000-000000000001_"));
         assert_eq!(tok.len(), 5 + 36 + 1 + 64);
 
         let (parsed_ws, digest) = parse_agent_token(&tok).unwrap();
@@ -353,6 +400,29 @@ mod tests {
         assert!(parse_agent_token("invalid_token").is_none());
         assert!(parse_agent_token("k8sa_not-a-uuid_0123").is_none());
         assert!(parse_agent_token(&format!("k8sa_{}_UPPER", ws.as_uuid())).is_none());
+    }
+
+    #[test]
+    fn derives_tunnel_url_from_public_url_host_header_or_placeholder() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            derive_tunnel_url(Some("https://cp.example.com:8443/"), &empty),
+            "wss://cp.example.com:8443/api/v1/agents/tunnel"
+        );
+        assert_eq!(
+            derive_tunnel_url(Some("http://cp.internal:8080"), &empty),
+            "ws://cp.internal:8080/api/v1/agents/tunnel"
+        );
+        let mut with_host = HeaderMap::new();
+        with_host.insert(header::HOST, "ops.lan:8080".parse().unwrap());
+        assert_eq!(
+            derive_tunnel_url(None, &with_host),
+            "wss://ops.lan:8080/api/v1/agents/tunnel"
+        );
+        assert_eq!(
+            derive_tunnel_url(None, &empty),
+            "wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel"
+        );
     }
 
     #[test]

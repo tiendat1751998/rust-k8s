@@ -25,8 +25,8 @@ pub use playbook_validation::{
     ValidatedPlaybookInput, validate_create_playbook_request,
 };
 pub use runner::{
-    ClaimedCronPlaybook, DEFAULT_CRON_INTERVAL, claim_due_playbooks_for_workspace, cron_cycle_once,
-    handle_system_event, spawn_runner_worker,
+    ClaimedCronPlaybook, claim_due_playbooks_for_workspace, cron_cycle_once, handle_system_event,
+    spawn_runner_worker,
 };
 pub use settings::{
     RetentionPolicySummary, UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto,
@@ -77,7 +77,7 @@ pub fn long_ops_router() -> Router<AppState> {
 pub fn spawn_runner(state: &AppState) -> JoinHandle<()> {
     spawn_runner_worker(
         state.clone(),
-        DEFAULT_CRON_INTERVAL,
+        state.config.timings.automation_runner_interval,
         state.shutdown.child_token(),
     )
 }

@@ -180,7 +180,7 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
     });
 
     let prod_notifier = NotifierClient::new(Vec::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let stored = json!({});
 
     // Production SSRF blocks loopback & cloud metadata
@@ -250,7 +250,7 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
 #[tokio::test]
 async fn rbac_audit_immutability_and_http_boundary_rejections() {
     let state = make_lazy_state();
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let pb_id = Uuid::new_v4();
     let target_uid = Uuid::new_v4();
 

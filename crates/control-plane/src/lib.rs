@@ -33,8 +33,10 @@ use uuid::Uuid;
 
 pub use config::{AppConfig, MasterEncryptionKey};
 pub use error::AppError;
+pub use http::build_router;
+#[cfg(any(test, feature = "test-support"))]
+pub use http::build_router_with;
 pub use http::probes::{ReadinessChecks, ReadinessSnapshot};
-pub use http::{build_router, build_router_with};
 pub use inventory::TunnelHub;
 pub use telemetry::TelemetryIngestBuffer;
 
@@ -321,12 +323,13 @@ impl AppState {
         shutdown: CancellationToken,
     ) -> Self {
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
+        let tunnel_hub = Arc::new(TunnelHub::with_timing(config.heartbeat_timing()));
         Self {
             pool,
             config,
             readiness,
             tunnel_liveness,
-            tunnel_hub: Arc::new(TunnelHub::new()),
+            tunnel_hub,
             ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
             event_tx,
             telemetry_ingest: TelemetryIngestBuffer::new(),
@@ -341,19 +344,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn links_common_default_workspace_and_tracks_active_tokens() {
+    fn service_info_and_ephemeral_token_redaction() {
         let (service, version) = service_info();
         assert_eq!(service, "control-plane");
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            WorkspaceId::default_workspace().to_string(),
-            "00000000-0000-0000-0000-000000000001"
-        );
 
         let store = EphemeralTokenStore::new();
         let payload = EphemeralTokenPayload::ws_ticket(
             UserId::new_v4(),
-            WorkspaceId::default_workspace(),
+            WorkspaceId::new_v4(),
             Uuid::new_v4(),
             serde_json::json!({ "scope": "logs" }),
         );
@@ -376,11 +375,8 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_token_store_enforces_single_use_kind_and_ttl() {
         let store = Arc::new(EphemeralTokenStore::new());
-        let payload = EphemeralTokenPayload::step_up(
-            UserId::new_v4(),
-            WorkspaceId::default_workspace(),
-            Uuid::new_v4(),
-        );
+        let payload =
+            EphemeralTokenPayload::step_up(UserId::new_v4(), WorkspaceId::new_v4(), Uuid::new_v4());
         store
             .insert("tok-1", payload.clone(), Duration::from_secs(30))
             .unwrap();
@@ -419,7 +415,7 @@ mod tests {
         let t0 = Instant::now();
         let payload = EphemeralTokenPayload::ws_ticket(
             UserId::new_v4(),
-            WorkspaceId::default_workspace(),
+            WorkspaceId::new_v4(),
             Uuid::new_v4(),
             serde_json::json!({}),
         );

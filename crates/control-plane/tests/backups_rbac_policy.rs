@@ -150,7 +150,7 @@ async fn policy_validation_cron_and_restore_rbac_step_up_enforce_boundaries() {
     );
 
     let state = make_lazy_state();
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let run_id = BackupRunId::new_v4();
     let (priv_hex, _) = gen_x25519_pair_hex();
     let body = json!({

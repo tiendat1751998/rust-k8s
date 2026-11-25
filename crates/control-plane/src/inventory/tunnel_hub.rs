@@ -15,8 +15,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppError;
+#[cfg(any(test, feature = "test-support"))]
+use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{
-    ConnectedAgentDto, HeartbeatTiming, InMemoryNodeStore, LiveNodeTelemetry, TunnelPushEvent,
+    ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, TunnelPushEvent,
 };
 use crate::inventory::tokens::AuthenticatedNode;
 use crate::inventory::tunnel_stream::{
@@ -34,6 +36,7 @@ const PUSH_BUS_CAPACITY: usize = 256;
 pub struct TunnelHub {
     sessions: RwLock<HashMap<NodeId, Arc<ActiveSession>>>,
     timing: HeartbeatTiming,
+    #[cfg(any(test, feature = "test-support"))]
     in_memory_store: Option<Arc<InMemoryNodeStore>>,
     push_tx: broadcast::Sender<TunnelPushEvent>,
     rpc_requests_total: AtomicU64,
@@ -41,6 +44,7 @@ pub struct TunnelHub {
 }
 
 impl TunnelHub {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new() -> Self {
         Self::with_timing(HeartbeatTiming::default())
     }
@@ -50,6 +54,7 @@ impl TunnelHub {
         Self {
             sessions: RwLock::new(HashMap::new()),
             timing,
+            #[cfg(any(test, feature = "test-support"))]
             in_memory_store: None,
             push_tx,
             rpc_requests_total: AtomicU64::new(0),
@@ -57,22 +62,18 @@ impl TunnelHub {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_in_memory(store: Arc<InMemoryNodeStore>, timing: HeartbeatTiming) -> Self {
-        let (push_tx, _rx) = broadcast::channel(PUSH_BUS_CAPACITY);
-        Self {
-            sessions: RwLock::new(HashMap::new()),
-            timing,
-            in_memory_store: Some(store),
-            push_tx,
-            rpc_requests_total: AtomicU64::new(0),
-            rpc_timeouts_total: AtomicU64::new(0),
-        }
+        let mut hub = Self::with_timing(timing);
+        hub.in_memory_store = Some(store);
+        hub
     }
 
     pub const fn timing(&self) -> HeartbeatTiming {
         self.timing
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn in_memory_store(&self) -> Option<&InMemoryNodeStore> {
         self.in_memory_store.as_deref()
     }
@@ -456,6 +457,7 @@ impl TunnelHub {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Default for TunnelHub {
     fn default() -> Self {
         Self::new()

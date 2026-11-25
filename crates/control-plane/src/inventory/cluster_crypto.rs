@@ -2,7 +2,6 @@
 
 use core::fmt;
 use core::str::FromStr;
-use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -136,7 +135,6 @@ impl fmt::Debug for CreateClusterRequest {
     }
 }
 
-pub const CLUSTER_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const AES_GCM_NONCE_BYTES: usize = 12;
 const AES_GCM_TAG_BYTES: usize = 16;
 const MAX_ERROR_LEN: usize = 256;
@@ -341,14 +339,15 @@ pub async fn probe_kubernetes_clusters_once(
     Ok(probed)
 }
 
-/// Spawns the `10s` background Kubernetes cluster probe worker listening to `CancellationToken`.
+/// Spawns the configured background Kubernetes cluster probe worker listening to `CancellationToken`.
 pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
     let pool = state.pool.clone();
     let master_key = *state.config.master_encryption_key();
+    let probe_interval = state.config.timings.readiness_probe_interval;
     let shutdown = state.shutdown.child_token();
 
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(CLUSTER_PROBE_INTERVAL);
+        let mut tick = tokio::time::interval(probe_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {

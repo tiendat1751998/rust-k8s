@@ -453,7 +453,7 @@ async fn readiness_probe_and_server_shut_down_cleanly_on_cancellation_token() {
 
     let mut rx = state.event_tx.subscribe();
     let incident = SystemEvent::IncidentFired(IncidentEventPayload {
-        workspace_id: WorkspaceId::default_workspace(),
+        workspace_id: WorkspaceId::new_v4(),
         incident_id: IncidentId::new_v4(),
         rule_id: RuleId::new_v4(),
         node_id: Some(NodeId::new_v4()),

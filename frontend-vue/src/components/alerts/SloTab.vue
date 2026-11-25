@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { SloSummaryDto } from '@/api/alerts';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import { formatPct } from '@/utils/format';
 
-defineProps<{
+const props = defineProps<{
   slos: SloSummaryDto[];
+  windowDays?: number | null;
   loading: boolean;
   error: string | null;
 }>();
@@ -15,13 +18,32 @@ const emit = defineEmits<{
 
 const asSlo = (row: Record<string, unknown>): SloSummaryDto => row as unknown as SloSummaryDto;
 
-const columns: TableColumn[] = [
+const effectiveWindowDays = computed<number | null>(() => {
+  const fromRow = props.slos.find(
+    (s) => typeof s.window_days === 'number' && s.window_days > 0,
+  )?.window_days;
+  if (fromRow) return fromRow;
+  return typeof props.windowDays === 'number' && props.windowDays > 0 ? props.windowDays : null;
+});
+
+const columns = computed<TableColumn[]>(() => [
   { key: 'target_id', label: 'Service / Cluster', mono: true },
   { key: 'target_pct', label: 'Target SLO', align: 'right', mono: true },
-  { key: 'actual_pct', label: '30d Actual', align: 'right', mono: true },
+  {
+    key: 'actual_pct',
+    label: effectiveWindowDays.value !== null ? `${effectiveWindowDays.value}d Actual` : 'Window Actual',
+    align: 'right',
+    mono: true,
+  },
   { key: 'budget', label: 'Error Budget Remaining' },
   { key: 'status', label: 'Status' },
-];
+]);
+
+const emptyDescription = computed(() =>
+  effectiveWindowDays.value !== null
+    ? `Enroll nodes or register clusters to measure ${effectiveWindowDays.value}-day availability rollups.`
+    : 'Enroll nodes or register clusters to measure rolling availability rollups.',
+);
 
 function hasMeasuredSamples(slo: SloSummaryDto): boolean {
   return slo.measured_samples > 0 && slo.actual_pct !== null;
@@ -51,7 +73,7 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
     :loading="loading"
     :error="error"
     empty-title="No SLO targets measured"
-    empty-description="Enroll nodes or register clusters to measure 30-day availability rollups."
+    :empty-description="emptyDescription"
     @retry="emit('retry')"
   >
     <template #cell-target_id="{ row }">
@@ -61,10 +83,10 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
       </div>
     </template>
 
-    <template #cell-target_pct="{ row }">{{ asSlo(row).target_pct.toFixed(1) }}%</template>
+    <template #cell-target_pct="{ row }">{{ formatPct(asSlo(row).target_pct, 1, 3) }}</template>
 
     <template #cell-actual_pct="{ row }">
-      {{ hasMeasuredSamples(asSlo(row)) ? `${asSlo(row).actual_pct?.toFixed(2)}%` : '--' }}
+      {{ hasMeasuredSamples(asSlo(row)) ? formatPct(asSlo(row).actual_pct, 1, 3) : '--' }}
     </template>
 
     <template #cell-budget="{ row }">
@@ -79,7 +101,7 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
             :style="{ width: `${budgetWidthPct(asSlo(row))}%` }"
           />
         </div>
-        <span class="font-mono">{{ asSlo(row).error_budget_remaining_pct?.toFixed(1) }}%</span>
+        <span class="font-mono">{{ formatPct(asSlo(row).error_budget_remaining_pct, 1, 1) }}</span>
       </div>
       <span v-else class="font-mono">--</span>
     </template>

@@ -10,6 +10,7 @@ import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import GeneralSecurityTab from '@/components/settings/GeneralSecurityTab.vue';
+import SloTab from '@/components/alerts/SloTab.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import BackupsView from '@/views/BackupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
@@ -328,5 +329,53 @@ describe('T015 Round 1 Review Fixes', () => {
     expect(dialogText).toContain('AGENT_AUTH_TOKEN');
     expect(dialogText).toContain('./deploy-agent.sh');
     enrollWrapper.unmount();
+  });
+
+  it('SloTab and AlertsView preserve 3-decimal SLO precision and render dynamic window_days copy', async () => {
+    useAuthStore().setSession('jwt-op', { ...adminUser, role: 'operator', totp_enabled: false });
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/alerts?tab=slo');
+    await router.isReady();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/alerts/slos')) {
+        return jsonRes({
+          data: [
+            { target_id: 'workspace', target_pct: 99.95, window_days: 14, actual_pct: 99.985, error_budget_remaining_pct: 70, measured_samples: 120 },
+          ],
+          meta: { request_id: 'r-slo-14' },
+        });
+      }
+      if (url.includes('/api/v1/hosts')) return jsonRes({ data: [hostFixture], meta: { request_id: 'r-h' } });
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const wrapper = mount(AlertsView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('14-day');
+    expect(wrapper.text()).not.toContain('30-day');
+    expect(wrapper.text()).toContain('14d Actual');
+    expect(wrapper.text()).not.toContain('30d Actual');
+    expect(wrapper.text()).toContain('99.95%');
+    expect(wrapper.text()).not.toContain('100.0%');
+    expect(wrapper.text()).toContain('99.985%');
+    wrapper.unmount();
+
+    const sloPrecise = mount(SloTab, {
+      props: {
+        slos: [{ target_id: 'workspace', target_pct: 99.999, window_days: 14, actual_pct: 99.999, error_budget_remaining_pct: 100, measured_samples: 10 }],
+        loading: false,
+        error: null,
+      },
+    });
+    expect(sloPrecise.text()).toContain('99.999%');
+    expect(sloPrecise.text()).toContain('14d Actual');
+    sloPrecise.unmount();
+
+    const sloEmpty = mount(SloTab, { props: { slos: [], loading: false, error: null } });
+    expect(sloEmpty.text()).toContain('rolling');
+    expect(sloEmpty.text()).not.toContain('30-day');
+    sloEmpty.unmount();
   });
 });

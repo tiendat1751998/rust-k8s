@@ -42,11 +42,19 @@ export function computeRatioPct(
   return Math.min(100, Math.max(0, (used / total) * 100));
 }
 
-export function formatPct(pct: number | null | undefined, decimals = 1): string {
+export function formatPct(
+  pct: number | null | undefined,
+  minDecimals = 1,
+  maxDecimals = minDecimals,
+): string {
   if (pct === null || pct === undefined || !Number.isFinite(pct)) {
     return '--';
   }
-  return `${pct.toFixed(decimals)}%`;
+  return `${pct.toLocaleString('en-US', {
+    minimumFractionDigits: minDecimals,
+    maximumFractionDigits: Math.max(minDecimals, maxDecimals),
+    useGrouping: false,
+  })}%`;
 }
 
 export function formatRttMs(rttMs: number | null | undefined): string {

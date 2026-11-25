@@ -33,52 +33,9 @@ pub struct ParsedS3Uri {
 
 impl ParsedS3Uri {
     pub fn parse(raw: &str) -> Result<Self, S3WriterError> {
-        let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("s3://")
-            .ok_or_else(|| S3WriterError::InvalidUri("S3 URI must start with s3://".to_owned()))?;
-        if rest.contains('@')
-            || rest.contains('?')
-            || rest.contains('#')
-            || rest.contains(':')
-            || rest.contains('\0')
-            || rest.chars().any(char::is_control)
-        {
-            return Err(S3WriterError::InvalidUri(
-                "S3 URI contains forbidden characters".to_owned(),
-            ));
-        }
-        let (bucket, raw_key) = match rest.split_once('/') {
-            Some((b, k)) => (b, k),
-            None => (rest, ""),
-        };
-        let b_bytes = bucket.as_bytes();
-        let valid_bucket = (3..=63).contains(&b_bytes.len())
-            && !bucket.contains("..")
-            && b_bytes
-                .first()
-                .is_some_and(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
-            && b_bytes
-                .last()
-                .is_some_and(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
-            && b_bytes
-                .iter()
-                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
-        if !valid_bucket {
-            return Err(S3WriterError::InvalidUri(
-                "invalid S3 bucket name".to_owned(),
-            ));
-        }
-        let clean_key = raw_key.trim_matches('/');
-        if clean_key.split('/').any(|seg| seg == "..") {
-            return Err(S3WriterError::InvalidUri(
-                "S3 key cannot contain '..' segments".to_owned(),
-            ));
-        }
-        Ok(Self {
-            bucket: bucket.to_owned(),
-            key: clean_key.to_owned(),
-        })
+        let (bucket, key) = common::parse_s3_uri_parts(raw, false)
+            .map_err(|msg| S3WriterError::InvalidUri(msg.to_owned()))?;
+        Ok(Self { bucket, key })
     }
 
     pub fn build_artifact_key(&self, policy_id: PolicyId, run_id: BackupRunId) -> String {
@@ -153,7 +110,9 @@ pub fn build_s3_object_url(
             "AWS region must not be empty when using default AWS S3 endpoint".to_owned(),
         ));
     }
-    let raw = common::build_s3_object_url(trimmed_ep, region, bucket_trimmed, key);
+    let clean_key = common::validate_s3_key(key, false)
+        .map_err(|msg| S3WriterError::InvalidUri(msg.to_owned()))?;
+    let raw = common::build_s3_object_url(trimmed_ep, region, bucket_trimmed, &clean_key);
     let url =
         Url::parse(&raw).map_err(|e| S3WriterError::InvalidUri(format!("bad endpoint: {e}")))?;
     #[cfg(any(test, feature = "test-support"))]
@@ -287,7 +246,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], S3WriterError> {
 fn build_canonical_query(url: &Url) -> String {
     let mut pairs: Vec<(String, String)> = url
         .query_pairs()
-        .map(|(k, v)| (aws_pct_encode(&k), aws_pct_encode(&v)))
+        .map(|(k, v)| (common::aws_pct_encode(&k), common::aws_pct_encode(&v)))
         .collect();
     pairs.sort();
     pairs
@@ -297,22 +256,26 @@ fn build_canonical_query(url: &Url) -> String {
         .join("&")
 }
 
-fn aws_pct_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_backslash_traversal_and_shares_special_char_key_encoding() {
+        assert!(ParsedS3Uri::parse(r"s3://worm-bucket/prefix/..\..\other").is_err());
+        assert!(ParsedS3Uri::parse("s3://worm-bucket/prefix/./other").is_err());
+        assert!(build_s3_object_url(None, "us-east-1", "worm-bucket", r"a\..\b", false).is_err());
+        let special = build_s3_object_url(
+            None,
+            "us-east-1",
+            "worm-bucket",
+            "nightly/backup+(1).enc",
+            false,
+        )
+        .unwrap();
+        assert_eq!(special.path(), "/nightly/backup%2B%281%29.enc");
+    }
 
     #[test]
     fn uses_common_virtual_hosted_aws_url_and_path_style_custom_endpoint() {

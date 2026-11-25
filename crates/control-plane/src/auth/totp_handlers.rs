@@ -61,6 +61,11 @@ pub async fn totp_enroll(
     req_id: RequestId,
     auth: AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
+    if auth.session_id.is_none() {
+        return Err(AppError::from(common::DomainError::Forbidden(
+            "interactive user session required for TOTP configuration".to_owned(),
+        )));
+    }
     let mut tx = state.pool.begin().await?;
     let row = sqlx::query("SELECT email, totp_enabled FROM users WHERE id = $1 FOR UPDATE")
         .bind(auth.user_id.as_uuid())
@@ -118,6 +123,11 @@ pub async fn totp_verify(
     headers: HeaderMap,
     Json(payload): Json<TotpVerifyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if auth.session_id.is_none() {
+        return Err(AppError::from(common::DomainError::Forbidden(
+            "interactive user session required for TOTP configuration".to_owned(),
+        )));
+    }
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     runtime.rate_limiter.check_step_up(ip_key, auth.user_id)?;
 

@@ -72,46 +72,8 @@ pub(crate) fn is_blocked_domain(host: &str) -> bool {
 
 /// Strictly parses `s3://bucket/key`, rejecting forbidden characters and invalid bucket names.
 pub fn parse_strict_s3_uri(raw: &str, require_key: bool) -> Result<(String, String), AppError> {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("s3://")
-        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "S3 URI must start with s3://"))?;
-    if rest.contains('@')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains(':')
-        || rest.contains('\0')
-        || rest.chars().any(char::is_control)
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "S3 URI contains forbidden query, fragment, port, userinfo, or control bytes",
-        ));
-    }
-    let (bucket, key_raw) = rest.split_once('/').unwrap_or((rest, ""));
-    let b = bucket.as_bytes();
-    let valid_bucket = (3..=63).contains(&b.len())
-        && !bucket.contains("..")
-        && b.first()
-            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
-        && b.last()
-            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
-        && b.iter()
-            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
-    if !valid_bucket {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "S3 bucket name is invalid",
-        ));
-    }
-    let key = key_raw.trim_matches('/');
-    if key.split('/').any(|seg| seg == "..") || (require_key && key.is_empty()) {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "S3 URI object key is empty or contains '..'",
-        ));
-    }
-    Ok((bucket.to_owned(), key.to_owned()))
+    common::parse_s3_uri_parts(raw, require_key)
+        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))
 }
 
 /// Verifies `artifact_uri` is safely contained within `dest_uri` for `dest_kind`.

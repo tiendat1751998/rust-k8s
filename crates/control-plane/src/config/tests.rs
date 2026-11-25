@@ -191,3 +191,54 @@ fn telegram_api_base_url_enforces_https_unless_test_support() {
         "https://tg-proxy.example.com"
     );
 }
+
+#[test]
+fn rejects_query_fragment_and_userinfo_in_base_urls() {
+    let base = [
+        (
+            "DATABASE_URL",
+            "postgres://app_user:super-secret-db-pass@127.0.0.1:5432/k8sagents",
+        ),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+        ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+    ];
+    for (key, bad_urls) in [
+        (
+            "TELEGRAM_API_BASE_URL",
+            [
+                "https://api.telegram.org?token=abc",
+                "https://api.telegram.org#frag",
+                "https://user:pass@api.telegram.org",
+            ],
+        ),
+        (
+            "PUBLIC_CONTROL_PLANE_URL",
+            [
+                "https://cp.example.com?x=1",
+                "https://cp.example.com#section",
+                "https://user@cp.example.com",
+            ],
+        ),
+        (
+            "S3_AUDITOR_ENDPOINT_URL",
+            [
+                "https://s3.example.com?x=1",
+                "https://s3.example.com#frag",
+                "https://user:pass@s3.example.com",
+            ],
+        ),
+    ] {
+        for bad in bad_urls {
+            let mut vars: Vec<(&str, &str)> = base.to_vec();
+            vars.push((key, bad));
+            assert!(
+                AppConfig::from_vars(vars).is_err(),
+                "{key}={bad} should fail validation"
+            );
+        }
+    }
+}

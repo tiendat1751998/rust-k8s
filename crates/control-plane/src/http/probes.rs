@@ -19,7 +19,11 @@ use crate::AppState;
 #[cfg(any(test, feature = "test-support"))]
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-pub const READINESS_STALE_SECONDS: i64 = 30;
+
+pub fn readiness_stale_threshold(interval: Duration) -> chrono::Duration {
+    let secs = interval.as_secs().saturating_mul(3).max(30);
+    chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX))
+}
 
 /// Component readiness statuses published by the `10s` background probe loop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -118,7 +122,7 @@ pub async fn healthz() -> impl IntoResponse {
 pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let mut snapshot = state.readiness.borrow().clone();
     let age = Utc::now() - snapshot.checked_at;
-    let stale = age > chrono::Duration::seconds(READINESS_STALE_SECONDS);
+    let stale = age > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
     let ready = snapshot.checks.postgres == "ok" && !stale;
 
     snapshot.stale = stale;
@@ -138,8 +142,8 @@ pub async fn metrics(
     Extension(metrics): Extension<Arc<HttpMetrics>>,
 ) -> impl IntoResponse {
     let snapshot = state.readiness.borrow().clone();
-    let stale =
-        (Utc::now() - snapshot.checked_at) > chrono::Duration::seconds(READINESS_STALE_SECONDS);
+    let stale = (Utc::now() - snapshot.checked_at)
+        > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
     let postgres_up = u8::from(snapshot.checks.postgres == "ok");
     let tunnel_up = u8::from(state.tunnel_liveness.load(Ordering::Relaxed));
     let ready = u8::from(postgres_up == 1 && !stale);
@@ -279,4 +283,67 @@ pub fn spawn_readiness_probe_with_interval(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod readiness_threshold_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use chrono::Utc;
+    use sqlx::postgres::PgPoolOptions;
+    use tokio::sync::{broadcast, watch};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{ReadinessSnapshot, readiness_stale_threshold, readyz};
+    use crate::config::AppConfig;
+    use crate::telemetry::TelemetryIngestBuffer;
+    use crate::{AppState, EphemeralTokenStore, TunnelHub};
+
+    #[tokio::test]
+    async fn readyz_uses_dynamic_interval_threshold_when_interval_is_60s() -> anyhow::Result<()> {
+        let cfg = AppConfig::from_vars([
+            (
+                "DATABASE_URL",
+                "postgres://app_user:super-secret-db-pass@127.0.0.1:5432/k8sagents",
+            ),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+            ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
+            (
+                "MASTER_ENCRYPTION_KEY",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+            ("READINESS_PROBE_INTERVAL_SECS", "60"),
+        ])?;
+        assert_eq!(
+            readiness_stale_threshold(cfg.timings.readiness_probe_interval),
+            chrono::Duration::seconds(180)
+        );
+        let mut snapshot = ReadinessSnapshot::initial();
+        snapshot.checks.postgres = "ok";
+        snapshot.checked_at = Utc::now() - chrono::Duration::seconds(45);
+        let (_tx, rx) = watch::channel(snapshot);
+        let (event_tx, _) = broadcast::channel(8);
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")?;
+        let state = AppState {
+            pool,
+            config: Arc::new(cfg),
+            readiness: rx,
+            tunnel_liveness: Arc::new(AtomicBool::new(true)),
+            tunnel_hub: Arc::new(TunnelHub::new()),
+            ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+            event_tx,
+            telemetry_ingest: TelemetryIngestBuffer::new(),
+            shutdown: CancellationToken::new(),
+        };
+        let resp = readyz(State(state)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        Ok(())
+    }
 }

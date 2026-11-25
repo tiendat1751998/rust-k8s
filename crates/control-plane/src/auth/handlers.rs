@@ -413,6 +413,9 @@ pub async fn me(
     };
     let (workspace_id, role) =
         resolve_user_workspace(&state.pool, auth.user_id, auth.is_superadmin, target_ws).await?;
-    let profile = load_user_profile(&state.pool, auth.user_id, workspace_id, role).await?;
+    let mut profile = load_user_profile(&state.pool, auth.user_id, workspace_id, role).await?;
+    if let Some(key_ws) = scoped_ws {
+        profile.workspaces.retain(|w| w.id == key_ws);
+    }
     Ok(ok_json(&req_id, profile))
 }

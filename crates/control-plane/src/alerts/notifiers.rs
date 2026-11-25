@@ -13,7 +13,9 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 
 use crate::AlertSeverity;
-use crate::config::{AppConfig, DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
+use crate::config::AppConfig;
+#[cfg(any(test, feature = "test-support"))]
+use crate::config::{DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
 
 pub use super::ssrf::{
     DEFAULT_NOTIFIER_TIMEOUT, MAX_NOTIFIER_RESPONSE_BYTES, NotifierConfig, NotifierError,
@@ -93,6 +95,7 @@ pub struct NotifierClient {
 }
 
 impl NotifierClient {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(allow_private_cidrs: Vec<IpCidr>) -> Self {
         Self {
             config: NotifierConfig::production(

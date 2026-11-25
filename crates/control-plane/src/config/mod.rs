@@ -226,6 +226,21 @@ pub(super) fn parse_cors_origins(raw: Option<String>) -> anyhow::Result<Vec<Head
         .collect()
 }
 
+fn ensure_clean_base_url(parsed: &Url, raw: &str, name: &str) -> anyhow::Result<()> {
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "{name} must not contain userinfo credentials"
+    );
+    ensure!(
+        parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !raw.contains('?')
+            && !raw.contains('#'),
+        "{name} must not contain query or fragment"
+    );
+    Ok(())
+}
+
 pub(super) fn parse_public_control_plane_url(
     raw: Option<String>,
 ) -> anyhow::Result<Option<String>> {
@@ -237,6 +252,7 @@ pub(super) fn parse_public_control_plane_url(
         matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") && parsed.has_host(),
         "PUBLIC_CONTROL_PLANE_URL must use http(s):// or ws(s):// with a valid host"
     );
+    ensure_clean_base_url(&parsed, &trimmed, "PUBLIC_CONTROL_PLANE_URL")?;
     Ok(Some(trimmed.trim_end_matches('/').to_owned()))
 }
 
@@ -253,6 +269,7 @@ pub(super) fn parse_telegram_api_base_url(raw: Option<String>) -> anyhow::Result
         scheme_ok && parsed.has_host(),
         "TELEGRAM_API_BASE_URL must use https:// with a valid host"
     );
+    ensure_clean_base_url(&parsed, &trimmed, "TELEGRAM_API_BASE_URL")?;
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
@@ -280,6 +297,14 @@ pub(super) fn parse_s3_auditor(
         .remove("S3_AUDITOR_SECRET_ACCESS_KEY")
         .and_then(parsers::trim_to_secret);
     let endpoint = parsers::parse_optional_trimmed(map.remove("S3_AUDITOR_ENDPOINT_URL"));
+    if let Some(ref ep) = endpoint {
+        let parsed = Url::parse(ep).context("S3_AUDITOR_ENDPOINT_URL must be a valid URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+            "S3_AUDITOR_ENDPOINT_URL must use http(s):// with a valid host"
+        );
+        ensure_clean_base_url(&parsed, ep, "S3_AUDITOR_ENDPOINT_URL")?;
+    }
     let region = parsers::parse_optional_trimmed(map.remove("S3_AUDITOR_REGION"));
     match (id, secret) {
         (None, None) => Ok((None, None, endpoint, region)),

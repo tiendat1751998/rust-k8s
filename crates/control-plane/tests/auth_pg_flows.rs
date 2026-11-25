@@ -381,8 +381,20 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         let (st, ak) = authed_json(&app, Method::POST, "/api/v1/auth/api-keys", &jwt, &ws_a_s, Some(json!({ "label": "ci-key" }))).await;
         assert_eq!(st, StatusCode::CREATED);
         let (raw_key, key_id) = (ak["data"]["api_key"].as_str().unwrap().to_owned(), ak["data"]["id"].as_str().unwrap().to_owned());
-        let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;
+        sqlx::query("INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'viewer') ON CONFLICT DO NOTHING")
+            .bind(ws_b.as_uuid()).bind(user_a.as_uuid()).execute(&migrator_pool).await.unwrap();
+        let (st, me_jwt) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt, &ws_a_s, None).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(me_jwt["data"]["workspaces"].as_array().unwrap().len(), 2);
+        let (st, me_ak) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ak_workspaces = me_ak["data"]["workspaces"].as_array().unwrap();
+        assert_eq!(ak_workspaces.len(), 1);
+        assert_eq!(ak_workspaces[0]["id"].as_str(), Some(ws_a_s.as_str()));
+        let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/totp/enroll", &raw_key, &ws_a_s, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/totp/verify", &raw_key, &ws_a_s, Some(json!({ "code": "000000" }))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = authed_json(&app, Method::DELETE, &format!("/api/v1/auth/api-keys/{key_id}"), &jwt, &ws_a_s, None).await;
         assert_eq!(st, StatusCode::OK);
         let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;

@@ -16,7 +16,7 @@ pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
-pub use s3::build_s3_object_url;
+pub use s3::{aws_pct_encode, build_s3_object_url, parse_s3_uri_parts, validate_s3_key};
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo,
     DockerContainerInspect, DockerContainerSummary, FrameKind, HostDiskInfo, HostInspectInfo,

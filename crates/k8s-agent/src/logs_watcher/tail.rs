@@ -15,7 +15,7 @@ const MAX_ROTATE_DRAIN_BYTES: usize = LOG_RING_SLAB_BYTES;
 const MAX_PENDING_LINE_BYTES: usize = 65_536;
 
 /// Target log file path and display source label (`docker:api`, `host:syslog`, etc.).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogSourceSpec {
     pub path: PathBuf,
     pub source: String,

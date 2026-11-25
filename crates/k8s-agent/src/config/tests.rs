@@ -45,12 +45,23 @@ fn defaults_loopback_9100_host_shell_false_and_redacts_debug() {
     assert_eq!(cfg.workspace_id.to_string(), VALID_WS);
     assert_eq!(cfg.hostname, "edge-unit-01");
     assert_eq!(cfg.log_filter, DEFAULT_LOG_FILTER);
+    assert!(!cfg.log_paths_explicit);
     assert_eq!(
         cfg.log_paths,
         vec![
-            PathBuf::from("/var/log/syslog"),
-            PathBuf::from("/var/log/messages")
+            LogSourceSpec {
+                source: "host:/var/log/syslog".to_owned(),
+                path: PathBuf::from("/var/log/syslog"),
+            },
+            LogSourceSpec {
+                source: "host:/var/log/messages".to_owned(),
+                path: PathBuf::from("/var/log/messages"),
+            },
         ]
+    );
+    assert_eq!(
+        cfg.resolve_log_sources().len(),
+        cfg.log_paths.iter().filter(|s| s.path.exists()).count()
     );
     assert_eq!(cfg.docker_sock_path, PathBuf::from("/var/run/docker.sock"));
     assert_eq!(cfg.proc_root, PathBuf::from("/proc"));
@@ -94,45 +105,31 @@ fn rejects_non_loopback_binds_and_invalid_urls() {
         assert!(AgentConfig::from_vars(vars).is_ok());
     }
 
-    let bad_urls = [
+    for bad_url in [
         "https://cp.internal:8080/api/v1/agents/tunnel",
         "ws://cp.internal:8080/api/v1/agents/tunnel",
         "ws://10.0.0.5:8080/api/v1/agents/tunnel",
         "wss://user:pass@cp.internal/api/v1/agents/tunnel",
         "wss://cp.internal/api/v1/agents/tunnel?tok=secret",
         "WS://127.0.0.1:8080/api/v1/agents/tunnel",
-    ];
-    for bad_url in bad_urls {
-        let vars = vec![
-            ("CONTROL_PLANE_URL", bad_url),
-            ("AGENT_AUTH_TOKEN", VALID_TOKEN),
-            ("AGENT_HOSTNAME", "edge-unit-01"),
-        ];
-        assert!(
-            AgentConfig::from_vars(vars).is_err(),
-            "expected CONTROL_PLANE_URL '{bad_url}' to be rejected"
-        );
+    ] {
+        let mut vars = valid_vars();
+        vars[0].1 = bad_url;
+        assert!(AgentConfig::from_vars(vars).is_err(), "bad URL: {bad_url}");
     }
 
-    let good_urls = [
+    for good_url in [
         "ws://127.0.0.1:8080/api/v1/agents/tunnel",
         "ws://[::1]:8080/api/v1/agents/tunnel",
         "ws://localhost:8080/api/v1/agents/tunnel",
         "wss://cp.internal:8080/api/v1/agents/tunnel",
-    ];
-    for good_url in good_urls {
-        let vars = vec![
-            ("CONTROL_PLANE_URL", good_url),
-            ("AGENT_AUTH_TOKEN", VALID_TOKEN),
-            ("AGENT_HOSTNAME", "edge-unit-01"),
-        ];
-        assert!(
-            AgentConfig::from_vars(vars).is_ok(),
-            "expected CONTROL_PLANE_URL '{good_url}' to be accepted"
-        );
+    ] {
+        let mut vars = valid_vars();
+        vars[0].1 = good_url;
+        assert!(AgentConfig::from_vars(vars).is_ok(), "good URL: {good_url}");
     }
 
-    let missing_tok = vec![
+    let missing_tok = [
         (
             "CONTROL_PLANE_URL",
             "ws://127.0.0.1:8080/api/v1/agents/tunnel",
@@ -157,18 +154,9 @@ fn parse_workspace_from_token_rejects_malformed_tokens_without_default_fallback(
         "k8sa_11111111-2222-4333-8444-555555555555_   ",
         "prefix_11111111-2222-4333-8444-555555555555_secret",
     ] {
-        assert!(
-            parse_workspace_from_token(bad).is_err(),
-            "expected invalid token '{bad}' to be rejected"
-        );
-        let vars = vec![
-            (
-                "CONTROL_PLANE_URL",
-                "wss://cp.internal:8080/api/v1/agents/tunnel",
-            ),
-            ("AGENT_AUTH_TOKEN", bad),
-            ("AGENT_HOSTNAME", "edge-unit-01"),
-        ];
+        assert!(parse_workspace_from_token(bad).is_err(), "bad token: {bad}");
+        let mut vars = valid_vars();
+        vars[1].1 = bad;
         assert!(AgentConfig::from_vars(vars).is_err());
     }
 }
@@ -289,7 +277,7 @@ fn externalized_overrides_and_numeric_bounds_are_enforced() {
     let mut vars = valid_vars();
     vars.extend([
         ("RUST_LOG", "warn,k8s_agent=debug"),
-        ("AGENT_LOG_PATHS", "/var/log/a.log, /var/log/b.log"),
+        ("AGENT_LOG_PATHS", "api=/var/log/a.log, /var/log/b.log"),
         ("AGENT_DOCKER_SOCK", "/run/user/1000/docker.sock"),
         ("AGENT_PROC_ROOT", "/host/proc"),
         ("AGENT_ROOT_MOUNT", "/host"),
@@ -302,14 +290,20 @@ fn externalized_overrides_and_numeric_bounds_are_enforced() {
         ("AGENT_OS_PAGE_SIZE", "65536"),
     ]);
     let cfg = AgentConfig::from_vars(vars).unwrap();
+    let expected_logs = vec![
+        LogSourceSpec {
+            source: "api".to_owned(),
+            path: PathBuf::from("/var/log/a.log"),
+        },
+        LogSourceSpec {
+            source: "host:/var/log/b.log".to_owned(),
+            path: PathBuf::from("/var/log/b.log"),
+        },
+    ];
     assert_eq!(cfg.log_filter, "warn,k8s_agent=debug");
-    assert_eq!(
-        cfg.log_paths,
-        vec![
-            PathBuf::from("/var/log/a.log"),
-            PathBuf::from("/var/log/b.log")
-        ]
-    );
+    assert!(cfg.log_paths_explicit);
+    assert_eq!(cfg.log_paths, expected_logs);
+    assert_eq!(cfg.resolve_log_sources(), expected_logs);
     assert_eq!(
         cfg.docker_sock_path,
         PathBuf::from("/run/user/1000/docker.sock")
@@ -329,6 +323,10 @@ fn externalized_overrides_and_numeric_bounds_are_enforced() {
 
     for (k, v) in [
         ("AGENT_LOG_PATHS", "/var/log/a.log, , /var/log/b.log"),
+        ("AGENT_LOG_PATHS", "=/var/log/a.log"),
+        ("AGENT_LOG_PATHS", "api="),
+        ("AGENT_LOG_PATHS", "api=/var/log/a\0.log"),
+        ("AGENT_SECRETS_ENV_PATH", "/tmp/sec\0.env"),
         ("AGENT_METRICS_INTERVAL_SECS", "0"),
         ("AGENT_HEARTBEAT_INTERVAL_SECS", "0"),
         ("AGENT_SERVER_SILENCE_TIMEOUT_SECS", "abc"),

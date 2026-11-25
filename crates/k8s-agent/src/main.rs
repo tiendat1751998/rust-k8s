@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -12,7 +11,6 @@ use tracing_subscriber::EnvFilter;
 use k8s_agent::config::AgentConfig;
 use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
-use k8s_agent::logs_watcher::LogSourceSpec;
 use k8s_agent::telemetry_proc::spawn_proc_collector;
 use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client};
 
@@ -55,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown.child_token(),
     );
 
-    let log_sources = log_sources_from_paths(&config.log_paths);
+    let log_sources = config.resolve_log_sources();
     let dispatcher = Arc::new(
         AgentDispatcher::try_from_config_with_docker(
             &config,
@@ -128,15 +126,4 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
             tracing::info!("received SIGTERM, initiating k8s-agent shutdown");
         }
     }
-}
-
-fn log_sources_from_paths(paths: &[PathBuf]) -> Vec<LogSourceSpec> {
-    paths
-        .iter()
-        .filter(|p| p.exists())
-        .map(|p| LogSourceSpec {
-            source: format!("host:{}", p.display()),
-            path: p.clone(),
-        })
-        .collect()
 }

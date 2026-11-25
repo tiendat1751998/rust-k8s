@@ -17,6 +17,7 @@ use crate::dispatcher::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_MAX_BACKOFF,
     DEFAULT_SERVER_SILENCE_TIMEOUT, TunnelClientConfig,
 };
+use crate::logs_watcher::LogSourceSpec;
 
 #[cfg(test)]
 pub(crate) use parsers::detect_hostname_from_paths;
@@ -52,7 +53,8 @@ pub struct AgentConfig {
     pub secrets_env_path: Option<PathBuf>,
     pub s3_writer: Option<S3WriterConfig>,
     pub log_filter: String,
-    pub log_paths: Vec<PathBuf>,
+    pub log_paths: Vec<LogSourceSpec>,
+    pub log_paths_explicit: bool,
     pub docker_sock_path: PathBuf,
     pub proc_root: PathBuf,
     pub root_mount: PathBuf,
@@ -101,7 +103,7 @@ impl AgentConfig {
             &proc_root,
         )?;
         let secrets_env_path =
-            parsers::parse_secrets_env_path(map.remove("AGENT_SECRETS_ENV_PATH"));
+            parsers::parse_secrets_env_path(map.remove("AGENT_SECRETS_ENV_PATH"))?;
         let s3_writer = parsers::parse_s3_writer_config(
             map.remove("AWS_ACCESS_KEY_ID"),
             map.remove("AWS_SECRET_ACCESS_KEY"),
@@ -110,7 +112,8 @@ impl AgentConfig {
                 .or_else(|| map.remove("S3_ENDPOINT_URL")),
         )?;
         let log_filter = parsers::parse_log_filter(map.remove("RUST_LOG"))?;
-        let log_paths = parsers::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
+        let (log_paths, log_paths_explicit) =
+            parsers::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let docker_sock_path = parsers::parse_path_default(
             map.remove("AGENT_DOCKER_SOCK"),
             DEFAULT_DOCKER_SOCK_PATH,
@@ -171,6 +174,7 @@ impl AgentConfig {
             s3_writer,
             log_filter,
             log_paths,
+            log_paths_explicit,
             docker_sock_path,
             proc_root,
             root_mount,
@@ -183,6 +187,18 @@ impl AgentConfig {
 
     pub fn auth_token(&self) -> &str {
         self.auth_token.expose_secret()
+    }
+
+    /// Resolves startup log specs, skipping absent default files while keeping explicit entries.
+    pub fn resolve_log_sources(&self) -> Vec<LogSourceSpec> {
+        if self.log_paths_explicit {
+            return self.log_paths.clone();
+        }
+        self.log_paths
+            .iter()
+            .filter(|spec| spec.path.exists())
+            .cloned()
+            .collect()
     }
 }
 
@@ -197,6 +213,7 @@ impl fmt::Debug for AgentConfig {
             .field("hostname", &self.hostname)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)
+            .field("log_paths_explicit", &self.log_paths_explicit)
             .field("docker_sock_path", &self.docker_sock_path)
             .field("proc_root", &self.proc_root)
             .field("root_mount", &self.root_mount)

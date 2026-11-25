@@ -15,6 +15,7 @@ use super::{
 };
 use crate::backup::DEFAULT_SECRETS_ENV_PATH;
 use crate::backup::s3_writer::{DEFAULT_S3_PART_SIZE_BYTES, S3WriterConfig};
+use crate::logs_watcher::LogSourceSpec;
 
 pub fn parse_workspace_from_token(token: &str) -> Result<WorkspaceId, ConfigError> {
     let trimmed = token.trim();
@@ -79,8 +80,11 @@ pub fn parse_auxv_page_size(raw: &[u8]) -> Option<u64> {
     const WORD_SIZE: usize = std::mem::size_of::<usize>();
     const ENTRY_SIZE: usize = WORD_SIZE * 2;
 
-    for chunk in raw.as_chunks::<ENTRY_SIZE>().0 {
-        let (key_bytes, val_bytes) = chunk.split_at(WORD_SIZE);
+    let mut rest = raw;
+    while rest.len() >= ENTRY_SIZE {
+        let (key_bytes, after_key) = rest.split_at(WORD_SIZE);
+        let (val_bytes, next) = after_key.split_at(WORD_SIZE);
+        rest = next;
         let key = usize::from_ne_bytes(key_bytes.try_into().ok()?);
         let val = usize::from_ne_bytes(val_bytes.try_into().ok()?);
         if key == AT_NULL {
@@ -126,9 +130,7 @@ pub(super) fn detect_os_page_size(
                 })?
             }
             Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to read Linux auxv at {}", primary.display())
-                });
+                bail!("failed to read Linux auxv at {}: {err}", primary.display());
             }
         };
         parse_auxv_page_size(&bytes).context("missing or invalid AT_PAGESZ entry in Linux auxv")
@@ -234,25 +236,49 @@ pub(super) fn parse_log_filter(raw: Option<String>) -> anyhow::Result<String> {
     Ok(filter)
 }
 
-pub(super) fn parse_log_paths(raw: Option<String>) -> anyhow::Result<Vec<PathBuf>> {
+pub(super) fn parse_log_paths(raw: Option<String>) -> anyhow::Result<(Vec<LogSourceSpec>, bool)> {
     let Some(trimmed) = trimmed_non_empty(raw) else {
-        return Ok(DEFAULT_LOG_PATHS.into_iter().map(PathBuf::from).collect());
+        let defaults = DEFAULT_LOG_PATHS
+            .into_iter()
+            .map(|p| LogSourceSpec {
+                source: format!("host:{p}"),
+                path: PathBuf::from(p),
+            })
+            .collect();
+        return Ok((defaults, false));
     };
-    trimmed
+    let parsed = trimmed
         .split(',')
-        .map(|segment| {
-            let entry = segment.trim();
+        .map(parse_log_entry)
+        .collect::<anyhow::Result<Vec<LogSourceSpec>>>()?;
+    Ok((parsed, true))
+}
+
+fn parse_log_entry(segment: &str) -> anyhow::Result<LogSourceSpec> {
+    let entry = segment.trim();
+    ensure!(
+        !entry.is_empty(),
+        "AGENT_LOG_PATHS must not contain empty entries"
+    );
+    ensure!(
+        !entry.contains('\0'),
+        "AGENT_LOG_PATHS must not contain NUL bytes"
+    );
+    let (source, path) = match entry.split_once('=') {
+        Some((src, path)) => {
+            let (s, p) = (src.trim(), path.trim());
             ensure!(
-                !entry.is_empty(),
-                "AGENT_LOG_PATHS must not contain empty path entries"
+                !s.is_empty() && !p.is_empty(),
+                "AGENT_LOG_PATHS source=path must be non-empty"
             );
-            ensure!(
-                !entry.contains('\0'),
-                "AGENT_LOG_PATHS entries must not contain NUL bytes"
-            );
-            Ok(PathBuf::from(entry))
-        })
-        .collect()
+            (s.to_owned(), p)
+        }
+        None => (format!("host:{entry}"), entry),
+    };
+    Ok(LogSourceSpec {
+        source,
+        path: PathBuf::from(path),
+    })
 }
 
 pub(super) fn parse_path_default(
@@ -285,18 +311,22 @@ pub(super) fn parse_positive_secs(
     Ok(Duration::from_secs(secs))
 }
 
-pub(super) fn parse_secrets_env_path(raw: Option<String>) -> Option<PathBuf> {
+pub(super) fn parse_secrets_env_path(raw: Option<String>) -> anyhow::Result<Option<PathBuf>> {
     if let Some(p) = trimmed_non_empty(raw) {
-        return Some(PathBuf::from(p));
+        ensure!(
+            !p.contains('\0'),
+            "AGENT_SECRETS_ENV_PATH must not contain NUL bytes"
+        );
+        return Ok(Some(PathBuf::from(p)));
     }
     #[cfg(unix)]
     {
-        Some(PathBuf::from(DEFAULT_SECRETS_ENV_PATH))
+        Ok(Some(PathBuf::from(DEFAULT_SECRETS_ENV_PATH)))
     }
     #[cfg(not(unix))]
     {
         let _ = DEFAULT_SECRETS_ENV_PATH;
-        None
+        Ok(None)
     }
 }
 

@@ -21,7 +21,7 @@
 | :--- | :--- | :--- |
 | `Authorization` | Yes (`/api/v1/*`, except `/auth/login`, `/auth/refresh`, `/agents/tunnel` handshake) | `Bearer <short-lived-jwt>` (`15m` TTL) or `Bearer <api_key>` (`auth_sessions`) |
 | `X-Workspace-Id` | Optional | UUID; defaults to `00000000-0000-0000-0000-000000000001`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
-| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
+| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Rollback Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
 | `X-Request-Id` | Optional | Client UUID echoed back; generated server-side if omitted. |
 
 ### Success Response Envelope
@@ -157,12 +157,12 @@ Example `/readyz` response:
 ### Group 8 — `backups` (`backups` module)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir','mysql','mongodb','valkey')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`). |
-| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Returns **`202 Accepted`** with queued `BackupRunDto`; dispatches `AgentCommand::RunBackup` asynchronously over `TunnelFrame`. |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir','mysql','mongodb','valkey')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`); per-driver `target_path_or_db` (`<db>` \| `docker:<container>/<db>` for SQL/Mongo, `<abs_dir>` for `volume_dir`, `[systemd:<unit>:]<abs_rdb_path>` \| `docker:<container>:<container_rdb_path>` for `valkey`). |
+| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Returns **`202 Accepted`** `ApiEnvelope<BackupRunDto>` (`status = 'queued'`, `phase = 'queued'`); dispatches `AgentCommand::RunBackup` asynchronously over `TunnelFrame`. |
 | `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued\|running\|succeeded\|failed`, `phase`, `progress_bytes`, `throughput_bps`, `verified_at`, `source_run_id`, `pre_restore_run_id`, `run_metadata`, `sha256_manifest`). |
 | `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) or `local_nfs` reader to verify object lock, `X25519` header, and `sha256_manifest`, stamping `verified_at`. |
-| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`**; supports `dry_run`, cross-node (`target_node_id`), clone target (`target_path_or_db_override`), optional automatic `pre_restore` snapshot, and transient `X25519` private key (never stored). |
-| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`**; restores the linked `pre_restore_run_id` snapshot back onto the target (`dry_run = false`). |
+| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`{ run: BackupRunDto, dry_run, message, detail }` with `run.status = 'queued'`, `run.phase = 'queued'`); preserves `secret_ref` alongside `target_node_id`, `target_path_or_db_override`, `create_pre_restore_snapshot`, transient `X25519` private key, and pre-signed S3 `GET` TTL `policy.timeout_secs.clamp(300, 3600)` (`s3_sigv4` max `3600s`). |
+| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`run.status = 'queued'`, `run.phase = 'queued'`); restores linked `pre_restore_run_id` (`trigger_kind = 'pre_restore'`) onto persisted `effective_target_path_or_db` & `effective_secret_ref`. |
 | `GET` | `/api/v1/backups/storage/summary` | `viewer+` | Aggregated storage telemetry per `dest_kind` (`s3_worm`, `local_nfs`): compressed bytes, snapshot counts, verified ratio, and `last_verified_at`. |
 
 ### Group 9 — `automation` & `settings`/`audit` (`automation` & `auth` modules)

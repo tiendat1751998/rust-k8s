@@ -17,13 +17,14 @@ Build the shared edge-agent execution and protection layer in `crates/k8s-agent`
 
 - **Consumes (Verified Existing Code & `T017`)**:
   - `crates/k8s-agent/src/backup/mod.rs` (`431` LOC), `pg_driver.rs:1-275`, `volume_tar.rs:1-263`, `s3_writer.rs:1-488`
-  - `crates/k8s-agent/src/docker_unix.rs:27-144` (`DOCKER_SOCK`, `bollard::Docker`, `CreateExecOptions`, `StartExecOptions`)
+  - `crates/k8s-agent/src/docker_unix.rs:12,227-256` (`DOCKER_SOCK`, `bollard::Docker`, `CreateExecOptions`, `StartExecOptions`)
   - `crates/k8s-agent/src/dispatcher/backup_exec.rs:1-102`, `crates/k8s-agent/src/tunnel_client/io.rs:45-126` (`outbound` `mpsc::Sender<TunnelFrame>`)
   - `Cargo.lock:2260` (`rustix 1.1.6` already in lockfile; `Cargo.toml:15` sets `unsafe_code = "deny"`)
   - From `T017`: `BackupDriverOptions`, `BackupJobPhase`, `BackupProgressFrame`, `FrameKind::BackupProgress`, `bwlimit_kbps`
 - **Target Files (`< 500` LOC each; refactor `backup/mod.rs` <= `350` LOC)**:
-  - `crates/k8s-agent/src/backup/exec_transport.rs` *(new)* — Target parser (`Host` vs `docker:<container>/<target>`), Host `tokio::process::Command` (`nice`/`ionice` best-effort) + `bollard` Docker Exec streaming `stdin`/`stdout`/`stderr` adapter with env-only credentials.
-  - `crates/k8s-agent/src/backup/storage_guard.rs` *(new)* — Preflight `statvfs` disk space guard (`rustix::fs::statvfs` on Unix, safe test trait/helper on non-Unix), token-bucket `bwlimit_kbps` reader/writer wrapper, and `BackupProgressEmitter` (`1s` / `4 MiB` cadence + `InStreamRedactor`).
+  - `crates/k8s-agent/Cargo.toml` — Add `[target.'cfg(unix)'.dependencies] rustix = { version = "1.1", features = ["fs"] }` (already in `Cargo.lock`, zero new downloads or `unsafe` required).
+  - `crates/k8s-agent/src/backup/exec_transport.rs` *(new)* — Target parser (`Host` vs `docker:<container>/<target>`), Host `tokio::process::Command` (`nice`/`ionice` best-effort) + `#[cfg(unix)]` `bollard` Docker Exec streaming `stdin`/`stdout`/`stderr` adapter with env-only credentials and clean non-Unix fallback (`InvalidInput`) so `cargo test --all-targets` compiles cleanly on Windows `x86_64-pc-windows-gnu`.
+  - `crates/k8s-agent/src/backup/storage_guard.rs` *(new)* — Preflight `statvfs` disk space guard (`#[cfg(unix)]` `rustix::fs::statvfs`, with safe non-Unix test trait/fallback so `cargo test --all-targets` builds on Windows), token-bucket `bwlimit_kbps` reader/writer wrapper, and `BackupProgressEmitter` (`1s` / `4 MiB` cadence + `InStreamRedactor`).
   - `crates/k8s-agent/src/backup/mod.rs` & `crates/k8s-agent/src/dispatcher/backup_exec.rs` — Wire `BackupRuntimeConfig.docker`, `progress_tx: Option<mpsc::Sender<TunnelFrame>>`, `bwlimit_kbps`, and `driver_options` cleanly (`backup/mod.rs` keeps `< 400` LOC).
   - `crates/k8s-agent/src/backup/pg_driver.rs` — Support `docker:<container>/<db>`, `--single-transaction` on live `pg_restore`, and `pg_is_in_recovery()` + `max_replica_lag_secs` preflight check.
   - `crates/k8s-agent/src/backup/volume_tar.rs` — Add preflight disk guard + atomic staging `.staging.<run_id>` -> `.pre-restore.<run_id>` backup-swap rollback on live `unpack_volume_dir` failure.
@@ -44,7 +45,7 @@ Build the shared edge-agent execution and protection layer in `crates/k8s-agent`
    - Docker execution uses `bollard::Docker::connect_with_unix(DOCKER_SOCK, ...)` (`CreateExecOptions` with `env: Some(...)`, `attach_stdin/stdout/stderr: true`) and reads `exec.inspect_exec()` exit code (`!= 0` surfaces redacted `stderr` error).
    - Pass DB passwords exclusively via process/exec `env` pairs — NEVER pass passwords in `cmd` argv.
 2. **Preflight Disk Guard & Bandwidth Throttling (`storage_guard.rs`)**:
-   - Zero `unsafe` (`Cargo.toml:15` denies `unsafe_code`): use `rustix::fs::statvfs` on Unix targets for `local_nfs` destination dirs, staging paths, and restore targets; refuse operation (`phase = 'preflight'`) before dumping or unpacking if `available_bytes < max(min_free_bytes, 1_073_741_824)` OR `used_pct >= 92.0%`.
+   - Zero `unsafe` (`Cargo.toml:15` denies `unsafe_code`): gate `rustix::fs::statvfs` behind `#[cfg(unix)]` with a clean non-Unix compile/test fallback (`x86_64-pc-windows-gnu` clean); query **`std::env::temp_dir()`** for `S3Worm` backups, **`dest_uri`** for `LocalNfs` backups, and restore target directories, refusing the operation (`phase = 'preflight'`) before dumping or unpacking if `available_bytes < max(min_free_bytes, 1_073_741_824)` OR `used_pct >= 92.0%`.
    - Token-bucket `bwlimit_kbps` (`256..=10_485_760`): pace `64 KB` chunks via `tokio::time::sleep` in async pump (or `std::thread::sleep` inside `spawn_blocking`) without holding locks across `.await`.
    - `BackupProgressEmitter`: emits `BackupProgressFrame` on every `BackupJobPhase` transition plus every **`1s` OR `4 MiB`** processed via non-blocking `try_send` on bounded tunnel channel (never stalls backup I/O if tunnel queue is briefly busy).
 3. **`pg_driver.rs` & `volume_tar.rs` Upgrades**:

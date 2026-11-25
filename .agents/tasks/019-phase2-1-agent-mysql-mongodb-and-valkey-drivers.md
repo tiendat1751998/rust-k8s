@@ -2,7 +2,7 @@
 
 - **Task ID**: `T019`
 - **Status**: `PENDING`
-- **Wave**: `Wave 6B`
+- **Wave**: `Wave 6C`
 - **Depends On**:
   - [017-phase2-1-common-contracts-and-migration-0006.md](./017-phase2-1-common-contracts-and-migration-0006.md)
   - [018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md)
@@ -19,7 +19,7 @@ Implement the three new Phase 2.1 streaming backup and safe-restore drivers insi
 - **Consumes (From `T017` & `T018`, plus Existing Agent Crypto/Secrets)**:
   - From `T017`: `BackupDriver::{Mysql, Mongodb, Valkey}`, `BackupDriverOptions`, `BackupJobPhase`, `BackupProgressFrame`
   - From `T018` (disjoint files; wire into `backup/mod.rs` after `T018` lands): `exec_transport::{ExecSpec, spawn_streaming_exec}`, `storage_guard::{check_disk_headroom, BwLimitedReader, BackupProgressEmitter}`
-  - Existing helpers: `crates/k8s-agent/src/backup/crypto_stream.rs`, `secrets::resolve_agent_secret`, `host_ops::ValidatedUnitName` (`crates/common/src/tunnel/command.rs:22`)
+  - Existing helpers: `crates/k8s-agent/src/backup/crypto_stream.rs`, `secrets::resolve_agent_secret`, `host_ops::ValidatedUnitName` (`crates/common/src/tunnel/command.rs:24`)
 - **Target Files (`< 500` LOC each)**:
   - `crates/k8s-agent/src/backup/mysql_driver.rs` *(new)* — `mariadb-dump`/`mysqldump` & `mariadb`/`mysql` driver (`Host` + `docker:<container>/<db>`).
   - `crates/k8s-agent/src/backup/mongo_driver.rs` *(new)* — `mongodump`/`mongorestore --archive` driver (`Host` + `docker:<container>/<db>`) with `0600` ephemeral `--config` guard.
@@ -42,16 +42,16 @@ Implement the three new Phase 2.1 streaming backup and safe-restore drivers insi
    - Replica guard: if `driver_options.prefer_replica == true`, query `SHOW REPLICA STATUS` (fallback `SHOW SLAVE STATUS`), verify `Seconds_Behind_Source <= max_replica_lag_secs`, and record `replica_lag_secs` in `run_metadata`.
    - Restore: supports `mysql_gtid_purged_off` (`--set-gtid-purged=OFF` / `SET @@GLOBAL.GTID_PURGED` strip) and streaming `DEFINER=` clause removal when `driver_options.strip_definer == true`; `dry_run = true` streams decrypted SQL through a structural validator checking SQL header/statement delimiters and `-- Dump completed` footer without executing against target DB.
 2. **MongoDB (`mongo_driver.rs`)**:
-   - Credential isolation: write connection URI/auth ONLY to a `0600` temp YAML `--config` file inside a `0700` temp dir owned by an RAII guard whose `Drop` overwrites bytes with `Zeroizing` zeros and unlinks the file immediately on completion, error, or cancellation (for `docker:<container>/<db>`, create and clean up inside the container). Never pass `--uri=mongodb://user:pass@` on CLI argv.
-   - Replica & Oplog: append `--oplog` and `--readPreference=secondaryPreferred` when `driver_options.mongo_oplog == true`, and verify `rs.status()` / `replSetGetStatus` lag `<= max_replica_lag_secs` when `prefer_replica == true`.
+   - Credential isolation: write connection URI/auth ONLY to a `0600` temp YAML `--config` file inside a `0700` temp dir owned by an RAII guard whose `Drop` overwrites bytes with `Zeroizing` zeros and unlinks the file immediately on completion, error, or cancellation; for `docker:<container>/<db>`, gate `bollard` container exec & tar upload behind `#[cfg(unix)]` (returning `InvalidInput` fallback on non-Unix targets so Windows `cargo test --all-targets` stays green), upload the `0600` YAML file via `bollard::Docker::upload_to_container` (`0600` tar archive) and remove it in cleanup. Never pass `--uri=mongodb://user:pass@` on CLI argv.
+   - Replica & Oplog: append `--oplog` and `--readPreference=secondaryPreferred` when `driver_options.mongo_oplog == true`; when `prefer_replica == true`, note that `mongosh` does NOT accept `--config` YAML, so invoke `mongosh --nodb --quiet` with `MONGODB_URI` strictly in child/exec `env` and feed the `rs.status()` / `replSetGetStatus` lag-check JS over `stdin`, aborting if lag `> max_replica_lag_secs`.
    - Restore: `dry_run = true` runs `mongorestore --archive --dryRun`; live restore supports `--drop` + `--oplogReplay` and `--nsFrom`/`--nsTo` clone target remapping when overriding target DB.
 3. **Valkey / RDB + CRC-64/Jones + AOF-Aware Stop-Swap (`valkey_driver.rs`)**:
-   - Target syntax: `[systemd:<unit>:]</abs/path/dump.rdb>` (Host) or `docker:<container>:</container/path/dump.rdb>` (`bollard`).
+   - Target syntax: `[systemd:<unit>:]</abs/path/dump.rdb>` (Host; validate host paths using `Path::is_absolute()` so cross-platform unit tests using temp paths stay portable) or `docker:<container>:</container/path/dump.rdb>` (Docker paths start with `/`, `#[cfg(unix)]`-gated `bollard` calls with non-Unix stub fallback).
    - Dump: invoke `valkey-cli` (fallback `redis-cli`) `--rdb -` with `REDISCLI_AUTH` in process env (never `-a`), recording `rdb_version` and `rdb_crc64` in `run_metadata`.
    - Pure-Rust RDB Validator (`verify_rdb_stream`, zero `unsafe`): verify 5-byte `REDIS` magic header + 4 ASCII version digits + `0xFF` EOF opcode + trailing 8-byte little-endian **CRC-64/Jones** (`0xad93d23594c935a9` polynomial) checksum. Used on BOTH `dry_run = true` AND online pre-staging before live swap.
    - **Live Restore State Machine (`dry_run = false`)**:
      1. Check preflight disk headroom (`storage_guard::check_disk_headroom`); decrypt & stream RDB into `<dir>/.restore.tmp.<run_id>` while Valkey remains online and validate full **CRC-64/Jones** checksum (`phase = 'restoring'`).
-     2. Stop target container (`bollard::stop_container`) or allowlisted `systemd` unit (`ValidatedUnitName` stop) (`phase = 'swapping'`).
+     2. Stop target container (`#[cfg(unix)]` `bollard::stop_container`) or allowlisted `systemd` unit (`ValidatedUnitName` stop) (`phase = 'swapping'`).
      3. Quarantine existing `dump.rdb` AND `appendonlydir/` (if present) into `<dir>/.pre-restore.<run_id>/`.
      4. Atomically `rename` staged `.rdb` into target `dump.rdb` (preserving mode/ownership).
      5. Start target container / `systemd` unit; if `appendonly` is active, trigger `BGREWRITEAOF` so AOF matches the restored RDB.

@@ -16,7 +16,7 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
 ## 2. (b) Exact File Scope & Cross-Task Interfaces (`Consumes` / `Produces`)
 
 - **Consumes (Verified Existing Code)**:
-  - `FrameKind` (`1..=7`), `WireRunRestore`, `TunnelFrame`: `crates/common/src/tunnel/mod.rs:27-158`
+  - `FrameKind` (`1..=7`), `WireRunRestore`, `TunnelFrame`: `crates/common/src/tunnel/mod.rs:54-317`
   - `BackupDriver` (`Postgres`, `VolumeDir`), `AgentCommand::{RunBackup, RunRestore}`: `crates/common/src/tunnel/command.rs:101-196`
   - `InStreamRedactor`: `crates/common/src/redactor/mod.rs`
   - `backup_policies`, `backup_runs` base DDL: `crates/control-plane/migrations/0004_alerts_backups_automation.sql:41-81`
@@ -27,6 +27,7 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
   - `crates/common/src/tunnel/command.rs` — Re-export `BackupDriver`/`BackupDriverOptions`/`RetentionPolicySpec`, extend `AgentCommand::{RunBackup, RunRestore}` with `bwlimit_kbps`, `timeout_secs`, `driver_options` + `validate()`.
   - `crates/common/src/tunnel/mod.rs` — Add `FrameKind::BackupProgress = 8` (`from_u8`, encode/decode helpers) and extend `WireRunRestore` (`bwlimit_kbps`, `timeout_secs`, `driver_options`).
   - `crates/common/src/tunnel/dto.rs` — Add `#[serde(default)] run_metadata: serde_json::Value` to `BackupManifestInfo`.
+  - `crates/control-plane/src/backups/{mod,validation,dispatch,restore}.rs`, `crates/control-plane/src/inventory/tunnel_session.rs`, `crates/k8s-agent/src/{tunnel_client/io.rs,dispatcher/mod.rs,backup/mod.rs}` *(minimal workspace-compatibility match arms)* — Handle new `BackupDriver::{Mysql, Mongodb, Valkey}` variants with `InvalidInput("driver pending Wave 6B")` and `FrameKind::BackupProgress` as a no-op until `T018`–`T020` land, so `T017`'s `cargo test --all-targets` compiles and passes cleanly.
   - `crates/common/tests/contracts.rs` — Contract round-trip, `#[serde(deny_unknown_fields)]`, `BackupProgressFrame` redaction, and `FrameKind::BackupProgress = 8` decode tests.
 - **Produces**:
 

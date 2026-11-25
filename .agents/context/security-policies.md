@@ -33,9 +33,10 @@
 - **Step-Up TOTP (`30s` freshness window)**: `/api/v1/auth/step-up` verifies a fresh 6-digit TOTP code, stamps `auth_sessions.totp_verified_at`, and issues a single-use `X-Step-Up-Token` valid for **`30 seconds`**.
 - **Strictly Required On**:
   1. **Restore Backup** (`POST /api/v1/backups/runs/{id}/restore`)
-  2. **Delete Cluster / Node** (`DELETE /api/v1/clusters/{id}`, `DELETE /api/v1/hosts/{id}`)
-  3. **Drain Node** (`POST /api/v1/hosts/{id}/drain`)
-  4. **Host PTY** (`GET /api/v1/hosts/{id}/pty`)
+  2. **Rollback Backup** (`POST /api/v1/backups/runs/{id}/rollback`)
+  3. **Delete Cluster / Node** (`DELETE /api/v1/clusters/{id}`, `DELETE /api/v1/hosts/{id}`)
+  4. **Drain Node** (`POST /api/v1/hosts/{id}/drain`)
+  5. **Host PTY** (`GET /api/v1/hosts/{id}/pty`)
 
 ---
 
@@ -44,7 +45,7 @@
 ### Canonical Workspace Roles (`workspace_members.role`)
 | Role | Capabilities ([database-schema.md](./database-schema.md)) |
 | :--- | :--- |
-| `admin` | Full workspace governance: manage `clusters`, `nodes`, `backup_policies`, `automation_playbooks`, `workspace_members`, `settings`, `audit_events`, Step-Up **Restore Backup**, **Delete Cluster/Node**, and **Host PTY**. |
+| `admin` | Full workspace governance: manage `clusters`, `nodes`, `backup_policies`, `automation_playbooks`, `workspace_members`, `settings`, `audit_events`, Step-Up **Restore Backup** & **Rollback Backup**, **Delete Cluster/Node**, and **Host PTY**. |
 | `operator` | Operate workloads (scale/restart/rollback/YAML apply/Exec WS), `Drain Node` (with Step-Up), acknowledge/resolve `incidents`, manage `alert_rules`, trigger backups/verify/playbooks. |
 | `viewer` | Read-only access across overview, hosts, workloads, logs, alerts, backup ledger, and SLOs. |
 
@@ -75,7 +76,7 @@
 - All remote agent operations compile into closed variants of `crates/common::AgentCommand`:
   - `InspectHost`, `ReadJournal`, `StreamLogs`
   - `RestartContainer`, `ScaleSwarmService`, `ExecContainer`, `DrainNode`
-  - `RunBackup` (`postgres` / `volume_dir`), `RunRestore`
+  - `RunBackup` (`postgres` / `mysql` / `mongodb` / `valkey` / `volume_dir`), `RunRestore` (supporting validated `docker:<container>/...` exec targets)
   - `OpenHostPty`
 
 ### Default-Disabled Host Shell (`AGENT_ENABLE_HOST_SHELL=false`)
@@ -86,22 +87,22 @@
 
 ## 5. Backup Secret Isolation & Anti-Ransomware Architecture
 
-### Agent-Local Secret References (`env:*`)
-- `backup_policies.secret_ref` enforces `CHECK (secret_ref LIKE 'env:%')` (e.g., `env:PG_BACKUP_DSN`).
-- Target database credentials live exclusively on the edge node in `/etc/k8s-agent/secrets.env` (file mode **`0600`**). Control plane and central PostgreSQL 16 metadata NEVER store target database passwords.
+### Agent-Local Secret References (`env:*`) & Zero-`cmdline` Isolation
+- `backup_policies.secret_ref` enforces `CHECK (secret_ref LIKE 'env:%')` (e.g., `env:PG_BACKUP_DSN`, `env:MYSQL_BACKUP_DSN`, `env:MONGO_BACKUP_URI`, `env:VALKEY_AUTH`).
+- Target database credentials live exclusively on the edge node in `/etc/k8s-agent/secrets.env` (file mode **`0600`**) and are injected ONLY via `PGPASSWORD`, `MYSQL_PWD`, `REDISCLI_AUTH`, ephemeral `0600` Mongo YAML config (`upload_to_container` + cleanup guard for `mongodump`/`mongorestore`), or `MONGODB_URI` env + stdin JS (`mongosh --nodb --quiet`). Credentials NEVER appear in `argv`, `/proc/<pid>/cmdline`, Docker `create_exec` args, or central PostgreSQL 16 metadata.
 
 ### One-Way Public-Key Backup Encryption (`X25519` + `AES-256-GCM`)
 - `backup_policies.x25519_public_key` holds ONLY the workspace **`X25519` public key**. The **`X25519` private key stays offline** with the human administrator.
 - During `RunBackup`:
-  1. `k8s-agent` streams `pg_dump` (for `postgres`) or `.tar` (for `volume_dir`) -> `zstd` compression -> chunked `AES-256-GCM` encryption using an ephemeral 256-bit DEK.
+  1. `k8s-agent` streams `postgres`, `mysql`, `mongodb`, `valkey`, or `volume_dir` (`64 KB` chunks) -> `zstd` compression -> chunked `AES-256-GCM` encryption using an ephemeral 256-bit DEK.
   2. Wraps the DEK via ephemeral `X25519` ECDH + HKDF to the workspace `X25519` public key and computes `sha256_manifest`.
   3. Plaintext DEK and stream buffers are zeroized immediately.
-- Compromising `control-plane`, `k8s-agent`, or S3 cannot decrypt existing backups. Restore requires **`admin`** + **`30s` Step-Up TOTP** + transient user-provided `X25519` private key.
+- Compromising `control-plane`, `k8s-agent`, or S3 cannot decrypt existing backups. Both **`POST /api/v1/backups/runs/{id}/restore`** and **`POST /api/v1/backups/runs/{id}/rollback`** require **`admin`** + **`30s` Step-Up TOTP** + transient user-provided `X25519` private key.
 
-### Split S3 IAM Roles + S3 Object Lock (WORM)
+### Split S3 IAM Roles, Bounded Pre-Signed TTL & S3 Object Lock (WORM)
 - **Edge-Node (`k8s-agent`) S3 Writer IAM**: Grants ONLY `s3:PutObject`, `s3:AbortMultipartUpload`, and `s3:ListBucketMultipartUploads`, and explicitly **`Deny`**s `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, and `s3:PutObjectRetention`. Compromised edge hosts cannot read or delete historical backups.
-- **Control-Plane Read-Only S3 Auditor IAM (`POST /api/v1/backups/runs/{id}/verify`)**: Dedicated credential held exclusively on `control-plane` granting `s3:HeadObject` and range `s3:GetObject` (explicit **`Deny`** on `Put*` and `Delete*`) to verify object presence, Object Lock status, `X25519` envelope header, and `sha256_manifest`.
-- Buckets enforce **S3 Object Lock (WORM)** matching `retention_count` policies against ransomware deletion/overwrite.
+- **Control-Plane Read-Only S3 Auditor IAM & Pre-Signed Restore URLs**: Dedicated credential held exclusively on `control-plane` granting `s3:HeadObject` and range `s3:GetObject` (explicit **`Deny`** on `Put*` and `Delete*`) for `POST /api/v1/backups/runs/{id}/verify` (and `auto_verify`), and issuing single-object pre-signed `GET` URLs scoped up to **`<= 3600s`** matched to `policy.timeout_secs.clamp(300, 3600)` (`s3_sigv4` `clamp(1, 3600)`).
+- Buckets enforce **S3 Object Lock (WORM)** matching `retention_count` and GFS `retention_policy` rules against ransomware deletion/overwrite (`403` Object Lock skips non-fatally).
 
 ---
 

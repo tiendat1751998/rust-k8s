@@ -5,7 +5,7 @@
 ## 1. Current Workspace & Database State
 - **Phase 1 Task Backlog (`16/16` Completed)**:
   - All 16 atomic tasks (`T001`–`T016`) across Waves `0` through `5B` are merged (`--no-ff`) on `main` and archived under [`.agents/tasks/done/`](../tasks/done/) (`0` stranded worktrees or feature branches prior to Phase 2.1 spec worktree).
-- **Phase 2.1 Task Backlog (`T017`–`T022` Planned under `Wave 6A`–`6E`)**:
+- **Phase 2.1 Task Backlog (`T017`–`T022` Planned under `Wave 6A`–`6F`)**:
   - Six atomic tasks decomposed under [`.agents/tasks/000-MASTER-TASK-INDEX.md`](../tasks/000-MASTER-TASK-INDEX.md) covering migration `0006` (preserving 14 PG16 tables), `crates/common` 5-driver & `FrameKind::BackupProgress = 8` contracts (`T017`), unified Host/`bollard` Docker exec + `rustix::fs::statvfs` disk guard + `pg_driver`/`volume_tar` atomic swap (`T018`), MySQL/MariaDB + MongoDB + Valkey CRC-64/Jones & AOF-aware stop-swap rollback (`T019`), `202 Accepted` async jobs + lease renewal + Cross-Node/Clone/Pre-Restore/Rollback + GFS + failure incident alerts (`T020`), Vue 3 `/backups` 5-driver/3-layer restore console (`T021`), and live PG16 + 5-Gate E2E (`T022`), plus Master Roadmap Epics `Phase 2.2`–`2.5` (`DEC-009`).
   - **Phase 2.1 Code Status**: `0` Phase 2.1 implementation source files modified yet; ready for Wave `6A` execution (`T017`).
 - **Live PostgreSQL 16.14 Database (`10.10.10.133:5432/k8sagents`)**:

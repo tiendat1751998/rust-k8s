@@ -32,7 +32,15 @@ const issued = ref<IssuedAgentTokenResponse | null>(null);
 const copied = ref(false);
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
+function clearCopyTimer(): void {
+  if (copyTimer) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+}
+
 function handleClose(): void {
+  clearCopyTimer();
   issued.value = null;
   errorMessage.value = null;
   copied.value = false;
@@ -58,7 +66,9 @@ watch(
       copied.value = false;
       window.addEventListener('keydown', onKeydown);
     } else {
+      clearCopyTimer();
       issued.value = null;
+      copied.value = false;
       window.removeEventListener('keydown', onKeydown);
     }
   },
@@ -66,7 +76,7 @@ watch(
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
+  clearCopyTimer();
   issued.value = null;
   window.removeEventListener('keydown', onKeydown);
 });
@@ -95,9 +105,10 @@ async function copySnippet(): Promise<void> {
   try {
     await navigator.clipboard.writeText(issued.value.enroll_snippet);
     copied.value = true;
-    if (copyTimer) clearTimeout(copyTimer);
+    clearCopyTimer();
     copyTimer = setTimeout(() => {
       copied.value = false;
+      copyTimer = null;
     }, 1500);
   } catch {
     // Ignore clipboard rejection.

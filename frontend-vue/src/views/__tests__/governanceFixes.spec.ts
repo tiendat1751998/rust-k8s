@@ -280,15 +280,32 @@ describe('T015 Round 1 Review Fixes', () => {
     expect(targetInput.element.value).toBe('99.95');
     expect(windowInput.element.value).toBe('14');
 
-    await targetInput.setValue('101');
+    await targetInput.setValue('100.1');
     expect(genWrapper.find('[role="alert"]').text()).toContain('100');
     expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
 
-    await targetInput.setValue('99.5');
+    await targetInput.setValue('0');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('greater than 0');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await targetInput.setValue('');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('required');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await targetInput.setValue('99.999');
+    expect(targetInput.element.validity.stepMismatch).toBe(false);
+    await windowInput.setValue('366');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('365');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await windowInput.setValue('');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('required');
+
     await windowInput.setValue('30');
+    expect(genWrapper.findAll('.field-err')).toHaveLength(0);
     await genWrapper.find('form.setting-form').trigger('submit');
     await flushPromises();
-    expect(savedSettings).toMatchObject({ slo_target_pct: 99.5, slo_window_days: 30 });
+    expect(savedSettings).toMatchObject({ slo_target_pct: 99.999, slo_window_days: 30 });
     genWrapper.unmount();
 
     const enrollWrapper = mount(EnrollAgentModal, {

@@ -446,6 +446,7 @@ describe('T013 Auth, API Client & Router Guards', () => {
 
   it('rejects workspace-scoped REST, SSE, and WebSocket calls cleanly when workspaceId is missing', async () => {
     const auth = useAuthStore();
+    auth.setWorkspaceId(SECOND_WORKSPACE_ID);
     auth.setSession('jwt-no-ws');
     expect(auth.workspaceId).toBe('');
 

@@ -74,11 +74,12 @@ export const useAuthStore = defineStore('auth', () => {
 
   function setSession(token: string, profile?: AuthUserProfile | null): void {
     accessToken.value = token;
-    if (profile !== undefined) {
+    if (profile) {
       user.value = profile;
-      if (profile?.workspace_id) {
-        setWorkspaceId(profile.workspace_id);
-      }
+      setWorkspaceId(profile.workspace_id ?? '');
+    } else {
+      user.value = null;
+      setWorkspaceId('');
     }
     bootstrapped.value = true;
   }

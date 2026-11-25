@@ -74,7 +74,7 @@ const parsedSloTarget = computed<number | null>(() => {
 
 const sloTargetError = computed(() => {
   const val = parsedSloTarget.value;
-  if (val === null) return null;
+  if (val === null) return 'SLO target is required (> 0 to 100%).';
   if (!Number.isFinite(val) || val <= 0 || val > 100) {
     return 'SLO target must be greater than 0 and at most 100%.';
   }
@@ -90,7 +90,7 @@ const parsedSloWindow = computed<number | null>(() => {
 
 const sloWindowError = computed(() => {
   const val = parsedSloWindow.value;
-  if (val === null) return null;
+  if (val === null) return 'SLO window is required (1–365 days).';
   if (!Number.isInteger(val) || val < 1 || val > 365) {
     return 'SLO window must be an integer between 1 and 365 days.';
   }
@@ -223,9 +223,10 @@ onUnmounted(() => {
               :id="sloTargetId"
               v-model="sloTargetPct"
               type="number"
-              step="0.01"
-              min="0.01"
+              step="any"
+              min="0.001"
               max="100"
+              required
               class="input font-mono"
               data-testid="slo-target-input"
               :aria-invalid="Boolean(sloTargetError)"
@@ -244,6 +245,7 @@ onUnmounted(() => {
               step="1"
               min="1"
               max="365"
+              required
               class="input font-mono"
               data-testid="slo-window-input"
               :aria-invalid="Boolean(sloWindowError)"

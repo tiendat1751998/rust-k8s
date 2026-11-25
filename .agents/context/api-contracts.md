@@ -150,7 +150,7 @@ Example `/readyz` response:
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
 | `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/alerts/rules` (`/{id}`) | `viewer+` / `operator+` | Manage `alert_rules` (`window_secs` validated `15..=86400` at API boundary, `severity IN ('info','warning','critical')`, `silenced_until`, `notify_channels`). |
-| `GET` | `/api/v1/alerts/slos` | `viewer+` | Error-budget & availability rollups computed from `incidents` + `node_metrics_1m` using effective workspace `slo_target_pct` and `slo_window_days` (`workspaces.settings` overriding `AppConfig` `SLO_DEFAULT_TARGET_PCT=99.9` / `SLO_WINDOW_DAYS=30`). |
+| `GET` | `/api/v1/alerts/slos` | `viewer+` | Error-budget & availability rollups (`SloSummary[]`: `{ target_id, target_pct, window_days, actual_pct, error_budget_remaining_pct, measured_samples }`) computed from `incidents` + `node_metrics_1m` using effective workspace `slo_target_pct` and `slo_window_days` (`workspaces.settings` overriding `AppConfig` `SLO_DEFAULT_TARGET_PCT=99.9` / `SLO_WINDOW_DAYS=30`). |
 | `GET` | `/api/v1/incidents` (`/{id}`) | `viewer+` | Cursor-paginated `incidents` filtered by `status` (`open|acknowledged|resolved`), `severity`. |
 | `POST` | `/api/v1/incidents/{id}/{ack,resolve}` | `operator+` | Transition `incidents.status` (`open -> acknowledged -> resolved`) + `audit_events` entry. |
 

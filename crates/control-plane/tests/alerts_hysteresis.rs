@@ -372,6 +372,7 @@ fn empty_slo_returns_null_actual_and_merges_overlapping_critical_incidents() {
     let start = now - ChronoDuration::days(30);
 
     let empty = compute_slo_summary("workspace", 99.9, 0, 0, &[], start, now);
+    assert_eq!(empty.window_days, 30);
     assert_eq!(empty.measured_samples, 0);
     assert_eq!(empty.actual_pct, None);
     assert_eq!(empty.error_budget_remaining_pct, None);
@@ -387,6 +388,7 @@ fn empty_slo_returns_null_actual_and_merges_overlapping_critical_incidents() {
         ),
     ];
     let populated = compute_slo_summary("workspace", 99.9, 1000, 1000, &incidents, start, now);
+    assert_eq!(populated.window_days, 30);
     assert_eq!(populated.measured_samples, 1000);
     assert!((populated.actual_pct.unwrap() - 91.0).abs() < 1e-6);
     assert_eq!(populated.error_budget_remaining_pct, Some(0.0));
@@ -397,9 +399,10 @@ fn empty_slo_returns_null_actual_and_merges_overlapping_critical_incidents() {
         10_000,
         10_000,
         &[(now - ChronoDuration::minutes(5), now)],
-        start,
+        now - ChronoDuration::days(14),
         now,
     );
+    assert_eq!(half.window_days, 14);
     assert!((half.actual_pct.unwrap() - 99.95).abs() < 1e-6);
     assert!((half.error_budget_remaining_pct.unwrap() - 50.0).abs() < 1e-3);
 }

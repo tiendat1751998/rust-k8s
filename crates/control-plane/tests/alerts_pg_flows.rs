@@ -164,6 +164,7 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
             // Empty SLO must report measured_samples: 0, actual_pct: null and reflect updated workspace SLO
             let (st_slo, slo_empty) = authed_req(&app, Method::GET, "/api/v1/alerts/slos", &jwt, &ws_s, None).await;
             assert_eq!(st_slo, StatusCode::OK);
+            assert_eq!(slo_empty["data"][0]["window_days"], 30);
             assert_eq!(slo_empty["data"][0]["measured_samples"], 0);
             assert!(slo_empty["data"][0]["actual_pct"].is_null());
 
@@ -179,6 +180,7 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
             let (st_slo2, slo_updated) = authed_req(&app, Method::GET, "/api/v1/alerts/slos", &jwt, &ws_s, None).await;
             assert_eq!(st_slo2, StatusCode::OK);
             assert!((slo_updated["data"][0]["target_pct"].as_f64().unwrap() - 99.95).abs() < 1e-6);
+            assert_eq!(slo_updated["data"][0]["window_days"], 14);
 
             let (st_bad_slo, err_bad_slo) = authed_req(&app, Method::PUT, "/api/v1/settings", &jwt, &ws_s, Some(json!({
                 "slo_target_pct": 101.0

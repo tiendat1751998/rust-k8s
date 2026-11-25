@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -14,6 +15,7 @@ use control_plane::config::AppConfig;
 use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, build_router};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -172,7 +174,7 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
     );
     let pw = "CorrectHorseBattery99!";
 
-    let result: Result<(), String> = async {
+    let outcome = AssertUnwindSafe(async {
         setup_workspace(&migrator_pool, ws_a, &format!("ws-a-{suffix}")).await?;
         setup_workspace(&migrator_pool, ws_b, &format!("ws-b-{suffix}")).await?;
         let pw_hash = hash_password(pw).await.map_err(|e| format!("hash: {e:?}"))?;
@@ -247,16 +249,33 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
 
         let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie2)], None).await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-        let reuse_cnt: i64 = sqlx::query_scalar(
+        let mut tx_aud = begin_workspace_tx(&app_pool, ws_a)
+            .await
+            .map_err(|e| format!("audit tx: {e}"))?;
+        let reuse_cnt_1: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'auth.refresh.reuse_detected'",
         )
         .bind(ws_a.as_uuid())
-        .fetch_one(&migrator_pool)
+        .fetch_one(&mut *tx_aud)
         .await
         .map_err(|e| format!("audit cnt: {e}"))?;
-        assert_eq!(reuse_cnt, 1);
+        tx_aud.commit().await.map_err(|e| format!("audit commit: {e}"))?;
+        assert_eq!(reuse_cnt_1, 1);
+
+        let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie2)], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let mut tx_aud = begin_workspace_tx(&app_pool, ws_a)
+            .await
+            .map_err(|e| format!("audit tx2: {e}"))?;
+        let reuse_cnt_2: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'auth.refresh.reuse_detected'",
+        )
+        .bind(ws_a.as_uuid())
+        .fetch_one(&mut *tx_aud)
+        .await
+        .map_err(|e| format!("audit cnt2: {e}"))?;
+        tx_aud.commit().await.map_err(|e| format!("audit commit2: {e}"))?;
+        assert_eq!(reuse_cnt_2, 2);
 
         let (_, _, body) = req_json(&app, Method::POST, "/api/v1/auth/login", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "email": email_a, "password": pw }))).await;
         let jwt = body["data"]["access_token"].as_str().unwrap().to_owned();
@@ -313,12 +332,15 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt, &ws_a_s, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        Ok(())
-    }
+        Ok::<(), String>(())
+    })
+    .catch_unwind()
     .await;
 
     cleanup_auth_pg(&migrator_pool, vec![ws_a, ws_b], vec![user_a, user_op]).await;
-    if let Err(err) = result {
-        panic!("{err}");
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => panic!("{err}"),
+        Err(payload) => resume_unwind(payload),
     }
 }

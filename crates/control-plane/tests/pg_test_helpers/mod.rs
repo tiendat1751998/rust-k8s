@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use chrono::{Datelike, NaiveDate};
 use common::{NodeId, UserId, WorkspaceId};
 use control_plane::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use futures_util::FutureExt;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -34,10 +36,12 @@ where
     C: FnOnce() -> CFut,
     CFut: Future<Output = ()>,
 {
-    let result = test_fn().await;
+    let outcome = AssertUnwindSafe(test_fn()).catch_unwind().await;
     cleanup_fn().await;
-    if let Err(err) = result {
-        panic!("{err}");
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => panic!("{err}"),
+        Err(payload) => resume_unwind(payload),
     }
 }
 

@@ -200,7 +200,7 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "bad-cluster-host", "runtime_kind": "kubernetes", "cluster_id": cluster_b }))).await;
             assert_eq!(st, StatusCode::NOT_FOUND);
 
-            // Issue token for two nodes (alpha + 100%_beta for wildcard ILIKE & pagination check)
+            // Issue token for two nodes (alpha-01 + beta_100) and verify `%` fails hostname allowlist
             let (st, tok_resp) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "alpha-01", "runtime_kind": "docker" }))).await;
             assert_eq!(st, StatusCode::CREATED);
             let node_id: NodeId = tok_resp["data"]["node_id"].as_str().unwrap().parse().unwrap();
@@ -208,7 +208,11 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             assert!(raw_token.starts_with(&format!("k8sa_{}_", ws_a.as_uuid())));
             assert!(tok_resp["data"]["enroll_snippet"].as_str().unwrap().contains("./deploy-agent.sh"));
 
-            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "beta_100%", "runtime_kind": "bare_metal" }))).await;
+            assert_eq!(
+                authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "beta_100%", "runtime_kind": "bare_metal" }))).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "beta_100", "runtime_kind": "bare_metal" }))).await;
             assert_eq!(st, StatusCode::CREATED);
 
             // Verify SHA-256 hash stored, status offline, host_shell_enabled false
@@ -274,14 +278,20 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
 
             let (st, page2) = authed(&app, Method::GET, &format!("/api/v1/hosts?limit=1&cursor={cur}"), &jwt_a, &ws_a_s, vec![], None).await;
             assert_eq!(st, StatusCode::OK);
-            assert_eq!(page2["data"][0]["hostname"], "beta_100%");
+            assert_eq!(page2["data"][0]["hostname"], "beta_100");
             assert_eq!(page2["data"][0]["tunnel_connected"], false);
             assert!(page2["data"][0]["tunnel_rtt_ms"].is_null());
 
-            let (st, filtered) = authed(&app, Method::GET, "/api/v1/hosts?q=100%25", &jwt_a, &ws_a_s, vec![], None).await;
+            let (st, filtered) = authed(&app, Method::GET, "/api/v1/hosts?q=_100", &jwt_a, &ws_a_s, vec![], None).await;
             assert_eq!(st, StatusCode::OK);
             assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
-            assert_eq!(filtered["data"][0]["hostname"], "beta_100%");
+            assert_eq!(filtered["data"][0]["hostname"], "beta_100");
+            let (st, esc_underscore) = authed(&app, Method::GET, "/api/v1/hosts?q=alpha_01", &jwt_a, &ws_a_s, vec![], None).await;
+            assert_eq!((st, esc_underscore["data"].as_array().unwrap().len()), (StatusCode::OK, 0));
+            let (st, esc_pct) = authed(&app, Method::GET, "/api/v1/hosts?q=%25", &jwt_a, &ws_a_s, vec![], None).await;
+            assert_eq!((st, esc_pct["data"].as_array().unwrap().len()), (StatusCode::OK, 0));
+            let (st, esc_slash) = authed(&app, Method::GET, "/api/v1/hosts?q=%5C", &jwt_a, &ws_a_s, vec![], None).await;
+            assert_eq!((st, esc_slash["data"].as_array().unwrap().len()), (StatusCode::OK, 0));
 
             let (st, detail) = authed(&app, Method::GET, &format!("/api/v1/hosts/{node_id}"), &jwt_a, &ws_a_s, vec![], None).await;
             assert_eq!((st, detail["data"]["status"].as_str()), (StatusCode::OK, Some("online")));
@@ -323,13 +333,15 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let (st, del_res) = authed(&app, Method::DELETE, &format!("/api/v1/hosts/{node_id}"), &jwt_a, &ws_a_s, vec![("x-step-up-token", su_tok)], None).await;
             assert_eq!((st, del_res["data"]["deleted"].as_bool()), (StatusCode::OK, Some(true)));
 
+            let mut tx_aud = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
             let audit_cnt: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'host.deleted' AND step_up = true",
             )
             .bind(ws_a.as_uuid())
-            .fetch_one(&migrator_pool)
+            .fetch_one(&mut *tx_aud)
             .await
             .unwrap();
+            tx_aud.commit().await.unwrap();
             assert_eq!(audit_cnt, 1);
 
             state.shutdown.cancel();

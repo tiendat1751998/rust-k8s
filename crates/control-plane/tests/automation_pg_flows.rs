@@ -252,9 +252,10 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
             let mut tx_aud = begin_workspace_tx(&app_pool, ws).await.unwrap();
             for (sql, target, expected) in [
                 (
+                    // `unapproved_id` stays enabled across step 1 + the 2 incident dispatches in step 2 (3 evaluations total).
                     "SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = 'automation.skipped_unapproved' AND target_id = $2",
                     unapproved_id.as_str(),
-                    1_i64,
+                    3_i64,
                 ),
                 (
                     "SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action IN ('automation.playbook.executed', 'automation.playbook.failed') AND target_id = $2",

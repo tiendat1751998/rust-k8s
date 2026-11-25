@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[allow(dead_code)]
+mod pg_test_helpers;
+
 use std::fs;
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -25,10 +27,11 @@ use control_plane::{
     AppState, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub, build_router,
 };
 use k8s_agent::backup::{BackupRequest, BackupRuntimeConfig, execute_run_backup};
+use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -66,101 +69,6 @@ fn pg_app_config(db_url: &str) -> Arc<AppConfig> {
     )
 }
 
-fn live_db_urls() -> Option<(String, String)> {
-    let m = std::env::var("MIGRATOR_DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let a = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (m, a) {
-        (Some(migrator), Some(app)) => Some((migrator, app)),
-        (None, None) => {
-            eprintln!(
-                "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
-            );
-            None
-        }
-        _ => panic!("both MIGRATOR_DATABASE_URL and DATABASE_URL must be set together"),
-    }
-}
-
-async fn run_with_lifo_cleanup<F, Fut, C, CFut>(test_fn: F, cleanup_fn: C)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-    C: FnOnce() -> CFut,
-    CFut: Future<Output = ()>,
-{
-    let result = test_fn().await;
-    cleanup_fn().await;
-    if let Err(err) = result {
-        panic!("{err}");
-    }
-}
-
-async fn setup_ws_and_user(
-    pool: &PgPool,
-    ws: WorkspaceId,
-    slug: &str,
-    user: Option<(UserId, &str)>,
-) -> Result<(), String> {
-    sqlx::query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, $3)")
-        .bind(ws.as_uuid())
-        .bind(slug)
-        .bind(format!("Test {slug}"))
-        .execute(pool)
-        .await
-        .map_err(|e| format!("insert workspace {slug}: {e}"))?;
-    if let Some((uid, email)) = user {
-        sqlx::query("INSERT INTO users (id, email, display_name, password_hash) VALUES ($1, $2, 'Test', $3)")
-            .bind(uid.as_uuid())
-            .bind(email)
-            .bind("$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-            .execute(pool)
-            .await
-            .map_err(|e| format!("insert user {email}: {e}"))?;
-        sqlx::query(
-            "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'admin')",
-        )
-        .bind(ws.as_uuid())
-        .bind(uid.as_uuid())
-        .execute(pool)
-        .await
-        .map_err(|e| format!("insert member: {e}"))?;
-    }
-    Ok(())
-}
-
-async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<UserId>) {
-    let ws_uuids: Vec<Uuid> = ws_ids.iter().map(WorkspaceId::as_uuid).collect();
-    let user_uuids: Vec<Uuid> = user_ids.iter().map(UserId::as_uuid).collect();
-    let _ = sqlx::query("DELETE FROM audit_events WHERE workspace_id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM backup_runs WHERE workspace_id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM backup_policies WHERE workspace_id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM nodes WHERE workspace_id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
-        .bind(&ws_uuids)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-        .bind(&user_uuids)
-        .execute(&pool)
-        .await;
-}
-
 #[tokio::test]
 async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
     let Some((migrator_url, app_url)) = live_db_urls() else {
@@ -184,16 +92,20 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
                 .await
                 .map_err(|e| format!("setup ws: {e}"))?;
 
+            let mut tx_node = begin_workspace_tx(&app_pool, ws)
+                .await
+                .map_err(|e| format!("node tx: {e}"))?;
             sqlx::query(
-                "INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, status, token_hash) \
+                "INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, status, agent_token_hash) \
                  VALUES ($1, $2, 'pg-bk-node-01', 'bare_metal', 'online', $3)",
             )
             .bind(node_id.as_uuid())
             .bind(ws.as_uuid())
             .bind(format!("hash-{}", Uuid::new_v4()))
-            .execute(&migrator_pool)
+            .execute(&mut *tx_node)
             .await
             .map_err(|e| format!("insert node: {e}"))?;
+            tx_node.commit().await.map_err(|e| format!("commit node: {e}"))?;
 
             let cfg = pg_app_config(&app_url);
             let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());

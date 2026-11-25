@@ -1,4 +1,4 @@
-//! Honest 30-day availability & error-budget calculation over `node_metrics_1m` + `critical` `incidents`.
+//! Honest rolling-window availability & error-budget calculation over `node_metrics_1m` + `critical` `incidents`.
 
 use std::collections::HashMap;
 
@@ -21,11 +21,12 @@ const MAX_CLUSTER_SLOS: i64 = 100;
 
 type TimeInterval = (DateTime<Utc>, DateTime<Utc>);
 
-/// 30-day SLO summary (`actual_pct = None` when `measured_samples == 0` -> rendered `--`).
+/// Rolling-window SLO summary (`actual_pct = None` when `measured_samples == 0` -> rendered `--`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SloSummary {
     pub target_id: String,
     pub target_pct: f64,
+    pub window_days: i64,
     pub actual_pct: Option<f64>,
     pub error_budget_remaining_pct: Option<f64>,
     pub measured_samples: i64,
@@ -64,7 +65,7 @@ fn merged_downtime_secs(
     total_secs.saturating_add((cur_end - cur_start).num_seconds())
 }
 
-/// Computes 30-day availability & remaining error budget; never fabricates `100%` on empty data.
+/// Computes rolling-window availability & remaining error budget; never fabricates `100%` on empty data.
 pub fn compute_slo_summary(
     target_id: impl Into<String>,
     target_pct: f64,
@@ -75,10 +76,12 @@ pub fn compute_slo_summary(
     now: DateTime<Utc>,
 ) -> SloSummary {
     let target_id = target_id.into();
+    let window_days = (now - window_start).num_days().max(0);
     if measured_samples <= 0 || covered_minutes <= 0 || now <= window_start {
         return SloSummary {
             target_id,
             target_pct,
+            window_days,
             actual_pct: None,
             error_budget_remaining_pct: None,
             measured_samples: 0,
@@ -102,6 +105,7 @@ pub fn compute_slo_summary(
     SloSummary {
         target_id,
         target_pct,
+        window_days,
         actual_pct: Some(actual_pct),
         error_budget_remaining_pct: Some(remaining_budget),
         measured_samples,
@@ -231,4 +235,39 @@ pub async fn get_slos(
     }
 
     Ok(ok_json(&req_id, slos))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    use super::compute_slo_summary;
+
+    #[test]
+    fn compute_slo_summary_populates_rolling_window_days() {
+        let now = Utc::now();
+        let empty_14d = compute_slo_summary(
+            "workspace",
+            99.95,
+            0,
+            0,
+            &[],
+            now - ChronoDuration::days(14),
+            now,
+        );
+        assert_eq!(empty_14d.window_days, 14);
+        assert_eq!(empty_14d.actual_pct, None);
+
+        let active_7d = compute_slo_summary(
+            "cluster:prod",
+            99.9,
+            100,
+            100,
+            &[],
+            now - ChronoDuration::days(7),
+            now,
+        );
+        assert_eq!(active_7d.window_days, 7);
+        assert_eq!(active_7d.actual_pct, Some(100.0));
+    }
 }

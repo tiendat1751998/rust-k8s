@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
-import { apiClient, DEFAULT_WORKSPACE_ID } from '@/api/client';
+import { apiClient, requireWorkspaceId } from '@/api/client';
 import { extractRawWorkloadId, type WorkloadSummary } from '@/api/workloads';
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalWs } from '@/composables/useTerminalWs';
@@ -40,12 +40,13 @@ async function openSession(): Promise<void> {
   if (!props.open || !props.workload) return;
   ticketError.value = null;
   try {
+    const workspaceId = requireWorkspaceId(auth.workspaceId);
     const ticket = await apiClient.getWsTicket('exec');
     if (!props.open || !props.workload) return;
     const rawId = extractRawWorkloadId(props.workload);
     const params = new URLSearchParams({
       ticket,
-      workspace_id: auth.workspaceId || DEFAULT_WORKSPACE_ID,
+      workspace_id: workspaceId,
       cmd: `${shellCmd.value} -i`,
       cols: '120',
       rows: '36',

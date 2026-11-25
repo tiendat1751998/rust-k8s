@@ -1,4 +1,4 @@
-import { apiClient, DEFAULT_WORKSPACE_ID, type ApiEnvelope } from '@/api/client';
+import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 
 export interface WorkloadSummary {
@@ -186,6 +186,7 @@ export async function streamPodLogsSse(
   signal: AbortSignal,
 ): Promise<void> {
   const auth = useAuthStore();
+  const workspaceId = requireWorkspaceId(auth.workspaceId);
   const params = new URLSearchParams({
     tail_lines: String(opts.tailLines ?? 100),
     follow: String(opts.follow ?? true),
@@ -195,7 +196,7 @@ export async function streamPodLogsSse(
   }
   const headers = new Headers({
     Accept: 'text/event-stream',
-    'X-Workspace-Id': auth.workspaceId || DEFAULT_WORKSPACE_ID,
+    'X-Workspace-Id': workspaceId,
   });
   if (auth.accessToken) {
     headers.set('Authorization', `Bearer ${auth.accessToken}`);

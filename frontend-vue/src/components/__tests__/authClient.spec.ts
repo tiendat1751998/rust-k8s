@@ -2,12 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
-import { nextTick } from 'vue';
-import { apiClient, ApiError, DEFAULT_WORKSPACE_ID } from '@/api/client';
+import { defineComponent, nextTick } from 'vue';
+import { apiClient, ApiError } from '@/api/client';
+import { streamPodLogsSse } from '@/api/workloads';
 import { useAuthStore } from '@/stores/authStore';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
+import HostPtyDrawer from '@/components/hosts/HostPtyDrawer.vue';
+import ContainerExecDrawer from '@/components/workloads/ContainerExecDrawer.vue';
+import { useLogStream } from '@/composables/useLogStream';
 import LoginView from '@/views/LoginView.vue';
+
+const TEST_WORKSPACE_ID = 'aaaaaaaa-1111-2222-3333-444444444444';
+const SECOND_WORKSPACE_ID = 'bbbbbbbb-1111-2222-3333-444444444444';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -22,7 +29,7 @@ function makeUser(role: 'admin' | 'operator' | 'viewer' = 'operator') {
     email: `${role}@local`,
     display_name: role,
     role,
-    workspace_id: DEFAULT_WORKSPACE_ID,
+    workspace_id: TEST_WORKSPACE_ID,
     totp_enabled: role === 'admin',
   };
 }
@@ -88,7 +95,7 @@ describe('T013 Auth, API Client & Router Guards', () => {
     expect(resA.data.endpoint).toBe('/api/v1/hosts');
     expect(resB.data.endpoint).toBe('/api/v1/workloads');
     expect(auth.accessToken).toBe('fresh-jwt-123');
-    expect(seenWorkspaces.every((w) => w === DEFAULT_WORKSPACE_ID)).toBe(true);
+    expect(seenWorkspaces.every((w) => w === TEST_WORKSPACE_ID)).toBe(true);
     expect(seenAuthHeaders).toContain('Bearer fresh-jwt-123');
 
     const customWs = '11111111-1111-1111-1111-111111111111';
@@ -254,6 +261,7 @@ describe('T013 Auth, API Client & Router Guards', () => {
         );
       }
       if (url.endsWith('/api/v1/auth/login/mfa')) {
+        expect(new Headers(init?.headers).get('X-Workspace-Id')).toBeNull();
         const body = JSON.parse(String(init?.body ?? '{}'));
         expect(body.mfa_challenge_token).toBe('chal-tok-99');
         expect(body.code).toBe('123456');
@@ -388,5 +396,87 @@ describe('T013 Auth, API Client & Router Guards', () => {
     expect(auth.accessToken).toBeNull();
     expect(wrapper.find('[role="alert"]').text()).toContain('DB failure');
     wrapper.unmount();
+  });
+
+  it('omits X-Workspace-Id on login and empty-storage refresh/me, hydrates workspaceId, and injects it on tenant calls', async () => {
+    const auth = useAuthStore();
+    expect(auth.workspaceId).toBe('');
+    auth.setWorkspaceId(SECOND_WORKSPACE_ID);
+
+    const seenHeaders: Record<string, string | null> = {};
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      seenHeaders[url] = new Headers(init?.headers).get('X-Workspace-Id');
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/login')) {
+        return jsonResponse({ data: { access_token: 'jwt-1', user: makeUser('admin') }, meta: { request_id: 'r-l' } });
+      }
+      if (url.endsWith('/api/v1/auth/refresh')) return jsonResponse({ data: { access_token: 'jwt-2' }, meta: { request_id: 'r-r' } });
+      if (url.endsWith('/api/v1/auth/me')) return jsonResponse({ data: makeUser('admin'), meta: { request_id: 'r-m' } });
+      return jsonResponse({ data: [], meta: { request_id: 'r-h' } });
+    });
+
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/login');
+    await router.isReady();
+    const loginWrapper = mount(LoginView, { global: { plugins: [router] } });
+    await flushPromises();
+    await loginWrapper.find('#username').setValue('admin@local');
+    await loginWrapper.find('#password').setValue('correct-horse');
+    await loginWrapper.find('form').trigger('submit');
+    await flushPromises();
+    expect(seenHeaders['/api/v1/auth/login']).toBeNull();
+    expect(seenHeaders['/api/v1/auth/me']).toBe(TEST_WORKSPACE_ID);
+    expect(auth.workspaceId).toBe(TEST_WORKSPACE_ID);
+    loginWrapper.unmount();
+
+    auth.clearSession();
+    expect(auth.workspaceId).toBe('');
+    expect(localStorage.getItem('k8sagents_workspace_id')).toBeNull();
+
+    auth.bootstrapped = false;
+    expect(await auth.bootstrapSession()).toBe(true);
+    expect(seenHeaders['/api/v1/auth/refresh']).toBeNull();
+    expect(seenHeaders['/api/v1/auth/me']).toBeNull();
+    expect(auth.workspaceId).toBe(TEST_WORKSPACE_ID);
+
+    await apiClient.request('/api/v1/hosts');
+    expect(seenHeaders['/api/v1/hosts']).toBe(TEST_WORKSPACE_ID);
+  });
+
+  it('rejects workspace-scoped REST, SSE, and WebSocket calls cleanly when workspaceId is missing', async () => {
+    const auth = useAuthStore();
+    auth.setWorkspaceId(SECOND_WORKSPACE_ID);
+    auth.setSession('jwt-no-ws');
+    expect(auth.workspaceId).toBe('');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const createdWs: string[] = [];
+    vi.stubGlobal('WebSocket', class { constructor(url: string) { createdWs.push(url); } } as unknown as typeof WebSocket);
+
+    await expect(apiClient.request('/api/v1/hosts')).rejects.toMatchObject({ name: 'ApiError', status: 400, code: 'INVALID_INPUT' });
+    await expect(streamPodLogsSse({ namespace: 'default', pod: 'pod-1' }, () => {}, new AbortController().signal)).rejects.toBeInstanceOf(ApiError);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const LogHarness = defineComponent({ setup: () => useLogStream(), render: () => null });
+    const logWrapper = mount(LogHarness);
+    await logWrapper.vm.startLiveTail({ nodeIds: ['node-1'] });
+    expect(logWrapper.vm.connectionState).toBe('error');
+    expect(logWrapper.vm.errorMessage).toContain('workspace');
+    logWrapper.unmount();
+
+    const host = { id: 'n-1', workspace_id: TEST_WORKSPACE_ID, cluster_id: null, hostname: 'edge-01', runtime_kind: 'bare_metal' as const, status: 'online' as const, agent_version: null, os_arch: null, host_shell_enabled: true, last_heartbeat_at: null, checked_at: null, metadata: {}, tunnel_connected: true, tunnel_rtt_ms: 2, dropped_logs_total: 0, created_at: '', updated_at: '' };
+    const ptyWrapper = mount(HostPtyDrawer, { props: { open: true, host, wsTicket: 't-pty' }, attachTo: document.body });
+    await flushPromises();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('workspace');
+    ptyWrapper.unmount();
+
+    const workload = { id: 'c-1', runtime: 'docker', kind: 'container', name: 'api', namespace: null, node_id: 'n-1', node_name: 'edge-01', image: 'nginx', status: 'running', replicas_desired: null, replicas_ready: null, created_at: null };
+    const execWrapper = mount(ContainerExecDrawer, { props: { open: true, workload }, attachTo: document.body });
+    await flushPromises();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('workspace');
+    expect(createdWs).toHaveLength(0);
+    execWrapper.unmount();
+    vi.unstubAllGlobals();
   });
 });

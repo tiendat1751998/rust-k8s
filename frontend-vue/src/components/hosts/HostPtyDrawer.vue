@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import type { HostSummaryDto } from '@/api/hosts';
-import { DEFAULT_WORKSPACE_ID } from '@/api/client';
+import { requireWorkspaceId } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalWs } from '@/composables/useTerminalWs';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
@@ -20,6 +20,7 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const term = useTerminalWs(30 * 60, false);
 const commandInput = ref('');
+const workspaceError = ref<string | null>(null);
 const inputId = `pty-stdin-${useId()}`;
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 768 : false);
 
@@ -47,14 +48,23 @@ watch(
   [() => props.open, () => props.host?.id, () => props.wsTicket],
   ([isOpen, hostId, ticket]) => {
     if (isOpen && hostId && ticket) {
-      const params = new URLSearchParams({
-        ticket,
-        workspace_id: auth.workspaceId || DEFAULT_WORKSPACE_ID,
-        cols: '120',
-        rows: '36',
-      });
-      term.connect(buildWsUrl(`/api/v1/hosts/${encodeURIComponent(hostId)}/pty?${params.toString()}`));
+      try {
+        workspaceError.value = null;
+        const workspaceId = requireWorkspaceId(auth.workspaceId);
+        const params = new URLSearchParams({
+          ticket,
+          workspace_id: workspaceId,
+          cols: '120',
+          rows: '36',
+        });
+        term.connect(buildWsUrl(`/api/v1/hosts/${encodeURIComponent(hostId)}/pty?${params.toString()}`));
+      } catch (err) {
+        term.disconnect();
+        workspaceError.value =
+          err instanceof Error ? err.message : 'Active workspace context is required';
+      }
     } else if (!isOpen) {
+      workspaceError.value = null;
       term.disconnect();
     }
   },
@@ -91,8 +101,8 @@ onUnmounted(() => {
     </template>
 
     <div class="pty-body">
-      <div v-if="term.error.value" class="alert-banner" role="alert">
-        <span>{{ term.error.value }}</span>
+      <div v-if="workspaceError || term.error.value" class="alert-banner" role="alert">
+        <span>{{ workspaceError || term.error.value }}</span>
       </div>
 
       <pre class="pty-screen font-mono">{{ term.output.value || 'Connected to Host PTY stream...' }}</pre>

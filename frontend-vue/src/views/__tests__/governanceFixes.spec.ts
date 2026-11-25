@@ -3,15 +3,18 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
-import { DEFAULT_WORKSPACE_ID } from '@/api/client';
 import type { IncidentDto } from '@/api/alerts';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
+import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
+import GeneralSecurityTab from '@/components/settings/GeneralSecurityTab.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import BackupsView from '@/views/BackupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
+
+const TEST_WORKSPACE_ID = 'cccccccc-1111-2222-3333-444444444444';
 
 const jsonRes = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -21,13 +24,13 @@ const adminUser = {
   email: 'admin@local',
   display_name: 'Admin',
   role: 'admin' as const,
-  workspace_id: DEFAULT_WORKSPACE_ID,
+  workspace_id: TEST_WORKSPACE_ID,
   totp_enabled: true,
 };
 
 const hostFixture = {
   id: 'node-1',
-  workspace_id: DEFAULT_WORKSPACE_ID,
+  workspace_id: TEST_WORKSPACE_ID,
   cluster_id: null,
   hostname: 'edge-01',
   runtime_kind: 'docker',
@@ -67,7 +70,7 @@ describe('T015 Round 1 Review Fixes', () => {
     await router.isReady();
 
     const incidents: IncidentDto[] = [
-      { id: 'inc-open', workspace_id: DEFAULT_WORKSPACE_ID, rule_id: 'rule-1', node_id: 'node-1', fingerprint: 'fp-1', severity: 'critical', status: 'open', title: 'High CPU', summary: 'cpu > 90', acknowledged_by: null, opened_at: '2026-11-23T15:00:00Z', resolved_at: null },
+      { id: 'inc-open', workspace_id: TEST_WORKSPACE_ID, rule_id: 'rule-1', node_id: 'node-1', fingerprint: 'fp-1', severity: 'critical', status: 'open', title: 'High CPU', summary: 'cpu > 90', acknowledged_by: null, opened_at: '2026-11-23T15:00:00Z', resolved_at: null },
     ];
     const captured = { savedRuleBody: null as Record<string, unknown> | null };
     const futureSilence = new Date(Date.now() + 3_600_000).toISOString();
@@ -82,10 +85,10 @@ describe('T015 Round 1 Review Fixes', () => {
       if (url.includes('/api/v1/incidents')) return jsonRes({ data: incidents, meta: { request_id: 'r-inc', has_more: false } });
       if (url.includes('/api/v1/alerts/rules/rule-1') && method === 'PUT') {
         captured.savedRuleBody = JSON.parse(String(init?.body ?? '{}'));
-        return jsonRes({ data: { id: 'rule-1', workspace_id: DEFAULT_WORKSPACE_ID, name: 'Cluster CPU', metric_name: 'cpu_pct', operator: 'gt', threshold: 90, window_secs: 60, severity: 'critical', target_scope: captured.savedRuleBody?.target_scope ?? {}, notify_channels: [{ kind: 'webhook' }], silenced_until: futureSilence, enabled: true, created_at: '2026-11-23T10:00:00Z', updated_at: '2026-11-23T10:00:00Z' }, meta: { request_id: 'r-put' } });
+        return jsonRes({ data: { id: 'rule-1', workspace_id: TEST_WORKSPACE_ID, name: 'Cluster CPU', metric_name: 'cpu_pct', operator: 'gt', threshold: 90, window_secs: 60, severity: 'critical', target_scope: captured.savedRuleBody?.target_scope ?? {}, notify_channels: [{ kind: 'webhook' }], silenced_until: futureSilence, enabled: true, created_at: '2026-11-23T10:00:00Z', updated_at: '2026-11-23T10:00:00Z' }, meta: { request_id: 'r-put' } });
       }
       if (url.includes('/api/v1/alerts/rules')) {
-        return jsonRes({ data: [{ id: 'rule-1', workspace_id: DEFAULT_WORKSPACE_ID, name: 'Cluster CPU', metric_name: 'cpu_pct', operator: 'gt', threshold: 90, window_secs: 60, severity: 'critical', target_scope: { cluster_id: 'cls-prod', node_ids: ['node-1', 'node-2'] }, notify_channels: [{ kind: 'webhook' }], silenced_until: futureSilence, enabled: true, created_at: '2026-11-23T10:00:00Z', updated_at: '2026-11-23T10:00:00Z' }], meta: { request_id: 'r-rules', has_more: false } });
+        return jsonRes({ data: [{ id: 'rule-1', workspace_id: TEST_WORKSPACE_ID, name: 'Cluster CPU', metric_name: 'cpu_pct', operator: 'gt', threshold: 90, window_secs: 60, severity: 'critical', target_scope: { cluster_id: 'cls-prod', node_ids: ['node-1', 'node-2'] }, notify_channels: [{ kind: 'webhook' }], silenced_until: futureSilence, enabled: true, created_at: '2026-11-23T10:00:00Z', updated_at: '2026-11-23T10:00:00Z' }], meta: { request_id: 'r-rules', has_more: false } });
       }
       if (url.includes('/api/v1/alerts/slos')) return jsonRes({ data: [], meta: { request_id: 'r-slo' } });
       if (url.includes('/api/v1/hosts')) return jsonRes({ data: [hostFixture], meta: { request_id: 'r-h' } });
@@ -148,11 +151,11 @@ describe('T015 Round 1 Review Fixes', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
-      if (url.includes('/api/v1/workspaces/members')) return jsonRes({ data: [{ workspace_id: DEFAULT_WORKSPACE_ID, user_id: 'u-admin', email: 'admin@local', display_name: 'Admin', role: 'admin', totp_enabled: true, is_active: true, created_at: '2026-11-23T00:00:00Z' }], meta: { request_id: 'r-m', has_more: false } });
-      if (url.includes('/api/v1/auth/api-keys')) return jsonRes({ data: [{ id: 'ak-1', workspace_id: DEFAULT_WORKSPACE_ID, user_id: 'u-admin', label: 'ci-deploy', key_prefix: 'k8sa_1234', scope: 'admin', last_used_at: null, expires_at: expiresAt, revoked_at: null, created_at: '2026-11-23T00:00:00Z' }], meta: { request_id: 'r-ak' } });
+      if (url.includes('/api/v1/workspaces/members')) return jsonRes({ data: [{ workspace_id: TEST_WORKSPACE_ID, user_id: 'u-admin', email: 'admin@local', display_name: 'Admin', role: 'admin', totp_enabled: true, is_active: true, created_at: '2026-11-23T00:00:00Z' }], meta: { request_id: 'r-m', has_more: false } });
+      if (url.includes('/api/v1/auth/api-keys')) return jsonRes({ data: [{ id: 'ak-1', workspace_id: TEST_WORKSPACE_ID, user_id: 'u-admin', label: 'ci-deploy', key_prefix: 'k8sa_1234', scope: 'admin', last_used_at: null, expires_at: expiresAt, revoked_at: null, created_at: '2026-11-23T00:00:00Z' }], meta: { request_id: 'r-ak' } });
       if (url.includes('/api/v1/settings')) {
         if (method === 'PUT') captured.savedBody = JSON.parse(String(init?.body ?? '{}'));
-        return jsonRes({ data: { workspace_id: DEFAULT_WORKSPACE_ID, name: 'Default Workspace', x25519_public_key: '0123456789abcdef', webhook_url: 'https://hooks.example.com/ops', webhook_secret_masked: '****abcd', telegram_bot_token_masked: '****wxyz', telegram_chat_id: '-100999', retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 } }, meta: { request_id: 'r-set' } });
+        return jsonRes({ data: { workspace_id: TEST_WORKSPACE_ID, name: 'Default Workspace', x25519_public_key: '0123456789abcdef', webhook_url: 'https://hooks.example.com/ops', webhook_secret_masked: '****abcd', telegram_bot_token_masked: '****wxyz', telegram_chat_id: '-100999', retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 } }, meta: { request_id: 'r-set' } });
       }
       if (url.includes('/api/v1/audit')) return jsonRes({ data: [], meta: { request_id: 'r-a', has_more: false } });
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
@@ -177,7 +180,7 @@ describe('T015 Round 1 Review Fixes', () => {
   it('SettingsView syncs updated workspace name immediately to sidebar and HUD context selector', async () => {
     useAuthStore().setSession('jwt-adm', {
       ...adminUser,
-      workspaces: [{ id: DEFAULT_WORKSPACE_ID, name: 'Default Workspace', role: 'admin' }],
+      workspaces: [{ id: TEST_WORKSPACE_ID, name: 'Default Workspace', role: 'admin' }],
     });
     const router = createAppRouter(createMemoryHistory());
     await router.push('/settings?tab=general');
@@ -192,7 +195,7 @@ describe('T015 Round 1 Review Fixes', () => {
           const body = JSON.parse(String(init?.body ?? '{}')) as { name?: string };
           currentName = body.name ?? currentName;
         }
-        return jsonRes({ data: { workspace_id: DEFAULT_WORKSPACE_ID, name: currentName, x25519_public_key: null, webhook_url: null, webhook_secret_masked: null, telegram_bot_token_masked: null, telegram_chat_id: null, retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 } }, meta: { request_id: 'r-set' } });
+        return jsonRes({ data: { workspace_id: TEST_WORKSPACE_ID, name: currentName, x25519_public_key: null, webhook_url: null, webhook_secret_masked: null, telegram_bot_token_masked: null, telegram_chat_id: null, retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 } }, meta: { request_id: 'r-set' } });
       }
       if (url.includes('/api/v1/hosts')) return jsonRes({ data: [], meta: { request_id: 'r-h' } });
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
@@ -211,5 +214,119 @@ describe('T015 Round 1 Review Fixes', () => {
     await flushPromises();
     expect(wrapper.find('#hud-workspace-select').text()).toContain('ws: Prod Control Plane');
     wrapper.unmount();
+  });
+
+  it('GeneralSecurityTab validates/saves slo_target_pct & slo_window_days and EnrollAgentModal displays secrets.env + deploy-agent.sh guidance', async () => {
+    useAuthStore().setSession('jwt-adm', adminUser);
+    let savedSettings: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/v1/settings')) {
+        savedSettings = JSON.parse(String(init?.body ?? '{}'));
+        return jsonRes({
+          data: {
+            workspace_id: TEST_WORKSPACE_ID,
+            name: 'Ops',
+            x25519_public_key: null,
+            webhook_url: null,
+            webhook_secret_masked: null,
+            telegram_bot_token_masked: null,
+            telegram_chat_id: null,
+            slo_target_pct: Number(savedSettings?.slo_target_pct ?? 99.9),
+            slo_window_days: Number(savedSettings?.slo_window_days ?? 30),
+            retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 },
+          },
+          meta: { request_id: 'r-slo-put' },
+        });
+      }
+      if (url.includes('/api/v1/agents/tokens')) {
+        return jsonRes({
+          data: {
+            node_id: 'n-9',
+            workspace_id: TEST_WORKSPACE_ID,
+            hostname: 'edge-09',
+            runtime_kind: 'bare_metal',
+            cluster_id: null,
+            token: 'k8sa_tok_once',
+            enroll_snippet: 'CONTROL_PLANE_URL=wss://cp:8080/api/v1/agents/tunnel AGENT_AUTH_TOKEN=k8sa_tok_once ./deploy-agent.sh root@edge-09',
+            created_at: '2026-11-25T00:00:00Z',
+          },
+          meta: { request_id: 'r-enr' },
+        }, 201);
+      }
+      return jsonRes({ data: {}, meta: { request_id: 'r-x' } });
+    });
+
+    const genWrapper = mount(GeneralSecurityTab, {
+      props: {
+        isAdmin: true,
+        settings: {
+          workspace_id: TEST_WORKSPACE_ID,
+          name: 'Ops',
+          x25519_public_key: null,
+          webhook_url: null,
+          webhook_secret_masked: null,
+          telegram_bot_token_masked: null,
+          telegram_chat_id: null,
+          slo_target_pct: 99.95,
+          slo_window_days: 14,
+          retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 },
+        },
+      },
+    });
+    await nextTick();
+    const targetInput = genWrapper.find<HTMLInputElement>('[data-testid="slo-target-input"]');
+    const windowInput = genWrapper.find<HTMLInputElement>('[data-testid="slo-window-input"]');
+    expect(targetInput.element.value).toBe('99.95');
+    expect(windowInput.element.value).toBe('14');
+
+    await targetInput.setValue('100.1');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('100');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await targetInput.setValue('0');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('greater than 0');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await targetInput.setValue('');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('required');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await targetInput.setValue('99.999');
+    expect(targetInput.element.validity.stepMismatch).toBe(false);
+    await windowInput.setValue('366');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('365');
+    expect((genWrapper.find('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    await windowInput.setValue('');
+    expect(genWrapper.find('[role="alert"]').text()).toContain('required');
+
+    await windowInput.setValue('30');
+    expect(genWrapper.findAll('.field-err')).toHaveLength(0);
+    await genWrapper.find('form.setting-form').trigger('submit');
+    await flushPromises();
+    expect(savedSettings).toMatchObject({ slo_target_pct: 99.999, slo_window_days: 30 });
+    genWrapper.unmount();
+
+    const enrollWrapper = mount(EnrollAgentModal, {
+      props: { open: true, clusters: [] },
+      attachTo: document.body,
+    });
+    await nextTick();
+    const hostInput = document.body.querySelector<HTMLInputElement>('.enroll-dialog input[type="text"]');
+    if (hostInput) {
+      hostInput.value = 'edge-09';
+      hostInput.dispatchEvent(new Event('input'));
+    }
+    await nextTick();
+    document.body.querySelector('.enroll-form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    const dialogText = document.body.querySelector('.enroll-dialog')?.textContent ?? '';
+    expect(dialogText).toContain('/etc/k8s-agent/secrets.env');
+    expect(dialogText).toContain('chmod 0600');
+    expect(dialogText).toContain('CONTROL_PLANE_URL');
+    expect(dialogText).toContain('AGENT_AUTH_TOKEN');
+    expect(dialogText).toContain('./deploy-agent.sh');
+    enrollWrapper.unmount();
   });
 });

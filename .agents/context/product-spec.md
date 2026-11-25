@@ -50,23 +50,26 @@
 | 4 | `/workloads` | Operations | `?tab=deployments\|containers\|explorer`; K8s Deployments/Pods/Explorer (`:6443`) + Standalone Docker & Swarm (`bollard`); scale/restart/rollback/YAML apply + Exec WS + Pod SSE logs. |
 | 5 | `/logs` | Operations | `100 ms` micro-batch WS stream (`<= 200` lines/batch), `VirtualWindow` 60 FPS scroll, `InStreamRedactor` + `[repeated xN]`, `journalctl` + ring history query, dropped-frame alert banner. |
 | 6 | `/alerts` | Governance | `?tab=incidents\|rules\|slo`; `info`/`warning`/`critical` incident triage (`open -> acknowledged -> resolved`), alert threshold rules & silences, 30d SLO error-budget rollup. |
-| 7 | `/backups` | Governance | `?tab=snapshots\|policies\|storage`; `postgres` (`pg_dump`) & `volume_dir` (`.tar.zst`) via agent-local `env:*` refs, `zstd`+`X25519`+`AES-256-GCM`, `s3_worm`/`local_nfs`, Step-Up TOTP restore. |
+| 7 | `/backups` | Governance | `?tab=snapshots\|policies\|storage`; `postgres`, `mysql`, `mongodb`, `valkey` & `volume_dir` via Host CLI or `docker:<container>/...` + `env:*` refs, `zstd`+`X25519`+`AES-256-GCM`, async `202` progress, `statvfs` guard, GFS retention, `auto_verify`, 3-layer rollback & Step-Up cross-node/clone restore. |
 | 8 | `/automation` | Governance | `?tab=playbooks\|history`; `incident`/`node_offline`/`cron` triggers bound strictly to compiled `AgentCommand` enum variants (zero arbitrary shell scripts); execution output drawer. |
 | 9 | `/settings` | Governance | `?tab=general\|access\|channels\|audit`; workspace prefs, TOTP 2FA setup, X25519 public key config, RBAC (`admin|operator|viewer`), Webhook/Telegram channels, `audit_events` ledger. |
 
 ---
 
-## 5. Strict Phase Separation: Phase 1 Core vs. Phase 2 Backlog
+## 5. Phase 1 Baseline vs. 5-Phase Production Roadmap
 
-### Phase 1 Core (Locked Implementation Scope)
+### Phase 1 Core (Shipped Baseline)
 - **Crates & Modules**: All 3 crates (2 binaries), 8 backend domain modules, 14 PostgreSQL 16 tables with RLS & `SKIP LOCKED`, 9 frontend routes (`rust-embed` Vue 3 SPA).
 - **Runtimes**: Bare-Metal Linux hosts (`systemd`/`journalctl` + `/proc`), Standalone Docker, Docker Swarm, Direct LAN Kubernetes API (`:6443`).
 - **Security**: Argon2id, short-lived JWT + rotating SHA-256 refresh tokens (`auth_sessions`), TOTP 2FA + `30s` Step-Up TOTP, compiled `AgentCommand` allowlist, `AGENT_ENABLE_HOST_SHELL=false` default, `InStreamRedactor`, agent-local `env:*` secret refs, `zstd + X25519 + AES-256-GCM`, S3 Write-Only/WORM + Local/NFS.
 - **Backups**: `postgres` (`pg_dump`/`pg_restore`) + `volume_dir` (`.tar.zst`) streaming encrypted backups.
 
-### Phase 2 Future Backlog (Explicitly Deferred — Not in Phase 1 API or UI)
-1. **Additional Database Backup Drivers**: `MySQL/MariaDB, MongoDB, and Valkey (in-memory RDB snapshot) backup drivers on the shared zstd + X25519 + AES-256-GCM streaming pipeline` alongside PostgreSQL 16.
-2. **Helm v3 UI / API**: Curated chart repository browsing, values diffing, release upgrade/rollback UI under `/workloads?tab=helm`.
-3. **Async LLM Root-Cause Analysis (RCA)**: Background worker synthesizing correlated incident logs + metrics into postmortem drafts without blocking alert hot paths.
-4. **GitOps Auto-PRs & Telegram Interactive Callbacks**: Automated remediation pull requests to Git repositories and signed interactive Telegram approval callbacks for Step-Up workflows.
-5. **S3 `.zst` Cold Log Archive & K8s-over-Tunnel Relay**: Compressing aged logs beyond the `4 MiB` agent ring slab into S3 cold storage (`> 200` nodes) and relaying K8s API traffic across NATted clusters without direct LAN `:6443`.
+### Phase 2.1 (Active Design) — Enterprise Multi-DB Streaming Backup & Disaster Recovery
+- Adds `mysql`, `mongodb`, and `valkey` alongside `postgres` & `volume_dir` across Host CLI and `docker:<container>/...` `bollard` Exec (zero passwords in `argv`/`cmdline`).
+- Async `202` launch + `FrameKind::BackupProgress` lease heartbeat, preflight `statvfs` disk guard, `bwlimit_kbps` throttling, replica-safe lag checks, GFS retention, `auto_verify` + failure incident alerting, and 3-layer safe restore (`dry_run` + `pre_restore` snapshot + Step-Up `rollback` & cross-node/clone restore).
+
+### Phase 2.2 – 2.5 Roadmap (Sequential Releases)
+- **Phase 2.2**: Multi-path glob log discovery, giant-file (`50 GB+`) `O(log N)` timestamp seek + SIMD `memchr`, `.gz`/`.zst` rotated reader & S3 `.zst` cold archive (`> 200` nodes).
+- **Phase 2.3**: Live edge `musl` rollout (`10.10.10.133`), DB replication topology discovery, lag monitoring & Step-Up failover console.
+- **Phase 2.4**: DevSecOps posture (TLS certificate expiry scanner, host port/config drift audit & zero-downtime `AGENT_AUTH_TOKEN` rotation).
+- **Phase 2.5**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API (`/workloads?tab=helm`), async LLM Incident RCA assistant, and GitOps auto-PRs + interactive Telegram Step-Up callback approvals.

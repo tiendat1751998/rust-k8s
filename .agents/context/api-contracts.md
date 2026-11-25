@@ -157,11 +157,13 @@ Example `/readyz` response:
 ### Group 8 — `backups` (`backups` module)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`). |
-| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Dispatch manual backup (`AgentCommand::RunBackup`) over `TunnelFrame`. |
-| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued|running|succeeded|failed`, `sha256_manifest`, `bytes_compressed`). |
-| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses a dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) to verify object presence, Object Lock status, `X25519` envelope header, and `sha256_manifest` (never granting edge nodes read/delete access). |
-| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Dispatch `dry_run` or live restore via `TunnelFrame` (user-supplied transient `X25519` private key, never stored). |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir','mysql','mongodb','valkey')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`). |
+| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Returns **`202 Accepted`** with queued `BackupRunDto`; dispatches `AgentCommand::RunBackup` asynchronously over `TunnelFrame`. |
+| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued\|running\|succeeded\|failed`, `phase`, `progress_bytes`, `throughput_bps`, `verified_at`, `source_run_id`, `pre_restore_run_id`, `run_metadata`, `sha256_manifest`). |
+| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) or `local_nfs` reader to verify object lock, `X25519` header, and `sha256_manifest`, stamping `verified_at`. |
+| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`**; supports `dry_run`, cross-node (`target_node_id`), clone target (`target_path_or_db_override`), optional automatic `pre_restore` snapshot, and transient `X25519` private key (never stored). |
+| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`**; restores the linked `pre_restore_run_id` snapshot back onto the target (`dry_run = false`). |
+| `GET` | `/api/v1/backups/storage/summary` | `viewer+` | Aggregated storage telemetry per `dest_kind` (`s3_worm`, `local_nfs`): compressed bytes, snapshot counts, verified ratio, and `last_verified_at`. |
 
 ### Group 9 — `automation` & `settings`/`audit` (`automation` & `auth` modules)
 | Method | Path | Role Gate | Description |
@@ -179,4 +181,4 @@ Example `/readyz` response:
 
 - **Log Stream `100 ms` Batch (`/api/v1/logs/stream`)**: Emits `{"type":"log_batch","seq":1042,"dropped":0,"items":[{"ts":"...","node":"edge-01","source":"docker:api","level":"WARN","line":"... [REDACTED]"}]}` every **`100 ms`** or **`200` lines**, whichever comes first.
 - **Exec & Step-Up Host PTY WS**: Client sends `{"type":"stdin","data_b64":"..."}` / `{"type":"resize","cols":120,"rows":36}`; server emits `stdout`/`stderr`/`exit`. Idle timeouts: `15m` (Exec), `30m` max (`Host PTY`).
-- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch`, `LogBatch`, `RpcRequest { id, cmd: AgentCommand }`, `RpcResponse { id, resp: AgentResponse }`, `StreamData`, and `StreamClose` (`<= 1 MiB` frame cap).
+- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat = 1` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch = 2`, `LogBatch = 3`, `RpcRequest = 4`, `RpcResponse = 5`, `StreamData = 6`, `StreamClose = 7`, and `BackupProgress = 8` (`BackupProgressFrame { run_id, phase, bytes_processed, throughput_bps, log_line }` scrubbed by `InStreamRedactor`, renewing `backup_policies.locked_until`; `<= 1 MiB` frame cap).

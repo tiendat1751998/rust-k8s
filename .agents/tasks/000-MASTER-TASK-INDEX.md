@@ -1,6 +1,6 @@
 # Master Task Index — `k8sagents-rust`
 
-> **Single Source of Truth Roadmap**: Decomposes the greenfield `k8sagents-rust` architecture into **16 atomic, business-driven tasks (`T001`–`T016`)** spanning **3 Rust 2024 crates (2 binaries)**, **8 backend domain modules**, **14 PostgreSQL 16 core tables**, **9 `/api/v1/*` route groups + 3 probes**, and **9 Vue 3 frontend routes** (`/login` + **8 operational sidebar screens**).
+> **Single Source of Truth Roadmap**: Decomposes `k8sagents-rust` across **Phase 1 Core (`T001`–`T016`, `16/16 DONE`)**, **Phase 2.1 Enterprise Backup & Safe-Recovery Upgrade (`T017`–`T022`, `Wave 6A`–`6E`)**, and **Phases 2.2–2.5 Upcoming Epics**, preserving **3 Rust 2024 crates (2 binaries)**, **8 backend domain modules**, **14 PostgreSQL 16 core tables**, **9 `/api/v1/*` route groups + 3 probes**, and **9 Vue 3 routes**.
 
 ## 1. Topological Execution Waves (`<= 3` Concurrent Coders)
 
@@ -137,3 +137,51 @@ k8sagents-rust/
 14. [014-vue3-operations-views-overview-hosts-workloads-logs.md](./done/014-vue3-operations-views-overview-hosts-workloads-logs.md)
 15. [015-vue3-governance-views-alerts-backups-automation-settings.md](./done/015-vue3-governance-views-alerts-backups-automation-settings.md)
 16. [016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md](./done/016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md)
+
+---
+
+## 6. Phase 2.1 — Enterprise Multi-DB Backups & Safe-Recovery (`Wave 6A`–`6E`: `T017`–`T022`)
+
+| Wave | Task IDs | Concurrency | Gate / Exit Criteria |
+| :--- | :--- | :--- | :--- |
+| **Wave 6A** (`PENDING`) | [T017](./017-phase2-1-common-contracts-and-migration-0006.md) | 1 (`rust-backend-coder` + `database-engineer`) | Migration `0006` (14 PG16 tables preserved); `BackupDriver` (5 drivers), `FrameKind::BackupProgress = 8`, `BackupDriverOptions`, `RetentionPolicySpec` tested. |
+| **Wave 6B** (`PENDING`) | [T018](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md), [T019](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md) | 2 sequential/layered (`rust-backend-coder` x2) | `exec_transport` (Host + `bollard` Docker) + `rustix::fs::statvfs` disk guard + throttling + `pg_driver`/`volume_tar` atomic swap (`T018`), then `mysql`/`mongodb`/`valkey` CRC-64 & AOF rollback drivers (`T019`). |
+| **Wave 6C** (`PENDING`) | [T020](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md) | 1 (`rust-backend-coder`) | `202 Accepted` async jobs, `BackupProgress` lease renewal, Cross-Node/Clone/`pre_restore`/`/rollback`, `auto_verify`, GFS retention, `/storage/summary`, failure incident alerts + auto-resolve. |
+| **Wave 6D** (`PENDING`) | [T021](./021-phase2-1-vue3-enterprise-backups-console.md) | 1 (`frontend-coder`) | `/backups` 5-driver policy drawer, live progress + `BackupJobLogDrawer`, 3-layer `RestoreBackupModal` + 1-click Rollback, `StorageTab` summary (`<= 450` LOC/SFC). |
+| **Wave 6E** (`PENDING`) | [T022](./022-phase2-1-live-pg16-and-5gate-e2e.md) | 1 (`rust-backend-coder` + `qa-test-engineer`) | Live `10.10.10.133:5432/k8sagents` migration `0006`, 5-driver/CRC-64/Valkey-rollback integration suites, and 5-Gate `chrome-devtools-mcp` E2E (`1440x900`, `768x1024`, `375x812` Dark/Light). |
+
+### Phase 2.1 Dependency DAG
+
+```mermaid
+flowchart TD
+  T011["T011 (DONE): Phase 1 Backups"] --> T017["T017: Common Contracts & Migration 0006"]
+  T017 --> T018["T018: Exec Transport, statvfs Guard & PG/Volume"]
+  T017 --> T019["T019: MySQL, MongoDB & Valkey CRC-64/AOF"]
+  T018 --> T019
+  T017 --> T020["T020: Control-Plane 202, Rollback, GFS & Alerts"]
+  T018 --> T020
+  T019 --> T020
+  T020 --> T021["T021: Vue 3 /backups 5-Driver & 3-Layer Restore"]
+  T020 --> T022["T022: Live PG16 & 5-Gate E2E"]
+  T021 --> T022
+```
+
+### Phase 2.1 Task Catalog (`017`–`022`)
+
+17. [017-phase2-1-common-contracts-and-migration-0006.md](./017-phase2-1-common-contracts-and-migration-0006.md)
+18. [018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md)
+19. [019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md)
+20. [020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md)
+21. [021-phase2-1-vue3-enterprise-backups-console.md](./021-phase2-1-vue3-enterprise-backups-console.md)
+22. [022-phase2-1-live-pg16-and-5gate-e2e.md](./022-phase2-1-live-pg16-and-5gate-e2e.md)
+
+---
+
+## 7. Master Roadmap: Phase 2.2–2.5 Upcoming Epics
+
+| Phase | Epic Title | Scope & Core Engineering Objectives | Prerequisite |
+| :--- | :--- | :--- | :--- |
+| **Phase 2.2** | **Multi-Path & `50 GB` `O(log N)` Logs + S3 Cold Archive** | Multi-path host/container log tails, indexed `50 GB` rotated `zstd` log segments with `O(log N)` timestamp binary seek (`memchr`), and optional S3 `.zst` cold log archival (`> 200` nodes). | Phase 2.1 (`T022`) |
+| **Phase 2.3** | **Live `10.10.10.133` Production Rollout & DB Replication HA** | Canonical `./deploy-agent.sh` static `musl` fleet verification on `10.10.10.133` & edge Linux nodes, plus PostgreSQL streaming replication health/lag telemetry and operator-gated promotion/failover orchestration. | Phase 2.1 (`T022`) |
+| **Phase 2.4** | **DevSecOps Cert Expiry, Config Drift & Token Rotation** | Automated TLS/X.509 certificate expiry radar, cluster/host config & manifest drift detection (`clusters` / `nodes`), and zero-downtime `AGENT_AUTH_TOKEN` + scoped API key rotation workflows. | Phase 2.3 |
+| **Phase 2.5** | **K8s NAT Relay, Helm v3 & Async Incident RCA** | K8s-over-Tunnel relay for NATted clusters without direct LAN `:6443`, Helm v3 Release UI/API under `/workloads`, and async LLM Incident RCA + interactive Telegram/GitOps approval workflows. | Phase 2.4 |

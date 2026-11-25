@@ -96,18 +96,20 @@
 
 ---
 
-## 7. `backups` — Secret Refs, `X25519` Streaming & S3 Auditor Verify
+## 7. `backups` — Multi-DB Secret Refs, `X25519` Streaming, Safe Rollback & S3 Auditor Verify
 
 - **State Machines & Legal Transitions**:
-  - **Secret Ref Enforcement**: `backup_policies.secret_ref` validates `^env:[A-Z0-9_]+$`; target DSNs stay strictly inside `/etc/k8s-agent/secrets.env` (`chmod 0600`).
-  - **Archive Containment (`volume_dir`)**: Tar readers/writers reject `..` path traversal, absolute prefixes (Zip-Slip), and symlinks escaping the configured directory root.
-  - **Zero-Knowledge Stream**: `k8s-agent` pipes `64 KB` chunks through `zstd -> AES-256-GCM (ephemeral DEK) -> X25519 public-key wrap`, computing `sha256_manifest` without holding full dumps in RAM or possessing the offline `X25519` private key.
-  - **Run Lifecycle & Claims**: Scheduler claims due policies with PostgreSQL `FOR UPDATE SKIP LOCKED`. `backup_runs.status` transitions `queued -> running -> succeeded | failed`.
-  - **Read-Only Auditor Verify**: Runs with `trigger_kind = 'verify'` (`POST /api/v1/backups/runs/{id}/verify`) are executed by **`control-plane`** using its dedicated **read-only S3 auditor credential** (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` `Put*`/`Delete*`), verifying object lock, `X25519` header, and `sha256_manifest` — edge agents never receive read/delete S3 keys.
+  - **5 Drivers & Dual Transport**: Supports `postgres`, `mysql`, `mongodb`, `valkey`, and `volume_dir` over Host CLI or `docker:<container>/...` `bollard` Exec. Passwords/URIs live strictly in `env:*` (`/etc/k8s-agent/secrets.env` `chmod 0600`) and pass via `PGPASSWORD`, `MYSQL_PWD`, ephemeral `0600` Mongo YAML config (unlinked/zeroized on drop), or `REDISCLI_AUTH` — **zero credentials in `argv` / `/proc/<pid>/cmdline`**.
+  - **Preflight `statvfs` Guard & Throttling**: Agent fails fast (`phase = 'preflight'`) if free disk `< max(min_free_bytes, 1 GiB)` or usage `>= 92%`; `bwlimit_kbps` enforces token-bucket rate limits over `64 KB` chunks.
+  - **Replica-Safe Lag Check & Archive Containment**: When `prefer_replica = true`, `postgres` / `mysql` / `mongodb` check replica lag against `max_replica_lag_secs` and record binlog/GTID/oplog metadata; `volume_dir` rejects `..` traversal and escaping symlinks (Zip-Slip defense).
+  - **Zero-Knowledge Stream & RDB CRC-64**: `k8s-agent` pipes `64 KB` chunks through `zstd -> AES-256-GCM (ephemeral DEK) -> X25519 public-key wrap`, computing `sha256_manifest` without holding full dumps in RAM or holding the offline `X25519` private key. `valkey` `dry_run = true` streams `"REDIS"` magic + `0xFF` EOF + CRC-64/Jones (`0xad93d23594c935a9`) verification; live `valkey` restore performs AOF-aware stop-quarantine-rename-start-`PING` (`15s`) with automatic `.pre-restore.<run_id>/` rollback (`phase = 'rolled_back'`).
+  - **Async `202`, Lease Heartbeat & 3-Layer Safe DR**: Trigger/restore/rollback return `202 Accepted`; `FrameKind::BackupProgress = 8` updates `phase`/`progress_bytes`/`throughput_bps` and renews `backup_policies.locked_until`. Live overwrites take an automatic `trigger_kind = 'pre_restore'` snapshot (`pre_restore_run_id`), allow cross-node (`target_node_id`) & clone-target restore, and expose Step-Up `POST /api/v1/backups/runs/{id}/rollback`.
+  - **Auto-Verify, GFS Retention & Failure Alerting**: `auto_verify = true` triggers `control-plane` Read-Only S3 Auditor (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` `Put*`/`Delete*`) or `local_nfs` verification, stamping `verified_at`. GFS retention preserves daily/weekly/monthly buckets and `>= 1` `succeeded` snapshot. Failed `cron`/`manual` dumps open a deduplicated critical `Incident` (`fingerprint = "backup_policy_failed:<policy_id>"`), auto-resolved on the next `succeeded` run.
 - **Gherkin Acceptance Criteria**:
-  - *Given* a backup tar entry containing `../../etc/shadow` or a symlink pointing outside `target_path_or_db`, *When* `volume_dir` backup/restore processes it, *Then* the operation aborts immediately and marks `backup_runs.status = 'failed'`.
-  - *Given* `POST /api/v1/backups/runs/{id}/verify`, *When* `control-plane` audits an `s3_worm` run, *Then* it records a `trigger_kind = 'verify'` row using only the read-only S3 auditor credential while edge agents retain strictly Write-Only credentials.
-- **Anti-Toy Red Flags**: Storing DB passwords or `X25519` private keys in PG16, granting `s3:DeleteObject` to agents, or skipping Step-Up TOTP on restore.
+  - *Given* a backup tar entry containing `../../etc/shadow` or a disk below `min_free_bytes` / `>= 92%` usage, *When* `volume_dir` or preflight executes, *Then* the run aborts (`status = 'failed'`) and opens a deduplicated `backup_policy_failed:<policy_id>` incident.
+  - *Given* a `valkey` live restore where `PING` fails within `15s`, *When* swap verification fails, *Then* the agent restores `.pre-restore.<run_id>/`, restarts Valkey, and marks `phase = 'rolled_back'`.
+  - *Given* `POST /api/v1/backups/runs/{id}/verify` (or `auto_verify`), *When* `control-plane` audits an `s3_worm` run, *Then* it records `trigger_kind = 'verify'`, stamps `verified_at`, and edge agents retain strictly Write-Only credentials.
+- **Anti-Toy Red Flags**: Passing DB passwords on CLI flags, skipping `pre_restore` snapshot or `valkey` CRC-64/auto-rollback, blocking HTTP handlers for `300s`, granting `s3:DeleteObject` to agents, or skipping Step-Up TOTP on restore/rollback.
 
 ---
 

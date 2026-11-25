@@ -1,0 +1,263 @@
+# Phase 2.1 Design Spec: Enterprise Multi-DB Streaming Backup & Disaster Recovery
+
+- **Status**: `APPROVED FOR PHASE 2.1 PLANNING`
+- **Date**: `2026-11-25`
+- **Target Worktree / Branch**: `docs/phase2-1-spec-and-tasks` -> merges into `main`
+- **Scope Preserved**: **3 Rust crates (`2` binaries)**, **8 backend domain modules**, **14 PostgreSQL 16 core tables**, **9 `/api/v1/*` route groups**, **9 frontend routes** (`/login` + **8 operational sidebar screens**).
+
+---
+
+## 1. Executive Context & 5-Phase Production Master Roadmap
+
+`k8sagents-rust` Phase 1 delivers bare-metal, Docker/Swarm, and direct-LAN Kubernetes orchestration plus encrypted `postgres` and `volume_dir` backups. Phase 2 extends the platform into an enterprise multi-database backup, observability, and DevSecOps control plane across five sequential phases so no operational requirement is dropped:
+
+| Phase | Scope & Deliverables | Status |
+| :--- | :--- | :--- |
+| **Phase 2.1** | **Enterprise Multi-DB Streaming Backup & DR**: `postgres`, `mysql`, `mongodb`, `valkey`, `volume_dir`; Host CLI + `docker:<container>/...` `bollard` Exec; Async `202` + Lease Heartbeat + `FrameKind::BackupProgress`; 3-Layer Safe Rollback + Cross-Node/Clone Restore; Preflight `statvfs` Disk Guard + GFS Retention; Replica-Safe Lag Check; Auto-Verify + Failure Incident Alerting; `bwlimit_kbps` Throttling. | **Active Design (This Spec)** |
+| **Phase 2.2** | **Enterprise Log Engine**: Multi-path glob discovery, giant-file (`50 GB+`) `O(log N)` binary-search timestamp seek + SIMD `memchr`, `.gz`/`.zst` rotated reader, and S3 `.zst` cold archive (`> 200` nodes). | Roadmap |
+| **Phase 2.3** | **Live Edge Rollout & DB HA Console**: Production static `musl` rollout (`10.10.10.133`), DB replication topology discovery, lag monitoring, and Step-Up failover console. | Roadmap |
+| **Phase 2.4** | **DevSecOps Posture**: TLS certificate expiry scanner, host listening-port & config drift audit, and zero-downtime `AGENT_AUTH_TOKEN` rotation. | Roadmap |
+| **Phase 2.5** | **Hybrid Relay, Helm & AI RCA**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API (`/workloads?tab=helm`), async LLM Incident RCA assistant, and GitOps auto-PR + interactive Telegram Step-Up callback approvals. | Roadmap |
+
+---
+
+## 2. PostgreSQL 16 Migration `0006_phase2_1_enterprise_backups.sql`
+
+Preserves the exact **14 PostgreSQL 16 core tables** (no table count expansion) while extending `backup_policies` (table 11) and `backup_runs` (table 12) under existing `app.workspace_id` `FORCE ROW LEVEL SECURITY`:
+
+```sql
+-- 1. Extend backup_policies (driver, timeout, bandwidth cap, auto-verify, GFS & driver options)
+ALTER TABLE backup_policies DROP CONSTRAINT backup_policies_driver_check;
+ALTER TABLE backup_policies
+  ADD CONSTRAINT backup_policies_driver_check
+    CHECK (driver IN ('postgres', 'volume_dir', 'mysql', 'mongodb', 'valkey')),
+  ADD COLUMN timeout_secs INTEGER NOT NULL DEFAULT 1800
+    CHECK (timeout_secs BETWEEN 60 AND 14400),
+  ADD COLUMN bwlimit_kbps INTEGER
+    CHECK (bwlimit_kbps IS NULL OR bwlimit_kbps BETWEEN 256 AND 10485760),
+  ADD COLUMN auto_verify BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN retention_policy JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN driver_options JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- 2. Extend backup_runs (pre_restore trigger, 11-state phase, live progress, lineage & metadata)
+ALTER TABLE backup_runs DROP CONSTRAINT backup_runs_trigger_kind_check;
+ALTER TABLE backup_runs
+  ADD CONSTRAINT backup_runs_trigger_kind_check
+    CHECK (trigger_kind IN ('cron', 'manual', 'verify', 'restore', 'pre_restore')),
+  ADD COLUMN phase TEXT NOT NULL DEFAULT 'queued'
+    CHECK (phase IN (
+      'queued', 'preflight', 'dumping', 'encrypting', 'uploading',
+      'verifying', 'restoring', 'swapping', 'rolled_back', 'completed', 'failed'
+    )),
+  ADD COLUMN progress_bytes BIGINT NOT NULL DEFAULT 0 CHECK (progress_bytes >= 0),
+  ADD COLUMN throughput_bps BIGINT CHECK (throughput_bps IS NULL OR throughput_bps >= 0),
+  ADD COLUMN verified_at TIMESTAMPTZ,
+  ADD COLUMN source_run_id UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
+  ADD COLUMN pre_restore_run_id UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
+  ADD COLUMN run_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE INDEX idx_backup_runs_active ON backup_runs (workspace_id, status, started_at DESC)
+  WHERE status IN ('queued', 'running');
+CREATE INDEX idx_backup_runs_verified ON backup_runs (workspace_id, policy_id, verified_at DESC)
+  WHERE verified_at IS NOT NULL;
+CREATE INDEX idx_backup_runs_source ON backup_runs (workspace_id, source_run_id)
+  WHERE source_run_id IS NOT NULL;
+```
+
+- **`retention_policy` JSONB keys**: `{ "daily": 7, "weekly": 4, "monthly": 6, "min_free_bytes": 1073741824 }` (all optional; missing GFS keys fall back cleanly to `retention_count`).
+- **`driver_options` JSONB keys**: `{ "prefer_replica": bool, "max_replica_lag_secs": u32, "mongo_oplog": bool, "mysql_gtid_purged_off": bool, "strip_definer": bool, "create_pre_restore_snapshot": bool }`.
+- **`run_metadata` JSONB keys**: `binlog_file`, `binlog_pos`, `gtid_executed`, `replica_lag_secs`, `rdb_version`, `rdb_crc64`, `docker_container`, `target_node_id`, and a bounded scrubbed `log_tail` array (`<= 50` lines, max `512` chars/line via `InStreamRedactor`).
+
+---
+
+## 3. Wire Protocol Extensions (`crates/common`)
+
+Because `crates/common/src/tunnel/command.rs` (`472` LOC) approaches the `< 500` LOC ceiling, new backup structs reside in `crates/common/src/tunnel/backup_contracts.rs` and re-export through `command.rs` and `tunnel/mod.rs` while preserving backward compatibility (`#[serde(default)]`) and `MAX_TUNNEL_FRAME_BYTES = 1_048_576`:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FrameKind {
+    Heartbeat = 1, MetricsBatch = 2, LogBatch = 3,
+    RpcRequest = 4, RpcResponse = 5, StreamData = 6, StreamClose = 7,
+    BackupProgress = 8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupDriver { Postgres, VolumeDir, Mysql, Mongodb, Valkey }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupJobPhase {
+    Queued, Preflight, Dumping, Encrypting, Uploading,
+    Verifying, Restoring, Swapping, RolledBack, Completed, Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupProgressFrame {
+    pub run_id: BackupRunId,
+    pub phase: BackupJobPhase,
+    pub bytes_processed: u64,
+    pub throughput_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_line: Option<String>, // Scrubbed by InStreamRedactor, <= 2048 bytes
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupDriverOptions {
+    pub prefer_replica: bool,
+    pub max_replica_lag_secs: Option<u32>,
+    pub mongo_oplog: bool,
+    pub mysql_gtid_purged_off: bool,
+    pub strip_definer: bool,
+    pub create_pre_restore_snapshot: Option<bool>,
+}
+```
+
+- Extend `AgentCommand::RunBackup` and `AgentCommand::RunRestore` (in both `AgentCommandDef` in `command.rs` and `WireRunRestore` in `tunnel/mod.rs`) with `#[serde(default)] bwlimit_kbps: Option<u32>`, `#[serde(default)] timeout_secs: Option<u32>`, and `#[serde(default)] driver_options: BackupDriverOptions`.
+- Extend `BackupManifestInfo` (`dto.rs`) with `#[serde(default)] run_metadata: serde_json::Value`.
+- `AgentCommand::validate()` rejects `bwlimit_kbps` outside `256..=10_485_760` and `timeout_secs` outside `60..=14_400`.
+
+---
+
+## 4. Unified Host CLI + `bollard` Docker Exec & Zero-`cmdline`-Leak Drivers (`crates/k8s-agent/src/backup/`)
+
+### 4.1 Target Syntax & Dual Execution Transport
+Every database driver supports both **Host CLI** and **Docker Container (`bollard` Exec over `/var/run/docker.sock`)** via one strict parser (`target_spec.rs`), eliminating `..`, shell metacharacters, or arbitrary shell invocations:
+
+| Driver | Host Target Syntax | Container Target Syntax (`bollard` Exec) | Secret Env / Isolation |
+| :--- | :--- | :--- | :--- |
+| `postgres` | `<db_name>` | `docker:<container>/<db_name>` | `PGPASSWORD` child env / `exec` env |
+| `mysql` | `<db_name>` | `docker:<container>/<db_name>` | `MYSQL_PWD` child env / `exec` env |
+| `mongodb` | `<db_name>` | `docker:<container>/<db_name>` | `0600` temp `--config <yaml>` (`Drop` unlink + zeroize) |
+| `valkey` | `[systemd:<unit>:]</abs/path/dump.rdb>` | `docker:<container>:</container/path/dump.rdb>` | `REDISCLI_AUTH` child env / `exec` env |
+| `volume_dir` | `</abs/host/dir>` | — *(Host dir / bind mount)* | None (`tar_guard` containment) |
+
+- **Zero-`cmdline`-Leak Invariant**: Passwords and URIs NEVER appear in `argv`, `/proc/<pid>/cmdline`, or Docker `create_exec` `cmd` arrays. For `mongodb`, `k8s-agent` writes an ephemeral `0600` YAML config (`uri: ...`) inside a private runtime dir (or temporary file inside the target container for `docker:...`), unlinked and zeroized immediately via `Drop` guard / post-exec cleanup.
+- **`bollard` Exec Multiplexer**: `docker:<container>/...` spawns `create_exec` (`AttachStdout: true`, `AttachStderr: true`, `AttachStdin: true` for restore) and demuxes Docker's 8-byte multiplexed frames (`StdOut` -> `tx_plain` `64 KB` chunks; `StdErr` -> `InStreamRedactor` -> `FrameKind::BackupProgress` `log_line`).
+
+### 4.2 Preflight `statvfs` Disk Guard, Throttling & CPU/IO Priority
+1. **Preflight `statvfs` Guard (`phase = 'preflight'`, `storage_guard.rs`)**: Because `Cargo.toml` sets `unsafe_code = "deny"`, `k8s-agent` uses safe `rustix::fs::statvfs` on Linux/Unix (already present in `Cargo.lock`) on the staging/destination filesystem (`local_nfs` dest or restore target parent). Fails fast before dumping or unpacking if `available_bytes < max(min_free_bytes, 1_073_741_824)` (1 GiB floor) OR filesystem utilization `>= 92.0%`.
+2. **Bandwidth Throttling (`bwlimit_kbps`)**: Optional token-bucket wrapper (`RateLimitedPipe` in `storage_guard.rs`) sleeps sub-millisecond intervals between `64 KB` chunks to cap network/disk throughput at `bwlimit_kbps * 1024` bytes/sec without blocking the Tokio current-thread executor (`tokio::time::sleep` in async pump, `std::thread::sleep` inside `spawn_blocking`).
+3. **Progress Frame Emission (`BackupProgressEmitter`)**: Emits `FrameKind::BackupProgress = 8` on every `BackupJobPhase` transition and throttles byte-counter heartbeats to **`1s` OR `4 MiB`** intervals via non-blocking `try_send` so tunnel backpressure never stalls disk/network backup pipes.
+4. **Host Scheduling Priority (`exec_transport.rs`)**: Host CLI child processes apply best-effort `nice -n 10` (and `ionice -c2 -n7` when available in `PATH`) on Linux so production databases keep I/O priority.
+
+### 4.3 Engine-Specific Backup, Dry-Run & Restore Mechanics
+- **`postgres`** (`pg_driver.rs`):
+  - Backup: `pg_dump --format=custom --no-password`. When `prefer_replica = true`, checks `SELECT pg_is_in_recovery(), EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp())::bigint`; records `replica_lag_secs` in `run_metadata` and aborts cleanly if standby lag exceeds `max_replica_lag_secs`.
+  - Restore: `dry_run = true` pipes decrypted stream into `pg_restore --list`; `dry_run = false` executes `pg_restore --single-transaction --clean --if-exists --no-owner --dbname=<db>`.
+- **`mysql`** (`mysql_driver.rs`, `mariadb-dump` / `mysqldump` auto-detected):
+  - Backup: `--protocol=TCP --single-transaction --quick --routines --triggers --events --hex-blob --default-character-set=utf8mb4`. When `prefer_replica = true`, probes `SHOW REPLICA STATUS` (fallback `SHOW SLAVE STATUS`) for `Seconds_Behind_Source <= max_replica_lag_secs` and persists `binlog_file`, `binlog_pos`, and `gtid_executed` in `run_metadata`.
+  - Restore: `dry_run = true` validates decrypted SQL via a pure-Rust streaming header/statement parser (`-- MySQL` / `-- MariaDB` header, balanced transactions, intact tail); `dry_run = false` pipes into `mysql --protocol=TCP --default-character-set=utf8mb4` with optional streaming filters (`SET @@GLOBAL.GTID_PURGED` strip when `mysql_gtid_purged_off = true`, `DEFINER=` clause strip when `strip_definer = true`).
+- **`mongodb`** (`mongo_driver.rs`):
+  - Backup: `mongodump --archive` (adding `--oplog` and `--readPreference=secondaryPreferred` when `mongo_oplog = true`; verifies `rs.status()` optime lag against `max_replica_lag_secs`).
+  - Restore: `mongorestore --archive --dryRun` when `dry_run = true`; `mongorestore --archive --drop` (+ `--oplogReplay` when archive includes oplog) when `dry_run = false`.
+- **`valkey`** (`valkey_driver.rs` + `rdb_verify.rs`):
+  - Backup: `valkey-cli --rdb -` (fallback `redis-cli --rdb -`) streaming directly into `zstd + X25519 + AES-256-GCM`, recording `rdb_version` and `rdb_crc64` in `run_metadata`.
+  - Dry-Run (`dry_run = true`): Pure-Rust streaming RDB validator verifies `"REDIS"` 5-byte magic + 4-digit ASCII RDB version + `0xFF` EOF opcode + **CRC-64/Jones (`0xad93d23594c935a9`)** checksum across the entire decrypted RDB stream (`0` server restart).
+  - Live Restore (`dry_run = false` — **AOF-Aware Stop-Then-Swap with Auto-Rollback**):
+    1. Stage decrypted RDB to `<dir>/.restore.tmp.<run_id>` and verify `"REDIS"` magic + `0xFF` EOF + **CRC-64/Jones** while Valkey remains online (`phase = 'restoring'`).
+    2. Stop Valkey (`systemctl stop <unit>` via `ValidatedUnitName` or `bollard::stop_container`) (`phase = 'swapping'`).
+    3. Quarantine existing `dump.rdb` AND `appendonlydir/` (if present) into `<dir>/.pre-restore.<run_id>/`.
+    4. Atomically `rename` staged `.rdb` -> target `dump.rdb` (preserving ownership/mode) and start Valkey.
+    5. Poll `PING` == `PONG` within `15s` (if AOF was active, issue `BGREWRITEAOF` so AOF rebuilds from restored RDB). On any start/ping failure, **auto-rollback** by restoring `.pre-restore.<run_id>/`, restarting Valkey, and setting `phase = 'rolled_back'`.
+
+---
+
+## 5. Async `202`, Lease Heartbeat, 3-Layer Safe DR & Alerting (`crates/control-plane/src/backups/`)
+
+```mermaid
+sequenceDiagram
+  participant UI as Vue 3 /backups
+  participant CP as control-plane (:8080)
+  participant DB as PostgreSQL 16 (RLS)
+  participant AG as k8s-agent (WSS)
+
+  UI->>CP: POST /api/v1/backups/policies/{id}/trigger
+  CP->>DB: INSERT backup_runs (status=queued, phase=queued) + commit
+  CP-->>UI: 202 Accepted (BackupRunDto)
+  CP->>AG: TunnelFrame RpcRequest (RunBackup + bwlimit + driver_options)
+  loop Streaming chunks
+    AG->>CP: FrameKind::BackupProgress (phase, bytes, bps, scrubbed log_line)
+    CP->>DB: Update backup_runs + renew backup_policies.locked_until
+  end
+  AG->>CP: RpcResponse (BackupManifestInfo + run_metadata)
+  CP->>DB: Mark succeeded + auto_verify -> stamp verified_at + GFS prune
+```
+
+1. **Async `202 Accepted`, Lease Heartbeat & Pre-Signed TTL**:
+   - `POST /api/v1/backups/policies/{id}/trigger` (`operator+`), `POST /api/v1/backups/runs/{id}/restore` (`admin` + `StepUpVerified`), and `POST /api/v1/backups/runs/{id}/rollback` (`admin` + `StepUpVerified`) commit the initial `backup_runs` row (`status = 'queued'`, `phase = 'queued'`), spawn a `CancellationToken`-tracked background task in `dispatch.rs` / `restore.rs` / `rollback.rs`, and return **`202 Accepted`** immediately.
+   - `inventory/tunnel_session.rs` routes inbound `FrameKind::BackupProgress = 8` frames directly to `backups/progress.rs` (preserving the `< 500` LOC ceiling on `inventory/tunnel_hub.rs`). `progress.rs` coalesces PostgreSQL 16 updates (`<= 1/sec` or immediately on `phase` change), advances `phase`/`progress_bytes`/`throughput_bps`/`run_metadata.log_tail` (capped at `<= 50` scrubbed lines), and extends **`backup_policies.locked_until = now() + policy.timeout_secs`**.
+   - `restore.rs` sets S3 pre-signed `GET` URL TTL to `policy.timeout_secs.clamp(300, 3600)` (replacing Phase 1's hardcoded `300s`).
+
+```json
+// POST /api/v1/backups/policies/{id}/trigger -> 202 Accepted
+{
+  "run_id": "019363f2-9b1c-7d2a-81e4-5f9a0c3b1200",
+  "policy_id": "019361a0-2c44-7e11-9001-1a2b3c4d5e6f",
+  "status": "queued",
+  "phase": "queued",
+  "trigger_kind": "manual",
+  "progress_bytes": 0,
+  "throughput_bps": 0,
+  "started_at": "2026-11-25T10:00:00Z"
+}
+```
+
+2. **3-Layer Safe Restore & Cross-Node / Clone-Target Restore**:
+   - **Layer 1 (`dry_run = true`)**: Validates encryption envelope + engine-level dump integrity (`pg_restore --list`, pure-Rust MySQL SQL validator, `mongorestore --dryRun`, Valkey RDB magic + `0xFF` EOF + CRC-64/Jones) with zero database mutation.
+   - **Layer 2 (`pre_restore`, `rollback.rs`)**: When `create_pre_restore_snapshot` is enabled (default `true` for live `postgres`/`mysql`/`mongodb`), control plane executes a `trigger_kind = 'pre_restore'` snapshot of the target first, persists `backup_runs.pre_restore_run_id`, and aborts the live restore if the pre-restore fails.
+   - **Layer 3 (Rollback & Cross-Node/Clone)**: `RestoreRequest` accepts optional `target_node_id` (validated within `app.workspace_id`) and `target_path_or_db_override` (e.g., cloning `prod_db` -> `prod_db_staging`), recorded in `audit_events` + `run_metadata`. `POST /api/v1/backups/runs/{id}/rollback` triggers a `202 Accepted` restore from the linked `pre_restore_run_id` (`trigger_kind = 'restore'`).
+3. **Auto-Verify, Storage Summary, GFS Retention & Failure Alerting**:
+   - **Auto-Verify**: When `policy.auto_verify = true`, successful `cron`/`manual` dumps immediately invoke `execute_verify_run` (`trigger_kind = 'verify'`) and stamp `verified_at = now()` on the source `backup_runs` row.
+   - **Storage Summary (`GET /api/v1/backups/storage/summary`, `viewer+` in `storage_summary.rs`)**: Aggregates per-`dest_kind` (`s3_worm`, `local_nfs`) `bytes_compressed`, `total_snapshots`, `verified_count`, `failed_24h`, and `last_verified_at`.
+   - **GFS Retention (`gfs_retention.rs`)**: Evaluates `retention_policy` (`daily`, `weekly`, `monthly` UTC calendar buckets) keeping the newest snapshot per active bucket, falling back to `retention_count` when unset, while ALWAYS preserving `>= 1` `succeeded` snapshot and ignoring S3 Object Lock `403`.
+   - **Failure Alerting (`backup_alerts.rs`)**: Failed `cron`/`manual` runs upsert a deduplicated `critical` `Incident` (`fingerprint = "backup_policy_failed:<policy_id>"`) and dispatch SSRF-pinned Webhook/Telegram notifications (`alerts/notifiers.rs`) outside the DB transaction. The next `succeeded` run auto-resolves that incident (`status = 'resolved'`, `resolved_at = now()`).
+
+```json
+// GET /api/v1/backups/storage/summary -> 200 OK
+{
+  "destinations": [
+    {
+      "dest_kind": "s3_worm",
+      "bytes_compressed": 18432051200,
+      "total_snapshots": 42,
+      "verified_count": 41,
+      "failed_24h": 0,
+      "last_verified_at": "2026-11-25T09:14:22Z"
+    }
+  ]
+}
+```
+
+| Failure Mode | Detection Point | Recovery / System Behavior |
+| :--- | :--- | :--- |
+| Low free disk (`< max(min_free_bytes, 1 GiB)` or `>= 92%`) | Agent `storage_guard.rs` (`phase = 'preflight'`) | Fails fast before dump; opens `backup_policy_failed:<policy_id>` incident |
+| Replica lag exceeds `max_replica_lag_secs` | Agent pre-dump query (`postgres`/`mysql`/`mongo`) | Records lag in `run_metadata`; aborts safely without impacting replica |
+| Agent disconnect / timeout mid-upload | `TunnelHub` RPC deadline / disconnect | Marks `backup_runs.status = 'failed'`; S3 multipart upload aborted cleanly |
+| `valkey` fails `PING` within `15s` after swap | `valkey_driver.rs` post-start health check | Restores `.pre-restore.<run_id>/` + restarts service -> `phase = 'rolled_back'` |
+| S3 Object Lock blocks retention delete (`403`) | `gfs_retention.rs` / `scheduler.rs` pruner | Treated as non-fatal WORM lock skip; DB row retention respects lock window |
+
+---
+
+## 6. Target File Layout (`< 500` LOC/file), Frontend `/backups` & Verification Strategy
+
+- **Rust Backend (`crates/`, strict `< 500` LOC/file)**:
+  - `crates/common/src/tunnel/{mod,command,backup_contracts,dto}.rs` — `BackupDriver` (5 variants), `BackupDriverOptions`, `BackupJobPhase`, `FrameKind::BackupProgress = 8`, `BackupProgressFrame`, `bwlimit_kbps` validation, `WireRunRestore`.
+  - `crates/control-plane/migrations/0006_phase2_1_enterprise_backups.sql` — Schema extensions & partial indexes on `backup_policies` / `backup_runs`.
+  - `crates/control-plane/src/inventory/tunnel_session.rs` — Forwards `FrameKind::BackupProgress` frames without exceeding `tunnel_hub.rs` LOC cap.
+  - `crates/control-plane/src/backups/{mod,policies,dispatch,progress,scheduler,gfs_retention,verify,restore,rollback,storage_summary,backup_alerts}.rs` — Async `202` orchestration, coalesced heartbeat + lease renewal, GFS pruner, 3-layer DR + rollback, storage aggregation, incident dedup/auto-resolve.
+  - `crates/k8s-agent/src/backup/{mod,exec_transport,storage_guard,pg_driver,mysql_driver,mongo_driver,valkey_driver}.rs` — Host CLI + `bollard` Docker Exec transport, `rustix::fs::statvfs` preflight, token-bucket `bwlimit_kbps` throttling, zero-`cmdline` secret isolation, CRC-64/Jones RDB + AOF swap rollback.
+- **Vue 3 `/backups` Console (`frontend-vue/src/`)** (`<= 450` LOC/SFC):
+  - `api/backups.ts` (`202` async trigger/restore/rollback types, 5 drivers, `BackupStorageSummaryDto`).
+  - `components/backups/BackupPolicyDrawer.vue` (5 drivers, `docker:<container>/...` helper, `bwlimit_kbps`, `timeout_secs`, `auto_verify`, GFS retention, `driver_options`).
+  - `components/backups/SnapshotsTab.vue` & `components/backups/BackupJobLogDrawer.vue` & `views/BackupsView.vue` (live `phase` badge, `progress_bytes`, `throughput_bps`, `verified_at` badge, scrubbed `log_tail` drawer, Step-Up `Rollback` CTA).
+  - `components/backups/RestoreBackupModal.vue` (Cross-Node `target_node_id`, Clone-Target override, `create_pre_restore_snapshot` toggle, `StepUpTotpModal`).
+  - `components/backups/StorageTab.vue` (live `GET /api/v1/backups/storage/summary` metrics).
+- **Verification Strategy**:
+  1. **Unit & Wire Contract Tests**: `cargo test -p common -p k8s-agent` covering CRC-64/Jones RDB vectors (`valid`, `bad_magic`, `corrupt_crc`), pure-Rust MySQL SQL validator, zero-`cmdline` secret isolation (`PGPASSWORD`, `MYSQL_PWD`, `0600` Mongo YAML drop cleanup, `REDISCLI_AUTH`), token-bucket `bwlimit_kbps`, `storage_guard` `statvfs` thresholds, `docker:<container>/...` validation, and GFS bucket retention.
+  2. **PG16 Integration Tests**: `cargo test -p control-plane` verifying migration `0006`, `app_user` RLS isolation, `202` async trigger + `BackupProgressFrame` `locked_until` lease renewal, `pre_restore` + `/rollback`, `auto_verify` -> `verified_at`, `storage/summary` aggregation, and `backup_policy_failed:<policy_id>` incident dedup + auto-resolve.
+  3. **Workspace Gate & Frontend E2E**: `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings`, Vitest (`frontend-vue`), and live 5-Gate E2E verification (`1440x900`, `768x1024`, `375x812`, Dark & Light, `F5` persistence).

@@ -5,6 +5,7 @@
 pub mod error;
 pub mod ids;
 pub mod redactor;
+pub mod s3;
 pub mod tunnel;
 
 pub use error::{
@@ -16,6 +17,7 @@ pub use ids::{
     UserId, WorkspaceId,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
+pub use s3::build_s3_object_url;
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo,
     DockerContainerInspect, DockerContainerSummary, FrameKind, HostDiskInfo, HostInspectInfo,

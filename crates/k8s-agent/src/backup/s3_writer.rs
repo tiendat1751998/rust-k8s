@@ -33,6 +33,7 @@ pub struct S3WriterConfig {
     pub access_key_id: SecretString,
     pub secret_access_key: SecretString,
     pub part_size_bytes: usize,
+    #[cfg(feature = "test-support")]
     pub allow_insecure_http_for_tests: bool,
 }
 
@@ -76,12 +77,16 @@ impl S3WriteOnlyClient {
     }
 
     fn object_url(&self, bucket: &str, key: &str) -> Result<Url, S3WriterError> {
+        #[cfg(feature = "test-support")]
+        let allow_http = self.cfg.allow_insecure_http_for_tests;
+        #[cfg(not(feature = "test-support"))]
+        let allow_http = false;
         build_s3_object_url(
             self.cfg.endpoint_url.as_deref(),
             &self.cfg.region,
             bucket,
             key,
-            self.cfg.allow_insecure_http_for_tests,
+            allow_http,
         )
     }
 

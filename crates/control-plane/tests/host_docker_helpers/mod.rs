@@ -28,7 +28,6 @@ use k8s_agent::dispatcher::{CommandHandler, StreamRegistry};
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::pty_session::PtyCommandSpec;
 use k8s_agent::tunnel_client::{TunnelClientConfig, connect_once};
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
@@ -65,16 +64,22 @@ pub async fn await_ws_close(ws: &mut TestWs) {
 }
 
 pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
-    AgentConfig {
-        control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
-        auth_token: SecretString::from("tok"),
-        workspace_id: WorkspaceId::default(),
-        health_bind: "127.0.0.1:9100".parse().unwrap(),
-        enable_host_shell: host_shell,
-        hostname: hostname.into(),
-        secrets_env_path: None,
-        s3_writer: None,
-    }
+    AgentConfig::from_vars([
+        (
+            "CONTROL_PLANE_URL",
+            "ws://127.0.0.1:8080/api/v1/agents/tunnel",
+        ),
+        (
+            "AGENT_AUTH_TOKEN",
+            "k8sa_00000000-0000-0000-0000-000000000001_testsecret",
+        ),
+        ("AGENT_HOSTNAME", hostname),
+        (
+            "AGENT_ENABLE_HOST_SHELL",
+            if host_shell { "true" } else { "false" },
+        ),
+    ])
+    .unwrap()
 }
 
 pub async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
@@ -307,16 +312,19 @@ pub async fn spawn_agent<H: CommandHandler + 'static>(
     handler: Arc<H>,
     shutdown: CancellationToken,
 ) {
-    let cfg = AgentConfig {
-        control_plane_url: format!("ws://{addr}/api/v1/agents/tunnel"),
-        auth_token: SecretString::from(token),
-        workspace_id: WorkspaceId::default(),
-        health_bind: "127.0.0.1:9100".parse().unwrap(),
-        enable_host_shell,
-        hostname: hostname.to_owned(),
-        secrets_env_path: None,
-        s3_writer: None,
-    };
+    let cfg = AgentConfig::from_vars([
+        (
+            "CONTROL_PLANE_URL",
+            format!("ws://{addr}/api/v1/agents/tunnel").as_str(),
+        ),
+        ("AGENT_AUTH_TOKEN", token.as_str()),
+        ("AGENT_HOSTNAME", hostname),
+        (
+            "AGENT_ENABLE_HOST_SHELL",
+            if enable_host_shell { "true" } else { "false" },
+        ),
+    ])
+    .unwrap();
     let telemetry = Arc::new(AgentTelemetryState::new());
     tokio::spawn(async move {
         let _ = connect_once(

@@ -1,5 +1,8 @@
 //! Cross-platform graceful Docker & Docker Swarm adapter (`Option<bollard::Docker>` on Unix).
 
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -46,11 +49,13 @@ impl DockerRuntimeFlags {
     }
 }
 
-/// Optional Docker / Swarm runtime handle degrading cleanly when `/var/run/docker.sock` is absent.
+/// Optional Docker / Swarm runtime handle degrading cleanly when the configured Docker socket is absent.
 #[derive(Clone)]
 pub struct DockerOps {
     #[cfg(unix)]
     client: Option<bollard::Docker>,
+    #[cfg(unix)]
+    sock_path: PathBuf,
     flags: Arc<DockerRuntimeFlags>,
 }
 
@@ -70,18 +75,21 @@ impl DockerOps {
         Self {
             #[cfg(unix)]
             client: None,
+            #[cfg(unix)]
+            sock_path: PathBuf::new(),
             flags: Arc::new(DockerRuntimeFlags::default()),
         }
     }
 
-    /// Probes `/var/run/docker.sock` gracefully without panicking or failing startup on bare metal.
-    pub async fn connect_default() -> Self {
+    /// Probes the configured Unix Docker socket gracefully without panicking or failing startup on bare metal.
+    pub async fn connect(sock_path: &Path) -> Self {
         #[cfg(unix)]
         {
-            unix::connect_default_unix().await
+            unix::connect_unix(sock_path).await
         }
         #[cfg(not(unix))]
         {
+            let _ = sock_path;
             Self::unavailable()
         }
     }
@@ -171,7 +179,7 @@ impl DockerOps {
     pub async fn list_swarm_nodes(&self) -> AgentResponse {
         #[cfg(unix)]
         if let Some(docker) = &self.client {
-            return swarm_unix::list_swarm_nodes(docker, &self.flags).await;
+            return swarm_unix::list_swarm_nodes(docker, &self.sock_path, &self.flags).await;
         }
         let (docker_available, swarm_active) = self.flags.snapshot();
         AgentResponse::SwarmNodesList {
@@ -184,7 +192,7 @@ impl DockerOps {
     pub async fn drain_node(&self, target_node: &str) -> AgentResponse {
         #[cfg(unix)]
         if let Some(docker) = &self.client {
-            return swarm_unix::drain_node(docker, &self.flags, target_node).await;
+            return swarm_unix::drain_node(docker, &self.sock_path, &self.flags, target_node).await;
         }
         let _unused = target_node;
         runtime_unavailable()

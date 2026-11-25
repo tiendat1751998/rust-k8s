@@ -134,24 +134,40 @@ pub fn build_s3_object_url(
     key: &str,
     allow_http: bool,
 ) -> Result<Url, S3WriterError> {
-    let base = match endpoint_url {
-        Some(ep) => ep.trim().trim_end_matches('/').to_owned(),
-        None => format!("https://s3.{region}.amazonaws.com"),
+    let bucket_trimmed = bucket.trim();
+    if bucket_trimmed.is_empty() {
+        return Err(S3WriterError::InvalidUri(
+            "S3 bucket must not be empty".to_owned(),
+        ));
+    }
+    let trimmed_ep = endpoint_url.map(str::trim).filter(|ep| !ep.is_empty());
+    if let Some(ep) = trimmed_ep
+        && (ep.contains('?') || ep.contains('#') || ep.contains('@'))
+    {
+        return Err(S3WriterError::InvalidUri(
+            "S3 endpoint URL must not contain query, fragment, or credentials".to_owned(),
+        ));
+    }
+    if trimmed_ep.is_none() && region.trim().is_empty() {
+        return Err(S3WriterError::InvalidUri(
+            "AWS region must not be empty when using default AWS S3 endpoint".to_owned(),
+        ));
+    }
+    let raw = common::build_s3_object_url(trimmed_ep, region, bucket_trimmed, key);
+    let url =
+        Url::parse(&raw).map_err(|e| S3WriterError::InvalidUri(format!("bad endpoint: {e}")))?;
+    #[cfg(any(test, feature = "test-support"))]
+    let allow_insecure = allow_http;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let allow_insecure = {
+        let _ = allow_http;
+        false
     };
-    let mut url =
-        Url::parse(&base).map_err(|e| S3WriterError::InvalidUri(format!("bad endpoint: {e}")))?;
-    if url.scheme() != "https" && !(allow_http && url.scheme() == "http") {
+    if url.scheme() != "https" && !(allow_insecure && url.scheme() == "http") {
         return Err(S3WriterError::InvalidUri(
             "S3 endpoint must use https://".to_owned(),
         ));
     }
-    let clean_key = key.trim_start_matches('/');
-    let path = if clean_key.is_empty() {
-        format!("/{bucket}")
-    } else {
-        format!("/{bucket}/{clean_key}")
-    };
-    url.set_path(&path);
     Ok(url)
 }
 
@@ -291,4 +307,60 @@ fn aws_pct_encode(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_common_virtual_hosted_aws_url_and_path_style_custom_endpoint() {
+        let aws_url = build_s3_object_url(
+            None,
+            "eu-central-1",
+            "worm-bucket",
+            "/nightly/run.k8sbk",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            aws_url.as_str(),
+            "https://worm-bucket.s3.eu-central-1.amazonaws.com/nightly/run.k8sbk"
+        );
+
+        let custom_https = build_s3_object_url(
+            Some("https://minio.internal:9000/"),
+            "us-east-1",
+            "worm-bucket",
+            "nightly/run.k8sbk",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_https.as_str(),
+            "https://minio.internal:9000/worm-bucket/nightly/run.k8sbk"
+        );
+
+        assert!(
+            build_s3_object_url(
+                Some("http://minio.internal:9000"),
+                "us-east-1",
+                "worm-bucket",
+                "nightly/run.k8sbk",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            build_s3_object_url(
+                Some("http://127.0.0.1:9000"),
+                "us-east-1",
+                "worm-bucket",
+                "nightly/run.k8sbk",
+                true
+            )
+            .is_ok()
+        );
+    }
 }

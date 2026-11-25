@@ -1,24 +1,21 @@
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
 
-export const DEFAULT_WORKSPACE_ID = '00000000-0000-0000-0000-000000000001';
+const CREDENTIAL_LOGIN_PATHS = new Set(['/api/v1/auth/login', '/api/v1/auth/login/mfa']);
+const IDENTITY_BOOTSTRAP_PATHS = new Set([
+  '/api/v1/auth/login',
+  '/api/v1/auth/login/mfa',
+  '/api/v1/auth/refresh',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/me',
+]);
+const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz', '/metrics']);
 
 export type ErrorCode =
-  | 'INVALID_INPUT'
-  | 'INVALID_CURSOR'
-  | 'UNAUTHORIZED'
-  | 'TOKEN_EXPIRED'
-  | 'MFA_REQUIRED'
-  | 'FORBIDDEN'
-  | 'STEP_UP_REQUIRED'
-  | 'HOST_SHELL_DISABLED'
-  | 'NOT_FOUND'
-  | 'CONFLICT'
-  | 'TUNNEL_ALREADY_ACTIVE'
-  | 'RATE_LIMITED'
-  | 'AGENT_UNREACHABLE'
-  | 'UPSTREAM_TIMEOUT'
-  | 'INTERNAL_ERROR';
+  | 'INVALID_INPUT' | 'INVALID_CURSOR' | 'UNAUTHORIZED' | 'TOKEN_EXPIRED'
+  | 'MFA_REQUIRED' | 'FORBIDDEN' | 'STEP_UP_REQUIRED' | 'HOST_SHELL_DISABLED'
+  | 'NOT_FOUND' | 'CONFLICT' | 'TUNNEL_ALREADY_ACTIVE' | 'RATE_LIMITED'
+  | 'AGENT_UNREACHABLE' | 'UPSTREAM_TIMEOUT' | 'INTERNAL_ERROR';
 
 export interface EnvelopeMeta {
   request_id: string;
@@ -104,6 +101,14 @@ type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 let inFlightRefresh: Promise<string | null> | null = null;
 
+export function requireWorkspaceId(overrideId?: string | null): string {
+  const id = (overrideId ?? useAuthStore().workspaceId).trim();
+  if (!id) {
+    throw new ApiError({ status: 400, code: 'INVALID_INPUT', message: 'Active workspace context is required' });
+  }
+  return id;
+}
+
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
 }
@@ -177,12 +182,15 @@ async function refreshAccessTokenSingleFlight(): Promise<string | null> {
   inFlightRefresh = (async () => {
     const auth = useAuthStore();
     try {
+      const wsId = auth.workspaceId.trim();
+      const headers: Record<string, string> = {};
+      if (wsId) {
+        headers['X-Workspace-Id'] = wsId;
+      }
       const response = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: {
-          'X-Workspace-Id': auth.workspaceId || DEFAULT_WORKSPACE_ID,
-        },
+        headers,
       });
       if (!response.ok) {
         return null;
@@ -213,9 +221,20 @@ async function executeRequest<T>(
 ): Promise<{ envelope: ApiEnvelope<T>; headers: Headers }> {
   const auth = useAuthStore();
   const headers = new Headers(opts.headers);
+  const pathname = path.split('?')[0];
 
-  if (!headers.has('X-Workspace-Id')) {
-    headers.set('X-Workspace-Id', auth.workspaceId || DEFAULT_WORKSPACE_ID);
+  if (CREDENTIAL_LOGIN_PATHS.has(pathname)) {
+    headers.delete('X-Workspace-Id');
+  } else if (IDENTITY_BOOTSTRAP_PATHS.has(pathname)) {
+    const resolvedWs = headers.get('X-Workspace-Id')?.trim() || auth.workspaceId.trim();
+    if (resolvedWs) {
+      headers.set('X-Workspace-Id', resolvedWs);
+    } else {
+      headers.delete('X-Workspace-Id');
+    }
+  } else if (!PUBLIC_PROBE_PATHS.has(pathname)) {
+    const resolvedWs = requireWorkspaceId(headers.get('X-Workspace-Id')?.trim() || auth.workspaceId);
+    headers.set('X-Workspace-Id', resolvedWs);
   }
   if (auth.accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${auth.accessToken}`);
@@ -223,26 +242,12 @@ async function executeRequest<T>(
   if (opts.stepUpToken && !headers.has('X-Step-Up-Token')) {
     headers.set('X-Step-Up-Token', opts.stepUpToken);
   }
-  if (
-    opts.body &&
-    typeof opts.body === 'string' &&
-    !headers.has('Content-Type')
-  ) {
+  if (opts.body && typeof opts.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const {
-    stepUpToken: _stepUpToken,
-    skipAuthRefresh,
-    skipStepUp,
-    ...fetchInit
-  } = opts;
-
-  const response = await fetch(path, {
-    credentials: 'same-origin',
-    ...fetchInit,
-    headers,
-  });
+  const { stepUpToken: _stepUpToken, skipAuthRefresh, skipStepUp, ...fetchInit } = opts;
+  const response = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers });
 
   if (response.ok) {
     const envelope = await parseJsonSafe<ApiEnvelope<T>>(response);
@@ -265,12 +270,7 @@ async function executeRequest<T>(
     if (newToken) {
       const nextHeaders = new Headers(opts.headers);
       nextHeaders.set('Authorization', `Bearer ${newToken}`);
-      return executeRequest<T>(
-        path,
-        { ...opts, headers: nextHeaders },
-        true,
-        retriedStepUp,
-      );
+      return executeRequest<T>(path, { ...opts, headers: nextHeaders }, true, retriedStepUp);
     }
     auth.clearSession();
     unauthorizedHandler?.();
@@ -293,20 +293,12 @@ async function executeRequest<T>(
         ? apiErr.details.resource_id
         : undefined;
 
-    const stepUpToken = await appStore.requestStepUp({
-      actionSummary,
-      resourceId,
-    });
+    const stepUpToken = await appStore.requestStepUp({ actionSummary, resourceId });
     if (!stepUpToken) {
       throw apiErr;
     }
 
-    return executeRequest<T>(
-      path,
-      { ...opts, stepUpToken },
-      retriedRefresh,
-      true,
-    );
+    return executeRequest<T>(path, { ...opts, stepUpToken }, retriedRefresh, true);
   }
 
   throw apiErr;

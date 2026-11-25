@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
-import { apiClient, DEFAULT_WORKSPACE_ID } from '@/api/client';
+import { apiClient } from '@/api/client';
 
 export type WorkspaceRole = 'admin' | 'operator' | 'viewer';
 
@@ -31,9 +31,9 @@ function loadSavedWorkspaceId(): string {
       return saved.trim();
     }
   } catch {
-    // Storage may be unavailable in restricted contexts; fall back to default workspace UUID.
+    // Storage may be unavailable in restricted contexts.
   }
-  return DEFAULT_WORKSPACE_ID;
+  return '';
 }
 
 let activeBootstrap: Promise<boolean> | null = null;
@@ -56,7 +56,9 @@ export const useAuthStore = defineStore('auth', () => {
     if (user.value?.workspaces && user.value.workspaces.length > 0) {
       return user.value.workspaces;
     }
-    return [{ id: workspaceId.value, name: 'Default Workspace', role: role.value }];
+    return workspaceId.value
+      ? [{ id: workspaceId.value, name: 'Active Workspace', role: role.value }]
+      : [];
   });
 
   function setAccessToken(token: string | null): void {
@@ -82,10 +84,14 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function setWorkspaceId(id: string): void {
-    const normalized = id.trim() || DEFAULT_WORKSPACE_ID;
+    const normalized = id.trim();
     workspaceId.value = normalized;
     try {
-      localStorage.setItem(WORKSPACE_STORAGE_KEY, normalized);
+      if (normalized) {
+        localStorage.setItem(WORKSPACE_STORAGE_KEY, normalized);
+      } else {
+        localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+      }
     } catch {
       // Ignore storage persistence errors when quota/privacy blocks localStorage.
     }
@@ -107,6 +113,7 @@ export const useAuthStore = defineStore('auth', () => {
   function clearSession(): void {
     accessToken.value = null;
     user.value = null;
+    setWorkspaceId('');
     bootstrapped.value = true;
   }
 
@@ -125,8 +132,9 @@ export const useAuthStore = defineStore('auth', () => {
           clearSession();
           return false;
         }
+        setAccessToken(refreshed);
         const profile = await apiClient.fetchMe();
-        user.value = profile;
+        setUser(profile);
         bootstrapped.value = true;
         return true;
       } catch {

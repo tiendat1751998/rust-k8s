@@ -17,6 +17,8 @@ export interface WorkspaceSettingsDto {
   webhook_secret_masked: string | null;
   telegram_bot_token_masked: string | null;
   telegram_chat_id: string | null;
+  slo_target_pct?: number;
+  slo_window_days?: number;
   retention: RetentionPolicySummary;
 }
 
@@ -27,6 +29,8 @@ export interface UpdateWorkspaceSettingsRequest {
   webhook_secret?: string | null;
   telegram_bot_token?: string | null;
   telegram_chat_id?: string | null;
+  slo_target_pct?: number;
+  slo_window_days?: number;
 }
 
 export interface TestChannelRequest {

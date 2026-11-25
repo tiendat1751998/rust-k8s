@@ -30,6 +30,7 @@ const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const issued = ref<IssuedAgentTokenResponse | null>(null);
 const copied = ref(false);
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 function handleClose(): void {
   issued.value = null;
@@ -65,6 +66,7 @@ watch(
 );
 
 onUnmounted(() => {
+  if (copyTimer) clearTimeout(copyTimer);
   issued.value = null;
   window.removeEventListener('keydown', onKeydown);
 });
@@ -93,7 +95,8 @@ async function copySnippet(): Promise<void> {
   try {
     await navigator.clipboard.writeText(issued.value.enroll_snippet);
     copied.value = true;
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
       copied.value = false;
     }, 1500);
   } catch {
@@ -167,6 +170,14 @@ async function copySnippet(): Promise<void> {
             Copy this snippet now — the token will be masked and cleared on close.
           </p>
           <pre class="snippet-pre font-mono">{{ issued.enroll_snippet }}</pre>
+          <p class="issued-help">
+            On <strong class="font-mono">{{ issued.hostname }}</strong>, place
+            <code class="font-mono">CONTROL_PLANE_URL</code> and
+            <code class="font-mono">AGENT_AUTH_TOKEN</code> in
+            <code class="font-mono">/etc/k8s-agent/secrets.env</code>
+            (<code class="font-mono">chmod 0600</code>), then deploy the static binary using
+            <code class="font-mono">./deploy-agent.sh</code>.
+          </p>
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary btn-sm" @click="copySnippet">
               <BaseIcon :name="copied ? 'check' : 'copy'" :size="14" />
@@ -189,6 +200,7 @@ async function copySnippet(): Promise<void> {
 .modal-alert { margin-top: 12px; }
 .enroll-form, .issued-box { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
 .issued-note { font-size: var(--text-body-sm); color: var(--text-secondary); }
+.issued-help { margin: 0; font-size: var(--text-caption); color: var(--text-muted); line-height: 1.45; }
 .snippet-pre {
   margin: 0;
   padding: 10px 12px;

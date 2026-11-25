@@ -3,8 +3,9 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
-import { DEFAULT_WORKSPACE_ID } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
+
+const TEST_WORKSPACE_ID = 'ffffffff-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
 import OverviewView from '@/views/OverviewView.vue';
@@ -21,7 +22,7 @@ const makeUser = (role: 'admin' | 'operator' | 'viewer' = 'admin') => ({
   email: `${role}@local`,
   display_name: role,
   role,
-  workspace_id: DEFAULT_WORKSPACE_ID,
+  workspace_id: TEST_WORKSPACE_ID,
   totp_enabled: true,
 });
 
@@ -44,7 +45,7 @@ const makeOverviewNode = (id: string, hostname: string, online: boolean, runtime
 
 const makeHostDto = (id: string, hostname: string, online: boolean, hostShell: boolean, runtime = 'kubernetes') => ({
   id,
-  workspace_id: DEFAULT_WORKSPACE_ID,
+  workspace_id: TEST_WORKSPACE_ID,
   cluster_id: null,
   hostname,
   runtime_kind: runtime,

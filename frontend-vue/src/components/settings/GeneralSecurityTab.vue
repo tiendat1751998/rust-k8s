@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import { validateX25519KeyInput } from '@/api/backups';
-import { updateWorkspaceSettings, verifyTotp, type WorkspaceSettingsDto } from '@/api/settings';
+import {
+  updateWorkspaceSettings,
+  verifyTotp,
+  type UpdateWorkspaceSettingsRequest,
+  type WorkspaceSettingsDto,
+} from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -19,11 +24,17 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const wsNameId = `set-wsname-${useId()}`;
 const pubKeyId = `set-pubkey-${useId()}`;
+const sloTargetId = `set-slotgt-${useId()}`;
+const sloWindowId = `set-slowin-${useId()}`;
+const sloTargetErrId = `set-slotgt-err-${useId()}`;
+const sloWindowErrId = `set-slowin-err-${useId()}`;
 const disPwId = `set-dispw-${useId()}`;
 const disCodeId = `set-discode-${useId()}`;
 
 const wsName = ref('');
 const x25519PublicKey = ref('');
+const sloTargetPct = ref('99.9');
+const sloWindowDays = ref('30');
 const savingWs = ref(false);
 const wsError = ref<string | null>(null);
 const wsNotice = ref<string | null>(null);
@@ -43,6 +54,8 @@ watch(
     if (!s) return;
     wsName.value = s.name;
     x25519PublicKey.value = s.x25519_public_key ?? '';
+    sloTargetPct.value = String(s.slo_target_pct ?? 99.9);
+    sloWindowDays.value = String(s.slo_window_days ?? 30);
   },
   { immediate: true },
 );
@@ -50,6 +63,38 @@ watch(
 const keyError = computed(() => {
   const trimmed = x25519PublicKey.value.trim();
   return trimmed ? validateX25519KeyInput(trimmed, 'X25519 public key') : null;
+});
+
+const parsedSloTarget = computed<number | null>(() => {
+  const raw = String(sloTargetPct.value).trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : Number.NaN;
+});
+
+const sloTargetError = computed(() => {
+  const val = parsedSloTarget.value;
+  if (val === null) return null;
+  if (!Number.isFinite(val) || val <= 0 || val > 100) {
+    return 'SLO target must be greater than 0 and at most 100%.';
+  }
+  return null;
+});
+
+const parsedSloWindow = computed<number | null>(() => {
+  const raw = String(sloWindowDays.value).trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : Number.NaN;
+});
+
+const sloWindowError = computed(() => {
+  const val = parsedSloWindow.value;
+  if (val === null) return null;
+  if (!Number.isInteger(val) || val < 1 || val > 365) {
+    return 'SLO window must be an integer between 1 and 365 days.';
+  }
+  return null;
 });
 
 async function copyWorkspaceId(): Promise<void> {
@@ -67,15 +112,31 @@ async function copyWorkspaceId(): Promise<void> {
 }
 
 async function saveGeneralSettings(): Promise<void> {
-  if (!props.isAdmin || keyError.value || !wsName.value.trim() || savingWs.value) return;
+  if (
+    !props.isAdmin ||
+    keyError.value ||
+    sloTargetError.value ||
+    sloWindowError.value ||
+    !wsName.value.trim() ||
+    savingWs.value
+  ) {
+    return;
+  }
   savingWs.value = true;
   wsError.value = null;
   wsNotice.value = null;
   try {
-    const res = await updateWorkspaceSettings({
+    const payload: UpdateWorkspaceSettingsRequest = {
       name: wsName.value.trim(),
       x25519_public_key: x25519PublicKey.value.trim() || null,
-    });
+    };
+    if (parsedSloTarget.value !== null && !sloTargetError.value) {
+      payload.slo_target_pct = parsedSloTarget.value;
+    }
+    if (parsedSloWindow.value !== null && !sloWindowError.value) {
+      payload.slo_window_days = parsedSloWindow.value;
+    }
+    const res = await updateWorkspaceSettings(payload);
     emit('updated', res.data);
     wsNotice.value = 'Workspace defaults updated.';
   } catch (err) {
@@ -155,8 +216,50 @@ onUnmounted(() => {
           <span v-if="keyError" class="field-err" role="alert">{{ keyError }}</span>
         </div>
 
+        <div class="slo-grid">
+          <div class="setting-row">
+            <label :for="sloTargetId" class="field-label">SLO Availability Target (%)</label>
+            <input
+              :id="sloTargetId"
+              v-model="sloTargetPct"
+              type="number"
+              step="0.01"
+              min="0.01"
+              max="100"
+              class="input font-mono"
+              data-testid="slo-target-input"
+              :aria-invalid="Boolean(sloTargetError)"
+              :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
+            />
+            <span class="helper-copy">Effective availability objective (&gt; 0 to 100%).</span>
+            <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+          </div>
+
+          <div class="setting-row">
+            <label :for="sloWindowId" class="field-label">SLO Rolling Window (days)</label>
+            <input
+              :id="sloWindowId"
+              v-model="sloWindowDays"
+              type="number"
+              step="1"
+              min="1"
+              max="365"
+              class="input font-mono"
+              data-testid="slo-window-input"
+              :aria-invalid="Boolean(sloWindowError)"
+              :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
+            />
+            <span class="helper-copy">Evaluation horizon in days (1–365).</span>
+            <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+          </div>
+        </div>
+
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingWs || Boolean(keyError)">
+          <button
+            type="submit"
+            class="btn btn-primary btn-sm"
+            :disabled="savingWs || Boolean(keyError || sloTargetError || sloWindowError)"
+          >
             <span v-if="savingWs" class="spinner" aria-hidden="true" />
             <span>Save Defaults</span>
           </button>
@@ -216,6 +319,7 @@ onUnmounted(() => {
 .card-title { font-size: var(--text-title-sm); font-weight: 600; }
 .setting-form { display: flex; flex-direction: column; gap: 12px; }
 .setting-row { display: flex; flex-direction: column; gap: 5px; }
+.slo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .copy-row { display: flex; align-items: center; gap: 8px; }
 .readonly-box { display: flex; align-items: center; overflow-x: auto; }
 .retention-pills { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -225,4 +329,7 @@ onUnmounted(() => {
 .form-actions { display: flex; justify-content: flex-start; gap: 8px; }
 .notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .disable-wrap { display: flex; flex-direction: column; gap: 10px; }
+@media (max-width: 767.98px) {
+  .slo-grid { grid-template-columns: 1fr; }
+}
 </style>

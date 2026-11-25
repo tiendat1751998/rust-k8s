@@ -22,9 +22,9 @@ use crate::AppState;
 use crate::telemetry::NodeWindowSample;
 
 pub use evaluator::{
-    DEFAULT_EVALUATION_INTERVAL, EvaluationSummary, compute_incident_fingerprint,
-    evaluate_all_workspaces_at, evaluate_metric_hysteresis, evaluate_node_offline_hysteresis,
-    evaluate_workspace_alerts_at, spawn_evaluator_worker,
+    EvaluationSummary, compute_incident_fingerprint, evaluate_all_workspaces_at,
+    evaluate_metric_hysteresis, evaluate_node_offline_hysteresis, evaluate_workspace_alerts_at,
+    spawn_evaluator_worker,
 };
 pub use incidents::{IncidentDto, IncidentStatus};
 pub use notifiers::{
@@ -172,11 +172,11 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-/// Spawns the `15s` continuous hysteresis evaluator background task bound to `state.shutdown`.
+/// Spawns the configured continuous hysteresis evaluator background task bound to `state.shutdown`.
 pub fn spawn_evaluator(state: &AppState) -> JoinHandle<()> {
     spawn_evaluator_worker(
         state.clone(),
-        DEFAULT_EVALUATION_INTERVAL,
+        state.config.timings.alert_evaluation_interval,
         state.shutdown.child_token(),
     )
 }

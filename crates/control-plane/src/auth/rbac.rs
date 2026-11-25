@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Executor, Postgres, Row};
 use uuid::Uuid;
 
-use crate::auth::jwt::verify_access_token;
+use crate::auth::jwt::verify_access_token_with_issuer;
 use crate::error::AppError;
 use crate::{AppState, EphemeralTokenKind, EphemeralTokenStore};
 
@@ -86,7 +86,24 @@ pub fn generate_opaque_token(prefix: &str) -> String {
 
 /// Internal per-request marker locking an `api_key` bearer principal to its bound workspace.
 #[derive(Clone, Copy)]
-struct ApiKeyWorkspaceScope(WorkspaceId);
+pub(crate) struct ApiKeyWorkspaceScope(pub(crate) WorkspaceId);
+
+/// Optional extractor returning the API-key workspace binding populated by [`AuthUser`], if any.
+#[derive(Clone, Copy)]
+pub struct OptionalApiKeyWorkspaceScope(pub(crate) Option<WorkspaceId>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalApiKeyWorkspaceScope {
+    type Rejection = core::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ApiKeyWorkspaceScope>()
+                .map(|scope| scope.0),
+        ))
+    }
+}
 
 /// Authenticated principal extracted from a Bearer `15m` access JWT or scoped `api_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,21 +207,36 @@ fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
     Ok(token.trim())
 }
 
-pub(crate) fn parse_workspace_header(headers: &HeaderMap) -> Result<WorkspaceId, AppError> {
+pub(crate) fn parse_optional_workspace_header(
+    headers: &HeaderMap,
+) -> Result<Option<WorkspaceId>, AppError> {
     let Some(raw_hdr) = headers.get(&X_WORKSPACE_ID_HEADER) else {
-        return Ok(WorkspaceId::default_workspace());
+        return Ok(None);
     };
     let raw_str = raw_hdr
         .to_str()
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid X-Workspace-Id header"))?
         .trim();
     if raw_str.is_empty() {
-        return Ok(WorkspaceId::default_workspace());
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "X-Workspace-Id header cannot be empty",
+        ));
     }
-    raw_str.parse::<WorkspaceId>().map_err(|_| {
+    let parsed = raw_str.parse::<WorkspaceId>().map_err(|_| {
         AppError::new(
             ErrorCode::InvalidInput,
             "X-Workspace-Id must be a valid UUID",
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+pub(crate) fn parse_workspace_header(headers: &HeaderMap) -> Result<WorkspaceId, AppError> {
+    parse_optional_workspace_header(headers)?.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "missing required X-Workspace-Id header",
         )
     })
 }
@@ -224,7 +256,11 @@ impl FromRequestParts<AppState> for AuthUser {
         let (auth_user, api_key_workspace) = if !token.starts_with("k8s_")
             && token.matches('.').count() == 2
         {
-            let claims = verify_access_token(state.config.jwt_secret(), token)?;
+            let claims = verify_access_token_with_issuer(
+                state.config.jwt_secret(),
+                &state.config.jwt_and_totp.jwt_issuer,
+                token,
+            )?;
             let is_superadmin = if let Some(sid) = claims.sid {
                 let row = sqlx::query(
                     "SELECT u.is_active, u.is_superadmin, s.revoked_at, s.expires_at \

@@ -74,15 +74,25 @@ pub(crate) fn build_s3_auditor_from_config(
     ) else {
         return Ok(None);
     };
+    let region = state
+        .config
+        .s3_auditor_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "S3_AUDITOR_REGION is required when S3 auditor credentials are configured",
+            )
+        })?
+        .to_owned();
     let cfg = S3AuditorConfig {
         endpoint_url: state.config.s3_auditor_endpoint_url.clone(),
-        region: state
-            .config
-            .s3_auditor_region
-            .clone()
-            .unwrap_or_else(|| "us-east-1".to_owned()),
+        region,
         access_key_id: ak,
         secret_access_key: sk,
+        #[cfg(any(test, feature = "test-support"))]
         allow_insecure_http_for_tests: state.config.allow_insecure_s3_for_tests,
     };
     Ok(Some(S3AuditorClient::new(cfg)?))

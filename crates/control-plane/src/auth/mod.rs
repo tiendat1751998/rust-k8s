@@ -19,11 +19,13 @@ use anyhow::{Context, bail, ensure};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Router};
 use common::{UserId, WorkspaceId};
+use secrecy::ExposeSecret;
 use sqlx::PgPool;
-use zeroize::Zeroizing;
+use uuid::Uuid;
 
 use crate::AppState;
-use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::config::BootstrapConfig;
+use crate::db::{AuditEventInsert, record_audit_event};
 use crate::error::AppError;
 
 pub use jwt::{WsScope, consume_ws_ticket};
@@ -43,18 +45,6 @@ pub struct RateLimitConfig {
     pub mfa_max: u32,
     pub step_up_max: u32,
     pub window: Duration,
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self {
-            login_ip_max: 20,
-            login_email_max: 10,
-            mfa_max: 6,
-            step_up_max: 6,
-            window: Duration::from_secs(60),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,21 +142,7 @@ impl AuthRuntime {
     }
 }
 
-impl Default for AuthRuntime {
-    fn default() -> Self {
-        Self {
-            rate_limiter: AuthRateLimiter::new(RateLimitConfig::default()),
-        }
-    }
-}
-
-/// Builds the canonical `/api/v1/auth` sub-router with default rate-limit settings.
-pub fn router() -> Router<AppState> {
-    router_with_runtime(Arc::new(AuthRuntime::default()))
-}
-
-/// Builds the `/api/v1/auth` sub-router with a caller-supplied [`AuthRuntime`].
-pub fn router_with_runtime(runtime: Arc<AuthRuntime>) -> Router<AppState> {
+pub(crate) fn build_auth_router(runtime: Arc<AuthRuntime>) -> Router<AppState> {
     Router::new()
         .route("/login", post(handlers::login))
         .route("/login/mfa", post(handlers::login_mfa))
@@ -185,33 +161,25 @@ pub fn router_with_runtime(runtime: Arc<AuthRuntime>) -> Router<AppState> {
         .layer(Extension(runtime))
 }
 
-/// Seeds an initial superadmin account strictly from explicit env vars when `users` has 0 rows.
-#[tracing::instrument(skip(pool))]
-pub async fn bootstrap_first_admin_from_env(pool: &PgPool) -> anyhow::Result<()> {
-    let email = std::env::var("BOOTSTRAP_ADMIN_EMAIL")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let password = std::env::var("BOOTSTRAP_ADMIN_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let display_name = std::env::var("BOOTSTRAP_ADMIN_NAME")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Platform Administrator".to_owned());
-
-    bootstrap_first_admin_with(pool, email.as_deref(), password, &display_name).await
+/// Test-only helper allowing custom [`AuthRuntime`] injection into `/api/v1/auth`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn router_with_runtime(runtime: Arc<AuthRuntime>) -> Router<AppState> {
+    build_auth_router(runtime)
 }
 
+/// Seeds an initial superadmin account strictly from [`BootstrapConfig`] when `users` has 0 rows.
+#[tracing::instrument(skip(pool, bootstrap))]
 pub async fn bootstrap_first_admin_with(
     pool: &PgPool,
-    email: Option<&str>,
-    password: Option<String>,
-    display_name: &str,
+    bootstrap: &BootstrapConfig,
 ) -> anyhow::Result<()> {
-    let password = password.map(Zeroizing::new);
-    match (email, password.as_deref()) {
+    match (
+        bootstrap.admin_email.as_deref(),
+        bootstrap
+            .admin_password
+            .as_ref()
+            .map(ExposeSecret::expose_secret),
+    ) {
         (None, None) => Ok(()),
         (Some(_), None) | (None, Some(_)) => {
             bail!(
@@ -238,14 +206,12 @@ pub async fn bootstrap_first_admin_with(
                 return Ok(());
             }
 
-            let pw_hash = password::hash_password(raw_pw.as_str())
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("hashing bootstrap password failed: {}", err.code())
-                })?;
+            let pw_hash = password::hash_password(raw_pw).await.map_err(|err| {
+                anyhow::anyhow!("hashing bootstrap password failed: {}", err.code())
+            })?;
 
-            let default_ws = WorkspaceId::default_workspace();
-            let mut tx = begin_workspace_tx(pool, default_ws)
+            let mut tx = pool
+                .begin()
                 .await
                 .context("starting bootstrap transaction")?;
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -263,6 +229,34 @@ pub async fn bootstrap_first_admin_with(
                 return Ok(());
             }
 
+            let ws_uuid: Uuid =
+                match sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = $1")
+                    .bind(&bootstrap.workspace_slug)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context("looking up bootstrap workspace by slug")?
+                {
+                    Some(existing) => existing,
+                    None => sqlx::query_scalar(
+                        "INSERT INTO workspaces (id, slug, name) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (slug) DO UPDATE SET slug = EXCLUDED.slug \
+                     RETURNING id",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(&bootstrap.workspace_slug)
+                    .bind(&bootstrap.workspace_name)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context("creating bootstrap workspace")?,
+                };
+            let target_ws = WorkspaceId::from_uuid(ws_uuid);
+            sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+                .bind(target_ws.to_string())
+                .execute(&mut *tx)
+                .await
+                .context("setting bootstrap workspace RLS context")?;
+
             let user_id = UserId::new_v4();
             sqlx::query(
                 "INSERT INTO users (id, email, display_name, password_hash, is_superadmin, is_active) \
@@ -270,7 +264,7 @@ pub async fn bootstrap_first_admin_with(
             )
             .bind(user_id.as_uuid())
             .bind(&normalized_email)
-            .bind(display_name.trim())
+            .bind(bootstrap.admin_name.trim())
             .bind(&pw_hash)
             .execute(&mut *tx)
             .await
@@ -280,30 +274,37 @@ pub async fn bootstrap_first_admin_with(
                 "INSERT INTO workspace_members (workspace_id, user_id, role) \
                  VALUES ($1, $2, 'admin') ON CONFLICT DO NOTHING",
             )
-            .bind(default_ws.as_uuid())
+            .bind(target_ws.as_uuid())
             .bind(user_id.as_uuid())
             .execute(&mut *tx)
             .await
-            .context("assigning bootstrap admin to default workspace")?;
+            .context("assigning bootstrap admin to workspace")?;
 
             record_audit_event(
                 &mut tx,
                 AuditEventInsert {
-                    workspace_id: default_ws,
+                    workspace_id: target_ws,
                     actor_user_id: Some(user_id),
                     request_id: None,
                     step_up: false,
                     action: "auth.bootstrap.admin_created",
                     target_type: "user",
                     target_id: &user_id.to_string(),
-                    metadata: serde_json::json!({ "email": normalized_email }),
+                    metadata: serde_json::json!({
+                        "email": normalized_email,
+                        "workspace_slug": bootstrap.workspace_slug,
+                    }),
                     ip_addr: None,
                 },
             )
             .await
             .context("recording bootstrap admin audit event")?;
             tx.commit().await.context("committing bootstrap admin")?;
-            tracing::info!(user_id = %user_id, "bootstrapped initial workspace superadmin");
+            tracing::info!(
+                user_id = %user_id,
+                workspace_id = %target_ws,
+                "bootstrapped initial workspace superadmin"
+            );
             Ok(())
         }
     }

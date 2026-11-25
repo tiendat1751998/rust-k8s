@@ -13,7 +13,7 @@ use chrono::Utc;
 use common::{IncidentId, NodeId, RuleId, UserId, WorkspaceId};
 use control_plane::auth::jwt::sign_access_token;
 use control_plane::automation::{claim_due_playbooks_for_workspace, handle_system_event};
-use control_plane::config::AppConfig;
+use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
@@ -138,7 +138,7 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
     run_with_lifo_cleanup(
         || async {
             setup_ws_and_user(&migrator_pool, ws, &format!("auto-{suffix}"), Some((admin_id, &email))).await?;
-            ensure_upcoming_partitions(&migrator_pool, Utc::now())
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("partitions: {e}"))?;
 
@@ -317,7 +317,7 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             setup_ws_and_user(&migrator_pool, ws, &format!("gov-{suffix}"), Some((admin1_id, &e1))).await?;
             insert_user(&migrator_pool, admin2_id, &e2).await?;
             insert_user(&migrator_pool, op_id, &e3).await?;
-            ensure_upcoming_partitions(&migrator_pool, Utc::now())
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("partitions: {e}"))?;
 

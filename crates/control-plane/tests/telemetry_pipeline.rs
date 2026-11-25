@@ -16,7 +16,7 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike,
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
-use control_plane::config::AppConfig;
+use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
@@ -293,7 +293,7 @@ fn overview_honest_nulls_and_range_routing_unit_invariants() {
 #[tokio::test]
 async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_over_tunnel() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let node_id = NodeId::new_v4();
     let token = generate_agent_token(ws);
     store.insert(InMemoryNodeRecord {
@@ -417,7 +417,9 @@ async fn pg16_unnest_ingest_idempotent_rollup_overview_nulls_and_range_tiers() {
             setup_ws_and_user(&migrator_pool, ws, &format!("tel-{suffix}"), Some((user_id, &email))).await?;
 
             let now = Utc::now();
-            ensure_upcoming_partitions(&migrator_pool, now).await.map_err(|e| format!("partitions: {e}"))?;
+            ensure_upcoming_partitions(&migrator_pool, now, &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("partitions: {e}"))?;
 
             let (n_online, n_offline) = (NodeId::new_v4(), NodeId::new_v4());
             let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
@@ -446,7 +448,9 @@ async fn pg16_unnest_ingest_idempotent_rollup_overview_nulls_and_range_tiers() {
                 rollup_workspace_window(&app_pool, ws, completed_min - ChronoDuration::minutes(5), completed_min + ChronoDuration::minutes(1))
                     .await.map_err(|e| format!("rollup: {e}"))?;
             }
-            rollup_and_maintain_once(&app_pool, Some(&migrator_pool), now).await.map_err(|e| format!("maintain: {e}"))?;
+            rollup_and_maintain_once(&app_pool, Some(&migrator_pool), now, &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("maintain: {e}"))?;
 
             let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
             let r1m = sqlx::query("SELECT cpu_avg_pct, cpu_max_pct, mem_avg_bytes, sample_count FROM node_metrics_1m WHERE workspace_id = $1 AND node_id = $2 AND bucket_at = $3")

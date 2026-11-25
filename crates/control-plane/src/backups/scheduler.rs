@@ -22,7 +22,6 @@ use crate::backups::{
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 
-pub const DEFAULT_SCHEDULER_INTERVAL: Duration = Duration::from_secs(30);
 pub const CLAIM_LEASE_SECS: i64 = 300;
 const POLICY_SELECT_COLUMNS: &str = "id, workspace_id, node_id, name, driver, target_path_or_db, \
     secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, \

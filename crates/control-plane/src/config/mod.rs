@@ -1,0 +1,296 @@
+//! Fail-fast environment configuration centralizing all `std::env` reads and secret redaction.
+
+mod parsers;
+pub mod sections;
+
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use anyhow::{Context, bail, ensure};
+use axum::http::HeaderValue;
+use secrecy::{ExposeSecret, SecretString};
+use url::Url;
+use zeroize::Zeroize;
+
+pub use sections::{
+    BootstrapConfig, DatabasePoolConfig, IpCidr, JwtAndTotpConfig, MasterEncryptionKey,
+    RetentionConfig, SloConfig, TimingsConfig, TransportSecurityConfig,
+};
+
+use crate::auth::RateLimitConfig;
+use crate::inventory::HeartbeatTiming;
+
+pub const DEFAULT_LOG_FILTER: &str = "info,control_plane=info";
+pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+const MIN_JWT_SECRET_BYTES: usize = 32;
+const MASTER_KEY_BYTES: usize = 32;
+
+/// Validated runtime configuration for `crates/control-plane`.
+#[derive(Clone)]
+pub struct AppConfig {
+    pub log_filter: String,
+    pub database_url: SecretString,
+    pub migrator_database_url: Option<SecretString>,
+    pub control_plane_addr: SocketAddr,
+    pub jwt_secret: SecretString,
+    pub master_encryption_key: MasterEncryptionKey,
+    pub db_pool: DatabasePoolConfig,
+    pub security: TransportSecurityConfig,
+    pub public_control_plane_url: Option<String>,
+    pub telegram_api_base_url: String,
+    pub jwt_and_totp: JwtAndTotpConfig,
+    pub auth_rate_limit: RateLimitConfig,
+    pub bootstrap: BootstrapConfig,
+    pub retention: RetentionConfig,
+    pub slo: SloConfig,
+    pub timings: TimingsConfig,
+    pub allow_private_webhook_cidrs: Vec<IpCidr>,
+    pub s3_auditor_access_key_id: Option<SecretString>,
+    pub s3_auditor_secret_access_key: Option<SecretString>,
+    pub s3_auditor_endpoint_url: Option<String>,
+    pub s3_auditor_region: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_insecure_s3_for_tests: bool,
+}
+
+impl AppConfig {
+    /// Loads and validates configuration from the process environment.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(std::env::vars())
+    }
+
+    /// Loads and validates configuration from an arbitrary `(key, value)` iterator.
+    pub fn from_vars<I, K, V>(vars: I) -> anyhow::Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut map: HashMap<String, String> = vars
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let result = parsers::parse_all(&mut map);
+        for mut leftover in map.into_values() {
+            leftover.zeroize();
+        }
+        result
+    }
+
+    pub fn database_url(&self) -> &str {
+        self.database_url.expose_secret()
+    }
+
+    pub fn migrator_database_url(&self) -> Option<&str> {
+        self.migrator_database_url
+            .as_ref()
+            .map(ExposeSecret::expose_secret)
+    }
+
+    pub fn jwt_secret(&self) -> &str {
+        self.jwt_secret.expose_secret()
+    }
+
+    pub const fn master_encryption_key(&self) -> &[u8; MASTER_KEY_BYTES] {
+        self.master_encryption_key.as_bytes()
+    }
+
+    pub fn cors_origins(&self) -> &[HeaderValue] {
+        &self.security.cors_origins
+    }
+
+    pub const fn heartbeat_timing(&self) -> HeartbeatTiming {
+        HeartbeatTiming {
+            ping_interval: self.timings.heartbeat_ping_interval,
+            degraded_after: self.timings.heartbeat_degraded_after,
+            offline_after: self.timings.heartbeat_offline_after,
+        }
+    }
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("log_filter", &self.log_filter)
+            .field("database_url", &"[REDACTED]")
+            .field(
+                "migrator_database_url",
+                &self.migrator_database_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("control_plane_addr", &self.control_plane_addr)
+            .field("jwt_secret", &"[REDACTED]")
+            .field("master_encryption_key", &self.master_encryption_key)
+            .field("db_pool", &self.db_pool)
+            .field("security", &self.security)
+            .field("public_control_plane_url", &self.public_control_plane_url)
+            .field("telegram_api_base_url", &self.telegram_api_base_url)
+            .field("jwt_and_totp", &self.jwt_and_totp)
+            .field("auth_rate_limit", &self.auth_rate_limit)
+            .field("bootstrap", &self.bootstrap)
+            .field("retention", &self.retention)
+            .field("slo", &self.slo)
+            .field("timings", &self.timings)
+            .field(
+                "allow_private_webhook_cidrs",
+                &self.allow_private_webhook_cidrs,
+            )
+            .field(
+                "s3_auditor_access_key_id",
+                &self.s3_auditor_access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "s3_auditor_secret_access_key",
+                &self
+                    .s3_auditor_secret_access_key
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("s3_auditor_endpoint_url", &self.s3_auditor_endpoint_url)
+            .field("s3_auditor_region", &self.s3_auditor_region)
+            .finish()
+    }
+}
+
+pub(super) fn parse_pg_url(raw: Option<String>, key: &str) -> anyhow::Result<SecretString> {
+    let mut val = raw.with_context(|| format!("{key} is required"))?;
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || (!trimmed.starts_with("postgres://") && !trimmed.starts_with("postgresql://"))
+    {
+        val.zeroize();
+        bail!("{key} must be a non-empty postgres:// or postgresql:// URI");
+    }
+    parsers::trim_to_secret(val).with_context(|| format!("{key} must be non-empty"))
+}
+
+pub(super) fn parse_optional_pg_url(raw: Option<String>) -> anyhow::Result<Option<SecretString>> {
+    let Some(mut val) = raw else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        val.zeroize();
+        return Ok(None);
+    }
+    parse_pg_url(Some(val), "MIGRATOR_DATABASE_URL").map(Some)
+}
+
+pub(super) fn parse_bind_addr(raw: Option<String>) -> anyhow::Result<SocketAddr> {
+    match parsers::parse_optional_trimmed(raw) {
+        Some(val) => val
+            .parse::<SocketAddr>()
+            .context("CONTROL_PLANE_ADDR must be host:port"),
+        None => Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080)),
+    }
+}
+
+pub(super) fn parse_jwt_secret(raw: Option<String>) -> anyhow::Result<SecretString> {
+    let mut val = raw.context("JWT_SECRET is required")?;
+    if val.trim().len() < MIN_JWT_SECRET_BYTES {
+        val.zeroize();
+        bail!("JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} bytes");
+    }
+    parsers::trim_to_secret(val).context("JWT_SECRET is required")
+}
+
+pub(super) fn parse_master_key(raw: Option<String>) -> anyhow::Result<MasterEncryptionKey> {
+    let mut val = raw.context("MASTER_ENCRYPTION_KEY is required")?;
+    let res = MasterEncryptionKey::parse_hex(&val);
+    val.zeroize();
+    res
+}
+
+pub(super) fn parse_cors_origins(raw: Option<String>) -> anyhow::Result<Vec<HeaderValue>> {
+    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+        return Ok(Vec::new());
+    };
+    trimmed
+        .split(',')
+        .map(|seg| {
+            let o = seg.trim();
+            ensure!(
+                !o.is_empty(),
+                "APP_CORS_ORIGINS must not contain empty origin entries"
+            );
+            ensure!(o != "*", "APP_CORS_ORIGINS cannot contain wildcard '*'");
+            ensure!(
+                o.starts_with("http://") || o.starts_with("https://"),
+                "APP_CORS_ORIGINS '{o}' invalid scheme"
+            );
+            HeaderValue::from_str(o)
+                .with_context(|| format!("invalid APP_CORS_ORIGINS entry '{o}'"))
+        })
+        .collect()
+}
+
+pub(super) fn parse_public_control_plane_url(
+    raw: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+        return Ok(None);
+    };
+    let parsed = Url::parse(&trimmed).context("PUBLIC_CONTROL_PLANE_URL must be a valid URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") && parsed.has_host(),
+        "PUBLIC_CONTROL_PLANE_URL must use http(s):// or ws(s):// with a valid host"
+    );
+    Ok(Some(trimmed.trim_end_matches('/').to_owned()))
+}
+
+pub(super) fn parse_telegram_api_base_url(raw: Option<String>) -> anyhow::Result<String> {
+    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+        return Ok(DEFAULT_TELEGRAM_API_BASE_URL.to_owned());
+    };
+    let parsed = Url::parse(&trimmed).context("TELEGRAM_API_BASE_URL must be a valid URL")?;
+    #[cfg(feature = "test-support")]
+    let scheme_ok = matches!(parsed.scheme(), "https" | "http");
+    #[cfg(not(feature = "test-support"))]
+    let scheme_ok = parsed.scheme() == "https";
+    ensure!(
+        scheme_ok && parsed.has_host(),
+        "TELEGRAM_API_BASE_URL must use https:// with a valid host"
+    );
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub(super) fn parse_private_webhook_cidrs(raw: Option<String>) -> anyhow::Result<Vec<IpCidr>> {
+    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+        return Ok(Vec::new());
+    };
+    trimmed.split(',').map(IpCidr::parse).collect()
+}
+
+pub(super) type S3AuditorFields = (
+    Option<SecretString>,
+    Option<SecretString>,
+    Option<String>,
+    Option<String>,
+);
+
+pub(super) fn parse_s3_auditor(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<S3AuditorFields> {
+    let id = map
+        .remove("S3_AUDITOR_ACCESS_KEY_ID")
+        .and_then(parsers::trim_to_secret);
+    let secret = map
+        .remove("S3_AUDITOR_SECRET_ACCESS_KEY")
+        .and_then(parsers::trim_to_secret);
+    let endpoint = parsers::parse_optional_trimmed(map.remove("S3_AUDITOR_ENDPOINT_URL"));
+    let region = parsers::parse_optional_trimmed(map.remove("S3_AUDITOR_REGION"));
+    match (id, secret) {
+        (None, None) => Ok((None, None, endpoint, region)),
+        (Some(k), Some(s)) => {
+            let reg = region.context(
+                "S3_AUDITOR_REGION is required when S3_AUDITOR_ACCESS_KEY_ID and S3_AUDITOR_SECRET_ACCESS_KEY are set",
+            )?;
+            Ok((Some(k), Some(s), endpoint, Some(reg)))
+        }
+        _ => bail!(
+            "S3_AUDITOR_ACCESS_KEY_ID and S3_AUDITOR_SECRET_ACCESS_KEY must both be set or both omitted"
+        ),
+    }
+}

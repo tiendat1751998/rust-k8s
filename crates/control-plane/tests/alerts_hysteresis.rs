@@ -61,7 +61,7 @@ fn lazy_authed_alerts_router(role: WorkspaceRole) -> Router {
     );
     let rest = control_plane::alerts::router()
         .layer(Extension(WorkspaceContext {
-            workspace_id: WorkspaceId::default_workspace(),
+            workspace_id: WorkspaceId::new_v4(),
             role,
         }))
         .layer(Extension(AuthUser {
@@ -402,4 +402,48 @@ fn empty_slo_returns_null_actual_and_merges_overlapping_critical_incidents() {
     );
     assert!((half.actual_pct.unwrap() - 99.95).abs() < 1e-6);
     assert!((half.error_budget_remaining_pct.unwrap() - 50.0).abs() < 1e-3);
+}
+
+#[tokio::test]
+async fn tenant_endpoints_reject_missing_and_blank_workspace_header_with_400() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+        .unwrap();
+    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    let state = AppState::new(
+        pool,
+        test_config(),
+        readiness,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    );
+    let rest = control_plane::alerts::router().layer(Extension(AuthUser {
+        user_id: UserId::new_v4(),
+        is_superadmin: false,
+        session_id: None,
+    }));
+    let app = build_router_with(state, rest, Router::new());
+
+    for bad_ws in [None, Some(""), Some("   ")] {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/alerts/slos");
+        if let Some(hdr) = bad_ws {
+            req = req.header("x-workspace-id", hdr);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (st, body["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("INVALID_INPUT")),
+            "bad_ws={bad_ws:?}"
+        );
+    }
 }

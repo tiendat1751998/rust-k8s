@@ -19,28 +19,20 @@ pub(crate) fn build_object_url(
     bucket: &str,
     key: &str,
 ) -> Result<Url, AppError> {
-    let mut url = match base_url {
-        Some(base) => base.clone(),
-        None => {
-            Url::parse(&format!("https://{bucket}.s3.{region}.amazonaws.com/")).map_err(|err| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    format!("invalid S3 host URL: {err}"),
-                )
-            })?
-        }
-    };
-    let mut path = url.path().trim_end_matches('/').to_owned();
-    if base_url.is_some() {
-        path.push('/');
-        path.push_str(bucket);
-    }
-    for seg in key.split('/').filter(|s| !s.is_empty()) {
-        path.push('/');
-        path.push_str(&aws_pct_encode(seg));
-    }
-    url.set_path(&path);
-    Ok(url)
+    let encoded_key: String = key
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(aws_pct_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    let endpoint_str = base_url.map(|u| u.as_str().trim_end_matches('/'));
+    let raw = common::build_s3_object_url(endpoint_str, region, bucket, &encoded_key);
+    Url::parse(&raw).map_err(|err| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid S3 host URL: {err}"),
+        )
+    })
 }
 
 pub(crate) fn build_sigv4_auth_header(

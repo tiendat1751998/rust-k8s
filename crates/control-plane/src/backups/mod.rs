@@ -232,7 +232,7 @@ pub fn long_ops_router() -> Router<AppState> {
 pub fn spawn_workers(state: &AppState) -> Vec<JoinHandle<()>> {
     vec![scheduler::spawn_scheduler_worker(
         state.clone(),
-        scheduler::DEFAULT_SCHEDULER_INTERVAL,
+        state.config.timings.backup_scheduler_interval,
         state.shutdown.child_token(),
     )]
 }

@@ -9,10 +9,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::config::RetentionConfig;
 use crate::db::{begin_workspace_tx, ensure_upcoming_partitions, prune_expired_partitions};
 
-pub const DEFAULT_ROLLUP_INTERVAL: Duration = Duration::from_secs(60);
-pub const PARTITION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const ROLLUP_INITIAL_LOOKBACK_MINUTES: i64 = 120;
 const ROLLUP_STEADY_LOOKBACK_MINUTES: i64 = 5;
 const ROLLUP_CYCLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -118,11 +117,15 @@ pub async fn rollup_workspace_window(
     Ok(res.rows_affected())
 }
 
-async fn maintain_partitions_isolated(migrator_pool: &PgPool, now: DateTime<Utc>) {
-    if let Err(err) = ensure_upcoming_partitions(migrator_pool, now).await {
+async fn maintain_partitions_isolated(
+    migrator_pool: &PgPool,
+    now: DateTime<Utc>,
+    retention: &RetentionConfig,
+) {
+    if let Err(err) = ensure_upcoming_partitions(migrator_pool, now, retention).await {
         tracing::warn!(error = %err, "failed ensuring upcoming PostgreSQL partitions");
     }
-    match prune_expired_partitions(migrator_pool, now).await {
+    match prune_expired_partitions(migrator_pool, now, retention).await {
         Ok(dropped) if dropped > 0 => {
             tracing::info!(dropped, "pruned expired PostgreSQL partitions");
         }
@@ -134,16 +137,17 @@ async fn maintain_partitions_isolated(migrator_pool: &PgPool, now: DateTime<Utc>
 }
 
 /// Runs partition maintenance (when enabled, strictly BEFORE and isolated from rollup) plus workspace rollups.
-#[tracing::instrument(skip(app_pool, migrator_pool), fields(now = %now, lookback_minutes, run_partition_maintenance))]
+#[tracing::instrument(skip(app_pool, migrator_pool, retention), fields(now = %now, lookback_minutes, run_partition_maintenance))]
 pub async fn rollup_cycle_once(
     app_pool: &PgPool,
     migrator_pool: Option<&PgPool>,
     now: DateTime<Utc>,
     lookback_minutes: i64,
     run_partition_maintenance: bool,
+    retention: &RetentionConfig,
 ) -> Result<u64, sqlx::Error> {
     if run_partition_maintenance && let Some(mig_pool) = migrator_pool {
-        maintain_partitions_isolated(mig_pool, now).await;
+        maintain_partitions_isolated(mig_pool, now, retention).await;
     }
 
     let end = truncate_to_minute(now);
@@ -172,11 +176,12 @@ pub async fn rollup_cycle_once(
 }
 
 /// Runs one complete startup-lookback rollup pass plus partition pre-create / `DROP TABLE` pruning.
-#[tracing::instrument(skip(app_pool, migrator_pool), fields(now = %now))]
+#[tracing::instrument(skip(app_pool, migrator_pool, retention), fields(now = %now))]
 pub async fn rollup_and_maintain_once(
     app_pool: &PgPool,
     migrator_pool: Option<&PgPool>,
     now: DateTime<Utc>,
+    retention: &RetentionConfig,
 ) -> Result<u64, sqlx::Error> {
     rollup_cycle_once(
         app_pool,
@@ -184,15 +189,18 @@ pub async fn rollup_and_maintain_once(
         now,
         ROLLUP_INITIAL_LOOKBACK_MINUTES,
         true,
+        retention,
     )
     .await
 }
 
-/// Spawns the `60s` rollup & hourly partition retention background worker bound to `CancellationToken`.
+/// Spawns the rollup & partition retention background worker bound to `CancellationToken`.
 pub fn spawn_rollup_worker(
     app_pool: PgPool,
     migrator_pool: Option<PgPool>,
     interval_duration: Duration,
+    partition_maintenance_interval: Duration,
+    retention: RetentionConfig,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -214,7 +222,7 @@ pub fn spawn_rollup_worker(
                         && should_run_partition_maintenance(
                             last_partition_maint,
                             cycle_started,
-                            PARTITION_MAINTENANCE_INTERVAL,
+                            partition_maintenance_interval,
                         );
                     if run_maint {
                         last_partition_maint = Some(cycle_started);
@@ -226,6 +234,7 @@ pub fn spawn_rollup_worker(
                         Utc::now(),
                         lookback,
                         run_maint,
+                        &retention,
                     );
                     tokio::select! {
                         biased;
@@ -264,25 +273,22 @@ mod tests {
         assert_eq!(lookback_minutes_for_cycle(false), 5);
 
         let t0 = tokio::time::Instant::now();
-        assert!(should_run_partition_maintenance(
-            None,
-            t0,
-            PARTITION_MAINTENANCE_INTERVAL
-        ));
+        let maint = Duration::from_secs(3600);
+        assert!(should_run_partition_maintenance(None, t0, maint));
         assert!(!should_run_partition_maintenance(
             Some(t0),
             t0 + Duration::from_secs(60),
-            PARTITION_MAINTENANCE_INTERVAL
+            maint
         ));
         assert!(!should_run_partition_maintenance(
             Some(t0),
             t0 + Duration::from_secs(3599),
-            PARTITION_MAINTENANCE_INTERVAL
+            maint
         ));
         assert!(should_run_partition_maintenance(
             Some(t0),
             t0 + Duration::from_secs(3600),
-            PARTITION_MAINTENANCE_INTERVAL
+            maint
         ));
     }
 }

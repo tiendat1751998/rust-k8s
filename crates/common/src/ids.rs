@@ -8,9 +8,6 @@ use uuid::Uuid;
 
 use crate::error::DomainError;
 
-/// Canonical seeded default workspace UUID (`00000000-0000-0000-0000-000000000001`).
-pub const DEFAULT_WORKSPACE_ID: Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000001");
-
 fn parse_uuid(kind: &str, raw: &str) -> Result<Uuid, DomainError> {
     Uuid::parse_str(raw.trim())
         .map_err(|err| DomainError::InvalidInput(format!("invalid {kind} uuid: {err}")))
@@ -25,22 +22,12 @@ impl WorkspaceId {
         Self(id)
     }
 
-    pub const fn default_workspace() -> Self {
-        Self(DEFAULT_WORKSPACE_ID)
-    }
-
     pub fn new_v4() -> Self {
         Self(Uuid::new_v4())
     }
 
     pub const fn as_uuid(&self) -> Uuid {
         self.0
-    }
-}
-
-impl Default for WorkspaceId {
-    fn default() -> Self {
-        Self::default_workspace()
     }
 }
 
@@ -428,10 +415,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_workspace_matches_seeded_uuid() {
-        let ws = WorkspaceId::default_workspace();
-        assert_eq!(ws.to_string(), "00000000-0000-0000-0000-000000000001");
-        assert_eq!(ws.as_uuid(), DEFAULT_WORKSPACE_ID);
+    fn workspace_id_roundtrips_explicit_uuid() {
+        let raw_uuid = uuid::uuid!("01935a7b-4f10-7000-8000-000000000001");
+        let ws = WorkspaceId::from_uuid(raw_uuid);
+        assert_eq!(ws.to_string(), "01935a7b-4f10-7000-8000-000000000001");
+        assert_eq!(ws.as_uuid(), raw_uuid);
+        assert_ne!(WorkspaceId::new_v4(), ws);
     }
 
     #[test]

@@ -7,34 +7,44 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
-use secrecy::{ExposeSecret, SecretString};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use zeroize::Zeroize;
 
 use control_plane::backups::spawn_workers as spawn_backup_workers;
+use control_plane::config::{DatabasePoolConfig, RetentionConfig};
 use control_plane::db::{
-    POOL_ACQUIRE_TIMEOUT, build_pg_pool, ensure_upcoming_partitions, run_migrations,
+    connect_migrator_pool, connect_pool, ensure_upcoming_partitions, run_migrations_with_config,
 };
-use control_plane::http::probes::spawn_readiness_probe;
+use control_plane::http::probes::spawn_readiness_probe_with_interval;
 use control_plane::telemetry::spawn_workers as spawn_telemetry_workers;
 use control_plane::{AppConfig, AppState, ReadinessSnapshot, build_router, service_info};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,control_plane=info"));
+    let config = Arc::new(AppConfig::from_env().context("loading control-plane configuration")?);
+    let filter = EnvFilter::try_new(&config.log_filter)
+        .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let config = Arc::new(AppConfig::from_env().context("loading control-plane configuration")?);
-    let migrator_pool = run_optional_migrator_boot().await?;
-    let pool = build_pg_pool(config.database_url())
+    if !config.security.cookie_secure {
+        tracing::warn!("APP_COOKIE_SECURE is false; refresh cookies will NOT carry Secure flag");
+    }
+    if !config.security.hsts_enabled {
+        tracing::warn!("APP_HSTS_ENABLED is false; Strict-Transport-Security header is disabled");
+    }
+
+    let migrator_pool = run_migrator_boot_with_url(
+        config.migrator_database_url(),
+        &config.db_pool,
+        &config.retention,
+    )
+    .await?;
+    let pool = connect_pool(config.database_url(), &config.db_pool)
         .await
         .context("connecting PostgreSQL 16 runtime pool")?;
-    control_plane::auth::bootstrap_first_admin_from_env(&pool)
+    control_plane::auth::bootstrap_first_admin_with(&pool, &config.bootstrap)
         .await
         .context("bootstrapping optional initial admin account")?;
 
@@ -42,11 +52,12 @@ async fn main() -> anyhow::Result<()> {
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
     let tunnel_liveness = Arc::new(AtomicBool::new(true));
 
-    let probe_handle = spawn_readiness_probe(
+    let probe_handle = spawn_readiness_probe_with_interval(
         pool.clone(),
         tunnel_liveness.clone(),
         readiness_tx,
         shutdown.child_token(),
+        config.timings.readiness_probe_interval,
     );
 
     let state = AppState::new(
@@ -152,43 +163,22 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
     }
 }
 
-async fn run_optional_migrator_boot() -> anyhow::Result<Option<sqlx::PgPool>> {
-    let mut raw = match std::env::var("MIGRATOR_DATABASE_URL") {
-        Ok(val) => val,
-        Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("MIGRATOR_DATABASE_URL must be valid UTF-8");
-        }
-    };
-    let res = run_migrator_boot_with_url(Some(&raw)).await;
-    raw.zeroize();
-    res
-}
-
-async fn run_migrator_boot_with_url(raw_url: Option<&str>) -> anyhow::Result<Option<sqlx::PgPool>> {
+async fn run_migrator_boot_with_url(
+    raw_url: Option<&str>,
+    db_pool: &DatabasePoolConfig,
+    retention: &RetentionConfig,
+) -> anyhow::Result<Option<sqlx::PgPool>> {
     let Some(trimmed) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let migrator_url = SecretString::from(trimmed.to_owned());
 
     tracing::info!(
         "MIGRATOR_DATABASE_URL configured; applying schema migrations and upcoming partitions"
     );
-    run_migrations(migrator_url.expose_secret()).await?;
+    run_migrations_with_config(trimmed, db_pool).await?;
+    let migrator_pool = connect_migrator_pool(trimmed, db_pool).await?;
 
-    let options = migrator_url
-        .expose_secret()
-        .parse::<PgConnectOptions>()
-        .map_err(|_| anyhow::anyhow!("invalid MIGRATOR_DATABASE_URL"))?;
-    let migrator_pool = PgPoolOptions::new()
-        .min_connections(1)
-        .max_connections(2)
-        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-        .connect_with(options)
-        .await
-        .map_err(|err| anyhow::anyhow!("connecting PostgreSQL migrator pool: {err}"))?;
-
-    if let Err(err) = ensure_upcoming_partitions(&migrator_pool, chrono::Utc::now())
+    if let Err(err) = ensure_upcoming_partitions(&migrator_pool, chrono::Utc::now(), retention)
         .await
         .context("pre-creating upcoming PostgreSQL partitions")
     {
@@ -202,12 +192,41 @@ async fn run_migrator_boot_with_url(raw_url: Option<&str>) -> anyhow::Result<Opt
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn test_db_cfg() -> DatabasePoolConfig {
+        DatabasePoolConfig {
+            min_connections: 1,
+            max_connections: 5,
+            acquire_timeout: Duration::from_secs(3),
+            idle_timeout: Duration::from_secs(600),
+            max_lifetime: Duration::from_secs(1800),
+            migrator_max_connections: 2,
+        }
+    }
+
+    fn test_retention() -> RetentionConfig {
+        RetentionConfig {
+            raw_metrics_days: 7,
+            metrics_1m_days: 90,
+            audit_events_days: 365,
+            raw_upcoming_days: 3,
+            monthly_upcoming_months: 2,
+        }
+    }
 
     #[tokio::test]
     async fn migrator_boot_skips_when_unset_or_blank_and_redacts_invalid_dsn() {
-        assert!(run_migrator_boot_with_url(None).await.unwrap().is_none());
+        let db = test_db_cfg();
+        let ret = test_retention();
         assert!(
-            run_migrator_boot_with_url(Some("   \t"))
+            run_migrator_boot_with_url(None, &db, &ret)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            run_migrator_boot_with_url(Some("   \t"), &db, &ret)
                 .await
                 .unwrap()
                 .is_none()
@@ -215,7 +234,7 @@ mod tests {
 
         let secret = "MigratorBootSecret_8821";
         let malformed = format!("://k8sagents_migrator:{secret}@127.0.0.1/k8sagents");
-        let err = run_migrator_boot_with_url(Some(&malformed))
+        let err = run_migrator_boot_with_url(Some(&malformed), &db, &ret)
             .await
             .unwrap_err();
         assert!(!err.to_string().contains(secret));

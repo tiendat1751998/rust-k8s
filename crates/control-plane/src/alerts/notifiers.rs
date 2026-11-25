@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 
 use crate::AlertSeverity;
-use crate::config::{AppConfig, IpCidr};
+use crate::config::{AppConfig, DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
 
 pub use super::ssrf::{
     DEFAULT_NOTIFIER_TIMEOUT, MAX_NOTIFIER_RESPONSE_BYTES, NotifierConfig, NotifierError,
@@ -95,26 +95,37 @@ pub struct NotifierClient {
 impl NotifierClient {
     pub fn new(allow_private_cidrs: Vec<IpCidr>) -> Self {
         Self {
-            config: NotifierConfig::production(allow_private_cidrs),
+            config: NotifierConfig::production(
+                allow_private_cidrs,
+                DEFAULT_TELEGRAM_API_BASE_URL.to_owned(),
+            ),
         }
     }
 
     pub fn from_config(config: &AppConfig) -> Self {
-        Self::new(config.allow_private_webhook_cidrs.clone())
+        Self {
+            config: NotifierConfig::production(
+                config.allow_private_webhook_cidrs.clone(),
+                config.telegram_api_base_url.clone(),
+            ),
+        }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test() -> Self {
         Self {
             config: NotifierConfig::for_test(Vec::new()),
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test_with_private_cidrs(allow_private_cidrs: Vec<IpCidr>) -> Self {
         Self {
             config: NotifierConfig::for_test(allow_private_cidrs),
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_telegram_api_base(mut self, base: impl Into<String>) -> Self {
         self.config.telegram_api_base = base.into();
         self

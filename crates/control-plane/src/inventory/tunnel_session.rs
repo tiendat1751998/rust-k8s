@@ -19,10 +19,14 @@ use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::inventory::NodeStatus;
-use crate::inventory::node_state::{
-    InMemoryNodeStore, StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness,
-};
+#[cfg(any(test, feature = "test-support"))]
+use crate::inventory::node_state::InMemoryNodeStore;
+use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
+use crate::inventory::tokens::AuthenticatedNode;
+#[cfg(any(test, feature = "test-support"))]
 use crate::inventory::tokens::authenticate_agent_token;
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::inventory::tokens::authenticate_agent_token_pg;
 use crate::inventory::tunnel_stream::{ActiveSession, ReservedSession};
 use crate::{AppState, SystemEvent, db::begin_workspace_tx};
 
@@ -53,6 +57,61 @@ fn extract_agent_bearer(headers: &HeaderMap) -> Result<&str, AppError> {
     Ok(token.trim())
 }
 
+async fn authenticate_tunnel_node(
+    state: &AppState,
+    token: &str,
+) -> Result<AuthenticatedNode, AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    return authenticate_agent_token(&state.pool, state.tunnel_hub.in_memory_store(), token).await;
+    #[cfg(not(any(test, feature = "test-support")))]
+    return authenticate_agent_token_pg(&state.pool, token).await;
+}
+
+async fn persist_online(
+    state: &AppState,
+    ws: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<(), AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    return mark_node_online(
+        &state.pool,
+        state.tunnel_hub.in_memory_store(),
+        ws,
+        node_id,
+        hb,
+    )
+    .await;
+    #[cfg(not(any(test, feature = "test-support")))]
+    return mark_node_online_pg(&state.pool, ws, node_id, hb).await;
+}
+
+async fn persist_degraded(
+    state: &AppState,
+    ws: WorkspaceId,
+    node_id: NodeId,
+) -> Result<(), AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(store) = state.tunnel_hub.in_memory_store() {
+        store.mark_degraded(node_id);
+        return Ok(());
+    }
+    mark_node_status_pg(&state.pool, ws, node_id, "degraded").await
+}
+
+async fn persist_offline(
+    state: &AppState,
+    ws: WorkspaceId,
+    node_id: NodeId,
+) -> Result<(), AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(store) = state.tunnel_hub.in_memory_store() {
+        store.mark_offline(node_id);
+        return Ok(());
+    }
+    mark_node_status_pg(&state.pool, ws, node_id, "offline").await
+}
+
 /// `GET /api/v1/agents/tunnel` — Constant-time node auth, `409 TUNNEL_ALREADY_ACTIVE` guard, and WS multiplexer.
 #[tracing::instrument(skip(state, headers, ws))]
 pub async fn agent_tunnel_ws(
@@ -61,8 +120,7 @@ pub async fn agent_tunnel_ws(
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
     let token = extract_agent_bearer(&headers)?;
-    let auth_node =
-        authenticate_agent_token(&state.pool, state.tunnel_hub.in_memory_store(), token).await?;
+    let auth_node = authenticate_tunnel_node(&state, token).await?;
 
     let reserved = state
         .tunnel_hub
@@ -82,9 +140,8 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     } = reserved;
     let node_id = session.node_id;
     let workspace_id = session.workspace_id;
-    let in_memory = state.tunnel_hub.in_memory_store();
 
-    if let Err(err) = mark_node_online(&state.pool, in_memory, workspace_id, node_id, None).await {
+    if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist initial online status");
     }
     emit_system_event(
@@ -172,7 +229,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
                     current_status = NodeStatus::Degraded;
                     tracing::warn!(node_id = %node_id, silence_ms = silence.as_millis(), "agent heartbeat delayed (>30s -> degraded)");
                     session.update_telemetry(|t| t.status = NodeStatus::Degraded);
-                    if let Err(err) = mark_node_degraded(&state.pool, in_memory, workspace_id, node_id).await {
+                    if let Err(err) = persist_degraded(&state, workspace_id, node_id).await {
                         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist degraded node status");
                     }
                 }
@@ -203,7 +260,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
                                 t.rtt_ms = Some(rtt);
                             }
                         });
-                        if let Err(err) = mark_node_online(&state.pool, in_memory, workspace_id, node_id, None).await {
+                        if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
                             tracing::warn!(node_id = %node_id, error = ?err, "failed to refresh heartbeat on pong");
                         }
                     }
@@ -240,7 +297,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     }
 
     session.fail_all_pending();
-    if let Err(err) = mark_node_offline(&state.pool, in_memory, workspace_id, node_id).await {
+    if let Err(err) = persist_offline(&state, workspace_id, node_id).await {
         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist offline node status");
     }
     emit_system_event(
@@ -266,14 +323,7 @@ async fn handle_agent_binary_frame(
             t.status = NodeStatus::Online;
             t.last_heartbeat_at = Some(now);
         });
-        mark_node_online(
-            &state.pool,
-            state.tunnel_hub.in_memory_store(),
-            session.workspace_id,
-            session.node_id,
-            None,
-        )
-        .await?;
+        persist_online(state, session.workspace_id, session.node_id, None).await?;
     }
     match frame.kind {
         FrameKind::Heartbeat => {
@@ -291,14 +341,7 @@ async fn handle_agent_binary_frame(
                     t.os_arch = Some(info.os_arch.clone());
                 }
             });
-            mark_node_online(
-                &state.pool,
-                state.tunnel_hub.in_memory_store(),
-                session.workspace_id,
-                session.node_id,
-                hb.as_ref(),
-            )
-            .await?;
+            persist_online(state, session.workspace_id, session.node_id, hb.as_ref()).await?;
         }
         FrameKind::RpcResponse => {
             let rpc = frame.decode_rpc_response()?;
@@ -355,7 +398,7 @@ fn emit_system_event(state: &AppState, event: SystemEvent) {
     }
 }
 
-/// Marks a node `'online'` with refreshed `last_heartbeat_at = now()` and `checked_at = now()`.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn mark_node_online(
     pool: &PgPool,
     in_memory: Option<&InMemoryNodeStore>,
@@ -367,7 +410,16 @@ pub async fn mark_node_online(
         store.mark_online(node_id, hb);
         return Ok(());
     }
+    mark_node_online_pg(pool, workspace_id, node_id, hb).await
+}
 
+/// Marks a node `'online'` in PostgreSQL with refreshed timestamps and telemetry metadata.
+pub async fn mark_node_online_pg(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<(), AppError> {
     let host_shell = hb.map(|h| h.host_shell_enabled);
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
@@ -406,50 +458,20 @@ pub async fn mark_node_online(
     Ok(())
 }
 
-/// Transitions a node to `'degraded'` and stamps `checked_at = now()`, preserving `last_heartbeat_at`.
-pub async fn mark_node_degraded(
+async fn mark_node_status_pg(
     pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
     workspace_id: WorkspaceId,
     node_id: NodeId,
+    status: &str,
 ) -> Result<(), AppError> {
-    if let Some(store) = in_memory {
-        store.mark_degraded(node_id);
-        return Ok(());
-    }
-
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
     sqlx::query(
         "UPDATE nodes \
-         SET status = 'degraded', checked_at = now(), updated_at = now() \
+         SET status = $2, checked_at = now(), updated_at = now() \
          WHERE id = $1",
     )
     .bind(node_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Transitions a node to `'offline'` and stamps `checked_at = now()`, preserving `last_heartbeat_at`.
-pub async fn mark_node_offline(
-    pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-) -> Result<(), AppError> {
-    if let Some(store) = in_memory {
-        store.mark_offline(node_id);
-        return Ok(());
-    }
-
-    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
-        "UPDATE nodes \
-         SET status = 'offline', checked_at = now(), updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(node_id.as_uuid())
+    .bind(status)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

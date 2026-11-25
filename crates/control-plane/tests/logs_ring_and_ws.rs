@@ -238,7 +238,7 @@ fn reverse_8kb_memchr_scan_kway_merge_limit_100_and_split_secret_redaction() {
 #[tokio::test]
 async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_batches() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let (ws_a, ws_b) = (WorkspaceId::default_workspace(), WorkspaceId::new_v4());
+    let (ws_a, ws_b) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let (node_id, agent_token) = seed_node(&store, ws_a, "edge-ws-logs");
     let (state, hub) = make_state(store);
     let addr = spawn_server(build_router(state.clone()), state.shutdown.child_token()).await;
@@ -366,18 +366,28 @@ async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_bat
     )
     .await;
     assert_ws_rejected(
-        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={exec_t}"),
+        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}"),
+        400,
+    )
+    .await;
+    assert_ws_rejected(
+        format!(
+            "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={exec_t}&workspace_id={ws_a}"
+        ),
         403,
     )
     .await;
     assert_ws_rejected(
-        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={ws_b_t}"),
+        format!(
+            "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={ws_b_t}&workspace_id={ws_a}"
+        ),
         403,
     )
     .await;
 
-    let ws_url =
-        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}&tail_lines=0");
+    let ws_url = format!(
+        "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}&workspace_id={ws_a}&tail_lines=0"
+    );
     let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
     assert_ws_rejected(ws_url, 401).await;
 

@@ -120,9 +120,14 @@ pub fn layered_k8s_app(
         workspace_id: ws,
         role,
     };
+    let auth_router = control_plane::auth::router_with_runtime(Arc::new(
+        control_plane::auth::AuthRuntime::with_rate_limiter(
+            control_plane::auth::AuthRateLimiter::new(state.config.auth_rate_limit),
+        ),
+    ));
     let mut rest = inventory_rest_router()
         .merge(workloads_rest_router())
-        .nest("/api/v1/auth", control_plane::auth::router())
+        .nest("/api/v1/auth", auth_router)
         .layer(Extension(wctx))
         .layer(Extension(auth.clone()));
     let mut streams = custom_streams

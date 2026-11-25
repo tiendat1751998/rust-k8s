@@ -256,7 +256,7 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
     let (s3_addr, s3_store, s3_cancel) = spawn_mock_s3().await;
     let endpoint = format!("http://{s3_addr}");
     let (_priv_hex, pub_hex, pub_bytes, priv_bytes) = gen_x25519_pair_hex();
-    let ws_id = WorkspaceId::default_workspace();
+    let ws_id = WorkspaceId::from_uuid(Uuid::from_u128(1));
     let policy_id = PolicyId::new_v4();
     let run_id = BackupRunId::new_v4();
 

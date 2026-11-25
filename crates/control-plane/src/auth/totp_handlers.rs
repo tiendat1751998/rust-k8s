@@ -21,11 +21,11 @@ use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password};
 use crate::auth::profile::{ClientIp, resolve_user_workspace};
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, X_STEP_UP_TOKEN_HEADER,
-    generate_opaque_token,
+    generate_opaque_token, parse_optional_workspace_header,
 };
 use crate::auth::totp::{
     consume_totp_step_atomic, decrypt_totp_secret, generate_recovery_codes,
-    generate_totp_enrollment, verify_totp_code_with_step,
+    generate_totp_enrollment_with_issuer, verify_totp_code_with_step,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -77,8 +77,12 @@ pub async fn totp_enroll(
         ));
     }
 
-    let enrolled =
-        generate_totp_enrollment(state.config.master_encryption_key(), auth.user_id, &email)?;
+    let enrolled = generate_totp_enrollment_with_issuer(
+        state.config.master_encryption_key(),
+        &state.config.jwt_and_totp.totp_issuer,
+        auth.user_id,
+        &email,
+    )?;
     let (plain_recovery, hashed_recovery) = generate_recovery_codes()?;
 
     sqlx::query(
@@ -129,8 +133,9 @@ pub async fn totp_verify(
         ));
     }
 
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
     let (audit_ws, _) =
-        resolve_user_workspace(&state.pool, &headers, auth.user_id, auth.is_superadmin).await?;
+        resolve_user_workspace(&state.pool, auth.user_id, auth.is_superadmin, explicit_ws).await?;
 
     let mut tx = begin_workspace_tx(&state.pool, audit_ws).await?;
     let row = sqlx::query(

@@ -21,22 +21,32 @@ pub const K8S_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 pub enum K8sEndpointPolicy {
     #[default]
     StrictProduction,
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     TestAllowLoopbackHttp,
 }
 
 impl K8sEndpointPolicy {
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub const fn allow_loopback_http_for_test() -> Self {
         Self::TestAllowLoopbackHttp
     }
 
     pub(crate) const fn allow_insecure_http(self) -> bool {
-        matches!(self, Self::TestAllowLoopbackHttp)
+        match self {
+            Self::StrictProduction => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::TestAllowLoopbackHttp => true,
+        }
     }
 
     pub(crate) const fn allow_loopback(self) -> bool {
-        matches!(self, Self::TestAllowLoopbackHttp)
+        match self {
+            Self::StrictProduction => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::TestAllowLoopbackHttp => true,
+        }
     }
 }
 

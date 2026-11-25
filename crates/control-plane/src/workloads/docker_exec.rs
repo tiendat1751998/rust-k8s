@@ -2,23 +2,30 @@
 
 use std::time::Duration;
 
+#[cfg(any(test, feature = "test-support"))]
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
+#[cfg(any(test, feature = "test-support"))]
 use axum::routing::get;
 use common::{AgentCommand, AgentResponse, ErrorCode, NodeId, TerminalStreamFrame, WorkspaceId};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::{WorkspaceContext, WorkspaceRole, WsScope};
+#[cfg(any(test, feature = "test-support"))]
+use crate::auth::WorkspaceContext;
+use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
+#[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
-    OptionalWorkspaceContext, RelayTimeoutMode, authenticate_ws_ticket_and_role,
-    relay_ws_to_agent_stream, resolve_ws_workspace_id,
+    OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
+use crate::terminal_relay::{RelayTimeoutMode, relay_ws_to_agent_stream};
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
 
@@ -35,6 +42,7 @@ pub struct ExecContainerWsQuery {
 }
 
 /// Configurable Exec WS router used by tests to exercise sub-second `exec_idle_timeout`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppState> {
     Router::new().route(
         "/api/v1/workloads/docker/containers/{id}/exec",
@@ -66,6 +74,7 @@ pub async fn exec_container_ws(
     Path(container_id): Path<String>,
     Query(query): Query<ExecContainerWsQuery>,
     headers: HeaderMap,
+    #[cfg(any(test, feature = "test-support"))]
     OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
@@ -74,6 +83,7 @@ pub async fn exec_container_ws(
         container_id,
         query,
         headers,
+        #[cfg(any(test, feature = "test-support"))]
         ext_ws,
         ws,
         DEFAULT_EXEC_IDLE_TIMEOUT,
@@ -86,19 +96,35 @@ async fn exec_container_ws_with_timeout(
     container_id: String,
     query: ExecContainerWsQuery,
     headers: HeaderMap,
-    ext_ws: Option<WorkspaceContext>,
+    #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_timeout: Duration,
 ) -> Result<Response, AppError> {
-    let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-    let (_auth_user, role, _step_up) = authenticate_ws_ticket_and_role(
-        &state,
-        query.ticket.as_deref(),
-        WsScope::Exec,
-        workspace_id,
-        ext_ws,
-    )
-    .await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let (workspace_id, (_auth_user, role, _step_up)) = {
+        let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
+        let res = authenticate_ws_ticket_and_role(
+            &state,
+            query.ticket.as_deref(),
+            WsScope::Exec,
+            workspace_id,
+            ext_ws,
+        )
+        .await?;
+        (workspace_id, res)
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let (workspace_id, (_auth_user, role, _step_up)) = {
+        let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
+        let res = authenticate_ws_ticket_and_role_pg(
+            &state,
+            query.ticket.as_deref(),
+            WsScope::Exec,
+            workspace_id,
+        )
+        .await?;
+        (workspace_id, res)
+    };
 
     if !role.satisfies(WorkspaceRole::Operator) {
         return Err(AppError::new(

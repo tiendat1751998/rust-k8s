@@ -127,7 +127,7 @@ async fn spawn_test_server(app: Router, shutdown: CancellationToken) -> SocketAd
 #[tokio::test]
 async fn heartbeat_staleness_preserves_last_heartbeat_at_across_degraded_and_offline() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_id, token) = seed_in_memory_node(&store, ws, "edge-hb-01", RuntimeKind::Kubernetes);
 
     let timing = HeartbeatTiming {
@@ -274,7 +274,7 @@ async fn agent_loopback_health_and_config_rejects_non_loopback_bind() {
 async fn delete_host_and_issue_token_enforce_rbac_and_step_up_gates_without_pg() {
     let store = Arc::new(InMemoryNodeStore::new());
     let (state, _) = make_in_memory_state(store, HeartbeatTiming::default());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let admin_id = UserId::new_v4();
     let other_id = UserId::new_v4();
 
@@ -400,7 +400,7 @@ impl CommandHandler for LeakingStreamHandler {
 #[tokio::test]
 async fn agent_disconnect_unblocks_promptly_when_handler_retains_frame_tx_clone() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_id, token) = seed_in_memory_node(&store, ws, "edge-leak-01", RuntimeKind::Docker);
     let (state, hub) = make_in_memory_state(store, HeartbeatTiming::default());
     let addr = spawn_test_server(build_router(state.clone()), state.shutdown.child_token()).await;

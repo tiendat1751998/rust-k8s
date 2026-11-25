@@ -22,6 +22,7 @@ const AES_GCM_TAG_BYTES: usize = 16;
 const RECOVERY_CODE_COUNT: usize = 8;
 const RECOVERY_CODE_ENTROPY_BYTES: usize = 6;
 const RECOVERY_SALT_BYTES: usize = 16;
+#[cfg(any(test, feature = "test-support"))]
 const TOTP_ISSUER: &str = "k8sagents-rust";
 
 /// Generated TOTP enrollment payload; redacts secret material in `Debug`.
@@ -120,9 +121,10 @@ pub fn decrypt_totp_secret(
 }
 
 /// Generates a fresh 160-bit TOTP enrollment secret, `otpauth://` URI, and encrypted ciphertext.
-#[tracing::instrument(skip(master_key, account_email), fields(user_id = %user_id))]
-pub fn generate_totp_enrollment(
+#[tracing::instrument(skip(master_key, issuer, account_email), fields(user_id = %user_id))]
+pub fn generate_totp_enrollment_with_issuer(
     master_key: &[u8; 32],
+    issuer: &str,
     user_id: UserId,
     account_email: &str,
 ) -> Result<TotpEnrollment, AppError> {
@@ -142,7 +144,7 @@ pub fn generate_totp_enrollment(
         1,
         30,
         raw.to_vec(),
-        Some(TOTP_ISSUER.to_owned()),
+        Some(issuer.to_owned()),
         clean_account,
     )
     .map_err(|err| {
@@ -159,6 +161,15 @@ pub fn generate_totp_enrollment(
         otpauth_uri,
         secret_enc,
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn generate_totp_enrollment(
+    master_key: &[u8; 32],
+    user_id: UserId,
+    account_email: &str,
+) -> Result<TotpEnrollment, AppError> {
+    generate_totp_enrollment_with_issuer(master_key, TOTP_ISSUER, user_id, account_email)
 }
 
 /// Verifies a 6-digit RFC 6238 code (`+/-1` step skew) in constant time and enforces `step > last_step`.

@@ -13,8 +13,7 @@ pub use error::{
     ErrorCode, MAX_PAGE_LIMIT, PageCursor, clamp_limit,
 };
 pub use ids::{
-    BackupRunId, ClusterId, DEFAULT_WORKSPACE_ID, IncidentId, NodeId, PlaybookId, PolicyId, RuleId,
-    UserId, WorkspaceId,
+    BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
 pub use s3::build_s3_object_url;

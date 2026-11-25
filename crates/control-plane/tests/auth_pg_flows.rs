@@ -9,6 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::{UserId, WorkspaceId};
+use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::password::hash_password;
 use control_plane::auth::revoke_workspace_user_sessions;
 use control_plane::config::AppConfig;
@@ -167,10 +168,11 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
     let app_pool = build_pg_pool(&app_url).await.unwrap();
 
     let (suffix, ws_a, ws_b) = (Uuid::new_v4(), WorkspaceId::new_v4(), WorkspaceId::new_v4());
-    let (user_a, user_op) = (UserId::new_v4(), UserId::new_v4());
-    let (email_a, email_op) = (
+    let (user_a, user_op, user_orphan) = (UserId::new_v4(), UserId::new_v4(), UserId::new_v4());
+    let (email_a, email_op, email_orphan) = (
         format!("admin-{suffix}@example.test"),
         format!("op-{suffix}@example.test"),
+        format!("orphan-{suffix}@example.test"),
     );
     let pw = "CorrectHorseBattery99!";
 
@@ -178,7 +180,11 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         setup_workspace(&migrator_pool, ws_a, &format!("ws-a-{suffix}")).await?;
         setup_workspace(&migrator_pool, ws_b, &format!("ws-b-{suffix}")).await?;
         let pw_hash = hash_password(pw).await.map_err(|e| format!("hash: {e:?}"))?;
-        for (uid, email, role) in [(user_a, &email_a, "admin"), (user_op, &email_op, "operator")] {
+        for (uid, email, role) in [
+            (user_a, &email_a, Some("admin")),
+            (user_op, &email_op, Some("operator")),
+            (user_orphan, &email_orphan, None),
+        ] {
             sqlx::query(
                 "INSERT INTO users (id, email, display_name, password_hash) VALUES ($1, $2, 'User', $3)",
             )
@@ -188,15 +194,17 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
             .execute(&migrator_pool)
             .await
             .map_err(|e| format!("insert user: {e}"))?;
-            sqlx::query(
-                "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)",
-            )
-            .bind(ws_a.as_uuid())
-            .bind(uid.as_uuid())
-            .bind(role)
-            .execute(&migrator_pool)
-            .await
-            .map_err(|e| format!("insert member: {e}"))?;
+            if let Some(role_str) = role {
+                sqlx::query(
+                    "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)",
+                )
+                .bind(ws_a.as_uuid())
+                .bind(uid.as_uuid())
+                .bind(role_str)
+                .execute(&migrator_pool)
+                .await
+                .map_err(|e| format!("insert member: {e}"))?;
+            }
         }
 
         let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
@@ -207,7 +215,7 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
             Arc::new(AtomicBool::new(true)),
             CancellationToken::new(),
         );
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let (ws_a_s, ws_b_s) = (ws_a.to_string(), ws_b.to_string());
 
         let (st, _, _) = req_json(
@@ -234,6 +242,66 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
 
         let (st, me) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt1, &ws_a_s, None).await;
         assert_eq!((st, me["data"]["role"].as_str()), (StatusCode::OK, Some("admin")));
+
+        // GET /api/v1/auth/me without X-Workspace-Id resolves active DB workspace cleanly
+        let auth_hdr = format!("Bearer {jwt1}");
+        let (st_no_hdr, _, me_no_hdr) = req_json(
+            &app,
+            Method::GET,
+            "/api/v1/auth/me",
+            vec![("authorization", auth_hdr.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st_no_hdr, StatusCode::OK);
+        assert_eq!(me_no_hdr["data"]["workspace_id"].as_str(), Some(ws_a_s.as_str()));
+        assert_eq!(me_no_hdr["data"]["role"].as_str(), Some("admin"));
+
+        // Blank X-Workspace-Id is rejected with 400 INVALID_INPUT on both /me and tenant routes
+        for path in ["/api/v1/auth/me", "/api/v1/workspaces/members"] {
+            let (st_blank, _, body_blank) = req_json(
+                &app,
+                Method::GET,
+                path,
+                vec![("authorization", auth_hdr.as_str()), ("x-workspace-id", "   ")],
+                None,
+            )
+            .await;
+            assert_eq!(
+                (st_blank, body_blank["error"]["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+            );
+        }
+
+        // Missing X-Workspace-Id on tenant route fails strict 400 INVALID_INPUT
+        let (st_missing, _, body_missing) = req_json(
+            &app,
+            Method::GET,
+            "/api/v1/workspaces/members",
+            vec![("authorization", auth_hdr.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (st_missing, body_missing["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+        );
+
+        // User without any workspace memberships fails 403 FORBIDDEN on /api/v1/auth/me
+        let orphan_jwt = sign_access_token(state.config.jwt_secret(), user_orphan, false, None).unwrap();
+        let orphan_auth = format!("Bearer {orphan_jwt}");
+        let (st_orphan, _, body_orphan) = req_json(
+            &app,
+            Method::GET,
+            "/api/v1/auth/me",
+            vec![("authorization", orphan_auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (st_orphan, body_orphan["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+        );
 
         let (st, err_ws) = authed_json(&app, Method::GET, "/api/v1/auth/me", &jwt1, &ws_b_s, None).await;
         assert_eq!(
@@ -337,7 +405,12 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
     .catch_unwind()
     .await;
 
-    cleanup_auth_pg(&migrator_pool, vec![ws_a, ws_b], vec![user_a, user_op]).await;
+    cleanup_auth_pg(
+        &migrator_pool,
+        vec![ws_a, ws_b],
+        vec![user_a, user_op, user_orphan],
+    )
+    .await;
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(err)) => panic!("{err}"),

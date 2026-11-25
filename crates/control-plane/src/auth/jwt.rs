@@ -12,12 +12,15 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::auth::rbac::{AuthUser, generate_opaque_token};
+use crate::config::JwtAndTotpConfig;
 use crate::error::AppError;
 use crate::{AppState, EphemeralTokenKind, EphemeralTokenPayload};
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[cfg(any(test, feature = "test-support"))]
 pub const JWT_ISSUER: &str = "k8sagents-control-plane";
+#[cfg(any(test, feature = "test-support"))]
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 15 * 60;
 pub const MFA_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 pub const WS_TICKET_TTL_SECS: u64 = 30;
@@ -103,6 +106,7 @@ fn sign_jwt(secret: &str, claims: &JwtClaims) -> Result<String, AppError> {
 
 fn verify_jwt_at(
     secret: &str,
+    expected_issuer: &str,
     token: &str,
     expected_purpose: TokenPurpose,
     now_unix: i64,
@@ -159,7 +163,7 @@ fn verify_jwt_at(
     let claims: JwtClaims = serde_json::from_slice(&claims_bytes)
         .map_err(|_| AppError::new(ErrorCode::Unauthorized, "malformed token claims"))?;
 
-    if claims.iss != JWT_ISSUER || claims.purpose != expected_purpose {
+    if claims.iss != expected_issuer || claims.purpose != expected_purpose {
         return Err(AppError::new(ErrorCode::Unauthorized, "invalid token"));
     }
     if now_unix < claims.nbf {
@@ -175,7 +179,35 @@ fn verify_jwt_at(
     Ok(claims)
 }
 
-/// Signs a short-lived `15m` HS256 Bearer access JWT.
+/// Signs a short-lived HS256 Bearer access JWT using configured issuer and TTL.
+#[tracing::instrument(skip(secret, cfg), fields(user_id = %user_id, is_superadmin))]
+pub fn sign_access_token_with_config(
+    secret: &str,
+    cfg: &JwtAndTotpConfig,
+    user_id: UserId,
+    is_superadmin: bool,
+    session_id: Option<Uuid>,
+) -> Result<String, AppError> {
+    let now = Utc::now().timestamp();
+    sign_jwt(
+        secret,
+        &JwtClaims {
+            iss: cfg.jwt_issuer.clone(),
+            sub: user_id,
+            iat: now,
+            nbf: now,
+            exp: now + cfg.access_ttl_secs,
+            jti: Uuid::new_v4(),
+            purpose: TokenPurpose::Access,
+            superadmin: is_superadmin,
+            sid: session_id,
+            remember: None,
+        },
+    )
+}
+
+/// Test-only helper signing a Bearer access JWT with default issuer and `15m` TTL.
+#[cfg(any(test, feature = "test-support"))]
 #[tracing::instrument(skip(secret), fields(user_id = %user_id, is_superadmin))]
 pub fn sign_access_token(
     secret: &str,
@@ -201,10 +233,11 @@ pub fn sign_access_token(
     )
 }
 
-/// Signs a short-lived `5m` single-purpose MFA challenge token (never valid as Bearer auth).
-#[tracing::instrument(skip(secret), fields(user_id = %user_id))]
-pub fn sign_mfa_challenge_token(
+/// Signs a short-lived `5m` single-purpose MFA challenge token with explicit issuer.
+#[tracing::instrument(skip(secret, issuer), fields(user_id = %user_id))]
+pub fn sign_mfa_challenge_token_with_issuer(
     secret: &str,
+    issuer: &str,
     user_id: UserId,
     remember_session: bool,
 ) -> Result<String, AppError> {
@@ -212,7 +245,7 @@ pub fn sign_mfa_challenge_token(
     sign_jwt(
         secret,
         &JwtClaims {
-            iss: JWT_ISSUER.to_owned(),
+            iss: issuer.to_owned(),
             sub: user_id,
             iat: now,
             nbf: now,
@@ -226,31 +259,70 @@ pub fn sign_mfa_challenge_token(
     )
 }
 
-/// Verifies a Bearer access JWT against the current UTC timestamp.
+#[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(skip(secret), fields(user_id = %user_id))]
+pub fn sign_mfa_challenge_token(
+    secret: &str,
+    user_id: UserId,
+    remember_session: bool,
+) -> Result<String, AppError> {
+    sign_mfa_challenge_token_with_issuer(secret, JWT_ISSUER, user_id, remember_session)
+}
+
+/// Verifies a Bearer access JWT against the current UTC timestamp and configured issuer.
+#[tracing::instrument(skip(secret, expected_issuer, token))]
+pub fn verify_access_token_with_issuer(
+    secret: &str,
+    expected_issuer: &str,
+    token: &str,
+) -> Result<JwtClaims, AppError> {
+    verify_jwt_at(
+        secret,
+        expected_issuer,
+        token,
+        TokenPurpose::Access,
+        Utc::now().timestamp(),
+    )
+}
+
+/// Verifies a Bearer access JWT against the default test issuer at the current UTC timestamp.
+#[cfg(any(test, feature = "test-support"))]
 #[tracing::instrument(skip(secret, token))]
 pub fn verify_access_token(secret: &str, token: &str) -> Result<JwtClaims, AppError> {
     verify_access_token_at(secret, token, Utc::now().timestamp())
 }
 
 /// Verifies a Bearer access JWT at an explicit Unix timestamp (seconds).
+#[cfg(any(test, feature = "test-support"))]
 #[tracing::instrument(skip(secret, token))]
 pub fn verify_access_token_at(
     secret: &str,
     token: &str,
     now_unix: i64,
 ) -> Result<JwtClaims, AppError> {
-    verify_jwt_at(secret, token, TokenPurpose::Access, now_unix)
+    verify_jwt_at(secret, JWT_ISSUER, token, TokenPurpose::Access, now_unix)
 }
 
-/// Verifies an MFA challenge token against the current UTC timestamp.
-#[tracing::instrument(skip(secret, token))]
-pub fn verify_mfa_challenge_token(secret: &str, token: &str) -> Result<JwtClaims, AppError> {
+/// Verifies an MFA challenge token against an explicit issuer and the current UTC timestamp.
+#[tracing::instrument(skip(secret, expected_issuer, token))]
+pub fn verify_mfa_challenge_token_with_issuer(
+    secret: &str,
+    expected_issuer: &str,
+    token: &str,
+) -> Result<JwtClaims, AppError> {
     verify_jwt_at(
         secret,
+        expected_issuer,
         token,
         TokenPurpose::MfaChallenge,
         Utc::now().timestamp(),
     )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(skip(secret, token))]
+pub fn verify_mfa_challenge_token(secret: &str, token: &str) -> Result<JwtClaims, AppError> {
+    verify_mfa_challenge_token_with_issuer(secret, JWT_ISSUER, token)
 }
 
 /// Issues a single-use `30s` WebSocket ticket bound to `(user_id, workspace_id, scope, step_up)`.

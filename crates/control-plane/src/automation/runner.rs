@@ -23,7 +23,6 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::{AppState, SystemEvent};
 
-pub const DEFAULT_CRON_INTERVAL: Duration = Duration::from_secs(15);
 const PLAYBOOK_CLAIM_LEASE_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]

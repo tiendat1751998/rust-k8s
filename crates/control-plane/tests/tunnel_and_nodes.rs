@@ -185,7 +185,7 @@ async fn wait_until_connected(hub: &TunnelHub, ws: WorkspaceId, node_id: NodeId)
 #[tokio::test]
 async fn live_ws_agent_connects_multiplexes_rpc_and_streams_and_reports_agents() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let (ws_a, ws_b) = (WorkspaceId::default_workspace(), WorkspaceId::new_v4());
+    let (ws_a, ws_b) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let (node_id, token) = seed_in_memory_node(&store, ws_a, "edge-ws-01", RuntimeKind::Docker);
 
     let (state, hub) = make_in_memory_state(store.clone(), HeartbeatTiming::default());
@@ -339,7 +339,7 @@ async fn live_ws_agent_connects_multiplexes_rpc_and_streams_and_reports_agents()
 #[tokio::test]
 async fn duplicate_agent_connection_rejected_with_409_tunnel_already_active() {
     let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::default_workspace();
+    let ws = WorkspaceId::new_v4();
     let (node_id, token) = seed_in_memory_node(&store, ws, "edge-dup-01", RuntimeKind::BareMetal);
 
     let (state, hub) = make_in_memory_state(store, HeartbeatTiming::default());

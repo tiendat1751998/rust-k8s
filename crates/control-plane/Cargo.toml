@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [lints]
 workspace = true
 
@@ -60,3 +63,99 @@ k8s-agent = { path = "../k8s-agent", features = ["test-support"] }
 tar = { workspace = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 x25519-dalek = { workspace = true }
+
+[[test]]
+name = "alerts_hysteresis"
+required-features = ["test-support"]
+
+[[test]]
+name = "alerts_notifiers"
+required-features = ["test-support"]
+
+[[test]]
+name = "alerts_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "auth_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "auth_security_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "automation_http_ssrf"
+required-features = ["test-support"]
+
+[[test]]
+name = "automation_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "automation_settings_audit"
+required-features = ["test-support"]
+
+[[test]]
+name = "backups_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "backups_pg_tunnel_e2e"
+required-features = ["test-support"]
+
+[[test]]
+name = "backups_rbac_policy"
+required-features = ["test-support"]
+
+[[test]]
+name = "backups_s3_mock"
+required-features = ["test-support"]
+
+[[test]]
+name = "backups_tunnel_e2e"
+required-features = ["test-support"]
+
+[[test]]
+name = "host_docker_and_pty"
+required-features = ["test-support"]
+
+[[test]]
+name = "http_kernel_probes"
+required-features = ["test-support"]
+
+[[test]]
+name = "k8s_clusters_workloads"
+required-features = ["test-support"]
+
+[[test]]
+name = "k8s_ssrf_and_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "logs_ring_and_ws"
+required-features = ["test-support"]
+
+[[test]]
+name = "pg_rls_and_partitions"
+required-features = ["test-support"]
+
+[[test]]
+name = "spa_routing"
+required-features = ["test-support"]
+
+[[test]]
+name = "telemetry_pipeline"
+required-features = ["test-support"]
+
+[[test]]
+name = "tunnel_and_nodes"
+required-features = ["test-support"]
+
+[[test]]
+name = "tunnel_lifecycle_and_rbac"
+required-features = ["test-support"]
+
+[[test]]
+name = "tunnel_pg_flows"
+required-features = ["test-support"]

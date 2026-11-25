@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 
+#[cfg(any(test, feature = "test-support"))]
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const READINESS_STALE_SECONDS: i64 = 30;
@@ -235,7 +236,8 @@ pub async fn probe_once(
     }
 }
 
-/// Spawns the `10s` background readiness probe loop listening to `CancellationToken`.
+/// Spawns the `10s` background readiness probe loop listening to `CancellationToken` (test convenience).
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn_readiness_probe(
     pool: PgPool,
     tunnel_liveness: Arc<AtomicBool>,

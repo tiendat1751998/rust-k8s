@@ -90,9 +90,10 @@ fn assert_security_headers(h: &HeaderMap) {
 }
 
 fn extract_asset_path(html: &str, attr_prefix: &str, ext: &str) -> String {
+    let needle = format!("{attr_prefix}/assets/");
     let start = html
-        .find(attr_prefix)
-        .unwrap_or_else(|| panic!("missing `{attr_prefix}` in embedded index.html: {html}"));
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing `{needle}` in embedded index.html: {html}"));
     let rest = &html[start + attr_prefix.len()..];
     let end = rest.find('"').expect("closing quote for asset URL");
     let path = &rest[..end];

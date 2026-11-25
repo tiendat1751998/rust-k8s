@@ -2,31 +2,39 @@
 
 use std::convert::Infallible;
 use std::net::IpAddr;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "test-support"))]
+use axum::extract::State as AxumState;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
-use axum::routing::get;
-use axum::{Router, extract::State as AxumState};
+#[cfg(any(test, feature = "test-support"))]
+use axum::{Router, routing::get};
 use common::{AgentCommand, ErrorCode, NodeId, TerminalStreamFrame, UserId, WorkspaceId};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
+#[cfg(any(test, feature = "test-support"))]
+use crate::auth::WorkspaceContext;
 use crate::auth::profile::ClientIp;
-use crate::auth::{WorkspaceContext, WorkspaceRole, WsScope};
+use crate::auth::{WorkspaceRole, WsScope};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
+#[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
-    OptionalWorkspaceContext, RelayOutcome, RelayTimeoutMode, authenticate_ws_ticket_and_role,
-    relay_ws_to_agent_stream, resolve_ws_workspace_id,
+    OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
+use crate::terminal_relay::{RelayOutcome, RelayTimeoutMode, relay_ws_to_agent_stream};
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 
 pub const DEFAULT_PTY_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
 
@@ -65,6 +73,7 @@ impl<S: Send + Sync> FromRequestParts<S> for PtyAuditMeta {
 }
 
 /// Captured PTY audit event row for deterministic verification in PG-less integration tests.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedPtyAudit {
     pub workspace_id: WorkspaceId,
@@ -78,9 +87,11 @@ pub struct RecordedPtyAudit {
     pub ip_addr: Option<IpAddr>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub type InMemoryAuditCollector = Arc<Mutex<Vec<RecordedPtyAudit>>>;
 
 /// Audit sink selection: production always uses fail-closed PostgreSQL; tests may inject a collector.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub enum PtyAuditBackend {
     #[default]
@@ -92,17 +103,21 @@ struct PtyUpgradeTarget {
     node_id: NodeId,
     query: PtyWsQuery,
     headers: HeaderMap,
+    #[cfg(any(test, feature = "test-support"))]
     ext_ws: Option<WorkspaceContext>,
     max_duration: Duration,
+    #[cfg(any(test, feature = "test-support"))]
     audit_backend: PtyAuditBackend,
 }
 
 /// Timeout-configurable router builder using production fail-closed PostgreSQL audit logging.
+#[cfg(any(test, feature = "test-support"))]
 pub fn pty_stream_router_with_timeout(max_duration: Duration) -> Router<AppState> {
     pty_stream_router_with_options(max_duration, PtyAuditBackend::Postgres)
 }
 
 /// Test-only router builder accepting an explicit [`PtyAuditBackend`] to verify open/close events.
+#[cfg(any(test, feature = "test-support"))]
 pub fn pty_stream_router_with_options(
     max_duration: Duration,
     audit_backend: PtyAuditBackend,
@@ -140,10 +155,8 @@ pub fn pty_stream_router_with_options(
 }
 
 /// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
-#[tracing::instrument(
-    skip(state, headers, ws, ext_ws),
-    fields(node_id = %node_id)
-)]
+#[cfg(any(test, feature = "test-support"))]
+#[tracing::instrument(skip(state, headers, ws, ext_ws), fields(node_id = %node_id))]
 pub async fn host_pty_ws(
     State(state): State<AppState>,
     meta: PtyAuditMeta,
@@ -169,6 +182,31 @@ pub async fn host_pty_ws(
     .await
 }
 
+/// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
+#[cfg(not(any(test, feature = "test-support")))]
+#[tracing::instrument(skip(state, headers, ws), fields(node_id = %node_id))]
+pub async fn host_pty_ws(
+    State(state): State<AppState>,
+    meta: PtyAuditMeta,
+    Path(node_id): Path<NodeId>,
+    Query(query): Query<PtyWsQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, AppError> {
+    host_pty_ws_with_timeout(
+        state,
+        meta,
+        PtyUpgradeTarget {
+            node_id,
+            query,
+            headers,
+            max_duration: DEFAULT_PTY_MAX_DURATION,
+        },
+        ws,
+    )
+    .await
+}
+
 async fn host_pty_ws_with_timeout(
     state: AppState,
     meta: PtyAuditMeta,
@@ -179,19 +217,37 @@ async fn host_pty_ws_with_timeout(
         node_id,
         query,
         headers,
+        #[cfg(any(test, feature = "test-support"))]
         ext_ws,
         max_duration,
+        #[cfg(any(test, feature = "test-support"))]
         audit_backend,
     } = target;
-    let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-    let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role(
-        &state,
-        query.ticket.as_deref(),
-        WsScope::Pty,
-        workspace_id,
-        ext_ws,
-    )
-    .await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let (workspace_id, auth_user, role, step_up_verified) = {
+        let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
+        let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role(
+            &state,
+            query.ticket.as_deref(),
+            WsScope::Pty,
+            workspace_id,
+            ext_ws,
+        )
+        .await?;
+        (workspace_id, auth_user, role, step_up_verified)
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let (workspace_id, auth_user, role, step_up_verified) = {
+        let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
+        let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role_pg(
+            &state,
+            query.ticket.as_deref(),
+            WsScope::Pty,
+            workspace_id,
+        )
+        .await?;
+        (workspace_id, auth_user, role, step_up_verified)
+    };
 
     // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true.
     let host_shell_enabled = lookup_node_host_shell(&state, workspace_id, node_id).await?;
@@ -240,6 +296,7 @@ async fn host_pty_ws_with_timeout(
     Ok(ws.on_upgrade(move |mut socket| async move {
         if let Err(err) = record_audit_entry(
             &state,
+            #[cfg(any(test, feature = "test-support"))]
             &audit_backend,
             build_pty_open_audit(workspace_id, user_id, meta, node_id, &target_id),
         )
@@ -265,6 +322,7 @@ async fn host_pty_ws_with_timeout(
 
         if let Err(err) = record_audit_entry(
             &state,
+            #[cfg(any(test, feature = "test-support"))]
             &audit_backend,
             build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome),
         )
@@ -280,6 +338,7 @@ async fn lookup_node_host_shell(
     workspace_id: WorkspaceId,
     node_id: NodeId,
 ) -> Result<bool, AppError> {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(mem) = state.tunnel_hub.in_memory_store() {
         let rec = mem
             .get(node_id)
@@ -350,33 +409,31 @@ pub fn build_pty_close_audit<'a>(
 
 async fn record_audit_entry<'a>(
     state: &AppState,
-    backend: &PtyAuditBackend,
+    #[cfg(any(test, feature = "test-support"))] backend: &PtyAuditBackend,
     event: AuditEventInsert<'a>,
 ) -> Result<(), AppError> {
-    match backend {
-        PtyAuditBackend::Postgres => {
-            let mut tx = begin_workspace_tx(&state.pool, event.workspace_id).await?;
-            record_audit_event(&mut tx, event).await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        PtyAuditBackend::InMemory(collector) => {
-            let recorded = RecordedPtyAudit {
-                workspace_id: event.workspace_id,
-                actor_user_id: event.actor_user_id,
-                request_id: event.request_id,
-                step_up: event.step_up,
-                action: event.action.to_owned(),
-                target_type: event.target_type.to_owned(),
-                target_id: event.target_id.to_owned(),
-                metadata: event.metadata,
-                ip_addr: event.ip_addr,
-            };
-            collector
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(recorded);
-            Ok(())
-        }
+    #[cfg(any(test, feature = "test-support"))]
+    if let PtyAuditBackend::InMemory(collector) = backend {
+        let recorded = RecordedPtyAudit {
+            workspace_id: event.workspace_id,
+            actor_user_id: event.actor_user_id,
+            request_id: event.request_id,
+            step_up: event.step_up,
+            action: event.action.to_owned(),
+            target_type: event.target_type.to_owned(),
+            target_id: event.target_id.to_owned(),
+            metadata: event.metadata,
+            ip_addr: event.ip_addr,
+        };
+        collector
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(recorded);
+        return Ok(());
     }
+
+    let mut tx = begin_workspace_tx(&state.pool, event.workspace_id).await?;
+    record_audit_event(&mut tx, event).await?;
+    tx.commit().await?;
+    Ok(())
 }

@@ -91,6 +91,19 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  function syncWorkspaceName(id: string, name: string): void {
+    const trimmed = name.trim();
+    if (!trimmed || !user.value) return;
+    const currentList = user.value.workspaces ?? [
+      { id: workspaceId.value, name: trimmed, role: role.value },
+    ];
+    const found = currentList.some((w) => w.id === id);
+    const nextList = found
+      ? currentList.map((w) => (w.id === id ? { ...w, name: trimmed } : w))
+      : [...currentList, { id, name: trimmed, role: role.value }];
+    user.value = { ...user.value, workspaces: nextList };
+  }
+
   function clearSession(): void {
     accessToken.value = null;
     user.value = null;
@@ -153,6 +166,7 @@ export const useAuthStore = defineStore('auth', () => {
     setUser,
     setSession,
     setWorkspaceId,
+    syncWorkspaceName,
     clearSession,
     bootstrapSession,
     logout,

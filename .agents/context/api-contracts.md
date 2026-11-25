@@ -21,7 +21,7 @@
 | :--- | :--- | :--- |
 | `Authorization` | Yes (`/api/v1/*`, except `/auth/login`, `/auth/refresh`, `/agents/tunnel` handshake) | `Bearer <short-lived-jwt>` (`15m` TTL) or `Bearer <api_key>` (`auth_sessions`) |
 | `X-Workspace-Id` | Optional | UUID; defaults to `00000000-0000-0000-0000-000000000001`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
-| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
+| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`totp_verified_at` window) required for `Restore Backup`, `Rollback Backup`, `Delete Cluster/Node`, `Drain Node`, and `Host PTY`. |
 | `X-Request-Id` | Optional | Client UUID echoed back; generated server-side if omitted. |
 
 ### Success Response Envelope
@@ -157,11 +157,13 @@ Example `/readyz` response:
 ### Group 8 — `backups` (`backups` module)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`). |
-| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Dispatch manual backup (`AgentCommand::RunBackup`) over `TunnelFrame`. |
-| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued|running|succeeded|failed`, `sha256_manifest`, `bytes_compressed`). |
-| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses a dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) to verify object presence, Object Lock status, `X25519` envelope header, and `sha256_manifest` (never granting edge nodes read/delete access). |
-| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Dispatch `dry_run` or live restore via `TunnelFrame` (user-supplied transient `X25519` private key, never stored). |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/backups/policies` (`/{id}`) | `viewer+` / `admin` | CRUD `backup_policies` (`driver IN ('postgres','volume_dir','mysql','mongodb','valkey')`, `secret_ref LIKE 'env:%'`, `dest_kind IN ('s3_worm','local_nfs')`, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`); per-driver `target_path_or_db` (`<db>` \| `docker:<container>/<db>` for SQL/Mongo, `<abs_dir>` for `volume_dir`, `[systemd:<unit>:]<abs_rdb_path>` \| `docker:<container>:<container_rdb_path>` for `valkey`). |
+| `POST` | `/api/v1/backups/policies/{id}/trigger` | `operator+` | Returns **`202 Accepted`** `ApiEnvelope<BackupRunDto>` (`status = 'queued'`, `phase = 'queued'`); dispatches `AgentCommand::RunBackup` asynchronously over `TunnelFrame`. |
+| `GET` | `/api/v1/backups/runs` (`/{id}`) | `viewer+` | Cursor ledger of `backup_runs` (`queued\|running\|succeeded\|failed`, `phase`, `progress_bytes`, `throughput_bps`, `verified_at`, `source_run_id`, `pre_restore_run_id`, `run_metadata`, `sha256_manifest`). |
+| `POST` | `/api/v1/backups/runs/{id}/verify` | `operator+` | `control-plane` uses dedicated read-only S3 auditor credential (`s3:HeadObject` / range `s3:GetObject`, explicit `Deny` on `Put*`/`Delete*`) or `local_nfs` reader to verify object lock, `X25519` header, and `sha256_manifest`, stamping `verified_at`. |
+| `POST` | `/api/v1/backups/runs/{id}/restore` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`{ run: BackupRunDto, dry_run, message, detail }` with `run.status = 'queued'`, `run.phase = 'queued'`); preserves `secret_ref` alongside `target_node_id`, `target_path_or_db_override`, `create_pre_restore_snapshot`, transient `X25519` private key, and pre-signed S3 `GET` TTL `policy.timeout_secs.clamp(300, 3600)` (`s3_sigv4` max `3600s`). |
+| `POST` | `/api/v1/backups/runs/{id}/rollback` | `admin` + **Step-Up 30s** | Returns **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`run.status = 'queued'`, `run.phase = 'queued'`); restores linked `pre_restore_run_id` (`trigger_kind = 'pre_restore'`) onto persisted `effective_target_path_or_db` & `effective_secret_ref`. |
+| `GET` | `/api/v1/backups/storage/summary` | `viewer+` | Aggregated storage telemetry per `dest_kind` (`s3_worm`, `local_nfs`): compressed bytes, snapshot counts, verified ratio, and `last_verified_at`. |
 
 ### Group 9 — `automation` & `settings`/`audit` (`automation` & `auth` modules)
 | Method | Path | Role Gate | Description |
@@ -179,4 +181,4 @@ Example `/readyz` response:
 
 - **Log Stream `100 ms` Batch (`/api/v1/logs/stream`)**: Emits `{"type":"log_batch","seq":1042,"dropped":0,"items":[{"ts":"...","node":"edge-01","source":"docker:api","level":"WARN","line":"... [REDACTED]"}]}` every **`100 ms`** or **`200` lines**, whichever comes first.
 - **Exec & Step-Up Host PTY WS**: Client sends `{"type":"stdin","data_b64":"..."}` / `{"type":"resize","cols":120,"rows":36}`; server emits `stdout`/`stderr`/`exit`. Idle timeouts: `15m` (Exec), `30m` max (`Host PTY`).
-- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch`, `LogBatch`, `RpcRequest { id, cmd: AgentCommand }`, `RpcResponse { id, resp: AgentResponse }`, `StreamData`, and `StreamClose` (`<= 1 MiB` frame cap).
+- **`crates/common::TunnelFrame` (`/api/v1/agents/tunnel`)**: Multiplexes `Heartbeat = 1` (`15s` Ping/Pong, `45s` offline timeout), `MetricsBatch = 2`, `LogBatch = 3`, `RpcRequest = 4`, `RpcResponse = 5`, `StreamData = 6`, `StreamClose = 7`, and `BackupProgress = 8` (`BackupProgressFrame { run_id, phase, bytes_processed, throughput_bps, log_line }` scrubbed by `InStreamRedactor`, renewing `backup_policies.locked_until`; `<= 1 MiB` frame cap).

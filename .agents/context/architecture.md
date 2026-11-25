@@ -54,10 +54,10 @@ sequenceDiagram
    - **Redaction & Stream**: `InStreamRedactor` masks secrets before `100ms` WS micro-batching (`<= 200` lines/tick).
 6. **`alerts`**: Threshold evaluation over latest metrics/health probes, rule silences (`silenced_until`), deduplicated `incidents` grouping/triage, and async Webhook + Telegram delivery.
 7. **`backups`**:
-   - **Phase 1 Drivers**: `PostgreSQL` (`pg_dump` stream) + `Volume/Directory` (`.tar.zst` stream) executed on `k8s-agent`.
-   - **Secret Isolation**: Policies store Agent-Local Secret Refs (`env:PG_BACKUP_DSN`); the control plane never handles target DB credentials.
-   - **Zero-Trust Crypto Pipeline**: Streaming `zstd` compression -> ephemeral `AES-256-GCM` DEK -> DEK wrapped with one-way `X25519` public key -> uploaded with `SHA-256` manifest to S3 Write-Only/WORM or Local/NFS.
-   - **Scheduling & Restore**: `control-plane` claims due `backup_policies` with PostgreSQL `FOR UPDATE SKIP LOCKED`, enforces cron retention, supports dry-run manifest verification, and requires TOTP step-up + user-supplied `X25519` private key for restore.
+   - **5 Drivers & Dual Transport (`postgres`, `mysql`, `mongodb`, `valkey`, `volume_dir`)**: Executed on `k8s-agent` via Host CLI or `bollard` Docker Exec (`docker:<container>/...`) with `rustix::fs::statvfs` preflight guard, optional `bwlimit_kbps` throttling, replica-lag checks, and pure-Rust Valkey RDB CRC-64/Jones + AOF-aware stop-swap auto-rollback.
+   - **Secret Isolation**: Policies store Agent-Local Secret Refs (`env:PG_BACKUP_DSN`, etc.) passed via `PGPASSWORD`/`MYSQL_PWD`/`REDISCLI_AUTH` env vars (`mongodump` uses ephemeral `0600` YAML config, `mongosh` reads `process.env.MONGODB_URI` via stdin); the control plane never handles target DB credentials.
+   - **Zero-Trust Crypto & Live Progress**: Streaming `zstd` -> ephemeral `AES-256-GCM` DEK -> DEK wrapped with one-way `X25519` public key -> uploaded with `SHA-256` manifest to S3 Write-Only/WORM (`<= 3600s` pre-signed GET TTL matched to `policy.timeout_secs`) or Local/NFS, emitting `FrameKind::BackupProgress = 8` heartbeats.
+   - **Async Scheduling, Safe DR & Alerting**: `control-plane` claims due `backup_policies` with PostgreSQL `FOR UPDATE SKIP LOCKED`, enforces GFS + count retention, returns `202 Accepted` on trigger (`ApiEnvelope<BackupRunDto>`) and restore/rollback (`ApiEnvelope<RestoreRunResponse>`), supports automatic `pre_restore` snapshots + `auto_verify` + cross-node/clone restore + deduplicated Critical incident alerting (`backup_policy_failed:<policy_id>`), and requires TOTP step-up (`30s`) + user-supplied `X25519` private key for `restore` and `rollback`.
 8. **`automation`**: Event-trigger matcher (`incidents`, node events, schedules) dispatching compiled typed `AgentCommand` actions, pre-approved runbooks, workspace settings, and immutable append-only `audit_events`.
 
 ## 4. Database, API & Frontend Parity
@@ -66,12 +66,13 @@ sequenceDiagram
 - **9 Canonical `/api/v1/*` Route Groups**: `/api/v1/auth`, `/api/v1/agents/tunnel`, `/api/v1/hosts` & `/api/v1/clusters`, `/api/v1/workloads`, `/api/v1/metrics`, `/api/v1/logs`, `/api/v1/alerts` & `/api/v1/incidents`, `/api/v1/backups`, and `/api/v1/automation` / `/api/v1/settings` / `/api/v1/workspaces/members` / `/api/v1/audit` (plus `/healthz`, `/readyz`, and `/metrics`).
 - **9 Frontend Routes**: `/login` + **8 Operational Sidebar Screens** (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 
-## 5. Phase 1 Core vs Phase 2 Future Backlog
+## 5. Phase 1 Core vs Phase 2.1 Active & Roadmap
 
-- **Phase 1 Core**: All 3 crates (2 binaries), 8 modules, 14 tables, 9 frontend routes, and `PostgreSQL` + `Volume/Directory` encrypted backups.
-- **Phase 2 Future Backlog** *(build only after Phase 1 stabilizes & demand warrants)*:
-  1. `MySQL/MariaDB`, `MongoDB`, and `Valkey` (in-memory RDB snapshot) backup drivers on the shared `zstd + X25519 + AES-256-GCM` streaming pipeline.
-  2. Helm v3 Release UI/API.
-  3. Async LLM Incident RCA assistant.
-  4. GitOps auto-PR & interactive Telegram callback bot.
-  5. Optional S3 `.zst` cold log archive (>200 nodes) & K8s-over-Tunnel relay (NATted K8s clusters without LAN).
+- **Phase 1 Core (Implemented Baseline)**: All 3 crates (2 binaries), 8 modules, 14 tables, 9 frontend routes, and `PostgreSQL` + `Volume/Directory` encrypted backups.
+- **Phase 2.1 Active Spec (Enterprise Multi-DB Backup & DR)** — see [`2026-11-25-phase2-1-enterprise-multidb-backup-dr-design.md`](../../docs/superpowers/specs/2026-11-25-phase2-1-enterprise-multidb-backup-dr-design.md):
+  - Adds `mysql` (`mariadb-dump`/`mysqldump`), `mongodb`, and `valkey` (pure-Rust RDB CRC-64/Jones + AOF-aware swap rollback) drivers, `docker:<container>/...` `bollard` Exec transport, `rustix::fs::statvfs` disk guard, `bwlimit_kbps` throttling, async `202 Accepted` + `FrameKind::BackupProgress = 8` lease heartbeat, 3-layer safe rollback (`pre_restore_run_id`), GFS retention, `auto_verify`, and deduplicated failure alerting.
+- **Phases 2.2–2.5 Future Roadmap**:
+  - **Phase 2.2**: Giant-file (`50 GB+`) `O(log N)` binary-search timestamp seek, multi-path glob discovery, `.gz`/`.zst` rotated reader, and S3 `.zst` cold archive (`> 200` nodes).
+  - **Phase 2.3**: Live edge static `musl` rollout (`10.10.10.133`), DB replication topology discovery, lag monitoring, and Step-Up failover console.
+  - **Phase 2.4**: DevSecOps TLS certificate expiry scanner, listening-port/config drift audit, and zero-downtime `AGENT_AUTH_TOKEN` rotation.
+  - **Phase 2.5**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API, async LLM Incident RCA assistant, and GitOps auto-PR + interactive Telegram Step-Up callback approvals.

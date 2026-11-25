@@ -52,7 +52,7 @@ All backend logic in `crates/control-plane` is organized into **8 domain modules
 | 4 | `telemetry` | `15s` node/container metrics batch insert into partitioned PG16 tables; `10s` background health probe recording explicit `checked_at` (offline nodes render `--`, never fabricated values). |
 | 5 | `logs` | Zero-heap `4 MiB` byte-ring + OS-rotated `/var/log/pods`, Docker & `journald` `memchr` scatter-gather + `100ms` WS micro-batching (`<= 200` lines/tick) + `InStreamRedactor`. |
 | 6 | `alerts` | Threshold rules, silences, fingerprint-based incident grouping/triage, Webhook & Telegram delivery. |
-| 7 | `backups` | `PostgreSQL` + `Volume/Directory .tar.zst` streaming backups via `k8s-agent` with Agent-Local Secret Refs (`env:...`), `zstd` + one-way `X25519` public-key wrapped `AES-256-GCM` envelope + `SHA-256` manifest to S3 Write-Only/WORM or Local/NFS, cron retention, dry-run verify, TOTP-gated restore. |
+| 7 | `backups` | Multi-DB (`postgres`, `mysql`, `mongodb`, `valkey`) + `volume_dir` streaming backups over Host CLI or `docker:<container>/...` `bollard` Exec with Agent-Local Secret Refs (`env:...`), `zstd` + `X25519` + `AES-256-GCM`, `statvfs` guard, `bwlimit_kbps`, GFS retention, `auto_verify`, async `202` progress, 3-layer safe rollback, and TOTP-gated cross-node/clone restore. |
 | 8 | `automation` | Event-trigger to compiled typed `AgentCommand` actions, pre-approved runbooks, workspace settings, and immutable audit log. |
 
 ## 5. Exact 14 PostgreSQL 16 Core Tables
@@ -87,9 +87,10 @@ Embedded inside `crates/control-plane` via `rust-embed` (Vue 3 SPA in `frontend-
 - **Zero-Trust Backup Envelope**: Agent receives only the workspace's `X25519` public key and Agent-Local Secret Ref (`env:PG_BACKUP_DSN`). Raw credentials never cross the control plane, and compromised agents cannot decrypt existing snapshots.
 - **Tunnel & Host Shell Safety**: All agent commands are strongly typed `AgentCommand` variants (no arbitrary shell injection). Opt-in Host PTY stays off (`AGENT_ENABLE_HOST_SHELL=false`) unless explicitly enabled on the host and authorized by an `admin` with TOTP step-up.
 
-## 8. Phase 1 Core vs Phase 2 Future Backlog
+## 8. Phase 1 Core vs Phase 2 Production Roadmap (2.1 -> 2.5)
 
 | Track | Scope |
 | :--- | :--- |
-| **Phase 1 Core (Locked)** | Complete 3 crates (2 binaries), 8 backend domain modules, 14 PostgreSQL 16 tables, 9 frontend routes (`/login` + 8 sidebar screens), `PostgreSQL` + `Volume/Directory` streaming encrypted backups. |
-| **Phase 2 Future Backlog** *(after Phase 1 stabilizes & demand warrants)* | 1. `MySQL/MariaDB`, `MongoDB`, and `Valkey` (in-memory RDB snapshot) backup drivers on the shared `zstd + X25519 + AES-256-GCM` streaming pipeline.<br>2. Helm v3 Release UI/API.<br>3. Async LLM Incident RCA assistant.<br>4. GitOps auto-PR & interactive Telegram callback bot.<br>5. Optional S3 `.zst` cold log archive (>200 nodes) & K8s-over-Tunnel relay (NATted K8s clusters without LAN). |
+| **Phase 1 Core (Shipped)** | Complete 3 crates (2 binaries), 8 backend domain modules, 14 PostgreSQL 16 tables, 9 frontend routes (`/login` + 8 sidebar screens), `PostgreSQL` + `Volume/Directory` streaming encrypted backups. |
+| **Phase 2.1 (Active Design)** | Enterprise Multi-DB Streaming Backup & DR (`postgres`, `mysql`, `mongodb`, `valkey`, `volume_dir`; Host CLI + `docker:<container>/...`; Async `202` + `FrameKind::BackupProgress` lease heartbeat; 3-Layer Safe Rollback + Cross-Node/Clone Restore; `statvfs` disk guard + GFS retention; replica-safe lag check; `auto_verify` + failure incident alerting; `bwlimit_kbps` throttling; see [Phase 2.1 Spec](docs/superpowers/specs/2026-11-25-phase2-1-enterprise-multidb-backup-dr-design.md)). |
+| **Phase 2.2 – 2.5 Roadmap** | **2.2**: Multi-path glob logs, giant-file (`50 GB+`) `O(log N)` timestamp seek, `.gz`/`.zst` rotated reader & S3 `.zst` cold archive.<br>**2.3**: Live edge `musl` rollout (`10.10.10.133`), DB replication topology, lag monitoring & Step-Up failover console.<br>**2.4**: DevSecOps posture (TLS cert expiry scanner, host port/config drift audit, zero-downtime `AGENT_AUTH_TOKEN` rotation).<br>**2.5**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API, async LLM Incident RCA, and GitOps PRs + interactive Telegram approvals. |

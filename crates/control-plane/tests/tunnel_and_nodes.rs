@@ -394,6 +394,7 @@ async fn duplicate_agent_connection_rejected_with_409_tunnel_already_active() {
             format!("ws://{addr}/api/v1/agents/tunnel").as_str(),
         ),
         ("AGENT_AUTH_TOKEN", &generate_agent_token(ws)),
+        ("AGENT_HOSTNAME", "edge-invalid-01"),
     ])
     .unwrap();
     let unauth_err = connect_once(

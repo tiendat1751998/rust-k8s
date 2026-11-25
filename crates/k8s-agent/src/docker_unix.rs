@@ -1,4 +1,4 @@
-//! Unix-only `bollard` (`/var/run/docker.sock`) container & exec runtime adapter.
+//! Unix-only `bollard` Docker socket container & exec runtime adapter.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,15 +24,18 @@ use crate::dispatcher::StreamRegistry;
 use crate::docker_ops::{DockerOps, DockerRuntimeFlags, scrub_docker_env};
 use crate::pty_session::{send_stream_close, send_terminal_bytes, send_terminal_exit};
 
-pub(super) const DOCKER_SOCK: &str = "/var/run/docker.sock";
 pub(super) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-pub(super) async fn connect_default_unix() -> DockerOps {
-    if !Path::new(DOCKER_SOCK).exists() {
+pub(super) async fn connect_unix(sock_path: &Path) -> DockerOps {
+    if !sock_path.exists() {
         return DockerOps::unavailable();
     }
-    let Ok(raw_docker) = Docker::connect_with_unix(DOCKER_SOCK, 30, bollard::API_DEFAULT_VERSION)
+    let Some(sock_str) = sock_path.to_str() else {
+        tracing::warn!(path = %sock_path.display(), "non-UTF8 docker socket path; running in bare-metal mode");
+        return DockerOps::unavailable();
+    };
+    let Ok(raw_docker) = Docker::connect_with_unix(sock_str, 30, bollard::API_DEFAULT_VERSION)
     else {
         return DockerOps::unavailable();
     };
@@ -43,7 +46,7 @@ pub(super) async fn connect_default_unix() -> DockerOps {
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "docker API version negotiation skipped; using default client version");
             let Ok(fallback) =
-                Docker::connect_with_unix(DOCKER_SOCK, 30, bollard::API_DEFAULT_VERSION)
+                Docker::connect_with_unix(sock_str, 30, bollard::API_DEFAULT_VERSION)
             else {
                 return DockerOps::unavailable();
             };
@@ -67,6 +70,7 @@ pub(super) async fn connect_default_unix() -> DockerOps {
             flags.set(true, swarm_active);
             DockerOps {
                 client: Some(docker),
+                sock_path: sock_path.to_path_buf(),
                 flags,
             }
         }

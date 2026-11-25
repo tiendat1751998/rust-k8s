@@ -5,6 +5,7 @@ mod backup_exec;
 mod stream_registry;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub use backoff::{SessionEndReason, TunnelConnectError, next_backoff_duration};
+pub use backoff::{
+    SessionEndReason, TunnelConnectError, next_backoff_duration, next_backoff_duration_with_max,
+};
 use backup_exec::{RunBackupInput, RunRestoreInput, execute_backup_cmd, execute_restore_cmd};
 pub use stream_registry::StreamRegistry;
 
@@ -29,18 +32,22 @@ use crate::logs_coalesce::LogStreamHub;
 use crate::logs_query::execute_query_logs;
 use crate::logs_ring::LogRingSlab;
 use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
-use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyCommandSpec, PtyOpenOpts};
+#[cfg(any(test, feature = "test-support"))]
+use crate::pty_session::PtyCommandSpec;
+use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyOpenOpts};
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Timing configuration governing agent keep-alive pings and reconnect checks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TunnelClientConfig {
     pub heartbeat_interval: Duration,
     pub silence_timeout: Duration,
     pub connect_timeout: Duration,
+    pub max_backoff: Duration,
 }
 
 impl Default for TunnelClientConfig {
@@ -49,6 +56,7 @@ impl Default for TunnelClientConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             silence_timeout: DEFAULT_SERVER_SILENCE_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_backoff: DEFAULT_MAX_BACKOFF,
         }
     }
 }
@@ -82,8 +90,12 @@ pub struct AgentDispatcher {
     pub host_shell_enabled: bool,
     pub docker: DockerOps,
     pub started_at: Instant,
+    #[cfg(any(test, feature = "test-support"))]
     pub pty_command_override: Option<PtyCommandSpec>,
     pub pty_max_duration: Duration,
+    proc_root: PathBuf,
+    os_release_path: PathBuf,
+    os_page_size: u64,
     telemetry: Arc<AgentTelemetryState>,
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
@@ -102,25 +114,7 @@ impl AgentDispatcher {
         let slab = LogRingSlab::new(&config.hostname)
             .ok()
             .map(|s| Arc::new(Mutex::new(s)));
-        Self {
-            hostname: config.hostname.clone(),
-            host_shell_enabled: config.enable_host_shell,
-            docker,
-            started_at: Instant::now(),
-            pty_command_override: None,
-            pty_max_duration: DEFAULT_PTY_MAX_DURATION,
-            stream_hub: LogStreamHub::new(telemetry.clone()),
-            telemetry,
-            slab,
-            log_sources: Vec::new(),
-            backup_cfg: BackupRuntimeConfig {
-                workspace_id: config.workspace_id,
-                secrets_env_path: config.secrets_env_path.clone(),
-                s3_writer: config.s3_writer.clone(),
-                secret_overrides: Default::default(),
-            },
-            backup_sem: Arc::new(Semaphore::new(1)),
-        }
+        Self::build_from_parts(config, telemetry, slab, Vec::new(), docker)
     }
 
     pub fn try_from_config(
@@ -138,16 +132,36 @@ impl AgentDispatcher {
         docker: DockerOps,
     ) -> anyhow::Result<Self> {
         let slab = Arc::new(Mutex::new(LogRingSlab::new(&config.hostname)?));
-        Ok(Self {
+        Ok(Self::build_from_parts(
+            config,
+            telemetry,
+            Some(slab),
+            log_sources,
+            docker,
+        ))
+    }
+
+    fn build_from_parts(
+        config: &AgentConfig,
+        telemetry: Arc<AgentTelemetryState>,
+        slab: Option<Arc<Mutex<LogRingSlab>>>,
+        log_sources: Vec<LogSourceSpec>,
+        docker: DockerOps,
+    ) -> Self {
+        Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
             docker,
             started_at: Instant::now(),
+            #[cfg(any(test, feature = "test-support"))]
             pty_command_override: None,
             pty_max_duration: DEFAULT_PTY_MAX_DURATION,
+            proc_root: config.proc_root.clone(),
+            os_release_path: config.os_release_path.clone(),
+            os_page_size: config.os_page_size,
             stream_hub: LogStreamHub::new(telemetry.clone()),
             telemetry,
-            slab: Some(slab),
+            slab,
             log_sources,
             backup_cfg: BackupRuntimeConfig {
                 workspace_id: config.workspace_id,
@@ -156,7 +170,7 @@ impl AgentDispatcher {
                 secret_overrides: Default::default(),
             },
             backup_sem: Arc::new(Semaphore::new(1)),
-        })
+        }
     }
 
     /// Overrides the backup runtime configuration (used by isolated integration tests).
@@ -249,6 +263,8 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::InspectHost {} => {
                 host_ops::inspect_host(
                     self.hostname.clone(),
+                    self.proc_root.clone(),
+                    self.os_release_path.clone(),
                     self.started_at,
                     docker_available,
                     swarm_active,
@@ -258,9 +274,18 @@ impl CommandHandler for AgentDispatcher {
             }
             AgentCommand::ReadJournal { unit, lines } => host_ops::read_journal(&unit, lines).await,
             AgentCommand::SystemdOp { unit, action } => host_ops::systemd_op(&unit, action).await,
-            AgentCommand::ListHostDisks {} => host_ops::list_host_disks().await,
-            AgentCommand::ListHostProcesses { limit } => host_ops::list_host_processes(limit).await,
+            AgentCommand::ListHostDisks {} => {
+                host_ops::list_host_disks(self.proc_root.clone()).await
+            }
+            AgentCommand::ListHostProcesses { limit } => {
+                host_ops::list_host_processes(self.proc_root.clone(), self.os_page_size, limit)
+                    .await
+            }
             AgentCommand::OpenHostPty { cols, rows } => {
+                #[cfg(any(test, feature = "test-support"))]
+                let cmd_override = self.pty_command_override.as_ref();
+                #[cfg(not(any(test, feature = "test-support")))]
+                let cmd_override = None;
                 pty_session::open_host_pty(
                     stream_id,
                     PtyOpenOpts {
@@ -268,7 +293,7 @@ impl CommandHandler for AgentDispatcher {
                         cols,
                         rows,
                         max_duration: self.pty_max_duration,
-                        cmd_override: self.pty_command_override.as_ref(),
+                        cmd_override,
                     },
                     outbound,
                     streams,

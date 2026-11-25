@@ -23,12 +23,27 @@ pub enum TunnelConnectError {
 
 /// Computes jittered exponential backoff clamped between `500 ms` and `30s` (`1s -> 30s` base).
 pub fn next_backoff_duration(attempt: u32, jitter_unit: f64) -> Duration {
-    let base_secs = 1u64.checked_shl(attempt.min(5)).unwrap_or(MAX_BACKOFF_SECS);
-    let capped_secs = base_secs.min(MAX_BACKOFF_SECS);
-    let base_ms = capped_secs.saturating_mul(1000) as f64;
+    next_backoff_duration_with_max(attempt, jitter_unit, Duration::from_secs(MAX_BACKOFF_SECS))
+}
+
+/// Computes jittered exponential backoff clamped between `500 ms` and `max_backoff`.
+pub fn next_backoff_duration_with_max(
+    attempt: u32,
+    jitter_unit: f64,
+    max_backoff: Duration,
+) -> Duration {
+    let max_ms = u64::try_from(max_backoff.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(500);
+    let max_secs = (max_ms / 1000).max(1);
+    let base_secs = 1u64
+        .checked_shl(attempt.min(30))
+        .unwrap_or(max_secs)
+        .min(max_secs);
+    let base_ms = base_secs.saturating_mul(1000).min(max_ms) as f64;
     let clamped = jitter_unit.clamp(0.0, 1.0);
     let jittered_ms = (base_ms * (0.5 + 0.5 * clamped)).round() as u64;
-    Duration::from_millis(jittered_ms.clamp(500, MAX_BACKOFF_SECS * 1000))
+    Duration::from_millis(jittered_ms.clamp(500, max_ms))
 }
 
 #[cfg(test)]
@@ -46,6 +61,18 @@ mod tests {
         assert_eq!(next_backoff_duration(5, 0.0), Duration::from_secs(15));
         assert_eq!(next_backoff_duration(5, 1.0), Duration::from_secs(30));
         assert_eq!(next_backoff_duration(20, 1.0), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff_duration_with_max(7, 1.0, Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            next_backoff_duration_with_max(6, 1.0, Duration::from_secs(120)),
+            Duration::from_secs(64)
+        );
+        assert_eq!(
+            next_backoff_duration_with_max(4, 1.0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
     }
 
     #[tokio::test]

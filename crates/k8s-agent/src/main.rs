@@ -13,18 +13,18 @@ use k8s_agent::config::AgentConfig;
 use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
 use k8s_agent::logs_watcher::LogSourceSpec;
-use k8s_agent::telemetry_proc::{DEFAULT_METRICS_INTERVAL, spawn_proc_collector};
-use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
+use k8s_agent::telemetry_proc::spawn_proc_collector;
+use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,k8s_agent=info"));
+    let config = Arc::new(AgentConfig::from_env().context("loading k8s-agent configuration")?);
+    let filter = EnvFilter::try_new(&config.log_filter)
+        .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let config = Arc::new(AgentConfig::from_env().context("loading k8s-agent configuration")?);
     let telemetry = Arc::new(AgentTelemetryState::new());
-    let docker = DockerOps::connect_default().await;
+    let docker = DockerOps::connect(&config.docker_sock_path).await;
     telemetry.set_docker_status(docker.is_available(), docker.is_swarm_active());
     let shutdown = CancellationToken::new();
 
@@ -48,14 +48,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let collector_handle = spawn_proc_collector(
-        PathBuf::from("/proc"),
-        PathBuf::from("/"),
+        config.proc_root.clone(),
+        config.root_mount.clone(),
         telemetry.clone(),
-        DEFAULT_METRICS_INTERVAL,
+        config.metrics_interval,
         shutdown.child_token(),
     );
 
-    let log_sources = default_log_sources();
+    let log_sources = log_sources_from_paths(&config.log_paths);
     let dispatcher = Arc::new(
         AgentDispatcher::try_from_config_with_docker(
             &config,
@@ -68,11 +68,12 @@ async fn main() -> anyhow::Result<()> {
     let log_handle = dispatcher
         .start_log_pipeline(shutdown.child_token())
         .context("starting k8s-agent log watcher pipeline")?;
+    let tunnel_cfg = config.tunnel_config;
     let tunnel_handle = tokio::spawn(run_tunnel_client(
         config,
         telemetry,
         dispatcher,
-        TunnelClientConfig::default(),
+        tunnel_cfg,
         shutdown.child_token(),
     ));
 
@@ -129,34 +130,13 @@ async fn wait_for_shutdown(shutdown: CancellationToken) {
     }
 }
 
-fn default_log_sources() -> Vec<LogSourceSpec> {
-    if let Ok(raw) = std::env::var("AGENT_LOG_PATHS") {
-        let parsed: Vec<LogSourceSpec> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|entry| match entry.split_once('=') {
-                Some((src, path)) => LogSourceSpec {
-                    source: src.trim().to_owned(),
-                    path: PathBuf::from(path.trim()),
-                },
-                None => LogSourceSpec {
-                    source: format!("host:{entry}"),
-                    path: PathBuf::from(entry),
-                },
-            })
-            .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-
-    ["/var/log/syslog", "/var/log/messages"]
-        .into_iter()
-        .filter(|p| std::path::Path::new(p).exists())
+fn log_sources_from_paths(paths: &[PathBuf]) -> Vec<LogSourceSpec> {
+    paths
+        .iter()
+        .filter(|p| p.exists())
         .map(|p| LogSourceSpec {
-            source: format!("host:{p}"),
-            path: PathBuf::from(p),
+            source: format!("host:{}", p.display()),
+            path: p.clone(),
         })
         .collect()
 }

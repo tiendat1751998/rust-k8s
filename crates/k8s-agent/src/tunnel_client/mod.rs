@@ -18,16 +18,16 @@ use tokio_util::sync::CancellationToken;
 use crate::config::AgentConfig;
 pub use crate::dispatcher::{
     AgentDispatcher, CommandHandler, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEARTBEAT_INTERVAL,
-    DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, StreamRegistry, TunnelClientConfig,
-    TunnelConnectError, next_backoff_duration,
+    DEFAULT_MAX_BACKOFF, DEFAULT_SERVER_SILENCE_TIMEOUT, SessionEndReason, StreamRegistry,
+    TunnelClientConfig, TunnelConnectError, next_backoff_duration, next_backoff_duration_with_max,
 };
 use crate::health::AgentTelemetryState;
 
 pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 
-fn sample_backoff(attempt: u32) -> Duration {
+fn sample_backoff(attempt: u32, max_backoff: Duration) -> Duration {
     let jitter: f64 = rand::thread_rng().gen_range(0.0..=1.0);
-    next_backoff_duration(attempt, jitter)
+    next_backoff_duration_with_max(attempt, jitter, max_backoff)
 }
 
 pub(super) fn build_heartbeat_frame(
@@ -102,7 +102,7 @@ pub async fn run_tunnel_client<H>(
         }
 
         telemetry.inc_reconnects();
-        let delay = sample_backoff(attempt);
+        let delay = sample_backoff(attempt, client_cfg.max_backoff);
         attempt = attempt.saturating_add(1);
 
         tokio::select! {

@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(feature = "test-support")]
 use std::time::Duration;
 
+#[cfg(feature = "test-support")]
 use base64::Engine as _;
+#[cfg(feature = "test-support")]
 use base64::engine::general_purpose::STANDARD as B64;
-use common::{
-    AgentCommand, AgentResponse, ErrorCode, FrameKind, SystemdAction, TerminalStreamFrame,
-    TunnelFrame, ValidatedUnitName,
-};
+use common::{AgentCommand, AgentResponse, ErrorCode, SystemdAction, ValidatedUnitName};
+#[cfg(feature = "test-support")]
+use common::{FrameKind, TerminalStreamFrame, TunnelFrame};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler, StreamRegistry};
 use k8s_agent::docker_ops::{DockerOps, scrub_docker_env};
@@ -15,8 +17,8 @@ use k8s_agent::host_ops::{
     build_journalctl_args, build_systemctl_args, parse_df_output, parse_os_release,
     parse_proc_stat_line, parse_proc_uptime,
 };
+#[cfg(feature = "test-support")]
 use k8s_agent::pty_session::PtyCommandSpec;
-use secrecy::SecretString;
 use tokio::sync::mpsc;
 
 #[test]
@@ -70,18 +72,28 @@ tmpfs            8000000000           0  8000000000   0% /run
     assert_eq!(disks[0].available_bytes, 55_000_000_000);
 }
 
+fn test_agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
+    AgentConfig::from_vars([
+        (
+            "CONTROL_PLANE_URL",
+            "ws://127.0.0.1:8080/api/v1/agents/tunnel",
+        ),
+        (
+            "AGENT_AUTH_TOKEN",
+            "k8sa_00000000-0000-0000-0000-000000000001_testsecret",
+        ),
+        ("AGENT_HOSTNAME", hostname),
+        (
+            "AGENT_ENABLE_HOST_SHELL",
+            if host_shell { "true" } else { "false" },
+        ),
+    ])
+    .unwrap()
+}
+
 #[tokio::test]
-async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enabled() {
-    let cfg_off = AgentConfig {
-        control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
-        auth_token: SecretString::from("tok"),
-        workspace_id: common::WorkspaceId::default(),
-        health_bind: "127.0.0.1:9100".parse().unwrap(),
-        enable_host_shell: false,
-        hostname: "bare-metal-01".into(),
-        secrets_env_path: None,
-        s3_writer: None,
-    };
+async fn open_host_pty_rejects_when_disabled() {
+    let cfg_off = test_agent_cfg("bare-metal-01", false);
     let dispatcher_off =
         AgentDispatcher::from_config_with_docker(&cfg_off, DockerOps::unavailable());
     let (tx, _rx) = mpsc::channel(16);
@@ -101,7 +113,11 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
             ..
         }
     ));
+}
 
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn open_host_pty_streams_and_times_out_when_enabled() {
     // Enabled PTY with cross-platform child echo process (<15ms cmd.exe / /bin/cat) + redaction.
     #[cfg(windows)]
     let (spec, stdin_line) = (
@@ -120,10 +136,7 @@ async fn open_host_pty_rejects_when_disabled_and_streams_and_times_out_when_enab
         b"hello password=topsecretvalue\n".as_slice(),
     );
 
-    let cfg_on = AgentConfig {
-        enable_host_shell: true,
-        ..cfg_off
-    };
+    let cfg_on = test_agent_cfg("bare-metal-01", true);
     let mut dispatcher_on =
         AgentDispatcher::from_config_with_docker(&cfg_on, DockerOps::unavailable());
     dispatcher_on.pty_command_override = Some(spec.clone());
@@ -264,16 +277,7 @@ async fn docker_ops_degrades_gracefully_when_socket_absent_and_masks_secret_env(
         "expected DSN password redacted: {masked:?}"
     );
 
-    let cfg = AgentConfig {
-        control_plane_url: "ws://127.0.0.1:8080/api/v1/agents/tunnel".into(),
-        auth_token: SecretString::from("tok"),
-        workspace_id: common::WorkspaceId::default(),
-        health_bind: "127.0.0.1:9100".parse().unwrap(),
-        enable_host_shell: false,
-        hostname: "bare-metal-01".into(),
-        secrets_env_path: None,
-        s3_writer: None,
-    };
+    let cfg = test_agent_cfg("bare-metal-01", false);
     let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, DockerOps::unavailable());
     let (tx, _rx) = mpsc::channel(8);
     let streams = StreamRegistry::standalone();

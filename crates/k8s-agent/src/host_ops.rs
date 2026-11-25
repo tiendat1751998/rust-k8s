@@ -1,6 +1,7 @@
 //! Allowlisted zero-SSH host operations: `InspectHost`, `ReadJournal`, `SystemdOp`, disk, and process scans.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -149,6 +150,8 @@ fn parse_df_with_scale(
 /// Read-only host OS/kernel/uptime inspection (offloaded to `spawn_blocking`, zero subprocesses).
 pub async fn inspect_host(
     hostname: String,
+    proc_root: PathBuf,
+    os_release_path: PathBuf,
     started_at: Instant,
     docker_available: bool,
     swarm_active: bool,
@@ -156,14 +159,14 @@ pub async fn inspect_host(
 ) -> AgentResponse {
     let fallback_uptime = started_at.elapsed().as_secs();
     let inspected = tokio::task::spawn_blocking(move || {
-        let os_name = std::fs::read_to_string("/etc/os-release")
+        let os_name = std::fs::read_to_string(&os_release_path)
             .ok()
             .and_then(|raw| parse_os_release(&raw))
             .unwrap_or_else(|| std::env::consts::OS.to_owned());
-        let kernel_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        let kernel_version = std::fs::read_to_string(proc_root.join("sys/kernel/osrelease"))
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        let uptime_secs = std::fs::read_to_string(proc_root.join("uptime"))
             .ok()
             .map(|raw| parse_proc_uptime(&raw))
             .filter(|secs| *secs > 0)
@@ -221,8 +224,8 @@ pub async fn systemd_op(unit: &ValidatedUnitName, action: SystemdAction) -> Agen
     }
 }
 
-pub async fn list_host_disks() -> AgentResponse {
-    let fs_types = tokio::task::spawn_blocking(read_proc_mounts)
+pub async fn list_host_disks(proc_root: PathBuf) -> AgentResponse {
+    let fs_types = tokio::task::spawn_blocking(move || read_proc_mounts(&proc_root))
         .await
         .unwrap_or_default();
 
@@ -251,9 +254,16 @@ pub async fn list_host_disks() -> AgentResponse {
     }
 }
 
-pub async fn list_host_processes(limit: u16) -> AgentResponse {
+pub async fn list_host_processes(
+    proc_root: PathBuf,
+    page_size_bytes: u64,
+    limit: u16,
+) -> AgentResponse {
     let clamped = (limit as usize).clamp(1, MAX_ENTRIES);
-    let res = tokio::task::spawn_blocking(move || scan_proc_processes(clamped)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        scan_proc_processes(&proc_root, page_size_bytes, clamped)
+    })
+    .await;
     match res {
         Ok(processes) => AgentResponse::ProcessesList { processes },
         Err(err) => AgentResponse::Error {
@@ -263,9 +273,9 @@ pub async fn list_host_processes(limit: u16) -> AgentResponse {
     }
 }
 
-fn read_proc_mounts() -> HashMap<String, String> {
+fn read_proc_mounts(proc_root: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(raw) = std::fs::read_to_string("/proc/mounts") else {
+    let Ok(raw) = std::fs::read_to_string(proc_root.join("mounts")) else {
         return map;
     };
     for line in raw.lines() {
@@ -278,8 +288,12 @@ fn read_proc_mounts() -> HashMap<String, String> {
     map
 }
 
-fn scan_proc_processes(limit: usize) -> Vec<HostProcessInfo> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+fn scan_proc_processes(
+    proc_root: &Path,
+    page_size_bytes: u64,
+    limit: usize,
+) -> Vec<HostProcessInfo> {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
     };
     let mut processes = Vec::new();
@@ -295,7 +309,7 @@ fn scan_proc_processes(limit: usize) -> Vec<HostProcessInfo> {
         let Ok(raw) = std::fs::read_to_string(stat_path) else {
             continue;
         };
-        if let Some(proc_info) = parse_proc_stat_line(&raw, 4096) {
+        if let Some(proc_info) = parse_proc_stat_line(&raw, page_size_bytes) {
             processes.push(proc_info);
         }
     }
@@ -397,4 +411,58 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> 
         tracing::debug!(error = %err, "command pipe read error");
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn inspect_and_process_list_use_configured_proc_os_release_and_page_size() {
+        let dir = std::env::temp_dir().join(format!("host-ops-cfg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sys/kernel")).unwrap();
+        std::fs::create_dir_all(dir.join("421")).unwrap();
+        let os_release = dir.join("custom-os-release");
+        std::fs::write(&os_release, "PRETTY_NAME=\"Custom Linux 9.4\"\n").unwrap();
+        std::fs::write(dir.join("sys/kernel/osrelease"), "6.8.12-custom\n").unwrap();
+        std::fs::write(dir.join("uptime"), "987.65 1200.00\n").unwrap();
+        std::fs::write(
+            dir.join("421/stat"),
+            "421 (worker-proc) S 1 421 421 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 10 1024 10 0",
+        )
+        .unwrap();
+
+        let resp = inspect_host(
+            "node-x".into(),
+            dir.clone(),
+            os_release,
+            Instant::now(),
+            false,
+            false,
+            false,
+        )
+        .await;
+        match resp {
+            AgentResponse::HostInspect(info) => {
+                assert_eq!(info.os_name, "Custom Linux 9.4");
+                assert_eq!(info.kernel_version, "6.8.12-custom");
+                assert_eq!(info.uptime_secs, 987);
+            }
+            other => panic!("unexpected inspect_host response: {other:?}"),
+        }
+
+        let procs = list_host_processes(dir.clone(), 16384, 10).await;
+        match procs {
+            AgentResponse::ProcessesList { processes } => {
+                assert_eq!(processes.len(), 1);
+                assert_eq!(processes[0].pid, 421);
+                assert_eq!(processes[0].rss_bytes, 10 * 16384);
+            }
+            other => panic!("unexpected list_host_processes response: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

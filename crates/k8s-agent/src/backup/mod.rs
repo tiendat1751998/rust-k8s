@@ -76,7 +76,7 @@ impl BackupExecError {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BackupRuntimeConfig {
     pub workspace_id: WorkspaceId,
     pub secrets_env_path: Option<PathBuf>,

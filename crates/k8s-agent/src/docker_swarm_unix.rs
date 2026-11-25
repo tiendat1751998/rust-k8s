@@ -1,6 +1,7 @@
-//! Unix-only Docker Swarm operations over `bollard` + `/var/run/docker.sock` HTTP.
+//! Unix-only Docker Swarm operations over `bollard` + configured Unix socket HTTP.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use bollard::Docker;
 use bollard::models::{Node, NodeSpecAvailabilityEnum, ServiceSpecMode, ServiceSpecModeReplicated};
@@ -16,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
 use crate::docker_ops::{DockerRuntimeFlags, scrub_docker_env};
-use crate::docker_unix::{DOCKER_SOCK, DOCKER_TIMEOUT, map_bollard_err, timeout_err};
+use crate::docker_unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 
 pub(super) async fn list_swarm_services(
     docker: &Docker,
@@ -174,7 +175,11 @@ pub(super) async fn scale_swarm_service(
     }
 }
 
-pub(super) async fn list_swarm_nodes(docker: &Docker, flags: &DockerRuntimeFlags) -> AgentResponse {
+pub(super) async fn list_swarm_nodes(
+    docker: &Docker,
+    sock_path: &Path,
+    flags: &DockerRuntimeFlags,
+) -> AgentResponse {
     let (docker_available, swarm_active) = flags.snapshot();
     if !swarm_active {
         return AgentResponse::SwarmNodesList {
@@ -184,7 +189,7 @@ pub(super) async fn list_swarm_nodes(docker: &Docker, flags: &DockerRuntimeFlags
         };
     }
     let path = format!("/v{}/nodes", docker.client_version());
-    match docker_unix_request(Method::GET, &path, None).await {
+    match docker_unix_request(sock_path, Method::GET, &path, None).await {
         Ok((200..=299, body)) => match serde_json::from_slice::<Vec<Node>>(&body) {
             Ok(raw_nodes) => {
                 let nodes = raw_nodes
@@ -241,6 +246,7 @@ pub(super) async fn list_swarm_nodes(docker: &Docker, flags: &DockerRuntimeFlags
 
 pub(super) async fn drain_node(
     docker: &Docker,
+    sock_path: &Path,
     flags: &DockerRuntimeFlags,
     target_node: &str,
 ) -> AgentResponse {
@@ -252,7 +258,7 @@ pub(super) async fn drain_node(
     }
     let api_ver = docker.client_version();
     let get_path = format!("/v{api_ver}/nodes/{target_node}");
-    let node: Node = match docker_unix_request(Method::GET, &get_path, None).await {
+    let node: Node = match docker_unix_request(sock_path, Method::GET, &get_path, None).await {
         Ok((200..=299, body)) => match serde_json::from_slice(&body) {
             Ok(n) => n,
             Err(err) => {
@@ -287,7 +293,7 @@ pub(super) async fn drain_node(
         };
     };
     let post_path = format!("/v{api_ver}/nodes/{node_id}/update?version={version}");
-    match docker_unix_request(Method::POST, &post_path, Some(payload)).await {
+    match docker_unix_request(sock_path, Method::POST, &post_path, Some(payload)).await {
         Ok((200..=299, _)) => AgentResponse::CommandOk {
             message: Some(format!("Swarm node {node_id} set to DRAIN")),
             detail: Some(serde_json::json!({ "node_id": node_id, "availability": "drain" })),
@@ -330,12 +336,13 @@ fn http_status_err(status: u16, body: &[u8]) -> AgentResponse {
 }
 
 async fn docker_unix_request(
+    sock_path: &Path,
     method: Method,
     path: &str,
     body: Option<Vec<u8>>,
 ) -> Result<(u16, Vec<u8>), String> {
     let fut = async {
-        let stream = UnixStream::connect(DOCKER_SOCK)
+        let stream = UnixStream::connect(sock_path)
             .await
             .map_err(|e| format!("RUNTIME_UNAVAILABLE: {e}"))?;
         let io = TokioIo::new(stream);

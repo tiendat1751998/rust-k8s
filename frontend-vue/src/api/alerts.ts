@@ -93,6 +93,7 @@ export interface IncidentDto {
 export interface SloSummaryDto {
   target_id: string;
   target_pct: number;
+  window_days?: number;
   actual_pct: number | null;
   error_budget_remaining_pct: number | null;
   measured_samples: number;

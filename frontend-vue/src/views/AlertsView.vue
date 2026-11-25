@@ -121,6 +121,21 @@ const tabs = computed(() => [
   { id: 'slo', label: 'SLOs & Uptime' },
 ]);
 
+const effectiveSloWindowDays = computed<number | null>(() => {
+  const fromSlo = slos.value.find(
+    (s) => typeof s.window_days === 'number' && s.window_days > 0,
+  )?.window_days;
+  if (fromSlo) return fromSlo;
+  const fromSettings = workspaceSettings.value?.slo_window_days;
+  return typeof fromSettings === 'number' && fromSettings > 0 ? fromSettings : null;
+});
+
+const pageDescription = computed(() =>
+  effectiveSloWindowDays.value !== null
+    ? `Threshold alert rules, active operational incidents, and ${effectiveSloWindowDays.value}-day availability SLOs.`
+    : 'Threshold alert rules, active operational incidents, and rolling availability SLOs.',
+);
+
 async function loadAll(): Promise<void> {
   controller?.abort();
   controller = new AbortController();
@@ -271,7 +286,7 @@ onUnmounted(() => controller?.abort());
   <div class="view-container">
     <PageHeader
       title="Alerts & SLOs"
-      description="Threshold alert rules, active operational incidents, and 30-day availability SLOs."
+      :description="pageDescription"
     >
       <template #actions>
         <button
@@ -346,7 +361,7 @@ onUnmounted(() => controller?.abort());
       @load-more="loadMoreRules"
     />
 
-    <SloTab v-else :slos="slos" :loading="loading" :error="errorMessage" @retry="loadAll" />
+    <SloTab v-else :slos="slos" :window-days="effectiveSloWindowDays" :loading="loading" :error="errorMessage" @retry="loadAll" />
 
     <IncidentDetailDrawer
       :open="Boolean(inspectIncident)"

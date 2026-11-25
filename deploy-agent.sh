@@ -140,6 +140,7 @@ if $SUDO test -L /etc/k8s-agent/secrets.env; then
   echo "ERROR: /etc/k8s-agent/secrets.env must not be a symlink" >&2
   exit 1
 elif $SUDO test -f /etc/k8s-agent/secrets.env; then
+  $SUDO chown root:root /etc/k8s-agent/secrets.env
   $SUDO chmod 0600 /etc/k8s-agent/secrets.env
 else
   echo "ERROR: /etc/k8s-agent/secrets.env missing. Provision per docs/DEPLOYMENT.md Step 5 before restarting." >&2
@@ -161,7 +162,7 @@ read_secret_env_var() {
       v = substr(line, idx + 1)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") ||
-          (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27")) {
+          (substr(v, 1, 1) == "\047" && substr(v, length(v), 1) == "\047")) {
         if (length(v) >= 2) v = substr(v, 2, length(v) - 2)
       }
       val = v
@@ -246,12 +247,17 @@ if echo "$local_addrs" | grep -Eq '(0\.0\.0\.0:|\*:|\[::\]:)' || echo "$local_ad
   exit 1
 fi
 
-rss_kib="$(ps -C k8s-agent -o rss= | awk '{sum += $1} END {print sum+0}')"
-if [[ "$rss_kib" -le 0 || "$rss_kib" -ge 20480 ]]; then
-  echo "ERROR: k8s-agent RSS ${rss_kib} KiB violates < 20480 KiB (20 MiB) budget" >&2
+main_pid="$($SUDO systemctl show -p MainPID --value k8s-agent)"
+if [[ ! "$main_pid" =~ ^[0-9]+$ || "$main_pid" -le 0 ]]; then
+  echo "ERROR: could not resolve MainPID for k8s-agent (got '$main_pid')" >&2
   exit 1
 fi
-echo "OK: k8s-agent healthy (/healthz=200, listen=127.0.0.1:9100, rss=${rss_kib}KiB)"
+rss_kib="$(ps -p "$main_pid" -o rss= | awk '{sum += $1} END {print sum+0}')"
+if [[ "$rss_kib" -le 0 || "$rss_kib" -ge 20480 ]]; then
+  echo "ERROR: k8s-agent MainPID=${main_pid} RSS ${rss_kib} KiB violates < 20480 KiB (20 MiB) budget" >&2
+  exit 1
+fi
+echo "OK: k8s-agent healthy (/healthz=200, listen=127.0.0.1:9100, pid=${main_pid}, rss=${rss_kib}KiB)"
 REMOTE_EOF
 
 deploy_local() {

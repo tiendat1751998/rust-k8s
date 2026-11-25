@@ -10,7 +10,9 @@ EnvironmentFile=/etc/k8s-agent/secrets.env
 ExecStart=/usr/local/bin/k8s-agent
 Restart=always
 RestartSec=5
-MemoryMax=64M
+# Idle RSS stays < 20 MiB; allow burst headroom for child pg_dump/pg_restore + zstd + 5 MiB S3 buffer.
+MemoryHigh=64M
+MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
@@ -19,7 +21,10 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 LockPersonality=true
 ReadOnlyPaths=/proc
-ReadWritePaths=-/var/run/docker.sock
+ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket
+# Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
+#   sudo systemctl edit k8s-agent
+# setting e.g. ReadWritePaths=/srv/backups ... and/or ProtectHome=read-only (or false).
 
 [Install]
 WantedBy=multi-user.target

@@ -22,7 +22,7 @@ flowchart LR
 
 | Component | Bind / Target | Protocol | Auth / Access Boundary | Resource Target |
 | :--- | :--- | :--- | :--- | :--- |
-| **`control-plane`** (`crates/control-plane`) | `0.0.0.0:8080` | HTTPS / WSS / SSE | Argon2id + HS256 JWT (`15m`) + `APP_COOKIE_SECURE` Refresh Cookie + `APP_HSTS_ENABLED` + `PUBLIC_CONTROL_PLANE_URL` + TOTP Step-Up (`30s`) | `40–120 MiB` RSS (`256 MiB` limit) |
+| **`control-plane`** (`crates/control-plane`) | `0.0.0.0:8080` | HTTPS / WSS / SSE | Argon2id + HS256 JWT (`15m`) + `APP_COOKIE_SECURE` Refresh Cookie + `APP_HSTS_ENABLED` + `PUBLIC_CONTROL_PLANE_URL` + TOTP Step-Up (`30s`) | `40–120 MiB` RSS (`512 MiB` limit) |
 | **Vite Dev Server** (`frontend-vue`) | `127.0.0.1:3000` | HTTP / WS proxy | Dev-only proxy `/api` & `/ws` -> `:8080` (prod uses `rust-embed`) | Dev workstation only |
 | **`k8s-agent` Health** (`crates/k8s-agent`) | `127.0.0.1:9100` | HTTP (`GET /healthz`, `/metrics`) | **Loopback-only**; **zero public/LAN listening ports** | `< 20 MiB` RSS, `< 0.5%` idle CPU |
 | **Agent Outbound Tunnel** | `:8080/api/v1/agents/tunnel` | Outbound Keep-Alive WSS/TLS | Per-node token (`SHA-256` -> `nodes.agent_token_hash`, `ct_eq`) | `15s` Ping/Pong, `45s` offline TTL |

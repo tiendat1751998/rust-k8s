@@ -74,7 +74,8 @@ k8sagents-rust/
 │   │   ├── src/backups/{mod,policies,scheduler,runs,verify,restore,s3_auditor,s3_sigv4}.rs
 │   │   └── src/automation/{mod,playbooks,runner,settings,members,audit,channel_test}.rs
 │   └── k8s-agent/
-│       └── src/{main,tunnel_client,telemetry_proc,logs_ring,docker_ops,host_ops,health,config/{mod,parsers,tests},backup/{mod,crypto_stream,volume_tar,s3_writer}}.rs
+│       └── src/{lib,main,health,host_ops,docker_ops,docker_unix,docker_swarm_unix,telemetry_proc,logs_ring,logs_coalesce,pty_session}.rs
+│       └── src/{config/{mod,parsers,tests},dispatcher/{mod,backoff,backup_exec,stream_registry},tunnel_client/{mod,io},logs_query/{mod,scanner},logs_watcher/{mod,tail},backup/{mod,codec,crypto_stream,pg_driver,s3_writer,secrets,sigv4,tar_guard,volume_tar}}.rs
 └── frontend-vue/src/
     ├── {main.ts,App.vue,style.css,router/index.ts,composables/useLogStream.ts}
     ├── api/{client,telemetry,hosts,workloads,logs,alerts,backups,automation,settings}.ts

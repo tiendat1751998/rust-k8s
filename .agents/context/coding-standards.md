@@ -95,4 +95,4 @@ Every Rust change must pass locally before `reviewer` sign-off (production `--re
 cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 
-Keep Phase 1 strictly within the locked scope (`PostgreSQL` + `Volume/Directory` backups); Phase 2 backlog items (`MySQL/MariaDB`, `MongoDB`, and `Valkey` in-memory RDB snapshot backup drivers, Helm v3 UI/API, async LLM RCA, GitOps/Telegram bot, S3 `.zst` cold logs, K8s-over-Tunnel relay) remain out of scope until Phase 1 stabilizes.
+Phase 1 (`PostgreSQL` + `Volume/Directory` encrypted backups) plus `ADR-009` hardening are complete on `HEAD`. Phase 2.1 (`T017`–`T022`: `MySQL/MariaDB`, `MongoDB`, and `Valkey` RDB snapshot drivers, `docker:<container>/...` exec, async `202` jobs, `pre_restore`/rollback, GFS retention, and failure alerts) is the active `PENDING` Wave 6 backlog; Phases 2.2–2.5 (`Helm v3` UI/API, async LLM RCA, GitOps/Telegram callbacks, S3 `.zst` cold logs, K8s-over-Tunnel relay) remain future roadmap epics.

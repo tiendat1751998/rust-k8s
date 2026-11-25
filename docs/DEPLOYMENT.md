@@ -228,7 +228,7 @@ APP_HSTS_ENABLED=true
 S3_AUDITOR_ACCESS_KEY_ID=<READ_ONLY_S3_AUDITOR_ACCESS_KEY>
 S3_AUDITOR_SECRET_ACCESS_KEY=<READ_ONLY_S3_AUDITOR_SECRET_KEY>
 S3_AUDITOR_REGION=<S3_REGION_EG_us-east-1>
-# Optional S3-compatible HTTPS endpoint (must use https:// in production builds)
+# Optional S3-compatible HTTPS endpoint (userinfo/query/fragment rejected; https:// enforced in S3AuditorClient unless test-support enabled)
 # S3_AUDITOR_ENDPOINT_URL=https://s3.example.com
 
 RUST_LOG=info,control_plane=info
@@ -256,14 +256,22 @@ EnvironmentFile=/etc/k8s-control/control-plane.env
 ExecStart=/usr/local/bin/control-plane
 Restart=always
 RestartSec=5
-MemoryMax=256M
+# Concurrent 64 MiB Argon2id KDF lanes on >=4-core hosts need > 256 MiB headroom.
+MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=yes
 ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# If verifying/pruning local_nfs artifacts on this host, add a drop-in via `sudo systemctl edit k8s-control-plane`:
+#   ReadWritePaths=/srv/backups
 
 [Install]
 WantedBy=multi-user.target
@@ -373,7 +381,7 @@ PG_BACKUP_DSN=postgres://backup_reader:<CHANGE_ME>@127.0.0.1:5432/prod_db
 AWS_ACCESS_KEY_ID=<WRITE_ONLY_S3_ACCESS_KEY>
 AWS_SECRET_ACCESS_KEY=<WRITE_ONLY_S3_SECRET_KEY>
 AWS_REGION=<S3_REGION_EG_us-east-1>
-# Optional S3-compatible HTTPS endpoint (must use https:// in production builds)
+# Optional S3-compatible HTTPS endpoint (userinfo/query/fragment rejected; https:// enforced when signing S3 requests unless test-support enabled)
 # AWS_ENDPOINT_URL=https://s3.example.com
 
 RUST_LOG=info,k8s_agent=info
@@ -404,13 +412,21 @@ EnvironmentFile=/etc/k8s-agent/secrets.env
 ExecStart=/usr/local/bin/k8s-agent
 Restart=always
 RestartSec=5
-MemoryMax=64M
+# Idle RSS stays < 20 MiB; allow burst headroom for child pg_dump/pg_restore + zstd + 5 MiB S3 buffer.
+MemoryHigh=64M
+MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=yes
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
 ReadOnlyPaths=/proc
-ReadWritePaths=-/var/run/docker.sock
+ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket
+# Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
+#   sudo systemctl edit k8s-agent
+# setting e.g. ReadWritePaths=/srv/backups ... and/or ProtectHome=read-only (or false).
 
 [Install]
 WantedBy=multi-user.target

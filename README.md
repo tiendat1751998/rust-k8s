@@ -62,7 +62,7 @@ All runtime configuration is parsed at startup in `crates/control-plane/src/conf
 
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `MIGRATOR_DATABASE_URL` | `None` (falls back to `DATABASE_URL`) | Dedicated schema-owner DSN for `sqlx` migrations when `DATABASE_URL` uses `NOBYPASSRLS` |
+| `MIGRATOR_DATABASE_URL` | `None` (skips startup DDL) | Dedicated schema-owner DSN for startup `sqlx` migrations & upcoming partition pre-creation; when unset/blank, `control-plane` skips startup migrations & partition DDL (does NOT fall back to `DATABASE_URL`) |
 | `CONTROL_PLANE_ADDR` | `0.0.0.0:8080` | Bind `SocketAddr` for HTTP/WS API and embedded SPA |
 | `PUBLIC_CONTROL_PLANE_URL` | `None` | Public origin (`http(s)://` or `ws(s)://`) used to derive enrollment `wss://` tunnel URLs behind reverse proxies |
 | `APP_COOKIE_SECURE` | `true` | Sets `Secure` flag on refresh cookie (`false` ONLY for plain-HTTP local dev) |
@@ -72,9 +72,9 @@ All runtime configuration is parsed at startup in `crates/control-plane/src/conf
 | `S3_AUDITOR_ACCESS_KEY_ID` | `None` | Optional read-only S3 IAM access key; must pair with `S3_AUDITOR_SECRET_ACCESS_KEY` and `S3_AUDITOR_REGION` |
 | `S3_AUDITOR_SECRET_ACCESS_KEY` | `None` | Paired read-only S3 IAM secret key |
 | `S3_AUDITOR_REGION` | `None` | **Mandatory** whenever `S3_AUDITOR_*` keys are configured (startup fails fast if omitted) |
-| `S3_AUDITOR_ENDPOINT_URL` | `None` | Custom S3-compatible endpoint (`https://` enforced unless compiled with `test-support`) |
-| `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base (`https://` enforced in production builds) |
-| `ALLOW_PRIVATE_WEBHOOK_CIDRS` | `false` | Permit private/LAN CIDR webhook targets (`true` only for trusted internal receivers) |
+| `S3_AUDITOR_ENDPOINT_URL` | `None` | Custom S3-compatible endpoint (clean URL checked at startup; userinfo/query/fragment rejected and `https://` enforced when constructing `S3AuditorClient` unless `test-support` is enabled) |
+| `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base (`https://` enforced at `AppConfig` startup unless built with `test-support`) |
+| `ALLOW_PRIVATE_WEBHOOK_CIDRS` | `""` (empty) | Comma-separated IP/CIDR allowlist for private webhook targets (e.g. `10.0.0.0/8,192.168.0.0/16`); **NOT** a boolean (setting `false` fails startup `IpCidr::parse`) |
 
 #### Bootstrap, Pools, JWT, Rate Limits, Retention, SLO & Background Intervals
 
@@ -101,13 +101,13 @@ All runtime configuration is parsed at startup in `crates/control-plane/src/conf
 | `AWS_ACCESS_KEY_ID` | `None` | Write-only S3 IAM key for streaming backups |
 | `AWS_SECRET_ACCESS_KEY` | `None` | Paired S3 IAM secret key |
 | `AWS_REGION` | `None` | **Mandatory** whenever `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` are set |
-| `AWS_ENDPOINT_URL` | `None` | Optional custom S3 endpoint (`S3_ENDPOINT_URL` alias; `https://` in prod) |
+| `AWS_ENDPOINT_URL` | `None` | Optional custom S3 endpoint (`S3_ENDPOINT_URL` alias; userinfo/query/fragment rejected and `https://` enforced when signing S3 requests unless `test-support` is enabled) |
 | `AGENT_LOG_PATHS` | `/var/log/syslog,/var/log/messages` | Comma-separated paths or `<source>=<path>` entries |
 | `AGENT_DOCKER_SOCK` | `/var/run/docker.sock` | Docker Engine / Swarm socket path |
 | `AGENT_PROC_ROOT` | `/proc` | Linux procfs mount root |
 | `AGENT_ROOT_MOUNT` | `/` | Root filesystem mount for disk telemetry |
 | `AGENT_OS_RELEASE_PATH` | `/etc/os-release` | Host OS identification file |
-| `AGENT_OS_PAGE_SIZE` | Dynamic (`/proc/self/auxv`) | Positive override; defaults on Linux to runtime `AT_PAGESZ` (`6`) from `/proc/self/auxv` |
+| `AGENT_OS_PAGE_SIZE` | Dynamic (`/proc/self/auxv`) | Power-of-two `>= 4096` override (default: Linux `/proc/self/auxv` `AT_PAGESZ`; non-Linux test builds: `4096`) |
 | `AGENT_METRICS_INTERVAL_SECS` | `15` | `/proc` telemetry sampling interval |
 | `AGENT_HEARTBEAT_INTERVAL_SECS` | `15` | Tunnel heartbeat cadence |
 | `AGENT_SERVER_SILENCE_TIMEOUT_SECS` | `45` | Server silence reconnect trigger |

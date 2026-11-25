@@ -19,7 +19,7 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
 
 - **Consumes (Verified Existing Code & `T017`)**:
   - `crates/control-plane/src/backups/{mod.rs,dto.rs,policies.rs,dispatch.rs,restore.rs,scheduler.rs,verify.rs,runs.rs,validation.rs,s3_auditor.rs}`
-  - `crates/control-plane/src/inventory/tunnel_session.rs:279-335` (`FrameKind::*` match arm) and `tunnel_hub.rs` (`495` LOC — delegate progress handling out to `backups/progress.rs` without bloating `tunnel_hub.rs >= 500` LOC)
+  - `crates/control-plane/src/inventory/tunnel_session.rs:328-381` (`match frame.kind` `FrameKind::*` arm) and `tunnel_hub.rs` (`497` LOC — delegate progress handling out to `backups/progress.rs` without bloating `tunnel_hub.rs >= 500` LOC)
   - `crates/control-plane/src/alerts/{incidents.rs,notifiers.rs,evaluator.rs}` (`idx_incidents_open_fp`, `NotifierClient`, `build_incident_notifications`, `SystemEvent::IncidentFired`)
   - From `T017`: migration `0006` columns, `BackupDriver` (5 variants), `BackupJobPhase`, `BackupProgressFrame`, `FrameKind::BackupProgress`, `BackupDriverOptions`, `RetentionPolicySpec`
 - **Target Files (`< 500` LOC each)**:
@@ -32,7 +32,7 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
   - `crates/control-plane/src/backups/{scheduler.rs,gfs_retention.rs}` *(new)* — Unify `scheduler.rs` on `dto::POLICY_COLUMNS` and `locked_until = now() + make_interval(secs => timeout_secs)`, plus GFS (`daily`/`weekly`/`monthly`) retention pruner keeping `>= 1` `succeeded` snapshot and expired-lease recovery.
   - `crates/control-plane/src/backups/storage_summary.rs` *(new)* — `GET /api/v1/backups/storage/summary` (`viewer+`).
   - `crates/control-plane/src/backups/backup_alerts.rs` *(new)* — Deduplicated Critical incident upsert (`fingerprint = "backup_policy_failed:<policy_id>"`, `rule_id: None`) + `workspaces.settings` lookup + post-TX `NotifierClient::dispatch_pending` delivery + auto-resolve on next succeeded run.
-  - `crates/control-plane/src/lib.rs`, `crates/control-plane/src/alerts/{evaluator.rs,notifiers.rs}`, `crates/control-plane/src/automation/runner.rs`, `crates/control-plane/tests/{automation_pg_flows,http_kernel_probes}.rs` — Update `IncidentEventPayload.rule_id: Option<RuleId>` (`lib.rs:279`, `runner.rs:469-473`) and adjust evaluator, workspace-channel `PendingNotification` builder, and test struct constructors.
+  - `crates/control-plane/src/lib.rs`, `crates/control-plane/src/alerts/{evaluator.rs,notifiers.rs}`, `crates/control-plane/src/automation/runner.rs`, `crates/control-plane/tests/{automation_pg_flows,http_kernel_probes}.rs` — Update `IncidentEventPayload.rule_id: Option<RuleId>` (`lib.rs:279`, `runner.rs:468-472`) and adjust evaluator, workspace-channel `PendingNotification` builder, and test struct constructors.
   - `crates/control-plane/tests/{backups_pg_tunnel_e2e,backups_pg_flows}.rs` — Update `/trigger` and `/restore` assertions from synchronous `200 OK` to `202 Accepted` async polling to terminal status, plus `pre_restore` + `/rollback` integration coverage.
 - **Produces**:
 

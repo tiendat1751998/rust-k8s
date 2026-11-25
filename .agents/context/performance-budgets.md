@@ -41,7 +41,7 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 | Operation | p50 | p99 | Timeout / Failure Policy |
 | :--- | :--- | :--- | :--- |
 | **`GET /healthz`** | **`< 1 ms`** | **`< 5 ms`** | Pure in-memory Axum handler; zero DB/network calls. |
-| **`GET /readyz`** | **`< 1 ms`** | **`< 5 ms`** | Reads lock-free atomic/in-memory state refreshed every **`10s`** by background probe worker (zero per-request blocking; zero fake 5-minute TTL masks). |
+| **`GET /readyz`** | **`< 1 ms`** | **`< 5 ms`** | Reads lock-free watch snapshot refreshed every **`10s`** (`READINESS_PROBE_INTERVAL_SECS`; stale cutoff `max(interval * 3, 30s)`) by background probe worker (zero per-request blocking; zero fake masks). |
 | **PG16 Point Read (`PK`/`UUID` + RLS)** | **`< 3 ms`** | **`< 15 ms`** | Indexed lookup on LAN PostgreSQL 16 (`SELECT NULLIF(current_setting(...))` evaluated once per query). |
 | **PG16 Filtered List (`LIMIT <= 100`)** | **`< 10 ms`** | **`< 40 ms`** | Keyset cursor pagination + composite `(workspace_id, ...)` indexes. |
 | **Argon2id Login (`64 MiB`, `t=3`, `p=1`)** | **`50–150 ms`** | **`< 250 ms`** | Offloaded to `spawn_blocking` + semaphore concurrency guard to protect executor & RAM. |

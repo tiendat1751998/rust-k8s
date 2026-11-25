@@ -22,9 +22,9 @@
 - Before closing any parallel wave, run `git worktree list` and `git branch --no-merged` to ensure zero completed subagent branches remain stranded.
 
 ## 3. Mandatory Pre-Merge Rust Verification & `reviewer` Gate
-Every Rust PR/handoff MUST pass this exact verification gate before `reviewer` sign-off:
+Every Rust PR/handoff MUST pass this exact verification gate before `reviewer` sign-off (production `--release` binaries compile separately **without** `test-support`):
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets
+cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 `reviewer` audits every diff for:
 1. Zero production `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `let _ = fallible()`, or unjustified `unsafe`.
@@ -32,6 +32,7 @@ cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D wa
 3. Parameterized `sqlx` queries, `workspace_id` RLS isolation, and zero secrets in code/logs/scratch.
 4. `ponytail` simplicity (concrete structs/plain functions, zero speculative traits/macros) and `< 500 lines/file` (`<= 450` `.vue`).
 5. Zero fake/mock/seed-theater code (`--` for offline nodes, explicit unmeasured sentinels).
+6. Configuration & feature isolation (`LES-007`): zero `std::env::var` outside `config/`, zero orphaned `::default()` production wiring, zero silent `00000000-0000-0000-0000-000000000001` tenant fallbacks (`400 INVALID_INPUT` on missing `X-Workspace-Id`), and all test-only HTTP/TLS/SSRF overrides gated behind `#[cfg(any(test, feature = "test-support"))]`.
 
 ## 4. 5-Gate Zero-Theater E2E QA Definition of Done (`LES-002`, `LES-003`)
 A passing unit test suite NEVER suffices to declare a UI or Full-Stack task done. Every UI/Full-Stack task MUST pass all 5 gates:

@@ -59,21 +59,22 @@ k8sagents-rust/
 │   ├── postgres/init-roles.sh                     # k8sagents_migrator + app_user NOBYPASSRLS
 │   └── systemd/{k8s-control-plane,k8s-agent}.service
 ├── crates/
-│   ├── common/src/{lib,ids,error,tunnel,redactor}.rs
+│   ├── common/src/{lib,ids,error,tunnel,redactor,s3}.rs
 │   ├── control-plane/
 │   │   ├── migrations/0001_identity_and_rbac.sql .. 0005_audit_and_rls.sql
-│   │   ├── src/{main,lib,config,db,error,spa}.rs
+│   │   ├── src/{main,lib,db,error,spa}.rs
+│   │   ├── src/config/{mod,parsers,sections,tests}.rs
 │   │   ├── src/http/{mod,probes,middleware}.rs
-│   │   ├── src/auth/{mod,password,jwt,totp,rbac,handlers}.rs
+│   │   ├── src/auth/{mod,password,jwt,totp,rbac,handlers,profile,refresh,totp_handlers,api_keys}.rs
 │   │   ├── src/inventory/{mod,tunnel_hub,tokens,hosts,clusters,pty_proxy}.rs
 │   │   ├── src/workloads/{mod,docker,k8s,k8s_streams}.rs
 │   │   ├── src/telemetry/{mod,ingest,rollup,handlers}.rs
 │   │   ├── src/logs/{mod,query,ws_stream}.rs
-│   │   ├── src/alerts/{mod,rules,evaluator,incidents,notifiers,slo}.rs
-│   │   ├── src/backups/{mod,policies,scheduler,runs,verify,restore}.rs
-│   │   └── src/automation/{mod,playbooks,runner,settings,members,audit}.rs
+│   │   ├── src/alerts/{mod,rules,evaluator,incidents,notifiers,slo,ssrf}.rs
+│   │   ├── src/backups/{mod,policies,scheduler,runs,verify,restore,s3_auditor,s3_sigv4}.rs
+│   │   └── src/automation/{mod,playbooks,runner,settings,members,audit,channel_test}.rs
 │   └── k8s-agent/
-│       └── src/{main,config,tunnel_client,telemetry_proc,logs_ring,docker_ops,host_ops,backup/{mod,crypto_stream,volume_tar,s3_writer}}.rs
+│       └── src/{main,tunnel_client,telemetry_proc,logs_ring,docker_ops,host_ops,health,config/{mod,parsers,tests},backup/{mod,crypto_stream,volume_tar,s3_writer}}.rs
 └── frontend-vue/src/
     ├── {main.ts,App.vue,style.css,router/index.ts,composables/useLogStream.ts}
     ├── api/{client,telemetry,hosts,workloads,logs,alerts,backups,automation,settings}.ts
@@ -117,7 +118,7 @@ k8sagents-rust/
 
 1. **Lifecycle**: `PENDING` -> `IN_PROGRESS` (on branch `feat/T0XX-...`) -> `COMPLETED` (move task file to [`.agents/tasks/done/`](./done/.gitkeep) and delete merged branch + `git worktree prune`).
 2. **Routing**: Rust tasks route exclusively to `rust-backend-coder`; PostgreSQL DDL to `database-engineer`/`rust-backend-coder`; UI to `frontend-coder`; packaging to `devops`; E2E to `qa-test-engineer`.
-3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets` with zero panics, zero mock theater, and `< 500` LOC/file (`<= 450` `.vue`).
+3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` with zero panics, zero mock theater, and `< 500` LOC/file (`<= 450` `.vue`). Production `--release` binaries MUST compile without `test-support`.
 
 ### Task Catalog (`001`–`016` — All `16/16` Completed & Archived in `done/`)
 
@@ -144,7 +145,7 @@ k8sagents-rust/
 
 | Wave | Task IDs | Concurrency | Gate / Exit Criteria |
 | :--- | :--- | :--- | :--- |
-| **Wave 6A** (`PENDING`) | [T017](./017-phase2-1-common-contracts-and-migration-0006.md) | 1 (`rust-backend-coder` + `database-engineer`) | Migration `0006` (14 PG16 tables preserved); `BackupDriver` (5 drivers), `FrameKind::BackupProgress = 8`, `BackupDriverOptions`, `RetentionPolicySpec`, and workspace match-arm compatibility tested (`cargo test --all-targets`). |
+| **Wave 6A** (`PENDING`) | [T017](./017-phase2-1-common-contracts-and-migration-0006.md) | 1 (`rust-backend-coder` + `database-engineer`) | Migration `0006` (14 PG16 tables preserved); `BackupDriver` (5 drivers), `FrameKind::BackupProgress = 8`, `BackupDriverOptions`, `RetentionPolicySpec`, and workspace match-arm compatibility tested (`cargo test --workspace --all-targets --all-features`). |
 | **Wave 6B** (`PENDING`) | [T018](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md) | 1 (`rust-backend-coder`) | `exec_transport` (Host + `#[cfg(unix)]` `bollard` Docker) + `#[cfg(unix)]` `rustix::fs::statvfs` disk guard (`temp_dir` / `dest_uri`) + throttling + `pg_driver`/`volume_tar` atomic swap (`T018`). |
 | **Wave 6C** (`PENDING`) | [T019](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md) | 1 (`rust-backend-coder`, depends on `T018`) | `mysql`/`mongodb`/`valkey` CRC-64/Jones & AOF stop-swap auto-rollback drivers layered on `T018` (`#[cfg(unix)]` `bollard` upload/exec + `MONGODB_URI` stdin JS for `mongosh`, zero `backup/mod.rs` parallel conflict). |
 | **Wave 6D** (`PENDING`) | [T020](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md) | 1 (`rust-backend-coder`) | `202 Accepted` async jobs, `BackupProgress` + `scheduler.rs` unified `timeout_secs` lease, Cross-Node/Clone/`pre_restore`/`/rollback`, `s3_sigv4` `clamp(1, 3600)`, `auto_verify`, GFS retention, `/storage/summary`, failure incident alerts (`rule_id: None`) + `NotifierClient::dispatch_pending` + auto-resolve. |

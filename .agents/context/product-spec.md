@@ -24,7 +24,7 @@
 | Persona | Canonical Role | Fleet Size | Primary Goals & Workflows |
 | :--- | :--- | :--- | :--- |
 | **Solo Self-Hoster / Platform Owner** | `admin` | `1–15` nodes | Deploy single binary + PG16 in 5 minutes; enroll VPS/homelab nodes; configure encrypted `postgres` & `volume_dir` backups to S3 WORM or NFS; manage users & Host PTY. |
-| **DevOps / SRE Lead** | `admin` | `15–200` nodes | Isolate environments via PostgreSQL RLS workspaces (`default: 00000000-0000-0000-0000-000000000001`); enforce TOTP 2FA & 30s Step-Up gates; manage alert rules, playbooks, and audit exports. |
+| **DevOps / SRE Lead** | `admin` | `15–200` nodes | Isolate environments via PostgreSQL RLS workspaces (migration `0001` seeds initial `default` workspace `00000000-0000-0000-0000-000000000001`; all tenant routes require explicit `X-Workspace-Id` with zero silent runtime fallback); enforce TOTP 2FA & 30s Step-Up gates; manage alert rules, playbooks, and audit exports. |
 | **On-Call Engineer** | `operator` | `1–200` nodes | Triage active incidents (`ack`/`resolve`); inspect live `100 ms` micro-batched logs; scale/restart/rollback K8s & Docker workloads; drain nodes (with Step-Up); run Container Exec WS. |
 | **Auditor / Read-Only Reviewer** | `viewer` | `1–200` nodes | Inspect overview telemetry, host health, workload status, logs, alert history, and backup verification ledger without mutation permissions. |
 

@@ -57,10 +57,21 @@
 
 ## ADR-007: Embedded Vue 3 SPA & Workspace-Scoped RLS from Day 1
 
-- **Decision**: Embed `frontend-vue` inside `control-plane :8080` via `rust-embed` (Vite dev server `:3000`) using the Calm Operational Design System (`tokens.css`), and seed default workspace `00000000-0000-0000-0000-000000000001` behind PostgreSQL RLS.
+- **Decision**: Embed `frontend-vue` inside `control-plane :8080` via `rust-embed` (Vite dev server `:3000`) using the Calm Operational Design System (`tokens.css`), seed initial workspace `00000000-0000-0000-0000-000000000001` in migration `0001` (or `BOOTSTRAP_WORKSPACE_*`), and isolate every tenant query behind PostgreSQL RLS (`SELECT set_config('app.workspace_id', $1, true)`).
 - **Rationale**:
   - Single-binary deployment requires zero extra web containers or static CDN setup.
-  - Seeding one default workspace makes single-organization self-hosting zero-friction while guaranteeing zero-migration multi-tenant / multi-environment isolation later.
+  - Seeding an initial workspace row keeps single-organization bootstrap simple while enforcing strict multi-tenant RLS isolation (extended by `ADR-009` / `DEC-010` to forbid silent runtime fallbacks to `00000000-0000-0000-0000-000000000001`).
+
+## ADR-009: Production Configuration Externalization, Zero-Fallback Tenant Isolation, S3/TOTP Hardening & `test-support` Feature Isolation
+
+> Cross-reference: [`decision_log.jsonl`](../memory/decision_log.jsonl) (`DEC-008` Phase 1 baseline, `DEC-009` Phase 2.1 Multi-DB Backup & DR architecture, **`DEC-010`** implementing `ADR-009`).
+
+- **Decision**:
+  1. **Single-Source Configuration & Fail-Fast Validation**: Externalize all runtime knobs (`AppConfig` in `crates/control-plane/src/config/{mod,parsers,sections}.rs`, `AgentConfig` in `crates/k8s-agent/src/config/{mod,parsers}.rs`), eliminate orphaned `::default()` production wiring (e.g., `NotifierClient::from_config`), and fail fast at startup when `S3_AUDITOR_REGION` or `AWS_REGION` is omitted with S3 keys or when non-TLS `http://` S3/Telegram URLs are supplied in production.
+  2. **Zero Silent Tenant Fallbacks**: Delete `WorkspaceId::default_workspace()` / `DEFAULT_WORKSPACE_ID` fallback usage from production runtime paths. Tenant `/api/v1/*` routes and WebSockets require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing/blank) or bound API-key scope; `/api/v1/auth/{login,login/mfa,refresh,logout,me}` resolve workspace membership directly from `workspace_members` (`403 FORBIDDEN` if empty), and `/me` narrows `profile.workspaces` when authenticated via scoped API key.
+  3. **Auth, Settings/SLO, S3 & Agent Runtime Hardening**: Reject API-key / non-session callers with `403 FORBIDDEN` on `/api/v1/auth/totp/{enroll,verify}`; expose per-workspace `slo_target_pct` (`(0.0, 100.0]`) and `slo_window_days` (`1..=365`) on `GET/PUT /api/v1/settings` and `GET /api/v1/alerts/slos`; consolidate SigV4/URI encoding (`aws_pct_encode`) and traversal/backslash rejection (`validate_s3_key`) in shared `crates/common::s3`; compute `/readyz` staleness dynamically as `max(READINESS_PROBE_INTERVAL_SECS * 3, 30s)`; detect Linux host memory page size dynamically via `/proc/self/auxv` (`AT_PAGESZ = 6`); and derive enrollment tunnel URLs via `PUBLIC_CONTROL_PLANE_URL`.
+  4. **Cargo `test-support` Feature Isolation**: Gate all test-only insecure HTTP/SSRF/loopback relaxations and helpers behind `#[cfg(any(test, feature = "test-support"))]` so release binaries (`cargo build --release --bin control-plane`, `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) ship zero test bypasses while full CI runs clippy on both `--lib --bins` and `--all-targets --all-features`.
+- **Rationale**: Prevents cross-tenant fallback bugs, fail-open SSRF/TLS configurations, silent default-config drift, and test helper leakage into release artifacts.
 
 ## Phase 1 Core vs Phase 2 Future Backlog
 

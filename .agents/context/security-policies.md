@@ -22,14 +22,14 @@
 - Storage: PHC hash string in `users.password_hash`; plaintext secrets zeroized immediately after verification.
 
 ### Short-Lived JWT + Rotating SHA-256 Hashed Refresh Tokens
-- **Access Token (JWT)**: `15 min` TTL (`EdDSA` Ed25519 or `HS256`, never `alg=none`), verified on `exp`, `nbf`, `iss`.
+- **Access Token (JWT)**: `15 min` default TTL (`JWT_ACCESS_TTL_SECS=900`, `HS256` only — `alg=none` and alternate `crit` headers rejected), verified on `exp`, `nbf`, `iss`.
 - **Refresh & API Keys (`auth_sessions`)**: `token_kind IN ('refresh', 'api_key')`.
   - Database stores ONLY **`SHA-256(token)`** in `auth_sessions.token_hash` — never plaintext.
-  - Refresh tokens rotate atomically per `/api/v1/auth/refresh` in `HttpOnly; Secure; SameSite=Strict` cookies.
+  - Refresh tokens rotate atomically per `/api/v1/auth/refresh` in `HttpOnly; SameSite=Strict` cookies (`Secure` enforced via `APP_COOKIE_SECURE=true` default in production; `false` permitted strictly for local plain-HTTP dev).
   - **Reuse Detection**: Presenting an already-rotated `refresh` hash revokes the user's active session chain and appends a critical `audit_events` row.
 
 ### TOTP 2FA & Mandatory `30s` Step-Up TOTP
-- **Enrollment**: RFC 6238 (`6` digits, `30s` period, `totp-rs`). Secret encrypted at rest (`users.totp_secret_enc`) via `AES-256-GCM` with `MASTER_ENCRYPTION_KEY`; single-use recovery codes stored hashed.
+- **Enrollment**: RFC 6238 (`6` digits, `30s` period, `totp-rs`). Secret encrypted at rest (`users.totp_secret_enc`) via `AES-256-GCM` with `MASTER_ENCRYPTION_KEY`; single-use recovery codes stored hashed. Both `POST /api/v1/auth/totp/enroll` and `/api/v1/auth/totp/verify` strictly require an interactive user session JWT (`session_id.is_some()`) — workspace API keys and non-session tokens fail with **`403 FORBIDDEN`**.
 - **Step-Up TOTP (`30s` freshness window)**: `/api/v1/auth/step-up` verifies a fresh 6-digit TOTP code, stamps `auth_sessions.totp_verified_at`, and issues a single-use `X-Step-Up-Token` valid for **`30 seconds`**.
 - **Strictly Required On**:
   1. **Restore Backup** (`POST /api/v1/backups/runs/{id}/restore`)
@@ -50,8 +50,8 @@
 | `viewer` | Read-only access across overview, hosts, workloads, logs, alerts, backup ledger, and SLOs. |
 
 ### PostgreSQL 16 RLS & Role Separation (`database-schema.md`)
-- **DDL Owner vs Runtime Pool Role**: Schema migrations run under DDL owner **`k8sagents_migrator`**. The `control-plane` runtime SQLx pool connects strictly as **`app_user`** (`NOBYPASSRLS`, non-owner) so `FORCE ROW LEVEL SECURITY` and privilege revocations cannot be bypassed at runtime.
-- Client `X-Workspace-Id` (defaulting to `00000000-0000-0000-0000-000000000001`) is **verified against `workspace_members` for `jwt.sub` BEFORE opening tenant queries**.
+- **DDL Owner vs Runtime Pool Role**: Schema migrations run under DDL owner **`k8sagents_migrator`** (`MIGRATOR_DATABASE_URL`, optional in runtime when migrations run separately). The `control-plane` runtime SQLx pool connects strictly via `DATABASE_URL` as **`app_user`** (`NOBYPASSRLS`, non-owner) so `FORCE ROW LEVEL SECURITY` and privilege revocations cannot be bypassed at runtime.
+- **Zero-Fallback Workspace Resolution**: Client `X-Workspace-Id` is **mandatory on tenant routes** (missing or blank fails fast with `400 INVALID_INPUT` — **zero** silent fallback to `00000000-0000-0000-0000-000000000001`) and is verified against `workspace_members` (or API-key bound workspace) BEFORE opening tenant queries. Auth lifecycle endpoints (`/api/v1/auth/{login,login/mfa,refresh,logout,me}`) resolve workspace membership directly from `workspace_members`, and `/me` narrows `profile.workspaces` when authenticated by a scoped API key.
 - Every workspace transaction executes:
   ```sql
   SELECT set_config('app.workspace_id', $1, true);
@@ -99,16 +99,18 @@
   3. Plaintext DEK and stream buffers are zeroized immediately.
 - Compromising `control-plane`, `k8s-agent`, or S3 cannot decrypt existing backups. Both **`POST /api/v1/backups/runs/{id}/restore`** and **`POST /api/v1/backups/runs/{id}/rollback`** require **`admin`** + **`30s` Step-Up TOTP** + transient user-provided `X25519` private key.
 
-### Split S3 IAM Roles, Bounded Pre-Signed TTL & S3 Object Lock (WORM)
+### Split S3 IAM Roles, Shared `common::s3`, Bounded Pre-Signed TTL & S3 Object Lock (WORM)
+- **Canonical S3 URI/Path Hygiene (`crates/common::s3`)**: Both `control-plane` and `k8s-agent` share `common::s3` (`aws_pct_encode`, `validate_s3_key`, `parse_s3_uri_parts`, `build_s3_object_url`), rejecting backslashes, empty segments, and `..` traversal, enforcing `S3_AUDITOR_REGION` / `AWS_REGION` when keys are configured, and rejecting non-`https://` custom S3/Telegram endpoints in release builds.
 - **Edge-Node (`k8s-agent`) S3 Writer IAM**: Grants ONLY `s3:PutObject`, `s3:AbortMultipartUpload`, and `s3:ListBucketMultipartUploads`, and explicitly **`Deny`**s `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, and `s3:PutObjectRetention`. Compromised edge hosts cannot read or delete historical backups.
-- **Control-Plane Read-Only S3 Auditor IAM & Pre-Signed Restore URLs**: Dedicated credential held exclusively on `control-plane` granting `s3:HeadObject` and range `s3:GetObject` (explicit **`Deny`** on `Put*` and `Delete*`) for `POST /api/v1/backups/runs/{id}/verify` (and `auto_verify`), and issuing single-object pre-signed `GET` URLs scoped up to **`<= 3600s`** matched to `policy.timeout_secs.clamp(300, 3600)` (`s3_sigv4` `clamp(1, 3600)`).
+- **Control-Plane Read-Only S3 Auditor IAM & Pre-Signed Restore URLs**: Dedicated credential held exclusively on `control-plane` granting `s3:HeadObject` and range `s3:GetObject` (explicit **`Deny`** on `Put*` and `Delete*`) for `POST /api/v1/backups/runs/{id}/verify` (and `auto_verify`), and issuing single-object pre-signed `GET` URLs scoped up to **`<= 300s`** in Phase 1 `s3_sigv4` (raised to `policy.timeout_secs.clamp(300, 3600)` in Phase 2.1 `T020`).
 - Buckets enforce **S3 Object Lock (WORM)** matching `retention_count` and GFS `retention_policy` rules against ransomware deletion/overwrite (`403` Object Lock skips non-fatally).
 
 ---
 
-## 6. Log Scrubbing (`InStreamRedactor`) & Transport Hardening
+## 6. Log Scrubbing (`InStreamRedactor`), Feature Isolation & Transport Hardening
 
 - **`InStreamRedactor` (`crates/common`)**: Scans every `8 KB` log chunk inline via `memchr` SIMD before entering the `4 MiB` byte-ring slab or WSS tunnel, masking Bearer/JWT tokens, DB URI passwords (`postgres://user:pass@` -> `postgres://user:[REDACTED]@`), AWS keys (`AKIA...`), PEM private keys, and `password=`/`secret=`/`token=` assignments.
 - **Memory & Secrets Hygiene**: Zero `unsafe` without explicit `// SAFETY:` proof ([coding-standards.md](./coding-standards.md)); `secrecy::SecretString` for keys/tokens and `#[tracing::instrument(skip(...))]` on auth/crypto paths.
-- **HTTP Headers & CORS**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security`, restrictive `Content-Security-Policy`, explicit CORS allowlist.
+- **Cargo `test-support` Feature Isolation**: Release binaries (`cargo build --release --bin control-plane`, `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) omit `test-support` completely, ensuring zero test-only HTTP/TLS/SSRF/loopback bypasses compile into production artifacts.
+- **HTTP Headers & CORS**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security` (`APP_HSTS_ENABLED=true` default), restrictive `Content-Security-Policy`, same-origin default with explicit `APP_CORS_ORIGINS` allowlist (`*` rejected at startup).
 - **Append-Only `audit_events`**: `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;` enforced against runtime non-owner role `app_user`.

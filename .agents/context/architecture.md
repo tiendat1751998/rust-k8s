@@ -10,7 +10,7 @@ crates/control-plane (:8080, binary) ──┐
 crates/k8s-agent (127.0.0.1:9100, bin) ┘
 ```
 
-- **`crates/common`**: Pure Rust 2024 crate (`serde`, `thiserror`, `uuid`, `chrono`). Defines domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), typed `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, and canonical error codes. Zero `axum`, `sqlx`, `kube`, `bollard`, or `tokio` dependencies.
+- **`crates/common`**: Pure Rust 2024 crate (`serde`, `thiserror`, `uuid`, `chrono`). Defines domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), typed `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, shared `common::s3` canonicalization/validation (`aws_pct_encode`, `validate_s3_key`, `parse_s3_uri_parts`, `build_s3_object_url`), and canonical error codes. Zero `axum`, `sqlx`, `kube`, `bollard`, or `tokio` dependencies.
 - **`crates/control-plane` (`:8080`)**: Runs `axum` + `tower` / `tower-http`, PostgreSQL 16 (`sqlx` + `rustls` + `sqlx::migrate!`), `Option<kube::Client>` for direct LAN `:6443` K8s API access, Outbound Agent Tunnel Hub, `SKIP LOCKED` scheduler, and `rust-embed` Vue 3 SPA (`frontend-vue`, dev `:3000`).
 - **`crates/k8s-agent` (`127.0.0.1:9100` loopback health only)**: Static `musl` Linux binary on `#[tokio::main(flavor = "current_thread")]` targeting `< 20 MiB` RSS and `< 0.5%` idle CPU with **zero external listening ports**.
 
@@ -40,7 +40,7 @@ sequenceDiagram
 ## 3. Exact 8 Phase-1 Backend Domain Modules
 
 1. **`auth`**: Argon2id password verification, short-lived JWT + rotating refresh tokens (`auth_sessions`), TOTP MFA & step-up verification (`totp-rs`), workspace-scoped API keys, RBAC (`admin`, `operator`, `viewer`).
-2. **`inventory`**: Workspaces (`workspaces` default `00000000-0000-0000-0000-000000000001`), bare-metal `nodes`, Tunnel Hub connection registry, typed `systemd`/disk/process `AgentCommand` RPCs, opt-in TOTP Host PTY (`AGENT_ENABLE_HOST_SHELL=false` default), K8s & Swarm `clusters`.
+2. **`inventory`**: Workspaces (`workspaces`, initial row seeded by migration `0001` / bootstrap config; strict explicit `X-Workspace-Id` or API-key workspace binding on all tenant routes with zero silent runtime fallback), bare-metal `nodes`, Tunnel Hub connection registry, typed `systemd`/disk/process `AgentCommand` RPCs, opt-in TOTP Host PTY (`AGENT_ENABLE_HOST_SHELL=false` default), K8s & Swarm `clusters`.
 3. **`workloads`**:
    - **Kubernetes (`Option<kube::Client>` direct LAN `:6443`)**: Deployments, StatefulSets, DaemonSets, Pods, Jobs, Services, Ingress, ConfigMaps, PVCs; Scale/Restart/Rollback; Node Cordon/Drain; Pod SSE Logs & WS Exec. If no LAN cluster is configured, returns explicit unconfigured state (`None`).
    - **Docker & Swarm (`bollard` over `/var/run/docker.sock` via tunnel)**: Containers, Swarm Services, and Swarm Nodes mapped through typed `AgentCommand` / `AgentResponse` frames.

@@ -1,26 +1,29 @@
-# Project State — Phase 1 Verified (`16/16`) & Phase 2.1 Backlog (`T017`–`T022`) Locked
+# Project State — Phase 1 Verified (`16/16`), ADR-009 Production Hardened & Phase 2.1 (`T017`–`T022`) Ready
 
-> Last Updated: `2026-11-25` | Branch: `docs/phase2-1-spec-and-tasks` | Phase: **Phase 1 Complete (`16/16` DONE) -> Phase 2.1 Enterprise Backup & Safe-Recovery Backlog (`T017`–`T022`) + Phases 2.2–2.5 Roadmap Planned**
+> Last Updated: `2026-11-25` | Base `main` `HEAD`: `bb702e1` | Active Docs Branch: `docs/wave3b-production-docs-and-specs` | Phase: **Phase 1 + ADR-009 Production Hardening Verified -> Phase 2.1 Enterprise Backup & Safe-Recovery (`T017`–`T022`) Pending Execution**
 
 ## 1. Current Workspace & Database State
 - **Phase 1 Task Backlog (`16/16` Completed)**:
-  - All 16 atomic tasks (`T001`–`T016`) across Waves `0` through `5B` are merged (`--no-ff`) on `main` and archived under [`.agents/tasks/done/`](../tasks/done/) (`0` stranded worktrees or feature branches prior to Phase 2.1 spec worktree).
-- **Phase 2.1 Task Backlog (`T017`–`T022` Planned under `Wave 6A`–`6F`)**:
+  - All 16 atomic tasks (`T001`–`T016`) across Waves `0` through `5B` are merged on `main` and archived under [`.agents/tasks/done/`](../tasks/done/).
+- **ADR-009 Production Hardening (`DEC-010`, Merged at `bb702e1`)**:
+  - Externalized complete `AppConfig` (`crates/control-plane/src/config/{mod,parsers,sections,tests}.rs`) and `AgentConfig` (`crates/k8s-agent/src/config/{mod,parsers,tests}.rs`) with fail-fast startup validation (`S3_AUDITOR_REGION`, `AWS_REGION`, HTTPS production endpoints, TLS cookies/HSTS/CORS, `PUBLIC_CONTROL_PLANE_URL`).
+  - Eliminated all runtime `DEFAULT_WORKSPACE_ID` / `WorkspaceId::default_workspace()` fallbacks: tenant routes and WebSockets reject missing/blank `X-Workspace-Id` with `400 INVALID_INPUT`; `/api/v1/auth/{login,login/mfa,refresh,logout,me}` resolve workspace membership directly from `workspace_members` in PG16 (`profile.workspaces` narrowed for scoped API keys).
+  - Hardened TOTP (`403 FORBIDDEN` when scoped API keys call `/api/v1/auth/totp/{enroll,verify}`), wired per-workspace `slo_target_pct` & `slo_window_days` into `/api/v1/settings` and `/api/v1/alerts/slos`, deduplicated S3 helpers in `crates/common::s3`, added dynamic `/readyz` staleness (`max(interval * 3, 30s)`), added dynamic Linux `/proc/self/auxv` (`AT_PAGESZ`) page-size detection, and isolated all test relaxations behind Cargo feature `test-support` (zero `test-support` code in `--release` binaries).
+- **Phase 2.1 Task Backlog (`T017`–`T022` `PENDING` under `Wave 6A`–`6F`)**:
   - Six atomic tasks decomposed under [`.agents/tasks/000-MASTER-TASK-INDEX.md`](../tasks/000-MASTER-TASK-INDEX.md) covering migration `0006` (preserving 14 PG16 tables), `crates/common` 5-driver & `FrameKind::BackupProgress = 8` contracts (`T017`), unified Host/`bollard` Docker exec + `rustix::fs::statvfs` disk guard + `pg_driver`/`volume_tar` atomic swap (`T018`), MySQL/MariaDB + MongoDB + Valkey CRC-64/Jones & AOF-aware stop-swap rollback (`T019`), `202 Accepted` async jobs + lease renewal + Cross-Node/Clone/Pre-Restore/Rollback + GFS + failure incident alerts (`T020`), Vue 3 `/backups` 5-driver/3-layer restore console (`T021`), and live PG16 + 5-Gate E2E (`T022`), plus Master Roadmap Epics `Phase 2.2`–`2.5` (`DEC-009`).
-  - **Phase 2.1 Code Status**: `0` Phase 2.1 implementation source files modified yet; ready for Wave `6A` execution (`T017`).
 - **Live PostgreSQL 16.14 Database (`10.10.10.133:5432/k8sagents`)**:
-  - Provisioned isolated database `k8sagents` (leaving legacy Go `mydatabase` untouched) with dedicated least-privilege roles `k8sagents_migrator` and `app_user` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`).
-  - Applied migrations `0001..0005`: **14 Core Tables** (4 global identity + 10 workspace-scoped `FORCE ROW LEVEL SECURITY` tables) + **12 child partitions** (`node_metrics_raw_*`, `node_metrics_1m_*`, `audit_events_*`) + initial superadmin `admin@k8sagents.local` (`D:\project\k8sagents-rust\.env`, gitignored).
+  - Provisioned isolated database `k8sagents` with dedicated least-privilege roles `k8sagents_migrator` (`MIGRATOR_DATABASE_URL`) and `app_user` (`DATABASE_URL`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`).
+  - Applied migrations `0001..0005`: **14 Core Tables** (4 global identity + 10 workspace-scoped `FORCE ROW LEVEL SECURITY` tables) + **12 child partitions** (`node_metrics_raw_*`, `node_metrics_1m_*`, `audit_events_*`).
 
-## 2. Complete Verification Matrix (`100%` Green)
+## 2. Complete Verification Matrix (Post-ADR-009 Baseline)
 1. **Rust Workspace + All 9 Live-PG16 Integration Suites**:
-   - `cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets -- --test-threads=1` -> **PASS** (`0` Clippy warnings, **`128/128` tests passed**, `0` skipped across `pg_rls_and_partitions`, `auth_pg_flows`, `tunnel_pg_flows`, `telemetry_pipeline`, `k8s_ssrf_and_pg_flows`, `alerts_pg_flows`, `backups_pg_flows`, `backups_pg_tunnel_e2e`, `automation_pg_flows`, `spa_routing`, `http_kernel_probes`, `common`, and `k8s-agent`).
+   - `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features -- --test-threads=1` -> **PASS** (`0` Clippy warnings, **`147/147` tests passed**, `0` skipped across all 9 live-PG16 integration suites plus `common`, `control-plane`, and `k8s-agent` unit suites).
+   - Release builds (`cargo build --release --bin control-plane` and `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) compile cleanly **without** `test-support` (zero test hooks in production binaries).
 2. **Vue 3 SPA (`frontend-vue`)**:
-   - `npm ci && npm run type-check && npm run build && npx vitest run` -> **PASS** (`208` Vite modules + `/favicon.svg` embedded via `rust-embed`, **`5/5` spec files, `20/20` mounted component/router/Pinia tests passed**).
-3. **Live 5-Gate Zero-Theater E2E Sweep (`http://127.0.0.1:8080` + `10.10.10.133:5432/k8sagents`)**:
-   - **27/27 (`9 routes × 3 viewports`) `scrollWidth <= clientWidth` PASS** across Desktop `1440x900`, Tablet `768x1024`, and Mobile `375x812` in Dark & Light modes (`0` JS console errors, `202/202` HTTP `200` requests, `0` `/favicon` 404s).
-   - **Stateful PG16 Mutations + `F5` Hard Reload Persistence PASS**: Alert Rule CRUD, Automation Playbook create/toggle, Workspace Settings rename (with immediate sidebar/HUD sync), immutable `audit_events` ledger, and rotating `HttpOnly; Secure; SameSite=Strict` refresh session continuity.
-   - **37 Unblurred E2E Proof PNGs**: Stored under [`docs/qa-evidence/2026-11-25/phase1-e2e/`](../../docs/qa-evidence/2026-11-25/phase1-e2e/).
+   - `npm ci && npm run build && npm test` -> **PASS** (Vite production assets embedded via `rust-embed`, **`5/5` spec files, `23/23` mounted Vitest tests passed**).
+3. **Live 5-Gate Zero-Theater E2E Sweep (Phase 1 Baseline)**:
+   - **27/27 (`9 routes × 3 viewports`) `scrollWidth <= clientWidth` PASS** across Desktop `1440x900`, Tablet `768x1024`, and Mobile `375x812` in Dark & Light modes with stateful `F5` reload persistence and 37 unblurred PNGs stored under [`docs/qa-evidence/2026-11-25/phase1-e2e/`](../../docs/qa-evidence/2026-11-25/phase1-e2e/).
 
-## 3. Next Operational Step (Edge Node Agent Rollout)
-- Cross-compile static `x86_64-unknown-linux-musl` `k8s-agent` on a Linux / `cargo-zigbuild` build host and deploy to target Linux nodes via canonical [`./deploy-agent.sh`](../../deploy-agent.sh) (see [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md)).
+## 3. Next Operational & Development Steps
+- Complete Wave 3A runtime/deploy packaging sync and execute Phase 2.1 Wave `6A` (`T017`) sequentially through `T022`.
+- Cross-compile static `x86_64-unknown-linux-musl` `k8s-agent` (without `test-support`) and roll out to target Linux nodes via canonical [`./deploy-agent.sh`](../../deploy-agent.sh) (see [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md)).

@@ -39,7 +39,7 @@ Execute end-to-end verification of Phase 2.1 across live PostgreSQL 16 (`10.10.1
    - **Async Progress & Lease Renewal**: Assert `POST /trigger`, `/restore`, `/rollback` return `202 Accepted`; `BackupProgressFrame` extends `locked_until` and updates `progress_bytes`, `throughput_bps`, `phase`, `run_metadata.log_tail`.
    - **GFS & Alert Bridge**: Assert GFS retains exact daily/weekly/monthly buckets (`>= 1` `succeeded` always kept); failed backup opens deduplicated Critical `Incident` (`backup_policy_failed:<policy_id>`) and next `succeeded` run sets `status = 'resolved'`.
 3. **5-Gate Zero-Theater `chrome-devtools-mcp` E2E**:
-   - Rebuild `frontend-vue/dist` (`npm run build`), compile release/dev `control-plane` embedding `rust-embed` assets, and test live against `http://127.0.0.1:8080` + `10.10.10.133:5432/k8sagents` (zero mock servers!).
+   - Rebuild `frontend-vue/dist` (`npm run build`), compile production `control-plane` **without** `test-support` (`cargo build --release --bin control-plane`) embedding `rust-embed` assets (and confirm static `k8s-agent` builds without `test-support`), and test live against `http://127.0.0.1:8080` + `10.10.10.133:5432/k8sagents` (zero mock servers; set `APP_COOKIE_SECURE=false` and `APP_HSTS_ENABLED=false` ONLY when testing over plain HTTP `127.0.0.1:8080`).
    - Verify create/edit 5-driver policy, `Trigger Now` (`202` + live progress/logs drawer), `Dry-Run` & 3-layer `RestoreBackupModal`, `StorageTab`, **`F5` hard reload persistence**, `0` unexpected `4xx/5xx`, `0` console errors, `scrollWidth <= clientWidth` across `1440x900`, `768x1024`, `375x812` Dark & Light modes, reset viewport to `1440x900` (`isMobile: false`), and inspect every unblurred PNG via `read_file` on main thread.
 
 ## 4. (d) Anti-Toy Red Flags (Automatic Reviewer Rejection)
@@ -53,9 +53,9 @@ Execute end-to-end verification of Phase 2.1 across live PostgreSQL 16 (`10.10.1
 
 Run from `D:\project\k8sagents-rust`:
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets -- --test-threads=1
+cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features -- --test-threads=1
 cd frontend-vue && npm run type-check && npm run build && npx vitest run
 ```
-- [ ] `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test --all-targets -- --test-threads=1` pass `100%` (`0` warnings, `0` skipped, `0` leaked PG16 rows).
+- [ ] `cargo fmt`, two-stage `cargo clippy -- -D warnings`, and `cargo test --workspace --all-targets --all-features -- --test-threads=1` pass `100%` (`0` warnings, `0` skipped, `0` leaked PG16 rows).
 - [ ] `frontend-vue` type-check, production build, and Vitest behavioral suite pass `100%`.
 - [ ] Live `:8080` 5-Gate E2E sweep passes across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) Dark & Light modes with `F5` persistence, viewport reset to `1440x900`, and unblurred PNG evidence stored in `docs/qa-evidence/2026-11-25/phase2-1-backups-e2e/` and inspected on main thread.

@@ -28,11 +28,11 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
   - `crates/control-plane/src/backups/progress.rs` *(new)* — Inbound `FrameKind::BackupProgress` handler renewing `backup_policies.locked_until` (`now() + make_interval(secs => policy.timeout_secs)`) and updating `backup_runs.{phase, progress_bytes, throughput_bps, run_metadata}` inside short RLS TXs.
   - `crates/control-plane/src/inventory/tunnel_session.rs` — Route `FrameKind::BackupProgress` to `backups::progress::handle_backup_progress_frame`.
   - `crates/control-plane/src/backups/restore.rs` & `rollback.rs` *(new)* — Async `202 Accepted` `ApiEnvelope<RestoreRunResponse>` (`run.status = "queued"`, `run.phase = "queued"`; `target_node_id`, `target_path_or_db_override`, `create_pre_restore_snapshot`, S3 presigned TTL `timeout_secs.clamp(300, 3600)`) + `POST /api/v1/backups/runs/{id}/rollback` (`admin` + `StepUpVerified`, allowing `trigger_kind == 'pre_restore'`).
-  - `crates/control-plane/src/backups/s3_sigv4.rs` — Widen presigned GET TTL bound from `expires_secs.clamp(1, 300)` to `expires_secs.clamp(1, 3600)` so multi-GiB restores remain valid across `timeout_secs.clamp(300, 3600)`.
+  - `crates/control-plane/src/backups/s3_sigv4.rs` — Widen presigned GET TTL bound in `s3_sigv4.rs:90` from `expires_secs.clamp(1, 300)` to `expires_secs.clamp(1, 3600)` so multi-GiB restores remain valid across `timeout_secs.clamp(300, 3600)`.
   - `crates/control-plane/src/backups/{scheduler.rs,gfs_retention.rs}` *(new)* — Unify `scheduler.rs` on `dto::POLICY_COLUMNS` and `locked_until = now() + make_interval(secs => timeout_secs)`, plus GFS (`daily`/`weekly`/`monthly`) retention pruner keeping `>= 1` `succeeded` snapshot and expired-lease recovery.
   - `crates/control-plane/src/backups/storage_summary.rs` *(new)* — `GET /api/v1/backups/storage/summary` (`viewer+`).
   - `crates/control-plane/src/backups/backup_alerts.rs` *(new)* — Deduplicated Critical incident upsert (`fingerprint = "backup_policy_failed:<policy_id>"`, `rule_id: None`) + `workspaces.settings` lookup + post-TX `NotifierClient::dispatch_pending` delivery + auto-resolve on next succeeded run.
-  - `crates/control-plane/src/lib.rs`, `crates/control-plane/src/alerts/{evaluator.rs,notifiers.rs}`, `crates/control-plane/src/automation/runner.rs`, `crates/control-plane/tests/{automation_pg_flows,http_kernel_probes}.rs` — Update `IncidentEventPayload.rule_id: Option<RuleId>` (`lib.rs:277`, `runner.rs:469-473`) and adjust evaluator, workspace-channel `PendingNotification` builder, and test struct constructors.
+  - `crates/control-plane/src/lib.rs`, `crates/control-plane/src/alerts/{evaluator.rs,notifiers.rs}`, `crates/control-plane/src/automation/runner.rs`, `crates/control-plane/tests/{automation_pg_flows,http_kernel_probes}.rs` — Update `IncidentEventPayload.rule_id: Option<RuleId>` (`lib.rs:279`, `runner.rs:469-473`) and adjust evaluator, workspace-channel `PendingNotification` builder, and test struct constructors.
   - `crates/control-plane/tests/{backups_pg_tunnel_e2e,backups_pg_flows}.rs` — Update `/trigger` and `/restore` assertions from synchronous `200 OK` to `202 Accepted` async polling to terminal status, plus `pre_restore` + `/rollback` integration coverage.
 - **Produces**:
 
@@ -51,7 +51,7 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
 2. **Cross-Node, Clone-Target & Pre-Restore Safety Snapshot**:
    - `RestoreRequest` accepts optional `target_node_id: Option<NodeId>` (verified in active `workspace_id` via `nodes` RLS query), `target_path_or_db_override: Option<String>` (validated per `driver`), and `create_pre_restore_snapshot: Option<bool>` (defaults to `true` when `dry_run == false` for live `postgres`/`mysql`/`mongodb` overwrites).
    - When `create_pre_restore_snapshot && !dry_run`, call the dedicated `dispatch_ad_hoc_backup` helper with `trigger_kind = 'pre_restore'` honoring the effective destination (`target_node_id`, `target_path_or_db_override`, and `secret_ref`), persist `"effective_target_path_or_db"` and `"effective_secret_ref"` in `run_metadata` on the `pre_restore` run, store `pre_restore_run_id` on the restore run, and abort the live restore BEFORE overwriting data if the `pre_restore` snapshot fails!
-   - Widen `s3_sigv4.rs` TTL bound to `expires_secs.clamp(1, 3600)` so `restore.rs` S3 pre-signed `GET` URL expiration cleanly scales to `u64::from(policy.timeout_secs.clamp(300, 3600))`.
+   - Widen `s3_sigv4.rs:90` TTL bound to `expires_secs.clamp(1, 3600)` so `restore.rs` S3 pre-signed `GET` URL expiration cleanly scales to `u64::from(policy.timeout_secs.clamp(300, 3600))`.
    - **`POST /api/v1/backups/runs/{id}/rollback`**: requires `admin` + `30s` `StepUpVerified` + transient `x25519_private_key`, verifies `source_run.pre_restore_run_id` points to a `succeeded` snapshot where `trigger_kind == 'pre_restore'` in the same workspace (`409 CONFLICT` otherwise), restores to `run_metadata.effective_target_path_or_db` (preserving `effective_secret_ref` or caller `secret_ref`), and dispatches live restore without infinite nested `pre_restore`.
 3. **`auto_verify`, GFS Retention & Failure Alerting**:
    - When `policy.auto_verify == true` and backup succeeds, automatically execute verification (recording `trigger_kind = 'verify'`) and stamp `backup_runs.verified_at = now()` on the snapshot run.
@@ -69,7 +69,7 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
 
 Run from `D:\project\k8sagents-rust`:
 ```bash
-cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-targets
+cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 - [ ] Trigger/Restore/Rollback endpoints return `202 Accepted` immediately while background runner transitions `queued -> running -> succeeded|failed`.
 - [ ] `BackupProgressFrame` test confirms `backup_policies.locked_until` lease renewal and bounded `run_metadata.log_tail` (`<= 50` lines) updates.

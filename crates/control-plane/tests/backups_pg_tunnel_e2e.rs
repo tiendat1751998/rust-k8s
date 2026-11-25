@@ -5,6 +5,7 @@ mod backups_e2e_support;
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
     AppState, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub, build_router,
 };
+use futures_util::FutureExt;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
@@ -266,10 +268,12 @@ where
     C: FnOnce() -> CFut,
     CFut: Future<Output = ()>,
 {
-    let res = f().await;
+    let outcome = AssertUnwindSafe(f()).catch_unwind().await;
     c().await;
-    if let Err(e) = res {
-        panic!("{e}");
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("{e}"),
+        Err(payload) => resume_unwind(payload),
     }
 }
 
@@ -302,22 +306,34 @@ async fn seed_pg(
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
-    sqlx::query("INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, status, token_hash) VALUES ($1, $2, 'pg-ct-node', 'docker', 'online', $3)")
+    let mut tx = begin_workspace_tx(pool, ws)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, status, agent_token_hash) VALUES ($1, $2, 'pg-ct-node', 'docker', 'online', $3)")
         .bind(node.as_uuid())
         .bind(ws.as_uuid())
         .bind(hash)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 async fn cleanup_pg(pool: &PgPool, ws: WorkspaceId, admin: UserId) {
+    if let Ok(mut tx) = begin_workspace_tx(pool, ws).await {
+        for q in [
+            "DELETE FROM audit_events WHERE workspace_id = $1",
+            "DELETE FROM backup_runs WHERE workspace_id = $1",
+            "DELETE FROM backup_policies WHERE workspace_id = $1",
+            "DELETE FROM nodes WHERE workspace_id = $1",
+        ] {
+            let _ = sqlx::query(q).bind(ws.as_uuid()).execute(&mut *tx).await;
+        }
+        let _ = tx.commit().await;
+    }
     for q in [
-        "DELETE FROM audit_events WHERE workspace_id = $1",
-        "DELETE FROM backup_runs WHERE workspace_id = $1",
-        "DELETE FROM backup_policies WHERE workspace_id = $1",
-        "DELETE FROM nodes WHERE workspace_id = $1",
+        "DELETE FROM workspace_members WHERE workspace_id = $1",
         "DELETE FROM workspaces WHERE id = $1",
     ] {
         let _ = sqlx::query(q).bind(ws.as_uuid()).execute(pool).await;

@@ -239,8 +239,10 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
             assert_eq!(sum_reopen.incidents_opened, 1);
             assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
 
+            let mut tx_aud = begin_workspace_tx(&app_pool, ws).await.unwrap();
             let audit_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action IN ('alert_rule.created','alert_rule.updated','incident.acknowledged','incident.resolved')")
-                .bind(ws.as_uuid()).fetch_one(&migrator_pool).await.unwrap();
+                .bind(ws.as_uuid()).fetch_one(&mut *tx_aud).await.unwrap();
+            tx_aud.commit().await.unwrap();
             assert_eq!(audit_cnt, 5);
 
             hook_stop.cancel();

@@ -26,8 +26,8 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
       </button>
 
       <nav class="hud-breadcrumb" aria-label="Breadcrumb">
-        <span v-if="meta.section">{{ meta.section }}</span>
-        <span v-if="meta.section" aria-hidden="true">/</span>
+        <span v-if="meta.section" class="hud-breadcrumb-section">{{ meta.section }}</span>
+        <span v-if="meta.section" class="hud-breadcrumb-sep" aria-hidden="true">/</span>
         <span class="hud-breadcrumb-current">{{ meta.title ?? 'Console' }}</span>
       </nav>
     </div>

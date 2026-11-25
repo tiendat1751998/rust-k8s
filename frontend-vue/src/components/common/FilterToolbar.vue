@@ -125,6 +125,15 @@ onUnmounted(() => {
 }
 
 @media (max-width: 767.98px) {
+  .toolbar-left {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .toolbar-right {
+    max-width: 100%;
+  }
+
   .search-field {
     flex: 1 1 100%;
     min-width: 0;

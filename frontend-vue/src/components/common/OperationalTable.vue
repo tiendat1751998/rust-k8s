@@ -115,7 +115,10 @@ function handleRowActivate(row: Record<string, unknown>): void {
 
       <div
         class="mobile-cards"
-        :class="{ 'mobile-only': viewMode === 'table' }"
+        :class="{
+          'mobile-only': viewMode === 'table',
+          'is-cards-mode': viewMode === 'cards',
+        }"
       >
         <article
           v-for="(row, idx) in rows"
@@ -141,6 +144,12 @@ function handleRowActivate(row: Record<string, unknown>): void {
 </template>
 
 <style scoped>
+.op-table-root {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .text-right {
   text-align: right;
 }
@@ -186,8 +195,22 @@ function handleRowActivate(row: Record<string, unknown>): void {
 }
 
 .mobile-cards {
-  display: grid;
+  display: none;
   gap: 10px;
+}
+
+.mobile-cards.is-cards-mode {
+  display: grid;
+}
+
+@media (max-width: 767.98px) {
+  .table-scroll-wrapper {
+    display: none;
+  }
+
+  .mobile-cards {
+    display: grid;
+  }
 }
 
 .mobile-card {

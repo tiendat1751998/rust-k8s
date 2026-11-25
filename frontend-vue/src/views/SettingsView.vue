@@ -89,6 +89,7 @@ async function loadAdminData(): Promise<void> {
       ),
     ]);
     settings.value = setRes.data;
+    auth.syncWorkspaceName(setRes.data.workspace_id, setRes.data.name);
     members.value = Array.isArray(memRes.data) ? memRes.data : [];
     apiKeys.value = Array.isArray(keyRes.data) ? keyRes.data : [];
     auditEvents.value = Array.isArray(audRes.data) ? audRes.data : [];
@@ -148,6 +149,11 @@ watch([auditSearch, auditStepUpOnly], () => {
   }
 });
 
+function handleSettingsUpdated(next: WorkspaceSettingsDto): void {
+  settings.value = next;
+  auth.syncWorkspaceName(next.workspace_id, next.name);
+}
+
 onMounted(() => {
   if (!auth.isAdmin) {
     if (route.query.tab !== 'security') {
@@ -191,7 +197,7 @@ onUnmounted(() => controller?.abort());
         v-if="activeTab === 'general'"
         :is-admin="true"
         :settings="settings"
-        @updated="settings = $event"
+        @updated="handleSettingsUpdated"
         @open-enroll="totpEnrollOpen = true"
       />
 
@@ -207,7 +213,7 @@ onUnmounted(() => controller?.abort());
       <ChannelsTab
         v-else-if="activeTab === 'channels'"
         :settings="settings"
-        @updated="settings = $event"
+        @updated="handleSettingsUpdated"
       />
 
       <AuditLedgerTab

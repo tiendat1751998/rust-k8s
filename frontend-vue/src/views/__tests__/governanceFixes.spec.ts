@@ -8,6 +8,7 @@ import type { IncidentDto } from '@/api/alerts';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { createAppRouter } from '@/router';
+import AppShell from '@/components/layout/AppShell.vue';
 import AlertsView from '@/views/AlertsView.vue';
 import BackupsView from '@/views/BackupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
@@ -170,6 +171,45 @@ describe('T015 Round 1 Review Fixes', () => {
     await flushPromises();
 
     expect(captured.savedBody).toMatchObject({ webhook_url: null, webhook_secret: '', telegram_chat_id: null, telegram_bot_token: '' });
+    wrapper.unmount();
+  });
+
+  it('SettingsView syncs updated workspace name immediately to sidebar and HUD context selector', async () => {
+    useAuthStore().setSession('jwt-adm', {
+      ...adminUser,
+      workspaces: [{ id: DEFAULT_WORKSPACE_ID, name: 'Default Workspace', role: 'admin' }],
+    });
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/settings?tab=general');
+    await router.isReady();
+
+    let currentName = 'Default Workspace';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/v1/settings')) {
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { name?: string };
+          currentName = body.name ?? currentName;
+        }
+        return jsonRes({ data: { workspace_id: DEFAULT_WORKSPACE_ID, name: currentName, x25519_public_key: null, webhook_url: null, webhook_secret_masked: null, telegram_bot_token_masked: null, telegram_chat_id: null, retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 } }, meta: { request_id: 'r-set' } });
+      }
+      if (url.includes('/api/v1/hosts')) return jsonRes({ data: [], meta: { request_id: 'r-h' } });
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+
+    const nameInput = wrapper.find('input[maxlength="120"]');
+    await nameInput.setValue('Prod Control Plane');
+    await wrapper.find('form.setting-form').trigger('submit');
+    await flushPromises();
+
+    expect(wrapper.find('#sidebar-workspace-select').text()).toContain('Prod Control Plane');
+    await router.push('/');
+    await flushPromises();
+    expect(wrapper.find('#hud-workspace-select').text()).toContain('ws: Prod Control Plane');
     wrapper.unmount();
   });
 });

@@ -117,6 +117,12 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     });
     expect(table.find('table.operational-table').exists()).toBe(true);
     expect(table.find('.mobile-cards').exists()).toBe(true);
+    expect(table.find('.mobile-cards').classes()).toContain('mobile-only');
+    expect(table.find('.mobile-cards').classes()).not.toContain('is-cards-mode');
+    await table.setProps({ viewMode: 'cards' });
+    expect(table.find('table.operational-table').exists()).toBe(false);
+    expect(table.find('.mobile-cards').classes()).toContain('is-cards-mode');
+    expect(table.find('.mobile-cards').classes()).not.toContain('mobile-only');
 
     const errTable = mount(OperationalTable, {
       props: {
@@ -171,6 +177,8 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     expect(mobileHrefs).toEqual(['/', '/hosts', '/workloads', '/logs', '/alerts']);
 
     expect(wrapper.find('.context-selector').exists()).toBe(true);
+    expect(wrapper.find('.hud-breadcrumb-section').text()).toBe('Operations');
+    expect(wrapper.find('.hud-breadcrumb-current').text()).toBe('Workloads');
 
     await router.push('/backups');
     await flushPromises();

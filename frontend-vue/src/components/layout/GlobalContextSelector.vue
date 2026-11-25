@@ -79,6 +79,20 @@ function onNamespaceChange(event: Event): void {
   max-width: 150px;
 }
 
+@media (max-width: 1023.98px) {
+  .context-selector {
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .context-pill {
+    max-width: 112px;
+    min-width: 0;
+    padding: 0 6px;
+    text-overflow: ellipsis;
+  }
+}
+
 @media (max-width: 767.98px) {
   .context-selector {
     display: none;

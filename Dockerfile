@@ -1,4 +1,4 @@
-FROM node:20-alpine AS ui-builder
+FROM node:24-alpine AS ui-builder
 WORKDIR /app/frontend-vue
 
 COPY frontend-vue/package.json frontend-vue/package-lock.json ./
@@ -7,7 +7,7 @@ RUN npm ci
 COPY frontend-vue/ ./
 RUN npm run build
 
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1.100-bookworm AS rust-builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./

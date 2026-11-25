@@ -9,14 +9,22 @@ EnvironmentFile=/etc/k8s-control/control-plane.env
 ExecStart=/usr/local/bin/control-plane
 Restart=always
 RestartSec=5
-MemoryMax=256M
+# Concurrent 64 MiB Argon2id KDF lanes on >=4-core hosts need > 256 MiB headroom.
+MemoryMax=512M
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=yes
 ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# If verifying/pruning local_nfs artifacts on this host, add a drop-in via `sudo systemctl edit k8s-control-plane`:
+#   ReadWritePaths=/srv/backups
 
 [Install]
 WantedBy=multi-user.target

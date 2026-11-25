@@ -67,8 +67,8 @@ compute_sha256() {
 build_and_verify() {
   cd "$SCRIPT_DIR"
   case "$BUILDER" in
-    zigbuild) cargo zigbuild --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
-    cross)    cross build --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
+    zigbuild) cargo zigbuild --locked --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
+    cross)    cross build --locked --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
     *)        die "Unsupported BUILDER='$BUILDER' (expected 'zigbuild' or 'cross')" ;;
   esac
 
@@ -140,10 +140,74 @@ if $SUDO test -L /etc/k8s-agent/secrets.env; then
   echo "ERROR: /etc/k8s-agent/secrets.env must not be a symlink" >&2
   exit 1
 elif $SUDO test -f /etc/k8s-agent/secrets.env; then
+  $SUDO chown root:root /etc/k8s-agent/secrets.env
   $SUDO chmod 0600 /etc/k8s-agent/secrets.env
 else
   echo "ERROR: /etc/k8s-agent/secrets.env missing. Provision per docs/DEPLOYMENT.md Step 5 before restarting." >&2
   exit 1
+fi
+
+read_secret_env_var() {
+  local key="$1"
+  $SUDO awk -v target="$key" '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      idx = index(line, "=")
+      if (idx <= 1) next
+      k = substr(line, 1, idx - 1)
+      gsub(/[[:space:]]+$/, "", k)
+      if (k != target) next
+      v = substr(line, idx + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") ||
+          (substr(v, 1, 1) == "\047" && substr(v, length(v), 1) == "\047")) {
+        if (length(v) >= 2) v = substr(v, 2, length(v) - 2)
+      }
+      val = v
+    }
+    END { printf "%s", val }
+  ' /etc/k8s-agent/secrets.env
+}
+
+cfg_cp_url="$(read_secret_env_var CONTROL_PLANE_URL)"
+url_regex='^wss?://[^/[:space:]<>]+(/.*)?$'
+ws_loopback_regex='^ws://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)'
+if [[ -z "$cfg_cp_url" || "$cfg_cp_url" == *"<"* || "$cfg_cp_url" == *">"* || ! "$cfg_cp_url" =~ $url_regex ]]; then
+  echo "ERROR: CONTROL_PLANE_URL in /etc/k8s-agent/secrets.env must be a valid ws:// or wss:// URL without placeholders" >&2
+  exit 1
+fi
+if [[ "$cfg_cp_url" == ws://* && ! "$cfg_cp_url" =~ $ws_loopback_regex ]]; then
+  echo "ERROR: CONTROL_PLANE_URL must use wss:// for non-loopback hosts (ws:// is restricted to loopback)" >&2
+  exit 1
+fi
+
+cfg_auth_tok="$(read_secret_env_var AGENT_AUTH_TOKEN)"
+token_regex='^k8sa_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[^[:space:]<>]+$'
+if [[ ! "$cfg_auth_tok" =~ $token_regex ]]; then
+  echo "ERROR: AGENT_AUTH_TOKEN in /etc/k8s-agent/secrets.env must match k8sa_<workspace_uuid>_<secret>" >&2
+  exit 1
+fi
+
+cfg_health_bind="$(read_secret_env_var AGENT_HEALTH_BIND)"
+if [[ -n "$cfg_health_bind" && "$cfg_health_bind" != "127.0.0.1:9100" ]]; then
+  echo "ERROR: AGENT_HEALTH_BIND in /etc/k8s-agent/secrets.env must be 127.0.0.1:9100 (or omitted for default)" >&2
+  exit 1
+fi
+
+cfg_aws_id="$(read_secret_env_var AWS_ACCESS_KEY_ID)"
+cfg_aws_secret="$(read_secret_env_var AWS_SECRET_ACCESS_KEY)"
+cfg_aws_region="$(read_secret_env_var AWS_REGION)"
+if [[ -n "$cfg_aws_id" || -n "$cfg_aws_secret" ]]; then
+  if [[ -z "$cfg_aws_id" || -z "$cfg_aws_secret" || "$cfg_aws_id" == *"<"* || "$cfg_aws_secret" == *"<"* ]]; then
+    echo "ERROR: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in /etc/k8s-agent/secrets.env must both be valid when S3 backup is enabled" >&2
+    exit 1
+  fi
+  if [[ -z "$cfg_aws_region" || "$cfg_aws_region" == *"<"* || "$cfg_aws_region" == *">"* ]]; then
+    echo "ERROR: AWS_REGION in /etc/k8s-agent/secrets.env is mandatory when AWS backup keys are set" >&2
+    exit 1
+  fi
 fi
 
 if ! $SUDO test -f /etc/systemd/system/k8s-agent.service || ! $SUDO cmp -s "$stage_unit" /etc/systemd/system/k8s-agent.service; then
@@ -183,12 +247,17 @@ if echo "$local_addrs" | grep -Eq '(0\.0\.0\.0:|\*:|\[::\]:)' || echo "$local_ad
   exit 1
 fi
 
-rss_kib="$(ps -C k8s-agent -o rss= | awk '{sum += $1} END {print sum+0}')"
-if [[ "$rss_kib" -le 0 || "$rss_kib" -ge 20480 ]]; then
-  echo "ERROR: k8s-agent RSS ${rss_kib} KiB violates < 20480 KiB (20 MiB) budget" >&2
+main_pid="$($SUDO systemctl show -p MainPID --value k8s-agent)"
+if [[ ! "$main_pid" =~ ^[0-9]+$ || "$main_pid" -le 0 ]]; then
+  echo "ERROR: could not resolve MainPID for k8s-agent (got '$main_pid')" >&2
   exit 1
 fi
-echo "OK: k8s-agent healthy (/healthz=200, listen=127.0.0.1:9100, rss=${rss_kib}KiB)"
+rss_kib="$(ps -p "$main_pid" -o rss= | awk '{sum += $1} END {print sum+0}')"
+if [[ "$rss_kib" -le 0 || "$rss_kib" -ge 20480 ]]; then
+  echo "ERROR: k8s-agent MainPID=${main_pid} RSS ${rss_kib} KiB violates < 20480 KiB (20 MiB) budget" >&2
+  exit 1
+fi
+echo "OK: k8s-agent healthy (/healthz=200, listen=127.0.0.1:9100, pid=${main_pid}, rss=${rss_kib}KiB)"
 REMOTE_EOF
 
 deploy_local() {

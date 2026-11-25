@@ -1,0 +1,12 @@
+target/
+frontend-vue/node_modules/
+frontend-vue/dist/
+.git/
+.worktrees/
+.superpowers/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+docs/qa-evidence/

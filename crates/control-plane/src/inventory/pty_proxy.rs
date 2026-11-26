@@ -331,9 +331,10 @@ async fn host_pty_ws_with_timeout(
     let user_id = auth_user.user_id;
     let target_id = node_id.to_string();
     let cancel = state.shutdown.child_token();
-    let (session_uuid, ws_guard) = state
-        .active_ws
-        .register(workspace_id, user_id, cancel.clone());
+    let (session_uuid, ws_guard) =
+        state
+            .active_ws
+            .register_host_pty(workspace_id, user_id, node_id, cancel.clone());
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;

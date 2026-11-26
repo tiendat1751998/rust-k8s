@@ -60,13 +60,25 @@ impl StsClient {
         cfg: &AwsEnvConfig,
     ) -> Result<Self, AwsClientError> {
         let region = require_non_empty_region(cfg.region.as_deref())?;
+        Self::for_region(creds, &region, cfg)
+    }
+
+    pub fn for_region(
+        creds: Arc<AwsCredentialProvider>,
+        region: &str,
+        cfg: &AwsEnvConfig,
+    ) -> Result<Self, AwsClientError> {
+        let region = require_non_empty_region(Some(region))?;
         #[cfg(any(test, feature = "test-support"))]
         let raw_endpoint = cfg
             .sts_endpoint_override
             .clone()
             .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com"));
         #[cfg(not(any(test, feature = "test-support")))]
-        let raw_endpoint = format!("https://sts.{region}.amazonaws.com");
+        let raw_endpoint = {
+            let _cfg = cfg;
+            format!("https://sts.{region}.amazonaws.com")
+        };
 
         let endpoint_url = Url::parse(&raw_endpoint).map_err(|err| {
             AwsClientError::InvalidUri(format!("invalid STS endpoint URL: {err}"))

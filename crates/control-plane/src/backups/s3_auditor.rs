@@ -94,14 +94,32 @@ impl S3AuditorClient {
         aws_cfg: AwsEnvConfig,
         #[cfg(any(test, feature = "test-support"))] allow_insecure_http_for_tests: bool,
     ) -> Result<Self, AppError> {
+        let provider = Arc::new(
+            AwsCredentialProvider::new(aws_cfg)
+                .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?,
+        );
+        Self::from_shared_aws_provider(
+            endpoint_url,
+            region,
+            provider,
+            #[cfg(any(test, feature = "test-support"))]
+            allow_insecure_http_for_tests,
+        )
+    }
+
+    /// Builds a Read-Only S3 Auditor sharing an existing [`AwsCredentialProvider`] instance/cache.
+    pub fn from_shared_aws_provider(
+        endpoint_url: Option<String>,
+        region: String,
+        provider: Arc<AwsCredentialProvider>,
+        #[cfg(any(test, feature = "test-support"))] allow_insecure_http_for_tests: bool,
+    ) -> Result<Self, AppError> {
         if region.trim().is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "S3 auditor region must be non-empty",
             ));
         }
-        let provider = AwsCredentialProvider::new(aws_cfg)
-            .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;
         let cfg = S3AuditorConfig {
             endpoint_url,
             region,
@@ -110,7 +128,7 @@ impl S3AuditorClient {
             #[cfg(any(test, feature = "test-support"))]
             allow_insecure_http_for_tests,
         };
-        Self::build_inner(cfg, Some(Arc::new(provider)))
+        Self::build_inner(cfg, Some(provider))
     }
 
     fn build_inner(

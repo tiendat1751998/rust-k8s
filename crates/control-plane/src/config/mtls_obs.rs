@@ -3,6 +3,7 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -14,13 +15,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::parsers::{parse_bool_default, parse_optional_trimmed, parse_range, trim_to_secret};
 
-/// Server-side ECDSA P-256 CA and mTLS enforcement configuration for agent tunnels.
+/// Server-side ECDSA P-256 CA, optional direct mTLS listener, and mTLS enforcement config.
 #[derive(Clone)]
 pub struct AgentPkiConfig {
     pub ca_cert_pem: Option<String>,
     pub ca_key_pem: Option<SecretString>,
     pub require_mtls: bool,
     pub cert_ttl_days: u32,
+    pub mtls_bind_addr: Option<SocketAddr>,
+    pub mtls_server_cert_pem: Option<String>,
+    pub mtls_server_key_pem: Option<SecretString>,
 }
 
 impl AgentPkiConfig {
@@ -42,6 +46,15 @@ impl fmt::Debug for AgentPkiConfig {
             )
             .field("require_mtls", &self.require_mtls)
             .field("cert_ttl_days", &self.cert_ttl_days)
+            .field("mtls_bind_addr", &self.mtls_bind_addr)
+            .field(
+                "mtls_server_cert_pem_len",
+                &self.mtls_server_cert_pem.as_ref().map(String::len),
+            )
+            .field(
+                "mtls_server_key_pem",
+                &self.mtls_server_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -88,6 +101,8 @@ pub enum LogFormat {
 pub struct ObservabilityConfig {
     pub log_format: LogFormat,
     pub otlp_endpoint: Option<String>,
+    pub allow_private_cidrs: Vec<IpCidr>,
+    pub allow_insecure_http: bool,
 }
 
 pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Result<AgentPkiConfig> {
@@ -105,6 +120,24 @@ pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Resu
     )?;
     let require_mtls = parse_bool_default(map, "AGENT_REQUIRE_MTLS", false)?;
     let cert_ttl_days = parse_range(map, "AGENT_CERT_TTL_DAYS", 7_u32, 1, 30)?;
+    let mtls_bind_addr = parse_optional_trimmed(map.remove("AGENT_MTLS_BIND_ADDR"))
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .with_context(|| format!("AGENT_MTLS_BIND_ADDR '{raw}' is invalid SocketAddr"))
+        })
+        .transpose()?;
+    let mtls_server_cert_pem = load_pem_or_path(
+        map.remove("AGENT_MTLS_SERVER_CERT_PEM"),
+        map.remove("AGENT_MTLS_SERVER_CERT_PATH"),
+        "AGENT_MTLS_SERVER_CERT_PEM",
+        "AGENT_MTLS_SERVER_CERT_PATH",
+    )?;
+    let mtls_server_key_pem = load_secret_pem_or_path(
+        map.remove("AGENT_MTLS_SERVER_KEY_PEM"),
+        map.remove("AGENT_MTLS_SERVER_KEY_PATH"),
+        "AGENT_MTLS_SERVER_KEY_PEM",
+        "AGENT_MTLS_SERVER_KEY_PATH",
+    )?;
 
     if ca_key_pem.is_some() && ca_cert_pem.is_none() {
         bail!("AGENT_CA_CERT_PEM or AGENT_CA_CERT_PATH is required when AGENT_CA_KEY is set");
@@ -122,11 +155,42 @@ pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Resu
         .context("validating AGENT_CA certificate/key bundle")?;
     }
 
+    let any_mtls_srv =
+        mtls_bind_addr.is_some() || mtls_server_cert_pem.is_some() || mtls_server_key_pem.is_some();
+    if any_mtls_srv {
+        ensure!(
+            mtls_bind_addr.is_some()
+                && mtls_server_cert_pem.is_some()
+                && mtls_server_key_pem.is_some(),
+            "AGENT_MTLS_BIND_ADDR, AGENT_MTLS_SERVER_CERT_PATH, and AGENT_MTLS_SERVER_KEY_PATH must all be set together"
+        );
+        let ca_pem = ca_cert_pem.as_deref().context(
+            "AGENT_CA_CERT_PEM or AGENT_CA_CERT_PATH is required when AGENT_MTLS_BIND_ADDR is configured",
+        )?;
+        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+        if let (Some(srv_cert), Some(srv_key)) = (
+            mtls_server_cert_pem.as_deref(),
+            mtls_server_key_pem.as_ref(),
+        ) {
+            crate::http::server::build_rustls_mtls_acceptor(
+                srv_cert,
+                srv_key.expose_secret(),
+                ca_pem,
+            )
+            .context("validating AGENT_MTLS server cert/key against agent CA")?;
+        }
+        #[cfg(all(target_os = "windows", target_env = "gnu"))]
+        let _ca_pem_unused = ca_pem;
+    }
+
     Ok(AgentPkiConfig {
         ca_cert_pem,
         ca_key_pem,
         require_mtls,
         cert_ttl_days,
+        mtls_bind_addr,
+        mtls_server_cert_pem,
+        mtls_server_key_pem,
     })
 }
 
@@ -247,18 +311,46 @@ pub(super) fn parse_observability(
             other => bail!("LOG_FORMAT must be 'text' or 'json' (got '{other}')"),
         },
     };
+    let allow_private_cidrs = match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_OTEL_CIDRS")) {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(|part| IpCidr::parse(part).map_err(anyhow::Error::msg))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    };
+    let allow_insecure_http = parse_bool_default(map, "OTEL_ALLOW_INSECURE_HTTP", false)?;
     let otlp_endpoint = parse_optional_trimmed(map.remove("OTEL_EXPORTER_OTLP_ENDPOINT"));
     if let Some(ref raw_ep) = otlp_endpoint {
-        #[cfg(not(any(test, feature = "test-support")))]
-        common::ssrf::validate_https_url_and_port(raw_ep, None)
+        if allow_insecure_http {
+            common::ssrf::validate_http_or_https_url_with_allowed_private(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+                true,
+            )
             .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
-        #[cfg(any(test, feature = "test-support"))]
-        common::ssrf::validate_url_allowing_http_loopback_for_test(raw_ep, None, &[])
+        } else {
+            #[cfg(not(any(test, feature = "test-support")))]
+            common::ssrf::validate_https_url_with_allowed_private(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+            )
             .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
+            #[cfg(any(test, feature = "test-support"))]
+            common::ssrf::validate_url_allowing_http_loopback_for_test(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+            )
+            .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
+        }
     }
     Ok(ObservabilityConfig {
         log_format,
         otlp_endpoint: otlp_endpoint.map(|s| s.trim_end_matches('/').to_owned()),
+        allow_private_cidrs,
+        allow_insecure_http,
     })
 }
 

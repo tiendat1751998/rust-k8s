@@ -28,7 +28,6 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::aws::AwsCredentialProvider;
 use crate::error::AppError;
 
 const MAX_CAST_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -228,8 +227,8 @@ async fn upload_recording_bytes(
 
     let validated = validate_recording_url(&url_str)?;
     let http = build_pinned_s3_client(&validated).await?;
-    let creds = AwsCredentialProvider::new(state.config.aws.clone())
-        .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?
+    let creds = state
+        .aws_provider
         .resolve_credentials()
         .await
         .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;

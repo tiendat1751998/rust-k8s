@@ -119,10 +119,10 @@ pub(crate) fn build_s3_auditor_from_config(
             )
         })?
         .to_owned();
-    Ok(Some(S3AuditorClient::from_aws_provider(
+    Ok(Some(S3AuditorClient::from_shared_aws_provider(
         state.config.s3_auditor_endpoint_url.clone(),
         region,
-        state.config.aws.clone(),
+        std::sync::Arc::clone(&state.aws_provider),
         #[cfg(any(test, feature = "test-support"))]
         state.config.allow_insecure_s3_for_tests,
     )?))

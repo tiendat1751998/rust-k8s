@@ -296,6 +296,7 @@ pub async fn test_cluster(
                 eks_external_id: eks_external_id.as_deref(),
                 kubeconfig_enc: kubeconfig_enc.as_deref(),
                 policy: K8sEndpointPolicy::StrictProduction,
+                aws_provider: &state.aws_provider,
             },
             &state.config.k8s,
             &state.config.aws,

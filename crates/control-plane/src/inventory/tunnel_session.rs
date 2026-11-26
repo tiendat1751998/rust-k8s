@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use common::{
-    FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, TunnelFrame, TunnelHeartbeat, WorkspaceId,
+    ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, TunnelFrame, TunnelHeartbeat, WorkspaceId,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -19,7 +19,9 @@ use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::inventory::NodeStatus;
-use crate::inventory::mtls_auth::{AgentMtlsPeer, authenticate_tunnel_connection};
+use crate::inventory::mtls_auth::{
+    AgentMtlsPeer, authenticate_tunnel_connection, is_agent_cert_active_pg,
+};
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::inventory::tunnel_fleet::mark_node_online_pg_returning_approval;
@@ -98,7 +100,7 @@ pub async fn agent_tunnel_ws(
         )
             .into_response());
     }
-    let (auth_node, mtls_approved) =
+    let (auth_node, mtls_approved, mtls_serial) =
         authenticate_tunnel_connection(&state, &peer, &headers).await?;
 
     let reserved = match state
@@ -115,6 +117,20 @@ pub async fn agent_tunnel_ws(
             .tunnel_hub
             .reserve_session(auth_node, state.shutdown.child_token())?,
     };
+    if let Some(ref serial) = mtls_serial
+        && !is_agent_cert_active_pg(
+            &state.pool,
+            reserved.session.workspace_id,
+            reserved.session.node_id,
+            serial,
+        )
+        .await?
+    {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "agent certificate was revoked or expired during handshake",
+        ));
+    }
     if let Some(approved) = mtls_approved {
         reserved.session.update_telemetry(|t| {
             t.host_shell_approved = approved;
@@ -124,10 +140,15 @@ pub async fn agent_tunnel_ws(
     Ok(ws
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
-        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved)))
+        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved, mtls_serial)))
 }
 
-async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: ReservedSession) {
+async fn run_tunnel_session(
+    mut socket: WebSocket,
+    state: AppState,
+    reserved: ReservedSession,
+    mtls_serial: Option<String>,
+) {
     let ReservedSession {
         session,
         mut outbound_rx,
@@ -135,6 +156,38 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     } = reserved;
     let node_id = session.node_id;
     let workspace_id = session.workspace_id;
+
+    if let Some(ref serial) = mtls_serial
+        && !matches!(
+            is_agent_cert_active_pg(&state.pool, workspace_id, node_id, serial).await,
+            Ok(true)
+        )
+    {
+        tracing::warn!(%workspace_id, %node_id, "closing tunnel immediately: certificate revoked");
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_secs(1),
+            socket.send(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "client certificate revoked".into(),
+            }))),
+        )
+        .await
+        {
+            tracing::debug!(%node_id, error = ?err, "close frame skipped for revoked tunnel");
+        }
+        let detached_offline = state
+            .tunnel_hub
+            .detach_cluster_route_and_should_mark_offline(&session)
+            .await;
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            node_id = %node_id,
+            detached_offline,
+            "rejected tunnel session after CRL re-check"
+        );
+        guard.release_now();
+        return;
+    }
 
     if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist initial online status");

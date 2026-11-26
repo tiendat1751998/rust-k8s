@@ -65,18 +65,43 @@ pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<Str
 }
 
 fn is_forbidden_system_dir(raw: &str) -> bool {
-    let mut segs = raw
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    let mut segs = without_drive
         .split(['/', '\\'])
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != ".");
     let Some(first) = segs.next() else {
-        return false;
+        return true;
     };
     let lower = first.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lower.as_str(),
-        "etc" | "usr" | "bin" | "sbin" | "boot" | "root" | "proc" | "sys"
-    )
+        "etc"
+            | "usr"
+            | "bin"
+            | "sbin"
+            | "boot"
+            | "root"
+            | "proc"
+            | "sys"
+            | "dev"
+            | "lib"
+            | "lib64"
+            | "run"
+            | "windows"
+    ) {
+        return true;
+    }
+    lower == "var"
+        && segs
+            .next()
+            .is_some_and(|second| second.eq_ignore_ascii_case("run"))
 }
 
 pub fn validate_dest_uri(dest_kind: BackupDestKind, raw: &str) -> Result<String, AppError> {
@@ -123,6 +148,12 @@ pub fn validate_dest_uri(dest_kind: BackupDestKind, raw: &str) -> Result<String,
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "local_nfs dest_uri must be a filesystem directory path, not a URL",
+                ));
+            }
+            if is_forbidden_system_dir(trimmed) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "local_nfs dest_uri must not target root or protected system directories",
                 ));
             }
         }

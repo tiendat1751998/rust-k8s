@@ -21,17 +21,15 @@ use control_plane::http::ok_json;
 use control_plane::http::probes::{
     ReadinessChecks, ReadinessSnapshot, probe_once, spawn_readiness_probe,
 };
-use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
-    AlertSeverity, AppState, EphemeralTokenStore, IncidentEventPayload, SystemEvent, TunnelHub,
-    build_router, build_router_with,
+    AlertSeverity, AppState, IncidentEventPayload, SystemEvent, build_router, build_router_with,
 };
 use serde_json::Value;
 use sqlx::error::{DatabaseError, ErrorKind};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -61,29 +59,14 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
         .unwrap();
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _event_rx) = broadcast::channel(32);
-    let cfg = test_config();
-    let state = AppState {
+    let state = AppState::try_new(
         pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness: readiness_rx,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: Arc::new(TunnelHub::new()),
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    };
+        test_config(),
+        readiness_rx,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap();
     (state, readiness_tx)
 }
 

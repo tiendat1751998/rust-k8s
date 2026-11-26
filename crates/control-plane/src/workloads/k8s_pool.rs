@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use chrono::Utc;
 use common::ssrf::IpCidr;
-use common::{ClusterId, ErrorCode};
+use common::{ClusterId, ErrorCode, WorkspaceId};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::client::conn::http1;
@@ -32,31 +34,44 @@ const MAX_IDLE_H1_PER_CLUSTER: usize = 8;
 const MAX_K8S_JSON_BYTES: usize = 4 * 1024 * 1024;
 const EKS_TOKEN_CACHE_TTL: Duration = Duration::from_secs(45);
 
-/// Live AWS EKS STS (`k8s-aws-v1.`) bearer token generator with 45s TTL cache and optional `AssumeRole`.
-#[derive(Clone, Debug)]
-pub struct EksStsAuth {
+/// Parameters constructing an [`EksStsAuth`] bound to a shared [`AwsCredentialProvider`].
+#[derive(Clone)]
+pub struct EksStsAuthConfig {
+    pub workspace_id: WorkspaceId,
+    pub cluster_id: ClusterId,
     pub cluster_name: String,
     pub aws_region: String,
     pub assume_role_arn: Option<String>,
     pub external_id: Option<String>,
     pub aws_cfg: AwsEnvConfig,
+    pub aws_provider: Arc<AwsCredentialProvider>,
+}
+
+/// Live AWS EKS STS (`k8s-aws-v1.`) bearer token generator with 45s TTL cache and optional `AssumeRole`.
+#[derive(Clone, Debug)]
+pub struct EksStsAuth {
+    pub workspace_id: WorkspaceId,
+    pub cluster_id: ClusterId,
+    pub cluster_name: String,
+    pub aws_region: String,
+    pub assume_role_arn: Option<String>,
+    pub external_id: Option<String>,
+    pub aws_cfg: AwsEnvConfig,
+    aws_provider: Arc<AwsCredentialProvider>,
     cache: Arc<tokio::sync::Mutex<Option<(SecretString, Instant)>>>,
 }
 
 impl EksStsAuth {
-    pub fn new(
-        cluster_name: String,
-        aws_region: String,
-        assume_role_arn: Option<String>,
-        external_id: Option<String>,
-        aws_cfg: AwsEnvConfig,
-    ) -> Self {
+    pub fn new(cfg: EksStsAuthConfig) -> Self {
         Self {
-            cluster_name,
-            aws_region,
-            assume_role_arn,
-            external_id,
-            aws_cfg,
+            workspace_id: cfg.workspace_id,
+            cluster_id: cfg.cluster_id,
+            cluster_name: cfg.cluster_name,
+            aws_region: cfg.aws_region,
+            assume_role_arn: cfg.assume_role_arn,
+            external_id: cfg.external_id,
+            aws_cfg: cfg.aws_cfg,
+            aws_provider: cfg.aws_provider,
             cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -70,21 +85,23 @@ impl EksStsAuth {
                 return Ok(tok.clone());
             }
         }
-        let provider = Arc::new(
-            AwsCredentialProvider::new(self.aws_cfg.clone())
-                .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?,
-        );
 
         let effective = if let Some(ref role_arn) = self.assume_role_arn {
-            let sts = StsClient::new(Arc::clone(&provider), &self.aws_cfg)
-                .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;
-            let sess = format!("k8sagents-eks-{}", self.cluster_name);
+            let sts = StsClient::for_region(
+                Arc::clone(&self.aws_provider),
+                &self.aws_region,
+                &self.aws_cfg,
+            )
+            .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;
+            let ws_tag = URL_SAFE_NO_PAD.encode(self.workspace_id.as_uuid().as_bytes());
+            let cid_tag = URL_SAFE_NO_PAD.encode(self.cluster_id.as_uuid().as_bytes());
+            let sess = format!("k8sagents-{ws_tag}-{cid_tag}");
             sts.assume_role(role_arn, &sess, self.external_id.as_deref())
                 .await
                 .map_err(|err| AppError::new(ErrorCode::AgentUnreachable, err.to_string()))?
                 .creds
         } else {
-            provider
+            self.aws_provider
                 .resolve_credentials()
                 .await
                 .map_err(|err| AppError::new(ErrorCode::AgentUnreachable, err.to_string()))?
@@ -314,10 +331,11 @@ async fn read_limited_json_resp(
 
 struct PoolEntry {
     transport: Arc<PooledHttpTransport>,
+    eks_auth: Option<Arc<EksStsAuth>>,
     last_used: u64,
 }
 
-/// Bounded (`<= 64` clusters) transport pool keyed by `(ClusterId, endpoint_hash)` on `AppState`.
+/// Bounded (`<= 64` clusters) transport + EKS auth pool keyed by `(ClusterId, endpoint_hash)` on `AppState`.
 #[derive(Default)]
 pub struct K8sClientPool {
     entries: Mutex<HashMap<(ClusterId, u64), PoolEntry>>,
@@ -334,6 +352,16 @@ impl K8sClientPool {
         cluster_id: ClusterId,
         endpoint_hash: u64,
     ) -> Arc<PooledHttpTransport> {
+        self.get_or_create_cluster_bundle(cluster_id, endpoint_hash, None)
+            .0
+    }
+
+    pub fn get_or_create_cluster_bundle(
+        &self,
+        cluster_id: ClusterId,
+        endpoint_hash: u64,
+        eks_cfg: Option<EksStsAuthConfig>,
+    ) -> (Arc<PooledHttpTransport>, Option<Arc<EksStsAuth>>) {
         let tick = self.seq.fetch_add(1, Ordering::Relaxed);
         let key = (cluster_id, endpoint_hash);
         let mut guard = self
@@ -342,7 +370,12 @@ impl K8sClientPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get_mut(&key) {
             entry.last_used = tick;
-            return Arc::clone(&entry.transport);
+            if entry.eks_auth.is_none()
+                && let Some(cfg) = eks_cfg
+            {
+                entry.eks_auth = Some(Arc::new(EksStsAuth::new(cfg)));
+            }
+            return (Arc::clone(&entry.transport), entry.eks_auth.clone());
         }
         if guard.len() >= MAX_POOLED_CLUSTERS
             && let Some(evict_key) = guard
@@ -353,14 +386,16 @@ impl K8sClientPool {
             guard.remove(&evict_key);
         }
         let transport = Arc::new(PooledHttpTransport::new());
+        let eks_auth = eks_cfg.map(|cfg| Arc::new(EksStsAuth::new(cfg)));
         guard.insert(
             key,
             PoolEntry {
                 transport: Arc::clone(&transport),
+                eks_auth: eks_auth.clone(),
                 last_used: tick,
             },
         );
-        transport
+        (transport, eks_auth)
     }
 
     pub fn evict_cluster(&self, cluster_id: ClusterId) {

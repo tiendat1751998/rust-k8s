@@ -100,6 +100,8 @@ async fn h5_pty_idle_timeout_and_asciinema_s3_worm_recording() {
     ])
     .unwrap();
     cfg.terminal.idle_timeout = Duration::from_millis(350);
+    state.aws_provider =
+        Arc::new(control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap());
     state.config = Arc::new(cfg);
 
     let tunnel_srv = {

@@ -237,6 +237,15 @@ pub async fn enroll_agent(
         ip_addr,
     )
     .await?;
+    sqlx::query(
+        "UPDATE node_certificates SET revoked_at = now() \
+         WHERE workspace_id = $1 AND node_id = $2 AND serial <> $3 AND revoked_at IS NULL",
+    )
+    .bind(ws_id.as_uuid())
+    .bind(node_id.as_uuid())
+    .bind(&resp.serial)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     Ok((StatusCode::CREATED, ok_json(&req_id, resp)))
@@ -270,10 +279,25 @@ pub async fn renew_agent(
         ));
     }
 
+    // Common lock order with revoke_host_cert: (1) nodes FOR UPDATE -> (2) node_certificates -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+    let node_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+            .bind(node_id.as_uuid())
+            .bind(ws_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if node_locked.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "node not found for client certificate",
+        ));
+    }
+
     let active_row = sqlx::query(
         "SELECT revoked_at, not_after FROM node_certificates \
-         WHERE serial = $1 AND workspace_id = $2 AND node_id = $3 FOR SHARE",
+         WHERE serial = $1 AND workspace_id = $2 AND node_id = $3 FOR UPDATE",
     )
     .bind(&verified_peer.meta.serial)
     .bind(ws_id.as_uuid())
@@ -339,15 +363,15 @@ pub async fn revoke_host_cert(
     )
     .await?;
 
+    // Common lock order with renew_agent: (1) nodes FOR UPDATE -> (2) node_certificates -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND workspace_id = $2)",
-    )
-    .bind(node_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
+    let locked_node: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+            .bind(node_id.as_uuid())
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if locked_node.is_none() {
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     }
@@ -387,10 +411,18 @@ pub async fn revoke_host_cert(
     .await?;
     tx.commit().await?;
 
-    state
+    if let Err(err) = state
         .tunnel_hub
-        .disconnect_node_in_workspace(ws.workspace_id, node_id)
-        .await;
+        .disconnect_node_in_workspace_checked(ws.workspace_id, node_id)
+        .await
+    {
+        tracing::error!(
+            workspace_id = %ws.workspace_id,
+            node_id = %node_id,
+            error = ?err,
+            "failed fencing revoked node tunnel on peer replica after retries"
+        );
+    }
 
     Ok(ok_json(
         &req_id,

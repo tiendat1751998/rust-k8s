@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::str::FromStr;
+use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -15,6 +16,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::aws::AwsCredentialProvider;
 use crate::config::{AwsEnvConfig, K8sSecurityConfig};
 use crate::crypto::{EnvelopeCipher, SealedEnvelope};
 use crate::db::begin_workspace_tx;
@@ -303,6 +305,7 @@ pub(crate) struct ProbeClusterParams<'a> {
     pub eks_external_id: Option<&'a str>,
     pub kubeconfig_enc: Option<&'a [u8]>,
     pub policy: K8sEndpointPolicy,
+    pub aws_provider: &'a Arc<AwsCredentialProvider>,
 }
 
 pub(crate) async fn probe_cluster_outside_tx_with_config(
@@ -324,6 +327,7 @@ pub(crate) async fn probe_cluster_outside_tx_with_config(
     };
     let client = build_pooled_k8s_client(
         ClusterClientParams {
+            workspace_id: params.workspace_id,
             cluster_id: params.cluster_id,
             api_endpoint: params.api_endpoint,
             auth_mode: params.auth_mode,
@@ -333,6 +337,7 @@ pub(crate) async fn probe_cluster_outside_tx_with_config(
             eks_external_id: params.eks_external_id,
             kubeconfig_bytes: dec.as_deref().map(Vec::as_slice),
             policy: params.policy,
+            aws_provider: params.aws_provider,
         },
         k8s_cfg,
         aws_cfg,
@@ -363,12 +368,17 @@ pub async fn probe_kubernetes_clusters_once(
     };
     let empty_pool = K8sClientPool::new();
     let aws_cfg = AwsEnvConfig::empty_defaults();
+    let aws_provider = Arc::new(
+        AwsCredentialProvider::new(aws_cfg.clone())
+            .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?,
+    );
     probe_kubernetes_clusters_once_with_config(
         pool,
         cipher,
         override_policy,
         &k8s_cfg,
         &aws_cfg,
+        &aws_provider,
         &empty_pool,
     )
     .await
@@ -380,6 +390,7 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
     override_policy: Option<K8sEndpointPolicy>,
     k8s_cfg: &K8sSecurityConfig,
     aws_cfg: &AwsEnvConfig,
+    aws_provider: &Arc<AwsCredentialProvider>,
     k8s_pool: &K8sClientPool,
 ) -> Result<u64, AppError> {
     let policy = override_policy.unwrap_or(K8sEndpointPolicy::StrictProduction);
@@ -426,6 +437,7 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
                     eks_external_id: eks_external_id.as_deref(),
                     kubeconfig_enc: kubeconfig_enc.as_deref(),
                     policy,
+                    aws_provider,
                 },
                 k8s_cfg,
                 aws_cfg,

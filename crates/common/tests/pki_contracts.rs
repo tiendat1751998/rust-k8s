@@ -171,3 +171,84 @@ fn pki_rejects_trailing_pem_and_non_ca_leaf_used_as_ca() {
     let wrong_key = P256SigningKey::generate().unwrap();
     assert!(verify_cert_matches_key(&leaf_pem, &wrong_key).is_err());
 }
+
+#[test]
+fn csr_rejects_zero_or_multiple_spiffe_sans_dns_sans_and_bad_curve_oid() {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, SanType, string::Ia5String};
+    use x509_parser::pem::parse_x509_pem;
+
+    let ws = WorkspaceId::new_v4();
+    let key = P256SigningKey::generate().unwrap();
+
+    let mut no_san = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "edge-nosan");
+    no_san.distinguished_name = dn;
+    let csr_none = no_san.serialize_request(&key).unwrap().pem().unwrap();
+    assert!(verify_agent_csr(&csr_none).is_err());
+
+    let mut two_san = CertificateParams::default();
+    two_san
+        .distinguished_name
+        .push(DnType::CommonName, "edge-twosan");
+    let u1 = Ia5String::try_from(format_enroll_spiffe_uri(ws, "edge-1").unwrap()).unwrap();
+    let u2 = Ia5String::try_from(format_enroll_spiffe_uri(ws, "edge-2").unwrap()).unwrap();
+    two_san.subject_alt_names = vec![SanType::URI(u1.clone()), SanType::URI(u2)];
+    let csr_two = two_san.serialize_request(&key).unwrap().pem().unwrap();
+    assert!(verify_agent_csr(&csr_two).is_err());
+
+    let mut dns_san = CertificateParams::default();
+    dns_san
+        .distinguished_name
+        .push(DnType::CommonName, "edge-dns");
+    let dns_name = "spoof.internal".try_into().unwrap();
+    dns_san.subject_alt_names = vec![SanType::URI(u1), SanType::DnsName(dns_name)];
+    let csr_dns = dns_san.serialize_request(&key).unwrap().pem().unwrap();
+    assert!(verify_agent_csr(&csr_dns).is_err());
+
+    // Mutate P-256 curve OID (`1.2.840.10045.3.1.7` -> `...1.1`) in DER and re-PEM; curve check must reject.
+    let valid_pem = generate_agent_csr(
+        &key,
+        "edge-oid",
+        &format_enroll_spiffe_uri(ws, "edge-oid").unwrap(),
+    )
+    .unwrap();
+    let (_rem, pem_obj) = parse_x509_pem(valid_pem.as_bytes()).unwrap();
+    let mut der = pem_obj.contents;
+    let p256_oid_der = [0x06u8, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    let pos = der
+        .windows(p256_oid_der.len())
+        .position(|w| w == p256_oid_der)
+        .unwrap();
+    der[pos + p256_oid_der.len() - 1] = 0x01;
+    let bad_pem = format!(
+        "-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
+        b64_encode(&der)
+    );
+    let err = verify_agent_csr(&bad_pem).unwrap_err();
+    assert!(err.to_string().contains("P-256"), "unexpected error: {err}");
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

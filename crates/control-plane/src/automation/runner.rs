@@ -88,7 +88,9 @@ pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Resul
             PlaybookTriggerKind::NodeOffline,
             node_id.to_string(),
         ),
-        SystemEvent::IncidentResolved { .. } | SystemEvent::NodeOnline { .. } => return Ok(0),
+        SystemEvent::IncidentResolved { .. }
+        | SystemEvent::NodeOnline { .. }
+        | SystemEvent::HostShellRevoked { .. } => return Ok(0),
     };
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;

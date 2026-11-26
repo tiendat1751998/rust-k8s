@@ -154,18 +154,14 @@ pub fn build_rustls_mtls_acceptor(
     use anyhow::Context as _;
     use rustls::RootCertStore;
     use rustls::server::WebPkiClientVerifier;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls_pki_types::CertificateDer;
 
     let cert_chain: Vec<CertificateDer<'static>> =
         decode_pem_blocks(server_cert_pem, "CERTIFICATE")?
             .into_iter()
             .map(CertificateDer::from)
             .collect();
-    let mut key_blocks = decode_pem_blocks(server_key_pem, "PRIVATE KEY")?;
-    let key_der = key_blocks
-        .pop()
-        .context("server private key PEM missing PRIVATE KEY block")?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+    let key = decode_private_key_der(server_key_pem)?;
 
     let mut client_roots = RootCertStore::empty();
     for der in decode_pem_blocks(client_ca_pem, "CERTIFICATE")? {
@@ -185,6 +181,94 @@ pub fn build_rustls_mtls_acceptor(
     .with_single_cert(cert_chain, key)
     .context("configuring TLS server certificate")?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+}
+
+#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+fn decode_private_key_der(
+    server_key_pem: &str,
+) -> anyhow::Result<rustls_pki_types::PrivateKeyDer<'static>> {
+    use rustls_pki_types::{
+        PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    };
+
+    if let Ok(mut blocks) = decode_pem_blocks(server_key_pem, "PRIVATE KEY")
+        && let Some(der) = blocks.pop()
+    {
+        return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+    }
+    if let Ok(mut blocks) = decode_pem_blocks(server_key_pem, "EC PRIVATE KEY")
+        && let Some(der) = blocks.pop()
+    {
+        return Ok(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
+    }
+    if let Ok(mut blocks) = decode_pem_blocks(server_key_pem, "RSA PRIVATE KEY")
+        && let Some(der) = blocks.pop()
+    {
+        return Ok(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
+    }
+    anyhow::bail!(
+        "server private key PEM missing PRIVATE KEY, EC PRIVATE KEY, or RSA PRIVATE KEY block"
+    )
+}
+
+/// Optionally binds and spawns the dedicated direct-mTLS agent HTTP/WS listener when configured.
+pub async fn bind_and_spawn_optional_agent_mtls_listener(
+    config: &crate::config::AppConfig,
+    router: Router,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<anyhow::Result<()>>>> {
+    let Some(bind_addr) = config.agent_pki.mtls_bind_addr else {
+        return Ok(None);
+    };
+    #[cfg(all(target_os = "windows", target_env = "gnu"))]
+    {
+        let _unused = (bind_addr, router, shutdown);
+        anyhow::bail!("AGENT_MTLS_BIND_ADDR is not supported on windows-gnu targets");
+    }
+    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+    {
+        use anyhow::Context as _;
+        use secrecy::ExposeSecret as _;
+
+        let srv_cert = config
+            .agent_pki
+            .mtls_server_cert_pem
+            .as_deref()
+            .context("AGENT_MTLS_SERVER_CERT_PATH missing")?;
+        let srv_key = config
+            .agent_pki
+            .mtls_server_key_pem
+            .as_ref()
+            .context("AGENT_MTLS_SERVER_KEY_PATH missing")?;
+        let ca_cert = config
+            .agent_pki
+            .ca_cert_pem
+            .as_deref()
+            .context("AGENT_CA_CERT_(PEM|PATH) required for AGENT_MTLS_BIND_ADDR")?;
+
+        let acceptor = build_rustls_mtls_acceptor(srv_cert, srv_key.expose_secret(), ca_cert)?;
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("binding direct mTLS agent listener on {bind_addr}"))?;
+        let local_addr = listener.local_addr().unwrap_or(bind_addr);
+        tracing::info!(addr = %local_addr, "direct agent mTLS TLS listener listening");
+
+        let keepalive = config.ha.http_keepalive_timeout;
+        let tok = shutdown.child_token();
+        Ok(Some(tokio::spawn(async move {
+            serve_with_hardened_hyper_tls(
+                listener,
+                acceptor,
+                router,
+                tok,
+                HTTP1_HEADER_READ_TIMEOUT,
+                keepalive,
+                MAX_TCP_CONNECTIONS,
+            )
+            .await
+            .context("control-plane direct mTLS HTTP server exited with error")
+        })))
+    }
 }
 
 /// Serves `router` over `listener` terminating direct mTLS via `acceptor` and attaching [`DirectMtlsPeerCert`].

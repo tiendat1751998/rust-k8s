@@ -34,7 +34,8 @@ pub use s3::{
 };
 pub use ssrf::{
     IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_ssrf_blocked_ip,
-    validate_https_url_and_port, validate_https_url_with_allowed_private,
+    validate_http_or_https_url_with_allowed_private, validate_https_url_and_port,
+    validate_https_url_with_allowed_private,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use ssrf::{

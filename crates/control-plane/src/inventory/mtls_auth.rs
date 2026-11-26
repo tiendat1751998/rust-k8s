@@ -13,7 +13,7 @@ use common::pki::{
     verify_agent_node_cert_against_ca, verify_agent_node_cert_der_against_ca,
 };
 use common::{ErrorCode, NodeId, UserId, WorkspaceId};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -69,21 +69,11 @@ pub(crate) async fn authenticate_agent_mtls_peer(
         })?;
         verify_agent_node_cert_der_against_ca(&der.0, ca)
             .map_err(|err| AppError::new(ErrorCode::Unauthorized, err.to_string()))?
-    } else if let Some(raw_hdr) = headers
-        .get(X_AMZN_MTLS_CLIENTCERT_HEADER)
-        .or_else(|| headers.get(X_CLIENT_CERT_PEM_HEADER))
+    } else if let Some(raw_str) =
+        extract_single_proxy_cert_header(headers, peer.peer_ip, &state.config.trusted_proxy_cidrs)?
     {
-        if !is_trusted_proxy(peer.peer_ip, &state.config.trusted_proxy_cidrs) {
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "mTLS client cert proxy header rejected from untrusted source IP",
-            ));
-        }
         let ca = ca_cert_opt.ok_or_else(|| {
             AppError::new(ErrorCode::Unauthorized, "agent mTLS CA is not configured")
-        })?;
-        let raw_str = raw_hdr.to_str().map_err(|_| {
-            AppError::new(ErrorCode::Unauthorized, "invalid client cert header bytes")
         })?;
         let leaf_pem = decode_proxy_leaf_pem(raw_str)?;
         verify_agent_node_cert_against_ca(&leaf_pem, ca)
@@ -136,14 +126,42 @@ pub(crate) async fn authenticate_agent_mtls_peer(
     }))
 }
 
+/// Verifies an mTLS leaf certificate serial is still unrevoked and unexpired in `node_certificates`.
+pub(crate) async fn is_agent_cert_active_pg(
+    pool: &PgPool,
+    ws_id: WorkspaceId,
+    node_id: NodeId,
+    serial: &str,
+) -> Result<bool, AppError> {
+    let mut tx = begin_workspace_tx(pool, ws_id).await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(\
+            SELECT 1 FROM node_certificates \
+            WHERE serial = $1 AND workspace_id = $2 AND node_id = $3 \
+              AND revoked_at IS NULL AND not_after > now()\
+         )",
+    )
+    .bind(serial)
+    .bind(ws_id.as_uuid())
+    .bind(node_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(active)
+}
+
 /// Tunnel auth entrypoint: verifies presented mTLS cert (including CRL) or falls back to `k8sa_` if allowed.
 pub(crate) async fn authenticate_tunnel_connection(
     state: &AppState,
     peer: &AgentMtlsPeer,
     headers: &HeaderMap,
-) -> Result<(AuthenticatedNode, Option<bool>), AppError> {
+) -> Result<(AuthenticatedNode, Option<bool>, Option<String>), AppError> {
     if let Some(verified) = authenticate_agent_mtls_peer(state, peer, headers).await? {
-        return Ok((verified.node, Some(verified.host_shell_approved)));
+        return Ok((
+            verified.node,
+            Some(verified.host_shell_approved),
+            Some(verified.meta.serial),
+        ));
     }
     if state.config.agent_pki.require_mtls {
         return Err(AppError::new(
@@ -161,7 +179,43 @@ pub(crate) async fn authenticate_tunnel_connection(
     .await?;
     #[cfg(not(any(test, feature = "test-support")))]
     let node = crate::inventory::tokens::authenticate_agent_token_pg(&state.pool, token).await?;
-    Ok((node, None))
+    Ok((node, None, None))
+}
+
+fn extract_single_proxy_cert_header<'a>(
+    headers: &'a HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trusted: &[IpCidr],
+) -> Result<Option<&'a str>, AppError> {
+    let amzn_count = headers
+        .get_all(X_AMZN_MTLS_CLIENTCERT_HEADER)
+        .iter()
+        .count();
+    let pem_count = headers.get_all(X_CLIENT_CERT_PEM_HEADER).iter().count();
+    let total = amzn_count + pem_count;
+    if total == 0 {
+        return Ok(None);
+    }
+    if !is_trusted_proxy(peer_ip, trusted) {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "mTLS client cert proxy header rejected from untrusted source IP",
+        ));
+    }
+    if total > 1 {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "ambiguous or duplicate client cert proxy headers",
+        ));
+    }
+    let raw_hdr = headers
+        .get(X_AMZN_MTLS_CLIENTCERT_HEADER)
+        .or_else(|| headers.get(X_CLIENT_CERT_PEM_HEADER))
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing client cert header"))?;
+    let raw_str = raw_hdr
+        .to_str()
+        .map_err(|_| AppError::new(ErrorCode::Unauthorized, "invalid client cert header bytes"))?;
+    Ok(Some(raw_str))
 }
 
 pub(crate) fn extract_bearer_raw(headers: &HeaderMap) -> Result<&str, AppError> {
@@ -202,22 +256,16 @@ fn decode_proxy_leaf_pem(raw: &str) -> Result<String, AppError> {
     } else {
         trimmed.to_owned()
     };
+    let clean = decoded.trim();
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
-    let start = decoded.find(BEGIN).ok_or_else(|| {
-        AppError::new(
+    if !clean.starts_with(BEGIN) || !clean.ends_with(END) {
+        return Err(AppError::new(
             ErrorCode::Unauthorized,
-            "client cert header missing PEM block",
-        )
-    })?;
-    let tail = &decoded[start..];
-    let end_off = tail.find(END).ok_or_else(|| {
-        AppError::new(
-            ErrorCode::Unauthorized,
-            "client cert header missing PEM footer",
-        )
-    })?;
-    Ok(tail[..end_off + END.len()].to_owned())
+            "client cert header must contain a single exact PEM certificate",
+        ));
+    }
+    Ok(clean.to_owned())
 }
 
 fn percent_decode_utf8(input: &str) -> Result<String, AppError> {

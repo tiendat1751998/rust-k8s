@@ -90,6 +90,9 @@ fn make_in_memory_state(
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        aws_provider: Arc::new(
+            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
+        ),
         k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
         http_metrics: Arc::new(control_plane::HttpMetrics::new()),
         otlp_exporter: None,

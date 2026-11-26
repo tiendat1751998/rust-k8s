@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use common::{ClusterId, DomainError, ErrorCode};
+use common::{ClusterId, DomainError, ErrorCode, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::aws::AwsCredentialProvider;
 use crate::config::aws::validate_role_arn;
 use crate::config::{AwsEnvConfig, K8sSecurityConfig};
 use crate::error::AppError;
@@ -19,7 +20,7 @@ use crate::inventory::cluster_crypto::{
 };
 use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy, KubeconfigCredentials};
 use crate::workloads::k8s_pool::{
-    EksStsAuth, EndpointHashKey, K8sClientPool, compute_cluster_endpoint_hash,
+    EksStsAuthConfig, EndpointHashKey, K8sClientPool, compute_cluster_endpoint_hash,
 };
 use crate::workloads::k8s_ssrf::{
     validate_api_endpoint_with_cidrs, validate_api_endpoint_with_default_port,
@@ -255,6 +256,12 @@ fn prepare_eks_sts_cluster(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if assume_role_arn.is_some() && external_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "eks_external_id is required when eks_assume_role_arn is set",
+        ));
+    }
     if let Some(ref ext) = external_id
         && (ext.len() < 2 || ext.len() > 1224)
     {
@@ -322,6 +329,7 @@ fn prepare_eks_sts_cluster(
 }
 
 pub(crate) struct ClusterClientParams<'a> {
+    pub workspace_id: WorkspaceId,
     pub cluster_id: ClusterId,
     pub api_endpoint: Option<&'a str>,
     pub auth_mode: ClusterAuthMode,
@@ -331,6 +339,7 @@ pub(crate) struct ClusterClientParams<'a> {
     pub eks_external_id: Option<&'a str>,
     pub kubeconfig_bytes: Option<&'a [u8]>,
     pub policy: K8sEndpointPolicy,
+    pub aws_provider: &'a Arc<AwsCredentialProvider>,
 }
 
 /// Constructs a pooled [`K8sClient`] supporting both `kubeconfig` and live `eks_sts` authentication.
@@ -340,7 +349,7 @@ pub(crate) fn build_pooled_k8s_client(
     aws_cfg: &AwsEnvConfig,
     k8s_pool: &K8sClientPool,
 ) -> Result<K8sClient, AppError> {
-    let eks_auth = match params.auth_mode {
+    let eks_cfg = match params.auth_mode {
         ClusterAuthMode::Kubeconfig => None,
         ClusterAuthMode::EksSts => {
             let name = params
@@ -363,13 +372,16 @@ pub(crate) fn build_pooled_k8s_client(
                         "EKS cluster row missing aws_region",
                     )
                 })?;
-            Some(Arc::new(EksStsAuth::new(
-                name.to_owned(),
-                region.to_owned(),
-                params.eks_assume_role_arn.map(str::to_owned),
-                params.eks_external_id.map(str::to_owned),
-                aws_cfg.clone(),
-            )))
+            Some(EksStsAuthConfig {
+                workspace_id: params.workspace_id,
+                cluster_id: params.cluster_id,
+                cluster_name: name.to_owned(),
+                aws_region: region.to_owned(),
+                assume_role_arn: params.eks_assume_role_arn.map(str::to_owned),
+                external_id: params.eks_external_id.map(str::to_owned),
+                aws_cfg: aws_cfg.clone(),
+                aws_provider: Arc::clone(params.aws_provider),
+            })
         }
     };
     let ep_hash = compute_cluster_endpoint_hash(&EndpointHashKey {
@@ -382,7 +394,8 @@ pub(crate) fn build_pooled_k8s_client(
         kubeconfig_bytes: params.kubeconfig_bytes,
         allow_insecure_tls: k8s_cfg.allow_insecure_tls,
     });
-    let transport = k8s_pool.get_or_create_transport(params.cluster_id, ep_hash);
+    let (transport, eks_auth) =
+        k8s_pool.get_or_create_cluster_bundle(params.cluster_id, ep_hash, eks_cfg);
     K8sClient::from_cluster_spec(
         params.api_endpoint,
         params.kubeconfig_bytes,
@@ -401,6 +414,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
     let probe_interval = state.config.timings.readiness_probe_interval;
     let k8s_cfg = state.config.k8s.clone();
     let aws_cfg = state.config.aws.clone();
+    let aws_provider = Arc::clone(&state.aws_provider);
     let k8s_pool = Arc::clone(&state.k8s_pool);
     let leader = Arc::clone(&state.advisory_leader);
     let shutdown = state.shutdown.child_token();
@@ -423,7 +437,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
                         biased;
                         () = shutdown.cancelled() => break,
                         res = probe_kubernetes_clusters_once_with_config(
-                            &pool, &cipher, None, &k8s_cfg, &aws_cfg, &k8s_pool,
+                            &pool, &cipher, None, &k8s_cfg, &aws_cfg, &aws_provider, &k8s_pool,
                         ) => {
                             if let Err(err) = res {
                                 tracing::warn!(error = ?err, "cluster background probe cycle failed");

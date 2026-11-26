@@ -197,15 +197,19 @@ impl TunnelHub {
         .fetch_optional(&ctx.pool)
         .await?;
 
-        Ok(row.map(|r| LiveNodeTelemetry {
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        Ok(Some(LiveNodeTelemetry {
             connected: true,
             rtt_ms: r
-                .get::<Option<i32>, _>("rtt_ms")
+                .try_get::<Option<i32>, _>("rtt_ms")?
                 .and_then(|v| u32::try_from(v).ok()),
-            dropped_logs_total: u64::try_from(r.get::<i64, _>("dropped_logs_total")).unwrap_or(0),
-            host_shell_enabled: r.get::<bool, _>("host_shell_enabled"),
-            docker_available: Some(r.get::<bool, _>("docker_available")),
-            swarm_active: Some(r.get::<bool, _>("swarm_active")),
+            dropped_logs_total: u64::try_from(r.try_get::<i64, _>("dropped_logs_total")?)
+                .unwrap_or(0),
+            host_shell_enabled: r.try_get::<bool, _>("host_shell_enabled")?,
+            docker_available: Some(r.try_get::<bool, _>("docker_available")?),
+            swarm_active: Some(r.try_get::<bool, _>("swarm_active")?),
         }))
     }
 

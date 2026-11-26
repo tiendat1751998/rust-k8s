@@ -283,7 +283,7 @@ pub fn validate_https_url_and_port(
     raw: &str,
     allowed_ports: Option<&[u16]>,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, &[], false)
+    validate_url_inner(raw, allowed_ports, &[], false, false)
 }
 
 /// Validates an outbound HTTPS URL while permitting specified RFC1918 CIDRs (`allowed_private`).
@@ -292,7 +292,23 @@ pub fn validate_https_url_with_allowed_private(
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, allowed_private, false)
+    validate_url_inner(raw, allowed_ports, allowed_private, false, false)
+}
+
+/// Validates an outbound URL allowing plain `http://` only when explicitly enabled, while enforcing CIDR/SSRF blocks.
+pub fn validate_http_or_https_url_with_allowed_private(
+    raw: &str,
+    allowed_ports: Option<&[u16]>,
+    allowed_private: &[IpCidr],
+    allow_insecure_http: bool,
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    validate_url_inner(
+        raw,
+        allowed_ports,
+        allowed_private,
+        false,
+        allow_insecure_http,
+    )
 }
 
 /// Test-only helper allowing `http://` exclusively for loopback test targets (`127.0.0.0/8`, `::1`, `localhost`).
@@ -302,7 +318,7 @@ pub fn validate_url_allowing_http_loopback_for_test(
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, allowed_private, true)
+    validate_url_inner(raw, allowed_ports, allowed_private, true, false)
 }
 
 fn validate_url_inner(
@@ -310,6 +326,7 @@ fn validate_url_inner(
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
     allow_http_loopback: bool,
+    allow_insecure_http: bool,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control)
@@ -338,7 +355,7 @@ fn validate_url_inner(
     let allow_test_loopback = cfg!(any(test, feature = "test-support")) && allow_http_loopback;
     match url.scheme() {
         "https" => {}
-        "http" if allow_test_loopback => {}
+        "http" if allow_test_loopback || allow_insecure_http => {}
         other => {
             return Err(SsrfValidationError::SsrfBlocked(format!(
                 "URL scheme '{other}' is not permitted"
@@ -401,7 +418,10 @@ fn validate_url_inner(
         }
     };
 
-    if url.scheme() == "http" && !(allow_test_loopback && is_loopback_target) {
+    if url.scheme() == "http"
+        && !allow_insecure_http
+        && !(allow_test_loopback && is_loopback_target)
+    {
         return Err(SsrfValidationError::SsrfBlocked(
             "plain http:// is restricted to loopback test targets".to_owned(),
         ));

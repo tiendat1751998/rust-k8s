@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use auth::JwtKeys;
+pub use aws::AwsCredentialProvider;
 pub use config::{AppConfig, HaMode, MasterEncryptionKey};
 pub use crypto::EnvelopeCipher;
 pub use db::AuditChainKey;
@@ -129,6 +130,10 @@ pub enum SystemEvent {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     },
+    HostShellRevoked {
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    },
 }
 
 /// Shared application state cloned cheaply across Axum handlers and background workers.
@@ -137,6 +142,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<AppConfig>,
     pub crypto: Arc<EnvelopeCipher>,
+    pub aws_provider: Arc<AwsCredentialProvider>,
     pub jwt_keys: Arc<JwtKeys>,
     pub audit_chain_key: Arc<AuditChainKey>,
     pub readiness: watch::Receiver<ReadinessSnapshot>,
@@ -163,11 +169,12 @@ impl AppState {
         tunnel_liveness: Arc<AtomicBool>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let otlp_exporter = config
-            .observability
-            .otlp_endpoint
-            .as_ref()
-            .map(|ep| Arc::new(OtlpExporter::new(ep.clone())));
+        let otlp_exporter = config.observability.otlp_endpoint.as_ref().map(|ep| {
+            Arc::new(OtlpExporter::with_config(
+                ep.clone(),
+                config.observability.allow_private_cidrs.clone(),
+            ))
+        });
         Self::try_new_with_otlp(
             pool,
             config,
@@ -189,6 +196,7 @@ impl AppState {
         use anyhow::Context as _;
 
         let crypto = Arc::new(EnvelopeCipher::from_config(&config)?);
+        let aws_provider = Arc::new(AwsCredentialProvider::new(config.aws.clone())?);
         let jwt_keys = Arc::new(JwtKeys::from_config(&config)?);
         let audit_chain_key = Arc::new(AuditChainKey::derive_from_config(&config));
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
@@ -215,6 +223,7 @@ impl AppState {
             pool,
             config,
             crypto,
+            aws_provider,
             jwt_keys,
             audit_chain_key,
             readiness,

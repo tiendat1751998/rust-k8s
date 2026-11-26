@@ -279,6 +279,7 @@ impl HaReplicaNode {
             ingest_shutdown,
             worker_shutdown,
             http_handle,
+            mtls_handle: None,
             mesh_handle: Some(mesh_handle),
             ingest_handle,
             background_handles: vec![probe_handle, hb_handle, leader_handle, bus_handle],

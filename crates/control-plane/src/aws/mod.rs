@@ -18,6 +18,7 @@ pub use kms::{GeneratedDataKey, KmsClient};
 pub use rds_iam::{
     RDS_IAM_TOKEN_TTL_SECS, fetch_rds_auth_token, generate_rds_auth_token,
     refresh_rds_pool_iam_token, spawn_rds_iam_token_refresher,
+    spawn_rds_iam_token_refresher_for_pools,
 };
 pub use secrets_manager::{
     ALLOWED_SECRET_OVERLAY_KEYS, SecretsManagerClient, apply_secrets_manager_overlay,

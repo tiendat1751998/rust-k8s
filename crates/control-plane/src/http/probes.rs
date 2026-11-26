@@ -400,6 +400,7 @@ mod readiness_threshold_tests {
         let state = AppState {
             pool,
             crypto: Arc::new(crate::EnvelopeCipher::from_config(&cfg)?),
+            aws_provider: Arc::new(crate::aws::AwsCredentialProvider::new(cfg.aws.clone())?),
             jwt_keys: Arc::new(crate::JwtKeys::from_config(&cfg)?),
             audit_chain_key: Arc::new(crate::db::AuditChainKey::derive_from_config(&cfg)),
             config: cfg,

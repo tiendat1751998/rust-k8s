@@ -270,6 +270,7 @@ pub async fn resolve_workspace_k8s_client_pg(
     };
     let client = build_pooled_k8s_client(
         ClusterClientParams {
+            workspace_id,
             cluster_id: cid,
             api_endpoint: api_endpoint.as_deref(),
             auth_mode,
@@ -279,6 +280,7 @@ pub async fn resolve_workspace_k8s_client_pg(
             eks_external_id: eks_external_id.as_deref(),
             kubeconfig_bytes: decrypted.as_deref().map(Vec::as_slice),
             policy: K8sEndpointPolicy::StrictProduction,
+            aws_provider: &state.aws_provider,
         },
         &state.config.k8s,
         &state.config.aws,

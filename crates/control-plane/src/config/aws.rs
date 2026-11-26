@@ -179,18 +179,42 @@ impl fmt::Debug for AwsEnvConfig {
     }
 }
 
-/// Validates an AWS IAM role ARN (`arn:<partition>:iam::<account>:role/...`).
+/// Strictly validates an AWS IAM role ARN (`arn:(aws|aws-cn|aws-us-gov):iam::\d{12}:role/[\w+=,.@/-]+`).
 pub fn validate_role_arn(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || !trimmed.starts_with("arn:")
-        || !trimmed.contains(":role/")
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    if trimmed.len() > 2048 {
+        return Err("AWS IAM role ARN exceeds 2048 characters".to_owned());
+    }
+    let mut parts = trimmed.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err("invalid AWS IAM role ARN format".to_owned());
+    };
+    if !matches!(partition, "aws" | "aws-cn" | "aws-us-gov")
+        || account.len() != 12
+        || !account.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err("invalid AWS IAM role ARN".to_owned());
+        return Err("invalid AWS partition or 12-digit account ID in IAM role ARN".to_owned());
+    }
+    let Some(role_name) = resource.strip_prefix("role/") else {
+        return Err("IAM role ARN must target ':role/<name>'".to_owned());
+    };
+    if role_name.is_empty()
+        || role_name.starts_with('/')
+        || role_name.ends_with('/')
+        || role_name.contains("//")
+        || !role_name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'/' | b'-')
+        })
+    {
+        return Err("invalid role name characters in AWS IAM role ARN".to_owned());
     }
     Ok(())
 }

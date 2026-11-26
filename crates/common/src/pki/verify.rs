@@ -96,9 +96,13 @@ pub fn verify_leaf_cert_der_against_ca(
     }
     verify_ecdsa_p256_sig(&leaf_x509, &ca_vk, "client certificate CA signature")?;
 
-    if let Ok(Some(eku)) = leaf_x509.extended_key_usage()
-        && !eku.value.client_auth
-    {
+    let eku = leaf_x509
+        .extended_key_usage()
+        .map_err(|err| PkiError::CertError(format!("invalid client certificate EKU: {err}")))?
+        .ok_or_else(|| {
+            PkiError::CertError("client certificate missing ExtendedKeyUsage extension".to_string())
+        })?;
+    if !eku.value.client_auth {
         return Err(PkiError::CertError(
             "client certificate EKU lacks id-kp-clientAuth".to_string(),
         ));
@@ -287,6 +291,40 @@ mod tests {
         assert!(verify_agent_node_cert_against_ca(&leaf_pem, &other_ca.cert_pem).is_err());
         // CA cert itself must not pass as an agent leaf cert
         assert!(verify_leaf_cert_against_ca(&ca.cert_pem, &ca.cert_pem).is_err());
+
+        // Leaf without ExtendedKeyUsage or with ServerAuth-only EKU must be rejected
+        use rcgen::{
+            CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyUsagePurpose, SanType, SerialNumber, string::Ia5String,
+        };
+        let ca_sk = P256SigningKey::from_pkcs8_pem(&ca.key_pem)?;
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "k8sagents-test-ca");
+        let mut ca_params = CertificateParams::default();
+        ca_params.distinguished_name = ca_dn;
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let issuer = Issuer::new(ca_params, ca_sk);
+        let spiffe = Ia5String::try_from(crate::format_node_spiffe_uri(ws, node))
+            .map_err(|e| PkiError::InvalidSpiffeUri(e.to_string()))?;
+
+        let mut no_eku = CertificateParams::default();
+        no_eku.is_ca = IsCa::NoCa;
+        no_eku.serial_number = Some(SerialNumber::from(101_u64));
+        no_eku.subject_alt_names = vec![SanType::URI(spiffe.clone())];
+        let no_eku_cert = no_eku
+            .signed_by(&verified.subject_public_key, &issuer)
+            .map_err(|e| PkiError::CertError(e.to_string()))?;
+        assert!(verify_agent_node_cert_against_ca(&no_eku_cert.pem(), &ca.cert_pem).is_err());
+
+        let mut srv_only = CertificateParams::default();
+        srv_only.is_ca = IsCa::NoCa;
+        srv_only.serial_number = Some(SerialNumber::from(102_u64));
+        srv_only.subject_alt_names = vec![SanType::URI(spiffe)];
+        srv_only.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_cert = srv_only
+            .signed_by(&verified.subject_public_key, &issuer)
+            .map_err(|e| PkiError::CertError(e.to_string()))?;
+        assert!(verify_agent_node_cert_against_ca(&srv_cert.pem(), &ca.cert_pem).is_err());
         Ok(())
     }
 }

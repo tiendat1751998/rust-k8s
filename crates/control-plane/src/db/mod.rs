@@ -26,7 +26,7 @@ pub use partitions::{
 };
 
 use crate::aws::{AwsCredentialProvider, fetch_rds_auth_token};
-use crate::config::{AppConfig, DatabasePoolConfig, RdsAuthMode, RdsConfig};
+use crate::config::{AppConfig, AwsEnvConfig, DatabasePoolConfig, RdsAuthMode, RdsConfig};
 
 /// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0008_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -73,35 +73,47 @@ pub fn build_pg_connect_options(
         }
     }
     #[cfg(all(target_os = "windows", target_env = "gnu"))]
-    let _ = (rds, enforce_prod_tls);
+    let _unused = (rds, enforce_prod_tls);
     Ok(options)
+}
+
+async fn resolve_pg_connect_options_with_iam(
+    url: &str,
+    rds: &RdsConfig,
+    aws: &AwsEnvConfig,
+    enforce_prod_tls: bool,
+) -> anyhow::Result<PgConnectOptions> {
+    let base_opts = build_pg_connect_options(url, rds, None, enforce_prod_tls)?;
+    if rds.auth_mode != RdsAuthMode::Iam {
+        return Ok(base_opts);
+    }
+    let region = aws
+        .region
+        .as_deref()
+        .context("AWS_REGION is required when RDS_AUTH_MODE=iam")?;
+    let provider = AwsCredentialProvider::new(aws.clone())?;
+    let token = fetch_rds_auth_token(
+        &provider,
+        base_opts.get_host(),
+        base_opts.get_port(),
+        region,
+        base_opts.get_username(),
+    )
+    .await?;
+    Ok(base_opts.password(token.expose_secret()))
 }
 
 /// Builds the runtime PostgreSQL 16 pool from [`AppConfig`] (RDS TLS + optional RDS IAM auth).
 #[tracing::instrument(skip(config))]
 pub async fn connect_pool_from_config(config: &AppConfig) -> anyhow::Result<PgPool> {
     let enforce_prod_tls = !cfg!(any(test, feature = "test-support"));
-    let base_opts =
-        build_pg_connect_options(config.database_url(), &config.rds, None, enforce_prod_tls)?;
-    let options = if config.rds.auth_mode == RdsAuthMode::Iam {
-        let region = config
-            .aws
-            .region
-            .as_deref()
-            .context("AWS_REGION is required when RDS_AUTH_MODE=iam")?;
-        let provider = AwsCredentialProvider::new(config.aws.clone())?;
-        let token = fetch_rds_auth_token(
-            &provider,
-            base_opts.get_host(),
-            base_opts.get_port(),
-            region,
-            base_opts.get_username(),
-        )
-        .await?;
-        base_opts.password(token.expose_secret())
-    } else {
-        base_opts
-    };
+    let options = resolve_pg_connect_options_with_iam(
+        config.database_url(),
+        &config.rds,
+        &config.aws,
+        enforce_prod_tls,
+    )
+    .await?;
     connect_pool_with_options(options, &config.db_pool).await
 }
 
@@ -138,19 +150,21 @@ pub async fn connect_migrator_pool(
     connect_migrator_pool_with_options(options, cfg).await
 }
 
-/// Builds the dedicated migrator PostgreSQL 16 pool honoring [`RdsConfig`] TLS verification.
-#[tracing::instrument(skip(migrator_url, cfg, rds))]
+/// Builds the dedicated migrator PostgreSQL 16 pool honoring [`RdsConfig`] TLS & optional IAM auth.
+#[tracing::instrument(skip(migrator_url, cfg, rds, aws))]
 pub async fn connect_migrator_pool_with_rds(
     migrator_url: &str,
     cfg: &DatabasePoolConfig,
     rds: &RdsConfig,
+    aws: &AwsEnvConfig,
 ) -> anyhow::Result<PgPool> {
-    let options = build_pg_connect_options(
+    let options = resolve_pg_connect_options_with_iam(
         migrator_url,
         rds,
-        None,
+        aws,
         !cfg!(any(test, feature = "test-support")),
-    )?;
+    )
+    .await?;
     connect_migrator_pool_with_options(options, cfg).await
 }
 
@@ -182,14 +196,15 @@ pub async fn run_migrations_with_config(
     result
 }
 
-/// Applies all embedded schema migrations honoring [`RdsConfig`] TLS verification.
-#[tracing::instrument(skip(migrator_url, cfg, rds))]
+/// Applies all embedded schema migrations honoring [`RdsConfig`] TLS & optional IAM auth.
+#[tracing::instrument(skip(migrator_url, cfg, rds, aws))]
 pub async fn run_migrations_with_rds(
     migrator_url: &str,
     cfg: &DatabasePoolConfig,
     rds: &RdsConfig,
+    aws: &AwsEnvConfig,
 ) -> anyhow::Result<()> {
-    let pool = connect_migrator_pool_with_rds(migrator_url, cfg, rds).await?;
+    let pool = connect_migrator_pool_with_rds(migrator_url, cfg, rds, aws).await?;
     let result = MIGRATOR
         .run(&pool)
         .await
@@ -449,39 +464,5 @@ mod tests {
         let conn_err = run_migrations(&unreachable_url).await.unwrap_err();
         assert!(!conn_err.to_string().contains(secret));
         assert!(!format!("{conn_err:?}").contains(secret));
-    }
-
-    #[test]
-    fn rds_pg_connect_options_enforces_require_and_verify_full() {
-        let base_rds = RdsConfig {
-            ca_bundle_path: None,
-            auth_mode: RdsAuthMode::Password,
-        };
-        let opts_req = build_pg_connect_options(
-            "postgres://app_user:pw@db.internal:5432/k8sagents",
-            &base_rds,
-            Some("iam-tok-123"),
-            true,
-        )
-        .unwrap();
-        assert_eq!(opts_req.get_host(), "db.internal");
-        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-        assert_eq!(opts_req.get_ssl_mode(), PgSslMode::Require);
-
-        let verify_rds = RdsConfig {
-            ca_bundle_path: Some("/etc/ssl/rds-ca.pem".to_owned()),
-            auth_mode: RdsAuthMode::Iam,
-        };
-        let opts_vf = build_pg_connect_options(
-            "postgres://app_user:pw@db.internal:5432/k8sagents",
-            &verify_rds,
-            None,
-            false,
-        )
-        .unwrap();
-        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-        assert_eq!(opts_vf.get_ssl_mode(), PgSslMode::VerifyFull);
-        #[cfg(all(target_os = "windows", target_env = "gnu"))]
-        let _ = opts_vf;
     }
 }

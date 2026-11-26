@@ -5,8 +5,11 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use common::{ErrorCode, NodeId};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::approvals::{
@@ -86,6 +89,15 @@ pub async fn update_host_shell_approval(
         state
             .tunnel_hub
             .set_host_shell_approved(ws.workspace_id, node_id, payload.approved);
+        if !payload.approved {
+            state.active_ws.cancel_host_ptys(ws.workspace_id, node_id);
+            if let Err(err) = state.event_tx.send(crate::SystemEvent::HostShellRevoked {
+                workspace_id: ws.workspace_id,
+                node_id,
+            }) {
+                tracing::debug!(error = %err, "no local HostShellRevoked subscribers");
+            }
+        }
         return Ok(ok_json(
             &req_id,
             HostShellApprovalResponse {
@@ -185,6 +197,27 @@ pub async fn update_host_shell_approval(
     state
         .tunnel_hub
         .set_host_shell_approved(ws.workspace_id, node_id, approved);
+    if !approved {
+        state.active_ws.cancel_host_ptys(ws.workspace_id, node_id);
+        let mesh_secret = state
+            .config
+            .ha
+            .internal_mesh_shared_secret
+            .as_ref()
+            .map(|s| s.expose_secret().as_bytes());
+        crate::ha::event_bus::publish_system_event(
+            &state.pool,
+            &state.event_tx,
+            state.replica_id,
+            mesh_secret,
+            state.config.ha.is_cluster(),
+            crate::SystemEvent::HostShellRevoked {
+                workspace_id: ws.workspace_id,
+                node_id,
+            },
+        )
+        .await;
+    }
 
     Ok(ok_json(
         &req_id,
@@ -194,4 +227,36 @@ pub async fn update_host_shell_approval(
             host_shell_enabled: agent_enabled && approved,
         },
     ))
+}
+
+/// Spawns a replica-local listener cancelling live Host PTYs and clearing `ActiveSession`
+/// telemetry whenever `SystemEvent::HostShellRevoked` arrives (locally or via `pg_notify`).
+pub fn spawn_host_shell_revocation_listener(
+    state: AppState,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.event_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(crate::SystemEvent::HostShellRevoked { workspace_id, node_id }) => {
+                            state.tunnel_hub.set_host_shell_approved(workspace_id, node_id, false);
+                            let cancelled = state.active_ws.cancel_host_ptys(workspace_id, node_id);
+                            if cancelled > 0 {
+                                tracing::info!(workspace_id = %workspace_id, node_id = %node_id, cancelled, "cancelled live host PTY sessions after shell revocation");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "host shell revocation listener lagged on SystemEvent broadcast");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    })
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use common::InStreamRedactor;
+use common::ssrf::IpCidr;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::config::{AppConfig, LogFormat};
 
-use super::otlp_http::send_batch;
+use super::otlp_http::{OtlpClientCache, send_batch};
 
 const OTLP_CHANNEL_CAPACITY: usize = 1024;
 const OTLP_BATCH_SIZE: usize = 64;
@@ -62,21 +63,29 @@ pub(super) struct FinishedSpan {
 #[derive(Debug)]
 pub struct OtlpExporter {
     endpoint: String,
+    allow_private_cidrs: Vec<IpCidr>,
     tx: mpsc::Sender<OtlpMsg>,
     rx: Mutex<Option<mpsc::Receiver<OtlpMsg>>>,
     dropped_spans_total: Arc<AtomicU64>,
     exported_batches_total: Arc<AtomicU64>,
+    client_builds_total: Arc<AtomicU64>,
 }
 
 impl OtlpExporter {
     pub fn new(endpoint: String) -> Self {
+        Self::with_config(endpoint, Vec::new())
+    }
+
+    pub fn with_config(endpoint: String, allow_private_cidrs: Vec<IpCidr>) -> Self {
         let (tx, rx) = mpsc::channel(OTLP_CHANNEL_CAPACITY);
         Self {
             endpoint: normalize_traces_url(&endpoint),
+            allow_private_cidrs,
             tx,
             rx: Mutex::new(Some(rx)),
             dropped_spans_total: Arc::new(AtomicU64::new(0)),
             exported_batches_total: Arc::new(AtomicU64::new(0)),
+            client_builds_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -95,6 +104,10 @@ impl OtlpExporter {
         self.exported_batches_total.load(Ordering::Relaxed)
     }
 
+    pub fn client_builds_total(&self) -> u64 {
+        self.client_builds_total.load(Ordering::Relaxed)
+    }
+
     /// Spawns the background OTLP/HTTP JSON batch exporter worker listening to `CancellationToken`.
     pub fn spawn_worker(&self, shutdown: CancellationToken) -> Option<JoinHandle<()>> {
         let rx = self
@@ -103,9 +116,16 @@ impl OtlpExporter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()?;
         let endpoint = self.endpoint.clone();
+        let allow_private = self.allow_private_cidrs.clone();
         let exported = Arc::clone(&self.exported_batches_total);
+        let builds = Arc::clone(&self.client_builds_total);
         Some(tokio::spawn(run_otlp_worker(
-            endpoint, rx, exported, shutdown,
+            endpoint,
+            allow_private,
+            rx,
+            exported,
+            builds,
+            shutdown,
         )))
     }
 
@@ -168,6 +188,9 @@ fn is_sensitive_field(name: &str) -> bool {
         || lower.contains("token")
         || lower.contains("key")
         || lower.contains("credential")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("dsn")
 }
 
 impl<S> Layer<S> for OtlpTraceLayer
@@ -291,11 +314,14 @@ fn now_unix_nanos() -> u128 {
 
 async fn run_otlp_worker(
     endpoint: String,
+    allow_private_cidrs: Vec<IpCidr>,
     mut rx: mpsc::Receiver<OtlpMsg>,
     exported: Arc<AtomicU64>,
+    client_builds_total: Arc<AtomicU64>,
     shutdown: CancellationToken,
 ) {
     let mut batch: Vec<FinishedSpan> = Vec::with_capacity(OTLP_BATCH_SIZE);
+    let mut cache = OtlpClientCache::default();
     let mut tick = tokio::time::interval(OTLP_FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -308,18 +334,20 @@ async fn run_otlp_worker(
                         OtlpMsg::Span(s) => {
                             batch.push(s);
                             if batch.len() >= OTLP_BATCH_SIZE {
-                                send_batch(&endpoint, &mut batch, &exported).await;
+                                send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
                             }
                         }
                         OtlpMsg::Flush(ack) => {
-                            send_batch(&endpoint, &mut batch, &exported).await;
+                            send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                            client_builds_total.store(cache.client_builds, Ordering::Relaxed);
                             if ack.send(()).is_err() {
                                 tracing::debug!("OTLP flush caller dropped before ack");
                             }
                         }
                     }
                 }
-                send_batch(&endpoint, &mut batch, &exported).await;
+                send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                client_builds_total.store(cache.client_builds, Ordering::Relaxed);
                 break;
             }
             maybe_msg = rx.recv() => {
@@ -327,29 +355,33 @@ async fn run_otlp_worker(
                     Some(OtlpMsg::Span(s)) => {
                         batch.push(s);
                         if batch.len() >= OTLP_BATCH_SIZE {
-                            send_batch(&endpoint, &mut batch, &exported).await;
+                            send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                            client_builds_total.store(cache.client_builds, Ordering::Relaxed);
                         }
                     }
                     Some(OtlpMsg::Flush(ack)) => {
                         while let Ok(OtlpMsg::Span(s)) = rx.try_recv() {
                             batch.push(s);
                             if batch.len() >= OTLP_BATCH_SIZE {
-                                send_batch(&endpoint, &mut batch, &exported).await;
+                                send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
                             }
                         }
-                        send_batch(&endpoint, &mut batch, &exported).await;
+                        send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                        client_builds_total.store(cache.client_builds, Ordering::Relaxed);
                         if ack.send(()).is_err() {
                             tracing::debug!("OTLP flush caller dropped before ack");
                         }
                     }
                     None => {
-                        send_batch(&endpoint, &mut batch, &exported).await;
+                        send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                        client_builds_total.store(cache.client_builds, Ordering::Relaxed);
                         break;
                     }
                 }
             }
             _ = tick.tick() => {
-                send_batch(&endpoint, &mut batch, &exported).await;
+                send_batch(&endpoint, &allow_private_cidrs, &mut cache, &mut batch, &exported).await;
+                client_builds_total.store(cache.client_builds, Ordering::Relaxed);
             }
         }
     }

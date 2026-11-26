@@ -13,13 +13,14 @@ use axum::routing::get;
 use axum::{Json, Router};
 use common::{ClusterId, UserId, WorkspaceId};
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use control_plane::aws::AwsCredentialProvider;
 use control_plane::backups::verify::{S3AuditorClient, verify_s3_artifact_with_client};
 use control_plane::config::AppConfig;
 use control_plane::db::{build_pg_pool, run_migrations};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::inventory::InMemoryNodeStore;
 use control_plane::workloads::k8s_client::{K8sClient, K8sEndpointPolicy, validate_api_endpoint};
-use control_plane::workloads::k8s_pool::{EksStsAuth, K8sClientPool};
+use control_plane::workloads::k8s_pool::{EksStsAuth, EksStsAuthConfig, K8sClientPool};
 use control_plane::{AppState, build_router, build_router_with};
 use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
 use pg_test_helpers::{
@@ -302,13 +303,17 @@ async fn k8s_imds_v6_insecure_kubeconfig_pss_restricted_eks_sts_and_pool_reuse()
     let pool = K8sClientPool::new();
     let cid = ClusterId::new_v4();
     let transport = pool.get_or_create_transport(cid, 4242);
-    let eks_auth = Arc::new(EksStsAuth::new(
-        "prod-eks".into(),
-        "ap-southeast-1".into(),
-        None,
-        None,
-        cfg.aws.clone(),
-    ));
+    let aws_provider = Arc::new(AwsCredentialProvider::new(cfg.aws.clone()).unwrap());
+    let eks_auth = Arc::new(EksStsAuth::new(EksStsAuthConfig {
+        workspace_id: WorkspaceId::new_v4(),
+        cluster_id: cid,
+        cluster_name: "prod-eks".into(),
+        aws_region: "ap-southeast-1".into(),
+        assume_role_arn: None,
+        external_id: None,
+        aws_cfg: cfg.aws.clone(),
+        aws_provider,
+    }));
     let client = K8sClient::from_cluster_spec(
         Some(&format!("http://{k8s_addr}")),
         None,

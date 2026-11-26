@@ -101,14 +101,14 @@ pub async fn restore_run(
     )
     .await?;
 
-    // Total lock order: (1) backup_runs/backup_policies -> (2) change_requests -> (3) audit_chain_state.
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    // Phase 1 (TX1): Validate source snapshot run + policy containment, then release PG TX before external I/O.
+    let mut tx1 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let source_sql =
         format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
     let source_row = sqlx::query(&source_sql)
         .bind(source_run_id.as_uuid())
         .bind(ws.workspace_id.as_uuid())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *tx1)
         .await?
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "backup run not found"))?;
     let source_run = row_to_run_dto(&source_row)?;
@@ -118,7 +118,7 @@ pub async fn restore_run(
         BackupTriggerKind::Cron | BackupTriggerKind::Manual
     ) || source_run.status != BackupRunStatus::Succeeded
     {
-        tx.rollback().await?;
+        tx1.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Conflict,
             "only succeeded snapshot runs (cron or manual) can be restored",
@@ -145,7 +145,7 @@ pub async fn restore_run(
     )
     .bind(source_run.policy_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *tx1)
     .await?;
 
     let policy_id = PolicyId::from(policy_row.try_get::<Uuid, _>("id")?);
@@ -162,7 +162,9 @@ pub async fn restore_run(
         Some(s) => s,
         None => SecretRefName::parse(&policy_secret_ref)?,
     };
+    tx1.commit().await?;
 
+    // External AWS IMDS/STS credential fetch + SigV4 presign strictly outside any PG transaction.
     let presigned_get_url = match dest_kind {
         BackupDestKind::S3Worm => {
             let auditor = build_s3_auditor_from_config(&state)?.ok_or_else(|| {
@@ -175,6 +177,23 @@ pub async fn restore_run(
         }
         BackupDestKind::LocalNfs => None,
     };
+
+    // Phase 2 (TX2): Lock source run FOR SHARE -> consume 4-Eyes -> consume Step-Up -> insert restore -> audit LAST.
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let locked_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
+    )
+    .bind(source_run_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked_status.as_deref() != Some(BackupRunStatus::Succeeded.as_str()) {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "source snapshot run is no longer available for restore",
+        ));
+    }
 
     let restore_run_id = BackupRunId::new_v4();
     sqlx::query(

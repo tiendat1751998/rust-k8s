@@ -1,65 +1,21 @@
 //! SSRF IP/domain allowlisting and S3/`local_nfs` artifact URI containment guards.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Component, Path};
 
+use common::ssrf::is_ssrf_blocked_ip;
 use common::{BackupDestKind, ErrorCode};
 
 use crate::error::AppError;
 
 pub(crate) fn check_ip_public(ip: IpAddr) -> Result<(), AppError> {
-    let blocked = match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    };
-    if blocked {
+    if is_ssrf_blocked_ip(ip, &[]) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "S3 auditor resolved IP is private/loopback/link-local",
         ));
     }
     Ok(())
-}
-
-const fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || o[0] == 0
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || o[0] >= 240
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let segs = ip.segments();
-    if (segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1))
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
-    {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded);
-    }
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
-        return true;
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00
-        || (segs[0] & 0xffc0) == 0xfe80
 }
 
 pub(crate) fn is_blocked_domain(host: &str) -> bool {

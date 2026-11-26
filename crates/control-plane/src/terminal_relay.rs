@@ -442,6 +442,33 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
         }
     }
 
+    for (is_err, tail) in [
+        (false, redactor_out.finish()),
+        (true, redactor_err.finish()),
+    ] {
+        if tail.is_empty() {
+            continue;
+        }
+        if let Some(ref mut rec) = recorder {
+            rec.record_scrubbed_output(&tail);
+        }
+        let data_b64 = B64.encode(&tail);
+        let frame = if is_err {
+            TerminalStreamFrame::Stderr { data_b64 }
+        } else {
+            TerminalStreamFrame::Stdout { data_b64 }
+        };
+        if let Ok(text) = serde_json::to_string(&frame)
+            && let Ok(Err(err)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                ws.send(Message::Text(text.into())),
+            )
+            .await
+        {
+            tracing::trace!(error = %err, "trailing redacted PTY tail send skipped");
+        }
+    }
+
     if let Ok(Err(err)) =
         tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await
     {

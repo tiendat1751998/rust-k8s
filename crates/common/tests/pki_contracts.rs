@@ -5,7 +5,7 @@ use common::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, NodeId, P256SigningKey, PkiError,
     WorkspaceId, extract_cert_metadata, format_enroll_spiffe_uri, format_node_spiffe_uri,
     generate_agent_csr, generate_ca_cert, parse_enroll_spiffe_uri, parse_enroll_token,
-    parse_node_spiffe_uri, sign_agent_leaf_cert, verify_agent_csr,
+    parse_node_spiffe_uri, sign_agent_leaf_cert, verify_agent_csr, verify_cert_matches_key,
 };
 use rcgen::PublicKeyData;
 
@@ -131,4 +131,43 @@ fn mtls_wire_dtos_serialize_and_deserialize() {
         serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
     assert_eq!(round_resp.node_id, node);
     assert_eq!(round_resp.workspace_id, ws);
+}
+
+#[test]
+fn pki_rejects_trailing_pem_and_non_ca_leaf_used_as_ca() {
+    let ws = WorkspaceId::new_v4();
+    let node = NodeId::new_v4();
+    let ca = generate_ca_cert("ca-01", 30).unwrap();
+    let leaf_key = P256SigningKey::generate().unwrap();
+    let leaf_key_pem = leaf_key.to_pkcs8_pem().unwrap();
+    let uri = format_enroll_spiffe_uri(ws, "edge-01").unwrap();
+    let csr = generate_agent_csr(&leaf_key, "edge-01", &uri).unwrap();
+    let verified = verify_agent_csr(&csr).unwrap();
+    let (leaf_pem, _) =
+        sign_agent_leaf_cert(&ca.cert_pem, &ca.key_pem, &verified, ws, node, 30).unwrap();
+
+    // Trailing PEM block on leaf certificate must be rejected.
+    let trailing_leaf = format!("{leaf_pem}\n{}", ca.cert_pem);
+    assert!(
+        extract_cert_metadata(&trailing_leaf).is_err(),
+        "trailing PEM block after certificate must fail"
+    );
+
+    // Trailing PEM block on CA certificate must be rejected.
+    let trailing_ca = format!("{}\n{leaf_pem}", ca.cert_pem);
+    assert!(
+        sign_agent_leaf_cert(&trailing_ca, &ca.key_pem, &verified, ws, node, 30).is_err(),
+        "trailing PEM block after CA certificate must fail"
+    );
+
+    // Leaf certificate (BasicConstraints ca=false) must be rejected as a signing CA.
+    assert!(
+        sign_agent_leaf_cert(&leaf_pem, &leaf_key_pem, &verified, ws, node, 30).is_err(),
+        "non-CA leaf certificate must not sign other leaf certificates"
+    );
+
+    // SPKI match succeeds for leaf key and fails for unrelated key.
+    assert!(verify_cert_matches_key(&leaf_pem, &leaf_key).is_ok());
+    let wrong_key = P256SigningKey::generate().unwrap();
+    assert!(verify_cert_matches_key(&leaf_pem, &wrong_key).is_err());
 }

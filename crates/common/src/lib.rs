@@ -23,7 +23,7 @@ pub use pki::{
     GeneratedCa, P256PublicKey, P256SigningKey, PkiError, VerifiedCsr, extract_cert_metadata,
     format_enroll_spiffe_uri, format_node_spiffe_uri, generate_agent_csr, generate_ca_cert,
     parse_enroll_spiffe_uri, parse_enroll_token, parse_node_spiffe_uri, sign_agent_leaf_cert,
-    verify_agent_csr,
+    verify_agent_csr, verify_cert_matches_key,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
 pub use s3::{

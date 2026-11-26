@@ -20,12 +20,13 @@ use crate::dispatcher::{
     DEFAULT_SERVER_SILENCE_TIMEOUT, TunnelClientConfig,
 };
 use crate::logs_watcher::LogSourceSpec;
-pub use aws::AwsEnvConfig;
+pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
 
 #[cfg(test)]
 pub(crate) use parsers::detect_hostname_from_paths;
 pub use parsers::{detect_hostname, parse_auxv_page_size, parse_workspace_from_token};
 pub use security::DEFAULT_MTLS_CERT_DIR;
+pub(crate) use security::{read_private_key_0600, read_regular_cert_pem};
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub const DEFAULT_LOG_FILTER: &str = "info,k8s_agent=info";

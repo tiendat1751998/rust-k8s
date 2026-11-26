@@ -21,7 +21,7 @@ use crate::ids::{NodeId, WorkspaceId};
 
 pub use certs::{
     extract_cert_metadata, generate_agent_csr, generate_ca_cert, sign_agent_leaf_cert,
-    verify_agent_csr,
+    verify_agent_csr, verify_cert_matches_key,
 };
 
 /// Bootstrap agent enrollment bearer token prefix (`k8se_<workspace_uuid>_<64hex>`).

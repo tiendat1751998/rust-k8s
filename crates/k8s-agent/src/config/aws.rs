@@ -2,10 +2,12 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use common::DomainError;
 use secrecy::{ExposeSecret, SecretString};
+use url::{Host, Url};
 
 /// Environment inputs driving the pure-Rust AWS credential resolution chain:
 /// Static Env -> IRSA -> EKS Pod Identity -> ECS Task Role -> EC2 IMDSv2.
@@ -23,8 +25,11 @@ pub struct AwsEnvConfig {
     pub ec2_metadata_disabled: bool,
     pub region: Option<String>,
     pub endpoint_url: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
     pub sts_endpoint_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
     pub ecs_endpoint_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
     pub imds_endpoint_override: Option<String>,
 }
 
@@ -81,6 +86,12 @@ pub(crate) fn parse_aws_env_config(
     let role_arn = trim_non_empty(map.remove("AWS_ROLE_ARN"));
     let container_credentials_full_uri =
         trim_non_empty(map.remove("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
+    if let Some(ref raw_uri) = container_credentials_full_uri {
+        let parsed = Url::parse(raw_uri).map_err(|err| {
+            DomainError::InvalidInput(format!("invalid AWS_CONTAINER_CREDENTIALS_FULL_URI: {err}"))
+        })?;
+        validate_pod_identity_uri(&parsed).map_err(DomainError::InvalidInput)?;
+    }
     let container_authorization_token_file =
         trim_non_empty(map.remove("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")).map(PathBuf::from);
     let container_authorization_token =
@@ -106,10 +117,71 @@ pub(crate) fn parse_aws_env_config(
         ec2_metadata_disabled,
         region,
         endpoint_url,
+        #[cfg(any(test, feature = "test-support"))]
         sts_endpoint_override: None,
+        #[cfg(any(test, feature = "test-support"))]
         ecs_endpoint_override: None,
+        #[cfg(any(test, feature = "test-support"))]
         imds_endpoint_override: None,
     })
+}
+
+/// Validates `AWS_CONTAINER_CREDENTIALS_FULL_URI` against SSRF, embedded userinfo,
+/// IMDS endpoints (`169.254.169.254`, `fd00:ec2::254`), and unapproved hosts.
+/// Permits ONLY `localhost` (case-insensitive) / loopback IPs or official ECS/EKS Pod Identity IPs
+/// (`169.254.170.2`, `169.254.170.23`, `fd00:ec2::23`) over `https` or `http`.
+pub fn validate_pod_identity_uri(url: &Url) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("container credentials URI must not contain embedded userinfo".to_owned());
+    }
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(
+            "container credentials URI must use https or approved loopback/link-local http"
+                .to_owned(),
+        );
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            if domain.eq_ignore_ascii_case("localhost") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "container credentials URI host `{domain}` not permitted (only localhost/loopback or AWS Pod Identity IPs)"
+                ))
+            }
+        }
+        Some(Host::Ipv4(v4)) => validate_pod_identity_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => validate_pod_identity_ip(IpAddr::V6(v6)),
+        None => Err("container credentials URI must contain a valid host".to_owned()),
+    }
+}
+
+fn validate_pod_identity_ip(ip: IpAddr) -> Result<(), String> {
+    const ECS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 170, 2);
+    const EKS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 170, 23);
+    const EKS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023);
+
+    let allowed = match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4 == ECS_V4 || v4 == EKS_V4,
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6 == EKS_V6
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|m| m.is_loopback() || m == ECS_V4 || m == EKS_V4)
+        }
+    };
+    if allowed {
+        return Ok(());
+    }
+    if common::ssrf::is_ssrf_blocked_ip(ip, &[]) {
+        return Err(format!(
+            "SSRF guard blocked container credentials IP `{ip}`"
+        ));
+    }
+    Err(format!(
+        "container credentials URI IP `{ip}` is not in loopback or AWS Pod Identity allowlist"
+    ))
 }
 
 impl AwsEnvConfig {

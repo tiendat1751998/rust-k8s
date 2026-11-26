@@ -260,6 +260,13 @@ pub fn unpack_volume_dir<R: Read>(
         }
         count += 1;
     }
+    for (rel_path, link_target) in &pending_symlinks {
+        verify_virtual_symlink_chain_confined(&pending_symlinks, rel_path, Some(link_target))?;
+        if !dry_run {
+            let dest = canonical_base.join(rel_path);
+            verify_disk_symlink_confined(&canonical_base, &dest)?;
+        }
+    }
     Ok(count)
 }
 
@@ -287,9 +294,11 @@ impl Drop for StagingDirGuard {
     }
 }
 
-/// Creates a clean sibling `.restore-tmp-<run_id>` directory for atomic `volume_dir` staging.
+/// Creates a clean sibling `.restore-tmp-<run_id>` directory for atomic `volume_dir` staging,
+/// rejecting `target_dir == allowed_root` so sibling temp dirs stay strictly inside an allowed root.
 pub fn prepare_staging_dir(
     target_dir: &Path,
+    allowed_roots: &[PathBuf],
     run_id: BackupRunId,
 ) -> io::Result<(PathBuf, StagingDirGuard)> {
     let parent = target_dir.parent().ok_or_else(|| {
@@ -298,6 +307,36 @@ pub fn prepare_staging_dir(
             "restore target_dir lacks parent",
         )
     })?;
+    let canon_target = super::path_jail::canonicalize_with_ancestor(target_dir)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let norm_target = super::path_jail::normalize_for_compare(&canon_target);
+    let canon_parent = super::path_jail::canonicalize_with_ancestor(parent)
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let norm_parent = super::path_jail::normalize_for_compare(&canon_parent);
+
+    let mut parent_contained = false;
+    for root in allowed_roots {
+        let Ok(canon_root) = super::path_jail::canonicalize_with_ancestor(root) else {
+            continue;
+        };
+        let norm_root = super::path_jail::normalize_for_compare(&canon_root);
+        if norm_target == norm_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "restore target_dir cannot equal allowed volume root; sibling staging dir would escape root",
+            ));
+        }
+        if norm_parent == norm_root || norm_parent.starts_with(&norm_root) {
+            parent_contained = true;
+        }
+    }
+    if !parent_contained {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "staging parent directory escapes configured AGENT_ALLOWED_VOLUME_ROOTS",
+        ));
+    }
+
     fs::create_dir_all(parent)?;
     let staging = parent.join(format!(".restore-tmp-{run_id}"));
     if fs::symlink_metadata(&staging).is_ok() {

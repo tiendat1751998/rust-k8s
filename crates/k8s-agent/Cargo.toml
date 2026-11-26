@@ -7,6 +7,14 @@ license.workspace = true
 [features]
 test-support = ["common/test-support"]
 
+[[test]]
+name = "aws_creds_and_sigv4"
+required-features = ["test-support"]
+
+[[test]]
+name = "aws_creds_hardening"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

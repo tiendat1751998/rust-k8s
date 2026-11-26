@@ -226,6 +226,27 @@ async fn enroll_and_renew_persist_0600_key_and_survive_restart_without_tokens() 
     assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
     let updated = shared_state.read().await.clone().unwrap();
     assert_ne!(updated.cert_pem, loaded.cert_pem);
+
+    // Mismatched keypair on disk (`client.key` != `client.crt` SPKI) must fail both config recovery & disk load.
+    let rogue_key_pem = common::P256SigningKey::generate()
+        .unwrap()
+        .to_pkcs8_pem()
+        .unwrap();
+    fs::write(cert_dir.join("client.key"), rogue_key_pem.as_bytes()).unwrap();
+    assert!(
+        AgentConfig::from_vars([
+            ("CONTROL_PLANE_URL", ws_url.as_str()),
+            ("AGENT_MTLS_CERT_DIR", cert_dir_str.as_str()),
+            ("AGENT_HOSTNAME", "edge-mtls-01"),
+            ("AGENT_OS_PAGE_SIZE", "4096"),
+        ])
+        .is_err(),
+        "AgentConfig must reject mismatched client.key / client.crt SPKI"
+    );
+    assert!(
+        bootstrap_mtls_identity(&restart_cfg).await.is_err(),
+        "bootstrap_mtls_identity must reject mismatched client.key / client.crt SPKI"
+    );
 }
 
 #[tokio::test]

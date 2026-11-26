@@ -53,6 +53,16 @@ pub fn validate_contained_path(
             "empty or NUL-containing path rejected for {env_var_name}"
         )));
     }
+    if raw_str.starts_with("\\\\?\\")
+        || raw_str.starts_with("//?/")
+        || raw_str.starts_with("\\\\?/")
+        || raw_str.starts_with("//?\\")
+    {
+        return Err(BackupExecError::Forbidden(format!(
+            "verbatim path prefix is forbidden for `{}`",
+            raw_path.display()
+        )));
+    }
     if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -101,7 +111,7 @@ pub fn validate_contained_path(
     )))
 }
 
-fn canonicalize_with_ancestor(raw: &Path) -> Result<PathBuf, BackupExecError> {
+pub(super) fn canonicalize_with_ancestor(raw: &Path) -> Result<PathBuf, BackupExecError> {
     let mut probe = raw.to_path_buf();
     let mut tail: Vec<OsString> = Vec::new();
     let canon_base = loop {
@@ -188,7 +198,7 @@ fn check_system_denylist(canon_path: &Path) -> Result<(), BackupExecError> {
     Ok(())
 }
 
-fn normalize_for_compare(path: &Path) -> PathBuf {
+pub(super) fn normalize_for_compare(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
@@ -246,7 +256,7 @@ pub async fn build_ssrf_pinned_get_client(
     raw_url: &str,
     _allow_http_loopback_for_test: bool,
 ) -> Result<(Client, reqwest::Url), BackupExecError> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     let validated = if _allow_http_loopback_for_test {
         common::validate_url_allowing_http_loopback_for_test(raw_url, None, &[]).map_err(|err| {
             BackupExecError::InvalidInput(format!("SSRF guard rejected URL: {err}"))
@@ -257,7 +267,7 @@ pub async fn build_ssrf_pinned_get_client(
         })?
     };
 
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(feature = "test-support"))]
     let validated = common::validate_https_url_and_port(raw_url, None)
         .map_err(|err| BackupExecError::InvalidInput(format!("SSRF guard rejected URL: {err}")))?;
 
@@ -275,13 +285,13 @@ pub async fn build_ssrf_pinned_get_client(
     }
 
     for addr in &resolved {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let blocked = if _allow_http_loopback_for_test && validated.url.scheme() == "http" {
             common::is_ssrf_blocked_ip_allowing_loopback_for_test(addr.ip(), &[])
         } else {
             common::is_ssrf_blocked_ip(addr.ip(), &[])
         };
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(feature = "test-support"))]
         let blocked = common::is_ssrf_blocked_ip(addr.ip(), &[]);
 
         if blocked {

@@ -57,7 +57,7 @@ enum S3AuthSource {
         region: String,
         part_size_bytes: usize,
         provider: Arc<AwsCredentialProvider>,
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         allow_insecure_http_for_tests: bool,
     },
 }
@@ -89,7 +89,6 @@ impl S3WriteOnlyClient {
         endpoint_url: Option<String>,
         region: String,
         part_size_bytes: usize,
-        _allow_insecure_http_for_tests: bool,
         provider: Arc<AwsCredentialProvider>,
     ) -> Result<Self, S3WriterError> {
         let http = Client::builder()
@@ -106,10 +105,26 @@ impl S3WriteOnlyClient {
                 region,
                 part_size_bytes,
                 provider,
-                #[cfg(feature = "test-support")]
-                allow_insecure_http_for_tests: _allow_insecure_http_for_tests,
+                #[cfg(any(test, feature = "test-support"))]
+                allow_insecure_http_for_tests: false,
             },
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_insecure_http_for_tests(mut self, allow: bool) -> Self {
+        match &mut self.auth {
+            #[cfg(feature = "test-support")]
+            S3AuthSource::Static(cfg) => cfg.allow_insecure_http_for_tests = allow,
+            #[cfg(not(feature = "test-support"))]
+            S3AuthSource::Static(_) => {}
+            S3AuthSource::Dynamic {
+                allow_insecure_http_for_tests,
+                ..
+            } => *allow_insecure_http_for_tests = allow,
+        }
+        self
     }
 
     pub const fn part_size_bytes(&self) -> usize {
@@ -147,7 +162,7 @@ impl S3WriteOnlyClient {
                 region,
                 ..
             } => {
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 let allow = match &self.auth {
                     S3AuthSource::Dynamic {
                         allow_insecure_http_for_tests,
@@ -155,7 +170,7 @@ impl S3WriteOnlyClient {
                     } => *allow_insecure_http_for_tests,
                     S3AuthSource::Static(_) => false,
                 };
-                #[cfg(not(feature = "test-support"))]
+                #[cfg(not(any(test, feature = "test-support")))]
                 let allow = false;
                 (endpoint_url.as_deref(), region.as_str(), allow)
             }

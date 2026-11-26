@@ -1,9 +1,11 @@
 //! mTLS X.509 bootstrap enrollment, `0600` key/cert persistence, 50% TTL renewal, and `rustls` config.
 
+mod tls;
+
 use core::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +14,8 @@ use chrono::{DateTime, Utc};
 use common::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, ApiEnvelope, NodeId,
     P256SigningKey, WorkspaceId, extract_cert_metadata, format_enroll_spiffe_uri,
-    format_node_spiffe_uri, generate_agent_csr, parse_node_spiffe_uri,
+    format_node_spiffe_uri, generate_agent_csr, parse_node_spiffe_uri, verify_cert_matches_key,
 };
-use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use secrecy::ExposeSecret;
 use tokio::sync::RwLock;
@@ -24,10 +25,11 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, read_private_key_0600, read_regular_cert_pem};
 
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+pub use tls::{build_rustls_client_config, build_rustls_client_config_from_pem};
+
 const RENEW_RETRY_FLOOR: Duration = Duration::from_secs(5);
 const RENEW_RETRY_CAP: Duration = Duration::from_secs(60);
 
@@ -98,7 +100,7 @@ pub async fn bootstrap_mtls_identity(config: &AgentConfig) -> anyhow::Result<Opt
     let cert_path = cert_dir.join("client.crt");
     let key_path = cert_dir.join("client.key");
 
-    if cert_path.is_file() && key_path.is_file() {
+    if fs::symlink_metadata(&cert_path).is_ok() && fs::symlink_metadata(&key_path).is_ok() {
         let ca_path_fallback = config.ca_cert_path.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             load_identity_from_disk(&cert_dir, ca_path_fallback.as_deref(), expected_ws)
@@ -124,7 +126,7 @@ pub async fn bootstrap_mtls_identity(config: &AgentConfig) -> anyhow::Result<Opt
 
     let enroll_url =
         derive_control_plane_http_url(&config.control_plane_url, "/api/v1/agents/enroll")?;
-    let client = build_http_client(config.ca_cert_path.as_deref(), None)?;
+    let client = tls::build_http_client(config.ca_cert_path.as_deref(), None).await?;
     let auth_hdr = HeaderValue::from_str(&format!("Bearer {}", enroll_tok.expose_secret()))
         .context("invalid enroll token header")?;
     let payload = AgentEnrollRequest {
@@ -155,6 +157,7 @@ pub async fn bootstrap_mtls_identity(config: &AgentConfig) -> anyhow::Result<Opt
         &config.mtls_cert_dir,
         config.workspace_id,
         env.data,
+        &key,
         key_pem,
     )
     .await?;
@@ -190,7 +193,7 @@ pub async fn renew_once(
 
     let renew_url =
         derive_control_plane_http_url(&config.control_plane_url, "/api/v1/agents/renew")?;
-    let client = build_http_client(config.ca_cert_path.as_deref(), Some(&current))?;
+    let client = tls::build_http_client(config.ca_cert_path.as_deref(), Some(&current)).await?;
     let resp = client
         .post(&renew_url)
         .json(&AgentRenewRequest { csr_pem })
@@ -212,6 +215,7 @@ pub async fn renew_once(
         &config.mtls_cert_dir,
         config.workspace_id,
         env.data,
+        &new_key,
         new_key_pem,
     )
     .await?;
@@ -264,6 +268,7 @@ async fn validate_and_persist_response(
     cert_dir: &Path,
     expected_ws: WorkspaceId,
     resp: AgentEnrollResponse,
+    expected_key: &P256SigningKey,
     key_pem: Zeroizing<String>,
 ) -> anyhow::Result<MtlsIdentity> {
     ensure!(
@@ -272,14 +277,16 @@ async fn validate_and_persist_response(
         resp.workspace_id,
         expected_ws
     );
+    verify_cert_matches_key(&resp.cert_pem, expected_key)
+        .map_err(|e| anyhow::anyhow!("issued leaf certificate SPKI mismatch: {e}"))?;
     let meta = extract_cert_metadata(&resp.cert_pem)
         .map_err(|e| anyhow::anyhow!("invalid issued leaf certificate: {e}"))?;
-    let spiffe_ok = meta
-        .spiffe_ids
-        .iter()
-        .any(|uri| parse_node_spiffe_uri(uri) == Ok((resp.workspace_id, resp.node_id)));
     ensure!(
-        spiffe_ok,
+        meta.spiffe_ids.len() == 1,
+        "issued leaf certificate must contain exactly 1 SPIFFE SAN URI"
+    );
+    ensure!(
+        parse_node_spiffe_uri(&meta.spiffe_ids[0]) == Ok((resp.workspace_id, resp.node_id)),
         "issued leaf certificate missing expected SPIFFE node URI"
     );
 
@@ -309,21 +316,22 @@ fn load_identity_from_disk(
     ca_path_fallback: Option<&Path>,
     expected_ws: WorkspaceId,
 ) -> anyhow::Result<MtlsIdentity> {
-    let cert_pem =
-        fs::read_to_string(cert_dir.join("client.crt")).context("reading persisted client.crt")?;
-    let key_pem = Zeroizing::new(
-        fs::read_to_string(cert_dir.join("client.key")).context("reading persisted client.key")?,
-    );
-    let _ = P256SigningKey::from_pkcs8_pem(&key_pem)
+    let cert_pem = read_regular_cert_pem(&cert_dir.join("client.crt"))?;
+    let key_pem = read_private_key_0600(&cert_dir.join("client.key"))?;
+    let signing_key = P256SigningKey::from_pkcs8_pem(&key_pem)
         .map_err(|e| anyhow::anyhow!("invalid persisted client.key: {e}"))?;
+    verify_cert_matches_key(&cert_pem, &signing_key)
+        .map_err(|e| anyhow::anyhow!("persisted client.key/client.crt SPKI mismatch: {e}"))?;
+
     let meta = extract_cert_metadata(&cert_pem)
         .map_err(|e| anyhow::anyhow!("invalid persisted client.crt: {e}"))?;
-
-    let (ws, node_id) = meta
-        .spiffe_ids
-        .iter()
-        .find_map(|s| parse_node_spiffe_uri(s).ok())
-        .context("persisted client.crt lacks node SPIFFE SAN URI")?;
+    ensure!(
+        meta.spiffe_ids.len() == 1,
+        "persisted client.crt must contain exactly 1 SPIFFE SAN URI"
+    );
+    let (ws, node_id) = parse_node_spiffe_uri(&meta.spiffe_ids[0]).map_err(|e| {
+        anyhow::anyhow!("persisted client.crt lacks valid node SPIFFE SAN URI: {e}")
+    })?;
     ensure!(
         ws == expected_ws,
         "persisted client.crt workspace {ws} != configured {expected_ws}"
@@ -368,12 +376,26 @@ fn persist_bundle_0600(
     Ok(())
 }
 
-fn write_atomic_file(path: &Path, bytes: &[u8], secret_0600: bool) -> io::Result<()> {
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0
+            && let Err(err) = fs::remove_file(p)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %p.display(), error = %err, "cleanup temp mTLS file failed");
+        }
+    }
+}
+
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], secret_0600: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target path lacks parent"))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = parent.join(format!(".{name}.tmp.{}", Uuid::new_v4()));
+    let mut guard = TempFileGuard(Some(tmp.clone()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -388,95 +410,26 @@ fn write_atomic_file(path: &Path, bytes: &[u8], secret_0600: bool) -> io::Result
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)?;
+    guard.0 = None;
     Ok(())
 }
 
-fn build_http_client(
-    _ca_cert_path: Option<&Path>,
-    _identity: Option<&MtlsIdentity>,
-) -> anyhow::Result<Client> {
-    let builder = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_REQUEST_TIMEOUT);
-    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-    let builder = {
-        let tls_cfg = build_rustls_client_config(_ca_cert_path, _identity)?;
-        builder.use_preconfigured_tls(tls_cfg)
-    };
-    builder.build().context("building mTLS HTTP client")
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-pub fn build_rustls_client_config(
-    ca_cert_path: Option<&Path>,
-    identity: Option<&MtlsIdentity>,
-) -> anyhow::Result<rustls::ClientConfig> {
-    use rustls::RootCertStore;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use x509_parser::pem::Pem;
-
-    let mut roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    if let Some(ca_path) = ca_cert_path {
-        let pem_bytes = fs::read(ca_path)
-            .with_context(|| format!("reading AGENT_CA_CERT_PATH at {}", ca_path.display()))?;
-        add_ca_certs_from_pem(&mut roots, &pem_bytes)?;
+    #[test]
+    fn write_atomic_file_cleans_up_temp_file_on_rename_error() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("mtls_atomic_cleanup_{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("existing_dir_target"))?;
+        let res = write_atomic_file(&dir.join("existing_dir_target"), b"secret", true);
+        assert!(res.is_err(), "renaming temp file onto directory must fail");
+        let leftovers: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
-    if let Some(id) = identity
-        && !id.ca_chain_pem.trim().is_empty()
-    {
-        add_ca_certs_from_pem(&mut roots, id.ca_chain_pem.as_bytes())?;
-    }
-
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("configuring rustls protocol versions")?
-    .with_root_certificates(roots);
-
-    if let Some(id) = identity {
-        let mut cert_chain = Vec::new();
-        for item in Pem::iter_from_buffer(id.cert_pem.as_bytes()) {
-            let pem = item.map_err(|e| anyhow::anyhow!("invalid client.crt PEM: {e}"))?;
-            if pem.label == "CERTIFICATE" {
-                cert_chain.push(CertificateDer::from(pem.contents));
-            }
-        }
-        ensure!(!cert_chain.is_empty(), "client.crt contains no CERTIFICATE");
-
-        let mut priv_key: Option<PrivateKeyDer<'static>> = None;
-        for item in Pem::iter_from_buffer(id.key_pem.as_bytes()) {
-            let pem = item.map_err(|e| anyhow::anyhow!("invalid client.key PEM: {e}"))?;
-            if pem.label == "PRIVATE KEY" {
-                priv_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem.contents)));
-                break;
-            }
-        }
-        let key_der = priv_key.context("client.key lacks PKCS#8 PRIVATE KEY")?;
-        builder
-            .with_client_auth_cert(cert_chain, key_der)
-            .context("configuring mTLS client certificate")
-    } else {
-        Ok(builder.with_no_client_auth())
-    }
-}
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-fn add_ca_certs_from_pem(roots: &mut rustls::RootCertStore, bytes: &[u8]) -> anyhow::Result<()> {
-    use rustls_pki_types::CertificateDer;
-    use x509_parser::pem::Pem;
-
-    for item in Pem::iter_from_buffer(bytes) {
-        let pem = item.map_err(|e| anyhow::anyhow!("invalid CA PEM block: {e}"))?;
-        if pem.label == "CERTIFICATE" {
-            roots
-                .add(CertificateDer::from(pem.contents))
-                .context("adding CA certificate to root store")?;
-        }
-    }
-    Ok(())
 }

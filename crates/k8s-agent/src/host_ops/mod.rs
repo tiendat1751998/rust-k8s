@@ -1,5 +1,7 @@
 //! Allowlisted zero-SSH host operations: `InspectHost`, `ReadJournal`, `SystemdOp`, disk, and process scans.
 
+mod systemd_policy;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -195,46 +197,7 @@ pub async fn inspect_host(
     }
 }
 
-fn normalize_unit_stem(unit: &str) -> &str {
-    let trimmed = unit.trim();
-    trimmed
-        .strip_suffix(".service")
-        .or_else(|| trimmed.strip_suffix(".SERVICE"))
-        .unwrap_or(trimmed)
-}
-
-/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `systemd-*`) and optional allowlist.
-pub fn validate_systemd_unit_policy(
-    unit: &ValidatedUnitName,
-    allowed_units: &[String],
-) -> Result<(), (ErrorCode, String)> {
-    let lower_stem = normalize_unit_stem(unit.as_str()).to_ascii_lowercase();
-    if matches!(lower_stem.as_str(), "k8s-agent" | "sshd" | "ssh")
-        || lower_stem.starts_with("systemd-")
-    {
-        return Err((
-            ErrorCode::Forbidden,
-            format!(
-                "systemd operations on `{}` are permanently forbidden",
-                unit.as_str()
-            ),
-        ));
-    }
-    if !allowed_units.is_empty()
-        && !allowed_units
-            .iter()
-            .any(|allowed| normalize_unit_stem(allowed).eq_ignore_ascii_case(&lower_stem))
-    {
-        return Err((
-            ErrorCode::Forbidden,
-            format!(
-                "systemd unit `{}` is not listed in AGENT_ALLOWED_SYSTEMD_UNITS",
-                unit.as_str()
-            ),
-        ));
-    }
-    Ok(())
-}
+pub use systemd_policy::validate_systemd_unit_policy;
 
 pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse {
     read_journal_with_allowlist(unit, lines, &[]).await

@@ -49,3 +49,41 @@ async fn inspect_and_process_list_use_configured_proc_os_release_and_page_size()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn systemd_stem_normalization_rejects_empty_traversal_and_strips_types_and_instances() {
+    for bad in [
+        "",
+        "   ",
+        "nginx/evil.service",
+        "nginx\\evil.service",
+        "../sshd.service",
+        ".service",
+        "@0.service",
+    ] {
+        assert_eq!(
+            systemd_policy::normalize_unit_stem(bad),
+            None,
+            "expected invalid rejection for `{bad}`"
+        );
+    }
+
+    assert_eq!(
+        systemd_policy::normalize_unit_stem("SSHD@0.SOCKET").as_deref(),
+        Some("sshd")
+    );
+    assert_eq!(
+        systemd_policy::normalize_unit_stem("OpenSSH-Server@prod.Device").as_deref(),
+        Some("openssh-server")
+    );
+    assert_eq!(
+        systemd_policy::strip_systemd_type("Worker@1.Service").as_deref(),
+        Some("worker@1")
+    );
+
+    let worker1 = ValidatedUnitName::parse("worker@1.service").unwrap();
+    let worker2 = ValidatedUnitName::parse("worker@2.service").unwrap();
+    assert!(validate_systemd_unit_policy(&worker1, &["worker@1.service".to_owned()]).is_ok());
+    assert!(validate_systemd_unit_policy(&worker2, &["worker@1.service".to_owned()]).is_err());
+    assert!(validate_systemd_unit_policy(&worker2, &["worker@.service".to_owned()]).is_ok());
+}

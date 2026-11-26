@@ -162,10 +162,10 @@ async fn static_session_token_signs_x_amz_security_token_into_s3_requests() {
         Some(endpoint),
         "us-west-2".to_owned(),
         DEFAULT_S3_PART_SIZE_BYTES,
-        true,
         provider,
     )
-    .unwrap();
+    .unwrap()
+    .with_insecure_http_for_tests(true);
 
     client
         .put_object("worm-bucket", "nightly/run.k8sbk", b"payload".to_vec())

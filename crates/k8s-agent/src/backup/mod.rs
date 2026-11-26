@@ -1,6 +1,7 @@
 //! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `volume_dir`).
 
 pub mod aws_creds;
+mod aws_creds_parse;
 pub mod codec;
 pub mod crypto_stream;
 pub mod path_jail;
@@ -370,6 +371,7 @@ pub async fn execute_run_restore(
             let target_dir = validated_vol_target.ok_or_else(|| {
                 BackupExecError::InvalidInput("missing validated volume_dir target".to_owned())
             })?;
+            let allowed_vol_roots = cfg.allowed_volume_roots.clone();
             let join_res = tokio::task::spawn_blocking(move || {
                 let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
                 let dec_handle = std::thread::spawn(move || {
@@ -384,7 +386,16 @@ pub async fn execute_run_restore(
                 let (unpack_dir, mut staging_guard) = if dry_run {
                     (target_dir.clone(), None)
                 } else {
-                    let (staging, guard) = prepare_staging_dir(&target_dir, run_id)?;
+                    let (staging, guard) =
+                        prepare_staging_dir(&target_dir, &allowed_vol_roots, run_id).map_err(
+                            |err| {
+                                if err.kind() == io::ErrorKind::PermissionDenied {
+                                    BackupExecError::Forbidden(err.to_string())
+                                } else {
+                                    BackupExecError::Io(err)
+                                }
+                            },
+                        )?;
                     (staging, Some(guard))
                 };
                 let unpack_res =
@@ -433,18 +444,16 @@ fn build_s3_client_for_backup(
         if let Some(ref provider) = cfg.aws_creds
             && provider.config().session_token.is_some()
         {
-            #[cfg(feature = "test-support")]
-            let allow_http = s3_cfg.allow_insecure_http_for_tests;
-            #[cfg(not(feature = "test-support"))]
-            let allow_http = false;
-            return S3WriteOnlyClient::with_provider(
+            let client = S3WriteOnlyClient::with_provider(
                 s3_cfg.endpoint_url,
                 s3_cfg.region,
                 s3_cfg.part_size_bytes,
-                allow_http,
                 Arc::clone(provider),
             )
-            .map_err(BackupExecError::from);
+            .map_err(BackupExecError::from)?;
+            #[cfg(feature = "test-support")]
+            let client = client.with_insecure_http_for_tests(s3_cfg.allow_insecure_http_for_tests);
+            return Ok(client);
         }
         return S3WriteOnlyClient::new(s3_cfg).map_err(BackupExecError::from);
     }
@@ -460,7 +469,6 @@ fn build_s3_client_for_backup(
             provider.config().endpoint_url.clone(),
             region,
             DEFAULT_S3_PART_SIZE_BYTES,
-            false,
             Arc::clone(provider),
         )
         .map_err(BackupExecError::from);

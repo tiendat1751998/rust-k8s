@@ -7,30 +7,31 @@ use common::SigV4Credentials;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, Url};
 use secrecy::SecretString;
-use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::config::AwsEnvConfig;
 
+use super::aws_creds_parse::{
+    CachedCreds, parse_sts_or_container_creds, read_bounded_error_body, read_bounded_payload,
+    read_non_empty_file_async, validate_imds_role_name, validate_pod_identity_uri,
+};
 use super::sigv4::S3WriterError;
 
 const REFRESH_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(5);
 const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CREDS_BODY_BYTES: usize = 64 * 1024;
+const MAX_ERR_BODY_BYTES: usize = 4 * 1024;
+const MAX_IMDS_META_BYTES: usize = 4 * 1024;
 const DEFAULT_ECS_BASE: &str = "http://169.254.170.2";
 const DEFAULT_IMDS_BASE: &str = "http://169.254.169.254";
 
-#[derive(Clone)]
-struct CachedCreds {
-    creds: SigV4Credentials,
-    expires_at: Option<DateTime<Utc>>,
-}
-
-/// Async AWS credential resolver with lock-free-await `RwLock` TTL cache and 5m early refresh.
+/// Async AWS credential resolver with lock-free-await `RwLock` TTL cache, singleflight refresh, and 5m early renewal.
 pub struct AwsCredentialProvider {
     cfg: AwsEnvConfig,
     http: Client,
     cache: RwLock<Option<CachedCreds>>,
+    refresh_lock: Mutex<()>,
 }
 
 impl AwsCredentialProvider {
@@ -46,6 +47,7 @@ impl AwsCredentialProvider {
             cfg,
             http,
             cache: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -64,10 +66,22 @@ impl AwsCredentialProvider {
             }
         }
 
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read().await;
+            if let Some(ref entry) = *guard
+                && !needs_refresh(entry.expires_at, Utc::now())
+            {
+                return Ok(entry.creds.clone());
+            }
+        }
+
         let fresh = self.fetch_chain().await?;
         let creds = fresh.creds.clone();
-        let mut write_guard = self.cache.write().await;
-        *write_guard = Some(fresh);
+        {
+            let mut write_guard = self.cache.write().await;
+            *write_guard = Some(fresh);
+        }
         Ok(creds)
     }
 
@@ -124,7 +138,12 @@ impl AwsCredentialProvider {
     ) -> Result<CachedCreds, S3WriterError> {
         let token = read_non_empty_file_async(token_file, "IRSA token").await?;
 
-        let endpoint = match self.cfg.sts_endpoint_override.as_deref() {
+        #[cfg(any(test, feature = "test-support"))]
+        let override_url = self.cfg.sts_endpoint_override.as_deref();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let override_url: Option<&str> = None;
+
+        let endpoint = match override_url {
             Some(ep) => ep.to_owned(),
             None => match self.cfg.region.as_deref() {
                 Some(r) if !r.trim().is_empty() => {
@@ -149,16 +168,14 @@ impl AwsCredentialProvider {
                 S3WriterError::Client(format!("STS AssumeRoleWithWebIdentity failed: {err}"))
             })?;
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| S3WriterError::Client(format!("STS response read failed: {err}")))?;
         if !status.is_success() {
+            let body = read_bounded_error_body(resp, MAX_ERR_BODY_BYTES).await;
             return Err(S3WriterError::HttpStatus {
                 status: status.as_u16(),
-                body: body.chars().take(512).collect(),
+                body,
             });
         }
+        let body = read_bounded_payload(resp, MAX_CREDS_BODY_BYTES, "STS").await?;
         parse_sts_or_container_creds(&body)
     }
 
@@ -172,11 +189,15 @@ impl AwsCredentialProvider {
     }
 
     async fn fetch_ecs_task_role(&self, rel_uri: &str) -> Result<CachedCreds, S3WriterError> {
+        #[cfg(any(test, feature = "test-support"))]
         let base = self
             .cfg
             .ecs_endpoint_override
             .as_deref()
             .unwrap_or(DEFAULT_ECS_BASE);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let base = DEFAULT_ECS_BASE;
+
         let url_str = format!(
             "{}/{}",
             base.trim_end_matches('/'),
@@ -184,6 +205,7 @@ impl AwsCredentialProvider {
         );
         let parsed = Url::parse(&url_str)
             .map_err(|err| S3WriterError::InvalidUri(format!("invalid ECS creds URI: {err}")))?;
+        validate_pod_identity_uri(&parsed)?;
         let token = self.read_container_auth_token().await?;
         self.fetch_container_json(parsed, token.as_deref()).await
     }
@@ -204,15 +226,15 @@ impl AwsCredentialProvider {
             S3WriterError::Client(format!("container credentials HTTP failed: {err}"))
         })?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|err| {
-            S3WriterError::Client(format!("container credentials read failed: {err}"))
-        })?;
         if !status.is_success() {
+            let body = read_bounded_error_body(resp, MAX_ERR_BODY_BYTES).await;
             return Err(S3WriterError::HttpStatus {
                 status: status.as_u16(),
-                body: body.chars().take(512).collect(),
+                body,
             });
         }
+        let body =
+            read_bounded_payload(resp, MAX_CREDS_BODY_BYTES, "container credentials").await?;
         parse_sts_or_container_creds(&body)
     }
 
@@ -229,12 +251,15 @@ impl AwsCredentialProvider {
     }
 
     async fn fetch_imdsv2(&self) -> Result<CachedCreds, S3WriterError> {
+        #[cfg(any(test, feature = "test-support"))]
         let base = self
             .cfg
             .imds_endpoint_override
             .as_deref()
             .unwrap_or(DEFAULT_IMDS_BASE)
             .trim_end_matches('/');
+        #[cfg(not(any(test, feature = "test-support")))]
+        let base = DEFAULT_IMDS_BASE;
 
         let token_resp = self
             .http
@@ -249,10 +274,8 @@ impl AwsCredentialProvider {
                 body: "IMDSv2 session token rejected".to_owned(),
             });
         }
-        let imds_token = token_resp
-            .text()
-            .await
-            .map_err(|err| S3WriterError::Client(format!("IMDSv2 token read failed: {err}")))?;
+        let imds_token =
+            read_bounded_payload(token_resp, MAX_IMDS_META_BYTES, "IMDSv2 token").await?;
         let imds_token = imds_token.trim();
         if imds_token.is_empty() {
             return Err(S3WriterError::Client(
@@ -273,15 +296,14 @@ impl AwsCredentialProvider {
                 body: "IMDSv2 IAM role lookup failed".to_owned(),
             });
         }
-        let roles_text = roles_resp
-            .text()
-            .await
-            .map_err(|err| S3WriterError::Client(format!("IMDSv2 role list read failed: {err}")))?;
-        let role_name = roles_text
+        let roles_text =
+            read_bounded_payload(roles_resp, MAX_IMDS_META_BYTES, "IMDSv2 role list").await?;
+        let raw_role = roles_text
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
             .ok_or_else(|| S3WriterError::Client("IMDSv2 returned no IAM role".to_owned()))?;
+        let role_name = validate_imds_role_name(raw_role)?;
 
         let creds_resp = self
             .http
@@ -293,41 +315,17 @@ impl AwsCredentialProvider {
             .await
             .map_err(|err| S3WriterError::Client(format!("IMDSv2 creds fetch failed: {err}")))?;
         let status = creds_resp.status();
-        let body = creds_resp
-            .text()
-            .await
-            .map_err(|err| S3WriterError::Client(format!("IMDSv2 creds read failed: {err}")))?;
         if !status.is_success() {
+            let body = read_bounded_error_body(creds_resp, MAX_ERR_BODY_BYTES).await;
             return Err(S3WriterError::HttpStatus {
                 status: status.as_u16(),
-                body: body.chars().take(512).collect(),
+                body,
             });
         }
+        let body =
+            read_bounded_payload(creds_resp, MAX_CREDS_BODY_BYTES, "IMDSv2 credentials").await?;
         parse_sts_or_container_creds(&body)
     }
-}
-
-async fn read_non_empty_file_async(
-    path: &std::path::Path,
-    label: &str,
-) -> Result<String, S3WriterError> {
-    let owned = path.to_path_buf();
-    let label_owned = label.to_owned();
-    let raw = tokio::task::spawn_blocking(move || {
-        std::fs::read_to_string(&owned).map_err(|err| {
-            S3WriterError::Client(format!(
-                "{label_owned} read {} failed: {err}",
-                owned.display()
-            ))
-        })
-    })
-    .await
-    .map_err(|err| S3WriterError::Client(format!("{label} read join failed: {err}")))??;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(S3WriterError::Client(format!("{label} file is empty")));
-    }
-    Ok(trimmed.to_owned())
 }
 
 fn needs_refresh(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
@@ -335,101 +333,4 @@ fn needs_refresh(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool 
         None => false,
         Some(exp) => now + REFRESH_BEFORE_EXPIRY >= exp,
     }
-}
-
-fn validate_pod_identity_uri(url: &Url) -> Result<(), S3WriterError> {
-    if url.scheme() == "https" {
-        return Ok(());
-    }
-    if url.scheme() != "http" {
-        return Err(S3WriterError::InvalidUri(
-            "container credentials URI must use https or approved loopback/link-local http"
-                .to_owned(),
-        ));
-    }
-    let host = url.host_str().unwrap_or("");
-    let ok_http = matches!(
-        host,
-        "169.254.170.23" | "169.254.170.2" | "[fd00:ec2::23]" | "127.0.0.1" | "[::1]" | "localhost"
-    );
-    if !ok_http {
-        return Err(S3WriterError::InvalidUri(format!(
-            "container credentials http URI host `{host}` not permitted"
-        )));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct JsonAwsCreds {
-    access_key_id: String,
-    secret_access_key: String,
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    session_token: Option<String>,
-    #[serde(default)]
-    expiration: Option<String>,
-}
-
-fn parse_sts_or_container_creds(body: &str) -> Result<CachedCreds, S3WriterError> {
-    if body.trim_start().starts_with('{') {
-        let parsed: JsonAwsCreds = serde_json::from_str(body)
-            .map_err(|err| S3WriterError::Client(format!("invalid AWS JSON creds: {err}")))?;
-        let token = parsed.token.or(parsed.session_token);
-        return build_cached_creds(
-            parsed.access_key_id,
-            parsed.secret_access_key,
-            token,
-            parsed.expiration.as_deref(),
-        );
-    }
-
-    let ak = extract_xml_tag(body, "AccessKeyId")
-        .ok_or_else(|| S3WriterError::Client("STS XML missing <AccessKeyId>".to_owned()))?;
-    let sk = extract_xml_tag(body, "SecretAccessKey")
-        .ok_or_else(|| S3WriterError::Client("STS XML missing <SecretAccessKey>".to_owned()))?;
-    let token = extract_xml_tag(body, "SessionToken");
-    let exp = extract_xml_tag(body, "Expiration");
-    build_cached_creds(ak, sk, token, exp.as_deref())
-}
-
-fn build_cached_creds(
-    ak: String,
-    sk: String,
-    token: Option<String>,
-    expiration: Option<&str>,
-) -> Result<CachedCreds, S3WriterError> {
-    let expires_at = expiration
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|err| {
-                    S3WriterError::Client(format!("invalid AWS Expiration `{s}`: {err}"))
-                })
-        })
-        .transpose()?;
-    let creds = SigV4Credentials {
-        access_key_id: ak,
-        secret_access_key: SecretString::from(sk),
-        session_token: token
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-            .map(SecretString::from),
-    };
-    creds
-        .validate()
-        .map_err(|msg| S3WriterError::Client(msg.to_owned()))?;
-    Ok(CachedCreds { creds, expires_at })
-}
-
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].trim().to_owned())
 }

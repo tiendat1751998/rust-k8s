@@ -194,6 +194,7 @@ where
                 config.ca_cert_path.as_deref(),
                 mtls_identity,
             )
+            .await
             .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
             let connector = tokio_tungstenite::Connector::Rustls(Arc::new(rustls_cfg));
             tokio_tungstenite::connect_async_tls_with_config(

@@ -24,6 +24,8 @@ use super::{
 };
 
 const ECDSA_SHA256_OID: &str = "1.2.840.10045.4.3.2";
+const EC_PUBLIC_KEY_OID: &str = "1.2.840.10045.2.1";
+const SECP256R1_OID: &str = "1.2.840.10045.3.1.7";
 
 /// Generates a self-signed ECDSA P-256 root CA certificate and PKCS#8 private key.
 pub fn generate_ca_cert(common_name: &str, valid_days: u32) -> Result<GeneratedCa, PkiError> {
@@ -112,6 +114,23 @@ pub fn verify_agent_csr(csr_pem: &str) -> Result<VerifiedCsr, PkiError> {
     }
 
     let info = &csr.certification_request_info;
+    if info.subject_pki.algorithm.algorithm.to_id_string() != EC_PUBLIC_KEY_OID {
+        return Err(PkiError::CsrError(
+            "CSR subject public key algorithm must be EC (1.2.840.10045.2.1)".to_string(),
+        ));
+    }
+    let curve_oid = info
+        .subject_pki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| p.as_oid().ok())
+        .map(|o| o.to_id_string());
+    if curve_oid.as_deref() != Some(SECP256R1_OID) {
+        return Err(PkiError::CsrError(
+            "CSR EC curve must be P-256 (1.2.840.10045.3.1.7)".to_string(),
+        ));
+    }
     let raw_key = info.subject_pki.subject_public_key.data.as_ref();
     let vk = VerifyingKey::from_sec1_bytes(raw_key)
         .map_err(|err| PkiError::CsrError(format!("invalid P-256 public key in CSR: {err}")))?;
@@ -129,12 +148,23 @@ pub fn verify_agent_csr(csr_pem: &str) -> Result<VerifiedCsr, PkiError> {
         for ext in exts {
             if let ParsedExtension::SubjectAlternativeName(san) = ext {
                 for name in &san.general_names {
-                    if let GeneralName::URI(uri) = name {
-                        spiffe_uris.push((*uri).to_string());
+                    match name {
+                        GeneralName::URI(uri) => spiffe_uris.push((*uri).to_string()),
+                        _ => {
+                            return Err(PkiError::CsrError(
+                                "CSR SAN extension may only contain SPIFFE URI entries".to_string(),
+                            ));
+                        }
                     }
                 }
             }
         }
+    }
+    if spiffe_uris.len() != 1 {
+        return Err(PkiError::CsrError(format!(
+            "CSR must contain exactly 1 SPIFFE SAN URI (found {})",
+            spiffe_uris.len()
+        )));
     }
 
     let common_name = info
@@ -197,8 +227,13 @@ pub fn sign_agent_leaf_cert(
 
 /// Extracts serial hex, SPIFFE URIs, and validity bounds from a PEM-encoded X.509 certificate.
 pub fn extract_cert_metadata(cert_pem: &str) -> Result<CertMetadata, PkiError> {
-    let (_rem, pem) = parse_x509_pem(cert_pem.as_bytes())
+    let (rem, pem) = parse_x509_pem(cert_pem.as_bytes())
         .map_err(|err| PkiError::CertError(format!("invalid certificate PEM: {err}")))?;
+    if !rem.trim_ascii().is_empty() {
+        return Err(PkiError::CertError(
+            "trailing data or PEM blocks after certificate".to_string(),
+        ));
+    }
     if pem.label != "CERTIFICATE" {
         return Err(PkiError::CertError(format!(
             "unexpected PEM label `{}`",
@@ -242,18 +277,71 @@ pub fn extract_cert_metadata(cert_pem: &str) -> Result<CertMetadata, PkiError> {
     })
 }
 
+/// Verifies that the certificate's SubjectPublicKeyInfo (DER) matches `signing_key`.
+pub fn verify_cert_matches_key(
+    cert_pem: &str,
+    signing_key: &P256SigningKey,
+) -> Result<(), PkiError> {
+    let (rem, pem) = parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|err| PkiError::CertError(format!("invalid certificate PEM: {err}")))?;
+    if !rem.trim_ascii().is_empty() {
+        return Err(PkiError::CertError(
+            "trailing data or PEM blocks after certificate".to_string(),
+        ));
+    }
+    if pem.label != "CERTIFICATE" {
+        return Err(PkiError::CertError(format!(
+            "unexpected PEM label `{}`",
+            pem.label
+        )));
+    }
+    let (der_rem, x509) = parse_x509_certificate(&pem.contents)
+        .map_err(|err| PkiError::CertError(format!("invalid certificate DER: {err}")))?;
+    if !der_rem.is_empty() {
+        return Err(PkiError::CertError(
+            "trailing bytes in certificate DER".to_string(),
+        ));
+    }
+    if x509.subject_pki.raw != signing_key.subject_public_key_info().as_slice() {
+        return Err(PkiError::CertError(
+            "certificate public key does not match private key SPKI".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_issuer_from_ca_pem(
     ca_cert_pem: &str,
     ca_key: P256SigningKey,
 ) -> Result<Issuer<'static, P256SigningKey>, PkiError> {
-    let (_rem, pem) = parse_x509_pem(ca_cert_pem.as_bytes())
+    let (rem, pem) = parse_x509_pem(ca_cert_pem.as_bytes())
         .map_err(|err| PkiError::CertError(format!("invalid CA PEM: {err}")))?;
+    if !rem.trim_ascii().is_empty() {
+        return Err(PkiError::CertError(
+            "trailing data or PEM blocks after CA certificate".to_string(),
+        ));
+    }
+    if pem.label != "CERTIFICATE" {
+        return Err(PkiError::CertError(format!(
+            "unexpected CA PEM label `{}`",
+            pem.label
+        )));
+    }
     let (der_rem, x509) = parse_x509_certificate(&pem.contents)
         .map_err(|err| PkiError::CertError(format!("invalid CA DER: {err}")))?;
     if !der_rem.is_empty() {
         return Err(PkiError::CertError("trailing bytes in CA DER".to_string()));
     }
-    if x509.subject_pki.subject_public_key.data.as_ref() != ca_key.der_bytes() {
+    let is_ca = x509
+        .basic_constraints()
+        .map_err(|err| PkiError::CertError(format!("invalid CA BasicConstraints: {err}")))?
+        .is_some_and(|bc| bc.value.ca);
+    if !is_ca {
+        return Err(PkiError::CertError(
+            "CA certificate must have BasicConstraints ca=true".to_string(),
+        ));
+    }
+    if x509.subject_pki.raw != ca_key.subject_public_key_info().as_slice() {
         return Err(PkiError::CertError(
             "CA private key does not match CA certificate public key".to_string(),
         ));
@@ -310,4 +398,102 @@ fn validity_window(valid_days: u32) -> Result<(OffsetDateTime, OffsetDateTime), 
     let na = OffsetDateTime::from_unix_timestamp(na_sec)
         .map_err(|err| PkiError::CertError(format!("invalid not_after: {err}")))?;
     Ok((nb, na))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format_enroll_spiffe_uri;
+
+    #[test]
+    fn csr_rejects_zero_or_multiple_spiffe_sans_and_dns_sans() -> Result<(), PkiError> {
+        let ws = WorkspaceId::new_v4();
+        let key = P256SigningKey::generate()?;
+
+        let mut no_san = CertificateParams::default();
+        no_san
+            .distinguished_name
+            .push(DnType::CommonName, "edge-nosan");
+        let csr_none = no_san
+            .serialize_request(&key)
+            .and_then(|c| c.pem())
+            .map_err(|e| PkiError::CsrError(e.to_string()))?;
+        assert!(verify_agent_csr(&csr_none).is_err());
+
+        let mut two_san = CertificateParams::default();
+        two_san
+            .distinguished_name
+            .push(DnType::CommonName, "edge-twosan");
+        let u1 = Ia5String::try_from(format_enroll_spiffe_uri(ws, "edge-1")?)
+            .map_err(|e| PkiError::InvalidSpiffeUri(e.to_string()))?;
+        let u2 = Ia5String::try_from(format_enroll_spiffe_uri(ws, "edge-2")?)
+            .map_err(|e| PkiError::InvalidSpiffeUri(e.to_string()))?;
+        two_san.subject_alt_names = vec![SanType::URI(u1.clone()), SanType::URI(u2)];
+        let csr_two = two_san
+            .serialize_request(&key)
+            .and_then(|c| c.pem())
+            .map_err(|e| PkiError::CsrError(e.to_string()))?;
+        assert!(verify_agent_csr(&csr_two).is_err());
+
+        let mut dns_san = CertificateParams::default();
+        dns_san
+            .distinguished_name
+            .push(DnType::CommonName, "edge-dns");
+        let dns_name = "spoof.internal"
+            .try_into()
+            .map_err(|e: rcgen::Error| PkiError::CsrError(e.to_string()))?;
+        dns_san.subject_alt_names = vec![SanType::URI(u1), SanType::DnsName(dns_name)];
+        let csr_dns = dns_san
+            .serialize_request(&key)
+            .and_then(|c| c.pem())
+            .map_err(|e| PkiError::CsrError(e.to_string()))?;
+        assert!(verify_agent_csr(&csr_dns).is_err());
+
+        // Mutate P-256 curve OID (`1.2.840.10045.3.1.7` -> `...1.1`) in DER and re-PEM; curve check must reject.
+        let valid_pem =
+            generate_agent_csr(&key, "edge-oid", &format_enroll_spiffe_uri(ws, "edge-oid")?)?;
+        let (_rem, pem_obj) = parse_x509_pem(valid_pem.as_bytes())
+            .map_err(|e| PkiError::CsrError(format!("pem: {e}")))?;
+        let mut der = pem_obj.contents;
+        let p256_oid_der = [0x06u8, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        let pos = der
+            .windows(p256_oid_der.len())
+            .position(|w| w == p256_oid_der)
+            .ok_or_else(|| PkiError::CsrError("P-256 OID bytes missing".to_owned()))?;
+        der[pos + p256_oid_der.len() - 1] = 0x01;
+        let bad_pem = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
+            b64_encode(&der)
+        );
+        let Err(err) = verify_agent_csr(&bad_pem) else {
+            return Err(PkiError::CsrError("expected curve OID mismatch".to_owned()));
+        };
+        assert!(err.to_string().contains("P-256"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+            let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[(n >> 18) & 63] as char);
+            out.push(TABLE[(n >> 12) & 63] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(n >> 6) & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[n & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
 }

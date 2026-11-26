@@ -3,7 +3,7 @@
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use common::{BackupManifestInfo, InStreamRedactor};
@@ -11,6 +11,7 @@ use reqwest::Url;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::crypto_stream::decrypt_stream;
@@ -220,15 +221,21 @@ pub(crate) async fn execute_postgres_restore(
     priv_key: Zeroizing<[u8; 32]>,
     expected_manifest: [u8; 32],
 ) -> Result<String, BackupExecError> {
-    let staged_path = std::env::temp_dir().join(format!(".k8s-pg-restore-{}.dump", req.run_id));
+    let staging_dir = std::env::temp_dir().join("agent_restore_staging");
+    let staged_path = staging_dir.join(format!(
+        ".k8s-pg-restore-{}-{}.dump",
+        req.run_id,
+        Uuid::new_v4()
+    ));
     let _staged_guard = StagedPgFileGuard(staged_path.clone());
 
     let ws_id = cfg.workspace_id;
     let source_run_id = req.source_run_id;
     let stage_write_path = staged_path.clone();
     let dec_res = tokio::task::spawn_blocking(move || {
+        prepare_private_pg_staging_dir(&staging_dir)?;
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -283,4 +290,54 @@ pub(crate) async fn execute_postgres_restore(
         "postgres pg_restore completed (dry_run={})",
         req.dry_run
     ))
+}
+
+fn prepare_private_pg_staging_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => verify_private_staging_dir(dir, &meta),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            match builder.create(dir) {
+                Ok(()) => Ok(()),
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(dir)?;
+                    verify_private_staging_dir(dir, &meta)
+                }
+                Err(create_err) => Err(create_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_private_staging_dir(dir: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "agent_restore_staging must be a regular directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let checked = fs::symlink_metadata(dir)?;
+        if (checked.permissions().mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "agent_restore_staging permissions must be owner-only (0700)",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }

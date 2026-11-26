@@ -4,7 +4,7 @@ use core::fmt;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use common::{ErrorCode, UserId};
+use common::{ErrorCode, UserId, WorkspaceId};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{Executor, Postgres};
 use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::crypto::{EnvelopeCipher, SealedEnvelope};
 use crate::error::AppError;
 
 const TOTP_SECRET_BYTES: usize = 20;
@@ -161,6 +163,90 @@ pub fn generate_totp_enrollment_with_issuer(
         otpauth_uri,
         secret_enc,
     })
+}
+
+/// Encrypts a user TOTP secret via `v2` [`EnvelopeCipher`] bound to user-scoped AAD.
+#[tracing::instrument(skip(cipher, secret), fields(user_id = %user_id))]
+pub async fn encrypt_totp_with_cipher(
+    cipher: &EnvelopeCipher,
+    user_id: UserId,
+    secret: &[u8],
+) -> Result<SealedEnvelope, AppError> {
+    if secret.len() < 16 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "TOTP secret must be at least 128 bits",
+        ));
+    }
+    let purpose = format!("totp:{user_id}");
+    cipher
+        .encrypt(WorkspaceId::from_uuid(Uuid::nil()), &purpose, secret)
+        .await
+}
+
+/// Decrypts a stored TOTP secret via `v2` [`EnvelopeCipher`] with transparent `v1` fallback.
+#[tracing::instrument(skip(cipher, encrypted), fields(user_id = %user_id))]
+pub async fn decrypt_totp_with_cipher(
+    cipher: &EnvelopeCipher,
+    user_id: UserId,
+    encrypted: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let purpose = format!("totp:{user_id}");
+    cipher
+        .decrypt_with_v1_fallback(
+            WorkspaceId::from_uuid(Uuid::nil()),
+            &purpose,
+            encrypted,
+            user_id.as_uuid().as_bytes(),
+        )
+        .await
+        .map_err(|_| AppError::new(ErrorCode::Unauthorized, "unable to verify TOTP secret"))
+}
+
+/// Generates a fresh TOTP enrollment encrypted via `v2` [`EnvelopeCipher`], returning `(enrollment, key_version)`.
+#[tracing::instrument(skip(cipher, issuer, account_email), fields(user_id = %user_id))]
+pub async fn generate_totp_enrollment_with_cipher(
+    cipher: &EnvelopeCipher,
+    issuer: &str,
+    user_id: UserId,
+    account_email: &str,
+) -> Result<(TotpEnrollment, i16), AppError> {
+    let mut raw = Zeroizing::new([0u8; TOTP_SECRET_BYTES]);
+    OsRng.fill_bytes(raw.as_mut());
+
+    let account = account_email.trim().replace(':', "_");
+    let clean_account = if account.is_empty() {
+        user_id.to_string()
+    } else {
+        account
+    };
+
+    let totp = TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        raw.to_vec(),
+        Some(issuer.to_owned()),
+        clean_account,
+    )
+    .map_err(|err| {
+        tracing::error!(error = %err, "failed to construct TOTP enrollment");
+        AppError::new(ErrorCode::InternalError, "failed to generate TOTP secret")
+    })?;
+
+    let secret_base32 = totp.get_secret_base32();
+    let otpauth_uri = totp.get_url();
+    let sealed = encrypt_totp_with_cipher(cipher, user_id, raw.as_slice()).await?;
+
+    Ok((
+        TotpEnrollment {
+            secret_base32,
+            otpauth_uri,
+            secret_enc: sealed.ciphertext,
+        },
+        sealed.key_version,
+    ))
 }
 
 #[cfg(any(test, feature = "test-support"))]

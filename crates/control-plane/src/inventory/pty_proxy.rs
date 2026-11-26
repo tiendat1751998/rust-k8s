@@ -53,10 +53,13 @@ pub struct PtyAuditMeta {
     pub ip_addr: Option<IpAddr>,
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for PtyAuditMeta {
+impl FromRequestParts<AppState> for PtyAuditMeta {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
         let request_id = RequestId::from_request_parts(parts, state)
             .await
             .ok()

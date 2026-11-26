@@ -23,7 +23,11 @@ use control_plane::{AppConfig, AppState, ReadinessSnapshot, build_router, servic
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Arc::new(AppConfig::from_env().context("loading control-plane configuration")?);
+    let config = Arc::new(
+        AppConfig::load_from_env()
+            .await
+            .context("loading control-plane configuration")?,
+    );
     let filter = EnvFilter::try_new(&config.log_filter)
         .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -60,13 +64,14 @@ async fn main() -> anyhow::Result<()> {
         config.timings.readiness_probe_interval,
     );
 
-    let state = AppState::new(
+    let state = AppState::try_new(
         pool.clone(),
         config.clone(),
         readiness_rx,
         tunnel_liveness.clone(),
         shutdown.clone(),
-    );
+    )
+    .context("initializing control-plane runtime state")?;
     let telemetry_handles = spawn_telemetry_workers(&state, migrator_pool.clone());
     let backup_handles = spawn_backup_workers(&state);
     let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);

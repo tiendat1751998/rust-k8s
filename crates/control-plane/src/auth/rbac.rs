@@ -14,10 +14,12 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::types::ipnet::IpNet;
 use sqlx::{Executor, Postgres, Row};
 use uuid::Uuid;
 
 use crate::auth::jwt::verify_access_token_with_issuer;
+use crate::auth::profile::ClientIp;
 use crate::error::AppError;
 use crate::{AppState, EphemeralTokenKind, EphemeralTokenStore};
 
@@ -84,23 +86,23 @@ pub fn generate_opaque_token(prefix: &str) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Internal per-request marker locking an `api_key` bearer principal to its bound workspace.
+/// Internal per-request marker locking an `api_key` bearer principal to its bound workspace & max role.
 #[derive(Clone, Copy)]
-pub(crate) struct ApiKeyWorkspaceScope(pub(crate) WorkspaceId);
+pub(crate) struct ApiKeyWorkspaceScope {
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) max_role: Option<WorkspaceRole>,
+}
 
-/// Optional extractor returning the API-key workspace binding populated by [`AuthUser`], if any.
+/// Optional extractor returning the API-key workspace/role binding populated by [`AuthUser`], if any.
 #[derive(Clone, Copy)]
-pub struct OptionalApiKeyWorkspaceScope(pub(crate) Option<WorkspaceId>);
+pub struct OptionalApiKeyWorkspaceScope(pub(crate) Option<ApiKeyWorkspaceScope>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalApiKeyWorkspaceScope {
     type Rejection = core::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         Ok(Self(
-            parts
-                .extensions
-                .get::<ApiKeyWorkspaceScope>()
-                .map(|scope| scope.0),
+            parts.extensions.get::<ApiKeyWorkspaceScope>().copied(),
         ))
     }
 }
@@ -144,7 +146,7 @@ pub struct StepUpVerified {
 impl StepUpVerified {
     /// Atomically validates and consumes `X-Step-Up-Token` bound to `(user_id, workspace_id)`.
     #[tracing::instrument(skip(store, headers), fields(user_id = %user_id, workspace_id = %workspace_id))]
-    pub fn consume_from_headers(
+    pub async fn consume_from_headers(
         store: &EphemeralTokenStore,
         headers: &HeaderMap,
         user_id: UserId,
@@ -163,7 +165,8 @@ impl StepUpVerified {
             })?;
 
         let payload = store
-            .consume(raw_token, EphemeralTokenKind::StepUp)
+            .consume_async(raw_token, EphemeralTokenKind::StepUp)
+            .await
             .ok_or_else(|| {
                 AppError::new(
                     ErrorCode::StepUpRequired,
@@ -185,7 +188,7 @@ impl StepUpVerified {
     }
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
     let raw = headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
@@ -253,20 +256,22 @@ impl FromRequestParts<AppState> for AuthUser {
         }
 
         let token = extract_bearer_token(&parts.headers)?;
-        let (auth_user, api_key_workspace) = if !token.starts_with("k8s_")
+        let (auth_user, api_key_scope) = if !token.starts_with("k8s_")
             && token.matches('.').count() == 2
         {
             let claims = verify_access_token_with_issuer(
-                state.config.jwt_secret(),
+                &state.jwt_keys,
                 &state.config.jwt_and_totp.jwt_issuer,
                 token,
             )?;
-            let is_superadmin = if let Some(sid) = claims.sid {
-                let row = sqlx::query(
+            let sid = claims.sid.ok_or_else(|| {
+                AppError::new(ErrorCode::Unauthorized, "access token missing session id")
+            })?;
+            let row = sqlx::query(
                     "SELECT u.is_active, u.is_superadmin, s.revoked_at, s.expires_at \
-                         FROM users u \
-                         LEFT JOIN auth_sessions s ON s.id = $2 AND s.user_id = u.id \
-                         WHERE u.id = $1",
+                 FROM users u \
+                 LEFT JOIN auth_sessions s ON s.id = $2 AND s.user_id = u.id AND s.token_kind = 'refresh' \
+                 WHERE u.id = $1",
                 )
                 .bind(claims.sub.as_uuid())
                 .bind(sid)
@@ -274,52 +279,33 @@ impl FromRequestParts<AppState> for AuthUser {
                 .await?
                 .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
 
-                let is_active: bool = row.try_get("is_active")?;
-                let is_superadmin: bool = row.try_get("is_superadmin")?;
-                let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
-                let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
-                let session_valid = expires_at.is_some_and(|exp| exp > Utc::now());
-                if !is_active || revoked_at.is_some() || !session_valid {
-                    return Err(AppError::new(
-                        ErrorCode::Unauthorized,
-                        "session revoked or expired",
-                    ));
-                }
-                is_superadmin
-            } else {
-                let row = sqlx::query("SELECT is_active, is_superadmin FROM users WHERE id = $1")
-                    .bind(claims.sub.as_uuid())
-                    .fetch_optional(&state.pool)
-                    .await?
-                    .ok_or_else(|| {
-                        AppError::new(ErrorCode::Unauthorized, "user account not found")
-                    })?;
-                let is_active: bool = row.try_get("is_active")?;
-                if !is_active {
-                    return Err(AppError::new(
-                        ErrorCode::Unauthorized,
-                        "user account is inactive",
-                    ));
-                }
-                row.try_get("is_superadmin")?
-            };
-
+            let is_active: bool = row.try_get("is_active")?;
+            let is_superadmin: bool = row.try_get("is_superadmin")?;
+            let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+            let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
+            let session_valid = expires_at.is_some_and(|exp| exp > Utc::now());
+            if !is_active || revoked_at.is_some() || !session_valid {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "session revoked or expired",
+                ));
+            }
             (
                 AuthUser {
                     user_id: claims.sub,
                     is_superadmin,
-                    session_id: claims.sid,
+                    session_id: Some(sid),
                 },
                 None,
             )
         } else {
             let token_hash = sha256_hex(token);
             let row = sqlx::query(
-                "SELECT s.user_id, s.workspace_id, s.expires_at, s.revoked_at, \
-                            u.is_superadmin, u.is_active \
-                     FROM auth_sessions s \
-                     JOIN users u ON u.id = s.user_id \
-                     WHERE s.token_hash = $1 AND s.token_kind = 'api_key'",
+                "SELECT s.id, s.user_id, s.workspace_id, s.expires_at, s.revoked_at, \
+                        s.max_role, s.allowed_cidrs, u.is_active \
+                 FROM auth_sessions s \
+                 JOIN users u ON u.id = s.user_id \
+                 WHERE s.token_hash = $1 AND s.token_kind = 'api_key'",
             )
             .bind(token_hash)
             .fetch_optional(&state.pool)
@@ -339,20 +325,51 @@ impl FromRequestParts<AppState> for AuthUser {
                 return Err(AppError::new(ErrorCode::TokenExpired, "API key expired"));
             }
 
+            let allowed_cidrs: Option<Vec<IpNet>> = row.try_get("allowed_cidrs")?;
+            if let Some(ref cidrs) = allowed_cidrs
+                && !cidrs.is_empty()
+            {
+                let ClientIp(ip_opt) = ClientIp::from_request_parts(parts, state).await?;
+                let ip = ip_opt.ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Forbidden,
+                        "client IP required for CIDR-restricted API key",
+                    )
+                })?;
+                if !cidrs.iter().any(|net| net.contains(&ip)) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "client IP address is not in API key allowed_cidrs",
+                    ));
+                }
+            }
+
+            let key_id: Uuid = row.try_get("id")?;
             let user_id = UserId::from_uuid(row.try_get("user_id")?);
             let workspace_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
-            let is_superadmin: bool = row.try_get("is_superadmin")?;
+            let max_role = row
+                .try_get::<Option<String>, _>("max_role")?
+                .map(|r| WorkspaceRole::from_db_str(&r))
+                .transpose()?;
+            sqlx::query("UPDATE auth_sessions SET last_used_at = now() WHERE id = $1")
+                .bind(key_id)
+                .execute(&state.pool)
+                .await?;
+
             (
                 AuthUser {
                     user_id,
-                    is_superadmin,
+                    is_superadmin: false,
                     session_id: None,
                 },
-                Some(ApiKeyWorkspaceScope(workspace_id)),
+                Some(ApiKeyWorkspaceScope {
+                    workspace_id,
+                    max_role,
+                }),
             )
         };
 
-        if let Some(scope) = api_key_workspace {
+        if let Some(scope) = api_key_scope {
             parts.extensions.insert(scope);
         }
         parts.extensions.insert(auth_user.clone());
@@ -375,7 +392,7 @@ impl FromRequestParts<AppState> for WorkspaceContext {
         let workspace_id = parse_workspace_header(&parts.headers)?;
 
         if let Some(scoped) = parts.extensions.get::<ApiKeyWorkspaceScope>()
-            && scoped.0 != workspace_id
+            && scoped.workspace_id != workspace_id
         {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
@@ -391,7 +408,7 @@ impl FromRequestParts<AppState> for WorkspaceContext {
         .fetch_optional(&state.pool)
         .await?;
 
-        let role = match member_role {
+        let mut role = match member_role {
             Some(raw) => WorkspaceRole::from_db_str(&raw)?,
             None if auth_user.is_superadmin => {
                 let ws_exists: bool =
@@ -415,6 +432,12 @@ impl FromRequestParts<AppState> for WorkspaceContext {
             }
         };
 
+        if let Some(scoped) = parts.extensions.get::<ApiKeyWorkspaceScope>()
+            && let Some(max_role) = scoped.max_role
+        {
+            role = role.min(max_role);
+        }
+
         let ctx = WorkspaceContext { workspace_id, role };
         parts.extensions.insert(ctx);
         Ok(ctx)
@@ -436,6 +459,7 @@ impl FromRequestParts<AppState> for StepUpVerified {
             auth_user.user_id,
             workspace.workspace_id,
         )
+        .await
     }
 }
 

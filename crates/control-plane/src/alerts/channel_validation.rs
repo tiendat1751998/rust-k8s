@@ -10,26 +10,13 @@ const MAX_CHANNEL_SECRET_LEN: usize = 512;
 const MAX_TELEGRAM_CHAT_ID_LEN: usize = 128;
 const MAX_TELEGRAM_TOKEN_LEN: usize = 256;
 
-pub(crate) fn mask_channel_secret(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() >= 8 {
-        let tail: String = trimmed
-            .chars()
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("****{tail}")
-    } else {
-        "[REDACTED]".to_owned()
-    }
+pub(crate) fn mask_channel_secret(_raw: &str) -> String {
+    "[CONFIGURED]".to_owned()
 }
 
 pub(crate) fn is_masked_secret_placeholder(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed == "[REDACTED]" || trimmed.starts_with("****")
+    trimmed == "[CONFIGURED]" || trimmed == "[REDACTED]" || trimmed.starts_with("****")
 }
 
 /// Redacts inline channel credentials (`secret`, `bot_token`) before exposing alert rules via HTTP DTOs.
@@ -126,7 +113,8 @@ pub fn merge_preserved_channel_secrets(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
-            if submitted_trimmed == "[REDACTED]"
+            if submitted_trimmed == "[CONFIGURED]"
+                || submitted_trimmed == "[REDACTED]"
                 || submitted_trimmed == mask_channel_secret(prev_secret)
             {
                 Some(prev_secret.to_owned())

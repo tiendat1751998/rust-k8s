@@ -153,8 +153,11 @@ fn settings_masking_secret_preservation_and_x25519_key_validation() {
         &RetentionConfig::for_test(),
         &SloConfig::for_test(),
     );
-    assert_eq!(dto.webhook_secret_masked.as_deref(), Some("****9876"));
-    assert_eq!(dto.telegram_bot_token_masked.as_deref(), Some("****XYZ9"));
+    assert_eq!(dto.webhook_secret_masked.as_deref(), Some("[CONFIGURED]"));
+    assert_eq!(
+        dto.telegram_bot_token_masked.as_deref(),
+        Some("[CONFIGURED]")
+    );
     assert!(
         !serde_json::to_string(&dto)
             .unwrap()
@@ -169,7 +172,7 @@ fn settings_masking_secret_preservation_and_x25519_key_validation() {
     // Preserve secrets when masked placeholders submitted unchanged
     let preserve_req: UpdateWorkspaceSettingsRequest = serde_json::from_value(json!({
         "webhook_url": "https://hooks.example.com/alerts",
-        "webhook_secret": "****9876",
+        "webhook_secret": "[CONFIGURED]",
         "telegram_chat_id": "-100999888",
         "telegram_bot_token": "[REDACTED]"
     }))
@@ -184,7 +187,7 @@ fn settings_masking_secret_preservation_and_x25519_key_validation() {
     // Reject masked placeholder if URL/chat changed without re-supplying secret
     let changed_url_masked: UpdateWorkspaceSettingsRequest = serde_json::from_value(json!({
         "webhook_url": "https://hooks.other.example.com/alerts",
-        "webhook_secret": "****9876"
+        "webhook_secret": "[CONFIGURED]"
     }))
     .unwrap();
     assert_eq!(

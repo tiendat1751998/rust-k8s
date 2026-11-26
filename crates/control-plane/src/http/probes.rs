@@ -150,7 +150,7 @@ pub async fn metrics(
     let requests_total = metrics.requests_total();
     let errors_5xx_total = metrics.errors_5xx_total();
     let uptime_secs = metrics.uptime_seconds();
-    let ephemeral_active = state.ephemeral_tokens.active_len();
+    let ephemeral_active = state.ephemeral_tokens.active_len_async().await;
     let tunnel_agents_connected = state.tunnel_hub.connected_count();
     let tunnel_rpc_requests_total = state.tunnel_hub.rpc_requests_total();
     let tunnel_rpc_timeouts_total = state.tunnel_hub.rpc_timeouts_total();
@@ -331,9 +331,12 @@ mod readiness_threshold_tests {
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")?;
+        let cfg = Arc::new(cfg);
         let state = AppState {
             pool,
-            config: Arc::new(cfg),
+            crypto: Arc::new(crate::EnvelopeCipher::from_config(&cfg)?),
+            jwt_keys: Arc::new(crate::JwtKeys::from_config(&cfg)?),
+            config: cfg,
             readiness: rx,
             tunnel_liveness: Arc::new(AtomicBool::new(true)),
             tunnel_hub: Arc::new(TunnelHub::new()),

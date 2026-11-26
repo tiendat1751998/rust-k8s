@@ -4,29 +4,78 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{ErrorCode, IpCidr, UserId, WorkspaceId};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
 
+use crate::AppState;
 use crate::auth::rbac::WorkspaceRole;
 use crate::error::AppError;
 
-/// Optional remote client IP extractor supporting both TCP listeners and `oneshot` tests.
+/// Resolves real client IP honoring `X-Forwarded-For` right-to-left ONLY when `peer_ip` matches `trusted_proxies`.
+pub fn resolve_client_ip(
+    peer_ip: Option<IpAddr>,
+    xff_headers: &[&str],
+    trusted_proxies: &[IpCidr],
+) -> Option<IpAddr> {
+    let peer = peer_ip?;
+    if trusted_proxies.is_empty() || !trusted_proxies.iter().any(|c| c.contains(peer)) {
+        return Some(peer);
+    }
+
+    let mut hops = Vec::new();
+    for hdr in xff_headers {
+        for raw_part in hdr.split(',') {
+            let trimmed = raw_part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            hops.push(trimmed);
+        }
+    }
+    if hops.is_empty() {
+        return Some(peer);
+    }
+
+    let mut leftmost_valid: Option<IpAddr> = None;
+    for raw_hop in hops.into_iter().rev() {
+        let Ok(ip) = raw_hop.parse::<IpAddr>() else {
+            return Some(peer);
+        };
+        leftmost_valid = Some(ip);
+        if !trusted_proxies.iter().any(|c| c.contains(ip)) {
+            return Some(ip);
+        }
+    }
+    leftmost_valid.or(Some(peer))
+}
+
+/// Optional remote client IP extractor supporting trusted proxies (`TRUSTED_PROXY_CIDRS`) and `oneshot` tests.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientIp(pub Option<IpAddr>);
 
-impl<S> FromRequestParts<S> for ClientIp
-where
-    S: Send + Sync,
-{
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
-        Ok(Self(ip))
+        let xff_vals: Vec<&str> = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        Ok(Self(resolve_client_ip(
+            peer_ip,
+            &xff_vals,
+            &state.config.trusted_proxy_cidrs,
+        )))
     }
 }
 

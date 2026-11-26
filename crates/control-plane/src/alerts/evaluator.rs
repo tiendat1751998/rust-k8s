@@ -212,11 +212,20 @@ pub async fn evaluate_workspace_alerts_at(
             .await?;
     tx.commit().await?;
 
-    let ws_settings = ws_settings_opt.map_or_else(|| serde_json::json!({}), |j| j.0);
+    let ws_settings_raw = ws_settings_opt.map_or_else(|| serde_json::json!({}), |j| j.0);
+    let ws_settings =
+        crate::crypto::decrypt_settings_secrets(&state.crypto, workspace_id, &ws_settings_raw)
+            .await?;
     let mut rules = Vec::with_capacity(rule_rows.len());
     for r in rule_rows {
         let scope: sqlx::types::Json<serde_json::Value> = r.try_get("target_scope")?;
         let channels: sqlx::types::Json<serde_json::Value> = r.try_get("notify_channels")?;
+        let decrypted_channels = crate::crypto::decrypt_notify_channels_secrets(
+            &state.crypto,
+            workspace_id,
+            &channels.0,
+        )
+        .await?;
         rules.push(RuleEvalRecord {
             id: RuleId::from_uuid(r.try_get("id")?),
             name: r.try_get("name")?,
@@ -226,7 +235,7 @@ pub async fn evaluate_workspace_alerts_at(
             window_secs: r.try_get("window_secs")?,
             severity: r.try_get::<String, _>("severity")?.parse()?,
             target_scope: scope.0,
-            notify_channels: channels.0,
+            notify_channels: decrypted_channels,
         });
     }
 

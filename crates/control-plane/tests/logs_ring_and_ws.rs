@@ -351,9 +351,15 @@ async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_bat
     assert_eq!(err_sum, 1);
 
     let uid = UserId::new_v4();
-    let exec_t = issue_ws_ticket(&state, uid, false, ws_a, None, WsScope::Exec, false).unwrap();
-    let ws_b_t = issue_ws_ticket(&state, uid, false, ws_b, None, WsScope::Logs, false).unwrap();
-    let logs_t = issue_ws_ticket(&state, uid, false, ws_a, None, WsScope::Logs, false).unwrap();
+    let exec_t = issue_ws_ticket(&state, uid, false, ws_a, None, WsScope::Exec, false)
+        .await
+        .unwrap();
+    let ws_b_t = issue_ws_ticket(&state, uid, false, ws_b, None, WsScope::Logs, false)
+        .await
+        .unwrap();
+    let logs_t = issue_ws_ticket(&state, uid, false, ws_a, None, WsScope::Logs, false)
+        .await
+        .unwrap();
 
     assert_ws_rejected(
         format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}"),

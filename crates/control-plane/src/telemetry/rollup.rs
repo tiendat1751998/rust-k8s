@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::RetentionConfig;
-use crate::db::{begin_workspace_tx, ensure_upcoming_partitions, prune_expired_partitions};
+use crate::db::{
+    begin_workspace_tx, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
+    prune_expired_partitions,
+};
 
 const ROLLUP_INITIAL_LOOKBACK_MINUTES: i64 = 120;
 const ROLLUP_STEADY_LOOKBACK_MINUTES: i64 = 5;
@@ -136,6 +139,22 @@ async fn maintain_partitions_isolated(
     }
 }
 
+async fn maintain_auth_ephemeral_isolated(app_pool: &PgPool, rate_limit_window: Duration) {
+    match prune_expired_ephemeral_and_rate_limits(app_pool, rate_limit_window).await {
+        Ok((tokens, limits)) if tokens > 0 || limits > 0 => {
+            tracing::info!(
+                deleted_ephemeral_tokens = tokens,
+                deleted_rate_limit_buckets = limits,
+                "pruned expired UNLOGGED auth state"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed pruning expired UNLOGGED auth tables");
+        }
+    }
+}
+
 /// Runs partition maintenance (when enabled, strictly BEFORE and isolated from rollup) plus workspace rollups.
 #[tracing::instrument(skip(app_pool, migrator_pool, retention), fields(now = %now, lookback_minutes, run_partition_maintenance))]
 pub async fn rollup_cycle_once(
@@ -203,6 +222,28 @@ pub fn spawn_rollup_worker(
     retention: RetentionConfig,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_rollup_worker_with_auth_gc(
+        app_pool,
+        migrator_pool,
+        interval_duration,
+        partition_maintenance_interval,
+        retention,
+        Duration::from_secs(60),
+        shutdown,
+    )
+}
+
+/// Spawns rollup, partition retention, and `UNLOGGED` auth table GC bound to `CancellationToken`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_rollup_worker_with_auth_gc(
+    app_pool: PgPool,
+    migrator_pool: Option<PgPool>,
+    interval_duration: Duration,
+    partition_maintenance_interval: Duration,
+    retention: RetentionConfig,
+    auth_rate_limit_window: Duration,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval_duration);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -218,24 +259,36 @@ pub fn spawn_rollup_worker(
                 }
                 _ = tick.tick() => {
                     let cycle_started = tokio::time::Instant::now();
-                    let run_maint = migrator_pool.is_some()
-                        && should_run_partition_maintenance(
-                            last_partition_maint,
-                            cycle_started,
-                            partition_maintenance_interval,
-                        );
-                    if run_maint {
+                    let maint_due = should_run_partition_maintenance(
+                        last_partition_maint,
+                        cycle_started,
+                        partition_maintenance_interval,
+                    );
+                    if maint_due {
                         last_partition_maint = Some(cycle_started);
                     }
+                    let run_part_maint = maint_due && migrator_pool.is_some();
                     let lookback = lookback_minutes_for_cycle(first_cycle);
-                    let fut = rollup_cycle_once(
-                        &app_pool,
-                        migrator_pool.as_ref(),
-                        Utc::now(),
-                        lookback,
-                        run_maint,
-                        &retention,
-                    );
+                    let app_pool_cycle = app_pool.clone();
+                    let mig_pool_cycle = migrator_pool.clone();
+                    let fut = async move {
+                        if maint_due {
+                            maintain_auth_ephemeral_isolated(
+                                &app_pool_cycle,
+                                auth_rate_limit_window,
+                            )
+                            .await;
+                        }
+                        rollup_cycle_once(
+                            &app_pool_cycle,
+                            mig_pool_cycle.as_ref(),
+                            Utc::now(),
+                            lookback,
+                            run_part_maint,
+                            &retention,
+                        )
+                        .await
+                    };
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => {

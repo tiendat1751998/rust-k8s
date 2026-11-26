@@ -30,7 +30,7 @@ pub use queries::{
 };
 pub use rollup::{
     rollup_and_maintain_once, rollup_cycle_once, rollup_workspace_window, spawn_rollup_worker,
-    truncate_to_minute,
+    spawn_rollup_worker_with_auth_gc, truncate_to_minute,
 };
 
 /// Timeout-protected Group 5 REST routes for `/api/v1/metrics/*`.
@@ -53,12 +53,13 @@ pub fn spawn_workers(state: &AppState, migrator_pool: Option<PgPool>) -> Vec<Joi
     ) {
         handles.push(ingest_handle);
     }
-    handles.push(spawn_rollup_worker(
+    handles.push(spawn_rollup_worker_with_auth_gc(
         state.pool.clone(),
         migrator_pool,
         state.config.timings.metrics_rollup_interval,
         state.config.timings.partition_maintenance_interval,
         state.config.retention,
+        state.config.auth_rate_limit.window,
         state.shutdown.child_token(),
     ));
     handles

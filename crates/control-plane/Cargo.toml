@@ -19,15 +19,19 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bytes = "1"
 chrono = { workspace = true }
+ed25519-dalek = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+hkdf = { workspace = true }
 hmac = { workspace = true }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+p256 = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
+rsa = { workspace = true }
 rust-embed = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -97,6 +101,10 @@ name = "automation_settings_audit"
 required-features = ["test-support"]
 
 [[test]]
+name = "aws_clients"
+required-features = ["test-support"]
+
+[[test]]
 name = "backups_pg_flows"
 required-features = ["test-support"]
 
@@ -158,4 +166,28 @@ required-features = ["test-support"]
 
 [[test]]
 name = "tunnel_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_auth_and_oidc"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_crypto_and_proxy"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_jsonb_secrets"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_lockout_and_gc"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_oidc_hardening"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_oidc_sso"
 required-features = ["test-support"]

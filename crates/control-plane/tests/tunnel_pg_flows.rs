@@ -155,13 +155,14 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             tx_b.commit().await.map_err(|e| format!("commit b: {e}"))?;
 
             let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let state = AppState::new(
+            let state = AppState::try_new(
                 app_pool.clone(),
                 test_config(),
                 readiness,
                 Arc::new(AtomicBool::new(true)),
                 CancellationToken::new(),
-            );
+            )
+            .unwrap();
             let app = build_router(state.clone());
             let (ws_a_s, ws_b_s) = (ws_a.to_string(), ws_b.to_string());
 

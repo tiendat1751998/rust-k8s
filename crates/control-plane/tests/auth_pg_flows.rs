@@ -208,13 +208,14 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         }
 
         let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-        let state = AppState::new(
+        let state = AppState::try_new(
             app_pool.clone(),
             test_config(),
             readiness,
             Arc::new(AtomicBool::new(true)),
             CancellationToken::new(),
-        );
+        )
+        .unwrap();
         let app = build_router(state.clone());
         let (ws_a_s, ws_b_s) = (ws_a.to_string(), ws_b.to_string());
 
@@ -288,7 +289,19 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         );
 
         // User without any workspace memberships fails 403 FORBIDDEN on /api/v1/auth/me
-        let orphan_jwt = sign_access_token(state.config.jwt_secret(), user_orphan, false, None).unwrap();
+        let orphan_sid = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO auth_sessions (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
+             VALUES ($1, $2, $3, 'refresh', $4, now() + interval '1 hour')",
+        )
+        .bind(orphan_sid)
+        .bind(user_orphan.as_uuid())
+        .bind(ws_b.as_uuid())
+        .bind(format!("orphan-sess-{orphan_sid}"))
+        .execute(&migrator_pool)
+        .await
+        .map_err(|e| format!("insert orphan session: {e}"))?;
+        let orphan_jwt = sign_access_token(&state.jwt_keys, user_orphan, false, Some(orphan_sid)).unwrap();
         let orphan_auth = format!("Bearer {orphan_jwt}");
         let (st_orphan, _, body_orphan) = req_json(
             &app,

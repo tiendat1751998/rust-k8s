@@ -206,9 +206,12 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> AppState {
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let (event_tx, _rx) = broadcast::channel(32);
     let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
+    let cfg = test_config();
     AppState {
         pool,
-        config: test_config(),
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub,

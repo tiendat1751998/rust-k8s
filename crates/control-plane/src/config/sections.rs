@@ -1,76 +1,16 @@
 //! Strongly-typed `AppConfig` subsections (`db_pool`, `security`, `bootstrap`, `retention`, `slo`, `timings`).
 
 use core::fmt;
-use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{bail, ensure};
 use axum::http::HeaderValue;
+pub use common::IpCidr;
 use secrecy::SecretString;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const MASTER_KEY_BYTES: usize = 32;
 const MASTER_KEY_HEX_LEN: usize = MASTER_KEY_BYTES * 2;
-
-/// Parsed IPv4/IPv6 CIDR block used for `ALLOW_PRIVATE_WEBHOOK_CIDRS` SSRF exceptions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IpCidr {
-    pub addr: IpAddr,
-    pub prefix_len: u8,
-}
-
-impl IpCidr {
-    /// Parses `"10.0.0.0/8"` or bare `"10.1.2.3"` (normalized to `/32` or `/128`).
-    pub fn parse(raw: &str) -> anyhow::Result<Self> {
-        let trimmed = raw.trim();
-        let (addr_part, prefix_part) = match trimmed.split_once('/') {
-            Some((a, p)) => (a.trim(), Some(p.trim())),
-            None => (trimmed, None),
-        };
-        let addr: IpAddr = addr_part
-            .parse()
-            .with_context(|| format!("invalid IP address in CIDR '{trimmed}'"))?;
-        let max_prefix: u8 = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix_len = match prefix_part {
-            Some(p) => p
-                .parse::<u8>()
-                .with_context(|| format!("invalid prefix length in CIDR '{trimmed}'"))?,
-            None => max_prefix,
-        };
-        ensure!(
-            prefix_len <= max_prefix,
-            "CIDR prefix length {prefix_len} exceeds max {max_prefix} in '{trimmed}'"
-        );
-        Ok(Self { addr, prefix_len })
-    }
-
-    /// Returns true if `ip` (including IPv4-mapped IPv6 addresses) falls within this CIDR.
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        let normalized = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        match (self.addr, normalized) {
-            (IpAddr::V4(net), IpAddr::V4(cand)) => {
-                let mask = if self.prefix_len == 0 {
-                    0_u32
-                } else {
-                    !0_u32 << (32 - u32::from(self.prefix_len))
-                };
-                (u32::from(net) & mask) == (u32::from(cand) & mask)
-            }
-            (IpAddr::V6(net), IpAddr::V6(cand)) => {
-                let mask = if self.prefix_len == 0 {
-                    0_u128
-                } else {
-                    !0_u128 << (128 - u32::from(self.prefix_len))
-                };
-                (u128::from(net) & mask) == (u128::from(cand) & mask)
-            }
-            _ => false,
-        }
-    }
-}
 
 /// 32-byte AES-256-GCM master key zeroized on drop and redacted in `Debug`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -90,6 +30,10 @@ impl MasterEncryptionKey {
             bail!("MASTER_ENCRYPTION_KEY must contain valid hexadecimal characters");
         }
         Ok(Self(bytes))
+    }
+
+    pub const fn from_bytes(bytes: [u8; MASTER_KEY_BYTES]) -> Self {
+        Self(bytes)
     }
 
     pub const fn as_bytes(&self) -> &[u8; MASTER_KEY_BYTES] {

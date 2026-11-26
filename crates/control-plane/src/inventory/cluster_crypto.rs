@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::crypto::{EnvelopeCipher, SealedEnvelope};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
@@ -219,6 +220,39 @@ pub fn decrypt_kubeconfig(
     Ok(Zeroizing::new(plaintext))
 }
 
+/// Encrypts `kubeconfig` via `v2` [`EnvelopeCipher`] bound to `ws:<workspace_id>:cluster:<cluster_id>:kubeconfig`.
+#[tracing::instrument(skip(cipher, plaintext), fields(workspace_id = %workspace_id, cluster_id = %cluster_id))]
+pub async fn encrypt_kubeconfig_with_cipher(
+    cipher: &EnvelopeCipher,
+    workspace_id: WorkspaceId,
+    cluster_id: ClusterId,
+    plaintext: &[u8],
+) -> Result<SealedEnvelope, AppError> {
+    if plaintext.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "kubeconfig credentials must not be empty",
+        ));
+    }
+    let purpose = format!("cluster:{cluster_id}:kubeconfig");
+    cipher.encrypt(workspace_id, &purpose, plaintext).await
+}
+
+/// Decrypts `clusters.kubeconfig_enc` (`v2` envelope with transparent `v1` legacy fallback).
+#[tracing::instrument(skip(cipher, encrypted), fields(workspace_id = %workspace_id, cluster_id = %cluster_id))]
+pub async fn decrypt_kubeconfig_with_cipher(
+    cipher: &EnvelopeCipher,
+    workspace_id: WorkspaceId,
+    cluster_id: ClusterId,
+    encrypted: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let purpose = format!("cluster:{cluster_id}:kubeconfig");
+    let v1_aad = build_aad(workspace_id, cluster_id);
+    cipher
+        .decrypt_with_v1_fallback(workspace_id, &purpose, encrypted, &v1_aad)
+        .await
+}
+
 pub fn sanitize_cluster_error(raw: &str) -> String {
     let scrubbed = InStreamRedactor::redact_str(raw);
     let trimmed = scrubbed.trim();
@@ -230,7 +264,7 @@ pub fn sanitize_cluster_error(raw: &str) -> String {
 }
 
 pub(crate) async fn probe_cluster_outside_tx(
-    master_key: &[u8; 32],
+    cipher: &EnvelopeCipher,
     workspace_id: WorkspaceId,
     cluster_id: ClusterId,
     kind: ClusterKind,
@@ -242,12 +276,9 @@ pub(crate) async fn probe_cluster_outside_tx(
         return Ok("docker_swarm".to_owned());
     }
     let dec: Option<Zeroizing<Vec<u8>>> = match kubeconfig_enc {
-        Some(enc) => Some(decrypt_kubeconfig(
-            master_key,
-            workspace_id,
-            cluster_id,
-            enc,
-        )?),
+        Some(enc) => {
+            Some(decrypt_kubeconfig_with_cipher(cipher, workspace_id, cluster_id, enc).await?)
+        }
         None => None,
     };
     let client =
@@ -268,7 +299,7 @@ pub const fn status_for_probe_error(code: ErrorCode) -> ClusterStatus {
 /// Probes all Kubernetes clusters outside open DB transactions; preserves `nodes.cluster_id` on timeout.
 pub async fn probe_kubernetes_clusters_once(
     pool: &PgPool,
-    master_key: &[u8; 32],
+    cipher: &EnvelopeCipher,
     override_policy: Option<K8sEndpointPolicy>,
 ) -> Result<u64, AppError> {
     let policy = override_policy.unwrap_or(K8sEndpointPolicy::StrictProduction);
@@ -295,7 +326,7 @@ pub async fn probe_kubernetes_clusters_once(
             let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
 
             let res = probe_cluster_outside_tx(
-                master_key,
+                cipher,
                 ws,
                 cid,
                 ClusterKind::Kubernetes,
@@ -342,7 +373,7 @@ pub async fn probe_kubernetes_clusters_once(
 /// Spawns the configured background Kubernetes cluster probe worker listening to `CancellationToken`.
 pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
     let pool = state.pool.clone();
-    let master_key = *state.config.master_encryption_key();
+    let cipher = state.crypto.clone();
     let probe_interval = state.config.timings.readiness_probe_interval;
     let shutdown = state.shutdown.child_token();
 
@@ -360,7 +391,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break,
-                        res = probe_kubernetes_clusters_once(&pool, &master_key, None) => {
+                        res = probe_kubernetes_clusters_once(&pool, &cipher, None) => {
                             if let Err(err) = res {
                                 tracing::warn!(error = ?err, "cluster background probe cycle failed");
                             }

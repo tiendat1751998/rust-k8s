@@ -24,7 +24,8 @@ use crate::workloads::k8s_client::{
 
 pub use crate::inventory::cluster_crypto::{
     ClusterKind, ClusterStatus, ClusterSummary, CreateClusterRequest, ListClustersQuery,
-    decrypt_kubeconfig, encrypt_kubeconfig, probe_kubernetes_clusters_once, sanitize_cluster_error,
+    decrypt_kubeconfig, decrypt_kubeconfig_with_cipher, encrypt_kubeconfig,
+    encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once, sanitize_cluster_error,
     spawn_cluster_probe_worker, status_for_probe_error,
 };
 
@@ -215,20 +216,20 @@ pub async fn create_cluster(
     };
 
     let cluster_id = ClusterId::new_v4();
-    let enc_blob = match raw_creds {
-        Some(bytes) => Some(encrypt_kubeconfig(
-            state.config.master_encryption_key(),
-            ws.workspace_id,
-            cluster_id,
-            &bytes,
-        )?),
-        None => None,
+    let (enc_blob, enc_key_ver) = match raw_creds {
+        Some(bytes) => {
+            let sealed =
+                encrypt_kubeconfig_with_cipher(&state.crypto, ws.workspace_id, cluster_id, &bytes)
+                    .await?;
+            (Some(sealed.ciphertext), sealed.key_version)
+        }
+        None => (None, state.crypto.active_key_version()),
     };
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
-        "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'unknown') \
+        "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'unknown') \
          RETURNING id, name, kind, api_endpoint, (kubeconfig_enc IS NOT NULL) AS has_credentials, \
                    status, checked_at, last_error, created_at, updated_at",
     )
@@ -238,6 +239,7 @@ pub async fn create_cluster(
     .bind(payload.kind.as_str())
     .bind(&normalized_ep)
     .bind(enc_blob.as_deref())
+    .bind(enc_key_ver)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -309,7 +311,7 @@ pub async fn test_cluster(
         }
     } else {
         probe_cluster_outside_tx(
-            state.config.master_encryption_key(),
+            &state.crypto,
             ws.workspace_id,
             cluster_id,
             kind,
@@ -372,7 +374,8 @@ pub async fn delete_cluster(
         &headers,
         auth.user_id,
         ws.workspace_id,
-    )?;
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let deleted_name: Option<String> = sqlx::query_scalar(

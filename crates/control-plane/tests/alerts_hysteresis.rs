@@ -52,13 +52,14 @@ fn lazy_authed_alerts_router(role: WorkspaceRole) -> Router {
         .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
         .unwrap();
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let state = AppState::new(
+    let state = AppState::try_new(
         pool,
         test_config(),
         readiness,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),
-    );
+    )
+    .unwrap();
     let rest = control_plane::alerts::router()
         .layer(Extension(WorkspaceContext {
             workspace_id: WorkspaceId::new_v4(),
@@ -271,8 +272,8 @@ async fn inline_channel_secrets_mask_preserve_on_update_and_validate_telegram_fi
 
     // Redaction must hide inline secret and bot_token while keeping non-secret metadata
     let redacted = redact_notify_channels(&stored);
-    assert_eq!(redacted[0]["secret"], "****9876");
-    assert_eq!(redacted[1]["bot_token"], "****1234");
+    assert_eq!(redacted[0]["secret"], "[CONFIGURED]");
+    assert_eq!(redacted[1]["bot_token"], "[CONFIGURED]");
     assert!(
         !redacted
             .to_string()
@@ -346,7 +347,7 @@ async fn inline_channel_secrets_mask_preserve_on_update_and_validate_telegram_fi
         {
             "kind": "webhook",
             "url": "https://hooks.example.com/services/T1/B1/secret_path",
-            "secret": "****9876"
+            "secret": "[CONFIGURED]"
         },
         {
             "kind": "telegram",
@@ -414,13 +415,14 @@ async fn tenant_endpoints_reject_missing_and_blank_workspace_header_with_400() {
         .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
         .unwrap();
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let state = AppState::new(
+    let state = AppState::try_new(
         pool,
         test_config(),
         readiness,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),
-    );
+    )
+    .unwrap();
     let rest = control_plane::alerts::router().layer(Extension(AuthUser {
         user_id: UserId::new_v4(),
         is_superadmin: false,

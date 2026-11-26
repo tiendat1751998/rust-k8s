@@ -402,7 +402,9 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     .unwrap();
 
     // WS Pod Exec: ws-ticket single-use + stdin/stdout relay + close
-    let ticket = issue_ws_ticket(&state, uid, false, ws, None, WsScope::Exec, false).unwrap();
+    let ticket = issue_ws_ticket(&state, uid, false, ws, None, WsScope::Exec, false)
+        .await
+        .unwrap();
     let (mut ws_cli, _) = connect_async(format!(
         "ws://{srv_addr}/api/v1/workloads/k8s/default:web-pod-1/exec?ticket={ticket}&workspace_id={ws}"
     ))

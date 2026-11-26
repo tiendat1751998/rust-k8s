@@ -6,32 +6,29 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration as ChronoDuration, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use chrono::{DateTime, Utc};
+use common::{ErrorCode, UserId};
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Row, Transaction};
-use uuid::Uuid;
+use serde::Deserialize;
+use sqlx::Row;
 
 use crate::AppState;
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{
-    sign_access_token_with_config, sign_mfa_challenge_token_with_issuer,
+    sign_mfa_challenge_token_with_issuer, sign_mfa_enroll_token_with_issuer,
     verify_mfa_challenge_token_with_issuer,
 };
+use crate::auth::lockout::{
+    record_failed_auth_audit, reserve_login_attempt, reset_failed_login_attempts,
+};
 use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password_or_dummy};
-use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
-use crate::auth::rbac::{
-    AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceRole, generate_opaque_token,
-    parse_optional_workspace_header, sha256_hex,
-};
-use crate::auth::refresh::{
-    REMEMBER_SESSION_LABEL, build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
-};
+use crate::auth::profile::{ClientIp, resolve_user_workspace};
+use crate::auth::rbac::parse_optional_workspace_header;
+use crate::auth::session_handlers::create_refresh_session;
 use crate::auth::totp::{
-    HashedRecoveryCode, consume_recovery_code, consume_totp_step_atomic, decrypt_totp_secret,
+    HashedRecoveryCode, consume_recovery_code, consume_totp_step_atomic, decrypt_totp_with_cipher,
     verify_totp_code_with_step,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -74,70 +71,6 @@ impl fmt::Debug for LoginMfaRequest {
     }
 }
 
-#[derive(Serialize)]
-struct LoginSuccessPayload {
-    mfa_required: bool,
-    access_token: String,
-    user: AuthUserProfile,
-}
-
-async fn create_refresh_session(
-    state: &AppState,
-    req_id: &RequestId,
-    user_id: UserId,
-    is_superadmin: bool,
-    workspace_id: WorkspaceId,
-    active_role: WorkspaceRole,
-    remember_session: bool,
-) -> Result<Response, AppError> {
-    let ttl_secs = if remember_session {
-        state.config.jwt_and_totp.refresh_remember_ttl_secs
-    } else {
-        state.config.jwt_and_totp.refresh_ttl_secs
-    };
-    let raw_refresh = generate_opaque_token("k8sr_");
-    let token_hash = sha256_hex(&raw_refresh);
-    let session_id = Uuid::new_v4();
-    let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
-    let label = remember_session.then_some(REMEMBER_SESSION_LABEL);
-
-    sqlx::query(
-        "INSERT INTO auth_sessions \
-         (id, user_id, workspace_id, token_kind, token_hash, label, expires_at) \
-         VALUES ($1, $2, $3, 'refresh', $4, $5, $6)",
-    )
-    .bind(session_id)
-    .bind(user_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .bind(&token_hash)
-    .bind(label)
-    .bind(expires_at)
-    .execute(&state.pool)
-    .await?;
-
-    let access_token = sign_access_token_with_config(
-        state.config.jwt_secret(),
-        &state.config.jwt_and_totp,
-        user_id,
-        is_superadmin,
-        Some(session_id),
-    )?;
-    let profile = load_user_profile(&state.pool, user_id, workspace_id, active_role).await?;
-    let cookie = build_refresh_cookie(&raw_refresh, ttl_secs, state.config.security.cookie_secure)?;
-
-    let mut resp = ok_json(
-        req_id,
-        LoginSuccessPayload {
-            mfa_required: false,
-            access_token,
-            user: profile,
-        },
-    )
-    .into_response();
-    resp.headers_mut().insert(header::SET_COOKIE, cookie);
-    Ok(resp)
-}
-
 /// `POST /api/v1/auth/login` — Rate-limited Argon2id login with constant-path dummy hash & MFA challenge.
 #[tracing::instrument(skip(state, runtime, headers, payload))]
 pub async fn login(
@@ -149,7 +82,7 @@ pub async fn login(
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    runtime.rate_limiter.check_login_ip(ip_key)?;
+    runtime.rate_limiter.check_login_ip(ip_key).await?;
 
     let email_trimmed = payload.email.trim();
     let pw = payload.password.expose_secret();
@@ -166,49 +99,156 @@ pub async fn login(
         ));
     }
     let normalized_email = email_trimmed.to_ascii_lowercase();
-    runtime.rate_limiter.check_login_email(&normalized_email)?;
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
 
     let row = sqlx::query(
-        "SELECT id, password_hash, totp_enabled, is_superadmin, is_active \
+        "SELECT id, is_superadmin, is_active, failed_login_count, locked_until \
          FROM users WHERE lower(email) = $1",
     )
     .bind(&normalized_email)
     .fetch_optional(&state.pool)
     .await?;
 
-    let candidate_hash: Option<String> = row.as_ref().and_then(|r| {
-        let active: bool = r.try_get("is_active").ok()?;
-        active.then(|| r.try_get::<String, _>("password_hash").ok())?
-    });
-
-    let verified =
-        verify_password_or_dummy(payload.password.expose_secret(), candidate_hash.as_deref())
-            .await?;
-
     let Some(user_row) = row else {
+        runtime
+            .rate_limiter
+            .check_login_email(&normalized_email)
+            .await?;
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid email or password",
         ));
     };
+
+    let user_id = UserId::from_uuid(user_row.try_get("id")?);
+    let is_superadmin: bool = user_row.try_get("is_superadmin")?;
     let is_active: bool = user_row.try_get("is_active")?;
-    if !verified || !is_active {
+    let failed_login_count: i32 = user_row.try_get("failed_login_count")?;
+    let locked_until: Option<DateTime<Utc>> = user_row.try_get("locked_until")?;
+
+    runtime.rate_limiter.check_login_email_user(user_id).await?;
+
+    let now = Utc::now();
+    if locked_until.is_some_and(|until| until > now) {
+        let retry_secs = locked_until
+            .map(|until| (until - now).num_seconds().clamp(1, 900) as u64)
+            .unwrap_or(900);
+        record_failed_auth_audit(
+            &state.pool,
+            user_id,
+            is_superadmin,
+            explicit_ws,
+            req_id.as_uuid(),
+            ip_addr,
+            "auth.login.failed",
+            serde_json::json!({
+                "reason": "account_locked",
+                "failed_count": failed_login_count,
+            }),
+        )
+        .await?;
+        return Err(AppError::rate_limited(retry_secs));
+    }
+
+    if !is_active {
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
+        record_failed_auth_audit(
+            &state.pool,
+            user_id,
+            is_superadmin,
+            explicit_ws,
+            req_id.as_uuid(),
+            ip_addr,
+            "auth.login.failed",
+            serde_json::json!({ "reason": "account_inactive" }),
+        )
+        .await?;
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid email or password",
         ));
     }
 
-    let user_id = UserId::from_uuid(user_row.try_get("id")?);
-    let is_superadmin: bool = user_row.try_get("is_superadmin")?;
-    let totp_enabled: bool = user_row.try_get("totp_enabled")?;
-    let explicit_ws = parse_optional_workspace_header(&headers)?;
+    let Some(slot) = reserve_login_attempt(&state.pool, user_id).await? else {
+        let cur = sqlx::query(
+            "SELECT is_active, is_superadmin, failed_login_count, locked_until \
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(cur_row) = cur {
+            let cur_active: bool = cur_row.try_get("is_active")?;
+            let cur_superadmin: bool = cur_row.try_get("is_superadmin")?;
+            let cur_count: i32 = cur_row.try_get("failed_login_count")?;
+            let cur_locked: Option<DateTime<Utc>> = cur_row.try_get("locked_until")?;
+            if !cur_active {
+                let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "invalid email or password",
+                ));
+            }
+            let retry_secs = cur_locked
+                .map(|until| (until - Utc::now()).num_seconds().clamp(1, 900) as u64)
+                .unwrap_or(900);
+            record_failed_auth_audit(
+                &state.pool,
+                user_id,
+                cur_superadmin,
+                explicit_ws,
+                req_id.as_uuid(),
+                ip_addr,
+                "auth.login.failed",
+                serde_json::json!({
+                    "reason": "account_locked",
+                    "failed_count": cur_count,
+                }),
+            )
+            .await?;
+            return Err(AppError::rate_limited(retry_secs));
+        }
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid email or password",
+        ));
+    };
+
+    let is_superadmin = slot.is_superadmin;
+    let totp_enabled = slot.totp_enabled;
+    let verified = verify_password_or_dummy(pw, Some(&slot.password_hash)).await?;
+
+    if !verified {
+        record_failed_auth_audit(
+            &state.pool,
+            user_id,
+            is_superadmin,
+            explicit_ws,
+            req_id.as_uuid(),
+            ip_addr,
+            "auth.login.failed",
+            serde_json::json!({
+                "reason": "invalid_password",
+                "failed_count": slot.failed_login_count,
+                "locked": slot.locked_until.is_some_and(|u| u > Utc::now()),
+            }),
+        )
+        .await?;
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid email or password",
+        ));
+    }
+
+    reset_failed_login_attempts(&state.pool, user_id).await?;
     let (workspace_id, role) =
         resolve_user_workspace(&state.pool, user_id, is_superadmin, explicit_ws).await?;
 
     if totp_enabled {
         let challenge = sign_mfa_challenge_token_with_issuer(
-            state.config.jwt_secret(),
+            &state.jwt_keys,
             &state.config.jwt_and_totp.jwt_issuer,
             user_id,
             payload.remember_session,
@@ -217,6 +257,28 @@ pub async fn login(
             AppError::new(ErrorCode::MfaRequired, "TOTP verification required")
                 .with_details(serde_json::json!({ "mfa_challenge_token": challenge })),
         );
+    }
+
+    let require_mfa: bool = sqlx::query_scalar(
+        "SELECT COALESCE((settings->>'require_mfa')::boolean, false) FROM workspaces WHERE id = $1",
+    )
+    .bind(workspace_id.as_uuid())
+    .fetch_one(&state.pool)
+    .await?;
+    if require_mfa {
+        let mfa_token = sign_mfa_enroll_token_with_issuer(
+            &state.jwt_keys,
+            &state.config.jwt_and_totp.jwt_issuer,
+            user_id,
+        )?;
+        return Ok(ok_json(
+            &req_id,
+            serde_json::json!({
+                "mfa_enrollment_required": true,
+                "mfa_token": mfa_token,
+            }),
+        )
+        .into_response());
     }
 
     create_refresh_session(
@@ -243,11 +305,11 @@ pub async fn login_mfa(
 ) -> Result<Response, AppError> {
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let claims = verify_mfa_challenge_token_with_issuer(
-        state.config.jwt_secret(),
+        &state.jwt_keys,
         &state.config.jwt_and_totp.jwt_issuer,
         payload.mfa_challenge_token.expose_secret(),
     )?;
-    runtime.rate_limiter.check_mfa(ip_key, claims.sub)?;
+    runtime.rate_limiter.check_mfa(ip_key, claims.sub).await?;
 
     let superadmin_flag: Option<bool> =
         sqlx::query_scalar("SELECT is_superadmin FROM users WHERE id = $1")
@@ -260,14 +322,13 @@ pub async fn login_mfa(
     let (workspace_id, role) =
         resolve_user_workspace(&state.pool, claims.sub, is_superadmin_pre, explicit_ws).await?;
 
-    let mut tx: Transaction<'_, Postgres> = begin_workspace_tx(&state.pool, workspace_id).await?;
     let user_row = sqlx::query(
         "SELECT totp_secret_enc, totp_enabled, totp_last_step, recovery_codes_hash, \
                 is_superadmin, is_active \
-         FROM users WHERE id = $1 FOR UPDATE",
+         FROM users WHERE id = $1",
     )
     .bind(claims.sub.as_uuid())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
 
@@ -280,7 +341,6 @@ pub async fn login_mfa(
         user_row.try_get("recovery_codes_hash")?;
 
     if !is_active || !totp_enabled {
-        tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "multi-factor authentication is not active",
@@ -292,26 +352,70 @@ pub async fn login_mfa(
         let encrypted = secret_enc.ok_or_else(|| {
             AppError::new(ErrorCode::InternalError, "TOTP secret missing for user")
         })?;
-        let secret =
-            decrypt_totp_secret(state.config.master_encryption_key(), claims.sub, &encrypted)?;
-        let matched_step =
-            verify_totp_code_with_step(&secret, raw_code, Utc::now().timestamp(), last_step)?;
+        let secret = decrypt_totp_with_cipher(&state.crypto, claims.sub, &encrypted).await?;
+        let matched_step = match verify_totp_code_with_step(
+            &secret,
+            raw_code,
+            Utc::now().timestamp(),
+            last_step,
+        ) {
+            Ok(step) => step,
+            Err(err) => {
+                record_failed_auth_audit(
+                    &state.pool,
+                    claims.sub,
+                    is_superadmin,
+                    Some(workspace_id),
+                    req_id.as_uuid(),
+                    ip_addr,
+                    "auth.mfa.failed",
+                    serde_json::json!({ "kind": "login_mfa", "method": "totp" }),
+                )
+                .await?;
+                return Err(err);
+            }
+        };
+
+        let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
         if !consume_totp_step_atomic(&mut *tx, claims.sub, matched_step).await? {
             tx.rollback().await?;
+            record_failed_auth_audit(
+                &state.pool,
+                claims.sub,
+                is_superadmin,
+                Some(workspace_id),
+                req_id.as_uuid(),
+                ip_addr,
+                "auth.mfa.failed",
+                serde_json::json!({ "kind": "login_mfa", "reason": "totp_replay" }),
+            )
+            .await?;
             return Err(AppError::new(
                 ErrorCode::Unauthorized,
                 "TOTP code already used in this time window",
             ));
         }
+        tx.commit().await?;
     } else {
         let mut codes = recovery_json.0;
         if !consume_recovery_code(&mut codes, raw_code)? {
-            tx.rollback().await?;
+            record_failed_auth_audit(
+                &state.pool,
+                claims.sub,
+                is_superadmin,
+                Some(workspace_id),
+                req_id.as_uuid(),
+                ip_addr,
+                "auth.mfa.failed",
+                serde_json::json!({ "kind": "login_mfa", "method": "recovery_code" }),
+            )
+            .await?;
             return Err(AppError::new(
                 ErrorCode::Unauthorized,
                 "invalid authenticator or recovery code",
             ));
         }
+        let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
         sqlx::query("UPDATE users SET recovery_codes_hash = $1, updated_at = now() WHERE id = $2")
             .bind(sqlx::types::Json(&codes))
             .bind(claims.sub.as_uuid())
@@ -333,8 +437,8 @@ pub async fn login_mfa(
             },
         )
         .await?;
+        tx.commit().await?;
     }
-    tx.commit().await?;
 
     create_refresh_session(
         &state,
@@ -346,76 +450,4 @@ pub async fn login_mfa(
         claims.remember.unwrap_or(false),
     )
     .await
-}
-
-/// `POST /api/v1/auth/logout` — Revokes active session/cookie and clears `HttpOnly` refresh cookie.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id))]
-pub async fn logout(
-    State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
-    if let Some(sid) = auth.session_id {
-        sqlx::query(
-            "UPDATE auth_sessions SET revoked_at = now() \
-             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(sid)
-        .bind(auth.user_id.as_uuid())
-        .execute(&state.pool)
-        .await?;
-    }
-
-    if let Some(cookie_tok) = extract_refresh_cookie(&headers) {
-        let hash = sha256_hex(&cookie_tok);
-        sqlx::query(
-            "UPDATE auth_sessions SET revoked_at = now() \
-             WHERE token_hash = $1 AND user_id = $2 AND revoked_at IS NULL",
-        )
-        .bind(hash)
-        .bind(auth.user_id.as_uuid())
-        .execute(&state.pool)
-        .await?;
-    }
-
-    let mut resp = ok_json(&req_id, serde_json::json!({ "logged_out": true })).into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        clear_refresh_cookie(state.config.security.cookie_secure),
-    );
-    Ok(resp)
-}
-
-/// `GET /api/v1/auth/me` — Returns current profile, active `workspace_id`, `role`, and workspaces.
-#[tracing::instrument(skip(state, headers, scoped_ws), fields(user_id = %auth.user_id))]
-pub async fn me(
-    State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    headers: HeaderMap,
-    OptionalApiKeyWorkspaceScope(scoped_ws): OptionalApiKeyWorkspaceScope,
-) -> Result<impl IntoResponse, AppError> {
-    let explicit_ws = parse_optional_workspace_header(&headers)?;
-    let target_ws = match scoped_ws {
-        Some(key_ws) => {
-            if let Some(req_ws) = explicit_ws
-                && req_ws != key_ws
-            {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    "API key is not authorized for this workspace",
-                ));
-            }
-            Some(key_ws)
-        }
-        None => explicit_ws,
-    };
-    let (workspace_id, role) =
-        resolve_user_workspace(&state.pool, auth.user_id, auth.is_superadmin, target_ws).await?;
-    let mut profile = load_user_profile(&state.pool, auth.user_id, workspace_id, role).await?;
-    if let Some(key_ws) = scoped_ws {
-        profile.workspaces.retain(|w| w.id == key_ws);
-    }
-    Ok(ok_json(&req_id, profile))
 }

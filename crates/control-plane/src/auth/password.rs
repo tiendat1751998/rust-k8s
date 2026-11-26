@@ -16,7 +16,85 @@ pub const ARGON2_ITERATIONS: u32 = 3;
 pub const ARGON2_PARALLELISM: u32 = 1;
 pub const ARGON2_OUTPUT_LEN: usize = 32;
 pub const ARGON2_SALT_LEN: usize = 16;
+pub const MIN_PASSWORD_CHARS: usize = 12;
 pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
+
+fn has_sequential_run(lower: &str, min_run: usize) -> bool {
+    let bytes = lower.as_bytes();
+    if bytes.len() < min_run {
+        return false;
+    }
+    let mut asc = 1usize;
+    let mut desc = 1usize;
+    for pair in bytes.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.is_ascii_alphanumeric() && b == a.wrapping_add(1) {
+            asc += 1;
+            if asc >= min_run {
+                return true;
+            }
+        } else {
+            asc = 1;
+        }
+        if b.is_ascii_alphanumeric() && a == b.wrapping_add(1) {
+            desc += 1;
+            if desc >= min_run {
+                return true;
+            }
+        } else {
+            desc = 1;
+        }
+    }
+    false
+}
+
+/// Validates password strength (`>= 12` chars, rejects email local-part and trivial sequences).
+pub fn validate_password_policy(password: &str, email: Option<&str>) -> Result<(), AppError> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "password length must be between 1 and 1024 bytes",
+        ));
+    }
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("password must be at least {MIN_PASSWORD_CHARS} characters"),
+        ));
+    }
+    let mut distinct: Vec<char> = password.chars().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 4 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "password is too repetitive",
+        ));
+    }
+    let lower = password.to_ascii_lowercase();
+    if has_sequential_run(&lower, 5)
+        || lower.contains("password")
+        || lower.contains("qwerty")
+        || lower.contains("letmein")
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "password contains a disallowed trivial sequence or common word",
+        ));
+    }
+    if let Some(raw_email) = email
+        && let Some((local, _)) = raw_email.trim().split_once('@')
+    {
+        let local_lower = local.trim().to_ascii_lowercase();
+        if local_lower.len() >= 3 && lower.contains(&local_lower) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "password must not contain your email username",
+            ));
+        }
+    }
+    Ok(())
+}
 
 // Valid `$argon2id$v=19$m=65536,t=3,p=1$` PHC sentinel used on unknown/inactive accounts
 // so attackers cannot distinguish valid vs missing emails by response latency.
@@ -52,12 +130,7 @@ fn build_argon2() -> Result<Argon2<'static>, AppError> {
 /// Hashes a password with `Argon2id` (`m=65536, t=3, p=1`, 16B CSPRNG salt) off the async executor.
 #[tracing::instrument(skip(password))]
 pub async fn hash_password(password: &str) -> Result<String, AppError> {
-    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "password length must be between 1 and 1024 bytes",
-        ));
-    }
+    validate_password_policy(password, None)?;
 
     let pw = Zeroizing::new(password.to_owned());
     let permit = Arc::clone(argon2_semaphore())
@@ -93,6 +166,13 @@ pub async fn hash_password(password: &str) -> Result<String, AppError> {
         tracing::error!(error = %err, "argon2id blocking task failed");
         AppError::new(ErrorCode::InternalError, "authentication service error")
     })?
+}
+
+/// Hashes a password after enforcing email-aware password policy.
+#[tracing::instrument(skip(password, email))]
+pub async fn hash_password_for_email(password: &str, email: &str) -> Result<String, AppError> {
+    validate_password_policy(password, Some(email))?;
+    hash_password(password).await
 }
 
 /// Verifies a plaintext password against a stored `Argon2id` PHC string off the async executor.

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::AppState;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
-use crate::inventory::clusters::decrypt_kubeconfig;
+use crate::inventory::cluster_crypto::decrypt_kubeconfig_with_cipher;
 use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
 use crate::workloads::k8s_ops::map_k8s_http_status;
 
@@ -250,12 +250,9 @@ pub async fn resolve_workspace_k8s_client_pg(
     let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
     let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
     let decrypted: Option<Zeroizing<Vec<u8>>> = match kubeconfig_enc {
-        Some(enc) => Some(decrypt_kubeconfig(
-            state.config.master_encryption_key(),
-            workspace_id,
-            cid,
-            &enc,
-        )?),
+        Some(enc) => {
+            Some(decrypt_kubeconfig_with_cipher(&state.crypto, workspace_id, cid, &enc).await?)
+        }
         None => None,
     };
     let client = K8sClient::from_kubeconfig_bytes(

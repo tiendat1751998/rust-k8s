@@ -72,9 +72,12 @@ fn make_in_memory_state(
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let (event_tx, _rx) = broadcast::channel(32);
     let hub = Arc::new(TunnelHub::new_in_memory(store, timing));
+    let cfg = test_config();
     let state = AppState {
         pool,
-        config: test_config(),
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub.clone(),

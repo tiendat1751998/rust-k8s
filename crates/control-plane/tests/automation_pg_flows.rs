@@ -11,15 +11,17 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::{IncidentId, NodeId, RuleId, UserId, WorkspaceId};
-use control_plane::auth::jwt::sign_access_token;
 use control_plane::automation::{claim_due_playbooks_for_workspace, handle_system_event};
 use control_plane::config::{AppConfig, RetentionConfig};
+use control_plane::crypto::decrypt_json_secret;
 use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent, build_router};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{
+    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
@@ -98,13 +100,14 @@ async fn insert_user(pool: &PgPool, uid: UserId, email: &str) -> Result<(), Stri
 
 fn build_pg_state(app_pool: PgPool) -> (AppState, Router, watch::Sender<ReadinessSnapshot>) {
     let (rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let state = AppState::new(
+    let state = AppState::try_new(
         app_pool,
         test_config(),
         readiness,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),
-    );
+    )
+    .unwrap();
     let app = build_router(state.clone());
     (state, app, rtx)
 }
@@ -154,7 +157,7 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
             tx.commit().await.unwrap();
 
             let (state, app, _rtx) = build_pg_state(app_pool.clone());
-            let jwt = sign_access_token(state.config.jwt_secret(), admin_id, false, None).unwrap();
+            let jwt = create_test_session_jwt(&app_pool, &state, admin_id, ws, false).await?;
             let ws_s = ws.to_string();
 
             // 1. Unapproved incident playbook -> skipped_unapproved audit row, zero execution
@@ -322,8 +325,8 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
                 .map_err(|e| format!("partitions: {e}"))?;
 
             let (state, app, _rtx) = build_pg_state(app_pool.clone());
-            let jwt1 = sign_access_token(state.config.jwt_secret(), admin1_id, false, None).unwrap();
-            let jwt2 = sign_access_token(state.config.jwt_secret(), admin2_id, false, None).unwrap();
+            let jwt1 = create_test_session_jwt(&app_pool, &state, admin1_id, ws, false).await?;
+            let jwt2 = create_test_session_jwt(&app_pool, &state, admin2_id, ws, false).await?;
             let ws_s = ws.to_string();
 
             // 1. Settings masking & FOR UPDATE secret preservation
@@ -348,8 +351,8 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             )
             .await;
             assert_eq!(st_put1, StatusCode::OK);
-            assert_eq!(s_res1["data"]["webhook_secret_masked"], "****9999");
-            assert_eq!(s_res1["data"]["telegram_bot_token_masked"], "****WXYZ");
+            assert_eq!(s_res1["data"]["webhook_secret_masked"], "[CONFIGURED]");
+            assert_eq!(s_res1["data"]["telegram_bot_token_masked"], "[CONFIGURED]");
             assert!(!s_res1.to_string().contains("whsec_live_pg16_secret_9999"));
 
             // Sending back masked values preserves stored secrets in DB
@@ -361,8 +364,8 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
                 &ws_s,
                 Some(json!({
                     "name": "Prod Infra v2",
-                    "webhook_secret_masked": "****9999",
-                    "telegram_bot_token_masked": "****WXYZ"
+                    "webhook_secret_masked": "[CONFIGURED]",
+                    "telegram_bot_token_masked": "[CONFIGURED]"
                 })),
             )
             .await;
@@ -375,7 +378,10 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             .fetch_one(&app_pool)
             .await
             .unwrap();
-            assert_eq!(stored_secret.as_deref(), Some("whsec_live_pg16_secret_9999"));
+            let stored_raw = stored_secret.as_deref().unwrap();
+            assert!(stored_raw.starts_with("enc:"));
+            let dec_sec = decrypt_json_secret(&state.crypto, ws, "ws_settings.webhook_secret", stored_raw).await.unwrap();
+            assert_eq!(dec_sec.as_str(), "whsec_live_pg16_secret_9999");
 
             // 2. Members add, concurrent LAST ADMIN 409 race, & session revocation
             for (body_json, expected_role) in [
@@ -408,7 +414,7 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             .execute(&app_pool)
             .await
             .unwrap();
-            let op_jwt = sign_access_token(state.config.jwt_secret(), op_id, false, Some(op_sid)).unwrap();
+            let op_jwt = control_plane::auth::jwt::sign_access_token(&state.jwt_keys, op_id, false, Some(op_sid)).unwrap();
             let (st_me_before, _) =
                 authed_req(&app, Method::GET, "/api/v1/auth/me", &op_jwt, &ws_s, None).await;
             assert_eq!(st_me_before, StatusCode::OK);
@@ -437,36 +443,20 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             let (survivor_id, survivor_jwt) =
                 if s_a == StatusCode::OK { (admin1_id, &jwt1) } else { (admin2_id, &jwt2) };
             let demote_uri = format!("/api/v1/workspaces/members/{survivor_id}");
-            let (st_demote, demote_err) = authed_req(
-                &app,
-                Method::PATCH,
-                &demote_uri,
-                survivor_jwt,
-                &ws_s,
-                Some(json!({ "role": "viewer" })),
-            )
-            .await;
-            assert_eq!(st_demote, StatusCode::CONFLICT);
-            assert_eq!(demote_err["error"]["code"], "CONFLICT");
+            let (st_demote, demote_err) = authed_req(&app, Method::PATCH, &demote_uri, survivor_jwt, &ws_s, Some(json!({ "role": "viewer" }))).await;
+            assert_eq!((st_demote, demote_err["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("CONFLICT")));
 
             // 3. Audit cursor pagination + PG append-only immutability under FORCE RLS
-            let (st_aud1, aud_p1) =
-                authed_req(&app, Method::GET, "/api/v1/audit?limit=2&step_up=false", survivor_jwt, &ws_s, None).await;
-            assert_eq!(st_aud1, StatusCode::OK);
-            assert_eq!(aud_p1["meta"]["has_more"], true);
-            assert_eq!(aud_p1["meta"]["limit"], 2);
+            let (st_aud1, aud_p1) = authed_req(&app, Method::GET, "/api/v1/audit?limit=2&step_up=false", survivor_jwt, &ws_s, None).await;
+            assert_eq!((st_aud1, aud_p1["meta"]["has_more"].as_bool(), aud_p1["meta"]["limit"].as_i64()), (StatusCode::OK, Some(true), Some(2)));
             let p1_rows = aud_p1["data"].as_array().unwrap();
             assert_eq!(p1_rows.len(), 2);
             let cursor = aud_p1["meta"]["next_cursor"].as_str().unwrap();
-            let aud2_uri = format!("/api/v1/audit?limit=2&cursor={cursor}");
-            let (st_aud2, aud_p2) =
-                authed_req(&app, Method::GET, &aud2_uri, survivor_jwt, &ws_s, None).await;
+            let (st_aud2, aud_p2) = authed_req(&app, Method::GET, &format!("/api/v1/audit?limit=2&cursor={cursor}"), survivor_jwt, &ws_s, None).await;
             assert_eq!(st_aud2, StatusCode::OK);
             assert_ne!(p1_rows[0]["id"], aud_p2["data"][0]["id"]);
-            let (st_su, aud_su) =
-                authed_req(&app, Method::GET, "/api/v1/audit?step_up=true", survivor_jwt, &ws_s, None).await;
-            assert_eq!(st_su, StatusCode::OK);
-            assert_eq!(aud_su["data"].as_array().unwrap().len(), 0);
+            let (st_su, aud_su) = authed_req(&app, Method::GET, "/api/v1/audit?step_up=true", survivor_jwt, &ws_s, None).await;
+            assert_eq!((st_su, aud_su["data"].as_array().unwrap().len()), (StatusCode::OK, 0));
 
             // app_user cannot DELETE or UPDATE audit_events; reads require begin_workspace_tx (FORCE RLS)
             for mut_sql in [

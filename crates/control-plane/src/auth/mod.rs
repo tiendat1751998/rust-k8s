@@ -3,17 +3,24 @@
 pub mod api_keys;
 pub mod handlers;
 pub mod jwt;
+pub mod jwt_keys;
+pub mod lockout;
+pub mod oidc;
+pub mod oidc_http;
+pub mod oidc_identity;
+pub mod oidc_jwks;
 pub mod password;
 pub mod profile;
+pub mod rate_limit;
 pub mod rbac;
+pub mod rbac_setup;
 pub mod refresh;
+pub mod session_handlers;
+pub mod step_up_handlers;
 pub mod totp;
 pub mod totp_handlers;
 
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use axum::routing::{delete, get, post};
@@ -26,110 +33,17 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::config::BootstrapConfig;
 use crate::db::{AuditEventInsert, record_audit_event};
-use crate::error::AppError;
 
 pub use jwt::{WsScope, consume_ws_ticket};
+pub use jwt_keys::JwtKeys;
+pub use rate_limit::{AuthRateLimiter, RateLimitConfig, unknown_email_bucket_key};
 pub use rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, revoke_workspace_user_sessions,
 };
+pub use rbac_setup::TotpSetupUser;
 
-const MAX_RATE_BUCKETS: usize = 16_384;
 const BOOTSTRAP_LOCK_KEY: i64 = 0x4b38_7341_646d_696e;
 const MIN_BOOTSTRAP_PASSWORD_LEN: usize = 12;
-
-/// Configurable rate-limit thresholds for authentication and TOTP endpoints.
-#[derive(Debug, Clone, Copy)]
-pub struct RateLimitConfig {
-    pub login_ip_max: u32,
-    pub login_email_max: u32,
-    pub mfa_max: u32,
-    pub step_up_max: u32,
-    pub window: Duration,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RateBucket {
-    count: u32,
-    window_start: Instant,
-}
-
-/// Bounded in-memory fixed-window rate limiter returning `429 RATE_LIMITED` + `Retry-After`.
-pub struct AuthRateLimiter {
-    cfg: RateLimitConfig,
-    buckets: Mutex<HashMap<String, RateBucket>>,
-}
-
-impl AuthRateLimiter {
-    pub fn new(cfg: RateLimitConfig) -> Self {
-        Self {
-            cfg,
-            buckets: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn check_login_ip(&self, ip: IpAddr) -> Result<(), AppError> {
-        self.check_key(&format!("login:ip:{ip}"), self.cfg.login_ip_max)
-    }
-
-    pub fn check_login_email(&self, normalized_email: &str) -> Result<(), AppError> {
-        self.check_key(
-            &format!("login:email:{normalized_email}"),
-            self.cfg.login_email_max,
-        )
-    }
-
-    pub fn check_mfa(&self, ip: IpAddr, user_id: UserId) -> Result<(), AppError> {
-        self.check_key(&format!("mfa:ip:{ip}"), self.cfg.mfa_max)?;
-        self.check_key(&format!("mfa:user:{user_id}"), self.cfg.mfa_max)
-    }
-
-    pub fn check_step_up(&self, ip: IpAddr, user_id: UserId) -> Result<(), AppError> {
-        self.check_key(&format!("stepup:ip:{ip}"), self.cfg.step_up_max)?;
-        self.check_key(&format!("stepup:user:{user_id}"), self.cfg.step_up_max)
-    }
-
-    fn check_key(&self, key: &str, max_attempts: u32) -> Result<(), AppError> {
-        let now = Instant::now();
-        let mut guard = self
-            .buckets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if !guard.contains_key(key) && guard.len() >= MAX_RATE_BUCKETS {
-            guard.retain(|_, b| now.saturating_duration_since(b.window_start) < self.cfg.window);
-            if guard.len() >= MAX_RATE_BUCKETS {
-                return Err(AppError::rate_limited(self.cfg.window.as_secs().max(1)));
-            }
-        }
-
-        match guard.get_mut(key) {
-            Some(bucket) => {
-                let elapsed = now.saturating_duration_since(bucket.window_start);
-                if elapsed >= self.cfg.window {
-                    bucket.count = 1;
-                    bucket.window_start = now;
-                    Ok(())
-                } else if bucket.count >= max_attempts {
-                    let retry_after = self.cfg.window.saturating_sub(elapsed).as_secs().max(1);
-                    Err(AppError::rate_limited(retry_after))
-                } else {
-                    bucket.count += 1;
-                    Ok(())
-                }
-            }
-            None => {
-                guard.insert(
-                    key.to_owned(),
-                    RateBucket {
-                        count: 1,
-                        window_start: now,
-                    },
-                );
-                Ok(())
-            }
-        }
-    }
-}
 
 /// Shared runtime state attached to the `/api/v1/auth` sub-router.
 pub struct AuthRuntime {
@@ -147,12 +61,15 @@ pub(crate) fn build_auth_router(runtime: Arc<AuthRuntime>) -> Router<AppState> {
         .route("/login", post(handlers::login))
         .route("/login/mfa", post(handlers::login_mfa))
         .route("/refresh", post(refresh::refresh))
-        .route("/logout", post(handlers::logout))
-        .route("/me", get(handlers::me))
+        .route("/logout", post(session_handlers::logout))
+        .route("/me", get(session_handlers::me))
+        .route("/oidc/providers", get(oidc::list_providers))
+        .route("/oidc/{provider}/start", get(oidc::oidc_start))
+        .route("/oidc/{provider}/callback", get(oidc::oidc_callback))
         .route("/totp/enroll", post(totp_handlers::totp_enroll))
         .route("/totp/verify", post(totp_handlers::totp_verify))
-        .route("/step-up", post(totp_handlers::step_up))
-        .route("/ws-ticket", post(totp_handlers::ws_ticket))
+        .route("/step-up", post(step_up_handlers::step_up))
+        .route("/ws-ticket", post(step_up_handlers::ws_ticket))
         .route(
             "/api-keys",
             get(api_keys::list_api_keys).post(api_keys::create_api_key),
@@ -206,9 +123,11 @@ pub async fn bootstrap_first_admin_with(
                 return Ok(());
             }
 
-            let pw_hash = password::hash_password(raw_pw).await.map_err(|err| {
-                anyhow::anyhow!("hashing bootstrap password failed: {}", err.code())
-            })?;
+            let pw_hash = password::hash_password_for_email(raw_pw, &normalized_email)
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("hashing bootstrap password failed: {}", err.code())
+                })?;
 
             let mut tx = pool
                 .begin()

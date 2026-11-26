@@ -61,9 +61,12 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         .unwrap();
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
     let (event_tx, _event_rx) = broadcast::channel(32);
+    let cfg = test_config();
     let state = AppState {
         pool,
-        config: test_config(),
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness: readiness_rx,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::new()),

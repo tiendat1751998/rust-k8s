@@ -52,12 +52,14 @@ watch(
         workspaceError.value = null;
         const workspaceId = requireWorkspaceId(auth.workspaceId);
         const params = new URLSearchParams({
-          ticket,
           workspace_id: workspaceId,
           cols: '120',
           rows: '36',
         });
-        term.connect(buildWsUrl(`/api/v1/hosts/${encodeURIComponent(hostId)}/pty?${params.toString()}`));
+        term.connect(
+          buildWsUrl(`/api/v1/hosts/${encodeURIComponent(hostId)}/pty?${params.toString()}`),
+          ticket,
+        );
       } catch (err) {
         term.disconnect();
         workspaceError.value =

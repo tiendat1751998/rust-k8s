@@ -187,10 +187,13 @@ export async function updateBackupPolicy(
   });
 }
 
-export async function deleteBackupPolicy(id: string): Promise<ApiEnvelope<{ deleted: boolean; id: string }>> {
+export async function deleteBackupPolicy(
+  id: string,
+  stepUpToken?: string,
+): Promise<ApiEnvelope<{ deleted: boolean; id: string }>> {
   return apiClient.request<{ deleted: boolean; id: string }>(
     `/api/v1/backups/policies/${encodeURIComponent(id)}`,
-    { method: 'DELETE' },
+    { method: 'DELETE', stepUpToken, stepUpAction: 'backup_policy.delete', stepUpTargetId: id },
   );
 }
 
@@ -229,5 +232,7 @@ export async function restoreBackupRun(
     method: 'POST',
     body: JSON.stringify(payload),
     stepUpToken,
+    stepUpAction: 'backup.restore',
+    stepUpTargetId: id,
   });
 }

@@ -7,18 +7,22 @@ const props = withDefaults(
     open: boolean;
     actionSummary: string;
     resourceId?: string;
+    action?: string;
+    targetId?: string;
     submitting?: boolean;
     error?: string | null;
   }>(),
   {
     resourceId: undefined,
+    action: undefined,
+    targetId: undefined,
     submitting: false,
     error: null,
   },
 );
 
 const emit = defineEmits<{
-  confirm: [code: string];
+  confirm: [code: string, action?: string, targetId?: string];
   cancel: [];
 }>();
 
@@ -62,7 +66,7 @@ onUnmounted(() => {
 
 function handleSubmit(): void {
   if (!isReady.value) return;
-  emit('confirm', sanitizedCode.value);
+  emit('confirm', sanitizedCode.value, props.action, props.targetId);
 }
 </script>
 
@@ -97,8 +101,8 @@ function handleSubmit(): void {
 
         <div class="target-summary">
           <span class="summary-action">{{ actionSummary }}</span>
-          <span v-if="resourceId" class="badge badge-neutral font-mono">
-            {{ resourceId }}
+          <span v-if="targetId || resourceId" class="badge badge-neutral font-mono">
+            {{ targetId ?? resourceId }}
           </span>
         </div>
 

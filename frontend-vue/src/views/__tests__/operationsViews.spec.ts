@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
-import { nextTick } from 'vue';
+import { defineComponent, nextTick } from 'vue';
 import { useAuthStore } from '@/stores/authStore';
+import { useTerminalWs } from '@/composables/useTerminalWs';
 
 const TEST_WORKSPACE_ID = 'ffffffff-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
@@ -66,6 +67,7 @@ const makeHostDto = (id: string, hostname: string, online: boolean, hostShell: b
 class MockWebSocket {
   static instances: MockWebSocket[] = [];
   readonly url: string;
+  readonly protocols?: string | string[];
   readyState = 1;
   onopen: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
@@ -73,8 +75,9 @@ class MockWebSocket {
   onclose: ((ev: CloseEvent) => void) | null = null;
   sent: string[] = [];
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = protocols;
     MockWebSocket.instances.push(this);
     queueMicrotask(() => this.onopen?.(new Event('open')));
   }
@@ -151,6 +154,9 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     let drainAttempted = false;
     let deleteAttempted = false;
     let ptyTicketIssued = false;
+    let clusterDeleteAttempted = false;
+    const stepUpPayloads: Record<string, unknown>[] = [];
+    const wsTicketPayloads: Record<string, unknown>[] = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
@@ -167,13 +173,20 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
         deleteAttempted = true;
         return jsonRes({ data: { id: 'h-2', deleted: true }, meta: { request_id: 'r' } });
       }
+      if (url.includes('/api/v1/clusters/c-1') && method === 'DELETE') {
+        expect(headers.get('X-Step-Up-Token')).toBe('sup-cls');
+        clusterDeleteAttempted = true;
+        return jsonRes({ data: { id: 'c-1', deleted: true }, meta: { request_id: 'r' } });
+      }
       if (url.includes('/api/v1/auth/ws-ticket') && method === 'POST') {
         expect(headers.get('X-Step-Up-Token')).toBe('sup-pty');
+        wsTicketPayloads.push(JSON.parse(String(init?.body ?? '{}')));
         ptyTicketIssued = true;
         return jsonRes({ data: { ticket: 'pty-ticket-1' }, meta: { request_id: 'r' } });
       }
       if (url.includes('/api/v1/auth/step-up') && method === 'POST') {
-        const token = !drainAttempted ? 'sup-drain' : !deleteAttempted ? 'sup-del' : 'sup-pty';
+        stepUpPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        const token = !drainAttempted ? 'sup-drain' : !deleteAttempted ? 'sup-del' : !ptyTicketIssued ? 'sup-pty' : 'sup-cls';
         return jsonRes({ data: { step_up_token: token }, meta: { request_id: 'r' } });
       }
       if (url.includes('/api/v1/hosts')) {
@@ -225,12 +238,29 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await hostsView.findAll('table.operational-table tbody tr')[1].find('button[data-testid="host-pty-btn"]').trigger('click');
     await submitOtp('111222');
     expect(ptyTicketIssued).toBe(true);
-    expect(MockWebSocket.instances.some((s) => s.url.includes('/api/v1/hosts/h-2/pty?ticket=pty-ticket-1'))).toBe(true);
+    const ptyWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/hosts/h-2/pty'));
+    expect(ptyWs).toBeDefined();
+    expect(ptyWs?.url).not.toContain('ticket=');
+    expect(ptyWs?.url).not.toContain('pty-ticket-1');
+    expect(ptyWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.pty-ticket-1']);
+    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
+    await nextTick();
 
     await hostsView.findAll('[role="tab"]')[1].trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.query.tab).toBe('clusters');
     expect(hostsView.find('.badge-neutral').text().toLowerCase()).toContain('unknown');
+
+    await hostsView.find('button[data-testid="cluster-delete-btn"]').trigger('click');
+    await submitOtp('333444');
+    expect(clusterDeleteAttempted).toBe(true);
+    expect(stepUpPayloads).toEqual([
+      { totp_code: '123456', action: 'host.drain', target_id: 'h-2' },
+      { totp_code: '654321', action: 'host.delete', target_id: 'h-2' },
+      { totp_code: '111222', action: 'host.pty', target_id: 'h-2' },
+      { totp_code: '333444', action: 'cluster.delete', target_id: 'c-1' },
+    ]);
+    expect(wsTicketPayloads).toEqual([{ scope: 'pty', target_id: 'h-2' }]);
     wrapper.unmount();
   });
 
@@ -305,10 +335,13 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await router.push('/logs?node=n-1');
     await router.isReady();
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes('/api/v1/hosts')) return jsonRes({ data: [makeHostDto('n-1', 'edge-01', true, false, 'docker')], meta: { request_id: 'r' } });
-      if (url.includes('/api/v1/auth/ws-ticket')) return jsonRes({ data: { ticket: 'ws-t-1' }, meta: { request_id: 'r' } });
+      if (url.includes('/api/v1/auth/ws-ticket')) {
+        expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({ scope: 'logs', target_id: 'n-1' });
+        return jsonRes({ data: { ticket: 'ws-t-1' }, meta: { request_id: 'r' } });
+      }
       return jsonRes({ data: [], meta: { request_id: 'r' } });
     });
 
@@ -316,8 +349,11 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await flushPromises();
 
     expect(MockWebSocket.instances.length).toBeGreaterThan(0);
-    expect(MockWebSocket.instances[0].url).toContain('ticket=ws-t-1');
+    expect(MockWebSocket.instances[0].url).toContain('/api/v1/logs/stream');
+    expect(MockWebSocket.instances[0].url).not.toContain('ticket=');
+    expect(MockWebSocket.instances[0].url).not.toContain('ws-t-1');
     expect(MockWebSocket.instances[0].url).not.toContain('jwt-v');
+    expect(MockWebSocket.instances[0].protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.ws-t-1']);
 
     MockWebSocket.instances[0].emitMessage({
       type: 'log_batch',
@@ -331,5 +367,91 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(banner.exists()).toBe(true);
     expect(banner.text()).toContain('17');
     logsWrapper.unmount();
+  });
+
+  it('WorkloadsView Exec WS and useTerminalWs pass ticket strictly via Sec-WebSocket-Protocol and never in URL query', async () => {
+    useAuthStore().setSession('jwt-op', makeUser('operator'));
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/workloads?tab=containers');
+    await router.isReady();
+
+    const execWsPayloads: Record<string, unknown>[] = [];
+    const execStepUpPayloads: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/workloads')) {
+        return jsonRes({
+          data: {
+            k8s_configured: true,
+            items: [
+              { id: 'container:n-1:web-1', runtime: 'docker', kind: 'container', name: 'web-1', namespace: null, node_id: 'n-1', node_name: 'edge-01', image: 'nginx:1.27', status: 'running', replicas_desired: null, replicas_ready: null, created_at: '2026-11-23T12:00:00Z' },
+              { id: 'pod:app-ns:web-0', runtime: 'k8s', kind: 'pod', name: 'web-0', namespace: 'app-ns', node_id: null, node_name: null, image: 'nginx:1.27', status: 'Running', replicas_desired: null, replicas_ready: null, created_at: '2026-11-23T12:00:00Z' },
+            ],
+          },
+          meta: { request_id: 'req-w' },
+        });
+      }
+      if (url.includes('/api/v1/auth/step-up')) {
+        execStepUpPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+        return jsonRes({ data: { step_up_token: 'sup-exec-k8s' }, meta: { request_id: 'req-su' } });
+      }
+      if (url.includes('/api/v1/auth/ws-ticket')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        execWsPayloads.push(body);
+        if (body.target_id === 'pod:app-ns:web-0' && !headers.get('X-Step-Up-Token')) {
+          return jsonRes({ error: { code: 'STEP_UP_REQUIRED', message: 'Step-up required', request_id: 'req-403' } }, 403);
+        }
+        return jsonRes({ data: { ticket: body.target_id === 'pod:app-ns:web-0' ? 'exec-ticket-k8s' : 'exec-ticket-9' }, meta: { request_id: 'req-t' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'req-x' } });
+    });
+
+    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+
+    const execBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
+    expect(execBtn).toBeDefined();
+    await execBtn!.trigger('click');
+    await flushPromises();
+
+    const execWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/workloads/docker/web-1/exec'));
+    expect(execWs).toBeDefined();
+    expect(execWs?.url).not.toContain('ticket=');
+    expect(execWs?.url).not.toContain('exec-ticket-9');
+    expect(execWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.exec-ticket-9']);
+    expect(execWsPayloads[0]).toEqual({ scope: 'exec', target_id: 'web-1' });
+    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
+    await nextTick();
+
+    await wrapper.findAll('[role="tab"]')[2].trigger('click');
+    await flushPromises();
+    const k8sExecBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
+    await k8sExecBtn!.trigger('click');
+    await flushPromises();
+    await nextTick();
+    const otpInput = document.body.querySelector<HTMLInputElement>('#step-up-totp-code');
+    expect(otpInput).not.toBeNull();
+    if (otpInput) {
+      otpInput.value = '998877';
+      otpInput.dispatchEvent(new Event('input'));
+    }
+    await nextTick();
+    otpInput?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+
+    expect(execStepUpPayloads).toEqual([{ totp_code: '998877', action: 'workload.exec', target_id: 'pod:app-ns:web-0' }]);
+    const k8sWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/workloads/k8s/'));
+    expect(k8sWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.exec-ticket-k8s']);
+    wrapper.unmount();
+
+    const TermHarness = defineComponent({ setup: () => useTerminalWs(60, false), render: () => null });
+    const termWrapper = mount(TermHarness);
+    termWrapper.vm.connect('ws://localhost:3000/api/v1/test');
+    expect(MockWebSocket.instances.at(-1)?.protocols).toEqual(['k8sagents-v1']);
+    termWrapper.vm.connect('ws://localhost:3000/api/v1/test', 'term-ticket-2');
+    expect(MockWebSocket.instances.at(-1)?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.term-ticket-2']);
+    termWrapper.unmount();
   });
 });

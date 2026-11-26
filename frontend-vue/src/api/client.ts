@@ -44,6 +44,9 @@ export type WsTicketScope = 'logs' | 'exec' | 'pty';
 
 export interface RequestOptions extends RequestInit {
   stepUpToken?: string;
+  stepUpAction?: string;
+  stepUpTargetId?: string;
+  stepUpSummary?: string;
   skipAuthRefresh?: boolean;
   skipStepUp?: boolean;
 }
@@ -82,7 +85,7 @@ export class ApiError extends Error {
 
 export interface ApiClient {
   request<T>(path: string, opts?: RequestOptions): Promise<ApiEnvelope<T>>;
-  getWsTicket(scope: WsTicketScope, stepUpToken?: string): Promise<string>;
+  getWsTicket(scope: WsTicketScope, targetId?: string, stepUpToken?: string): Promise<string>;
   login(payload: {
     email: string;
     password: string;
@@ -92,7 +95,8 @@ export interface ApiClient {
   refreshAccessToken(): Promise<string | null>;
   fetchMe(): Promise<AuthUserProfile>;
   logout(): Promise<void>;
-  verifyStepUp(totpCode: string): Promise<string>;
+  verifyStepUp(totpCode: string, action?: string, targetId?: string): Promise<string>;
+  stepUp(totpCode: string, action?: string, targetId?: string): Promise<string>;
   checkHealth(signal?: AbortSignal): Promise<boolean>;
 }
 
@@ -246,7 +250,7 @@ async function executeRequest<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const { stepUpToken: _stepUpToken, skipAuthRefresh, skipStepUp, ...fetchInit } = opts;
+  const { stepUpToken: _su, stepUpAction: _sa, stepUpTargetId: _st, stepUpSummary: _ss, skipAuthRefresh, skipStepUp, ...fetchInit } = opts;
   const response = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers });
 
   if (response.ok) {
@@ -284,16 +288,24 @@ async function executeRequest<T>(
     !skipStepUp
   ) {
     const appStore = useAppStore();
+    const action =
+      opts.stepUpAction ??
+      (typeof apiErr.details?.action === 'string' ? apiErr.details.action : undefined);
+    const targetId =
+      opts.stepUpTargetId ??
+      (typeof apiErr.details?.resource_id === 'string' ? apiErr.details.resource_id : undefined);
     const actionSummary =
-      typeof apiErr.details?.action === 'string'
+      opts.stepUpSummary ??
+      (typeof apiErr.details?.action === 'string'
         ? apiErr.details.action.replaceAll('_', ' ')
-        : apiErr.message;
-    const resourceId =
-      typeof apiErr.details?.resource_id === 'string'
-        ? apiErr.details.resource_id
-        : undefined;
+        : apiErr.message);
 
-    const stepUpToken = await appStore.requestStepUp({ actionSummary, resourceId });
+    const stepUpToken = await appStore.requestStepUp({
+      actionSummary,
+      resourceId: targetId,
+      action,
+      targetId,
+    });
     if (!stepUpToken) {
       throw apiErr;
     }
@@ -310,13 +322,26 @@ export const apiClient: ApiClient = {
     return envelope;
   },
 
-  async getWsTicket(scope: WsTicketScope, stepUpToken?: string): Promise<string> {
+  async getWsTicket(
+    scope: WsTicketScope,
+    targetId?: string,
+    stepUpToken?: string,
+  ): Promise<string> {
+    const cleanTarget = targetId?.trim();
+    const payload: { scope: WsTicketScope; target_id?: string } = { scope };
+    if (cleanTarget) payload.target_id = cleanTarget;
+    const stepUpAction = scope === 'pty' ? 'host.pty' : scope === 'exec' ? 'workload.exec' : undefined;
     const res = await this.request<{ ticket?: string; ws_ticket?: string }>(
       '/api/v1/auth/ws-ticket',
       {
         method: 'POST',
-        body: JSON.stringify({ scope }),
+        body: JSON.stringify(payload),
         stepUpToken,
+        stepUpAction,
+        stepUpTargetId: cleanTarget,
+        stepUpSummary: cleanTarget
+          ? `${scope === 'pty' ? 'Open Host PTY' : 'Workload Exec'} (${cleanTarget})`
+          : undefined,
       },
     );
     const ticket = res.data?.ticket ?? res.data?.ws_ticket;
@@ -417,33 +442,23 @@ export const apiClient: ApiClient = {
     });
   },
 
-  async verifyStepUp(totpCode: string): Promise<string> {
-    const { envelope, headers } = await executeRequest<{
-      step_up_token?: string;
-      x_step_up_token?: string;
-      token?: string;
-    }>(
+  async verifyStepUp(totpCode: string, action?: string, targetId?: string): Promise<string> {
+    const payload: { totp_code: string; action?: string; target_id?: string } = { totp_code: totpCode };
+    if (action?.trim()) payload.action = action.trim();
+    if (targetId?.trim()) payload.target_id = targetId.trim();
+    const { envelope, headers } = await executeRequest<{ step_up_token?: string; x_step_up_token?: string; token?: string }>(
       '/api/v1/auth/step-up',
-      {
-        method: 'POST',
-        body: JSON.stringify({ totp_code: totpCode }),
-        skipStepUp: true,
-      },
+      { method: 'POST', body: JSON.stringify(payload), skipStepUp: true },
     );
-    const token =
-      headers.get('X-Step-Up-Token') ??
-      envelope.data?.step_up_token ??
-      envelope.data?.x_step_up_token ??
-      envelope.data?.token;
+    const token = headers.get('X-Step-Up-Token') ?? envelope.data?.step_up_token ?? envelope.data?.x_step_up_token ?? envelope.data?.token;
     if (!token) {
-      throw new ApiError({
-        status: 500,
-        code: 'INTERNAL_ERROR',
-        message: 'Step-up token missing from server response.',
-        requestId: envelope.meta.request_id,
-      });
+      throw new ApiError({ status: 500, code: 'INTERNAL_ERROR', message: 'Step-up token missing from server response.', requestId: envelope.meta.request_id });
     }
     return token;
+  },
+
+  async stepUp(totpCode: string, action?: string, targetId?: string): Promise<string> {
+    return this.verifyStepUp(totpCode, action, targetId);
   },
 
   async checkHealth(signal?: AbortSignal): Promise<boolean> {

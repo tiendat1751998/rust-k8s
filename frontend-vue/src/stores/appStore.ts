@@ -6,6 +6,8 @@ export type ThemeMode = 'dark' | 'light';
 export interface StepUpPromptState {
   actionSummary: string;
   resourceId?: string;
+  action?: string;
+  targetId?: string;
   submitting: boolean;
   error: string | null;
   resolve: (token: string | null) => void;
@@ -89,6 +91,8 @@ export const useAppStore = defineStore('app', () => {
   function requestStepUp(opts: {
     actionSummary: string;
     resourceId?: string;
+    action?: string;
+    targetId?: string;
   }): Promise<string | null> {
     if (stepUpPrompt.value) {
       stepUpPrompt.value.resolve(null);
@@ -99,6 +103,8 @@ export const useAppStore = defineStore('app', () => {
       stepUpPrompt.value = {
         actionSummary: opts.actionSummary,
         resourceId: opts.resourceId,
+        action: opts.action,
+        targetId: opts.targetId,
         submitting: false,
         error: null,
         resolve,
@@ -108,7 +114,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function submitStepUpCode(
     code: string,
-    verifier: (totpCode: string) => Promise<string>,
+    verifier: (totpCode: string, action?: string, targetId?: string) => Promise<string>,
   ): Promise<void> {
     const active = stepUpPrompt.value;
     if (!active) return;
@@ -116,7 +122,7 @@ export const useAppStore = defineStore('app', () => {
     active.submitting = true;
     active.error = null;
     try {
-      const token = await verifier(code);
+      const token = await verifier(code, active.action, active.targetId);
       const resolver = active.resolve;
       stepUpPrompt.value = null;
       resolver(token);

@@ -16,6 +16,7 @@ import {
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
+import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
@@ -32,6 +33,7 @@ type BackupsTab = 'snapshots' | 'policies' | 'storage';
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const app = useAppStore();
 
 const activeTab = ref<BackupsTab>(
   route.query.tab === 'policies' || route.query.tab === 'storage' ? route.query.tab : 'snapshots',
@@ -216,7 +218,14 @@ async function handleDeletePolicy(pol: BackupPolicyDto): Promise<void> {
   busyId.value = pol.id;
   errorMessage.value = null;
   try {
-    await deleteBackupPolicy(pol.id);
+    const token = await app.requestStepUp({
+      actionSummary: `Delete Backup Policy (${pol.name})`,
+      resourceId: pol.id,
+      action: 'backup_policy.delete',
+      targetId: pol.id,
+    });
+    if (!token) return;
+    await deleteBackupPolicy(pol.id, token);
     policies.value = policies.value.filter((p) => p.id !== pol.id);
     actionNotice.value = `Deleted backup policy "${pol.name}".`;
   } catch (err) {

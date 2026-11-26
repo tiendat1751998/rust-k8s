@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::ha::mesh::MeshClient;
 use crate::ha::{
-    AttachRouteArgs, RouteHeartbeatUpdate, attach_node_route, detach_node_route,
-    lookup_any_node_route, lookup_node_route, update_node_route_heartbeat,
+    AttachRouteArgs, RouteHeartbeatUpdate, attach_node_route, detach_node_route, lookup_node_route,
+    update_node_route_heartbeat,
 };
 use crate::inventory::tokens::AuthenticatedNode;
 use crate::inventory::tunnel_hub::{OUTBOUND_FRAME_CAPACITY, TunnelHub};
@@ -371,11 +371,30 @@ impl TunnelHub {
             .await
     }
 
-    pub(super) async fn cluster_disconnect_node(&self, node_id: NodeId) -> bool {
+    /// Workspace-scoped disconnect routing across local sessions or `:8081` replica mesh.
+    pub async fn disconnect_node_in_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> bool {
+        let local = {
+            let guard = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&node_id)
+                .filter(|s| s.workspace_id == workspace_id)
+                .cloned()
+        };
+        if let Some(s) = local {
+            s.close_notify.cancel();
+            return true;
+        }
         let Some(ctx) = self.cluster.get() else {
             return false;
         };
-        let Ok(Some(target)) = lookup_any_node_route(&ctx.pool, node_id).await else {
+        let Ok(Some(target)) = lookup_node_route(&ctx.pool, workspace_id, node_id).await else {
             return false;
         };
         if target.replica_id == ctx.replica_id {
@@ -384,7 +403,7 @@ impl TunnelHub {
         ctx.mesh
             .fence_node(
                 &target.internal_url,
-                target.workspace_id,
+                workspace_id,
                 node_id,
                 target.generation,
             )

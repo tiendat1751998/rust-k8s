@@ -429,7 +429,15 @@ async fn wave14a_cross_replica_event_bus_and_automation_xact_dedup() {
                 severity: AlertSeverity::Critical,
                 fingerprint: format!("ha-fp-{suffix}"),
             });
-            publish_system_event(&app_pool, &rep_a.state.event_tx, rep_a.state.replica_id, true, ev.clone()).await;
+            publish_system_event(
+                &app_pool,
+                &rep_a.state.event_tx,
+                rep_a.state.replica_id,
+                rep_a.state.config.ha.internal_mesh_secret(),
+                true,
+                ev.clone(),
+            )
+            .await;
 
             let got = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
                 .await

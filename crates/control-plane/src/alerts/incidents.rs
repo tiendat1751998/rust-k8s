@@ -406,6 +406,7 @@ pub async fn resolve_incident(
         &state.pool,
         &state.event_tx,
         state.replica_id,
+        state.config.ha.internal_mesh_secret(),
         state.config.ha.is_cluster(),
         SystemEvent::IncidentResolved {
             workspace_id: ws.workspace_id,

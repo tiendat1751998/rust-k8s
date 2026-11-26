@@ -165,6 +165,10 @@ fn parse_replica_advertise_url(raw: Option<String>) -> anyhow::Result<Option<Str
         "REPLICA_ADVERTISE_URL must include a non-empty authority"
     );
     ensure!(
+        parsed.port() != Some(0),
+        "REPLICA_ADVERTISE_URL must not use port 0"
+    );
+    ensure!(
         parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.query().is_none()

@@ -4,30 +4,33 @@ use std::time::Duration;
 
 use chrono::Utc;
 use common::tunnel::{AgentCommand, AgentResponse};
-use common::{ErrorCode, FrameKind, NodeId, TunnelFrame, WorkspaceId};
+use common::{ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, TunnelFrame, WorkspaceId};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Bytes as WsBytes;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
-use url::Url;
+use tokio_tungstenite::tungstenite::protocol::{Message as WsMessage, WebSocketConfig};
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::http::ws_keepalive::WS_PING_SEND_TIMEOUT;
 use crate::inventory::AgentStreamHandle;
 use crate::inventory::node_state::StreamChunk;
 
 use super::mesh::{
     HDR_INTERNAL_GENERATION, HDR_INTERNAL_NONCE, HDR_INTERNAL_SIG, HDR_INTERNAL_TS,
     HDR_INTERNAL_WORKSPACE_ID, InternalErrorPayload, InternalRpcRequest, InternalStreamAck,
-    InternalStreamInit, SignedAuthHeaders, compute_hmac_tag,
+    InternalStreamInit, SignedAuthHeaders, compute_hmac_tag, encode_wire_cmd_b64,
+    validate_internal_base_url,
 };
 
 const MESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MESH_STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MESH_RPC_MAX_TIMEOUT_MS: u128 = 600_000;
 const MESH_STREAM_CHANNEL_CAP: usize = 64;
 
 /// Client for signed `:8081` cross-replica RPC, WS stream forwarding, and fencing.
@@ -42,6 +45,8 @@ impl MeshClient {
         let http = reqwest::Client::builder()
             .connect_timeout(MESH_CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { secret, http })
     }
@@ -56,10 +61,12 @@ impl MeshClient {
         timeout: Duration,
     ) -> Result<AgentResponse, AppError> {
         let path_and_query = format!("/internal/v1/nodes/{node_id}/rpc");
-        let url = format!("{}{path_and_query}", internal_url.trim_end_matches('/'));
+        let url = build_internal_http_url(internal_url, &path_and_query)?;
+        let timeout_ms = u64::try_from(timeout.as_millis().clamp(100, MESH_RPC_MAX_TIMEOUT_MS))
+            .unwrap_or(600_000);
         let payload = InternalRpcRequest {
-            cmd,
-            timeout_ms: timeout.as_millis().clamp(100, 60_000) as u64,
+            cmd_frame_b64: encode_wire_cmd_b64(&cmd)?,
+            timeout_ms,
         };
         let body = serde_json::to_vec(&payload).map_err(|err| {
             AppError::new(
@@ -119,7 +126,7 @@ impl MeshClient {
     ) -> Result<(), AppError> {
         let path_and_query =
             format!("/internal/v1/nodes/{node_id}?max_generation={max_generation}");
-        let url = format!("{}{path_and_query}", internal_url.trim_end_matches('/'));
+        let url = build_internal_http_url(internal_url, &path_and_query)?;
         let signed = self.sign("DELETE", &path_and_query, workspace_id, max_generation, &[])?;
 
         let mut req = self.http.delete(&url);
@@ -166,9 +173,13 @@ impl MeshClient {
         })?;
         append_http_auth_headers(req.headers_mut(), &signed)?;
 
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_TUNNEL_FRAME_BYTES))
+            .max_frame_size(Some(MAX_TUNNEL_FRAME_BYTES));
+
         let (mut ws, _) = tokio::time::timeout(
             MESH_STREAM_HANDSHAKE_TIMEOUT,
-            tokio_tungstenite::connect_async(req),
+            connect_async_with_config(req, Some(ws_cfg), false),
         )
         .await
         .map_err(|_| {
@@ -184,20 +195,32 @@ impl MeshClient {
             )
         })?;
 
-        let init_json = serde_json::to_string(&InternalStreamInit { cmd }).map_err(|err| {
+        let init_payload = InternalStreamInit {
+            cmd_frame_b64: encode_wire_cmd_b64(&cmd)?,
+        };
+        let init_json = serde_json::to_string(&init_payload).map_err(|err| {
             AppError::new(
                 ErrorCode::InternalError,
                 format!("failed serializing stream init: {err}"),
             )
         })?;
-        ws.send(WsMessage::Text(init_json.into()))
-            .await
-            .map_err(|err| {
-                AppError::new(
-                    ErrorCode::AgentUnreachable,
-                    format!("failed sending mesh stream init: {err}"),
-                )
-            })?;
+        tokio::time::timeout(
+            MESH_STREAM_HANDSHAKE_TIMEOUT,
+            ws.send(WsMessage::Text(init_json.into())),
+        )
+        .await
+        .map_err(|_| {
+            AppError::new(
+                ErrorCode::UpstreamTimeout,
+                "timed out sending mesh stream init",
+            )
+        })?
+        .map_err(|err| {
+            AppError::new(
+                ErrorCode::AgentUnreachable,
+                format!("failed sending mesh stream init: {err}"),
+            )
+        })?;
 
         let ack_msg = tokio::time::timeout(MESH_STREAM_HANDSHAKE_TIMEOUT, ws.next())
             .await
@@ -294,12 +317,22 @@ async fn run_remote_stream_client_bridge<S>(
                     let is_close = frame.kind == FrameKind::StreamClose;
                     match frame.encode() {
                         Ok(bytes) => {
-                            if let Err(err) = ws_write.send(WsMessage::Binary(WsBytes::from(bytes))).await {
-                                tracing::debug!(error = %err, "mesh WS client send failed");
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_PING_SEND_TIMEOUT,
+                                    ws_write.send(WsMessage::Binary(WsBytes::from(bytes))),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                tracing::debug!("mesh WS client send failed or timed out");
                                 break;
                             }
                             if is_close {
-                                if let Err(err) = ws_write.close().await {
+                                if let Ok(Err(err)) =
+                                    tokio::time::timeout(Duration::from_secs(1), ws_write.close())
+                                        .await
+                                {
                                     tracing::debug!(error = %err, "mesh WS close ended");
                                 }
                                 break;
@@ -312,7 +345,9 @@ async fn run_remote_stream_client_bridge<S>(
                     }
                 }
                 None => {
-                    if let Err(err) = ws_write.close().await {
+                    if let Ok(Err(err)) =
+                        tokio::time::timeout(Duration::from_secs(1), ws_write.close()).await
+                    {
                         tracing::debug!(error = %err, "mesh WS close on drop ended");
                     }
                     break;
@@ -336,6 +371,15 @@ async fn run_remote_stream_client_bridge<S>(
                             break;
                         }
                         _ => {}
+                    }
+                }
+                Some(Ok(WsMessage::Ping(p))) => {
+                    if !matches!(
+                        tokio::time::timeout(WS_PING_SEND_TIMEOUT, ws_write.send(WsMessage::Pong(p)))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
                     }
                 }
                 Some(Ok(WsMessage::Close(_))) | None => break,
@@ -401,13 +445,14 @@ fn append_http_auth_headers(
     Ok(())
 }
 
+fn build_internal_http_url(internal_url: &str, path_and_query: &str) -> Result<String, AppError> {
+    let url = validate_internal_base_url(internal_url)?;
+    let base = url.as_str().trim_end_matches('/');
+    Ok(format!("{base}{path_and_query}"))
+}
+
 fn to_ws_url(internal_url: &str, path_and_query: &str) -> Result<String, AppError> {
-    let mut url = Url::parse(internal_url).map_err(|err| {
-        AppError::new(
-            ErrorCode::InternalError,
-            format!("invalid replica internal_url: {err}"),
-        )
-    })?;
+    let mut url = validate_internal_base_url(internal_url)?;
     let ws_scheme = match url.scheme() {
         "http" => "ws",
         "https" => "wss",

@@ -397,6 +397,7 @@ pub async fn evaluate_workspace_alerts_at(
             &state.pool,
             &state.event_tx,
             state.replica_id,
+            state.config.ha.internal_mesh_secret(),
             state.config.ha.is_cluster(),
             ev,
         )

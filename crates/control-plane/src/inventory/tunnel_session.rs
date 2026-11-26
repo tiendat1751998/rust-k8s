@@ -338,6 +338,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
         .tunnel_hub
         .detach_cluster_route_and_should_mark_offline(&session)
         .await
+        && !session.drain_close.load(Ordering::Acquire)
     {
         if let Err(err) = persist_offline(&state, workspace_id, node_id).await {
             tracing::warn!(node_id = %node_id, error = ?err, "failed to persist offline node status");
@@ -454,6 +455,7 @@ fn emit_system_event(state: &AppState, event: SystemEvent) {
         state.pool.clone(),
         state.event_tx.clone(),
         state.replica_id,
+        state.config.ha.internal_mesh_shared_secret.clone(),
         state.config.ha.is_cluster(),
         event,
     );

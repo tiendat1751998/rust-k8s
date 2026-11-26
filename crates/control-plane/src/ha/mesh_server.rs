@@ -9,21 +9,30 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use common::{ErrorCode, FrameKind, NodeId, TUNNEL_PROTOCOL_VERSION, TunnelFrame, WorkspaceId};
+use common::{
+    ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, TUNNEL_PROTOCOL_VERSION, TunnelFrame,
+    WorkspaceId,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::http::server::serve_with_hardened_hyper_with_keepalive;
+use crate::http::ws_keepalive::{WS_PING_SEND_TIMEOUT, WsKeepalive, WsKeepaliveAction};
 use crate::inventory::node_state::StreamChunk;
 use crate::inventory::{AgentStreamHandle, TunnelHub};
 
 use super::mesh::{
     InternalErrorPayload, InternalRpcRequest, InternalStreamAck, InternalStreamInit, MeshVerifier,
+    decode_wire_cmd_b64,
 };
 
 const MAX_INTERNAL_RPC_BODY_BYTES: usize = 1024 * 1024;
+const MAX_INTERNAL_STREAM_INIT_BYTES: usize = 64 * 1024;
+const MESH_RPC_MAX_TIMEOUT_MS: u64 = 600_000;
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct MeshServerState {
@@ -60,19 +69,15 @@ pub async fn bind_mesh_listener(addr: SocketAddr) -> anyhow::Result<(TcpListener
     Ok((listener, local_addr))
 }
 
-/// Serves the `:8081` internal replica mesh until `shutdown` is cancelled.
+/// Serves the `:8081` internal replica mesh via hardened Hyper until `shutdown` is cancelled.
 pub async fn serve_mesh(
     listener: TcpListener,
     state: MeshServerState,
     shutdown: CancellationToken,
+    http_keepalive_timeout: Duration,
 ) -> anyhow::Result<()> {
     let app = internal_mesh_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.cancelled().await;
-        })
-        .await?;
-    Ok(())
+    serve_with_hardened_hyper_with_keepalive(listener, app, shutdown, http_keepalive_timeout).await
 }
 
 async fn handle_rpc(
@@ -102,15 +107,19 @@ async fn handle_rpc(
             ));
         }
     };
+    let cmd = match decode_wire_cmd_b64(&req.cmd_frame_b64) {
+        Ok(c) => c,
+        Err(err) => return internal_error_response(err),
+    };
 
-    let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 60_000));
+    let timeout = clamp_rpc_timeout(req.timeout_ms);
     match state
         .tunnel_hub
         .dispatch_local_rpc_in_workspace(
             verified.workspace_id,
             node_id,
             Some(verified.generation),
-            req.cmd,
+            cmd,
             timeout,
         )
         .await
@@ -123,7 +132,6 @@ async fn handle_rpc(
 async fn handle_fence(
     State(state): State<MeshServerState>,
     Path(node_id): Path<NodeId>,
-    Query(query): Query<FenceQuery>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
@@ -137,6 +145,19 @@ async fn handle_fence(
         Ok(v) => v,
         Err(err) => return internal_error_response(err),
     };
+
+    let Ok(Query(query)) = Query::<FenceQuery>::try_from_uri(&uri) else {
+        return internal_error_response(AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid fence query parameters",
+        ));
+    };
+    if query.max_generation != verified.generation {
+        return internal_error_response(AppError::new(
+            ErrorCode::Unauthorized,
+            "fence max_generation must match authenticated generation header",
+        ));
+    }
 
     let fenced = state
         .tunnel_hub
@@ -163,15 +184,17 @@ async fn handle_stream(
         Err(err) => return internal_error_response(err),
     };
 
-    ws.on_upgrade(move |socket| {
-        relay_internal_ws_stream(
-            socket,
-            state,
-            verified.workspace_id,
-            node_id,
-            verified.generation,
-        )
-    })
+    ws.max_message_size(MAX_TUNNEL_FRAME_BYTES)
+        .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            relay_internal_ws_stream(
+                socket,
+                state,
+                verified.workspace_id,
+                node_id,
+                verified.generation,
+            )
+        })
 }
 
 async fn relay_internal_ws_stream(
@@ -185,6 +208,18 @@ async fn relay_internal_ws_stream(
         Ok(Some(Ok(Message::Text(txt)))) => txt,
         _ => return,
     };
+    if init_msg.len() > MAX_INTERNAL_STREAM_INIT_BYTES {
+        send_stream_ack(
+            &mut socket,
+            InternalStreamAck {
+                ok: false,
+                code: Some(ErrorCode::InvalidInput),
+                message: Some("stream init payload exceeds 64 KiB".to_owned()),
+            },
+        )
+        .await;
+        return;
+    }
 
     let init: InternalStreamInit = match serde_json::from_str(init_msg.as_str()) {
         Ok(parsed) => parsed,
@@ -201,10 +236,25 @@ async fn relay_internal_ws_stream(
             return;
         }
     };
+    let cmd = match decode_wire_cmd_b64(&init.cmd_frame_b64) {
+        Ok(c) => c,
+        Err(err) => {
+            send_stream_ack(
+                &mut socket,
+                InternalStreamAck {
+                    ok: false,
+                    code: Some(err.code()),
+                    message: Some(err.message().to_owned()),
+                },
+            )
+            .await;
+            return;
+        }
+    };
 
     let handle = match state
         .tunnel_hub
-        .open_local_stream_in_workspace(workspace_id, node_id, Some(expected_generation), init.cmd)
+        .open_local_stream_in_workspace(workspace_id, node_id, Some(expected_generation), cmd)
         .await
     {
         Ok(h) => h,
@@ -242,7 +292,17 @@ async fn send_stream_ack(socket: &mut WebSocket, ack: InternalStreamAck) -> bool
     let Ok(json) = serde_json::to_string(&ack) else {
         return false;
     };
-    socket.send(Message::Text(json.into())).await.is_ok()
+    send_ws_msg(socket, Message::Text(json.into()), WS_PING_SEND_TIMEOUT).await
+}
+
+async fn send_ws_msg<S>(sink: &mut S, msg: Message, timeout: Duration) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(timeout, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn bridge_socket_to_agent_handle(
@@ -252,14 +312,29 @@ async fn bridge_socket_to_agent_handle(
 ) {
     let stream_id = handle.stream_id();
     let (mut ws_write, mut ws_read) = socket.split();
+    let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
+            biased;
             () = shutdown.cancelled() => {
-                if let Err(err) = ws_write.send(Message::Close(None)).await {
-                    tracing::debug!(error = %err, "mesh stream WS close on shutdown ended");
+                if !send_ws_msg(&mut ws_write, Message::Close(None), WS_CLOSE_TIMEOUT).await {
+                    tracing::debug!("mesh stream WS close on shutdown skipped");
                 }
                 break;
+            }
+            action = keepalive.next_action() => {
+                match action {
+                    WsKeepaliveAction::TimedOut => {
+                        tracing::debug!("mesh stream WS pong timeout exceeded; dropping dead socket");
+                        break;
+                    }
+                    WsKeepaliveAction::SendPing => {
+                        if !send_ws_msg(&mut ws_write, WsKeepalive::ping_message(), WS_PING_SEND_TIMEOUT).await {
+                            break;
+                        }
+                    }
+                }
             }
             maybe_chunk = handle.recv() => match maybe_chunk {
                 Some(StreamChunk::Data(payload)) => {
@@ -271,7 +346,7 @@ async fn bridge_socket_to_agent_handle(
                     };
                     match frame.encode() {
                         Ok(bytes) => {
-                            if ws_write.send(Message::Binary(Bytes::from(bytes))).await.is_err() {
+                            if !send_ws_msg(&mut ws_write, Message::Binary(Bytes::from(bytes)), WS_PING_SEND_TIMEOUT).await {
                                 break;
                             }
                         }
@@ -282,22 +357,21 @@ async fn bridge_socket_to_agent_handle(
                     }
                 }
                 Some(StreamChunk::Closed) => {
-                    let close_frame = TunnelFrame {
+                    if let Ok(close_frame) = TunnelFrame::encode(&TunnelFrame {
                         version: TUNNEL_PROTOCOL_VERSION,
                         stream_id,
                         kind: FrameKind::StreamClose,
                         payload: Vec::new(),
-                    };
-                    if let Ok(bytes) = close_frame.encode()
-                        && ws_write.send(Message::Binary(Bytes::from(bytes))).await.is_err()
+                    })
+                        && !send_ws_msg(&mut ws_write, Message::Binary(Bytes::from(close_frame)), WS_PING_SEND_TIMEOUT).await
                     {
                         tracing::debug!("mesh stream close frame write ended");
                     }
                     break;
                 }
                 None => {
-                    if let Err(err) = ws_write.send(Message::Close(None)).await {
-                        tracing::debug!(error = %err, "mesh stream WS close on EOF ended");
+                    if !send_ws_msg(&mut ws_write, Message::Close(None), WS_CLOSE_TIMEOUT).await {
+                        tracing::debug!("mesh stream WS close on EOF ended");
                     }
                     break;
                 }
@@ -314,13 +388,23 @@ async fn bridge_socket_to_agent_handle(
                             }
                         }
                         FrameKind::StreamClose => {
-                            if let Err(err) = handle.close().await {
+                            if let Ok(Err(err)) =
+                                tokio::time::timeout(WS_CLOSE_TIMEOUT, handle.close()).await
+                            {
                                 tracing::debug!(error = ?err, "mesh stream handle close ended");
                             }
                             return;
                         }
                         _ => {}
                     }
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    if !send_ws_msg(&mut ws_write, Message::Pong(p), WS_PING_SEND_TIMEOUT).await {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    keepalive.record_pong();
                 }
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Ok(_)) => {}
@@ -331,6 +415,13 @@ async fn bridge_socket_to_agent_handle(
             }
         }
     }
+    if let Ok(Err(err)) = tokio::time::timeout(WS_CLOSE_TIMEOUT, handle.close()).await {
+        tracing::trace!(error = ?err, "mesh stream agent handle close skipped");
+    }
+}
+
+fn clamp_rpc_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.clamp(100, MESH_RPC_MAX_TIMEOUT_MS))
 }
 
 fn internal_error_response(err: AppError) -> Response {
@@ -338,4 +429,16 @@ fn internal_error_response(err: AppError) -> Response {
     let code = err.code();
     let message = err.message().to_owned();
     (status, axum::Json(InternalErrorPayload { code, message })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_timeout_allows_600s_ceiling_for_300s_backups() {
+        assert_eq!(clamp_rpc_timeout(1), Duration::from_millis(100));
+        assert_eq!(clamp_rpc_timeout(300_000), Duration::from_secs(300));
+        assert_eq!(clamp_rpc_timeout(900_000), Duration::from_secs(600));
+    }
 }

@@ -368,7 +368,7 @@ impl TunnelHub {
         }
     }
 
-    /// Signals any active session for `node_id` to disconnect immediately.
+    /// Signals any active local session for `node_id` to disconnect immediately.
     pub async fn disconnect_node(&self, node_id: NodeId) -> bool {
         let session = {
             let guard = self
@@ -381,7 +381,7 @@ impl TunnelHub {
             s.close_notify.cancel();
             true
         } else {
-            self.cluster_disconnect_node(node_id).await
+            false
         }
     }
 

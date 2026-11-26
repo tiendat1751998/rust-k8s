@@ -74,6 +74,11 @@ pub async fn serve_with_hardened_hyper_config(
 }
 
 /// Serves `router` over `listener` with full Hyper HTTP/1.1 + HTTP/2 keepalive and concurrency bounds.
+///
+/// Note on Hyper 1.x behavior: `http_builder.http1()` enables persistent connections (`.keep_alive(true)`)
+/// plus `header_read_timeout(5s)` and does not expose a separate HTTP/1.1 idle keepalive timeout setter, so
+/// upstream ALB idle pool timers govern HTTP/1.1 connection reuse while `.http2()` enforces explicit HTTP/2
+/// `keep_alive_interval` and `keep_alive_timeout` (`http_keepalive_timeout`, default 75s).
 pub async fn serve_with_hardened_hyper_full(
     listener: TcpListener,
     router: Router,

@@ -303,31 +303,6 @@ pub async fn detach_node_route(
     Ok(res.rows_affected() > 0)
 }
 
-/// Looks up the active replica holding a node tunnel route regardless of workspace (for admin node disconnect).
-pub async fn lookup_any_node_route(
-    pool: &PgPool,
-    node_id: NodeId,
-) -> Result<Option<NodeRouteTarget>, sqlx::Error> {
-    let row = sqlx::query(
-        r#"
-        SELECT ntr.replica_id, ntr.internal_url, ntr.generation, ntr.workspace_id
-        FROM node_tunnel_routes ntr
-        JOIN control_plane_replicas r ON r.replica_id = ntr.replica_id
-        WHERE ntr.node_id = $1
-        "#,
-    )
-    .bind(node_id.as_uuid())
-    .fetch_optional(pool)
-    .await?;
-
-    Ok(row.map(|r| NodeRouteTarget {
-        replica_id: r.get::<Uuid, _>("replica_id"),
-        internal_url: r.get::<String, _>("internal_url"),
-        generation: r.get::<i64, _>("generation"),
-        workspace_id: WorkspaceId::from(r.get::<Uuid, _>("workspace_id")),
-    }))
-}
-
 /// Looks up the active replica holding a node tunnel route in the specified workspace.
 pub async fn lookup_node_route(
     pool: &PgPool,

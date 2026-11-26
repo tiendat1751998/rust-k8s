@@ -46,6 +46,8 @@ pub(crate) async fn run_healthcheck_against_port(port: u16) -> anyhow::Result<()
     let url = format!("http://127.0.0.1:{port}/healthz");
     let client = reqwest::Client::builder()
         .timeout(HEALTHCHECK_TIMEOUT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building healthcheck HTTP client")?;
     let resp = client
@@ -102,7 +104,12 @@ pub async fn start_cluster_ha(
         shutdown: mesh_shutdown.child_token(),
     };
     let mesh_tok = mesh_shutdown.child_token();
-    let mesh_handle = tokio::spawn(serve_mesh(mesh_listener, mesh_state, mesh_tok));
+    let mesh_handle = tokio::spawn(serve_mesh(
+        mesh_listener,
+        mesh_state,
+        mesh_tok,
+        state.config.ha.http_keepalive_timeout,
+    ));
 
     let heartbeat_handle = super::spawn_replica_heartbeat_worker(
         state.pool.clone(),
@@ -116,6 +123,7 @@ pub async fn start_cluster_ha(
     let bus_handle = event_bus::spawn_event_bus_listener(
         state.pool.clone(),
         state.replica_id,
+        state.config.ha.internal_mesh_shared_secret.clone(),
         state.event_tx.clone(),
         worker_shutdown.child_token(),
     );

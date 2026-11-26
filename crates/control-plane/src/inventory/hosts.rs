@@ -296,7 +296,10 @@ pub async fn delete_host(
     .await?;
     tx.commit().await?;
 
-    state.tunnel_hub.disconnect_node(node_id).await;
+    state
+        .tunnel_hub
+        .disconnect_node_in_workspace(ws.workspace_id, node_id)
+        .await;
 
     Ok(ok_json(
         &req_id,

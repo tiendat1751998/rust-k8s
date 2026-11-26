@@ -238,7 +238,7 @@ impl HaReplicaNode {
             shutdown: mesh_shutdown.child_token(),
         };
         let mesh_tok = mesh_shutdown.child_token();
-        let mesh_handle = tokio::spawn(serve_mesh(mesh_listener, mesh_state, mesh_tok));
+        let mesh_handle = tokio::spawn(serve_mesh(mesh_listener, mesh_state, mesh_tok, keepalive));
 
         let ingest_handle = spawn_ingest_worker(
             state.pool.clone(),
@@ -267,6 +267,7 @@ impl HaReplicaNode {
         let bus_handle = event_bus::spawn_event_bus_listener(
             state.pool.clone(),
             state.replica_id,
+            cfg.ha.internal_mesh_shared_secret.clone(),
             state.event_tx.clone(),
             worker_shutdown.child_token(),
         );

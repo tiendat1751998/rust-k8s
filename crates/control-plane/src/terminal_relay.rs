@@ -315,7 +315,14 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
                                 exit_code = code;
                             }
                             if let Ok(text) = serde_json::to_string(&parsed)
-                                && ws.send(Message::Text(text.into())).await.is_err()
+                                && !matches!(
+                                    tokio::time::timeout(
+                                        WS_PING_SEND_TIMEOUT,
+                                        ws.send(Message::Text(text.into())),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                )
                             {
                                 break;
                             }
@@ -349,13 +356,21 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
                             timer.as_mut().reset(tokio::time::Instant::now() + d);
                         }
                         if let Ok(bytes) = serde_json::to_vec(&normalized)
-                            && stream.send_data(bytes).await.is_err()
+                            && !matches!(
+                                tokio::time::timeout(WS_PING_SEND_TIMEOUT, stream.send_data(bytes))
+                                    .await,
+                                Ok(Ok(()))
+                            )
                         {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        if ws.send(Message::Pong(p)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(WS_PING_SEND_TIMEOUT, ws.send(Message::Pong(p)))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -369,10 +384,12 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
         }
     }
 
-    if let Err(err) = ws.send(Message::Close(None)).await {
+    if let Ok(Err(err)) =
+        tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await
+    {
         tracing::trace!(error = %err, "WS close frame send skipped");
     }
-    if let Err(err) = stream.close().await {
+    if let Ok(Err(err)) = tokio::time::timeout(Duration::from_secs(1), stream.close()).await {
         tracing::trace!(error = ?err, "agent stream close skipped on tunnel teardown");
     }
 

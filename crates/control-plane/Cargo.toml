@@ -211,3 +211,7 @@ required-features = ["test-support"]
 [[test]]
 name = "wave14a_ha_mesh_chaos"
 required-features = ["test-support"]
+
+[[test]]
+name = "wave14a_ha_security"
+required-features = ["test-support"]

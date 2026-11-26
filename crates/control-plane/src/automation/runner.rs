@@ -117,11 +117,11 @@ pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Resul
         if !trigger_filter_matches(&pb.trigger_filter, event) {
             continue;
         }
+        let dedup_key = format!("{}:{}:{}", trigger_kind.as_str(), pb.id, dedup_entity);
         if !pb.pre_approved {
-            record_skipped_unapproved(state, &pb, trigger_kind.as_str()).await?;
+            record_skipped_unapproved(state, &pb, trigger_kind.as_str(), &dedup_key).await?;
             continue;
         }
-        let dedup_key = format!("{}:{}:{}", trigger_kind.as_str(), pb.id, dedup_entity);
         if !super::runner_filters::claim_event_cooldown_slot(
             &state.pool,
             workspace_id,

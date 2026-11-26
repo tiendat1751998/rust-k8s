@@ -161,8 +161,14 @@ pub(crate) async fn record_skipped_unapproved(
     state: &AppState,
     pb: &PlaybookDto,
     trigger_source: &str,
+    dedup_key: &str,
 ) -> Result<(), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, pb.workspace_id).await?;
+    let lock_key = format!("skip_unapproved:{dedup_key}");
+    if !crate::ha::try_claim_event_xact_lock(&mut tx, pb.workspace_id, &lock_key).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),

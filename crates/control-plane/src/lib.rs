@@ -99,6 +99,7 @@ impl core::str::FromStr for AlertSeverity {
 
 /// Payload emitted when `alerts` opens a new deduplicated incident row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IncidentEventPayload {
     pub workspace_id: WorkspaceId,
     pub incident_id: IncidentId,
@@ -110,6 +111,7 @@ pub struct IncidentEventPayload {
 
 /// Internal broadcast bus events connecting `inventory`/`alerts` (`T005`/`T010`) to `automation` (`T012`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SystemEvent {
     IncidentFired(IncidentEventPayload),
     IncidentResolved {

@@ -35,14 +35,14 @@ jobs:
         ports:
           - 5432:5432
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Cache Cargo registry & build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Provision least-privilege PostgreSQL 16 roles
         env:
           PGHOST: 127.0.0.1
@@ -88,19 +88,19 @@ jobs:
     name: Cargo audit, cargo-deny & npm audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
-      - name: Install cargo-audit & cargo-deny
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit
       - name: Run cargo-audit
         run: cargo audit --ignore RUSTSEC-2023-0071
       - name: Run cargo-deny
-        run: cargo deny check
-      - uses: actions/setup-node@v4
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -114,8 +114,8 @@ jobs:
     name: Frontend type-check, unit tests & build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -129,9 +129,9 @@ jobs:
     name: Helm, Terraform, ShellCheck & Hadolint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
       - name: Setup Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Helm lint & template
         run: |
           helm lint deploy/helm/k8sagents-control-plane
@@ -140,7 +140,7 @@ jobs:
           helm template cp deploy/helm/k8sagents-control-plane --values deploy/helm/k8sagents-control-plane/values-prod.yaml > /dev/null
           helm template agent deploy/helm/k8sagents-agent > /dev/null
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_wrapper: false
       - name: Terraform fmt & validate
@@ -149,12 +149,12 @@ jobs:
           terraform -chdir=deploy/terraform/aws init -backend=false
           terraform -chdir=deploy/terraform/aws validate
       - name: ShellCheck
-        run: shellcheck deploy-agent.sh deploy/postgres/init-roles.sh
-      - name: Hadolint
-        uses: hadolint/hadolint-action@v3.1.0
+        run: shellcheck deploy-agent.sh deploy/postgres/*.sh
+      - name: Hadolint control-plane Dockerfile
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
           dockerfile: Dockerfile
       - name: Hadolint agent Dockerfile
-        uses: hadolint/hadolint-action@v3.1.0
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
           dockerfile: deploy/docker/Dockerfile.agent

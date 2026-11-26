@@ -19,5 +19,5 @@ output "acm_certificate_arn" {
 }
 
 output "alb_trust_store_arn" {
-  value = var.enable_alb_mtls_trust_store ? aws_lb_trust_store.agent_mtls[0].arn : null
+  value = var.enable_alb_mtls_trust_store ? (var.alb_mtls_trust_store_arn != "" ? var.alb_mtls_trust_store_arn : aws_lb_trust_store.agent_mtls[0].arn) : null
 }

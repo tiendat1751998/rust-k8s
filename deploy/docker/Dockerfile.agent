@@ -1,42 +1,29 @@
-FROM rust:1.100-bookworm AS builder
-ARG TARGETARCH
+FROM rust:1.100-alpine AS rust-builder
 WORKDIR /app
 
-# hadolint ignore=DL3008
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates file musl-tools \
-    && rm -rf /var/lib/apt/lists/*
+# hadolint ignore=DL3018
+RUN apk add --no-cache musl-dev ca-certificates file
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && case "$arch" in \
-         amd64) \
-           RUST_TARGET="x86_64-unknown-linux-musl"; \
-           export CC_x86_64_unknown_linux_musl="musl-gcc"; \
-           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="musl-gcc" ;; \
-         arm64) \
-           RUST_TARGET="aarch64-unknown-linux-musl"; \
-           export CC_aarch64_unknown_linux_musl="musl-gcc"; \
-           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="musl-gcc" ;; \
-         *) echo "Unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
-       esac \
-    && rustup target add "$RUST_TARGET" \
-    && cargo build --locked --release --target "$RUST_TARGET" -p k8s-agent --bin k8s-agent \
-    && bin_path="/app/target/${RUST_TARGET}/release/k8s-agent" \
+RUN cargo build --locked --release -p k8s-agent --bin k8s-agent \
+    && bin_path="/app/target/release/k8s-agent" \
     && file_out="$(file "$bin_path")" \
     && echo "$file_out" \
-    && if echo "$file_out" | grep -Eqi '(dynamically linked|interpreter /lib|libc\.so)'; then \
-         echo "ERROR: non-static binary produced: $file_out" >&2; exit 1; \
-       fi \
+    && case "$file_out" in \
+         *"dynamically linked"*|*"interpreter /lib"*|*"libc.so"*) \
+           echo "ERROR: non-static binary produced: $file_out" >&2; exit 1 ;; \
+       esac \
     && install -m 0755 "$bin_path" /usr/local/bin/k8s-agent
 
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /usr/local/bin/k8s-agent /usr/local/bin/k8s-agent
+COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rust-builder /usr/local/bin/k8s-agent /usr/local/bin/k8s-agent
 
 USER 65532:65532
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/k8s-agent", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/k8s-agent"]

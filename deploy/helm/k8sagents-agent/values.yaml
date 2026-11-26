@@ -11,13 +11,14 @@ fullnameOverride: ""
 serviceAccount:
   create: true
   name: ""
-  annotations:
-    # S3 Write-Only IRSA role ARN (PutObject + AbortMultipartUpload + ListBucketMultipartUploads only)
-    eks.amazonaws.com/role-arn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-agent"
+  # S3 Write-Only IRSA role ARN (PutObject + AbortMultipartUpload + ListBucketMultipartUploads only)
+  roleArn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-agent"
+  annotations: {}
 
-# Hardened defaults for distroless:nonroot. If mounting host /var/run/docker.sock (root:docker)
-# or a root-owned hostPath /var/lib/k8s-agent/certs, set supplementalGroups (docker GID) or
-# adjust hostPath ownership/UID as required by the node OS.
+# Hardened defaults for distroless:nonroot (Restricted PSS compatible).
+# If mounting host /var/run/docker.sock (root:docker) or switching persistence.type to "hostPath"
+# (/var/lib/k8s-agent/certs pre-chowned 0700 65532:65532), configure supplementalGroups or UID/GID
+# overrides only as required by the host node filesystem.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -33,10 +34,6 @@ containerSecurityContext:
     drop:
       - ALL
 
-# Host network is disabled by default for Pod Security & NetworkPolicy isolation.
-# NOTE: Because k8s-agent binds strictly to 127.0.0.1:9100 and distroless has no shell/curl,
-# set hostNetwork=true if kubelet must probe host loopback 127.0.0.1:9100/healthz, or disable
-# probes when running in strictly Restricted PSS namespaces.
 hostNetwork: false
 
 probes:
@@ -64,8 +61,11 @@ secrets:
   secretName: "k8sagents-agent-credentials"
   agentCaSecretName: ""
 
+# Default "emptyDir" works out of the box with fsGroup: 65532 under Restricted PSS.
+# For persistent node leaf certs across pod restarts, pre-create /var/lib/k8s-agent/certs
+# on each node with `chown 65532:65532 && chmod 0700` and set type: "hostPath".
 persistence:
-  type: "hostPath" # "hostPath" (recommended for enrolled client.crt/client.key persistence) or "emptyDir"
+  type: "emptyDir"
   hostPath: "/var/lib/k8s-agent/certs"
 
 dockerSocket:
@@ -73,7 +73,7 @@ dockerSocket:
   path: "/var/run/docker.sock"
 
 config:
-  controlPlaneUrl: "wss://console.k8sagents.example.com/api/v1/agents/tunnel"
+  controlPlaneUrl: "wss://agent-mtls.k8sagents.example.com:8443/api/v1/agents/tunnel"
   healthBind: "127.0.0.1:9100"
   mtlsCertDir: "/var/lib/k8s-agent/certs"
   procRoot: "/host/proc"
@@ -92,8 +92,12 @@ config:
 
 networkPolicy:
   enabled: true
-  controlPlanePort: 443
-  controlPlaneCidrs: []
+  controlPlanePort: 8443
+  controlPlaneCidrs:
+    - 10.20.0.0/16
+  # Set false if S3 backups route exclusively via VPC Gateway Endpoint prefix-list rules
+  # or if backups are disabled and no outbound HTTPS 443 egress is required.
+  awsS3EgressEnabled: true
 
 nodeSelector: {}
 tolerations: []

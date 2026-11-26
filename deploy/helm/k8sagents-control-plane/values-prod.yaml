@@ -7,13 +7,30 @@ image:
 
 serviceAccount:
   create: true
-  annotations:
-    eks.amazonaws.com/role-arn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-control-plane"
+  roleArn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-control-plane"
+  annotations: {}
 
 migratorServiceAccount:
   create: true
-  annotations:
-    eks.amazonaws.com/role-arn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-migrator"
+  roleArn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-migrator"
+  annotations: {}
+
+agentMtls:
+  caSecretName: "k8sagents-agent-ca"
+  proxyHeaderMode: "off"
+  directListener:
+    enabled: true
+    port: 8443
+    serviceType: LoadBalancer
+    serviceAnnotations:
+      service.beta.kubernetes.io/aws-load-balancer-type: external
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    serverSecretName: "k8sagents-agent-mtls-server"
+    ingressFromCidrs:
+      - 10.20.0.0/20
+      - 10.20.16.0/20
+      - 10.20.32.0/20
 
 ingress:
   enabled: true
@@ -42,9 +59,13 @@ hpa:
 networkPolicy:
   enabled: true
   ingressFromCidrs:
-    - 10.0.0.0/16
+    - 10.20.0.0/20
+    - 10.20.16.0/20
+    - 10.20.32.0/20
   postgresCidrs:
-    - 10.0.20.0/22
+    - 10.20.128.0/20
+    - 10.20.144.0/20
+    - 10.20.160.0/20
 
 serviceMonitor:
   enabled: true
@@ -60,7 +81,7 @@ config:
   awsRegion: "us-east-1"
   awsEc2MetadataDisabled: "true"
   secretsManagerSecretId: "k8sagents/runtime"
-  trustedProxyCidrs: "10.0.0.0/16"
+  trustedProxyCidrs: "10.20.0.0/20,10.20.16.0/20,10.20.32.0/20"
   publicControlPlaneUrl: "https://console.k8sagents.example.com"
   appRequireFourEyesDefault: "true"
   agentRequireMtls: "true"

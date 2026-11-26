@@ -13,11 +13,13 @@ fullnameOverride: ""
 serviceAccount:
   create: true
   name: ""
+  roleArn: ""
   annotations: {}
 
 migratorServiceAccount:
   create: true
   name: ""
+  roleArn: ""
   annotations: {}
 
 podAnnotations: {}
@@ -55,12 +57,14 @@ service:
 
 agentMtls:
   caSecretName: ""
+  proxyHeaderMode: "off"
   directListener:
     enabled: false
     port: 8443
     serviceType: ClusterIP
     serviceAnnotations: {}
-    serverTlsSecretName: ""
+    serverSecretName: ""
+    ingressFromCidrs: []
 
 ingress:
   enabled: false
@@ -100,16 +104,24 @@ hpa:
 
 networkPolicy:
   enabled: true
-  ingressFromCidrs: []
+  ingressFromCidrs:
+    - 10.20.0.0/20
+    - 10.20.16.0/20
+    - 10.20.32.0/20
   ingressNamespaceSelector: {}
   monitoringNamespaceSelector: {}
-  postgresCidrs: []
+  postgresCidrs:
+    - 10.20.128.0/20
+    - 10.20.144.0/20
+    - 10.20.160.0/20
   postgresPort: 5432
+  extraEgressPorts: []
 
 serviceMonitor:
   enabled: false
   interval: 15s
   scrapeTimeout: 10s
+  bearerSecretName: ""
   labels: {}
 
 secrets:
@@ -159,7 +171,7 @@ config:
   awsRegion: ""
   awsEc2MetadataDisabled: "true"
   secretsManagerSecretId: ""
-  trustedProxyCidrs: ""
+  trustedProxyCidrs: "10.20.0.0/20,10.20.16.0/20,10.20.32.0/20"
   publicControlPlaneUrl: ""
   appCookieSecure: "true"
   appHstsEnabled: "true"

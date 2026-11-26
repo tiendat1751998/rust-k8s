@@ -42,6 +42,14 @@ app.kubernetes.io/component: k8s-agent
 {{- end -}}
 {{- end -}}
 
+{{- define "k8sagents-agent.roleArn" -}}
+{{- if .Values.serviceAccount.roleArn -}}
+{{- .Values.serviceAccount.roleArn -}}
+{{- else if and .Values.serviceAccount.annotations (index .Values.serviceAccount.annotations "eks.amazonaws.com/role-arn") -}}
+{{- index .Values.serviceAccount.annotations "eks.amazonaws.com/role-arn" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "k8sagents-agent.image" -}}
 {{- $repo := .Values.image.repository | default "k8sagents-agent" -}}
 {{- if .Values.image.digest -}}

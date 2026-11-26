@@ -34,6 +34,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: control-plane
 {{- end -}}
 
+{{- define "k8sagents-control-plane.migratorSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "k8sagents-control-plane.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: control-plane-migrator
+{{- end -}}
+
+{{- define "k8sagents-control-plane.migratorLabels" -}}
+helm.sh/chart: {{ include "k8sagents-control-plane.chart" . }}
+{{ include "k8sagents-control-plane.migratorSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+
 {{- define "k8sagents-control-plane.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "k8sagents-control-plane.fullname" .) .Values.serviceAccount.name -}}
@@ -50,6 +65,22 @@ app.kubernetes.io/component: control-plane
 {{- end -}}
 {{- end -}}
 
+{{- define "k8sagents-control-plane.roleArn" -}}
+{{- if .Values.serviceAccount.roleArn -}}
+{{- .Values.serviceAccount.roleArn -}}
+{{- else if and .Values.serviceAccount.annotations (index .Values.serviceAccount.annotations "eks.amazonaws.com/role-arn") -}}
+{{- index .Values.serviceAccount.annotations "eks.amazonaws.com/role-arn" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "k8sagents-control-plane.migratorRoleArn" -}}
+{{- if .Values.migratorServiceAccount.roleArn -}}
+{{- .Values.migratorServiceAccount.roleArn -}}
+{{- else if and .Values.migratorServiceAccount.annotations (index .Values.migratorServiceAccount.annotations "eks.amazonaws.com/role-arn") -}}
+{{- index .Values.migratorServiceAccount.annotations "eks.amazonaws.com/role-arn" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "k8sagents-control-plane.image" -}}
 {{- $repo := .Values.image.repository | default "k8sagents-control-plane" -}}
 {{- if .Values.image.digest -}}
@@ -60,6 +91,7 @@ app.kubernetes.io/component: control-plane
 {{- end -}}
 
 {{- define "k8sagents-control-plane.migratorEnv" -}}
+{{- $migRoleArn := include "k8sagents-control-plane.migratorRoleArn" . -}}
 - name: MIGRATOR_DATABASE_URL
   valueFrom:
     secretKeyRef:
@@ -75,6 +107,12 @@ app.kubernetes.io/component: control-plane
 {{- end }}
 - name: AWS_EC2_METADATA_DISABLED
   value: {{ .Values.config.awsEc2MetadataDisabled | quote }}
+- name: AWS_WEB_IDENTITY_TOKEN_FILE
+  value: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+{{- if $migRoleArn }}
+- name: AWS_ROLE_ARN
+  value: {{ $migRoleArn | quote }}
+{{- end }}
 - name: LOG_FORMAT
   value: {{ .Values.config.logFormat | quote }}
 - name: RUST_LOG

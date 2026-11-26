@@ -18,6 +18,14 @@ output "kms_alias_name" {
   value = module.kms_secrets.kms_alias_name
 }
 
+output "backups_kms_key_arn" {
+  value = module.kms_secrets.backups_kms_key_arn
+}
+
+output "backups_kms_alias_name" {
+  value = module.kms_secrets.backups_kms_alias_name
+}
+
 output "runtime_secret_arn" {
   value = module.kms_secrets.runtime_secret_arn
 }

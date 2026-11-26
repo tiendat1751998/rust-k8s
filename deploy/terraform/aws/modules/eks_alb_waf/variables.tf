@@ -34,6 +34,10 @@ variable "kms_key_arn" {
   type = string
 }
 
+variable "backups_kms_key_arn" {
+  type = string
+}
+
 variable "runtime_secret_arn" {
   type = string
 }
@@ -58,6 +62,12 @@ variable "pty_recordings_bucket_arn" {
   type = string
 }
 
+variable "eks_cluster_arns" {
+  type        = list(string)
+  description = "Explicit EKS cluster ARNs permitted for eks:DescribeCluster (zero wildcard)"
+  default     = []
+}
+
 variable "eks_assume_role_arns" {
   type    = list(string)
   default = []
@@ -76,6 +86,12 @@ variable "acm_domain_name" {
 variable "enable_alb_mtls_trust_store" {
   type    = bool
   default = false
+}
+
+variable "alb_mtls_trust_store_arn" {
+  type        = string
+  description = "Existing ALB mTLS Trust Store ARN when enable_alb_mtls_trust_store = true"
+  default     = ""
 }
 
 variable "mtls_trust_store_ca_s3_bucket" {

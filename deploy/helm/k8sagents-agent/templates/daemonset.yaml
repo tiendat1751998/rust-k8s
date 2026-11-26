@@ -1,3 +1,4 @@
+{{- $roleArn := include "k8sagents-agent.roleArn" . -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -89,20 +90,26 @@ spec:
             {{- end }}
             - name: AWS_EC2_METADATA_DISABLED
               value: {{ .Values.config.awsEc2MetadataDisabled | quote }}
+            - name: AWS_WEB_IDENTITY_TOKEN_FILE
+              value: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+            {{- if $roleArn }}
+            - name: AWS_ROLE_ARN
+              value: {{ $roleArn | quote }}
+            {{- end }}
             - name: RUST_LOG
               value: {{ .Values.config.rustLog | quote }}
           {{- if .Values.probes.enabled }}
           livenessProbe:
-            httpGet:
-              host: 127.0.0.1
-              path: /healthz
-              port: 9100
+            exec:
+              command:
+                - /usr/local/bin/k8s-agent
+                - --healthcheck
             {{- toYaml .Values.probes.liveness | nindent 12 }}
           readinessProbe:
-            httpGet:
-              host: 127.0.0.1
-              path: /healthz
-              port: 9100
+            exec:
+              command:
+                - /usr/local/bin/k8s-agent
+                - --healthcheck
             {{- toYaml .Values.probes.readiness | nindent 12 }}
           {{- end }}
           resources:
@@ -110,6 +117,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: aws-iam-token
+              mountPath: /var/run/secrets/eks.amazonaws.com/serviceaccount
+              readOnly: true
             - name: certs
               mountPath: {{ .Values.config.mtlsCertDir | quote }}
             - name: host-proc
@@ -127,6 +137,14 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: aws-iam-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: sts.amazonaws.com
+                  expirationSeconds: 86400
+                  path: token
         - name: certs
           {{- if eq .Values.persistence.type "hostPath" }}
           hostPath:

@@ -18,7 +18,7 @@ variable "environment" {
 
 variable "vpc_cidr" {
   type        = string
-  description = "Primary VPC IPv4 CIDR block"
+  description = "Primary IPv4 CIDR block for the VPC"
   default     = "10.20.0.0/16"
 }
 
@@ -41,6 +41,11 @@ variable "eks_oidc_issuer_url" {
 variable "eks_allowed_security_group_ids" {
   type        = list(string)
   description = "EKS node/cluster security group IDs allowed to reach RDS PostgreSQL 5432"
+
+  validation {
+    condition     = length(var.eks_allowed_security_group_ids) > 0
+    error_message = "eks_allowed_security_group_ids must contain at least one EKS security group ID."
+  }
 }
 
 variable "k8s_namespace" {
@@ -118,6 +123,12 @@ variable "pty_recordings_retention_days" {
   default = 365
 }
 
+variable "eks_cluster_arns" {
+  type        = list(string)
+  description = "Optional explicit EKS cluster ARNs for control-plane eks:DescribeCluster"
+  default     = []
+}
+
 variable "eks_assume_role_arns" {
   type    = list(string)
   default = []
@@ -136,6 +147,12 @@ variable "acm_domain_name" {
 variable "enable_alb_mtls_trust_store" {
   type    = bool
   default = false
+}
+
+variable "alb_mtls_trust_store_arn" {
+  type        = string
+  description = "Existing ALB mTLS Trust Store ARN when enable_alb_mtls_trust_store = true"
+  default     = ""
 }
 
 variable "mtls_trust_store_ca_s3_bucket" {

@@ -18,8 +18,9 @@ agent_sa_name         = "k8sagents-agent"
 acm_domain_name = "console.k8sagents.example.com"
 waf_rate_limit  = 2000
 
-# Optional ALB mTLS Trust Store (requires S3 bucket/key holding agent CA PEM)
+# Optional ALB mTLS Trust Store (provide existing Trust Store ARN or S3 CA bundle bucket/key)
 enable_alb_mtls_trust_store   = false
+alb_mtls_trust_store_arn      = ""
 mtls_trust_store_ca_s3_bucket = ""
 mtls_trust_store_ca_s3_key    = ""
 

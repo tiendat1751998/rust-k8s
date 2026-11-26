@@ -104,10 +104,24 @@ resource "aws_acm_certificate" "alb" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-alb-cert" })
 }
 
+resource "terraform_data" "alb_mtls_guard" {
+  input = {
+    enable_alb_mtls_trust_store = var.enable_alb_mtls_trust_store
+    alb_mtls_trust_store_arn    = var.alb_mtls_trust_store_arn
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_alb_mtls_trust_store || var.alb_mtls_trust_store_arn != "" || (var.mtls_trust_store_ca_s3_bucket != "" && var.mtls_trust_store_ca_s3_key != "")
+      error_message = "enable_alb_mtls_trust_store = true requires non-empty alb_mtls_trust_store_arn (or mtls_trust_store_ca_s3_bucket and mtls_trust_store_ca_s3_key)."
+    }
+  }
+}
+
 resource "aws_lb_trust_store" "agent_mtls" {
-  count                              = var.enable_alb_mtls_trust_store ? 1 : 0
-  name                               = "${var.name_prefix}-agent-mtls"
-  ca_certificates_bundle_s3_bucket   = var.mtls_trust_store_ca_s3_bucket
-  ca_certificates_bundle_s3_key      = var.mtls_trust_store_ca_s3_key
-  tags                               = var.tags
+  count                            = var.enable_alb_mtls_trust_store && var.alb_mtls_trust_store_arn == "" ? 1 : 0
+  name                             = "${var.name_prefix}-agent-mtls"
+  ca_certificates_bundle_s3_bucket = var.mtls_trust_store_ca_s3_bucket
+  ca_certificates_bundle_s3_key    = var.mtls_trust_store_ca_s3_key
+  tags                             = var.tags
 }

@@ -4,9 +4,11 @@ resource "aws_db_subnet_group" "main" {
   tags       = merge(var.tags, { Name = "${var.name_prefix}-pg16-subnets" })
 }
 
+# Explicit zero-egress security group: omitting `egress` removes AWS default wildcard outbound
+# so RDS instances cannot initiate arbitrary outbound connections.
 resource "aws_security_group" "rds" {
   name_prefix = "${var.name_prefix}-rds-"
-  description = "Allow PostgreSQL 5432 strictly from approved EKS security groups"
+  description = "Allow PostgreSQL 5432 strictly from approved EKS security groups (zero outbound egress)"
   vpc_id      = var.vpc_id
 
   ingress {
@@ -103,6 +105,20 @@ resource "aws_iam_role_policy" "rds_proxy" {
   name   = "${var.name_prefix}-rds-proxy"
   role   = aws_iam_role.rds_proxy[0].id
   policy = data.aws_iam_policy_document.rds_proxy_secrets[0].json
+}
+
+resource "terraform_data" "rds_proxy_guard" {
+  input = {
+    enable_rds_proxy  = var.enable_rds_proxy
+    proxy_secret_arns = var.proxy_secret_arns
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_rds_proxy || length(var.proxy_secret_arns) > 0
+      error_message = "enable_rds_proxy = true requires non-empty proxy_secret_arns / rds_proxy_secret_arns."
+    }
+  }
 }
 
 resource "aws_db_proxy" "main" {

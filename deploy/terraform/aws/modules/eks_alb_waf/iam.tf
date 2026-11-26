@@ -40,6 +40,17 @@ data "aws_iam_policy_document" "control_plane_policy" {
   }
 
   statement {
+    sid       = "KmsDecryptBackupsForAuditor"
+    actions   = ["kms:Decrypt", "kms:DescribeKey"]
+    resources = [var.backups_kms_key_arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["s3.${data.aws_region.current.name}.amazonaws.com"]
+    }
+  }
+
+  statement {
     sid       = "SecretsManagerRuntimeOnly"
     actions   = ["secretsmanager:GetSecretValue"]
     resources = [var.runtime_secret_arn]
@@ -53,14 +64,18 @@ data "aws_iam_policy_document" "control_plane_policy" {
 
   statement {
     sid       = "S3BackupsReadOnlyAuditor"
-    actions   = ["s3:HeadObject", "s3:GetObject"]
+    actions   = ["s3:GetObject"]
     resources = ["${var.backups_bucket_arn}/*"]
   }
 
   statement {
-    sid       = "DenyBackupsBucketMutations"
-    effect    = "Deny"
-    actions   = ["s3:Delete*", "s3:Put*"]
+    sid    = "DenyBackupsBucketMutations"
+    effect = "Deny"
+    actions = [
+      "s3:Delete*",
+      "s3:Put*",
+      "s3:BypassGovernanceRetention",
+    ]
     resources = [var.backups_bucket_arn, "${var.backups_bucket_arn}/*"]
   }
 
@@ -85,10 +100,13 @@ data "aws_iam_policy_document" "control_plane_policy" {
     ]
   }
 
-  statement {
-    sid       = "EksDescribeClusters"
-    actions   = ["eks:DescribeCluster"]
-    resources = ["*"]
+  dynamic "statement" {
+    for_each = length(var.eks_cluster_arns) > 0 ? [1] : []
+    content {
+      sid       = "EksDescribeScopedClusters"
+      actions   = ["eks:DescribeCluster"]
+      resources = var.eks_cluster_arns
+    }
   }
 
   dynamic "statement" {
@@ -202,10 +220,11 @@ data "aws_iam_policy_document" "agent_policy" {
     sid    = "DenyReadDeleteAndRetentionOverride"
     effect = "Deny"
     actions = [
-      "s3:GetObject",
-      "s3:DeleteObject",
-      "s3:DeleteObjectVersion",
+      "s3:GetObject*",
+      "s3:DeleteObject*",
       "s3:PutObjectRetention",
+      "s3:PutObjectLegalHold",
+      "s3:BypassGovernanceRetention",
     ]
     resources = [var.backups_bucket_arn, "${var.backups_bucket_arn}/*"]
   }
@@ -213,7 +232,12 @@ data "aws_iam_policy_document" "agent_policy" {
   statement {
     sid       = "KmsEncryptBackups"
     actions   = ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"]
-    resources = [var.kms_key_arn]
+    resources = [var.backups_kms_key_arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["s3.${data.aws_region.current.name}.amazonaws.com"]
+    }
   }
 }
 

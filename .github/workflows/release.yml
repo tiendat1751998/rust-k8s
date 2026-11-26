@@ -20,27 +20,26 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      security-events: write
     outputs:
       cp_ref: ${{ steps.refs.outputs.cp_ref }}
       agent_ref: ${{ steps.refs.outputs.agent_ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
       - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - name: Login to Amazon ECR
         id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
       - name: Setup QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build & push control-plane image
         id: build_cp
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile
@@ -53,7 +52,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=control-plane
       - name: Build & push k8s-agent image
         id: build_agent
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/Dockerfile.agent
@@ -70,33 +69,33 @@ jobs:
           echo "cp_ref=${{ steps.ecr.outputs.registry }}/${{ env.CONTROL_PLANE_REPO }}@${{ steps.build_cp.outputs.digest }}" >> "$GITHUB_OUTPUT"
           echo "agent_ref=${{ steps.ecr.outputs.registry }}/${{ env.AGENT_REPO }}@${{ steps.build_agent.outputs.digest }}" >> "$GITHUB_OUTPUT"
       - name: Generate CycloneDX SBOM (control-plane)
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           image: ${{ steps.refs.outputs.cp_ref }}
           format: cyclonedx-json
           output-file: control-plane.cdx.json
       - name: Generate CycloneDX SBOM (k8s-agent)
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           image: ${{ steps.refs.outputs.agent_ref }}
           format: cyclonedx-json
           output-file: k8s-agent.cdx.json
       - name: Trivy scan control-plane (CRITICAL/HIGH fail gate)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
           image-ref: ${{ steps.refs.outputs.cp_ref }}
           format: table
           exit-code: "1"
           severity: CRITICAL,HIGH
       - name: Trivy scan k8s-agent (CRITICAL/HIGH fail gate)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
           image-ref: ${{ steps.refs.outputs.agent_ref }}
           format: table
           exit-code: "1"
           severity: CRITICAL,HIGH
       - name: Install Cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
       - name: Keyless sign & attest ECR digests
         env:
           COSIGN_YES: "true"
@@ -106,7 +105,7 @@ jobs:
           cosign sign "${{ steps.refs.outputs.agent_ref }}"
           cosign attest --type cyclonedx --predicate k8s-agent.cdx.json "${{ steps.refs.outputs.agent_ref }}"
       - name: Upload SBOM artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sboms
           path: |
@@ -122,14 +121,14 @@ jobs:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install zig & cargo-zigbuild
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-zigbuild,zig
       - name: Compile static musl k8s-agent (no test-support)
@@ -142,7 +141,7 @@ jobs:
             exit 1
           fi
           cp "$bin" "k8s-agent-${{ matrix.target }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: k8s-agent-${{ matrix.target }}
           path: k8s-agent-${{ matrix.target }}
@@ -153,16 +152,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
+      - name: Generate SHA256SUMS & sign binaries
         working-directory: dist
-        run: sha256sum k8s-agent-* *.cdx.json > SHA256SUMS
+        env:
+          COSIGN_YES: "true"
+        run: |
+          sha256sum k8s-agent-* *.cdx.json > SHA256SUMS
+          for f in SHA256SUMS k8s-agent-*; do
+            cosign sign-blob --yes --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
+          done
       - name: Publish Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           body: |

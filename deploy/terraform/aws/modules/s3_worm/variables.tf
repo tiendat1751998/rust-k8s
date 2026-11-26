@@ -6,6 +6,10 @@ variable "kms_key_arn" {
   type = string
 }
 
+variable "backups_kms_key_arn" {
+  type = string
+}
+
 variable "backups_retention_days" {
   type    = number
   default = 30

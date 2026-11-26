@@ -1,3 +1,5 @@
+{{- $roleArn := include "k8sagents-control-plane.roleArn" . -}}
+{{- $srvSecret := coalesce .Values.agentMtls.directListener.serverSecretName .Values.agentMtls.directListener.serverTlsSecretName -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -63,6 +65,8 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            # NOTE: Requires IPv4 pod CIDR (`http://$(POD_IP):8081`); encrypt pod-to-pod mesh
+            # traffic via EKS CNI WireGuard/IPsec or VPC node-level encryption.
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -101,6 +105,12 @@ spec:
             {{- end }}
             - name: AWS_EC2_METADATA_DISABLED
               value: {{ .Values.config.awsEc2MetadataDisabled | quote }}
+            - name: AWS_WEB_IDENTITY_TOKEN_FILE
+              value: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+            {{- if $roleArn }}
+            - name: AWS_ROLE_ARN
+              value: {{ $roleArn | quote }}
+            {{- end }}
             {{- if .Values.config.secretsManagerSecretId }}
             - name: SECRETS_MANAGER_SECRET_ID
               value: {{ .Values.config.secretsManagerSecretId | quote }}
@@ -125,6 +135,8 @@ spec:
               value: {{ .Values.config.appRequireFourEyesDefault | quote }}
             - name: AGENT_REQUIRE_MTLS
               value: {{ .Values.config.agentRequireMtls | quote }}
+            - name: AGENT_MTLS_PROXY_HEADER_MODE
+              value: {{ .Values.agentMtls.proxyHeaderMode | default "off" | quote }}
             - name: AGENT_CERT_TTL_DAYS
               value: {{ .Values.config.agentCertTtlDays | quote }}
             {{- if .Values.agentMtls.caSecretName }}
@@ -157,6 +169,7 @@ spec:
             {{- end }}
             - name: METRICS_PUBLIC_ALLOW
               value: {{ .Values.config.metricsPublicAllow | quote }}
+            {{- if .Values.secrets.runtimeSecretName }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -192,7 +205,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.runtimeSecretName }}
                   key: {{ .Values.secrets.metricsScrapeTokenKey }}
-                  optional: {{ if eq .Values.config.metricsPublicAllow "true" }}true{{ else }}false{{ end }}
+                  optional: {{ if or (eq .Values.config.metricsPublicAllow "true") (ne .Values.config.secretsManagerSecretId "") }}true{{ else }}false{{ end }}
+            {{- end }}
           startupProbe:
             httpGet:
               path: /healthz
@@ -213,12 +227,15 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: aws-iam-token
+              mountPath: /var/run/secrets/eks.amazonaws.com/serviceaccount
+              readOnly: true
             {{- if .Values.agentMtls.caSecretName }}
             - name: agent-ca
               mountPath: /etc/k8s-control/pki
               readOnly: true
             {{- end }}
-            {{- if .Values.agentMtls.directListener.enabled }}
+            {{- if and .Values.agentMtls.directListener.enabled $srvSecret }}
             - name: agent-mtls-server
               mountPath: /etc/k8s-control/mtls-server
               readOnly: true
@@ -226,16 +243,24 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: aws-iam-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: sts.amazonaws.com
+                  expirationSeconds: 86400
+                  path: token
         {{- if .Values.agentMtls.caSecretName }}
         - name: agent-ca
           secret:
             secretName: {{ .Values.agentMtls.caSecretName }}
             defaultMode: 0400
         {{- end }}
-        {{- if .Values.agentMtls.directListener.enabled }}
+        {{- if and .Values.agentMtls.directListener.enabled $srvSecret }}
         - name: agent-mtls-server
           secret:
-            secretName: {{ .Values.agentMtls.directListener.serverTlsSecretName }}
+            secretName: {{ $srvSecret }}
             defaultMode: 0400
         {{- end }}
       {{- with .Values.nodeSelector }}

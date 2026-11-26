@@ -8,8 +8,10 @@ COPY frontend-vue/ ./
 RUN npm run build
 
 FROM rust:1.100-bookworm AS rust-builder
+ARG RDS_BUNDLE_SHA256=90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b
 WORKDIR /app
 
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -20,6 +22,7 @@ RUN apt-get update \
        https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     && test -s /etc/ssl/rds/global-bundle.pem \
     && grep -q "BEGIN CERTIFICATE" /etc/ssl/rds/global-bundle.pem \
+    && echo "${RDS_BUNDLE_SHA256}  /etc/ssl/rds/global-bundle.pem" | sha256sum -c - \
     && chmod 0644 /etc/ssl/rds/global-bundle.pem
 
 COPY Cargo.toml Cargo.lock ./

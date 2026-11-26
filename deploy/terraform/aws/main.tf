@@ -48,6 +48,7 @@ module "s3_worm" {
 
   name_prefix                   = var.name_prefix
   kms_key_arn                   = module.kms_secrets.kms_key_arn
+  backups_kms_key_arn           = module.kms_secrets.backups_kms_key_arn
   backups_retention_days        = var.backups_retention_days
   audit_siem_retention_days     = var.audit_siem_retention_days
   pty_recordings_retention_days = var.pty_recordings_retention_days
@@ -65,16 +66,19 @@ module "eks_alb_waf" {
   migrator_sa_name              = var.migrator_sa_name
   agent_sa_name                 = var.agent_sa_name
   kms_key_arn                   = module.kms_secrets.kms_key_arn
+  backups_kms_key_arn           = module.kms_secrets.backups_kms_key_arn
   runtime_secret_arn            = module.kms_secrets.runtime_secret_arn
   migrator_secret_arn           = module.kms_secrets.migrator_secret_arn
   rds_resource_id               = module.rds.resource_id
   backups_bucket_arn            = module.s3_worm.backups_bucket_arn
   audit_siem_bucket_arn         = module.s3_worm.audit_siem_bucket_arn
   pty_recordings_bucket_arn     = module.s3_worm.pty_recordings_bucket_arn
+  eks_cluster_arns              = var.eks_cluster_arns
   eks_assume_role_arns          = var.eks_assume_role_arns
   waf_rate_limit                = var.waf_rate_limit
   acm_domain_name               = var.acm_domain_name
   enable_alb_mtls_trust_store   = var.enable_alb_mtls_trust_store
+  alb_mtls_trust_store_arn      = var.alb_mtls_trust_store_arn
   mtls_trust_store_ca_s3_bucket = var.mtls_trust_store_ca_s3_bucket
   mtls_trust_store_ca_s3_key    = var.mtls_trust_store_ca_s3_key
   tags                          = local.common_tags

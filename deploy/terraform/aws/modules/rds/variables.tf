@@ -13,6 +13,11 @@ variable "db_subnet_ids" {
 variable "allowed_security_group_ids" {
   type        = list(string)
   description = "EKS security group IDs permitted to connect on TCP 5432"
+
+  validation {
+    condition     = length(var.allowed_security_group_ids) > 0
+    error_message = "allowed_security_group_ids must contain at least one EKS security group ID."
+  }
 }
 
 variable "kms_key_arn" {

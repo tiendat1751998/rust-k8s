@@ -45,7 +45,6 @@ async function openSession(): Promise<void> {
     if (!props.open || !props.workload) return;
     const rawId = extractRawWorkloadId(props.workload);
     const params = new URLSearchParams({
-      ticket,
       workspace_id: workspaceId,
       cmd: `${shellCmd.value} -i`,
       cols: '120',
@@ -58,6 +57,7 @@ async function openSession(): Promise<void> {
       buildWsUrl(
         `/api/v1/workloads/${encodeURIComponent(props.workload.runtime)}/${encodeURIComponent(rawId)}/exec?${params.toString()}`,
       ),
+      ticket,
     );
   } catch (err) {
     ticketError.value = err instanceof Error ? err.message : 'Unable to start container exec session.';

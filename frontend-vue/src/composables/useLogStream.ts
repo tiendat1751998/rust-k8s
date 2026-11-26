@@ -113,7 +113,6 @@ export function useLogStream() {
     if (disposed) return;
 
     const params = new URLSearchParams({
-      ticket,
       workspace_id: workspaceId,
       node_id: opts.nodeId,
       tail_lines: String(opts.tailLines ?? 100),
@@ -121,7 +120,10 @@ export function useLogStream() {
     if (opts.source && opts.source !== 'all') params.set('source', opts.source);
     if (opts.filter?.trim()) params.set('filter', opts.filter.trim());
 
-    const ws = new WebSocket(buildWsUrl(`/api/v1/logs/stream?${params.toString()}`));
+    const ws = new WebSocket(
+      buildWsUrl(`/api/v1/logs/stream?${params.toString()}`),
+      ['k8sagents-v1', `k8sagents-ticket.${ticket}`],
+    );
     activeSockets.push(ws);
 
     ws.onopen = () => {

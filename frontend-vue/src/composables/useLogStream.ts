@@ -109,7 +109,7 @@ export function useLogStream() {
     tailLines?: number;
   }): Promise<void> {
     const workspaceId = requireWorkspaceId(auth.workspaceId);
-    const ticket = await apiClient.getWsTicket('logs');
+    const ticket = await apiClient.getWsTicket('logs', opts.nodeId);
     if (disposed) return;
 
     const params = new URLSearchParams({

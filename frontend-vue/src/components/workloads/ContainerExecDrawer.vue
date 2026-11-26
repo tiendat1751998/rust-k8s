@@ -36,14 +36,23 @@ function updateMobile(): void {
   isMobile.value = window.innerWidth < 768;
 }
 
+function resolveExecTargetId(workload: WorkloadSummary, rawId: string): string {
+  if (workload.runtime !== 'k8s') return rawId;
+  const parts = rawId.split(':');
+  if (parts.length === 3) return `pod:${parts[1]}:${parts[2]}`;
+  if (parts.length === 2) return `pod:${rawId}`;
+  return `pod:${workload.namespace || 'default'}:${rawId}`;
+}
+
 async function openSession(): Promise<void> {
   if (!props.open || !props.workload) return;
   ticketError.value = null;
   try {
     const workspaceId = requireWorkspaceId(auth.workspaceId);
-    const ticket = await apiClient.getWsTicket('exec');
-    if (!props.open || !props.workload) return;
     const rawId = extractRawWorkloadId(props.workload);
+    const execTargetId = resolveExecTargetId(props.workload, rawId);
+    const ticket = await apiClient.getWsTicket('exec', execTargetId);
+    if (!props.open || !props.workload) return;
     const params = new URLSearchParams({
       workspace_id: workspaceId,
       cmd: `${shellCmd.value} -i`,

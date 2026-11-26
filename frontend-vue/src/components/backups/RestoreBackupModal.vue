@@ -93,6 +93,8 @@ async function submitRestore(): Promise<void> {
       const token = await app.requestStepUp({
         actionSummary: 'Execute Live Backup Restore',
         resourceId: props.run.id,
+        action: 'backup.restore',
+        targetId: props.run.id,
       });
       if (!token) {
         errorMessage.value = 'Step-up TOTP verification was cancelled.';

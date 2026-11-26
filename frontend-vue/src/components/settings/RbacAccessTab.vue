@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, useId } from 'vue';
 import {
   addWorkspaceMember,
   createApiKey,
+  inviteWorkspaceMember,
   removeWorkspaceMember,
   revokeApiKey,
   updateWorkspaceMemberRole,
@@ -10,6 +11,7 @@ import {
   type CreatedApiKeyDto,
   type WorkspaceMemberDto,
 } from '@/api/settings';
+import { useAppStore } from '@/stores/appStore';
 import type { WorkspaceRole } from '@/stores/authStore';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
@@ -28,6 +30,7 @@ const emit = defineEmits<{
   reload: [];
 }>();
 
+const app = useAppStore();
 const inviteEmailId = `rbac-email-${useId()}`;
 const inviteRoleId = `rbac-role-${useId()}`;
 const keyLabelId = `ak-label-${useId()}`;
@@ -35,8 +38,10 @@ const keyLabelId = `ak-label-${useId()}`;
 const search = ref('');
 const roleFilter = ref<'all' | WorkspaceRole>('all');
 const inviteOpen = ref(false);
+const inviteMode = ref<'add' | 'invite'>('add');
 const inviteEmail = ref('');
 const inviteRole = ref<WorkspaceRole>('operator');
+const issuedInviteToken = ref<string | null>(null);
 const keyFormOpen = ref(false);
 const keyLabel = ref('');
 const createdApiKey = ref<CreatedApiKeyDto | null>(null);
@@ -71,12 +76,40 @@ const filteredMembers = computed(() => {
   });
 });
 
+function openMemberForm(mode: 'add' | 'invite'): void {
+  if (inviteOpen.value && inviteMode.value === mode) {
+    inviteOpen.value = false;
+  } else {
+    inviteMode.value = mode;
+    inviteOpen.value = true;
+  }
+}
+
 async function submitInvite(): Promise<void> {
-  if (!inviteEmail.value.trim()) return;
+  const trimmedEmail = inviteEmail.value.trim();
+  if (!trimmedEmail) return;
   localError.value = null;
   busyId.value = 'invite';
   try {
-    await addWorkspaceMember({ email: inviteEmail.value.trim(), role: inviteRole.value });
+    const normalizedEmail = trimmedEmail.toLowerCase();
+    let stepUpToken: string | undefined;
+    if (inviteRole.value === 'admin') {
+      const action = inviteMode.value === 'invite' ? 'member.invite_admin' : 'member.add_admin';
+      const token = await app.requestStepUp({
+        actionSummary: `${inviteMode.value === 'invite' ? 'Invite' : 'Add'} Admin (${normalizedEmail})`,
+        resourceId: normalizedEmail,
+        action,
+        targetId: normalizedEmail,
+      });
+      if (!token) return;
+      stepUpToken = token;
+    }
+    if (inviteMode.value === 'invite') {
+      const res = await inviteWorkspaceMember({ email: trimmedEmail, role: inviteRole.value }, stepUpToken);
+      issuedInviteToken.value = res.data.token;
+    } else {
+      await addWorkspaceMember({ email: trimmedEmail, role: inviteRole.value }, stepUpToken);
+    }
     inviteEmail.value = '';
     inviteOpen.value = false;
     emit('reload');
@@ -94,7 +127,21 @@ async function onRoleChange(member: WorkspaceMemberDto, event: Event): Promise<v
   localError.value = null;
   busyId.value = member.user_id;
   try {
-    await updateWorkspaceMemberRole(member.user_id, nextRole);
+    let stepUpToken: string | undefined;
+    if (member.role !== 'admin' && nextRole === 'admin') {
+      const token = await app.requestStepUp({
+        actionSummary: `Promote ${member.email} to Admin`,
+        resourceId: member.user_id,
+        action: 'member.promote_admin',
+        targetId: member.user_id,
+      });
+      if (!token) {
+        select.value = member.role;
+        return;
+      }
+      stepUpToken = token;
+    }
+    await updateWorkspaceMemberRole(member.user_id, nextRole, stepUpToken);
     emit('reload');
   } catch (err) {
     select.value = member.role;
@@ -164,6 +211,7 @@ async function copyNewKey(): Promise<void> {
 onUnmounted(() => {
   if (copyTimer) clearTimeout(copyTimer);
   createdApiKey.value = null;
+  issuedInviteToken.value = null;
 });
 </script>
 
@@ -183,8 +231,11 @@ onUnmounted(() => {
         </select>
       </template>
       <template #actions>
-        <button type="button" class="btn btn-secondary btn-sm" @click="inviteOpen = !inviteOpen">
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="add-member-toggle-btn" @click="openMemberForm('add')">
           Add Member
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="invite-member-toggle-btn" @click="openMemberForm('invite')">
+          Invite Member
         </button>
         <button type="button" class="btn btn-primary btn-sm" @click="keyFormOpen = !keyFormOpen">
           Create API Key
@@ -192,21 +243,31 @@ onUnmounted(() => {
       </template>
     </FilterToolbar>
 
-    <form v-if="inviteOpen" class="card inline-form" @submit.prevent="submitInvite">
+    <form v-if="inviteOpen" class="card inline-form" data-testid="member-submit-form" @submit.prevent="submitInvite">
       <div class="field-group inline-grow">
-        <label :for="inviteEmailId" class="field-label">Existing User Email</label>
-        <input :id="inviteEmailId" v-model="inviteEmail" type="email" class="input input-sm" placeholder="operator@local" required />
+        <label :for="inviteEmailId" class="field-label">{{ inviteMode === 'invite' ? 'Invite Email' : 'Existing User Email' }}</label>
+        <input :id="inviteEmailId" v-model="inviteEmail" data-testid="member-email-input" type="email" class="input input-sm" placeholder="operator@local" required />
       </div>
       <div class="field-group">
         <label :for="inviteRoleId" class="field-label">Role</label>
-        <select :id="inviteRoleId" v-model="inviteRole" class="select select-sm">
+        <select :id="inviteRoleId" v-model="inviteRole" data-testid="member-role-select" class="select select-sm">
           <option value="viewer">viewer</option>
           <option value="operator">operator</option>
           <option value="admin">admin</option>
         </select>
       </div>
-      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'invite'">Add</button>
+      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'invite'">
+        {{ inviteMode === 'invite' ? 'Invite' : 'Add' }}
+      </button>
     </form>
+
+    <div v-if="issuedInviteToken" class="card reveal-box" role="status">
+      <div class="reveal-head">
+        <span class="font-semibold">Invitation Token Issued (shown once)</span>
+        <button type="button" class="btn btn-ghost btn-xs" @click="issuedInviteToken = null">Dismiss</button>
+      </div>
+      <code class="font-mono key-plain">{{ issuedInviteToken }}</code>
+    </div>
 
     <form v-if="keyFormOpen" class="card inline-form" @submit.prevent="submitCreateKey">
       <div class="field-group inline-grow">

@@ -148,7 +148,7 @@ export async function drainHost(
 ): Promise<ApiEnvelope<DrainOutcomeDto>> {
   return apiClient.request<DrainOutcomeDto>(
     `/api/v1/hosts/${encodeURIComponent(hostId)}/drain`,
-    { method: 'POST', stepUpToken },
+    { method: 'POST', stepUpToken, stepUpAction: 'host.drain', stepUpTargetId: hostId },
   );
 }
 
@@ -158,7 +158,7 @@ export async function deleteHost(
 ): Promise<ApiEnvelope<{ id: string; deleted: boolean }>> {
   return apiClient.request<{ id: string; deleted: boolean }>(
     `/api/v1/hosts/${encodeURIComponent(hostId)}`,
-    { method: 'DELETE', stepUpToken },
+    { method: 'DELETE', stepUpToken, stepUpAction: 'host.delete', stepUpTargetId: hostId },
   );
 }
 
@@ -197,6 +197,6 @@ export async function deleteCluster(
 ): Promise<ApiEnvelope<{ id: string; deleted: boolean }>> {
   return apiClient.request<{ id: string; deleted: boolean }>(
     `/api/v1/clusters/${encodeURIComponent(clusterId)}`,
-    { method: 'DELETE', stepUpToken },
+    { method: 'DELETE', stepUpToken, stepUpAction: 'cluster.delete', stepUpTargetId: clusterId },
   );
 }

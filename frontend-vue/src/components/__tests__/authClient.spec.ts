@@ -176,15 +176,18 @@ describe('T013 Auth, API Client & Router Guards', () => {
 
       if (url.endsWith('/api/v1/auth/step-up')) {
         const parsed = JSON.parse(String(init?.body ?? '{}'));
-        expect(parsed.totp_code).toBe('654321');
-        return jsonResponse({
-          data: { step_up_token: 'stepup-once-xyz' },
-          meta: { request_id: 'req-su' },
-        });
+        expect(['654321', '112233']).toContain(parsed.totp_code);
+        if (parsed.totp_code === '654321') {
+          expect(parsed).toEqual({ totp_code: '654321', action: 'drain_node', target_id: 'node-1' });
+          return jsonResponse({ data: { step_up_token: 'stepup-once-xyz' }, meta: { request_id: 'req-su' } });
+        }
+        expect(parsed).toEqual({ totp_code: '112233', action: 'host.pty', target_id: 'node-1' });
+        return jsonResponse({ data: { step_up_token: 'stepup-pty-1' }, meta: { request_id: 'req-su2' } });
       }
 
       if (url.endsWith('/api/v1/auth/ws-ticket')) {
         expect(headers.get('X-Step-Up-Token')).toBe('stepup-pty-1');
+        expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({ scope: 'pty', target_id: 'node-1' });
         return jsonResponse({
           data: { ticket: 'ws-ticket-abc' },
           meta: { request_id: 'req-ws' },
@@ -222,7 +225,9 @@ describe('T013 Auth, API Client & Router Guards', () => {
     await nextTick();
     expect(document.body.querySelector('#step-up-totp-code')).toBeNull();
 
-    const ticket = await apiClient.getWsTicket('pty', 'stepup-pty-1');
+    const directStepUp = await apiClient.stepUp('112233', 'host.pty', 'node-1');
+    expect(directStepUp).toBe('stepup-pty-1');
+    const ticket = await apiClient.getWsTicket('pty', 'node-1', directStepUp);
     expect(ticket).toBe('ws-ticket-abc');
     wrapper.unmount();
   });

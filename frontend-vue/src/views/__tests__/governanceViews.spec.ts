@@ -160,6 +160,7 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
       verifyCalled: false,
       restoreHeaders: null as Headers | null,
       restoreBody: null as Record<string, unknown> | null,
+      stepUpBody: null as Record<string, unknown> | null,
       runFetchCount: 0,
     };
     const validPubKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -185,7 +186,10 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
         captured.restoreBody = JSON.parse(String(init?.body ?? '{}'));
         return jsonRes({ data: { run: runs[0], dry_run: false, message: 'restored', detail: null }, meta: { request_id: 'r-rst' } });
       }
-      if (url.includes('/api/v1/auth/step-up') && method === 'POST') return jsonRes({ data: { step_up_token: 'sup-restore-1' }, meta: { request_id: 'r-su' } });
+      if (url.includes('/api/v1/auth/step-up') && method === 'POST') {
+        captured.stepUpBody = JSON.parse(String(init?.body ?? '{}'));
+        return jsonRes({ data: { step_up_token: 'sup-restore-1' }, meta: { request_id: 'r-su' } });
+      }
       if (url.includes('/api/v1/backups/runs')) {
         captured.runFetchCount += 1;
         return jsonRes({ data: runs, meta: { request_id: 'r-runs', has_more: false } });
@@ -238,6 +242,7 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     otpInput?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
     await flushPromises();
 
+    expect(captured.stepUpBody).toEqual({ totp_code: '123456', action: 'backup.restore', target_id: 'run-ok' });
     expect(captured.restoreHeaders?.get('X-Step-Up-Token')).toBe('sup-restore-1');
     expect(captured.restoreBody?.x25519_private_key).toBe(validPrivKey);
     expect(localStorage.getItem('x25519_private_key')).toBeNull();

@@ -24,26 +24,9 @@ use tokio::net::TcpListener;
 use url::Url;
 
 fn base_aws_cfg(region: &str) -> AwsEnvConfig {
-    AwsEnvConfig {
-        access_key_id: None,
-        secret_access_key: None,
-        session_token: None,
-        web_identity_token_file: None,
-        role_arn: None,
-        role_session_name: "test-session".to_owned(),
-        container_credentials_full_uri: None,
-        container_authorization_token_file: None,
-        container_authorization_token: None,
-        container_credentials_relative_uri: None,
-        ec2_metadata_disabled: true,
-        region: Some(region.to_owned()),
-        secrets_manager_secret_id: None,
-        sts_endpoint_override: None,
-        ecs_endpoint_override: None,
-        imds_endpoint_override: None,
-        kms_endpoint_override: None,
-        secrets_manager_endpoint_override: None,
-    }
+    let mut cfg = AwsEnvConfig::empty_defaults();
+    cfg.region = Some(region.to_owned());
+    cfg
 }
 
 async fn spawn_mock(app: Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -383,7 +366,9 @@ async fn kms_secrets_manager_sts_assume_role_eks_and_rds_iam_work() {
                     "SecretString": json!({
                         "JWT_SECRET": "sm-injected-jwt-secret-must-be-32-bytes",
                         "DATABASE_URL": "postgres://app:sm@127.0.0.1:5432/k8sagents",
+                        "METRICS_SCRAPE_TOKEN": "sm-injected-metrics-scrape-token",
                         "CRYPTO_BACKEND": "master_key",
+                        "METRICS_PUBLIC_ALLOW": "true",
                         "UNALLOWED_FLAG": "ignored"
                     }).to_string()
                 }))
@@ -398,11 +383,15 @@ async fn kms_secrets_manager_sts_assume_role_eks_and_rds_iam_work() {
     let mut env_vars = HashMap::from([("CRYPTO_BACKEND".to_owned(), "kms".to_owned())]);
     let applied =
         apply_secrets_manager_overlay(&mut env_vars, secret_payload.expose_secret()).unwrap();
-    assert_eq!(applied, 2);
-    assert_eq!(ALLOWED_SECRET_OVERLAY_KEYS.len(), 5);
+    assert_eq!(applied, 3);
+    assert_eq!(ALLOWED_SECRET_OVERLAY_KEYS.len(), 6);
     assert_eq!(
         env_vars.get("JWT_SECRET").map(String::as_str),
         Some("sm-injected-jwt-secret-must-be-32-bytes")
+    );
+    assert_eq!(
+        env_vars.get("METRICS_SCRAPE_TOKEN").map(String::as_str),
+        Some("sm-injected-metrics-scrape-token")
     );
     assert_eq!(
         env_vars.get("CRYPTO_BACKEND").map(String::as_str),
@@ -410,6 +399,7 @@ async fn kms_secrets_manager_sts_assume_role_eks_and_rds_iam_work() {
         "non-allowlisted keys in Secrets Manager JSON must NEVER overwrite env"
     );
     assert!(!env_vars.contains_key("UNALLOWED_FLAG"));
+    assert!(!env_vars.contains_key("METRICS_PUBLIC_ALLOW"));
     sm_srv.abort();
 
     // STS AssumeRole mock + deterministic EKS & RDS IAM presigned token tests

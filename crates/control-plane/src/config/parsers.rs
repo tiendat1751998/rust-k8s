@@ -57,6 +57,12 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
     let audit_siem_flush_interval = parse_secs(map, "AUDIT_SIEM_FLUSH_INTERVAL_SECS", 10, 3_600)?;
     let audit_chain_hmac_key = parse_optional_hex_key(map.remove("AUDIT_CHAIN_HMAC_KEY"))?;
     let agent_pki = super::mtls_obs::parse_agent_pki(map)?;
+    if agent_pki.proxy_header_mode != super::mtls_obs::AgentMtlsProxyHeaderMode::Off {
+        ensure!(
+            !trusted_proxy_cidrs.is_empty(),
+            "AGENT_MTLS_PROXY_HEADER_MODE requires non-empty TRUSTED_PROXY_CIDRS"
+        );
+    }
     let terminal = super::mtls_obs::parse_terminal_config(map, aws.region.as_deref())?;
     let rds = super::mtls_obs::parse_rds_config(map, aws.region.as_deref())?;
     let k8s = super::mtls_obs::parse_k8s_security(map)?;

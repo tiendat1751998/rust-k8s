@@ -30,12 +30,13 @@ const MAX_ERR_BODY_BYTES: usize = 4 * 1024;
 const AMZ_JSON_1_1: &str = "application/x-amz-json-1.1";
 
 /// Strict allowlist of boot environment keys that may be populated by `SECRETS_MANAGER_SECRET_ID`.
-pub const ALLOWED_SECRET_OVERLAY_KEYS: [&str; 5] = [
+pub const ALLOWED_SECRET_OVERLAY_KEYS: [&str; 6] = [
     "JWT_SIGNING_KEY_PEM",
     "JWT_SECRET",
     "DATABASE_URL",
     "INTERNAL_MESH_SHARED_SECRET",
     "MASTER_ENCRYPTION_KEY",
+    "METRICS_SCRAPE_TOKEN",
 ];
 
 /// Async AWS Secrets Manager JSON-RPC client using pure-Rust SigV4 request signing.

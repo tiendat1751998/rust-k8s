@@ -17,13 +17,14 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::config::IpCidr;
+use crate::config::{AgentMtlsProxyHeaderMode, IpCidr};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::server::DirectMtlsPeerCert;
 use crate::inventory::RuntimeKind;
 use crate::inventory::tokens::AuthenticatedNode;
 
+const X_AMZN_MTLS_CLIENTCERT_LEAF_HEADER: &str = "x-amzn-mtls-clientcert-leaf";
 const X_AMZN_MTLS_CLIENTCERT_HEADER: &str = "x-amzn-mtls-clientcert";
 const X_CLIENT_CERT_PEM_HEADER: &str = "x-client-cert-pem";
 
@@ -69,9 +70,12 @@ pub(crate) async fn authenticate_agent_mtls_peer(
         })?;
         verify_agent_node_cert_der_against_ca(&der.0, ca)
             .map_err(|err| AppError::new(ErrorCode::Unauthorized, err.to_string()))?
-    } else if let Some(raw_str) =
-        extract_single_proxy_cert_header(headers, peer.peer_ip, &state.config.trusted_proxy_cidrs)?
-    {
+    } else if let Some(raw_str) = extract_single_proxy_cert_header(
+        headers,
+        peer.peer_ip,
+        &state.config.trusted_proxy_cidrs,
+        state.config.agent_pki.proxy_header_mode,
+    )? {
         let ca = ca_cert_opt.ok_or_else(|| {
             AppError::new(ErrorCode::Unauthorized, "agent mTLS CA is not configured")
         })?;
@@ -186,14 +190,16 @@ fn extract_single_proxy_cert_header<'a>(
     headers: &'a HeaderMap,
     peer_ip: Option<IpAddr>,
     trusted: &[IpCidr],
+    mode: AgentMtlsProxyHeaderMode,
 ) -> Result<Option<&'a str>, AppError> {
-    let amzn_count = headers
-        .get_all(X_AMZN_MTLS_CLIENTCERT_HEADER)
-        .iter()
-        .count();
-    let pem_count = headers.get_all(X_CLIENT_CERT_PEM_HEADER).iter().count();
-    let total = amzn_count + pem_count;
-    if total == 0 {
+    let allowed_header = match mode {
+        AgentMtlsProxyHeaderMode::Off => return Ok(None),
+        AgentMtlsProxyHeaderMode::AmznLeaf => X_AMZN_MTLS_CLIENTCERT_LEAF_HEADER,
+        AgentMtlsProxyHeaderMode::AmznPassthrough => X_AMZN_MTLS_CLIENTCERT_HEADER,
+        AgentMtlsProxyHeaderMode::CustomPem => X_CLIENT_CERT_PEM_HEADER,
+    };
+    let count = headers.get_all(allowed_header).iter().count();
+    if count == 0 {
         return Ok(None);
     }
     if !is_trusted_proxy(peer_ip, trusted) {
@@ -202,15 +208,14 @@ fn extract_single_proxy_cert_header<'a>(
             "mTLS client cert proxy header rejected from untrusted source IP",
         ));
     }
-    if total > 1 {
+    if count > 1 {
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "ambiguous or duplicate client cert proxy headers",
         ));
     }
     let raw_hdr = headers
-        .get(X_AMZN_MTLS_CLIENTCERT_HEADER)
-        .or_else(|| headers.get(X_CLIENT_CERT_PEM_HEADER))
+        .get(allowed_header)
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing client cert header"))?;
     let raw_str = raw_hdr
         .to_str()
@@ -245,10 +250,10 @@ fn is_trusted_proxy(peer_ip: Option<IpAddr>, trusted: &[IpCidr]) -> bool {
 
 fn decode_proxy_leaf_pem(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
-    let decoded = if trimmed.contains("-----BEGIN CERTIFICATE-----") {
-        trimmed.to_owned()
-    } else if trimmed.contains('%') {
+    let decoded = if trimmed.contains('%') {
         percent_decode_utf8(trimmed)?
+    } else if trimmed.contains("-----BEGIN CERTIFICATE-----") {
+        trimmed.to_owned()
     } else if let Ok(bytes) = B64.decode(trimmed)
         && let Ok(text) = String::from_utf8(bytes)
     {
@@ -433,3 +438,7 @@ pub(crate) async fn record_pki_audit(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "mtls_auth_tests.rs"]
+mod tests;

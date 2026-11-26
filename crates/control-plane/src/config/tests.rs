@@ -423,6 +423,10 @@ fn parses_and_validates_wave14b_mtls_terminal_rds_k8s_and_obs_config() {
     let cfg = AppConfig::from_vars(vars).unwrap();
     assert!(cfg.agent_pki.require_mtls);
     assert_eq!(cfg.agent_pki.cert_ttl_days, 14);
+    assert_eq!(
+        cfg.agent_pki.proxy_header_mode,
+        AgentMtlsProxyHeaderMode::Off
+    );
     assert_eq!(cfg.terminal.idle_timeout.as_secs(), 900);
     assert_eq!(
         cfg.terminal.recordings_s3_uri.as_deref(),

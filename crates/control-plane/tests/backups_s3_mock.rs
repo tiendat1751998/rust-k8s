@@ -277,7 +277,10 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
             part_size_bytes: 64 * 1024,
             allow_insecure_http_for_tests: true,
         }),
+        aws_creds: None,
         secret_overrides: Default::default(),
+        allowed_volume_roots: vec![std::env::temp_dir()],
+        allowed_local_nfs_roots: vec![std::env::temp_dir()],
     };
     let manifest = execute_run_backup(
         &agent_cfg,
@@ -403,6 +406,7 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
                 dry_run: true,
                 x25519_private_key: SecretString::from(priv_hex_str.to_string()),
                 presigned_get_url: None,
+                expected_sha256_manifest: Some(manifest.sha256_manifest.clone()),
             },
         )
         .await
@@ -422,6 +426,7 @@ async fn live_mock_s3_agent_multipart_upload_and_ro_auditor_verify_plus_ssrf_gua
             dry_run: false,
             x25519_private_key: SecretString::from(priv_hex_str.to_string()),
             presigned_get_url: None,
+            expected_sha256_manifest: Some(nfs_manifest.sha256_manifest.clone()),
         },
     )
     .await

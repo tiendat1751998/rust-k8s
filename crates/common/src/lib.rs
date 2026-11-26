@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod ids;
+pub mod pki;
 pub mod redactor;
 pub mod s3;
 mod s3_sigv4;
@@ -16,6 +17,13 @@ pub use error::{
 };
 pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
+};
+pub use pki::{
+    AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,
+    GeneratedCa, P256PublicKey, P256SigningKey, PkiError, VerifiedCsr, extract_cert_metadata,
+    format_enroll_spiffe_uri, format_node_spiffe_uri, generate_agent_csr, generate_ca_cert,
+    parse_enroll_spiffe_uri, parse_enroll_token, parse_node_spiffe_uri, sign_agent_leaf_cert,
+    verify_agent_csr,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
 pub use s3::{

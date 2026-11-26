@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -218,6 +219,13 @@ where
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) => {
                         last_server_activity = Instant::now();
                     }
+                    Some(Ok(Message::Close(Some(cf)))) if cf.code == CloseCode::Away => {
+                        tracing::info!(
+                            reason = %cf.reason,
+                            "control-plane sent Close(1001 GoingAway); scheduling fast reconnect"
+                        );
+                        break Ok(SessionEndReason::ServerDraining);
+                    }
                     Some(Ok(Message::Close(_))) | None => {
                         break Ok(SessionEndReason::RemoteClosed);
                     }
@@ -232,7 +240,10 @@ where
 
     bridge_cancel.cancel();
     active_streams.close_all();
-    if matches!(end_res, Ok(SessionEndReason::RemoteClosed) | Err(_)) {
+    if matches!(
+        end_res,
+        Ok(SessionEndReason::RemoteClosed | SessionEndReason::ServerDraining) | Err(_)
+    ) {
         writer_cancel.cancel();
     }
     drop(frame_tx);

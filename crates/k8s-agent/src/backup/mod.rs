@@ -1,7 +1,9 @@
 //! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `volume_dir`).
 
+pub mod aws_creds;
 pub mod codec;
 pub mod crypto_stream;
+pub mod path_jail;
 pub mod pg_driver;
 pub mod s3_writer;
 pub mod secrets;
@@ -10,17 +12,17 @@ pub mod tar_guard;
 pub mod volume_tar;
 
 use std::collections::HashMap;
-use std::fs;
 use std::future::Future;
-use std::io::{self, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aws_creds::AwsCredentialProvider;
 
 use common::{
     BackupDestKind, BackupDriver, BackupManifestInfo, BackupRunId, ErrorCode, PolicyId,
     SecretRefName, WorkspaceId,
 };
-use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -33,20 +35,23 @@ use crypto_stream::{
 pub use pg_driver::{PgCommandSpec, build_pg_dump_spec, build_pg_restore_spec};
 use pg_driver::{execute_postgres_backup, execute_postgres_restore};
 use s3_writer::{
-    LocalNfsFileWriter, ParsedS3Uri, S3WriteOnlyClient, S3WriterConfig, S3WriterError,
-    upload_s3_from_receiver, validate_local_nfs_artifact_path, validate_local_nfs_dir,
+    DEFAULT_S3_PART_SIZE_BYTES, LocalNfsFileWriter, ParsedS3Uri, S3WriteOnlyClient, S3WriterConfig,
+    S3WriterError, upload_s3_from_receiver, validate_local_nfs_dir,
 };
 pub use secrets::{check_secrets_env_permissions, check_unix_mode, resolve_agent_secret};
-use volume_tar::{VolumeTarError, pack_volume_dir, unpack_volume_dir};
+use volume_tar::{
+    VolumeTarError, atomic_swap_staging_dir, pack_volume_dir, prepare_staging_dir,
+    unpack_volume_dir,
+};
 
 pub const DEFAULT_SECRETS_ENV_PATH: &str = "/etc/k8s-agent/secrets.env";
-const RESTORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RESTORE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum BackupExecError {
     #[error("invalid backup input: {0}")]
     InvalidInput(String),
+    #[error("forbidden backup path or destination: {0}")]
+    Forbidden(String),
     #[error("secrets file permission error: {0}")]
     InsecureSecretsFile(String),
     #[error("secret reference '{0}' not found or empty")]
@@ -71,6 +76,7 @@ impl BackupExecError {
             | Self::SecretMissing(_)
             | Self::Crypto(_)
             | Self::Tar(_) => ErrorCode::InvalidInput,
+            Self::Forbidden(_) => ErrorCode::Forbidden,
             Self::Storage(_) | Self::Process(_) | Self::Io(_) => ErrorCode::InternalError,
         }
     }
@@ -81,7 +87,10 @@ pub struct BackupRuntimeConfig {
     pub workspace_id: WorkspaceId,
     pub secrets_env_path: Option<PathBuf>,
     pub s3_writer: Option<S3WriterConfig>,
+    pub aws_creds: Option<Arc<AwsCredentialProvider>>,
     pub secret_overrides: HashMap<String, SecretString>,
+    pub allowed_volume_roots: Vec<PathBuf>,
+    pub allowed_local_nfs_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +117,7 @@ pub struct RestoreExecRequest {
     pub dry_run: bool,
     pub x25519_private_key: SecretString,
     pub presigned_get_url: Option<SecretString>,
+    pub expected_sha256_manifest: Option<String>,
 }
 
 /// Blocking `std::io::Write` adapter strictly for OS `spawn_blocking` threads feeding bounded `tokio::sync::mpsc`.
@@ -185,7 +195,11 @@ async fn execute_volume_backup(
     req: &BackupRequest,
     pub_key: [u8; 32],
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let src_dir = PathBuf::from(&req.target_path_or_db);
+    let src_dir = path_jail::validate_contained_path(
+        Path::new(&req.target_path_or_db),
+        &cfg.allowed_volume_roots,
+        "AGENT_ALLOWED_VOLUME_ROOTS",
+    )?;
     let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let tar_task = tokio::task::spawn_blocking(move || {
         pack_volume_dir(&src_dir, BlockingChannelWriter(tx)).map_err(BackupExecError::from)
@@ -215,7 +229,12 @@ where
 
     match req.dest_kind {
         BackupDestKind::LocalNfs => {
-            let dir = validate_local_nfs_dir(&req.dest_uri)?;
+            let raw_dir = validate_local_nfs_dir(&req.dest_uri)?;
+            let dir = path_jail::validate_contained_path(
+                &raw_dir,
+                &cfg.allowed_local_nfs_roots,
+                "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
+            )?;
             let enc_task = tokio::task::spawn_blocking(move || {
                 let mut sink = LocalNfsFileWriter::create(&dir, policy_id, run_id)?;
                 let enc = encrypt_stream(
@@ -243,14 +262,9 @@ where
             })
         }
         BackupDestKind::S3Worm => {
-            let s3_cfg = cfg.s3_writer.clone().ok_or_else(|| {
-                BackupExecError::InvalidInput(
-                    "S3 writer credentials not configured on agent".into(),
-                )
-            })?;
             let parsed = ParsedS3Uri::parse(&req.dest_uri)?;
             let key = parsed.build_artifact_key(policy_id, run_id);
-            let client = S3WriteOnlyClient::new(s3_cfg)?;
+            let client = build_s3_client_for_backup(cfg)?;
 
             let (tx_cipher, rx_cipher) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
             let (commit_tx, commit_rx) = oneshot::channel::<bool>();
@@ -308,26 +322,55 @@ pub async fn execute_run_restore(
     if let Some(ref p) = cfg.secrets_env_path {
         check_secrets_env_permissions(p)?;
     }
+    let expected_manifest =
+        path_jail::parse_required_expected_manifest(req.expected_sha256_manifest.as_deref())?;
+    let validated_vol_target = if req.driver == BackupDriver::VolumeDir {
+        Some(path_jail::validate_contained_path(
+            Path::new(&req.target_path_or_db),
+            &cfg.allowed_volume_roots,
+            "AGENT_ALLOWED_VOLUME_ROOTS",
+        )?)
+    } else {
+        None
+    };
     let priv_key = parse_x25519_private_key(req.x25519_private_key.expose_secret())?;
 
     let (tx_in, rx_in) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let dest_kind = req.dest_kind;
     let artifact_uri = req.artifact_uri.clone();
     let presigned_get_url = req.presigned_get_url.clone();
+    let allowed_nfs_roots = cfg.allowed_local_nfs_roots.clone();
+    #[cfg(feature = "test-support")]
+    let allow_http_loopback = cfg
+        .s3_writer
+        .as_ref()
+        .is_some_and(|w| w.allow_insecure_http_for_tests);
+    #[cfg(not(feature = "test-support"))]
+    let allow_http_loopback = false;
 
     let source_task = tokio::spawn(async move {
-        stream_source_artifact(dest_kind, &artifact_uri, presigned_get_url, tx_in).await
+        path_jail::stream_source_artifact(
+            dest_kind,
+            &artifact_uri,
+            presigned_get_url,
+            &allowed_nfs_roots,
+            allow_http_loopback,
+            tx_in,
+        )
+        .await
     });
 
     let ws_id = cfg.workspace_id;
+    let run_id = req.run_id;
     let source_run_id = req.source_run_id;
     let dry_run = req.dry_run;
-    let target = req.target_path_or_db.clone();
 
     let restore_res = match req.driver {
         BackupDriver::VolumeDir => {
-            let target_dir = PathBuf::from(&target);
-            let entries = tokio::task::spawn_blocking(move || {
+            let target_dir = validated_vol_target.ok_or_else(|| {
+                BackupExecError::InvalidInput("missing validated volume_dir target".to_owned())
+            })?;
+            let join_res = tokio::task::spawn_blocking(move || {
                 let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
                 let dec_handle = std::thread::spawn(move || {
                     decrypt_stream(
@@ -338,21 +381,42 @@ pub async fn execute_run_restore(
                         &priv_key,
                     )
                 });
+                let (unpack_dir, mut staging_guard) = if dry_run {
+                    (target_dir.clone(), None)
+                } else {
+                    let (staging, guard) = prepare_staging_dir(&target_dir, run_id)?;
+                    (staging, Some(guard))
+                };
                 let unpack_res =
-                    unpack_volume_dir(BlockingChannelReader::new(rx_plain), &target_dir, dry_run);
+                    unpack_volume_dir(BlockingChannelReader::new(rx_plain), &unpack_dir, dry_run);
                 let dec_res = dec_handle
                     .join()
                     .map_err(|_| BackupExecError::Process("decrypt thread panicked".to_owned()))?;
-                dec_res?;
-                Ok::<u64, BackupExecError>(unpack_res?)
+                let dec_stats = dec_res?;
+                let count = unpack_res?;
+                path_jail::verify_manifest_constant_time(
+                    &dec_stats.sha256_manifest,
+                    &expected_manifest,
+                )?;
+                if let Some(ref mut guard) = staging_guard {
+                    atomic_swap_staging_dir(guard, &target_dir, run_id)?;
+                }
+                Ok::<u64, BackupExecError>(count)
             })
-            .await
-            .map_err(|e| BackupExecError::Process(format!("restore task failed: {e}")))??;
-            Ok(format!(
-                "volume_dir restore validated {entries} entries (dry_run={dry_run})"
-            ))
+            .await;
+            match join_res {
+                Ok(Ok(entries)) => Ok(format!(
+                    "volume_dir restore validated {entries} entries (dry_run={dry_run})"
+                )),
+                Ok(Err(err)) => Err(err),
+                Err(err) => Err(BackupExecError::Process(format!(
+                    "restore task failed: {err}"
+                ))),
+            }
         }
-        BackupDriver::Postgres => execute_postgres_restore(cfg, &req, rx_in, priv_key).await,
+        BackupDriver::Postgres => {
+            execute_postgres_restore(cfg, &req, rx_in, priv_key, expected_manifest).await
+        }
     };
 
     let source_res = source_task
@@ -362,70 +426,46 @@ pub async fn execute_run_restore(
     restore_res
 }
 
-async fn stream_source_artifact(
-    dest_kind: BackupDestKind,
-    artifact_uri: &str,
-    presigned_get_url: Option<SecretString>,
-    tx: mpsc::Sender<Zeroizing<Vec<u8>>>,
-) -> Result<(), BackupExecError> {
-    match dest_kind {
-        BackupDestKind::LocalNfs => {
-            let path = validate_local_nfs_artifact_path(artifact_uri)?;
-            tokio::task::spawn_blocking(move || {
-                let file = fs::File::open(&path)?;
-                let mut reader = BufReader::with_capacity(64 * 1024, file);
-                let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
-                loop {
-                    let n = reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    if tx.blocking_send(Zeroizing::new(buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-                Ok::<(), io::Error>(())
-            })
-            .await
-            .map_err(|e| BackupExecError::Process(format!("local_nfs reader failed: {e}")))??;
-            Ok(())
+fn build_s3_client_for_backup(
+    cfg: &BackupRuntimeConfig,
+) -> Result<S3WriteOnlyClient, BackupExecError> {
+    if let Some(s3_cfg) = cfg.s3_writer.clone() {
+        if let Some(ref provider) = cfg.aws_creds
+            && provider.config().session_token.is_some()
+        {
+            #[cfg(feature = "test-support")]
+            let allow_http = s3_cfg.allow_insecure_http_for_tests;
+            #[cfg(not(feature = "test-support"))]
+            let allow_http = false;
+            return S3WriteOnlyClient::with_provider(
+                s3_cfg.endpoint_url,
+                s3_cfg.region,
+                s3_cfg.part_size_bytes,
+                allow_http,
+                Arc::clone(provider),
+            )
+            .map_err(BackupExecError::from);
         }
-        BackupDestKind::S3Worm => {
-            let _ = ParsedS3Uri::parse(artifact_uri)?;
-            let signed_url = presigned_get_url.ok_or_else(|| {
-                BackupExecError::InvalidInput(
-                    "s3_worm restore requires control-plane presigned_get_url".to_owned(),
-                )
-            })?;
-            let client = Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(RESTORE_CONNECT_TIMEOUT)
-                .read_timeout(RESTORE_READ_TIMEOUT)
-                .build()
-                .map_err(|e| S3WriterError::Client(e.to_string()))?;
-            let mut resp = client
-                .get(signed_url.expose_secret())
-                .send()
-                .await
-                .map_err(|e| S3WriterError::Client(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(S3WriterError::HttpStatus {
-                    status: resp.status().as_u16(),
-                    body: "S3 restore presigned GET failed".to_owned(),
-                }
-                .into());
-            }
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| S3WriterError::Client(e.to_string()))?
-            {
-                if tx.send(Zeroizing::new(chunk.to_vec())).await.is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        }
+        return S3WriteOnlyClient::new(s3_cfg).map_err(BackupExecError::from);
     }
+    if let Some(ref provider) = cfg.aws_creds
+        && provider.config().has_any_source()
+    {
+        let region = provider.config().region.clone().ok_or_else(|| {
+            BackupExecError::InvalidInput(
+                "AWS_REGION is required for IAM/IRSA/IMDSv2 S3 backups".into(),
+            )
+        })?;
+        return S3WriteOnlyClient::with_provider(
+            provider.config().endpoint_url.clone(),
+            region,
+            DEFAULT_S3_PART_SIZE_BYTES,
+            false,
+            Arc::clone(provider),
+        )
+        .map_err(BackupExecError::from);
+    }
+    Err(BackupExecError::InvalidInput(
+        "S3 writer credentials not configured on agent".into(),
+    ))
 }

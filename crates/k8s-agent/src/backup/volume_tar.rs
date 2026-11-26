@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use common::BackupRunId;
 use tar::{Archive, Builder, EntryType, Header};
 
 pub use super::tar_guard::VolumeTarError;
@@ -260,4 +261,113 @@ pub fn unpack_volume_dir<R: Read>(
         count += 1;
     }
     Ok(count)
+}
+
+/// RAII staging directory cleaner removing `.restore-tmp-<run_id>` on error or early return.
+pub struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    pub fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.0
+            && let Err(err) = fs::remove_dir_all(dir)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %dir.display(), error = %err, "cleanup staging restore dir failed");
+        }
+    }
+}
+
+/// Creates a clean sibling `.restore-tmp-<run_id>` directory for atomic `volume_dir` staging.
+pub fn prepare_staging_dir(
+    target_dir: &Path,
+    run_id: BackupRunId,
+) -> io::Result<(PathBuf, StagingDirGuard)> {
+    let parent = target_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "restore target_dir lacks parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".restore-tmp-{run_id}"));
+    if fs::symlink_metadata(&staging).is_ok() {
+        fs::remove_dir_all(&staging)?;
+    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            fs::DirBuilder::new()
+        }
+    };
+    builder.create(&staging)?;
+    Ok((staging.clone(), StagingDirGuard(Some(staging))))
+}
+
+/// Atomically swaps a verified staging directory into `target_dir`, rolling back on failure.
+pub fn atomic_swap_staging_dir(
+    guard: &mut StagingDirGuard,
+    target_dir: &Path,
+    run_id: BackupRunId,
+) -> io::Result<()> {
+    let staging = guard
+        .0
+        .take()
+        .ok_or_else(|| io::Error::other("staging directory already consumed"))?;
+    let parent = target_dir.parent().ok_or_else(|| {
+        guard.0 = Some(staging.clone());
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "restore target_dir lacks parent",
+        )
+    })?;
+    let old_backup = parent.join(format!(".restore-old-{run_id}"));
+    if fs::symlink_metadata(&old_backup).is_ok() {
+        fs::remove_dir_all(&old_backup)?;
+    }
+    match fs::symlink_metadata(target_dir) {
+        Ok(_) => {
+            if let Err(err) = fs::rename(target_dir, &old_backup) {
+                guard.0 = Some(staging);
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&staging, target_dir) {
+                if let Err(rb_err) = fs::rename(&old_backup, target_dir) {
+                    tracing::error!(error = %rb_err, "rollback rename failed after swap error");
+                }
+                guard.0 = Some(staging);
+                return Err(err);
+            }
+            if let Err(err) = fs::remove_dir_all(&old_backup) {
+                tracing::debug!(path = %old_backup.display(), error = %err, "cleanup old target backup failed");
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Err(rename_err) = fs::rename(&staging, target_dir) {
+                guard.0 = Some(staging);
+                return Err(rename_err);
+            }
+        }
+        Err(err) => {
+            guard.0 = Some(staging);
+            return Err(err);
+        }
+    }
+    Ok(())
 }

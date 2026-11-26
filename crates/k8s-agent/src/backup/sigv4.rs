@@ -4,14 +4,14 @@ use std::io;
 use std::path::{Component, PathBuf};
 
 use chrono::{DateTime, Utc};
-use common::{BackupRunId, PolicyId};
-use hmac::{Hmac, Mac};
+use common::{
+    BackupRunId, PolicyId, SigV4Credentials, SigV4Request, SigV4Scope, sha256_hex,
+    sign_sigv4_headers,
+};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
-use sha2::{Digest, Sha256};
+use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Error)]
 pub enum S3WriterError {
@@ -131,7 +131,84 @@ pub fn build_s3_object_url(
     Ok(url)
 }
 
-/// Pure-Rust AWS SigV4 SHA-256 request signer for S3 operations.
+/// Pure-Rust AWS SigV4 SHA-256 request signer for S3 operations (including STS `x-amz-security-token`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_sigv4_with_creds(
+    method: &Method,
+    url: &Url,
+    region: &str,
+    service: &str,
+    creds: &SigV4Credentials,
+    payload: &[u8],
+    extra_headers: &[(&str, &str)],
+    now: DateTime<Utc>,
+) -> Result<HeaderMap, S3WriterError> {
+    let payload_hash = sha256_hex(payload);
+    let host = url
+        .host_str()
+        .ok_or_else(|| S3WriterError::InvalidUri("URL missing host".to_owned()))?;
+    let host_hdr = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    let canonical_uri = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
+    let raw_query = url.query().unwrap_or("");
+    let signed = sign_sigv4_headers(
+        creds,
+        SigV4Scope {
+            region,
+            service,
+            now,
+        },
+        &SigV4Request {
+            method: method.as_str(),
+            host: &host_hdr,
+            canonical_uri,
+            raw_query,
+            payload_sha256_hex: &payload_hash,
+        },
+        extra_headers,
+    )
+    .map_err(S3WriterError::Client)?;
+
+    let mut map = HeaderMap::new();
+    map.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&signed.authorization)
+            .map_err(|e| S3WriterError::Client(format!("invalid auth header: {e}")))?,
+    );
+    map.insert(
+        HeaderName::from_static("x-amz-date"),
+        HeaderValue::from_str(&signed.amz_date)
+            .map_err(|e| S3WriterError::Client(format!("invalid x-amz-date: {e}")))?,
+    );
+    map.insert(
+        HeaderName::from_static("x-amz-content-sha256"),
+        HeaderValue::from_str(&signed.payload_sha256)
+            .map_err(|e| S3WriterError::Client(format!("invalid x-amz-content-sha256: {e}")))?,
+    );
+    if let Some(ref token) = signed.security_token {
+        map.insert(
+            HeaderName::from_static("x-amz-security-token"),
+            HeaderValue::from_str(token.expose_secret())
+                .map_err(|e| S3WriterError::Client(format!("invalid x-amz-security-token: {e}")))?,
+        );
+    }
+    for (k, v) in extra_headers {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| S3WriterError::Client(format!("invalid header name: {e}")))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|e| S3WriterError::Client(format!("invalid header val: {e}")))?;
+        map.insert(name, val);
+    }
+    Ok(map)
+}
+
+/// Pure-Rust AWS SigV4 SHA-256 request signer for static keypair S3 operations.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_aws_sigv4(
     method: &Method,
@@ -144,117 +221,21 @@ pub fn sign_aws_sigv4(
     extra_headers: &[(&str, &str)],
     now: DateTime<Utc>,
 ) -> Result<HeaderMap, S3WriterError> {
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
-    let payload_hash = hex::encode(Sha256::digest(payload));
-
-    let host = url
-        .host_str()
-        .ok_or_else(|| S3WriterError::InvalidUri("URL missing host".to_owned()))?;
-    let host_hdr = match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_owned(),
+    let creds = SigV4Credentials {
+        access_key_id: access_key.to_owned(),
+        secret_access_key: SecretString::from(secret_key.to_owned()),
+        session_token: None,
     };
-
-    let mut hdrs: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 3);
-    hdrs.push(("host".to_owned(), host_hdr));
-    hdrs.push(("x-amz-content-sha256".to_owned(), payload_hash.clone()));
-    hdrs.push(("x-amz-date".to_owned(), amz_date.clone()));
-    for (k, v) in extra_headers {
-        hdrs.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-    }
-    hdrs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut canonical_headers = String::new();
-    let mut signed_headers = String::new();
-    for (idx, (k, v)) in hdrs.iter().enumerate() {
-        canonical_headers.push_str(k);
-        canonical_headers.push(':');
-        canonical_headers.push_str(v);
-        canonical_headers.push('\n');
-        if idx > 0 {
-            signed_headers.push(';');
-        }
-        signed_headers.push_str(k);
-    }
-
-    let canonical_uri = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
-    let canonical_query = build_canonical_query(url);
-    let canonical_req = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        method.as_str(),
-        canonical_uri,
-        canonical_query,
-        canonical_headers,
-        signed_headers,
-        payload_hash
-    );
-
-    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let req_hash = hex::encode(Sha256::digest(canonical_req.as_bytes()));
-    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-
-    let k_date = hmac_sha256(
-        format!("AWS4{secret_key}").as_bytes(),
-        date_stamp.as_bytes(),
-    )?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
-
-    let auth_val = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    );
-
-    let mut map = HeaderMap::new();
-    map.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&auth_val)
-            .map_err(|e| S3WriterError::Client(format!("invalid auth header: {e}")))?,
-    );
-    map.insert(
-        HeaderName::from_static("x-amz-date"),
-        HeaderValue::from_str(&amz_date)
-            .map_err(|e| S3WriterError::Client(format!("invalid x-amz-date: {e}")))?,
-    );
-    map.insert(
-        HeaderName::from_static("x-amz-content-sha256"),
-        HeaderValue::from_str(&payload_hash)
-            .map_err(|e| S3WriterError::Client(format!("invalid x-amz-content-sha256: {e}")))?,
-    );
-    for (k, v) in extra_headers {
-        let name = HeaderName::from_bytes(k.as_bytes())
-            .map_err(|e| S3WriterError::Client(format!("invalid header name: {e}")))?;
-        let val = HeaderValue::from_str(v)
-            .map_err(|e| S3WriterError::Client(format!("invalid header val: {e}")))?;
-        map.insert(name, val);
-    }
-    Ok(map)
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], S3WriterError> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| S3WriterError::Client(format!("HMAC init failed: {e}")))?;
-    mac.update(data);
-    Ok(mac.finalize().into_bytes().into())
-}
-
-fn build_canonical_query(url: &Url) -> String {
-    let mut pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (common::aws_pct_encode(&k), common::aws_pct_encode(&v)))
-        .collect();
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    sign_aws_sigv4_with_creds(
+        method,
+        url,
+        region,
+        service,
+        &creds,
+        payload,
+        extra_headers,
+        now,
+    )
 }
 
 #[cfg(test)]

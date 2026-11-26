@@ -15,7 +15,7 @@ use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler, StreamRegistry};
 use k8s_agent::docker_ops::{DockerOps, scrub_docker_env};
 use k8s_agent::host_ops::{
     build_journalctl_args, build_systemctl_args, parse_df_output, parse_os_release,
-    parse_proc_stat_line, parse_proc_uptime,
+    parse_proc_stat_line, parse_proc_uptime, validate_systemd_unit_policy,
 };
 #[cfg(feature = "test-support")]
 use k8s_agent::pty_session::PtyCommandSpec;
@@ -349,4 +349,88 @@ async fn docker_ops_degrades_gracefully_when_socket_absent_and_masks_secret_env(
             other => panic!("expected AgentUnreachable runtime unavailable, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn systemd_denylist_and_allowlist_enforce_forbidden_and_docker_env_scrubs_expanded_patterns()
+{
+    for denied in [
+        "k8s-agent.service",
+        "sshd.service",
+        "ssh.service",
+        "systemd-journald.service",
+        "systemd-logind",
+    ] {
+        let unit = ValidatedUnitName::parse(denied).unwrap();
+        let err = validate_systemd_unit_policy(&unit, &[denied.to_owned()])
+            .expect_err("permanent denylist must override even explicit allowlist");
+        assert_eq!(err.0, ErrorCode::Forbidden);
+    }
+
+    let cfg = AgentConfig::from_vars([
+        (
+            "CONTROL_PLANE_URL",
+            "wss://cp.internal/api/v1/agents/tunnel",
+        ),
+        (
+            "AGENT_AUTH_TOKEN",
+            &format!("k8sa_{}_secretvalue", common::WorkspaceId::new_v4()),
+        ),
+        ("AGENT_HOSTNAME", "edge-systemd-01"),
+        ("AGENT_OS_PAGE_SIZE", "4096"),
+        ("AGENT_ALLOWED_SYSTEMD_UNITS", "nginx.service"),
+    ])
+    .unwrap();
+    let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, DockerOps::unavailable());
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    for cmd in [
+        AgentCommand::ReadJournal {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            lines: 20,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            action: SystemdAction::Restart,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("k8s-agent.service").unwrap(),
+            action: SystemdAction::Stop,
+        },
+    ] {
+        match dispatcher
+            .handle_command_with_context(9, cmd, tx.clone(), &streams)
+            .await
+        {
+            AgentResponse::Error { code, .. } => assert_eq!(code, ErrorCode::Forbidden),
+            other => panic!("expected Forbidden from systemd guard, got {other:?}"),
+        }
+    }
+
+    let scrubbed = scrub_docker_env(&[
+        "DATABASE_URL=https://custom-endpoint".to_owned(),
+        "REDIS_URL=internal-cache".to_owned(),
+        "PGPASS=my-pg-pass".to_owned(),
+        "AUTHORIZATION=custom-header".to_owned(),
+        "BASIC_AUTH=user:pass".to_owned(),
+        "APIKEY=xyz123".to_owned(),
+        "SESSION_COOKIE=abc".to_owned(),
+        "HASH_SALT=pepper".to_owned(),
+        "CUSTOM_1=postgres://user:pass@db:5432/app".to_owned(),
+        "CUSTOM_2=postgresql://user:pass@db:5432/app".to_owned(),
+        "CUSTOM_3=redis://:pass@cache:6379".to_owned(),
+        "CUSTOM_4=rediss://:pass@cache:6379".to_owned(),
+        "CUSTOM_5=mysql://root:pw@sql:3306/db".to_owned(),
+        "CUSTOM_6=mongodb://root:pw@mongo:27017/db".to_owned(),
+        "CUSTOM_7=Bearer eyJhbGciOiJIUzI1NiJ9.a.b".to_owned(),
+        "CUSTOM_8=Basic dXNlcjpwYXNz".to_owned(),
+        "CUSTOM_9=ghp_1234567890abcdef".to_owned(),
+        "CUSTOM_10=github_pat_1234567890".to_owned(),
+        "CUSTOM_11=AKIAIOSFODNN7EXAMPLE".to_owned(),
+        "CUSTOM_12=ASIAIOSFODNN7EXAMPLE".to_owned(),
+        "APP_ENV=production".to_owned(),
+    ]);
+    assert!(scrubbed[..20].iter().all(|s| s.ends_with("=[REDACTED]")));
+    assert_eq!(scrubbed[20], "APP_ENV=production");
 }

@@ -195,7 +195,59 @@ pub async fn inspect_host(
     }
 }
 
+fn normalize_unit_stem(unit: &str) -> &str {
+    let trimmed = unit.trim();
+    trimmed
+        .strip_suffix(".service")
+        .or_else(|| trimmed.strip_suffix(".SERVICE"))
+        .unwrap_or(trimmed)
+}
+
+/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `systemd-*`) and optional allowlist.
+pub fn validate_systemd_unit_policy(
+    unit: &ValidatedUnitName,
+    allowed_units: &[String],
+) -> Result<(), (ErrorCode, String)> {
+    let lower_stem = normalize_unit_stem(unit.as_str()).to_ascii_lowercase();
+    if matches!(lower_stem.as_str(), "k8s-agent" | "sshd" | "ssh")
+        || lower_stem.starts_with("systemd-")
+    {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "systemd operations on `{}` are permanently forbidden",
+                unit.as_str()
+            ),
+        ));
+    }
+    if !allowed_units.is_empty()
+        && !allowed_units
+            .iter()
+            .any(|allowed| normalize_unit_stem(allowed).eq_ignore_ascii_case(&lower_stem))
+    {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "systemd unit `{}` is not listed in AGENT_ALLOWED_SYSTEMD_UNITS",
+                unit.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse {
+    read_journal_with_allowlist(unit, lines, &[]).await
+}
+
+pub async fn read_journal_with_allowlist(
+    unit: &ValidatedUnitName,
+    lines: u16,
+    allowed_units: &[String],
+) -> AgentResponse {
+    if let Err((code, message)) = validate_systemd_unit_policy(unit, allowed_units) {
+        return AgentResponse::Error { code, message };
+    }
     let args = build_journalctl_args(unit, lines);
     match run_allowlisted_cmd("journalctl", &args).await {
         Ok(output) => AgentResponse::CommandOk {
@@ -210,6 +262,17 @@ pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse
 }
 
 pub async fn systemd_op(unit: &ValidatedUnitName, action: SystemdAction) -> AgentResponse {
+    systemd_op_with_allowlist(unit, action, &[]).await
+}
+
+pub async fn systemd_op_with_allowlist(
+    unit: &ValidatedUnitName,
+    action: SystemdAction,
+    allowed_units: &[String],
+) -> AgentResponse {
+    if let Err((code, message)) = validate_systemd_unit_policy(unit, allowed_units) {
+        return AgentResponse::Error { code, message };
+    }
     let arg_refs = build_systemctl_args(unit, action);
     let args = [arg_refs[0].to_owned(), arg_refs[1].to_owned()];
     match run_allowlisted_cmd("systemctl", &args).await {
@@ -414,55 +477,4 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use uuid::Uuid;
-
-    #[tokio::test]
-    async fn inspect_and_process_list_use_configured_proc_os_release_and_page_size() {
-        let dir = std::env::temp_dir().join(format!("host-ops-cfg-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("sys/kernel")).unwrap();
-        std::fs::create_dir_all(dir.join("421")).unwrap();
-        let os_release = dir.join("custom-os-release");
-        std::fs::write(&os_release, "PRETTY_NAME=\"Custom Linux 9.4\"\n").unwrap();
-        std::fs::write(dir.join("sys/kernel/osrelease"), "6.8.12-custom\n").unwrap();
-        std::fs::write(dir.join("uptime"), "987.65 1200.00\n").unwrap();
-        std::fs::write(
-            dir.join("421/stat"),
-            "421 (worker-proc) S 1 421 421 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 10 1024 10 0",
-        )
-        .unwrap();
-
-        let resp = inspect_host(
-            "node-x".into(),
-            dir.clone(),
-            os_release,
-            Instant::now(),
-            false,
-            false,
-            false,
-        )
-        .await;
-        match resp {
-            AgentResponse::HostInspect(info) => {
-                assert_eq!(info.os_name, "Custom Linux 9.4");
-                assert_eq!(info.kernel_version, "6.8.12-custom");
-                assert_eq!(info.uptime_secs, 987);
-            }
-            other => panic!("unexpected inspect_host response: {other:?}"),
-        }
-
-        let procs = list_host_processes(dir.clone(), 16384, 10).await;
-        match procs {
-            AgentResponse::ProcessesList { processes } => {
-                assert_eq!(processes.len(), 1);
-                assert_eq!(processes[0].pid, 421);
-                assert_eq!(processes[0].rss_bytes, 10 * 16384);
-            }
-            other => panic!("unexpected list_host_processes response: {other:?}"),
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

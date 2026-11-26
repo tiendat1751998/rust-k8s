@@ -7,12 +7,46 @@ use std::time::{Duration, Instant};
 #[cfg(any(test, feature = "test-support"))]
 use axum::extract::FromRequestParts;
 use axum::extract::ws::{Message, WebSocket};
-use axum::http::HeaderMap;
 #[cfg(any(test, feature = "test-support"))]
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, header};
 use common::{ErrorCode, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
+
+pub const WS_SUBPROTOCOL_V1: &str = "k8sagents-v1";
+pub const WS_TICKET_PROTO_PREFIX: &str = "k8sagents-ticket.";
+
+/// Extracts single-use ticket strictly from `Sec-WebSocket-Protocol: k8sagents-ticket.<token>` and rejects `?ticket=`.
+pub fn extract_ws_protocol_ticket<'a>(
+    headers: &'a HeaderMap,
+    query_ticket: Option<&str>,
+) -> Result<&'a str, AppError> {
+    if query_ticket.is_some() {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "query parameter 'ticket' is forbidden; send 'k8sagents-ticket.<token>' via Sec-WebSocket-Protocol",
+        ));
+    }
+    for hdr in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if let Some(tok) = trimmed.strip_prefix(WS_TICKET_PROTO_PREFIX) {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    return Ok(tok);
+                }
+            }
+        }
+    }
+    Err(AppError::new(
+        ErrorCode::Unauthorized,
+        "missing Sec-WebSocket-Protocol 'k8sagents-ticket.<token>'",
+    ))
+}
 
 /// Optional [`WorkspaceContext`] extractor for WebSocket endpoints that also work in PG-less test harnesses.
 #[cfg(any(test, feature = "test-support"))]

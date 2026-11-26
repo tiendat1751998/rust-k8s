@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
 use sqlx::Row;
+use url::Url;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -76,6 +77,97 @@ fn cleared_error(code: ErrorCode, msg: &str, cookie_secure: bool) -> Response {
     resp
 }
 
+fn origin_parts(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        host,
+        url.port_or_known_default(),
+    ))
+}
+
+fn validate_refresh_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+    if let Some(sfs_hdr) = headers.get("sec-fetch-site") {
+        let val = sfs_hdr
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        if !matches!(val.as_deref(), Some("same-origin" | "none")) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "cross-site refresh request rejected",
+            ));
+        }
+    }
+
+    if let Some(origin_hdr) = headers.get(header::ORIGIN) {
+        let req_origin = origin_hdr
+            .to_str()
+            .ok()
+            .and_then(origin_parts)
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::Forbidden, "invalid Origin header on refresh")
+            })?;
+
+        let mut allowed = Vec::new();
+        if let Some(ref pub_url) = state.config.public_control_plane_url
+            && let Some(parts) = origin_parts(pub_url)
+        {
+            allowed.push(parts);
+        }
+        for cors_hdr in state.config.cors_origins() {
+            if let Ok(s) = cors_hdr.to_str()
+                && let Some(parts) = origin_parts(s)
+            {
+                allowed.push(parts);
+            }
+        }
+
+        if allowed.is_empty() {
+            let host_hdr = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Forbidden,
+                        "Origin validation failed: missing Host allowlist match",
+                    )
+                })?;
+            let host_origin = format!("{}://{host_hdr}", req_origin.0);
+            let Some(host_parts) = origin_parts(&host_origin) else {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "cross-origin refresh request rejected",
+                ));
+            };
+            if host_parts != req_origin {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "cross-origin refresh request rejected",
+                ));
+            }
+        } else if !allowed.contains(&req_origin) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "cross-origin refresh request rejected",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// `POST /api/v1/auth/refresh` — Atomic `FOR UPDATE` refresh rotation with family reuse revocation.
 #[tracing::instrument(skip(state, headers))]
 pub async fn refresh(
@@ -84,6 +176,7 @@ pub async fn refresh(
     ClientIp(ip_addr): ClientIp,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    validate_refresh_csrf(&state, &headers)?;
     let cookie_secure = state.config.security.cookie_secure;
     let Some(raw_refresh) = extract_refresh_cookie(&headers) else {
         return Ok(cleared_error(
@@ -138,6 +231,7 @@ pub async fn refresh(
 
         record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id,
                 actor_user_id: Some(user_id),

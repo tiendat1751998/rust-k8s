@@ -358,3 +358,43 @@ fn parses_kms_keyring_trusted_proxies_eddsa_pem_and_oidc_configs() {
     let link_cfg = AppConfig::from_vars(link_vars).unwrap();
     assert!(link_cfg.oidc_providers[0].allow_email_linking);
 }
+
+#[test]
+fn parses_wave13b_governance_metrics_and_siem_configs() {
+    let base_cfg = AppConfig::from_vars(valid_env()).unwrap();
+    assert!(!base_cfg.require_four_eyes_default);
+    assert!(!base_cfg.metrics_public_allow);
+    assert!(base_cfg.metrics_scrape_token().is_none());
+    assert!(base_cfg.audit_siem_s3_uri.is_none());
+
+    let mut gov_vars = valid_env();
+    gov_vars.push(("APP_REQUIRE_FOUR_EYES_DEFAULT", "true"));
+    gov_vars.push(("METRICS_SCRAPE_TOKEN", "prom-scrape-secret-9981"));
+    gov_vars.push(("METRICS_PUBLIC_ALLOW", "false"));
+    gov_vars.push(("AUDIT_SIEM_S3_URI", "s3://audit-worm-bucket/prefix/"));
+    gov_vars.push(("AWS_REGION", "ap-southeast-1"));
+    gov_vars.push(("AUDIT_SIEM_FLUSH_INTERVAL_SECS", "30"));
+    let gov_cfg = AppConfig::from_vars(gov_vars).unwrap();
+    assert!(gov_cfg.require_four_eyes_default);
+    assert!(!gov_cfg.metrics_public_allow);
+    assert_eq!(
+        gov_cfg.metrics_scrape_token(),
+        Some("prom-scrape-secret-9981")
+    );
+    assert_eq!(
+        gov_cfg.audit_siem_s3_uri.as_deref(),
+        Some("s3://audit-worm-bucket/prefix")
+    );
+    assert_eq!(gov_cfg.audit_siem_flush_interval.as_secs(), 30);
+    assert!(!format!("{gov_cfg:?}").contains("prom-scrape-secret-9981"));
+
+    // Invalid S3 URI or missing AWS_REGION fails fast
+    let mut bad_siem = valid_env();
+    bad_siem.push(("AUDIT_SIEM_S3_URI", "https://not-s3-uri/bucket"));
+    bad_siem.push(("AWS_REGION", "us-east-1"));
+    assert!(AppConfig::from_vars(bad_siem).is_err());
+
+    let mut missing_region = valid_env();
+    missing_region.push(("AUDIT_SIEM_S3_URI", "s3://audit-worm-bucket/prefix"));
+    assert!(AppConfig::from_vars(missing_region).is_err());
+}

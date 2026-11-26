@@ -20,11 +20,13 @@ use crate::auth::rbac::parse_optional_workspace_header;
 use crate::auth::{WsScope, consume_ws_ticket};
 use crate::error::AppError;
 use crate::inventory::{AgentStreamHandle, StreamChunk};
+use crate::terminal_relay::{WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket};
 
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 const WS_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const WS_BATCH_MAX_LINES: usize = 200;
-const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
+const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TAIL_LINES: u16 = 50;
 const MAX_TAIL_LINES: u16 = 1000;
@@ -103,20 +105,10 @@ pub async fn logs_stream_ws(
         ));
     }
 
-    let ticket = params
-        .ticket
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::Unauthorized,
-                "missing single-use WebSocket ticket",
-            )
-        })?;
+    let ticket = extract_ws_protocol_ticket(&headers, params.ticket.as_deref())?;
 
     let workspace_id = resolve_ws_workspace(&headers, params.workspace_id.as_deref())?;
-    let (_auth_user, _step_up) =
+    let (auth_user, _step_up) =
         consume_ws_ticket(&state, ticket, WsScope::Logs, workspace_id).await?;
 
     let node_raw = params
@@ -152,10 +144,18 @@ pub async fn logs_stream_ws(
         .await?;
 
     let shutdown = state.shutdown.child_token();
+    let (_stream_id, ws_guard) =
+        state
+            .active_ws
+            .register(workspace_id, auth_user.user_id, shutdown.clone());
     Ok(ws
-        .max_message_size(WS_MAX_FRAME_BYTES)
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| run_logs_ws(socket, stream_handle, shutdown)))
+        .protocols([WS_SUBPROTOCOL_V1])
+        .on_upgrade(move |socket| async move {
+            let _guard = ws_guard;
+            run_logs_ws(socket, stream_handle, shutdown).await;
+        }))
 }
 
 async fn run_logs_ws(

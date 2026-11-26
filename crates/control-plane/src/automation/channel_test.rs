@@ -178,6 +178,7 @@ pub async fn test_channel(
     let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     record_audit_event(
         &mut tx2,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

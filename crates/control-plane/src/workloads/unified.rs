@@ -1,9 +1,6 @@
 //! Unified workload listing, inspection, DTOs, and shared PG audit helper (`/api/v1/workloads*`).
 
-use std::net::IpAddr;
-
-use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::request::Parts;
+use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use common::{ClusterId, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
 use serde::Deserialize;
@@ -11,7 +8,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::profile::ClientIp;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -108,40 +104,7 @@ pub struct UnifiedExecWsQuery {
     pub rows: Option<u16>,
 }
 
-/// Bundled request identity, workspace RBAC context, request ID, IP, and test override extractor.
-pub struct RequestAuditCtx {
-    pub req_id: RequestId,
-    pub ip_addr: Option<IpAddr>,
-    pub auth: AuthUser,
-    pub ws: WorkspaceContext,
-    #[cfg(any(test, feature = "test-support"))]
-    pub k8s_ov: Option<K8sTestOverride>,
-}
-
-impl FromRequestParts<AppState> for RequestAuditCtx {
-    type Rejection = AppError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        let req_id = RequestId::from_request_parts(parts, state).await?;
-        let ClientIp(ip_addr) = ClientIp::from_request_parts(parts, state).await?;
-        let auth = AuthUser::from_request_parts(parts, state).await?;
-        let ws = WorkspaceContext::from_request_parts(parts, state).await?;
-        #[cfg(any(test, feature = "test-support"))]
-        let Ok(OptionalK8sOverride(k8s_ov)) =
-            OptionalK8sOverride::from_request_parts(parts, state).await;
-        Ok(Self {
-            req_id,
-            ip_addr,
-            auth,
-            ws,
-            #[cfg(any(test, feature = "test-support"))]
-            k8s_ov,
-        })
-    }
-}
+pub use crate::workloads::rbac_scope::RequestAuditCtx;
 
 pub(crate) async fn require_k8s_client(
     state: &AppState,
@@ -181,6 +144,7 @@ pub(crate) async fn audit_if_pg(
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),

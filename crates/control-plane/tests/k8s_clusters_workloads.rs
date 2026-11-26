@@ -24,6 +24,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use uuid::Uuid;
 
@@ -401,15 +402,28 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     .await
     .unwrap();
 
-    // WS Pod Exec: ws-ticket single-use + stdin/stdout relay + close
-    let ticket = issue_ws_ticket(&state, uid, false, ws, None, WsScope::Exec, false)
+    // WS Pod Exec: ws-ticket (step_up=true + Sec-WebSocket-Protocol) single-use + stdin/stdout relay + close
+    let ticket = issue_ws_ticket(&state, uid, false, ws, None, WsScope::Exec, true)
         .await
         .unwrap();
-    let (mut ws_cli, _) = connect_async(format!(
-        "ws://{srv_addr}/api/v1/workloads/k8s/default:web-pod-1/exec?ticket={ticket}&workspace_id={ws}"
-    ))
-    .await
-    .unwrap();
+    let mut exec_req =
+        format!("ws://{srv_addr}/api/v1/workloads/k8s/default:web-pod-1/exec?workspace_id={ws}")
+            .into_client_request()
+            .unwrap();
+    exec_req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("k8sagents-v1, k8sagents-ticket.{ticket}")
+            .parse()
+            .unwrap(),
+    );
+    let (mut ws_cli, ws_resp) = connect_async(exec_req).await.unwrap();
+    assert_eq!(
+        ws_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("k8sagents-v1")
+    );
     ws_cli
         .send(Message::Text(
             serde_json::to_string(&TerminalStreamFrame::Resize {

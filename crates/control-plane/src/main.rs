@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,7 +47,8 @@ async fn main() -> anyhow::Result<()> {
     let pool = connect_pool(config.database_url(), &config.db_pool)
         .await
         .context("connecting PostgreSQL 16 runtime pool")?;
-    control_plane::auth::bootstrap_first_admin_with(&pool, &config.bootstrap)
+    let chain_key = config.derive_audit_chain_key();
+    control_plane::auth::bootstrap_first_admin_with(&pool, &config.bootstrap, &chain_key)
         .await
         .context("bootstrapping optional initial admin account")?;
 
@@ -77,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
     let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);
     let alerts_handle = control_plane::alerts::spawn_evaluator(&state);
     let automation_handle = control_plane::automation::spawn_runner(&state);
+    let siem_handle = control_plane::automation::spawn_audit_siem_worker(&state);
     let router = build_router(state);
 
     let listener = TcpListener::bind(config.control_plane_addr)
@@ -91,16 +92,17 @@ async fn main() -> anyhow::Result<()> {
         "control-plane HTTP kernel listening"
     );
 
-    let serve_res = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()))
-    .await
-    .context("control-plane HTTP server exited with error");
+    let signal_handle = tokio::spawn(wait_for_shutdown(shutdown.clone()));
+    let serve_res =
+        control_plane::http::server::serve_with_hardened_hyper(listener, router, shutdown.clone())
+            .await
+            .context("control-plane HTTP server exited with error");
 
     tunnel_liveness.store(false, Ordering::Relaxed);
     shutdown.cancel();
+    if let Err(err) = signal_handle.await {
+        tracing::warn!(error = %err, "shutdown signal listener join failed");
+    }
 
     for handle in telemetry_handles {
         if let Err(err) = handle.await {
@@ -120,6 +122,11 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(err) = automation_handle.await {
         tracing::warn!(error = %err, "automation runner worker join failed");
+    }
+    if let Some(handle) = siem_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "audit SIEM exporter worker join failed");
     }
     if let Err(err) = probe_handle.await {
         tracing::warn!(error = %err, "readiness probe task join failed");

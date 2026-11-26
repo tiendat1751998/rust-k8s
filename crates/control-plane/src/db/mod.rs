@@ -1,5 +1,6 @@
 //! PostgreSQL 16 connection pool, embedded `sqlx::migrate!`, RLS transactions, and audit writer.
 
+pub mod audit_chain;
 pub mod partitions;
 
 use std::net::IpAddr;
@@ -7,11 +8,16 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use common::{UserId, WorkspaceId};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub use audit_chain::{
+    AuditChainKey, AuditChainVerification, AuditHashFields, compute_audit_entry_hash,
+    verify_workspace_audit_chain,
+};
 pub use partitions::{
     ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits, prune_expired_partitions,
 };
@@ -128,9 +134,9 @@ pub async fn begin_workspace_tx(
     Ok(tx)
 }
 
-/// Appends an immutable row to `audit_events` within the caller's active workspace transaction.
+/// Appends a hash-chained immutable row to `audit_events` under `audit_chain_state` `FOR UPDATE` lock.
 #[tracing::instrument(
-    skip(tx, input),
+    skip(tx, chain_key, input),
     fields(
         workspace_id = %input.workspace_id,
         action = input.action,
@@ -140,12 +146,54 @@ pub async fn begin_workspace_tx(
 )]
 pub async fn record_audit_event(
     tx: &mut Transaction<'_, Postgres>,
+    chain_key: &[u8; 32],
     input: AuditEventInsert<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
+        "INSERT INTO audit_chain_state (workspace_id) VALUES ($1) \
+         ON CONFLICT (workspace_id) DO NOTHING",
+    )
+    .bind(input.workspace_id.as_uuid())
+    .execute(&mut **tx)
+    .await?;
+
+    let chain_row = sqlx::query(
+        "SELECT last_seq, last_hash FROM audit_chain_state \
+         WHERE workspace_id = $1 FOR UPDATE",
+    )
+    .bind(input.workspace_id.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let last_seq: i64 = chain_row.try_get("last_seq")?;
+    let prev_hash: Vec<u8> = chain_row.try_get("last_hash")?;
+    let chain_seq = last_seq + 1;
+    let occurred_at_micros = Utc::now().timestamp_micros();
+    let occurred_at = DateTime::from_timestamp_micros(occurred_at_micros).unwrap_or_else(Utc::now);
+
+    let entry_hash = compute_audit_entry_hash(
+        chain_key,
+        &AuditHashFields {
+            workspace_id: input.workspace_id,
+            chain_seq,
+            prev_hash: &prev_hash,
+            occurred_at_micros,
+            actor_user_id: input.actor_user_id,
+            request_id: input.request_id,
+            step_up: input.step_up,
+            action: input.action,
+            target_type: input.target_type,
+            target_id: input.target_id,
+            metadata: &input.metadata,
+            ip_addr: input.ip_addr,
+        },
+    );
+
+    sqlx::query(
         "INSERT INTO audit_events \
-         (workspace_id, actor_user_id, request_id, step_up, action, target_type, target_id, metadata, ip_addr) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         (workspace_id, actor_user_id, request_id, step_up, action, target_type, target_id, \
+          metadata, ip_addr, occurred_at, chain_seq, prev_hash, entry_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(input.workspace_id.as_uuid())
     .bind(input.actor_user_id.map(Uuid::from))
@@ -156,6 +204,19 @@ pub async fn record_audit_event(
     .bind(input.target_id)
     .bind(sqlx::types::Json(&input.metadata))
     .bind(input.ip_addr)
+    .bind(occurred_at)
+    .bind(chain_seq)
+    .bind(&prev_hash)
+    .bind(entry_hash.as_slice())
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE audit_chain_state SET last_seq = $2, last_hash = $3 WHERE workspace_id = $1",
+    )
+    .bind(input.workspace_id.as_uuid())
+    .bind(chain_seq)
+    .bind(entry_hash.as_slice())
     .execute(&mut **tx)
     .await?;
     Ok(())

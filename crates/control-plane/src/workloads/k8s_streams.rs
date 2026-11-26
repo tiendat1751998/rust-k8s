@@ -1,32 +1,32 @@
-//! Kubernetes Pod SSE log streaming (`InStreamRedactor` + `CancellationToken`) and Pod WS Exec (`v4.channel.k8s.io`).
+//! Kubernetes Pod WS Exec (`v4.channel.k8s.io`) and re-exported Pod SSE log streaming.
 
-use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
 use axum::Router;
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+#[cfg(any(test, feature = "test-support"))]
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 #[cfg(any(test, feature = "test-support"))]
 use axum::routing::get;
-use common::{ClusterId, ErrorCode, InStreamRedactor, WorkspaceId};
-use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use common::{ClusterId, ErrorCode, WorkspaceId};
 use serde::Deserialize;
-use tokio_util::sync::CancellationToken;
+use serde_json::json;
 
 use crate::AppState;
-use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole, WsScope};
+#[cfg(any(test, feature = "test-support"))]
+use crate::auth::WorkspaceContext;
+use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
+use crate::inventory::pty_proxy::PtyAuditMeta;
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
+use crate::terminal_relay::{WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 use crate::workloads::docker::DEFAULT_EXEC_IDLE_TIMEOUT;
@@ -36,18 +36,11 @@ use crate::workloads::k8s::{K8sResourceKind, parse_k8s_target, validate_k8s_iden
 #[cfg(any(test, feature = "test-support"))]
 use crate::workloads::k8s::{K8sTestOverride, OptionalK8sOverride, resolve_workspace_k8s_client};
 use crate::workloads::k8s_exec_relay::relay_k8s_exec_ws;
-
-const MAX_LOG_TAIL_LINES: u16 = 1000;
-const DEFAULT_LOG_TAIL_LINES: u16 = 100;
-const MAX_LINE_BUFFER_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Deserialize)]
-pub struct PodLogsQuery {
-    pub container: Option<String>,
-    pub tail_lines: Option<u16>,
-    pub follow: Option<bool>,
-    pub cluster_id: Option<ClusterId>,
-}
+pub use crate::workloads::k8s_pod_logs::{PodLogsQuery, pod_logs_sse};
+use crate::workloads::rbac_scope::{
+    ExecWsAudit, check_k8s_cluster_scope, check_kube_system_four_eyes, load_member_rbac_scope,
+    record_exec_ws_audit,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct K8sExecWsQuery {
@@ -59,218 +52,6 @@ pub struct K8sExecWsQuery {
     pub cmd: Option<String>,
 }
 
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-struct PodLogSseState {
-    body: Incoming,
-    redactor: InStreamRedactor,
-    pending: Vec<u8>,
-    queued_lines: VecDeque<String>,
-    finished: bool,
-    cancel: CancellationToken,
-    _guard: CancelOnDrop,
-}
-
-impl PodLogSseState {
-    fn drain_complete_lines(&mut self) {
-        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
-            let trimmed = line_bytes
-                .strip_suffix(b"\n")
-                .unwrap_or(&line_bytes)
-                .strip_suffix(b"\r")
-                .unwrap_or_else(|| line_bytes.strip_suffix(b"\n").unwrap_or(&line_bytes));
-            let line = String::from_utf8_lossy(trimmed).into_owned();
-            self.queued_lines.push_back(line);
-        }
-        if self.pending.len() >= MAX_LINE_BUFFER_BYTES {
-            let chunk = core::mem::take(&mut self.pending);
-            self.queued_lines
-                .push_back(String::from_utf8_lossy(&chunk).into_owned());
-        }
-    }
-
-    fn flush_remaining(&mut self) {
-        let tail = self.redactor.finish();
-        if !tail.is_empty() {
-            self.pending.extend_from_slice(&tail);
-        }
-        self.drain_complete_lines();
-        if !self.pending.is_empty() {
-            let rest = core::mem::take(&mut self.pending);
-            self.queued_lines
-                .push_back(String::from_utf8_lossy(&rest).into_owned());
-        }
-    }
-}
-
-/// `GET /api/v1/workloads/k8s/pods/{ns}/{pod}/logs` (`viewer+`, SSE + `InStreamRedactor` + `CancellationToken`).
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(state, test_override), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, ns = %raw_ns, pod = %raw_pod))]
-pub async fn pod_logs_sse(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    OptionalK8sOverride(test_override): OptionalK8sOverride,
-    Path((raw_ns, raw_pod)): Path<(String, String)>,
-    Query(query): Query<PodLogsQuery>,
-) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let (ns, pod, container, tail_lines, follow) =
-        parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
-    let client = resolve_workspace_k8s_client(
-        &state,
-        ws.workspace_id,
-        query.cluster_id,
-        test_override.as_ref(),
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::new(
-            ErrorCode::NotFound,
-            "no Kubernetes cluster configured in workspace",
-        )
-    })?;
-    stream_pod_logs_response(
-        state,
-        client,
-        &ns,
-        &pod,
-        container.as_deref(),
-        tail_lines,
-        follow,
-    )
-    .await
-}
-
-/// `GET /api/v1/workloads/k8s/pods/{ns}/{pod}/logs` (`viewer+`, SSE + `InStreamRedactor` + `CancellationToken`).
-#[cfg(not(any(test, feature = "test-support")))]
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, ns = %raw_ns, pod = %raw_pod))]
-pub async fn pod_logs_sse(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    Path((raw_ns, raw_pod)): Path<(String, String)>,
-    Query(query): Query<PodLogsQuery>,
-) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let (ns, pod, container, tail_lines, follow) =
-        parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
-    let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, query.cluster_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::NotFound,
-                "no Kubernetes cluster configured in workspace",
-            )
-        })?;
-    stream_pod_logs_response(
-        state,
-        client,
-        &ns,
-        &pod,
-        container.as_deref(),
-        tail_lines,
-        follow,
-    )
-    .await
-}
-
-fn parse_pod_logs_params(
-    raw_ns: &str,
-    raw_pod: &str,
-    query: &PodLogsQuery,
-) -> Result<(String, String, Option<String>, u16, bool), AppError> {
-    let ns = validate_k8s_ident(raw_ns, "namespace")?;
-    let pod = validate_k8s_ident(raw_pod, "pod")?;
-    let container = query
-        .container
-        .as_deref()
-        .map(|c| validate_k8s_ident(c, "container"))
-        .transpose()?;
-    let tail_lines = query.tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES);
-    if tail_lines > MAX_LOG_TAIL_LINES {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "tail_lines must be <= 1000",
-        ));
-    }
-    Ok((ns, pod, container, tail_lines, query.follow.unwrap_or(true)))
-}
-
-async fn stream_pod_logs_response(
-    state: AppState,
-    client: crate::workloads::k8s_client::K8sClient,
-    ns: &str,
-    pod: &str,
-    container: Option<&str>,
-    tail_lines: u16,
-    follow: bool,
-) -> Result<Response, AppError> {
-    let cancel = state.shutdown.child_token();
-    let body = client
-        .open_log_stream(ns, pod, container, tail_lines, follow, cancel.clone())
-        .await?;
-
-    let init = PodLogSseState {
-        body,
-        redactor: InStreamRedactor::new(),
-        pending: Vec::new(),
-        queued_lines: VecDeque::new(),
-        finished: false,
-        cancel: cancel.clone(),
-        _guard: CancelOnDrop(cancel),
-    };
-
-    let sse_stream = futures_util::stream::unfold(init, |mut st| async move {
-        loop {
-            if let Some(line) = st.queued_lines.pop_front() {
-                return Some((Ok::<Event, Infallible>(Event::default().data(line)), st));
-            }
-            if st.finished {
-                return None;
-            }
-            let frame_res = tokio::select! {
-                biased;
-                () = st.cancel.cancelled() => {
-                    return None;
-                }
-                next = st.body.frame() => next,
-            };
-            match frame_res {
-                Some(Ok(frame)) => {
-                    if let Some(chunk) = frame.data_ref() {
-                        let scrubbed = st.redactor.redact_chunk(chunk);
-                        if !scrubbed.is_empty() {
-                            st.pending.extend_from_slice(&scrubbed);
-                            st.drain_complete_lines();
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    tracing::debug!(error = %err, "k8s pod log stream ended with read error");
-                    st.flush_remaining();
-                    st.finished = true;
-                }
-                None => {
-                    st.flush_remaining();
-                    st.finished = true;
-                }
-            }
-        }
-    });
-
-    Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
-        .into_response())
-}
-
 /// Configurable K8s Pod Exec WS router for deterministic sub-second idle timeout tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppState> {
@@ -278,6 +59,7 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
         "/api/v1/workloads/k8s/{id}/exec",
         get(
             move |state: State<AppState>,
+                  meta: PtyAuditMeta,
                   Path(raw_id): Path<String>,
                   Query(query): Query<K8sExecWsQuery>,
                   headers: HeaderMap,
@@ -286,6 +68,7 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
                   ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
                 exec_k8s_ws_with_timeout(
                     state.0,
+                    meta,
                     raw_id,
                     query,
                     headers,
@@ -301,8 +84,10 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
 }
 
 /// `GET /api/v1/workloads/k8s/{id}/exec` (`operator+`, `WsScope::Exec`, `15m` idle timeout).
+#[allow(clippy::too_many_arguments)]
 pub async fn exec_k8s_ws(
     state: AppState,
+    meta: PtyAuditMeta,
     raw_id: String,
     query: K8sExecWsQuery,
     headers: HeaderMap,
@@ -312,6 +97,7 @@ pub async fn exec_k8s_ws(
 ) -> Result<Response, AppError> {
     exec_k8s_ws_with_timeout(
         state,
+        meta,
         raw_id,
         query,
         headers,
@@ -328,6 +114,7 @@ pub async fn exec_k8s_ws(
 #[allow(clippy::too_many_arguments)]
 async fn exec_k8s_ws_with_timeout(
     state: AppState,
+    meta: PtyAuditMeta,
     raw_id: String,
     query: K8sExecWsQuery,
     headers: HeaderMap,
@@ -336,12 +123,13 @@ async fn exec_k8s_ws_with_timeout(
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_timeout: Duration,
 ) -> Result<Response, AppError> {
+    let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (_auth_user, role, _step_up)) = {
+    let (workspace_id, (auth_user, role, step_up)) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
         let res = authenticate_ws_ticket_and_role(
             &state,
-            query.ticket.as_deref(),
+            Some(ticket),
             WsScope::Exec,
             workspace_id,
             ext_ws,
@@ -350,15 +138,11 @@ async fn exec_k8s_ws_with_timeout(
         (workspace_id, res)
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (_auth_user, role, _step_up)) = {
+    let (workspace_id, (auth_user, role, step_up)) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let res = authenticate_ws_ticket_and_role_pg(
-            &state,
-            query.ticket.as_deref(),
-            WsScope::Exec,
-            workspace_id,
-        )
-        .await?;
+        let res =
+            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+                .await?;
         (workspace_id, res)
     };
 
@@ -368,11 +152,18 @@ async fn exec_k8s_ws_with_timeout(
             "operator or admin role is required for pod exec",
         ));
     }
+    if !step_up {
+        return Err(AppError::new(
+            ErrorCode::StepUpRequired,
+            "recent Step-Up MFA verification is required for pod exec",
+        ));
+    }
 
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
-        .max_message_size(256 * 1024)
-        .max_frame_size(256 * 1024);
+        .max_message_size(128 * 1024)
+        .max_frame_size(64 * 1024)
+        .protocols([WS_SUBPROTOCOL_V1]);
 
     let target = parse_k8s_target(
         &raw_id,
@@ -394,6 +185,24 @@ async fn exec_k8s_ws_with_timeout(
         Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
         None => vec!["/bin/sh".to_owned(), "-i".to_owned()],
     };
+
+    let scope = load_member_rbac_scope(&state, workspace_id, &auth_user).await?;
+    scope.check_namespace(&target.namespace)?;
+    check_k8s_cluster_scope(&state, workspace_id, &scope, query.cluster_id).await?;
+    check_kube_system_four_eyes(
+        &state,
+        workspace_id,
+        auth_user.user_id,
+        meta.request_id,
+        meta.ip_addr,
+        &headers,
+        "pod",
+        &target.namespace,
+        &target.name,
+        json!({ "action": "exec", "cmd": &cmd_vec, "container": &container }),
+        step_up,
+    )
+    .await?;
 
     #[cfg(any(test, feature = "test-support"))]
     let client =
@@ -417,6 +226,61 @@ async fn exec_k8s_ws_with_timeout(
         )
         .await?;
     let cancel = state.shutdown.child_token();
+    let actor_uid = auth_user.user_id;
+    let (_stream_id, ws_guard) = state
+        .active_ws
+        .register(workspace_id, actor_uid, cancel.clone());
+    let target_id = format!("pod:{}:{}", target.namespace, target.name);
 
-    Ok(ws.on_upgrade(move |socket| relay_k8s_exec_ws(socket, k8s_ws, idle_timeout, cancel)))
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _ws_guard = ws_guard;
+        if let Err(err) = record_exec_ws_audit(
+            &state,
+            ExecWsAudit {
+                workspace_id,
+                actor_user_id: actor_uid,
+                request_id: meta.request_id,
+                ip_addr: meta.ip_addr,
+                action: "exec.opened",
+                target_id: &target_id,
+                metadata: json!({
+                    "runtime": "k8s",
+                    "namespace": target.namespace,
+                    "pod": target.name,
+                    "container": container,
+                }),
+            },
+        )
+        .await
+        {
+            tracing::error!(error = ?err, target_id = %target_id, "aborting k8s exec: exec.opened audit failed");
+            if let Err(ws_err) = socket.send(Message::Close(None)).await {
+                tracing::trace!(error = %ws_err, "failed sending WS close after open audit failure");
+            }
+            return;
+        }
+        let outcome = relay_k8s_exec_ws(socket, k8s_ws, idle_timeout, cancel).await;
+        if let Err(err) = record_exec_ws_audit(
+            &state,
+            ExecWsAudit {
+                workspace_id,
+                actor_user_id: actor_uid,
+                request_id: meta.request_id,
+                ip_addr: meta.ip_addr,
+                action: "exec.closed",
+                target_id: &target_id,
+                metadata: json!({
+                    "runtime": "k8s",
+                    "namespace": target.namespace,
+                    "pod": target.name,
+                    "duration_secs": outcome.duration_secs,
+                    "exit_code": outcome.exit_code,
+                }),
+            },
+        )
+        .await
+        {
+            tracing::error!(error = ?err, target_id = %target_id, "failed to record k8s exec.closed audit");
+        }
+    }))
 }

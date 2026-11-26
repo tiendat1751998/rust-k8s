@@ -234,8 +234,20 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
 
             let now = Utc::now();
             let (c1, c2) = tokio::join!(
-                claim_due_playbooks_for_workspace(&app_pool, ws, now, 10),
-                claim_due_playbooks_for_workspace(&app_pool, ws, now, 10)
+                claim_due_playbooks_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                ),
+                claim_due_playbooks_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                )
             );
             assert_eq!(c1.unwrap().len() + c2.unwrap().len(), 1);
 

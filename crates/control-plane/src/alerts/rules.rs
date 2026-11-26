@@ -229,6 +229,7 @@ pub async fn create_rule(
     let dto = map_rule_row(&row)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -357,6 +358,7 @@ pub async fn update_rule(
     let dto = map_rule_row(&updated)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -408,6 +410,7 @@ pub async fn delete_rule(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

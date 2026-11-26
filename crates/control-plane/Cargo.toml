@@ -26,8 +26,8 @@ hkdf = { workspace = true }
 hmac = { workspace = true }
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 p256 = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
@@ -190,4 +190,12 @@ required-features = ["test-support"]
 
 [[test]]
 name = "wave13a_oidc_sso"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13b_audit_and_http"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13b_governance_approvals"
 required-features = ["test-support"]

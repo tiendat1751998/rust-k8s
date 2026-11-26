@@ -11,12 +11,15 @@ mod tests;
 use core::fmt;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use axum::http::HeaderValue;
+use hkdf::Hkdf;
 use secrecy::{ExposeSecret, SecretString};
+use sha2::Sha256;
 use url::Url;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use auth_ext::{JwtKeyConfig, OidcProviderConfig};
 pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
@@ -62,6 +65,13 @@ pub struct AppConfig {
     pub s3_auditor_secret_access_key: Option<SecretString>,
     pub s3_auditor_endpoint_url: Option<String>,
     pub s3_auditor_region: Option<String>,
+    pub require_four_eyes_default: bool,
+    pub metrics_scrape_token: Option<SecretString>,
+    pub metrics_public_allow: bool,
+    pub audit_siem_s3_uri: Option<String>,
+    pub audit_siem_endpoint_url: Option<String>,
+    pub audit_siem_flush_interval: Duration,
+    pub audit_chain_hmac_key: Option<MasterEncryptionKey>,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
 }
@@ -145,6 +155,49 @@ impl AppConfig {
             offline_after: self.timings.heartbeat_offline_after,
         }
     }
+
+    pub fn metrics_scrape_token(&self) -> Option<&str> {
+        self.metrics_scrape_token
+            .as_ref()
+            .map(ExposeSecret::expose_secret)
+    }
+
+    /// Derives a 32-byte HMAC-SHA256 audit hash-chain key via HKDF-SHA256 from `AUDIT_CHAIN_HMAC_KEY`,
+    /// local master/keyring key, JWT signing material, or KMS key identity fallback.
+    pub fn derive_audit_chain_key(&self) -> [u8; 32] {
+        if let Some(ref explicit) = self.audit_chain_hmac_key {
+            return *explicit.as_bytes();
+        }
+        let ikm: Zeroizing<Vec<u8>> =
+            Zeroizing::new(if let Some(mk) = self.master_encryption_key() {
+                mk.to_vec()
+            } else if let Some(k) = self
+                .crypto
+                .local_key_for_version(self.crypto.active_key_version)
+            {
+                k.as_bytes().to_vec()
+            } else if let Some(sec) = self.jwt_secret() {
+                sec.as_bytes().to_vec()
+            } else if let Some(ref pem) = self.jwt_keys.signing_key_pem {
+                pem.expose_secret().as_bytes().to_vec()
+            } else {
+                self.crypto
+                    .kms_key_id
+                    .as_deref()
+                    .unwrap_or("k8sagents-audit-chain-kms")
+                    .as_bytes()
+                    .to_vec()
+            });
+        let hk = Hkdf::<Sha256>::new(Some(b"k8sagents-audit-chain-salt-v1"), &ikm);
+        let mut out = [0u8; 32];
+        if hk
+            .expand(b"k8sagents-audit-chain-hmac-sha256-v1", &mut out)
+            .is_err()
+        {
+            tracing::error!("HKDF expand unexpectedly failed for audit chain key");
+        }
+        out
+    }
 }
 
 impl fmt::Debug for AppConfig {
@@ -200,6 +253,19 @@ impl fmt::Debug for AppConfig {
             )
             .field("s3_auditor_endpoint_url", &self.s3_auditor_endpoint_url)
             .field("s3_auditor_region", &self.s3_auditor_region)
+            .field("require_four_eyes_default", &self.require_four_eyes_default)
+            .field(
+                "metrics_scrape_token",
+                &self.metrics_scrape_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("metrics_public_allow", &self.metrics_public_allow)
+            .field("audit_siem_s3_uri", &self.audit_siem_s3_uri)
+            .field("audit_siem_endpoint_url", &self.audit_siem_endpoint_url)
+            .field("audit_siem_flush_interval", &self.audit_siem_flush_interval)
+            .field(
+                "audit_chain_hmac_key",
+                &self.audit_chain_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }

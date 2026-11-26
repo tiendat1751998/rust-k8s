@@ -11,7 +11,8 @@ use axum::{Extension, Router};
 use common::{
     AgentCommand, AgentResponse, ErrorCode, FrameKind, NodeId, TunnelFrame, UserId, WorkspaceId,
 };
-use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use control_plane::auth::jwt::issue_ws_ticket;
+use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole, WsScope};
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::inventory::tokens::generate_agent_token;
@@ -19,9 +20,11 @@ use control_plane::inventory::{
     HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
     stream_router as inventory_stream_router,
 };
+use control_plane::workloads::docker::exec_stream_router_with_timeout;
 use control_plane::workloads::rest_router as workloads_rest_router;
 use control_plane::{
-    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router_with,
+    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router,
+    build_router_with,
 };
 use k8s_agent::config::AgentConfig;
 use k8s_agent::dispatcher::{CommandHandler, StreamRegistry};
@@ -47,6 +50,24 @@ pub async fn connect_ws(url: String) -> TestWs {
     let (ws, _) = connect_async(url.into_client_request().unwrap())
         .await
         .unwrap();
+    ws
+}
+
+pub async fn connect_ws_with_ticket(url: String, ticket: &str) -> TestWs {
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("k8sagents-v1, k8sagents-ticket.{ticket}")
+            .parse()
+            .unwrap(),
+    );
+    let (ws, resp) = connect_async(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("k8sagents-v1")
+    );
     ws
 }
 
@@ -85,6 +106,28 @@ pub fn agent_cfg(hostname: &str, host_shell: bool) -> AgentConfig {
 pub async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+pub async fn get_json_with_ticket(app: Router, uri: &str, ticket: &str) -> (StatusCode, Value) {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(
+                    "sec-websocket-protocol",
+                    format!("k8sagents-v1, k8sagents-ticket.{ticket}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let status = resp.status();
@@ -212,10 +255,12 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> AppState {
         config: cfg.clone(),
         crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
         jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub,
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
@@ -357,4 +402,89 @@ pub async fn wait_agent_online(hub: &TunnelHub, ws: WorkspaceId, node_id: NodeId
     })
     .await
     .unwrap();
+}
+
+pub async fn mk_ticket(
+    s: &AppState,
+    uid: UserId,
+    ws: WorkspaceId,
+    scope: WsScope,
+    step_up: bool,
+) -> String {
+    issue_ws_ticket(s, uid, false, ws, None, scope, step_up)
+        .await
+        .unwrap()
+}
+
+pub async fn verify_docker_exec_idle_and_rbac_gates(ws: WorkspaceId, admin_id: UserId) {
+    let exec_closed = Arc::new(AtomicBool::new(false));
+    let store2 = Arc::new(InMemoryNodeStore::new());
+    let (node_e, tok_e) = seed_node(&store2, ws, "docker-exec-01", false);
+    let state2 = make_state(store2);
+    let t_srv2 = spawn_server(build_router(state2.clone()), state2.shutdown.child_token()).await;
+    let sh2 = CancellationToken::new();
+    let handler = Arc::new(MockExecAgent {
+        closed_flag: exec_closed.clone(),
+    });
+    spawn_agent(t_srv2, tok_e, "docker-exec-01", false, handler, sh2.clone()).await;
+    wait_agent_online(&state2.tunnel_hub, ws, node_e).await;
+
+    let exec_url =
+        format!("/api/v1/workloads/docker/containers/c1/exec?workspace_id={ws}&node_id={node_e}");
+    let exec_opt = || Some(exec_stream_router_with_timeout(Duration::from_millis(250)));
+
+    let vt = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true).await;
+    let (v_st, _) = get_json_with_ticket(
+        layered_app(
+            state2.clone(),
+            admin_id,
+            ws,
+            WorkspaceRole::Viewer,
+            exec_opt(),
+        ),
+        &exec_url,
+        &vt,
+    )
+    .await;
+    assert_eq!(v_st, StatusCode::FORBIDDEN);
+
+    let no_su = mk_ticket(&state2, admin_id, ws, WsScope::Exec, false).await;
+    let (su_st, su_j) = get_json_with_ticket(
+        layered_app(
+            state2.clone(),
+            admin_id,
+            ws,
+            WorkspaceRole::Operator,
+            exec_opt(),
+        ),
+        &exec_url,
+        &no_su,
+    )
+    .await;
+    assert_eq!(
+        (su_st, su_j["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
+    );
+
+    let op_exec = layered_app(
+        state2.clone(),
+        admin_id,
+        ws,
+        WorkspaceRole::Operator,
+        exec_opt(),
+    );
+    let exec_srv = spawn_server(op_exec, state2.shutdown.child_token()).await;
+    let et = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true).await;
+    let mut exec_ws = connect_ws_with_ticket(format!("ws://{exec_srv}{exec_url}"), &et).await;
+    await_ws_close(&mut exec_ws).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !exec_closed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    sh2.cancel();
+    state2.shutdown.cancel();
 }

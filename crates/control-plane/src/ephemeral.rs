@@ -48,12 +48,25 @@ pub struct EphemeralTokenPayload {
 
 impl EphemeralTokenPayload {
     pub fn step_up(user_id: UserId, workspace_id: WorkspaceId, session_id: Uuid) -> Self {
+        Self::step_up_with_binding(user_id, workspace_id, session_id, None)
+    }
+
+    pub fn step_up_with_binding(
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+        session_id: Uuid,
+        binding_sha256: Option<String>,
+    ) -> Self {
+        let metadata = match binding_sha256 {
+            Some(digest) => serde_json::json!({ "binding_sha256": digest }),
+            None => serde_json::Value::Null,
+        };
         Self {
             kind: EphemeralTokenKind::StepUp,
             user_id,
             workspace_id,
             session_id,
-            metadata: serde_json::Value::Null,
+            metadata,
         }
     }
 

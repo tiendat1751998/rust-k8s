@@ -1,12 +1,17 @@
 //! Automation domain module (`Route Group 9`: playbooks, runner, workspace settings, members, read-only audit).
 
 pub mod audit;
+pub mod audit_siem;
+pub mod audit_verify;
 pub mod channel_test;
 pub mod dispatch;
+pub mod invitations;
+pub mod member_dto;
 pub mod members;
 pub mod playbook_validation;
 pub mod playbooks;
 pub mod runner;
+mod runner_filters;
 pub mod settings;
 
 use axum::Router;
@@ -16,8 +21,12 @@ use tokio::task::JoinHandle;
 use crate::AppState;
 
 pub use audit::AuditEventDto;
+pub use audit_siem::{AuditSiemExporter, spawn_audit_siem_worker};
 pub use channel_test::{ChannelKind, ChannelTestOutcome, TestChannelRequest, execute_channel_test};
 pub use dispatch::{PLAYBOOK_RPC_TIMEOUT, PlaybookExecutionDto, execute_playbook_command};
+pub use invitations::{
+    AcceptInvitationRequest, AcceptInvitationResponse, InviteMemberRequest, InviteMemberResponse,
+};
 pub use members::{AddWorkspaceMemberRequest, WorkspaceMemberDto, WorkspaceMemberUpdate};
 pub use playbook_validation::{
     CreatePlaybookRequest, DEFAULT_COOLDOWN_SECS, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS,
@@ -62,7 +71,16 @@ pub fn router() -> Router<AppState> {
             "/api/v1/workspaces/members/{user_id}",
             patch(members::update_member_role).delete(members::remove_member),
         )
+        .route("/api/v1/members/invite", post(invitations::invite_member))
+        .route(
+            "/api/v1/invitations/accept",
+            post(invitations::accept_invitation),
+        )
         .route("/api/v1/audit", get(audit::list_audit_events))
+        .route(
+            "/api/v1/audit/verify-chain",
+            get(audit_verify::verify_audit_chain),
+        )
 }
 
 /// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.

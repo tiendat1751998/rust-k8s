@@ -232,11 +232,12 @@ pub async fn delete_host(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _step_up = StepUpVerified::consume_from_headers(
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         auth.user_id,
         ws.workspace_id,
+        Some(("host.delete", &node_id.to_string())),
     )
     .await?;
 
@@ -256,6 +257,7 @@ pub async fn delete_host(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

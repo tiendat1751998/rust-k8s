@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use common::{DomainError, ErrorCode, NodeId, PageCursor, PolicyId, WorkspaceId, clamp_limit};
@@ -10,8 +10,11 @@ use serde_json::json;
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::AppState;
+use crate::approvals::{
+    ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256, consume_four_eyes_in_tx,
+};
 use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::dispatch::dispatch_backup_policy;
 use crate::backups::{BackupTriggerKind, dest_kind_as_str, driver_as_str, next_cron_after};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -188,6 +191,7 @@ pub async fn create_policy(
     let dto = row_to_policy_dto(&row)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -294,6 +298,7 @@ pub async fn update_policy(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -312,18 +317,42 @@ pub async fn update_policy(
     Ok(ok_json(&req_id, updated))
 }
 
-/// `DELETE /api/v1/backups/policies/{id}` (`admin`).
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
+/// `DELETE /api/v1/backups/policies/{id}` (`admin` + `StepUpVerified` + optional 4-Eyes).
+#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
 pub async fn delete_policy(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
     ClientIp(ip_addr): ClientIp,
+    headers: HeaderMap,
     Path(policy_id): Path<PolicyId>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some((ACTION_BACKUP_POLICY_DELETE, &policy_id.to_string())),
+    )
+    .await?;
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let payload_sha256 = canonical_payload_sha256(&json!({ "policy_id": policy_id }));
+    consume_four_eyes_in_tx(
+        &mut tx,
+        &state,
+        ws.workspace_id,
+        auth.user_id,
+        req_id.as_uuid(),
+        ip_addr,
+        &headers,
+        ACTION_BACKUP_POLICY_DELETE,
+        &policy_id.to_string(),
+        &payload_sha256,
+        true,
+    )
+    .await?;
     let res = sqlx::query("DELETE FROM backup_policies WHERE id = $1 AND workspace_id = $2")
         .bind(policy_id.as_uuid())
         .bind(ws.workspace_id.as_uuid())
@@ -337,11 +366,12 @@ pub async fn delete_policy(
     }
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: true,
             action: "backup_policy.deleted",
             target_type: "backup_policy",
             target_id: &policy_id.to_string(),

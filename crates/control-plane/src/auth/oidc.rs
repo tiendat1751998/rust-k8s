@@ -340,6 +340,7 @@ async fn oidc_callback_inner(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: resolved.workspace_id,
             actor_user_id: Some(resolved.user_id),

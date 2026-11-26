@@ -145,8 +145,10 @@ pub async fn seed_tenant_rows(
         .await
         .map_err(|e| format!("insert backup_policy {tag}: {e}"))?;
 
+    let test_chain_key = [0x42_u8; 32];
     record_audit_event(
         &mut tx,
+        &test_chain_key,
         AuditEventInsert {
             workspace_id: ws,
             actor_user_id: Some(uid),
@@ -173,6 +175,8 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
     for ws_id in &ws_ids {
         if let Ok(mut tx) = begin_workspace_tx(&pool, *ws_id).await {
             for table in [
+                "change_requests",
+                "workspace_invitations",
                 "audit_events",
                 "node_metrics_1m",
                 "node_metrics_raw",

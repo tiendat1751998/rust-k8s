@@ -3,13 +3,16 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use common::{DomainError, ErrorCode, PageCursor, PlaybookId, clamp_limit};
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::AppState;
 use crate::alerts::rule_validation::map_json_rejection;
+use crate::approvals::{
+    ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256, consume_four_eyes_in_tx,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::execute_playbook_command;
@@ -178,6 +181,7 @@ pub async fn create_playbook(
     let dto = row_to_playbook_dto(&row)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -288,6 +292,7 @@ pub async fn update_playbook(
     let dto = row_to_playbook_dto(&updated_row)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -341,6 +346,7 @@ pub async fn delete_playbook(
     };
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -363,13 +369,14 @@ pub async fn delete_playbook(
 }
 
 /// `POST /api/v1/automation/playbooks/{id}/trigger` (`operator+`) — Executes typed command outside DB TX.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, playbook_id = %raw_id))]
+#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, playbook_id = %raw_id))]
 pub async fn trigger_playbook(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Operator)?;
@@ -392,6 +399,29 @@ pub async fn trigger_playbook(
         ));
     };
     let playbook = row_to_playbook_dto(&row)?;
+    if !playbook.enabled || !playbook.pre_approved {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "automation playbook must be enabled and pre_approved before triggering",
+        ));
+    }
+    let payload_sha256 =
+        canonical_payload_sha256(&serde_json::json!({ "playbook_id": playbook_id }));
+    consume_four_eyes_in_tx(
+        &mut tx,
+        &state,
+        ws.workspace_id,
+        auth.user_id,
+        req_id.as_uuid(),
+        ip_addr,
+        &headers,
+        ACTION_PLAYBOOK_TRIGGER,
+        &playbook_id.to_string(),
+        &payload_sha256,
+        false,
+    )
+    .await?;
     sqlx::query(
         "UPDATE automation_playbooks SET last_triggered_at = now() WHERE id = $1 AND workspace_id = $2",
     )

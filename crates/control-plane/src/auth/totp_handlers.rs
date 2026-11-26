@@ -183,6 +183,7 @@ pub async fn totp_verify(
             Err(err) => {
                 record_failed_auth_audit(
                     &state.pool,
+                    state.audit_chain_key.as_bytes(),
                     auth.user_id,
                     auth.is_superadmin,
                     Some(audit_ws),
@@ -215,6 +216,7 @@ pub async fn totp_verify(
 
         record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id: audit_ws,
                 actor_user_id: Some(auth.user_id),
@@ -259,6 +261,7 @@ pub async fn totp_verify(
         Err(err) => {
             record_failed_auth_audit(
                 &state.pool,
+                state.audit_chain_key.as_bytes(),
                 auth.user_id,
                 auth.is_superadmin,
                 Some(audit_ws),
@@ -288,6 +291,7 @@ pub async fn totp_verify(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: audit_ws,
             actor_user_id: Some(auth.user_id),

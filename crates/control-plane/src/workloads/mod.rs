@@ -6,12 +6,15 @@ pub mod k8s;
 pub mod k8s_client;
 mod k8s_exec_relay;
 pub mod k8s_ops;
+pub mod k8s_pod_logs;
 pub mod k8s_redact;
 pub mod k8s_ssrf;
 pub mod k8s_streams;
 pub mod k8s_tls;
+pub mod rbac_scope;
 pub mod unified;
 pub mod unified_actions;
+pub mod unified_drain;
 pub mod yaml_subset;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -87,15 +90,17 @@ async fn inspect_docker_container(
 async fn restart_docker_container(
     State(state): State<AppState>,
     req_id: RequestId,
-    _auth: AuthUser,
+    auth: AuthUser,
     ws: WorkspaceContext,
     Path(container_id): Path<String>,
     Query(query): Query<NodeTargetQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Operator)?;
-    let adapter = DockerWorkloadsAdapter::new(state);
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let target_node = adapter.resolve_single_target(ws.workspace_id, query.node_id)?;
+    rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, target_node).await?;
     let data = adapter
-        .restart_container(ws.workspace_id, query.node_id, &container_id)
+        .restart_container(ws.workspace_id, Some(target_node), &container_id)
         .await?;
     Ok(ok_json(&req_id, data))
 }
@@ -134,15 +139,28 @@ async fn inspect_swarm_service(
 async fn scale_swarm_service(
     State(state): State<AppState>,
     req_id: RequestId,
-    _auth: AuthUser,
+    auth: AuthUser,
     ws: WorkspaceContext,
     Path(service_id): Path<String>,
     Json(body): Json<ScaleSwarmRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Operator)?;
-    let adapter = DockerWorkloadsAdapter::new(state);
+    if !(0..=500).contains(&body.replicas) {
+        return Err(AppError::new(
+            common::ErrorCode::InvalidInput,
+            "swarm service replicas must be between 0 and 500",
+        ));
+    }
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let target_node = adapter.resolve_single_target(ws.workspace_id, body.node_id)?;
+    rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, target_node).await?;
     let data = adapter
-        .scale_swarm_service(ws.workspace_id, body.node_id, &service_id, body.replicas)
+        .scale_swarm_service(
+            ws.workspace_id,
+            Some(target_node),
+            &service_id,
+            body.replicas,
+        )
         .await?;
     Ok(ok_json(&req_id, data))
 }

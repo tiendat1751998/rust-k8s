@@ -245,6 +245,7 @@ pub async fn create_cluster(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -369,11 +370,12 @@ pub async fn delete_cluster(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
     let cluster_id: ClusterId = raw_id.parse()?;
-    let _step_up = StepUpVerified::consume_from_headers(
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         auth.user_id,
         ws.workspace_id,
+        Some(("cluster.delete", &cluster_id.to_string())),
     )
     .await?;
 
@@ -392,6 +394,7 @@ pub async fn delete_cluster(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

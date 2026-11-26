@@ -23,11 +23,12 @@ use k8s_agent::logs_ring::{LOG_RING_SLAB_BYTES, LogRingSlab};
 use k8s_agent::logs_watcher::{LogCoalescer, LogProducer, LogSourceSpec, LogTailWatcher};
 use k8s_agent::tunnel_client::{TunnelClientConfig, run_tunnel_client};
 use logs_test_helpers::{
-    TempDirGuard, append_line, assert_ws_rejected, authed_logs_app, get_json, make_state,
-    seed_node, spawn_server,
+    TempDirGuard, append_line, assert_ws_rejected, assert_ws_rejected_with_ticket, authed_logs_app,
+    get_json, make_state, seed_node, spawn_server,
 };
 use serde_json::Value;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 #[test]
@@ -372,30 +373,50 @@ async fn live_ws_logs_stream_ticket_gates_query_histogram_and_100ms_200_line_bat
     )
     .await;
     assert_ws_rejected(
-        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}"),
+        format!(
+            "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}&workspace_id={ws_a}"
+        ),
+        401,
+    )
+    .await;
+    assert_ws_rejected_with_ticket(
+        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}"),
+        &logs_t,
         400,
     )
     .await;
-    assert_ws_rejected(
-        format!(
-            "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={exec_t}&workspace_id={ws_a}"
-        ),
+    assert_ws_rejected_with_ticket(
+        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&workspace_id={ws_a}"),
+        &exec_t,
         403,
     )
     .await;
-    assert_ws_rejected(
-        format!(
-            "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={ws_b_t}&workspace_id={ws_a}"
-        ),
+    assert_ws_rejected_with_ticket(
+        format!("ws://{addr}/api/v1/logs/stream?node_id={node_id}&workspace_id={ws_a}"),
+        &ws_b_t,
         403,
     )
     .await;
 
     let ws_url = format!(
-        "ws://{addr}/api/v1/logs/stream?node_id={node_id}&ticket={logs_t}&workspace_id={ws_a}&tail_lines=0"
+        "ws://{addr}/api/v1/logs/stream?node_id={node_id}&workspace_id={ws_a}&tail_lines=0"
     );
-    let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
-    assert_ws_rejected(ws_url, 401).await;
+    let mut ws_req = ws_url.clone().into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("k8sagents-v1, k8sagents-ticket.{logs_t}")
+            .parse()
+            .unwrap(),
+    );
+    let (mut ws_stream, ws_resp) = connect_async(ws_req).await.unwrap();
+    assert_eq!(
+        ws_resp
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("k8sagents-v1")
+    );
+    assert_ws_rejected_with_ticket(ws_url, &logs_t, 401).await;
 
     for i in 0..250 {
         dispatcher.ingest_raw_log(

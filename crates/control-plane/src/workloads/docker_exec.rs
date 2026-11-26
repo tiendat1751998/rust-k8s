@@ -4,8 +4,8 @@ use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
 use axum::Router;
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -13,21 +13,26 @@ use axum::response::Response;
 use axum::routing::get;
 use common::{AgentCommand, AgentResponse, ErrorCode, NodeId, TerminalStreamFrame, WorkspaceId};
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::AppState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
+use crate::inventory::pty_proxy::PtyAuditMeta;
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
-use crate::terminal_relay::{RelayTimeoutMode, relay_ws_to_agent_stream};
+use crate::terminal_relay::{
+    RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, relay_ws_to_agent_stream,
+};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
+use super::rbac_scope::{ExecWsAudit, check_docker_node_scope, record_exec_ws_audit};
 
 pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -48,6 +53,7 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
         "/api/v1/workloads/docker/containers/{id}/exec",
         get(
             move |state: State<AppState>,
+                  meta: PtyAuditMeta,
                   Path(container_id): Path<String>,
                   Query(query): Query<ExecContainerWsQuery>,
                   headers: HeaderMap,
@@ -55,6 +61,7 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
                   ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
                 exec_container_ws_with_timeout(
                     state.0,
+                    meta,
                     container_id,
                     query,
                     headers,
@@ -71,6 +78,7 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
 /// `GET /api/v1/workloads/docker/containers/{id}/exec` (`operator+`, `WsScope::Exec`, `15m` idle cap).
 pub async fn exec_container_ws(
     State(state): State<AppState>,
+    meta: PtyAuditMeta,
     Path(container_id): Path<String>,
     Query(query): Query<ExecContainerWsQuery>,
     headers: HeaderMap,
@@ -80,6 +88,7 @@ pub async fn exec_container_ws(
 ) -> Result<Response, AppError> {
     exec_container_ws_with_timeout(
         state,
+        meta,
         container_id,
         query,
         headers,
@@ -91,8 +100,10 @@ pub async fn exec_container_ws(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_container_ws_with_timeout(
     state: AppState,
+    meta: PtyAuditMeta,
     container_id: String,
     query: ExecContainerWsQuery,
     headers: HeaderMap,
@@ -100,12 +111,13 @@ async fn exec_container_ws_with_timeout(
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_timeout: Duration,
 ) -> Result<Response, AppError> {
+    let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (_auth_user, role, _step_up)) = {
+    let (workspace_id, (auth_user, role, step_up)) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
         let res = authenticate_ws_ticket_and_role(
             &state,
-            query.ticket.as_deref(),
+            Some(ticket),
             WsScope::Exec,
             workspace_id,
             ext_ws,
@@ -114,15 +126,11 @@ async fn exec_container_ws_with_timeout(
         (workspace_id, res)
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (_auth_user, role, _step_up)) = {
+    let (workspace_id, (auth_user, role, step_up)) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let res = authenticate_ws_ticket_and_role_pg(
-            &state,
-            query.ticket.as_deref(),
-            WsScope::Exec,
-            workspace_id,
-        )
-        .await?;
+        let res =
+            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+                .await?;
         (workspace_id, res)
     };
 
@@ -132,14 +140,22 @@ async fn exec_container_ws_with_timeout(
             "operator or admin role is required for container exec",
         ));
     }
+    if !step_up {
+        return Err(AppError::new(
+            ErrorCode::StepUpRequired,
+            "recent Step-Up MFA verification is required for container exec",
+        ));
+    }
 
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
-        .max_message_size(256 * 1024)
-        .max_frame_size(256 * 1024);
+        .max_message_size(128 * 1024)
+        .max_frame_size(64 * 1024)
+        .protocols([WS_SUBPROTOCOL_V1]);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
     let node_id = adapter.resolve_single_target(workspace_id, query.node_id)?;
+    check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
     let cmd_vec: Vec<String> = match query
@@ -151,6 +167,7 @@ async fn exec_container_ws_with_timeout(
         Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
         None => vec!["/bin/sh".to_owned(), "-i".to_owned()],
     };
+    let container_id_audit = container_id.clone();
     let cmd = AgentCommand::ExecContainer {
         container_id,
         cmd: cmd_vec,
@@ -164,14 +181,67 @@ async fn exec_container_ws_with_timeout(
         .open_stream_in_workspace(workspace_id, node_id, cmd)
         .await?;
 
-    Ok(ws.on_upgrade(move |socket| async move {
-        let _outcome = relay_ws_to_agent_stream(
+    let actor_uid = auth_user.user_id;
+    let target_id = format!("docker:{node_id}:{container_id_audit}");
+    let cancel = state.shutdown.child_token();
+    let (_stream_id, ws_guard) = state
+        .active_ws
+        .register(workspace_id, actor_uid, cancel.clone());
+
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _ws_guard = ws_guard;
+        if let Err(err) = record_exec_ws_audit(
+            &state,
+            ExecWsAudit {
+                workspace_id,
+                actor_user_id: actor_uid,
+                request_id: meta.request_id,
+                ip_addr: meta.ip_addr,
+                action: "exec.opened",
+                target_id: &target_id,
+                metadata: json!({ "runtime": "docker", "node_id": node_id, "container_id": container_id_audit }),
+            },
+        )
+        .await
+        {
+            tracing::error!(error = ?err, target_id = %target_id, "aborting docker exec: exec.opened audit failed");
+            if let Err(ws_err) = socket.send(Message::Close(None)).await {
+                tracing::trace!(error = %ws_err, "failed sending WS close after open audit failure");
+            }
+            if let Err(stream_err) = stream.close().await {
+                tracing::trace!(error = ?stream_err, "failed closing agent stream after open audit failure");
+            }
+            return;
+        }
+        let outcome = relay_ws_to_agent_stream(
             socket,
             stream,
             RelayTimeoutMode::IdleTimeout(idle_timeout),
-            state.shutdown.child_token(),
+            cancel,
         )
         .await;
+        if let Err(err) = record_exec_ws_audit(
+            &state,
+            ExecWsAudit {
+                workspace_id,
+                actor_user_id: actor_uid,
+                request_id: meta.request_id,
+                ip_addr: meta.ip_addr,
+                action: "exec.closed",
+                target_id: &target_id,
+                metadata: json!({
+                    "runtime": "docker",
+                    "node_id": node_id,
+                    "container_id": container_id_audit,
+                    "duration_secs": outcome.duration_secs,
+                    "exit_code": outcome.exit_code,
+                }),
+            },
+        )
+        .await
+        {
+            tracing::error!(error = ?err, target_id = %target_id, "failed to record docker exec.closed audit");
+        }
     }))
 }
 

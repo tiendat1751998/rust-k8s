@@ -221,6 +221,7 @@ pub async fn create_api_key(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -295,6 +296,7 @@ pub async fn revoke_api_key(
 
         record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id: ws.workspace_id,
                 actor_user_id: Some(auth.user_id),

@@ -6,15 +6,18 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
+use common::ErrorCode;
 use serde::Serialize;
 use sqlx::PgPool;
+use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+use crate::error::AppError;
 
 #[cfg(any(test, feature = "test-support"))]
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -136,11 +139,31 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     (status_code, Json(snapshot))
 }
 
-/// Prometheus text exposition endpoint (`text/plain; version=0.0.4`).
+/// Prometheus text exposition endpoint (`text/plain; version=0.0.4`), fail-closed behind bearer token.
 pub async fn metrics(
     State(state): State<AppState>,
     Extension(metrics): Extension<Arc<HttpMetrics>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    if !state.config.metrics_public_allow {
+        let Some(expected) = state.config.metrics_scrape_token() else {
+            return AppError::new(
+                ErrorCode::Unauthorized,
+                "metrics endpoint requires METRICS_SCRAPE_TOKEN",
+            )
+            .into_response();
+        };
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        if provided.is_empty() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+            return AppError::new(ErrorCode::Unauthorized, "invalid metrics bearer token")
+                .into_response();
+        }
+    }
     let snapshot = state.readiness.borrow().clone();
     let stale = (Utc::now() - snapshot.checked_at)
         > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
@@ -199,6 +222,7 @@ pub async fn metrics(
         )],
         body,
     )
+        .into_response()
 }
 
 /// Executes a single bounded (`2s` timeout) PostgreSQL + tunnel-hub readiness check.
@@ -336,11 +360,13 @@ mod readiness_threshold_tests {
             pool,
             crypto: Arc::new(crate::EnvelopeCipher::from_config(&cfg)?),
             jwt_keys: Arc::new(crate::JwtKeys::from_config(&cfg)?),
+            audit_chain_key: Arc::new(crate::db::AuditChainKey::derive_from_config(&cfg)),
             config: cfg,
             readiness: rx,
             tunnel_liveness: Arc::new(AtomicBool::new(true)),
             tunnel_hub: Arc::new(TunnelHub::new()),
             ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+            active_ws: Arc::new(crate::ws_registry::ActiveWsRegistry::new()),
             event_tx,
             telemetry_ingest: TelemetryIngestBuffer::new(),
             shutdown: CancellationToken::new(),

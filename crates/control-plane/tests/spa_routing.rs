@@ -30,6 +30,7 @@ fn make_test_state() -> AppState {
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
         ),
         ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
     ])
     .unwrap();
     let pool = PgPoolOptions::new()
@@ -44,10 +45,12 @@ fn make_test_state() -> AppState {
         config: cfg.clone(),
         crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
         jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
         readiness: readiness_rx,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
@@ -86,8 +89,12 @@ fn assert_security_headers(h: &HeaderMap) {
         "max-age=31536000; includeSubDomains"
     );
     assert_eq!(
+        h.get("permissions-policy").unwrap(),
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    assert_eq!(
         h.get(header::CONTENT_SECURITY_POLICY).unwrap(),
-        "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+        "default-src 'self'; connect-src 'self' wss:; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
     assert!(!h.get("x-request-id").unwrap().to_str().unwrap().is_empty());
 }
@@ -284,7 +291,24 @@ async fn probes_and_metrics_remain_unaffected_by_spa_fallback() {
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["service"], "control-plane");
 
-    let metrics = send(&app, Method::GET, "/metrics").await;
+    let unauthed_metrics = send(&app, Method::GET, "/metrics").await;
+    assert_eq!(unauthed_metrics.status(), StatusCode::UNAUTHORIZED);
+
+    let metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer test-metrics-scrape-token-32bytes!",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(metrics.status(), StatusCode::OK);
     let metrics_text = String::from_utf8(read_body(metrics).await).unwrap();
     assert!(metrics_text.contains("control_plane_up 1"));

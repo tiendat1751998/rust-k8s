@@ -12,7 +12,9 @@ use chrono::Utc;
 use common::ErrorCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
+use subtle::ConstantTimeEq;
 
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{STEP_UP_TTL_SECS, WS_TICKET_TTL_SECS, WsScope, issue_ws_ticket};
@@ -29,17 +31,101 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
-use crate::{AppState, EphemeralTokenPayload};
+use crate::{AppState, EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore};
 
 #[derive(Deserialize)]
 pub struct StepUpRequest {
     #[serde(alias = "code")]
     pub totp_code: SecretString,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WsTicketRequest {
     pub scope: WsScope,
+    #[serde(default)]
+    pub target_id: Option<String>,
+}
+
+/// Computes canonical SHA-256 hex digest binding a single-use step-up token to `(action, target_id)`.
+pub fn step_up_binding_sha256(action: &str, target_id: &str) -> String {
+    let a = action.trim().as_bytes();
+    let t = target_id.trim().as_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(b"k8sagents-step-up-bind-v1");
+    hasher.update((u32::try_from(a.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    hasher.update(a);
+    hasher.update((u32::try_from(t.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    hasher.update(t);
+    hex::encode(hasher.finalize())
+}
+
+impl StepUpVerified {
+    /// Atomically consumes `X-Step-Up-Token` and enforces exact SHA-256 `(action, target_id)` match when bound.
+    pub async fn consume_for_action_from_headers(
+        store: &EphemeralTokenStore,
+        headers: &HeaderMap,
+        user_id: common::UserId,
+        workspace_id: common::WorkspaceId,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        let raw_token = headers
+            .get(&X_STEP_UP_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "fresh 30s TOTP verification required for this operation",
+                )
+            })?;
+
+        let payload = store
+            .consume_async(raw_token, EphemeralTokenKind::StepUp)
+            .await
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token missing, expired, or already used",
+                )
+            })?;
+
+        if payload.user_id != user_id || payload.workspace_id != workspace_id {
+            return Err(AppError::new(
+                ErrorCode::StepUpRequired,
+                "step-up token does not match current user or workspace",
+            ));
+        }
+
+        if let Some(bound_hex) = payload
+            .metadata
+            .get("binding_sha256")
+            .and_then(|v| v.as_str())
+        {
+            let Some((action, target_id)) = expected_binding else {
+                return Err(AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "action-bound step-up token cannot be used on an unbound operation",
+                ));
+            };
+            let expected_hex = step_up_binding_sha256(action, target_id);
+            if !bool::from(bound_hex.as_bytes().ct_eq(expected_hex.as_bytes())) {
+                return Err(AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token is bound to a different action or target",
+                ));
+            }
+        }
+
+        Ok(Self {
+            user_id,
+            workspace_id,
+        })
+    }
 }
 
 /// `POST /api/v1/auth/step-up` — Verifies fresh TOTP (`totp_last_step`), stamps session, and issues single-use `30s` token.
@@ -58,6 +144,39 @@ pub async fn step_up(
             "interactive user session required for step-up verification".to_owned(),
         ))
     })?;
+    let binding_sha256 = match (
+        payload
+            .action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        payload
+            .target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (None, None) => None,
+        (Some(act), Some(tid)) => {
+            if act.len() > 128
+                || act.chars().any(char::is_control)
+                || tid.len() > 256
+                || tid.chars().any(char::is_control)
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "step-up action or target_id exceeds bounds or contains invalid characters",
+                ));
+            }
+            Some(step_up_binding_sha256(act, tid))
+        }
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "action and target_id must both be provided when binding step-up verification",
+            ));
+        }
+    };
     let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     runtime
         .rate_limiter
@@ -93,6 +212,7 @@ pub async fn step_up(
         Err(err) => {
             record_failed_auth_audit(
                 &state.pool,
+                state.audit_chain_key.as_bytes(),
                 auth.user_id,
                 auth.is_superadmin,
                 Some(ws.workspace_id),
@@ -126,6 +246,7 @@ pub async fn step_up(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -134,7 +255,10 @@ pub async fn step_up(
             action: "auth.step_up.verified",
             target_type: "user",
             target_id: &auth.user_id.to_string(),
-            metadata: serde_json::json!({ "ttl_secs": STEP_UP_TTL_SECS }),
+            metadata: serde_json::json!({
+                "ttl_secs": STEP_UP_TTL_SECS,
+                "action_bound": binding_sha256.is_some(),
+            }),
             ip_addr,
         },
     )
@@ -152,7 +276,12 @@ pub async fn step_up(
         .ephemeral_tokens
         .insert_async(
             &token,
-            EphemeralTokenPayload::step_up(auth.user_id, ws.workspace_id, sid),
+            EphemeralTokenPayload::step_up_with_binding(
+                auth.user_id,
+                ws.workspace_id,
+                sid,
+                binding_sha256,
+            ),
             Duration::from_secs(STEP_UP_TTL_SECS),
         )
         .await?;
@@ -186,15 +315,36 @@ pub async fn ws_ticket(
         }
         WsScope::Exec => {
             ws.require(WorkspaceRole::Operator)?;
-            false
-        }
-        WsScope::Pty => {
-            ws.require(WorkspaceRole::Admin)?;
-            let _verified = StepUpVerified::consume_from_headers(
+            let binding = payload
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tid| ("workload.exec", tid));
+            let _verified = StepUpVerified::consume_for_action_from_headers(
                 &state.ephemeral_tokens,
                 &headers,
                 auth.user_id,
                 ws.workspace_id,
+                binding,
+            )
+            .await?;
+            true
+        }
+        WsScope::Pty => {
+            ws.require(WorkspaceRole::Admin)?;
+            let binding = payload
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tid| ("host.pty", tid));
+            let _verified = StepUpVerified::consume_for_action_from_headers(
+                &state.ephemeral_tokens,
+                &headers,
+                auth.user_id,
+                ws.workspace_id,
+                binding,
             )
             .await?;
             true

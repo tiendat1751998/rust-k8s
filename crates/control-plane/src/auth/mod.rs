@@ -89,6 +89,7 @@ pub fn router_with_runtime(runtime: Arc<AuthRuntime>) -> Router<AppState> {
 pub async fn bootstrap_first_admin_with(
     pool: &PgPool,
     bootstrap: &BootstrapConfig,
+    audit_chain_key: &[u8; 32],
 ) -> anyhow::Result<()> {
     match (
         bootstrap.admin_email.as_deref(),
@@ -201,6 +202,7 @@ pub async fn bootstrap_first_admin_with(
 
             record_audit_event(
                 &mut tx,
+                audit_chain_key,
                 AuditEventInsert {
                     workspace_id: target_ws,
                     actor_user_id: Some(user_id),

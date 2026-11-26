@@ -229,8 +229,20 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
 
             let now = Utc::now();
             let (c1, c2) = tokio::join!(
-                claim_due_policies_for_workspace(&app_pool, ws, now, 10),
-                claim_due_policies_for_workspace(&app_pool, ws, now, 10),
+                claim_due_policies_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                ),
+                claim_due_policies_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                ),
             );
             let total_claimed = c1.unwrap().len() + c2.unwrap().len();
             assert_eq!(
@@ -321,6 +333,7 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
             // 4. Verify run_new creates trigger_kind = 'verify' + succeeded
             let verify_res = execute_verify_run(
                 &app_pool,
+                *state.audit_chain_key.as_bytes(),
                 ws,
                 Some(admin_id),
                 None,

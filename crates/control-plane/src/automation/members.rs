@@ -6,8 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{DomainError, ErrorCode, PageCursor, UserId, WorkspaceId, clamp_limit};
-use serde::{Deserialize, Serialize};
+use common::{DomainError, ErrorCode, PageCursor, UserId, clamp_limit};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
@@ -17,69 +16,21 @@ use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, WorkspaceContext, WorkspaceRole, revoke_workspace_user_sessions,
 };
+use crate::automation::invitations::{
+    enforce_admin_promotion_guards, ensure_direct_member_add_allowed, uninvited_cross_tenant_err,
+};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::hosts::escape_ilike_pattern;
 
+pub use super::member_dto::{
+    AddWorkspaceMemberRequest, ListMembersQuery, WorkspaceMemberDto, WorkspaceMemberUpdate,
+};
+use super::member_dto::{MemberAuditCtx, map_member_row};
+
 const LAST_ADMIN_MSG: &str = "Cannot remove or demote the last workspace admin";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceMemberDto {
-    pub workspace_id: WorkspaceId,
-    pub user_id: UserId,
-    pub email: String,
-    pub display_name: String,
-    pub role: WorkspaceRole,
-    pub totp_enabled: bool,
-    pub is_active: bool,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ListMembersQuery {
-    #[serde(default)]
-    pub cursor: Option<String>,
-    #[serde(default)]
-    pub limit: Option<u16>,
-    #[serde(default)]
-    pub role: Option<String>,
-    #[serde(default)]
-    pub q: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AddWorkspaceMemberRequest {
-    #[serde(default)]
-    pub user_id: Option<UserId>,
-    #[serde(default)]
-    pub email: Option<String>,
-    pub role: WorkspaceRole,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceMemberUpdate {
-    pub role: WorkspaceRole,
-}
-
-fn map_member_row(
-    row: &sqlx::postgres::PgRow,
-    workspace_id: WorkspaceId,
-) -> Result<WorkspaceMemberDto, AppError> {
-    Ok(WorkspaceMemberDto {
-        workspace_id,
-        user_id: UserId::from_uuid(row.try_get("user_id")?),
-        email: row.try_get("email")?,
-        display_name: row.try_get("display_name")?,
-        role: WorkspaceRole::from_db_str(&row.try_get::<String, _>("role")?)?,
-        totp_enabled: row.try_get("totp_enabled")?,
-        is_active: row.try_get("is_active")?,
-        created_at: row.try_get("created_at")?,
-    })
-}
 
 /// `GET /api/v1/workspaces/members` (`admin`).
 #[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
@@ -230,9 +181,22 @@ pub async fn add_member(
 
     let Some(user_row) = user_row else {
         tx.rollback().await?;
-        return Err(AppError::new(ErrorCode::NotFound, "user account not found"));
+        return Err(uninvited_cross_tenant_err());
     };
     let target_id = UserId::from_uuid(user_row.try_get("id")?);
+    let email: String = user_row.try_get("email")?;
+    if let Err(err) = ensure_direct_member_add_allowed(
+        &mut tx,
+        ws.workspace_id,
+        auth.is_superadmin,
+        target_id,
+        &email,
+    )
+    .await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let is_active: bool = user_row.try_get("is_active")?;
     if !is_active {
         tx.rollback().await?;
@@ -267,7 +231,6 @@ pub async fn add_member(
     .fetch_one(&mut *tx)
     .await?;
 
-    let email: String = user_row.try_get("email")?;
     let dto = WorkspaceMemberDto {
         workspace_id: ws.workspace_id,
         user_id: target_id,
@@ -281,6 +244,7 @@ pub async fn add_member(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -300,16 +264,20 @@ pub async fn add_member(
 }
 
 /// `PATCH /api/v1/workspaces/members/{user_id}` (`admin`) — Updates role with `FOR UPDATE` `LAST ADMIN` `409` guard.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, target_user_id = %raw_uid))]
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, target_user_id = %raw_uid))]
 pub async fn update_member_role(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: MemberAuditCtx,
     Path(raw_uid): Path<String>,
     payload: Result<Json<WorkspaceMemberUpdate>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
+    let MemberAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        headers,
+    } = ctx;
     ws.require(WorkspaceRole::Admin)?;
     let target_id: UserId = raw_uid.parse()?;
     let req = map_json_rejection(payload)?;
@@ -349,8 +317,24 @@ pub async fn update_member_role(
         return Err(AppError::new(ErrorCode::Conflict, LAST_ADMIN_MSG));
     }
 
-    if dto.role != req.role {
+    let role_changed = dto.role != req.role;
+    if role_changed {
         let prev_role = dto.role;
+        let promoted_to_admin =
+            prev_role != WorkspaceRole::Admin && req.role == WorkspaceRole::Admin;
+        if promoted_to_admin {
+            enforce_admin_promotion_guards(
+                &mut tx,
+                &state,
+                ws,
+                auth.user_id,
+                target_id,
+                req_id.as_uuid(),
+                ip_addr,
+                &headers,
+            )
+            .await?;
+        }
         sqlx::query(
             "UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2",
         )
@@ -365,11 +349,12 @@ pub async fn update_member_role(
 
         record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id: ws.workspace_id,
                 actor_user_id: Some(auth.user_id),
                 request_id: req_id.as_uuid(),
-                step_up: false,
+                step_up: promoted_to_admin,
                 action: "workspace_member.role_updated",
                 target_type: "workspace_member",
                 target_id: &target_id.to_string(),
@@ -384,6 +369,11 @@ pub async fn update_member_role(
         .await?;
     }
     tx.commit().await?;
+    if role_changed {
+        state
+            .active_ws
+            .cancel_user_workspace(ws.workspace_id, target_id);
+    }
 
     Ok(ok_json(&req_id, dto))
 }
@@ -439,6 +429,7 @@ pub async fn remove_member(
     let revoked = revoke_workspace_user_sessions(&mut *tx, ws.workspace_id, target_id).await?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -456,6 +447,9 @@ pub async fn remove_member(
     )
     .await?;
     tx.commit().await?;
+    state
+        .active_ws
+        .cancel_user_workspace(ws.workspace_id, target_id);
 
     Ok(ok_json(
         &req_id,

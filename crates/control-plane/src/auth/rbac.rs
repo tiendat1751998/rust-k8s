@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::auth::jwt::verify_access_token_with_issuer;
 use crate::auth::profile::ClientIp;
 use crate::error::AppError;
-use crate::{AppState, EphemeralTokenKind, EphemeralTokenStore};
+use crate::{AppState, EphemeralTokenStore};
 
 pub const X_WORKSPACE_ID_HEADER: HeaderName = HeaderName::from_static("x-workspace-id");
 pub const X_STEP_UP_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-step-up-token");
@@ -144,7 +144,7 @@ pub struct StepUpVerified {
 }
 
 impl StepUpVerified {
-    /// Atomically validates and consumes `X-Step-Up-Token` bound to `(user_id, workspace_id)`.
+    /// Atomically validates and consumes unbound `X-Step-Up-Token` bound to `(user_id, workspace_id)`.
     #[tracing::instrument(skip(store, headers), fields(user_id = %user_id, workspace_id = %workspace_id))]
     pub async fn consume_from_headers(
         store: &EphemeralTokenStore,
@@ -152,39 +152,7 @@ impl StepUpVerified {
         user_id: UserId,
         workspace_id: WorkspaceId,
     ) -> Result<Self, AppError> {
-        let raw_token = headers
-            .get(&X_STEP_UP_TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::StepUpRequired,
-                    "fresh 30s TOTP verification required for this operation",
-                )
-            })?;
-
-        let payload = store
-            .consume_async(raw_token, EphemeralTokenKind::StepUp)
-            .await
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::StepUpRequired,
-                    "step-up token missing, expired, or already used",
-                )
-            })?;
-
-        if payload.user_id != user_id || payload.workspace_id != workspace_id {
-            return Err(AppError::new(
-                ErrorCode::StepUpRequired,
-                "step-up token does not match current user or workspace",
-            ));
-        }
-
-        Ok(Self {
-            user_id,
-            workspace_id,
-        })
+        Self::consume_for_action_from_headers(store, headers, user_id, workspace_id, None).await
     }
 }
 

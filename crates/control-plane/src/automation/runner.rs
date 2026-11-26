@@ -151,7 +151,15 @@ pub async fn cron_cycle_once(state: &AppState, now: DateTime<Utc>) -> Result<usi
     let mut claimed_all = Vec::new();
     for raw_ws in ws_ids {
         let ws_id = WorkspaceId::from(raw_ws);
-        match claim_due_playbooks_for_workspace(&state.pool, ws_id, now, 16).await {
+        match claim_due_playbooks_for_workspace(
+            &state.pool,
+            state.audit_chain_key.as_bytes(),
+            ws_id,
+            now,
+            16,
+        )
+        .await
+        {
             Ok(mut batch) => claimed_all.append(&mut batch),
             Err(err) => {
                 tracing::warn!(workspace_id = %ws_id, error = ?err, "claiming due cron playbooks failed");
@@ -212,9 +220,10 @@ pub async fn cron_cycle_once(state: &AppState, now: DateTime<Utc>) -> Result<usi
 }
 
 /// Atomically claims due `cron` playbooks using `FOR UPDATE SKIP LOCKED` and commits before RPC dispatch.
-#[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id))]
+#[tracing::instrument(skip(pool, audit_chain_key), fields(workspace_id = %workspace_id))]
 pub async fn claim_due_playbooks_for_workspace(
     pool: &PgPool,
+    audit_chain_key: &[u8; 32],
     workspace_id: WorkspaceId,
     now: DateTime<Utc>,
     limit: i64,
@@ -247,7 +256,14 @@ pub async fn claim_due_playbooks_for_workspace(
         let mut pb = match parse_row_for_runner(&row) {
             Ok(p) => p,
             Err((pb_id, err_msg)) => {
-                disable_broken_cron_playbook(&mut tx, workspace_id, pb_id, &err_msg).await?;
+                disable_broken_cron_playbook(
+                    &mut tx,
+                    audit_chain_key,
+                    workspace_id,
+                    pb_id,
+                    &err_msg,
+                )
+                .await?;
                 continue;
             }
         };
@@ -261,6 +277,7 @@ pub async fn claim_due_playbooks_for_workspace(
         else {
             disable_broken_cron_playbook(
                 &mut tx,
+                audit_chain_key,
                 workspace_id,
                 pb.id,
                 "cron playbook missing trigger_filter.cron_expr",
@@ -271,14 +288,28 @@ pub async fn claim_due_playbooks_for_workspace(
         let next_run_at = match next_cron_after(cron_expr, now) {
             Ok(ts) => ts,
             Err(err) => {
-                disable_broken_cron_playbook(&mut tx, workspace_id, pb.id, err.message()).await?;
+                disable_broken_cron_playbook(
+                    &mut tx,
+                    audit_chain_key,
+                    workspace_id,
+                    pb.id,
+                    err.message(),
+                )
+                .await?;
                 continue;
             }
         };
         let cooldown = match extract_cooldown_secs(&pb.trigger_filter) {
             Ok(secs) => secs,
             Err(err) => {
-                disable_broken_cron_playbook(&mut tx, workspace_id, pb.id, err.message()).await?;
+                disable_broken_cron_playbook(
+                    &mut tx,
+                    audit_chain_key,
+                    workspace_id,
+                    pb.id,
+                    err.message(),
+                )
+                .await?;
                 continue;
             }
         };
@@ -295,6 +326,7 @@ pub async fn claim_due_playbooks_for_workspace(
 
             record_audit_event(
                 &mut tx,
+                audit_chain_key,
                 AuditEventInsert {
                     workspace_id,
                     actor_user_id: None,
@@ -359,6 +391,7 @@ pub async fn claim_due_playbooks_for_workspace(
 
 async fn disable_broken_cron_playbook(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    audit_chain_key: &[u8; 32],
     workspace_id: WorkspaceId,
     playbook_id: PlaybookId,
     err_msg: &str,
@@ -371,6 +404,7 @@ async fn disable_broken_cron_playbook(
     );
     record_audit_event(
         tx,
+        audit_chain_key,
         AuditEventInsert {
             workspace_id,
             actor_user_id: None,
@@ -441,46 +475,12 @@ async fn release_playbook_lock(
     Ok(())
 }
 
+pub(crate) use super::runner_filters::trigger_filter_matches;
+
 fn parse_row_for_runner(row: &sqlx::postgres::PgRow) -> Result<PlaybookDto, (PlaybookId, String)> {
     let pb_id = row
         .try_get::<Uuid, _>("id")
         .map(PlaybookId::from_uuid)
         .unwrap_or_else(|_| PlaybookId::new_v4());
     row_to_playbook_dto(row).map_err(|err| (pb_id, err.message().to_owned()))
-}
-
-pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemEvent) -> bool {
-    let Some(obj) = filter.as_object() else {
-        return true;
-    };
-    match event {
-        SystemEvent::IncidentFired(p) => {
-            if let Some(sev) = obj.get("severity").and_then(|v| v.as_str())
-                && sev != p.severity.as_str()
-            {
-                return false;
-            }
-            if let Some(nid) = obj.get("node_id").and_then(|v| v.as_str())
-                && p.node_id.is_none_or(|ev_nid| ev_nid.to_string() != nid)
-            {
-                return false;
-            }
-            if let Some(rid) = obj.get("rule_id").and_then(|v| v.as_str())
-                && p.rule_id.to_string() != rid
-            {
-                return false;
-            }
-            true
-        }
-        SystemEvent::NodeOffline { node_id, .. } => {
-            if let Some(nid) = obj.get("node_id").and_then(|v| v.as_str())
-                && node_id.to_string() != nid
-            {
-                return false;
-            }
-            !obj.get("severity").is_some_and(|v| !v.is_null())
-                && !obj.get("rule_id").is_some_and(|v| !v.is_null())
-        }
-        _ => false,
-    }
 }

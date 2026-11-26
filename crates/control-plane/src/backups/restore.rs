@@ -16,6 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::approvals::{ACTION_BACKUP_RESTORE, canonical_payload_sha256, consume_four_eyes_in_tx};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::dispatch::{BACKUP_RPC_TIMEOUT, mark_run_failed};
@@ -73,11 +74,12 @@ pub async fn restore_run(
 ) -> Result<impl IntoResponse, AppError> {
     // Enforce Workspace Admin RBAC before Step-Up consumption so non-admins receive 403 FORBIDDEN.
     ws.require(WorkspaceRole::Admin)?;
-    let _step_up = StepUpVerified::consume_from_headers(
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         auth.user_id,
         ws.workspace_id,
+        Some((ACTION_BACKUP_RESTORE, &source_run_id.to_string())),
     )
     .await?;
 
@@ -96,6 +98,26 @@ pub async fn restore_run(
         .transpose()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    if !req.dry_run {
+        let payload_sha256 = canonical_payload_sha256(&json!({
+            "dry_run": false,
+            "secret_ref": req.secret_ref,
+        }));
+        consume_four_eyes_in_tx(
+            &mut tx,
+            &state,
+            ws.workspace_id,
+            auth.user_id,
+            req_id.as_uuid(),
+            ip_addr,
+            &headers,
+            ACTION_BACKUP_RESTORE,
+            &source_run_id.to_string(),
+            &payload_sha256,
+            true,
+        )
+        .await?;
+    }
     let source_sql =
         format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
     let source_row = sqlx::query(&source_sql)
@@ -190,6 +212,7 @@ pub async fn restore_run(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

@@ -57,6 +57,8 @@ pub struct WorkspaceSettingsDto {
     pub telegram_chat_id: Option<String>,
     #[serde(default)]
     pub require_mfa: bool,
+    #[serde(default)]
+    pub require_four_eyes: bool,
     pub retention: RetentionPolicySummary,
     pub slo_target_pct: f64,
     pub slo_window_days: i64,
@@ -106,6 +108,8 @@ pub struct UpdateWorkspaceSettingsRequest {
     #[serde(default)]
     pub require_mfa: Option<bool>,
     #[serde(default)]
+    pub require_four_eyes: Option<bool>,
+    #[serde(default)]
     pub slo_target_pct: Option<f64>,
     #[serde(default)]
     pub slo_window_days: Option<i64>,
@@ -133,6 +137,7 @@ impl fmt::Debug for UpdateWorkspaceSettingsRequest {
             )
             .field("telegram_chat_id", &self.telegram_chat_id)
             .field("require_mfa", &self.require_mfa)
+            .field("require_four_eyes", &self.require_four_eyes)
             .field("slo_target_pct", &self.slo_target_pct)
             .field("slo_window_days", &self.slo_window_days)
             .finish()
@@ -165,6 +170,18 @@ pub fn mask_workspace_settings(
     retention: &RetentionConfig,
     slo: &SloConfig,
 ) -> WorkspaceSettingsDto {
+    mask_workspace_settings_with_defaults(workspace_id, name, settings, retention, slo, false)
+}
+
+/// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`] with workspace-default flags.
+pub fn mask_workspace_settings_with_defaults(
+    workspace_id: WorkspaceId,
+    name: &str,
+    settings: &serde_json::Value,
+    retention: &RetentionConfig,
+    slo: &SloConfig,
+    require_four_eyes_default: bool,
+) -> WorkspaceSettingsDto {
     let webhook_secret_masked =
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
@@ -173,6 +190,10 @@ pub fn mask_workspace_settings(
         .get("require_mfa")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let require_four_eyes = settings
+        .get("require_four_eyes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(require_four_eyes_default);
     let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
@@ -183,6 +204,7 @@ pub fn mask_workspace_settings(
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
         require_mfa,
+        require_four_eyes,
         retention: RetentionPolicySummary::from_config(retention),
         slo_target_pct,
         slo_window_days,
@@ -255,6 +277,12 @@ pub fn merge_settings_json(
     if let Some(require_mfa) = req.require_mfa {
         map.insert("require_mfa".to_owned(), serde_json::json!(require_mfa));
     }
+    if let Some(require_four_eyes) = req.require_four_eyes {
+        map.insert(
+            "require_four_eyes".to_owned(),
+            serde_json::json!(require_four_eyes),
+        );
+    }
 
     if let Some(target_pct) = req.slo_target_pct {
         if !target_pct.is_finite() || target_pct <= 0.0 || target_pct > 100.0 {
@@ -311,12 +339,13 @@ pub async fn get_settings(
     let settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(
+        mask_workspace_settings_with_defaults(
             ws.workspace_id,
             &name,
             &settings.0,
             &state.config.retention,
             &state.config.slo,
+            state.config.require_four_eyes_default,
         ),
     ))
 }
@@ -392,6 +421,7 @@ pub async fn update_settings(
 
     record_audit_event(
         &mut tx2,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -416,12 +446,13 @@ pub async fn update_settings(
 
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(
+        mask_workspace_settings_with_defaults(
             ws.workspace_id,
             &next_name,
             &next_settings,
             &state.config.retention,
             &state.config.slo,
+            state.config.require_four_eyes_default,
         ),
     ))
 }

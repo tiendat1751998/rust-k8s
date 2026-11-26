@@ -18,6 +18,8 @@ serviceAccount:
 
 migratorServiceAccount:
   create: true
+  # Set false for ArgoCD or external hook managers when disabling Helm pre-install/pre-upgrade hooks.
+  hookEnabled: true
   name: ""
   roleArn: ""
   annotations: {}

@@ -1,4 +1,7 @@
 {{- if .Values.ingress.enabled }}
+{{- if and .Values.ingress.enabled .Values.ingress.mtls.enabled (not .Values.ingress.mtls.trustStoreArn) }}
+{{- fail "ingress.mtls.enabled=true requires non-empty ingress.mtls.trustStoreArn" }}
+{{- end }}
 # NOTE: UI ALB MUST keep mtls.enabled=false (browsers do not carry SPIFFE client certs).
 # Edge agent mTLS should use the dedicated :8443 NLB passthrough Service (agentMtls.directListener)
 # or a separate dedicated agent ALB hostname with AGENT_MTLS_PROXY_HEADER_MODE=amzn_leaf.

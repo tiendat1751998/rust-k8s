@@ -59,6 +59,8 @@ resources:
 
 secrets:
   secretName: "k8sagents-agent-credentials"
+  # Public CA bundle ONLY (`ca.crt`); NEVER store or expose `ca.key` to node DaemonSets.
+  # Initial `k8se_` enrollment connects via :443 (not :8443 direct mTLS), and IRSA STS / S3 APIs use :443.
   agentCaSecretName: ""
 
 # Default "emptyDir" works out of the box with fsGroup: 65532 under Restricted PSS.

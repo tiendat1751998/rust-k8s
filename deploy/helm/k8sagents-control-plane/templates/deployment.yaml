@@ -1,5 +1,11 @@
 {{- $roleArn := include "k8sagents-control-plane.roleArn" . -}}
 {{- $srvSecret := coalesce .Values.agentMtls.directListener.serverSecretName .Values.agentMtls.directListener.serverTlsSecretName -}}
+{{- if and .Values.agentMtls.directListener.enabled (or (not .Values.agentMtls.caSecretName) (not $srvSecret)) }}
+{{- fail "agentMtls.directListener.enabled=true requires both agentMtls.caSecretName and agentMtls.directListener.serverSecretName" }}
+{{- end }}
+{{- if and (eq (.Values.config.agentRequireMtls | toString) "true") (not .Values.agentMtls.caSecretName) }}
+{{- fail "config.agentRequireMtls=true requires non-empty agentMtls.caSecretName" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -255,13 +261,13 @@ spec:
         - name: agent-ca
           secret:
             secretName: {{ .Values.agentMtls.caSecretName }}
-            defaultMode: 0400
+            defaultMode: 0440
         {{- end }}
         {{- if and .Values.agentMtls.directListener.enabled $srvSecret }}
         - name: agent-mtls-server
           secret:
             secretName: {{ $srvSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

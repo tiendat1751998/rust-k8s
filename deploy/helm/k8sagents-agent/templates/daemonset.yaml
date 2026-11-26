@@ -168,6 +168,9 @@ spec:
           secret:
             secretName: {{ .Values.secrets.agentCaSecretName }}
             defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

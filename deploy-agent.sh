@@ -324,9 +324,14 @@ $SUDO systemctl daemon-reload
 $SUDO systemctl enable k8s-agent
 $SUDO systemctl restart k8s-agent
 
+if command -v curl >/dev/null 2>&1; then
+  health_cmd=(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:9100/healthz)
+else
+  health_cmd=(/usr/local/bin/k8s-agent --healthcheck)
+fi
 ready=0
 for _ in $(seq 1 20); do
-  if curl -fsS --max-time 2 http://127.0.0.1:9100/healthz >/dev/null 2>&1; then
+  if "${health_cmd[@]}" >/dev/null 2>&1; then
     ready=1
     break
   fi

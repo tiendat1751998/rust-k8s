@@ -44,6 +44,9 @@ spec:
         {{- end }}
     {{- if .Values.agentMtls.directListener.enabled }}
     {{- $mtlsCidrs := default .Values.networkPolicy.ingressFromCidrs .Values.agentMtls.directListener.ingressFromCidrs }}
+    {{- if empty $mtlsCidrs }}
+    {{- fail "agentMtls.directListener.enabled=true requires non-empty agentMtls.directListener.ingressFromCidrs or networkPolicy.ingressFromCidrs" }}
+    {{- end }}
     - ports:
         - protocol: TCP
           port: {{ .Values.agentMtls.directListener.port }}
@@ -104,6 +107,12 @@ metadata:
   name: {{ include "k8sagents-control-plane.fullname" . }}-migrator
   labels:
     {{- include "k8sagents-control-plane.migratorLabels" . | nindent 4 }}
+  {{- if .Values.migratorServiceAccount.hookEnabled }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+  {{- end }}
 spec:
   podSelector:
     matchLabels:

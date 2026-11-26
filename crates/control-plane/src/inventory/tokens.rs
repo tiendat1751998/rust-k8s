@@ -250,7 +250,10 @@ pub async fn issue_agent_token(
     .await?;
 
     tx.commit().await?;
-    state.tunnel_hub.disconnect_node(node_id).await;
+    state
+        .tunnel_hub
+        .disconnect_node_in_workspace(ws.workspace_id, node_id)
+        .await;
 
     let tunnel_url = derive_tunnel_url(state.config.public_control_plane_url.as_deref(), &headers);
     let enroll_snippet = format!(

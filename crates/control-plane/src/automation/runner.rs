@@ -74,11 +74,20 @@ pub fn spawn_runner_worker(
 /// Evaluates `IncidentFired` / `NodeOffline` against `automation_playbooks` with `pre_approved` & cooldown gates.
 #[tracing::instrument(skip(state), fields(event = ?event))]
 pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Result<usize, AppError> {
-    let (workspace_id, trigger_kind) = match event {
-        SystemEvent::IncidentFired(p) => (p.workspace_id, PlaybookTriggerKind::Incident),
-        SystemEvent::NodeOffline { workspace_id, .. } => {
-            (*workspace_id, PlaybookTriggerKind::NodeOffline)
-        }
+    let (workspace_id, trigger_kind, dedup_entity) = match event {
+        SystemEvent::IncidentFired(p) => (
+            p.workspace_id,
+            PlaybookTriggerKind::Incident,
+            p.incident_id.to_string(),
+        ),
+        SystemEvent::NodeOffline {
+            workspace_id,
+            node_id,
+        } => (
+            *workspace_id,
+            PlaybookTriggerKind::NodeOffline,
+            node_id.to_string(),
+        ),
         SystemEvent::IncidentResolved { .. } | SystemEvent::NodeOnline { .. } => return Ok(0),
     };
 
@@ -108,11 +117,19 @@ pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Resul
         if !trigger_filter_matches(&pb.trigger_filter, event) {
             continue;
         }
+        let dedup_key = format!("{}:{}:{}", trigger_kind.as_str(), pb.id, dedup_entity);
         if !pb.pre_approved {
-            record_skipped_unapproved(state, &pb, trigger_kind.as_str()).await?;
+            record_skipped_unapproved(state, &pb, trigger_kind.as_str(), &dedup_key).await?;
             continue;
         }
-        if !claim_event_cooldown_slot(&state.pool, workspace_id, pb.id).await? {
+        if !super::runner_filters::claim_event_cooldown_slot(
+            &state.pool,
+            workspace_id,
+            pb.id,
+            &dedup_key,
+        )
+        .await?
+        {
             tracing::debug!(
                 workspace_id = %workspace_id,
                 playbook_id = %pb.id,
@@ -431,31 +448,6 @@ async fn disable_broken_cron_playbook(
     )
     .await?;
     Ok(())
-}
-
-async fn claim_event_cooldown_slot(
-    pool: &PgPool,
-    workspace_id: WorkspaceId,
-    playbook_id: PlaybookId,
-) -> Result<bool, AppError> {
-    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    let claimed: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE automation_playbooks \
-         SET last_triggered_at = now() \
-         WHERE id = $1 \
-           AND workspace_id = $2 \
-           AND enabled = true \
-           AND pre_approved = true \
-           AND (last_triggered_at IS NULL \
-                OR last_triggered_at <= now() - (GREATEST(COALESCE((trigger_filter->>'cooldown_secs')::int, 300), 60) * interval '1 second')) \
-         RETURNING id",
-    )
-    .bind(playbook_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(claimed.is_some())
 }
 
 async fn release_playbook_lock(

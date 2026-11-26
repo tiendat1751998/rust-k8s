@@ -208,10 +208,10 @@ pub async fn resolve_scoped_single_docker_node(
 ) -> Result<NodeId, AppError> {
     if let Some(nid) = explicit_node_id {
         check_docker_node_scope(state, workspace_id, auth, nid).await?;
-        return adapter.resolve_single_target(workspace_id, Some(nid));
+        return adapter.resolve_single_target(workspace_id, Some(nid)).await;
     }
     let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
-    let nid = adapter.resolve_single_target(workspace_id, None)?;
+    let nid = adapter.resolve_single_target(workspace_id, None).await?;
     if scope.allowed_cluster_ids.is_some() {
         check_docker_node_scope(state, workspace_id, auth, nid).await?;
     }

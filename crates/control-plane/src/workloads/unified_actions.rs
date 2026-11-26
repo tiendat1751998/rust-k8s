@@ -109,7 +109,9 @@ pub async fn scale_unified_workload(
         }
         "swarm" => {
             let adapter = DockerWorkloadsAdapter::new(state.clone());
-            let target_node = adapter.resolve_single_target(ctx.ws.workspace_id, body.node_id)?;
+            let target_node = adapter
+                .resolve_single_target(ctx.ws.workspace_id, body.node_id)
+                .await?;
             check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, target_node).await?;
             let res = adapter
                 .scale_swarm_service(ctx.ws.workspace_id, Some(target_node), &id, body.replicas)
@@ -180,7 +182,9 @@ pub async fn restart_unified_workload(
         }
         "docker" => {
             let adapter = DockerWorkloadsAdapter::new(state.clone());
-            let target_node = adapter.resolve_single_target(ctx.ws.workspace_id, query.node_id)?;
+            let target_node = adapter
+                .resolve_single_target(ctx.ws.workspace_id, query.node_id)
+                .await?;
             check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, target_node).await?;
             let res = adapter
                 .restart_container(ctx.ws.workspace_id, Some(target_node), &id)

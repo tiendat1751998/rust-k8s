@@ -80,6 +80,12 @@ pub fn spawn_audit_siem_worker(state: &AppState) -> Option<JoinHandle<()>> {
                     break;
                 }
                 _ = ticker.tick() => {
+                    if !state_bg
+                        .advisory_leader
+                        .is_leader(crate::ha::advisory_leader::LOCK_AUDIT_SIEM)
+                    {
+                        continue;
+                    }
                     if let Err(err) = exporter.export_cycle_once(&state_bg, &mut watermarks).await {
                         tracing::warn!(error = ?err, "audit SIEM export cycle failed");
                     }

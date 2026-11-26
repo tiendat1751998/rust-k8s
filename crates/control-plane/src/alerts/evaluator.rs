@@ -393,11 +393,15 @@ pub async fn evaluate_workspace_alerts_at(
 
     let incidents_opened = events.len();
     for ev in events {
-        if state.event_tx.receiver_count() > 0
-            && let Err(err) = state.event_tx.send(ev)
-        {
-            tracing::trace!(error = %err, "incident broadcast skipped");
-        }
+        crate::ha::event_bus::publish_system_event(
+            &state.pool,
+            &state.event_tx,
+            state.replica_id,
+            state.config.ha.internal_mesh_secret(),
+            state.config.ha.is_cluster(),
+            ev,
+        )
+        .await;
     }
 
     let report = notifier.dispatch_pending(pending_notifications).await;
@@ -456,6 +460,9 @@ pub fn spawn_evaluator_worker(
                     break;
                 }
                 _ = tick.tick() => {
+                    if !state.advisory_leader.is_leader(crate::ha::advisory_leader::LOCK_ALERTS) {
+                        continue;
+                    }
                     let fut = evaluate_all_workspaces_at(&state, &notifier, Utc::now());
                     tokio::select! {
                         biased;

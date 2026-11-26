@@ -1,7 +1,7 @@
 //! Active session multiplexer state, slot reservation guard, and `AgentStreamHandle`.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -44,6 +44,8 @@ pub(crate) struct ActiveSession {
     pub next_stream_id: AtomicU64,
     pub telemetry: RwLock<SessionTelemetry>,
     pub close_notify: CancellationToken,
+    pub generation: AtomicI64,
+    pub drain_close: AtomicBool,
 }
 
 impl ActiveSession {
@@ -55,6 +57,29 @@ impl ActiveSession {
         runtime_kind: RuntimeKind,
         outbound_tx: mpsc::Sender<TunnelFrame>,
         close_notify: CancellationToken,
+    ) -> Self {
+        Self::with_generation(
+            session_id,
+            node_id,
+            workspace_id,
+            hostname,
+            runtime_kind,
+            outbound_tx,
+            close_notify,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_generation(
+        session_id: Uuid,
+        node_id: NodeId,
+        workspace_id: WorkspaceId,
+        hostname: String,
+        runtime_kind: RuntimeKind,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+        close_notify: CancellationToken,
+        generation: i64,
     ) -> Self {
         let now = Utc::now();
         Self {
@@ -80,7 +105,13 @@ impl ActiveSession {
                 last_heartbeat_at: Some(now),
             }),
             close_notify,
+            generation: AtomicI64::new(generation),
+            drain_close: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn generation(&self) -> i64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn telemetry_snapshot(&self) -> SessionTelemetry {

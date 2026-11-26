@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Bytes as TungBytes;
 use tokio_tungstenite::tungstenite::protocol::Message as TungMsg;
 use tokio_util::sync::CancellationToken;
 
+use crate::http::ws_keepalive::{WS_PING_SEND_TIMEOUT, WsKeepalive, WsKeepaliveAction};
 use crate::terminal_relay::RelayOutcome;
 use crate::workloads::k8s_client::PinnedStream;
 
@@ -28,12 +29,33 @@ pub(crate) async fn relay_k8s_exec_ws(
     let mut redactor_err = InStreamRedactor::new();
     let timer = tokio::time::sleep(idle_timeout);
     tokio::pin!(timer);
+    let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             () = &mut timer => break,
+            action = keepalive.next_action() => {
+                match action {
+                    WsKeepaliveAction::TimedOut => {
+                        tracing::debug!("k8s exec WS pong timeout exceeded; dropping dead socket");
+                        break;
+                    }
+                    WsKeepaliveAction::SendPing => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_PING_SEND_TIMEOUT,
+                                client_ws.send(WsKeepalive::ping_message()),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
             up_msg = k8s_ws.next() => {
                 match up_msg {
                     Some(Ok(TungMsg::Binary(bytes))) if !bytes.is_empty() => {
@@ -62,13 +84,24 @@ pub(crate) async fn relay_k8s_exec_ws(
                         };
                         if let Some(frame) = frame_opt
                             && let Ok(txt) = serde_json::to_string(&frame)
-                            && client_ws.send(AxumWsMsg::Text(txt.into())).await.is_err()
+                            && !matches!(
+                                tokio::time::timeout(
+                                    WS_PING_SEND_TIMEOUT,
+                                    client_ws.send(AxumWsMsg::Text(txt.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
                         {
                             break;
                         }
                     }
                     Some(Ok(TungMsg::Ping(p))) => {
-                        if k8s_ws.send(TungMsg::Pong(p)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(WS_PING_SEND_TIMEOUT, k8s_ws.send(TungMsg::Pong(p)))
+                                .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -109,15 +142,32 @@ pub(crate) async fn relay_k8s_exec_ws(
                         };
                         if let Some(payload) = payload_opt {
                             timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                            if k8s_ws.send(TungMsg::Binary(TungBytes::from(payload))).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_PING_SEND_TIMEOUT,
+                                    k8s_ws.send(TungMsg::Binary(TungBytes::from(payload))),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 break;
                             }
                         }
                     }
                     Some(Ok(AxumWsMsg::Ping(p))) => {
-                        if client_ws.send(AxumWsMsg::Pong(p)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_PING_SEND_TIMEOUT,
+                                client_ws.send(AxumWsMsg::Pong(p)),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
+                    }
+                    Some(Ok(AxumWsMsg::Pong(_))) => {
+                        keepalive.record_pong();
                     }
                     Some(Ok(AxumWsMsg::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
@@ -126,10 +176,15 @@ pub(crate) async fn relay_k8s_exec_ws(
         }
     }
 
-    if let Err(err) = client_ws.send(AxumWsMsg::Close(None)).await {
+    if let Ok(Err(err)) = tokio::time::timeout(
+        Duration::from_secs(1),
+        client_ws.send(AxumWsMsg::Close(None)),
+    )
+    .await
+    {
         tracing::trace!(error = %err, "k8s exec browser ws close skipped");
     }
-    if let Err(err) = k8s_ws.close(None).await {
+    if let Ok(Err(err)) = tokio::time::timeout(Duration::from_secs(1), k8s_ws.close(None)).await {
         tracing::trace!(error = %err, "k8s exec upstream ws close skipped");
     }
     RelayOutcome {

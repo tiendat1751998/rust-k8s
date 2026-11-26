@@ -1,39 +1,42 @@
 //! WebSocket tunnel upgrade handler (`GET /api/v1/agents/tunnel`) and node lifecycle state machine.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, header};
-use axum::response::Response;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use common::{
     ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, TunnelFrame, TunnelHeartbeat, WorkspaceId,
 };
 use futures_util::{SinkExt, StreamExt};
-use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::inventory::NodeStatus;
-#[cfg(any(test, feature = "test-support"))]
-use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
 use crate::inventory::tokens::AuthenticatedNode;
 #[cfg(any(test, feature = "test-support"))]
 use crate::inventory::tokens::authenticate_agent_token;
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::inventory::tokens::authenticate_agent_token_pg;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::inventory::tunnel_fleet::mark_node_online;
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::inventory::tunnel_fleet::mark_node_online_pg;
+use crate::inventory::tunnel_fleet::mark_node_status_pg;
 use crate::inventory::tunnel_stream::{ActiveSession, ReservedSession};
-use crate::{AppState, SystemEvent, db::begin_workspace_tx};
+use crate::{AppState, SystemEvent};
 
 enum WsControlItem {
     Ping(Bytes),
     Pong(Bytes),
-    Close,
+    Close(Option<CloseFrame>),
 }
 
 fn extract_agent_bearer(headers: &HeaderMap) -> Result<&str, AppError> {
@@ -119,12 +122,33 @@ pub async fn agent_tunnel_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
+    if state.draining.load(Ordering::Acquire) {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "2")],
+            axum::Json(serde_json::json!({
+                "error": { "code": "SERVICE_UNAVAILABLE", "message": "control-plane draining" }
+            })),
+        )
+            .into_response());
+    }
     let token = extract_agent_bearer(&headers)?;
     let auth_node = authenticate_tunnel_node(&state, token).await?;
 
-    let reserved = state
+    let reserved = match state
         .tunnel_hub
-        .reserve_session(auth_node, state.shutdown.child_token())?;
+        .attach_and_fence_cluster_route(&auth_node)
+        .await?
+    {
+        Some(generation) => state.tunnel_hub.reserve_session_for_cluster(
+            auth_node,
+            generation,
+            state.shutdown.child_token(),
+        )?,
+        None => state
+            .tunnel_hub
+            .reserve_session(auth_node, state.shutdown.child_token())?,
+    };
 
     Ok(ws
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
@@ -163,7 +187,13 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
                 ctrl = ctrl_rx.recv() => match ctrl {
                     Some(WsControlItem::Ping(data)) => Message::Ping(data),
                     Some(WsControlItem::Pong(data)) => Message::Pong(data),
-                    Some(WsControlItem::Close) | None => {
+                    Some(WsControlItem::Close(frame)) => {
+                        if let Err(err) = ws_write.send(Message::Close(frame)).await {
+                            tracing::debug!(node_id = %writer_node, error = %err, "ws close send ended");
+                        }
+                        break;
+                    }
+                    None => {
                         if let Err(err) = ws_write.send(Message::Close(None)).await {
                             tracing::debug!(node_id = %writer_node, error = %err, "ws close send ended");
                         }
@@ -200,12 +230,18 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     let session_epoch = Instant::now();
     let mut last_activity = session_epoch;
     let mut current_status = NodeStatus::Online;
+    let mut await_peer_close = false;
 
     loop {
         tokio::select! {
             biased;
             () = session.close_notify.cancelled() => {
-                if let Err(err) = ctrl_tx.try_send(WsControlItem::Close) {
+                await_peer_close = true;
+                let frame = session.drain_close.load(Ordering::Acquire).then(|| CloseFrame {
+                    code: close_code::AWAY,
+                    reason: "control-plane replica draining".into(),
+                });
+                if let Err(err) = ctrl_tx.try_send(WsControlItem::Close(frame)) {
                     tracing::debug!(node_id = %node_id, error = %err, "close ctrl skipped");
                 }
                 break;
@@ -221,7 +257,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
                 let next_status = evaluate_heartbeat_staleness(current_status, silence, timing);
                 if next_status == NodeStatus::Offline {
                     tracing::warn!(node_id = %node_id, silence_ms = silence.as_millis(), "agent heartbeat timed out (>45s)");
-                    if let Err(err) = ctrl_tx.try_send(WsControlItem::Close) {
+                    if let Err(err) = ctrl_tx.try_send(WsControlItem::Close(None)) {
                         tracing::debug!(node_id = %node_id, error = %err, "close ctrl skipped on timeout");
                     }
                     break;
@@ -263,6 +299,7 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
                         if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
                             tracing::warn!(node_id = %node_id, error = ?err, "failed to refresh heartbeat on pong");
                         }
+                        state.tunnel_hub.sync_cluster_heartbeat(&session).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last_activity = Instant::now();
@@ -297,17 +334,39 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     }
 
     session.fail_all_pending();
-    if let Err(err) = persist_offline(&state, workspace_id, node_id).await {
-        tracing::warn!(node_id = %node_id, error = ?err, "failed to persist offline node status");
+    if state
+        .tunnel_hub
+        .detach_cluster_route_and_should_mark_offline(&session)
+        .await
+        && !session.drain_close.load(Ordering::Acquire)
+    {
+        if let Err(err) = persist_offline(&state, workspace_id, node_id).await {
+            tracing::warn!(node_id = %node_id, error = ?err, "failed to persist offline node status");
+        }
+        emit_system_event(
+            &state,
+            SystemEvent::NodeOffline {
+                workspace_id,
+                node_id,
+            },
+        );
     }
-    emit_system_event(
-        &state,
-        SystemEvent::NodeOffline {
-            workspace_id,
-            node_id,
-        },
-    );
     guard.release_now();
+
+    if await_peer_close
+        && !state.shutdown.is_cancelled()
+        && tokio::time::timeout(Duration::from_millis(150), async {
+            while let Some(Ok(msg)) = ws_read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+    {
+        tracing::debug!(node_id = %node_id, "peer ws close handshake drain timed out");
+    }
 }
 
 async fn handle_agent_binary_frame(
@@ -342,6 +401,7 @@ async fn handle_agent_binary_frame(
                 }
             });
             persist_online(state, session.workspace_id, session.node_id, hb.as_ref()).await?;
+            state.tunnel_hub.sync_cluster_heartbeat(session).await;
         }
         FrameKind::RpcResponse => {
             let rpc = frame.decode_rpc_response()?;
@@ -391,89 +451,12 @@ fn parse_ping_rtt_ms(epoch: Instant, payload: &[u8]) -> Option<u32> {
 }
 
 fn emit_system_event(state: &AppState, event: SystemEvent) {
-    if state.event_tx.receiver_count() > 0
-        && let Err(err) = state.event_tx.send(event)
-    {
-        tracing::trace!(error = %err, "system event broadcast skipped");
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub async fn mark_node_online(
-    pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-    hb: Option<&TunnelHeartbeat>,
-) -> Result<(), AppError> {
-    if let Some(store) = in_memory {
-        store.mark_online(node_id, hb);
-        return Ok(());
-    }
-    mark_node_online_pg(pool, workspace_id, node_id, hb).await
-}
-
-/// Marks a node `'online'` in PostgreSQL with refreshed timestamps and telemetry metadata.
-pub async fn mark_node_online_pg(
-    pool: &PgPool,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-    hb: Option<&TunnelHeartbeat>,
-) -> Result<(), AppError> {
-    let host_shell = hb.map(|h| h.host_shell_enabled);
-    let agent_ver = hb.map(|h| h.agent_version.as_str());
-    let os_arch = hb.map(|h| h.os_arch.as_str());
-    let meta = hb.and_then(|h| {
-        if h.docker_available.is_some() || h.swarm_active.is_some() {
-            Some(serde_json::json!({
-                "docker_available": h.docker_available,
-                "swarm_active": h.swarm_active,
-            }))
-        } else {
-            None
-        }
-    });
-
-    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
-        "UPDATE nodes \
-         SET status = 'online', \
-             last_heartbeat_at = now(), \
-             checked_at = now(), \
-             host_shell_enabled = COALESCE($2, host_shell_enabled), \
-             agent_version = COALESCE($3, agent_version), \
-             os_arch = COALESCE($4, os_arch), \
-             metadata = CASE WHEN $5::jsonb IS NULL THEN metadata ELSE metadata || $5::jsonb END, \
-             updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(node_id.as_uuid())
-    .bind(host_shell)
-    .bind(agent_ver)
-    .bind(os_arch)
-    .bind(meta.map(sqlx::types::Json))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn mark_node_status_pg(
-    pool: &PgPool,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-    status: &str,
-) -> Result<(), AppError> {
-    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
-        "UPDATE nodes \
-         SET status = $2, checked_at = now(), updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(node_id.as_uuid())
-    .bind(status)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    crate::ha::event_bus::spawn_publish_system_event(
+        state.pool.clone(),
+        state.event_tx.clone(),
+        state.replica_id,
+        state.config.ha.internal_mesh_shared_secret.clone(),
+        state.config.ha.is_cluster(),
+        event,
+    );
 }

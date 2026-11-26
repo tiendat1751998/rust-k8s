@@ -84,7 +84,9 @@ impl DockerWorkloadsAdapter {
         all: bool,
         allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<DockerContainersListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
+        let targets = self
+            .resolve_list_targets(workspace_id, node_id, allowed_nodes)
+            .await?;
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -153,7 +155,7 @@ impl DockerWorkloadsAdapter {
         node_id: Option<NodeId>,
         container_id: &str,
     ) -> Result<DockerContainerInspect, AppError> {
-        let nid = self.resolve_single_target(workspace_id, node_id)?;
+        let nid = self.resolve_single_target(workspace_id, node_id).await?;
         let cmd = AgentCommand::InspectContainer {
             container_id: container_id.to_owned(),
         };
@@ -176,7 +178,7 @@ impl DockerWorkloadsAdapter {
         node_id: Option<NodeId>,
         container_id: &str,
     ) -> Result<CommandOutcomeDto, AppError> {
-        let nid = self.resolve_single_target(workspace_id, node_id)?;
+        let nid = self.resolve_single_target(workspace_id, node_id).await?;
         let cmd = AgentCommand::RestartContainer {
             container_id: container_id.to_owned(),
         };
@@ -195,7 +197,9 @@ impl DockerWorkloadsAdapter {
         node_id: Option<NodeId>,
         allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<SwarmServicesListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
+        let targets = self
+            .resolve_list_targets(workspace_id, node_id, allowed_nodes)
+            .await?;
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -267,7 +271,7 @@ impl DockerWorkloadsAdapter {
         node_id: Option<NodeId>,
         service_id: &str,
     ) -> Result<SwarmServiceInspect, AppError> {
-        let nid = self.resolve_single_target(workspace_id, node_id)?;
+        let nid = self.resolve_single_target(workspace_id, node_id).await?;
         let cmd = AgentCommand::InspectSwarmService {
             service_id: service_id.to_owned(),
         };
@@ -297,7 +301,7 @@ impl DockerWorkloadsAdapter {
                 "swarm service replicas must be between 0 and 500",
             ));
         }
-        let nid = self.resolve_single_target(workspace_id, node_id)?;
+        let nid = self.resolve_single_target(workspace_id, node_id).await?;
         let cmd = AgentCommand::ScaleSwarmService {
             service_id: service_id.to_owned(),
             replicas: replicas as u16,
@@ -317,7 +321,9 @@ impl DockerWorkloadsAdapter {
         node_id: Option<NodeId>,
         allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<SwarmNodesListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
+        let targets = self
+            .resolve_list_targets(workspace_id, node_id, allowed_nodes)
+            .await?;
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -393,18 +399,19 @@ impl DockerWorkloadsAdapter {
         map_command_ok(resp).map(|_| ())
     }
 
-    fn resolve_list_targets(
+    async fn resolve_list_targets(
         &self,
         workspace_id: WorkspaceId,
         explicit: Option<NodeId>,
         allowed_nodes: Option<&HashSet<NodeId>>,
-    ) -> Vec<(NodeId, String)> {
+    ) -> Result<Vec<(NodeId, String)>, AppError> {
         let connected = self
             .state
             .tunnel_hub
-            .connected_agents_for_workspace(workspace_id);
+            .connected_agents_in_workspace(workspace_id)
+            .await?;
         let is_allowed = |nid: NodeId| allowed_nodes.is_none_or(|set| set.contains(&nid));
-        match explicit {
+        Ok(match explicit {
             Some(nid) if is_allowed(nid) => {
                 let host = connected
                     .into_iter()
@@ -419,10 +426,10 @@ impl DockerWorkloadsAdapter {
                 .filter(|a| is_allowed(a.node_id))
                 .map(|a| (a.node_id, a.hostname))
                 .collect(),
-        }
+        })
     }
 
-    pub(crate) fn resolve_single_target(
+    pub(crate) async fn resolve_single_target(
         &self,
         workspace_id: WorkspaceId,
         explicit: Option<NodeId>,
@@ -433,7 +440,8 @@ impl DockerWorkloadsAdapter {
         let connected = self
             .state
             .tunnel_hub
-            .connected_agents_for_workspace(workspace_id);
+            .connected_agents_in_workspace(workspace_id)
+            .await?;
         match connected.as_slice() {
             [only] => Ok(only.node_id),
             [] => Err(AppError::new(

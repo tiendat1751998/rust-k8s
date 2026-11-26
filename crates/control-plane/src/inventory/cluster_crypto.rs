@@ -375,6 +375,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
     let pool = state.pool.clone();
     let cipher = state.crypto.clone();
     let probe_interval = state.config.timings.readiness_probe_interval;
+    let leader = std::sync::Arc::clone(&state.advisory_leader);
     let shutdown = state.shutdown.child_token();
 
     tokio::spawn(async move {
@@ -388,6 +389,9 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
                     break;
                 }
                 _ = tick.tick() => {
+                    if !leader.is_leader(crate::ha::advisory_leader::LOCK_CLUSTER_PROBE) {
+                        continue;
+                    }
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break,

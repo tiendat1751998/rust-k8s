@@ -299,7 +299,8 @@ pub async fn test_cluster(
     let probe_res = if kind == ClusterKind::DockerSwarm {
         let active_swarm = state
             .tunnel_hub
-            .connected_agents_for_workspace(ws.workspace_id)
+            .connected_agents_in_workspace(ws.workspace_id)
+            .await?
             .into_iter()
             .any(|a| a.runtime_kind == RuntimeKind::DockerSwarm && a.swarm_active.unwrap_or(false));
         if active_swarm {

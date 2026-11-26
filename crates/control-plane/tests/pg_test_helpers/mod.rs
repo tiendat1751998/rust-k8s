@@ -242,3 +242,47 @@ pub async fn create_test_session_jwt(
     sign_access_token(&state.jwt_keys, user_id, is_superadmin, Some(sid))
         .map_err(|e| format!("sign test jwt: {e:?}"))
 }
+
+#[allow(dead_code)]
+pub fn make_in_memory_state(
+    store: std::sync::Arc<control_plane::inventory::InMemoryNodeStore>,
+    cfg: std::sync::Arc<control_plane::config::AppConfig>,
+) -> Result<(AppState, std::sync::Arc<control_plane::TunnelHub>), String> {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+        .map_err(|e| format!("connect_lazy: {e}"))?;
+    let (_tx, readiness) =
+        tokio::sync::watch::channel(control_plane::http::probes::ReadinessSnapshot::initial());
+    let (event_tx, _rx) = tokio::sync::broadcast::channel(32);
+    let hub = Arc::new(control_plane::TunnelHub::new_in_memory(
+        store,
+        control_plane::inventory::HeartbeatTiming::default(),
+    ));
+    let crypto = Arc::new(
+        control_plane::EnvelopeCipher::from_config(&cfg).map_err(|e| format!("crypto: {e:?}"))?,
+    );
+    let jwt_keys = Arc::new(
+        control_plane::auth::JwtKeys::from_config(&cfg).map_err(|e| format!("jwt: {e:?}"))?,
+    );
+    let state = AppState {
+        pool,
+        config: cfg.clone(),
+        crypto,
+        jwt_keys,
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
+        readiness,
+        tunnel_liveness: Arc::new(AtomicBool::new(true)),
+        tunnel_hub: hub.clone(),
+        ephemeral_tokens: Arc::new(control_plane::EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
+        event_tx,
+        telemetry_ingest: control_plane::telemetry::ingest::TelemetryIngestBuffer::new(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        replica_id: Uuid::new_v4(),
+        draining: Arc::new(AtomicBool::new(false)),
+        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+    };
+    Ok((state, hub))
+}

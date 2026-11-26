@@ -1,6 +1,12 @@
 //! Playbook trigger filter matching for event-driven automation runner dispatch.
 
+use common::{PlaybookId, WorkspaceId};
+use sqlx::PgPool;
+use uuid::Uuid;
+
 use crate::SystemEvent;
+use crate::db::begin_workspace_tx;
+use crate::error::AppError;
 
 pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemEvent) -> bool {
     let Some(obj) = filter.as_object() else {
@@ -36,4 +42,35 @@ pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemE
         }
         _ => false,
     }
+}
+
+/// Acquires the `(workspace_id, event_dedup_hash)` transaction advisory lock and updates `last_triggered_at`.
+pub(super) async fn claim_event_cooldown_slot(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    playbook_id: PlaybookId,
+    dedup_key: &str,
+) -> Result<bool, AppError> {
+    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    if !crate::ha::try_claim_event_xact_lock(&mut tx, workspace_id, dedup_key).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE automation_playbooks \
+         SET last_triggered_at = now() \
+         WHERE id = $1 \
+           AND workspace_id = $2 \
+           AND enabled = true \
+           AND pre_approved = true \
+           AND (last_triggered_at IS NULL \
+                OR last_triggered_at <= now() - (GREATEST(COALESCE((trigger_filter->>'cooldown_secs')::int, 300), 60) * interval '1 second')) \
+         RETURNING id",
+    )
+    .bind(playbook_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claimed.is_some())
 }

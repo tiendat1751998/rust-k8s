@@ -6,6 +6,8 @@ pub mod hosts;
 pub mod node_state;
 pub mod pty_proxy;
 pub mod tokens;
+pub mod tunnel_cluster;
+pub mod tunnel_fleet;
 pub mod tunnel_hub;
 pub mod tunnel_session;
 pub mod tunnel_stream;

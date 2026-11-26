@@ -1,5 +1,6 @@
 //! `60s` idempotent rollup (`node_metrics_raw -> node_metrics_1m`) and `DROP TABLE` partition lifecycle.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
@@ -13,6 +14,9 @@ use crate::config::RetentionConfig;
 use crate::db::{
     begin_workspace_tx, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
     prune_expired_partitions,
+};
+use crate::ha::advisory_leader::{
+    AdvisoryLeaderElection, LOCK_PARTITIONS, LOCK_ROLLUP, LOCK_UNLOGGED_GC,
 };
 
 const ROLLUP_INITIAL_LOOKBACK_MINUTES: i64 = 120;
@@ -40,6 +44,19 @@ fn should_run_partition_maintenance(
     interval: Duration,
 ) -> bool {
     last_run.is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
+}
+
+fn sync_rollup_leader_transition(was_leader: &mut bool, is_leader: bool, needs_catchup: &mut bool) {
+    if is_leader && !*was_leader {
+        *needs_catchup = true;
+    }
+    *was_leader = is_leader;
+}
+
+fn finish_rollup_catchup(ran_rollup: bool, succeeded: bool, needs_catchup: &mut bool) {
+    if ran_rollup && succeeded {
+        *needs_catchup = false;
+    }
 }
 
 /// Idempotently aggregates `[start, end)` `node_metrics_raw` into `node_metrics_1m` for `workspace_id`.
@@ -244,11 +261,37 @@ pub fn spawn_rollup_worker_with_auth_gc(
     auth_rate_limit_window: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_rollup_worker_with_leader(
+        app_pool,
+        migrator_pool,
+        interval_duration,
+        partition_maintenance_interval,
+        retention,
+        auth_rate_limit_window,
+        AdvisoryLeaderElection::single_node(),
+        shutdown,
+    )
+}
+
+/// Spawns rollup, partition retention, and `UNLOGGED` auth GC gated by PG advisory leadership.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_rollup_worker_with_leader(
+    app_pool: PgPool,
+    migrator_pool: Option<PgPool>,
+    interval_duration: Duration,
+    partition_maintenance_interval: Duration,
+    retention: RetentionConfig,
+    auth_rate_limit_window: Duration,
+    leader: Arc<AdvisoryLeaderElection>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval_duration);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut first_cycle = true;
-        let mut last_partition_maint: Option<tokio::time::Instant> = None;
+        let mut was_rollup_leader = false;
+        let mut needs_catchup = true;
+        let mut last_unlogged_gc: Option<tokio::time::Instant> = None;
+        let mut last_part_maint: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -259,35 +302,61 @@ pub fn spawn_rollup_worker_with_auth_gc(
                 }
                 _ = tick.tick() => {
                     let cycle_started = tokio::time::Instant::now();
-                    let maint_due = should_run_partition_maintenance(
-                        last_partition_maint,
+                    let gc_due = should_run_partition_maintenance(
+                        last_unlogged_gc,
                         cycle_started,
                         partition_maintenance_interval,
                     );
-                    if maint_due {
-                        last_partition_maint = Some(cycle_started);
+                    let part_due = should_run_partition_maintenance(
+                        last_part_maint,
+                        cycle_started,
+                        partition_maintenance_interval,
+                    );
+                    let run_unlogged_gc = gc_due && leader.is_leader(LOCK_UNLOGGED_GC);
+                    let run_part_maint =
+                        part_due && migrator_pool.is_some() && leader.is_leader(LOCK_PARTITIONS);
+                    let run_rollup = leader.is_leader(LOCK_ROLLUP);
+                    sync_rollup_leader_transition(
+                        &mut was_rollup_leader,
+                        run_rollup,
+                        &mut needs_catchup,
+                    );
+                    if run_unlogged_gc {
+                        last_unlogged_gc = Some(cycle_started);
                     }
-                    let run_part_maint = maint_due && migrator_pool.is_some();
-                    let lookback = lookback_minutes_for_cycle(first_cycle);
+                    if run_part_maint {
+                        last_part_maint = Some(cycle_started);
+                    }
+                    if !run_unlogged_gc && !run_part_maint && !run_rollup {
+                        continue;
+                    }
+                    let lookback = lookback_minutes_for_cycle(needs_catchup);
                     let app_pool_cycle = app_pool.clone();
                     let mig_pool_cycle = migrator_pool.clone();
                     let fut = async move {
-                        if maint_due {
+                        if run_unlogged_gc {
                             maintain_auth_ephemeral_isolated(
                                 &app_pool_cycle,
                                 auth_rate_limit_window,
                             )
                             .await;
                         }
-                        rollup_cycle_once(
-                            &app_pool_cycle,
-                            mig_pool_cycle.as_ref(),
-                            Utc::now(),
-                            lookback,
-                            run_part_maint,
-                            &retention,
-                        )
-                        .await
+                        if run_part_maint && let Some(mig_pool) = mig_pool_cycle.as_ref() {
+                            maintain_partitions_isolated(mig_pool, Utc::now(), &retention).await;
+                        }
+                        if run_rollup {
+                            rollup_cycle_once(
+                                &app_pool_cycle,
+                                None,
+                                Utc::now(),
+                                lookback,
+                                false,
+                                &retention,
+                            )
+                            .await
+                        } else {
+                            Ok(0)
+                        }
                     };
                     tokio::select! {
                         biased;
@@ -298,7 +367,7 @@ pub fn spawn_rollup_worker_with_auth_gc(
                         res = tokio::time::timeout(ROLLUP_CYCLE_TIMEOUT, fut) => {
                             match res {
                                 Ok(Ok(_)) => {
-                                    first_cycle = false;
+                                    finish_rollup_catchup(run_rollup, true, &mut needs_catchup);
                                 }
                                 Ok(Err(err)) => {
                                     tracing::warn!(error = %err, "telemetry 1m rollup cycle failed");
@@ -343,5 +412,21 @@ mod tests {
             t0 + Duration::from_secs(3600),
             maint
         ));
+
+        let mut was_leader = false;
+        let mut needs_catchup = true;
+        // Standby running partition maint without LOCK_ROLLUP must not consume catchup flag
+        sync_rollup_leader_transition(&mut was_leader, false, &mut needs_catchup);
+        finish_rollup_catchup(false, true, &mut needs_catchup);
+        assert!(needs_catchup);
+        // Acquiring LOCK_ROLLUP uses 120m catchup, then clears on successful cycle
+        sync_rollup_leader_transition(&mut was_leader, true, &mut needs_catchup);
+        assert_eq!(lookback_minutes_for_cycle(needs_catchup), 120);
+        finish_rollup_catchup(true, true, &mut needs_catchup);
+        assert_eq!(lookback_minutes_for_cycle(needs_catchup), 5);
+        // Losing leadership and later winning failover resets 120m catchup lookback
+        sync_rollup_leader_transition(&mut was_leader, false, &mut needs_catchup);
+        sync_rollup_leader_transition(&mut was_leader, true, &mut needs_catchup);
+        assert_eq!(lookback_minutes_for_cycle(needs_catchup), 120);
     }
 }

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
@@ -16,12 +16,19 @@ use control_plane::config::{DatabasePoolConfig, RetentionConfig};
 use control_plane::db::{
     connect_migrator_pool, connect_pool, ensure_upcoming_partitions, run_migrations_with_config,
 };
+use control_plane::ha::drain::{
+    DrainHandles, run_healthcheck_cli, run_until_shutdown, start_cluster_ha,
+};
 use control_plane::http::probes::spawn_readiness_probe_with_interval;
-use control_plane::telemetry::spawn_workers as spawn_telemetry_workers;
+use control_plane::telemetry::{spawn_ingest_worker, spawn_rollup_worker_only};
 use control_plane::{AppConfig, AppState, ReadinessSnapshot, build_router, service_info};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        return run_healthcheck_cli().await;
+    }
+
     let config = Arc::new(
         AppConfig::load_from_env()
             .await
@@ -72,14 +79,35 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     )
     .context("initializing control-plane runtime state")?;
-    let telemetry_handles = spawn_telemetry_workers(&state, migrator_pool.clone());
-    let backup_handles = spawn_backup_workers(&state);
-    let cluster_probe_handle = control_plane::inventory::spawn_cluster_probe_worker(&state);
-    let alerts_handle = control_plane::alerts::spawn_evaluator(&state);
-    let automation_handle = control_plane::automation::spawn_runner(&state);
-    let siem_handle = control_plane::automation::spawn_audit_siem_worker(&state);
-    let router = build_router(state);
 
+    let http_shutdown = shutdown.child_token();
+    let mesh_shutdown = shutdown.child_token();
+    let ingest_shutdown = shutdown.child_token();
+    let worker_shutdown = shutdown.child_token();
+
+    let cluster_runtime = start_cluster_ha(&state, &mesh_shutdown, &worker_shutdown).await?;
+    let ingest_handle = spawn_ingest_worker(
+        state.pool.clone(),
+        state.telemetry_ingest.clone(),
+        ingest_shutdown.clone(),
+    );
+    let mut background_handles = vec![
+        probe_handle,
+        spawn_rollup_worker_only(&state, migrator_pool.clone()),
+        control_plane::inventory::spawn_cluster_probe_worker(&state),
+        control_plane::alerts::spawn_evaluator(&state),
+        control_plane::automation::spawn_runner(&state),
+    ];
+    background_handles.extend(spawn_backup_workers(&state));
+    if let Some(siem_handle) = control_plane::automation::spawn_audit_siem_worker(&state) {
+        background_handles.push(siem_handle);
+    }
+    let mesh_handle = cluster_runtime.map(|rt| {
+        background_handles.extend(rt.background_handles);
+        rt.mesh_handle
+    });
+
+    let router = build_router(state.clone());
     let listener = TcpListener::bind(config.control_plane_addr)
         .await
         .with_context(|| format!("binding HTTP server on {}", config.control_plane_addr))?;
@@ -88,91 +116,43 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         service,
         version,
+        ha_mode = config.ha.mode.as_str(),
+        replica_id = %state.replica_id,
         addr = %config.control_plane_addr,
         "control-plane HTTP kernel listening"
     );
 
-    let signal_handle = tokio::spawn(wait_for_shutdown(shutdown.clone()));
-    let serve_res =
-        control_plane::http::server::serve_with_hardened_hyper(listener, router, shutdown.clone())
-            .await
-            .context("control-plane HTTP server exited with error");
+    let keepalive = config.ha.http_keepalive_timeout;
+    let http_tok = http_shutdown.clone();
+    let http_handle = tokio::spawn(async move {
+        control_plane::http::server::serve_with_hardened_hyper_with_keepalive(
+            listener, router, http_tok, keepalive,
+        )
+        .await
+        .context("control-plane HTTP server exited with error")
+    });
 
-    tunnel_liveness.store(false, Ordering::Relaxed);
-    shutdown.cancel();
-    if let Err(err) = signal_handle.await {
-        tracing::warn!(error = %err, "shutdown signal listener join failed");
-    }
+    let run_res = run_until_shutdown(DrainHandles {
+        state,
+        http_shutdown,
+        mesh_shutdown,
+        ingest_shutdown,
+        worker_shutdown,
+        http_handle,
+        mesh_handle,
+        ingest_handle,
+        background_handles,
+    })
+    .await;
 
-    for handle in telemetry_handles {
-        if let Err(err) = handle.await {
-            tracing::warn!(error = %err, "telemetry background worker join failed");
-        }
-    }
-    for handle in backup_handles {
-        if let Err(err) = handle.await {
-            tracing::warn!(error = %err, "backup background worker join failed");
-        }
-    }
-    if let Err(err) = cluster_probe_handle.await {
-        tracing::warn!(error = %err, "cluster probe background worker join failed");
-    }
-    if let Err(err) = alerts_handle.await {
-        tracing::warn!(error = %err, "alerts evaluator worker join failed");
-    }
-    if let Err(err) = automation_handle.await {
-        tracing::warn!(error = %err, "automation runner worker join failed");
-    }
-    if let Some(handle) = siem_handle
-        && let Err(err) = handle.await
-    {
-        tracing::warn!(error = %err, "audit SIEM exporter worker join failed");
-    }
-    if let Err(err) = probe_handle.await {
-        tracing::warn!(error = %err, "readiness probe task join failed");
-    }
     if let Some(mig_pool) = migrator_pool {
         mig_pool.close().await;
     }
     pool.close().await;
 
-    serve_res?;
+    run_res?;
     tracing::info!(service, "control-plane shutdown complete");
     Ok(())
-}
-
-async fn wait_for_shutdown(shutdown: CancellationToken) {
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {}
-        res = tokio::signal::ctrl_c() => {
-            if let Err(err) = res {
-                tracing::warn!(error = %err, "failed to listen for Ctrl+C signal");
-            }
-            tracing::info!("received SIGINT/Ctrl+C, initiating graceful shutdown");
-            shutdown.cancel();
-        }
-        () = terminate => {
-            tracing::info!("received SIGTERM, initiating graceful shutdown");
-            shutdown.cancel();
-        }
-    }
 }
 
 async fn run_migrator_boot_with_url(

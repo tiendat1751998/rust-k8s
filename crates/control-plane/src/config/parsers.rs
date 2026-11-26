@@ -47,9 +47,7 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
             "PUBLIC_CONTROL_PLANE_URL is required when OIDC_PROVIDERS_JSON is configured"
         );
     }
-    let internal_mesh_shared_secret = map
-        .remove("INTERNAL_MESH_SHARED_SECRET")
-        .and_then(trim_to_secret);
+    let ha = super::ha::parse_ha_config(map)?;
     let metrics_scrape_token = map.remove("METRICS_SCRAPE_TOKEN").and_then(trim_to_secret);
     let metrics_public_allow = parse_bool_default(map, "METRICS_PUBLIC_ALLOW", false)?;
     let require_four_eyes_default =
@@ -76,7 +74,7 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
         },
         trusted_proxy_cidrs,
         oidc_providers,
-        internal_mesh_shared_secret,
+        ha,
         public_control_plane_url,
         telegram_api_base_url: parse_telegram_api_base_url(map.remove("TELEGRAM_API_BASE_URL"))?,
         jwt_and_totp: parse_jwt_totp(map)?,
@@ -158,7 +156,7 @@ fn parse_optional_hex_key(
     parsed.map(Some)
 }
 
-fn parse_range<T: FromStr + PartialOrd + Display + Copy>(
+pub(super) fn parse_range<T: FromStr + PartialOrd + Display + Copy>(
     map: &mut HashMap<String, String>,
     key: &str,
     default: T,

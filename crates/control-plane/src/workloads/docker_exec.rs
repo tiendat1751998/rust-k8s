@@ -156,7 +156,9 @@ async fn exec_container_ws_with_timeout(
         .protocols([WS_SUBPROTOCOL_V1]);
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
-    let node_id = adapter.resolve_single_target(workspace_id, query.node_id)?;
+    let node_id = adapter
+        .resolve_single_target(workspace_id, query.node_id)
+        .await?;
     check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));

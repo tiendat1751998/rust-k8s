@@ -18,19 +18,37 @@ use tower::ServiceExt as _;
 
 pub const MAX_TCP_CONNECTIONS: usize = 4096;
 pub const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_HTTP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
 const GRACEFUL_CONN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serves `router` over `listener` using default production Slowloris (`5s`) & connection (`4096`) bounds.
+/// Serves `router` over `listener` using default Slowloris (`5s`), keepalive (`75s`), & connection (`4096`) bounds.
 pub async fn serve_with_hardened_hyper(
     listener: TcpListener,
     router: Router,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    serve_with_hardened_hyper_config(
+    serve_with_hardened_hyper_with_keepalive(
+        listener,
+        router,
+        shutdown,
+        DEFAULT_HTTP_KEEPALIVE_TIMEOUT,
+    )
+    .await
+}
+
+/// Serves `router` over `listener` with configurable HTTP keep-alive timeout (`HTTP_KEEPALIVE_TIMEOUT_SECS`).
+pub async fn serve_with_hardened_hyper_with_keepalive(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    http_keepalive_timeout: Duration,
+) -> anyhow::Result<()> {
+    serve_with_hardened_hyper_full(
         listener,
         router,
         shutdown,
         HTTP1_HEADER_READ_TIMEOUT,
+        http_keepalive_timeout,
         MAX_TCP_CONNECTIONS,
     )
     .await
@@ -44,12 +62,43 @@ pub async fn serve_with_hardened_hyper_config(
     header_read_timeout: Duration,
     max_connections: usize,
 ) -> anyhow::Result<()> {
+    serve_with_hardened_hyper_full(
+        listener,
+        router,
+        shutdown,
+        header_read_timeout,
+        DEFAULT_HTTP_KEEPALIVE_TIMEOUT,
+        max_connections,
+    )
+    .await
+}
+
+/// Serves `router` over `listener` with full Hyper HTTP/1.1 + HTTP/2 keepalive and concurrency bounds.
+///
+/// Note on Hyper 1.x behavior: `http_builder.http1()` enables persistent connections (`.keep_alive(true)`)
+/// plus `header_read_timeout(5s)` and does not expose a separate HTTP/1.1 idle keepalive timeout setter, so
+/// upstream ALB idle pool timers govern HTTP/1.1 connection reuse while `.http2()` enforces explicit HTTP/2
+/// `keep_alive_interval` and `keep_alive_timeout` (`http_keepalive_timeout`, default 75s).
+pub async fn serve_with_hardened_hyper_full(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    header_read_timeout: Duration,
+    http_keepalive_timeout: Duration,
+    max_connections: usize,
+) -> anyhow::Result<()> {
     let mut http_builder = AutoBuilder::new(TokioExecutor::new());
     http_builder
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout)
         .keep_alive(true);
+    let keepalive_interval = (http_keepalive_timeout / 3).max(Duration::from_secs(1));
+    http_builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(keepalive_interval))
+        .keep_alive_timeout(http_keepalive_timeout);
     let http_builder = Arc::new(http_builder);
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut active_tasks = JoinSet::new();

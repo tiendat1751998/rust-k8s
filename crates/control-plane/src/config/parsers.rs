@@ -30,8 +30,23 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
     let jwt_keys = parse_jwt_key_config(map, jwt_secret.as_ref())?;
     let crypto = parse_crypto_config(map)?;
     let aws = parse_aws_env_config(map)?;
+    if crypto.backend == super::aws::CryptoBackend::Kms {
+        ensure!(
+            aws.region.is_some(),
+            "AWS_REGION (or AWS_DEFAULT_REGION) is required when CRYPTO_BACKEND=kms"
+        );
+    }
     let trusted_proxy_cidrs = parse_trusted_proxy_cidrs(map.remove("TRUSTED_PROXY_CIDRS"))?;
     let oidc_providers = parse_oidc_providers(map.remove("OIDC_PROVIDERS_JSON"))?;
+    let public_control_plane_url =
+        parse_public_control_plane_url(map.remove("PUBLIC_CONTROL_PLANE_URL"))?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    if !oidc_providers.is_empty() {
+        ensure!(
+            public_control_plane_url.is_some(),
+            "PUBLIC_CONTROL_PLANE_URL is required when OIDC_PROVIDERS_JSON is configured"
+        );
+    }
     let internal_mesh_shared_secret = map
         .remove("INTERNAL_MESH_SHARED_SECRET")
         .and_then(trim_to_secret);
@@ -54,9 +69,7 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
         trusted_proxy_cidrs,
         oidc_providers,
         internal_mesh_shared_secret,
-        public_control_plane_url: parse_public_control_plane_url(
-            map.remove("PUBLIC_CONTROL_PLANE_URL"),
-        )?,
+        public_control_plane_url,
         telegram_api_base_url: parse_telegram_api_base_url(map.remove("TELEGRAM_API_BASE_URL"))?,
         jwt_and_totp: parse_jwt_totp(map)?,
         auth_rate_limit: parse_rate_limit(map)?,

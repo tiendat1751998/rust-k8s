@@ -174,6 +174,23 @@ impl SecretsManagerClient {
     }
 }
 
+fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 /// Applies allowlisted boot secret keys from a Secrets Manager JSON object onto `vars`.
 /// Non-allowlisted keys are ignored so remote secret metadata cannot alter security flags.
 pub fn apply_secrets_manager_overlay(
@@ -182,6 +199,15 @@ pub fn apply_secrets_manager_overlay(
 ) -> anyhow::Result<usize> {
     let mut parsed: serde_json::Value = serde_json::from_str(secret_json)
         .context("SECRETS_MANAGER_SECRET_ID payload must be a JSON object")?;
+    let res = apply_secrets_overlay_inner(vars, &mut parsed);
+    zeroize_json_value(&mut parsed);
+    res
+}
+
+fn apply_secrets_overlay_inner(
+    vars: &mut HashMap<String, String>,
+    parsed: &mut serde_json::Value,
+) -> anyhow::Result<usize> {
     let Some(obj) = parsed.as_object_mut() else {
         bail!("SECRETS_MANAGER_SECRET_ID payload must be a JSON object");
     };
@@ -194,12 +220,11 @@ pub fn apply_secrets_manager_overlay(
         };
         if !ALLOWED_SECRET_OVERLAY_KEYS.contains(&key.as_str()) {
             tracing::debug!(key = %key, "ignoring non-allowlisted key in Secrets Manager overlay");
-            if let serde_json::Value::String(ref mut s) = val {
-                s.zeroize();
-            }
+            zeroize_json_value(&mut val);
             continue;
         }
-        let serde_json::Value::String(mut raw_str) = val else {
+        let serde_json::Value::String(ref mut raw_str) = val else {
+            zeroize_json_value(&mut val);
             bail!("Secrets Manager key '{key}' must be a JSON string");
         };
         let trimmed = raw_str.trim().to_owned();
@@ -208,7 +233,9 @@ pub fn apply_secrets_manager_overlay(
             !trimmed.is_empty(),
             "Secrets Manager key '{key}' must not be empty"
         );
-        vars.insert(key, trimmed);
+        if let Some(mut old) = vars.insert(key, trimmed) {
+            old.zeroize();
+        }
         applied += 1;
     }
     Ok(applied)

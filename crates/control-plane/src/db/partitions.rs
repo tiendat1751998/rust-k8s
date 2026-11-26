@@ -293,3 +293,58 @@ pub async fn prune_expired_partitions(
 
     Ok(dropped)
 }
+
+const EPHEMERAL_GC_BATCH_SIZE: i64 = 5_000;
+const EPHEMERAL_GC_MAX_BATCHES: usize = 10;
+
+/// Prunes expired rows from `UNLOGGED` tables (`ephemeral_tokens`, `auth_rate_limits`) in bounded batches.
+/// Returns `(deleted_ephemeral_tokens, deleted_rate_limit_buckets)`.
+#[tracing::instrument(skip(pool), fields(rate_limit_window_secs = rate_limit_window.as_secs()))]
+pub async fn prune_expired_ephemeral_and_rate_limits(
+    pool: &PgPool,
+    rate_limit_window: std::time::Duration,
+) -> Result<(u64, u64), sqlx::Error> {
+    let window_secs = rate_limit_window.as_secs_f64().max(1.0);
+    let mut deleted_tokens = 0_u64;
+    for _ in 0..EPHEMERAL_GC_MAX_BATCHES {
+        let res = sqlx::query(
+            "DELETE FROM ephemeral_tokens \
+             WHERE token_hash IN ( \
+                 SELECT token_hash FROM ephemeral_tokens \
+                 WHERE expires_at <= now() \
+                 LIMIT $1 \
+             )",
+        )
+        .bind(EPHEMERAL_GC_BATCH_SIZE)
+        .execute(pool)
+        .await?;
+        let rows = res.rows_affected();
+        deleted_tokens = deleted_tokens.saturating_add(rows);
+        if rows < EPHEMERAL_GC_BATCH_SIZE as u64 {
+            break;
+        }
+    }
+
+    let mut deleted_limits = 0_u64;
+    for _ in 0..EPHEMERAL_GC_MAX_BATCHES {
+        let res = sqlx::query(
+            "DELETE FROM auth_rate_limits \
+             WHERE bucket_key IN ( \
+                 SELECT bucket_key FROM auth_rate_limits \
+                 WHERE window_start <= now() - make_interval(secs => $1) \
+                 LIMIT $2 \
+             )",
+        )
+        .bind(window_secs)
+        .bind(EPHEMERAL_GC_BATCH_SIZE)
+        .execute(pool)
+        .await?;
+        let rows = res.rows_affected();
+        deleted_limits = deleted_limits.saturating_add(rows);
+        if rows < EPHEMERAL_GC_BATCH_SIZE as u64 {
+            break;
+        }
+    }
+
+    Ok((deleted_tokens, deleted_limits))
+}

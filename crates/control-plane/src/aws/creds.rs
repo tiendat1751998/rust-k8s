@@ -151,14 +151,10 @@ impl AwsCredentialProvider {
         #[cfg(not(any(test, feature = "test-support")))]
         let override_url: Option<&str> = None;
 
+        let region = super::require_non_empty_region(self.cfg.region.as_deref())?;
         let endpoint = match override_url {
             Some(ep) => ep.to_owned(),
-            None => match self.cfg.region.as_deref() {
-                Some(r) if !r.trim().is_empty() => {
-                    format!("https://sts.{}.amazonaws.com", r.trim())
-                }
-                _ => "https://sts.amazonaws.com".to_owned(),
-            },
+            None => format!("https://sts.{region}.amazonaws.com"),
         };
         let resp = self
             .http

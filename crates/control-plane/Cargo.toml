@@ -181,5 +181,13 @@ name = "wave13a_jsonb_secrets"
 required-features = ["test-support"]
 
 [[test]]
+name = "wave13a_lockout_and_gc"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave13a_oidc_hardening"
+required-features = ["test-support"]
+
+[[test]]
 name = "wave13a_oidc_sso"
 required-features = ["test-support"]

@@ -7,6 +7,7 @@ use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdV
 use p256::EncodedPoint;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
+use rsa::traits::PublicKeyParts as _;
 use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::Sha256;
@@ -16,7 +17,8 @@ use crate::error::AppError;
 
 const MAX_ID_TOKEN_BYTES: usize = 16 * 1024;
 const CLOCK_SKEW_SECS: i64 = 30;
-const MIN_RSA_MODULUS_BYTES: usize = 256;
+const MIN_RSA_MODULUS_BITS: usize = 2048;
+const MAX_RSA_MODULUS_BYTES: usize = 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct JwkSet {
@@ -203,6 +205,14 @@ fn validate_aud_and_azp(
     azp: Option<&str>,
     client_id: &str,
 ) -> Result<(), AppError> {
+    if let Some(azp_val) = azp
+        && azp_val != client_id
+    {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "OIDC azp claim mismatched",
+        ));
+    }
     match aud {
         AudClaim::Single(single) if single == client_id => Ok(()),
         AudClaim::Many(list) if list.iter().any(|a| a == client_id) => {
@@ -290,16 +300,22 @@ fn verify_jws_signature(
             let e = URL_SAFE_NO_PAD
                 .decode(e_b64)
                 .map_err(|_| AppError::new(ErrorCode::Unauthorized, "invalid RSA exponent"))?;
-            if n.len() < MIN_RSA_MODULUS_BYTES {
+            if n.len() > MAX_RSA_MODULUS_BYTES || e.is_empty() {
                 return Err(AppError::new(
                     ErrorCode::Unauthorized,
-                    "RSA JWK key size below 2048 bits",
+                    "RSA JWK key parameters out of bounds",
                 ));
             }
             let pub_key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e))
                 .map_err(|_| {
                     AppError::new(ErrorCode::Unauthorized, "invalid RSA JWK parameters")
                 })?;
+            if pub_key.n().bits() < MIN_RSA_MODULUS_BITS {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "RSA JWK key size below 2048 bits",
+                ));
+            }
             let vk = RsaVerifyingKey::<Sha256>::new(pub_key);
             let sig = RsaSignature::try_from(sig_bytes)
                 .map_err(|_| AppError::new(ErrorCode::Unauthorized, "invalid RS256 signature"))?;

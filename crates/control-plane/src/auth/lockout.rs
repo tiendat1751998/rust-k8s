@@ -13,11 +13,21 @@ use crate::error::AppError;
 pub const LOCKOUT_THRESHOLD: i32 = 5;
 pub const LOCKOUT_DURATION_SECS: i64 = 15 * 60;
 
-/// Atomically increments `failed_login_count` and sets `locked_until = now() + 15m` once count `>= 5`.
-pub(crate) async fn record_failed_login_attempt(
+/// Atomically reserved login attempt slot returned before Argon2id password verification.
+pub(crate) struct ReservedLoginAttempt {
+    pub password_hash: String,
+    pub totp_enabled: bool,
+    pub is_superadmin: bool,
+    pub failed_login_count: i32,
+    pub locked_until: Option<DateTime<Utc>>,
+}
+
+/// Atomically consumes a login attempt slot BEFORE Argon2id runs, preventing concurrent bursts
+/// from executing more than [`LOCKOUT_THRESHOLD`] expensive hashes before lockout engages.
+pub(crate) async fn reserve_login_attempt(
     pool: &PgPool,
     user_id: UserId,
-) -> Result<(i32, Option<DateTime<Utc>>), AppError> {
+) -> Result<Option<ReservedLoginAttempt>, AppError> {
     let row = sqlx::query(
         "UPDATE users \
          SET failed_login_count = CASE \
@@ -28,21 +38,32 @@ pub(crate) async fn record_failed_login_attempt(
                WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() \
                           THEN 1 ELSE failed_login_count + 1 END) >= $2 \
                THEN now() + interval '15 minutes' \
-               ELSE locked_until \
+               ELSE NULL \
              END, \
              updated_at = now() \
          WHERE id = $1 \
-         RETURNING failed_login_count, locked_until",
+           AND is_active = true \
+           AND ( \
+             (locked_until IS NOT NULL AND locked_until <= now()) \
+             OR (locked_until IS NULL AND failed_login_count < $2) \
+           ) \
+         RETURNING password_hash, totp_enabled, is_superadmin, failed_login_count, locked_until",
     )
     .bind(user_id.as_uuid())
     .bind(LOCKOUT_THRESHOLD)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
-    Ok((
-        row.try_get("failed_login_count")?,
-        row.try_get("locked_until")?,
-    ))
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ReservedLoginAttempt {
+        password_hash: r.try_get("password_hash")?,
+        totp_enabled: r.try_get("totp_enabled")?,
+        is_superadmin: r.try_get("is_superadmin")?,
+        failed_login_count: r.try_get("failed_login_count")?,
+        locked_until: r.try_get("locked_until")?,
+    }))
 }
 
 /// Clears `failed_login_count` and `locked_until` after successful authentication.

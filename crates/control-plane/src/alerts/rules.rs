@@ -285,6 +285,7 @@ pub async fn update_rule(
     let raw_existing_channels = existing_row
         .try_get::<sqlx::types::Json<serde_json::Value>, _>("notify_channels")?
         .0;
+    let prev_updated_at: chrono::DateTime<chrono::Utc> = existing_row.try_get("updated_at")?;
     let cur = map_rule_row(&existing_row)?;
     tx.commit().await?;
 
@@ -321,12 +322,12 @@ pub async fn update_rule(
     .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let updated = sqlx::query(
+    let Some(updated) = sqlx::query(
         "UPDATE alert_rules \
          SET name = $3, metric_name = $4, operator = $5, threshold = $6, window_secs = $7, \
              severity = $8, target_scope = $9, notify_channels = $10, silenced_until = $11, \
              enabled = $12, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2 \
+         WHERE id = $1 AND workspace_id = $2 AND updated_at = $13 \
          RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
                    severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at",
     )
@@ -342,8 +343,16 @@ pub async fn update_rule(
     .bind(sqlx::types::Json(&v.notify_channels))
     .bind(v.silenced_until)
     .bind(v.enabled)
-    .fetch_one(&mut *tx)
-    .await?;
+    .bind(prev_updated_at)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "alert rule was concurrently modified; reload and retry",
+        ));
+    };
 
     let dto = map_rule_row(&updated)?;
     record_audit_event(

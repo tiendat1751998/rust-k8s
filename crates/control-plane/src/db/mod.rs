@@ -12,7 +12,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-pub use partitions::{ensure_upcoming_partitions, prune_expired_partitions};
+pub use partitions::{
+    ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits, prune_expired_partitions,
+};
 
 use crate::config::DatabasePoolConfig;
 

@@ -21,7 +21,7 @@ use crate::auth::jwt::{
     verify_mfa_challenge_token_with_issuer,
 };
 use crate::auth::lockout::{
-    record_failed_auth_audit, record_failed_login_attempt, reset_failed_login_attempts,
+    record_failed_auth_audit, reserve_login_attempt, reset_failed_login_attempts,
 };
 use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password_or_dummy};
 use crate::auth::profile::{ClientIp, resolve_user_workspace};
@@ -102,8 +102,7 @@ pub async fn login(
     let explicit_ws = parse_optional_workspace_header(&headers)?;
 
     let row = sqlx::query(
-        "SELECT id, password_hash, totp_enabled, is_superadmin, is_active, \
-                failed_login_count, locked_until \
+        "SELECT id, is_superadmin, is_active, failed_login_count, locked_until \
          FROM users WHERE lower(email) = $1",
     )
     .bind(&normalized_email)
@@ -125,19 +124,13 @@ pub async fn login(
     let user_id = UserId::from_uuid(user_row.try_get("id")?);
     let is_superadmin: bool = user_row.try_get("is_superadmin")?;
     let is_active: bool = user_row.try_get("is_active")?;
-    let totp_enabled: bool = user_row.try_get("totp_enabled")?;
     let failed_login_count: i32 = user_row.try_get("failed_login_count")?;
     let locked_until: Option<DateTime<Utc>> = user_row.try_get("locked_until")?;
-    let password_hash: String = user_row.try_get("password_hash")?;
 
     runtime.rate_limiter.check_login_email_user(user_id).await?;
 
     let now = Utc::now();
-    let is_locked = locked_until.is_some_and(|until| until > now);
-    let candidate_hash = (is_active && !is_locked).then_some(password_hash.as_str());
-    let verified = verify_password_or_dummy(pw, candidate_hash).await?;
-
-    if is_locked {
+    if locked_until.is_some_and(|until| until > now) {
         let retry_secs = locked_until
             .map(|until| (until - now).num_seconds().clamp(1, 900) as u64)
             .unwrap_or(900);
@@ -159,6 +152,7 @@ pub async fn login(
     }
 
     if !is_active {
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
         record_failed_auth_audit(
             &state.pool,
             user_id,
@@ -176,8 +170,57 @@ pub async fn login(
         ));
     }
 
+    let Some(slot) = reserve_login_attempt(&state.pool, user_id).await? else {
+        let cur = sqlx::query(
+            "SELECT is_active, is_superadmin, failed_login_count, locked_until \
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(cur_row) = cur {
+            let cur_active: bool = cur_row.try_get("is_active")?;
+            let cur_superadmin: bool = cur_row.try_get("is_superadmin")?;
+            let cur_count: i32 = cur_row.try_get("failed_login_count")?;
+            let cur_locked: Option<DateTime<Utc>> = cur_row.try_get("locked_until")?;
+            if !cur_active {
+                let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "invalid email or password",
+                ));
+            }
+            let retry_secs = cur_locked
+                .map(|until| (until - Utc::now()).num_seconds().clamp(1, 900) as u64)
+                .unwrap_or(900);
+            record_failed_auth_audit(
+                &state.pool,
+                user_id,
+                cur_superadmin,
+                explicit_ws,
+                req_id.as_uuid(),
+                ip_addr,
+                "auth.login.failed",
+                serde_json::json!({
+                    "reason": "account_locked",
+                    "failed_count": cur_count,
+                }),
+            )
+            .await?;
+            return Err(AppError::rate_limited(retry_secs));
+        }
+        let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "invalid email or password",
+        ));
+    };
+
+    let is_superadmin = slot.is_superadmin;
+    let totp_enabled = slot.totp_enabled;
+    let verified = verify_password_or_dummy(pw, Some(&slot.password_hash)).await?;
+
     if !verified {
-        let (new_count, next_locked) = record_failed_login_attempt(&state.pool, user_id).await?;
         record_failed_auth_audit(
             &state.pool,
             user_id,
@@ -188,8 +231,8 @@ pub async fn login(
             "auth.login.failed",
             serde_json::json!({
                 "reason": "invalid_password",
-                "failed_count": new_count,
-                "locked": next_locked.is_some_and(|u| u > Utc::now()),
+                "failed_count": slot.failed_login_count,
+                "locked": slot.locked_until.is_some_and(|u| u > Utc::now()),
             }),
         )
         .await?;

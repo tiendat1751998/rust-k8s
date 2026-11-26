@@ -1,29 +1,37 @@
 //! OIDC SSO handlers (`/api/v1/auth/oidc/{providers,{provider}/start,{provider}/callback}`).
 
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration as ChronoDuration, Utc};
-use common::{ErrorCode, UserId};
+use common::ErrorCode;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::jwt::sign_access_token_with_config;
-use crate::auth::oidc_http::{
-    fetch_discovery, fetch_oidc_json, post_token_exchange, validate_oidc_url,
+use crate::auth::AuthRuntime;
+use crate::auth::jwt::{
+    sign_access_token_with_config, sign_mfa_challenge_token_with_issuer,
+    sign_mfa_enroll_token_with_issuer,
 };
-use crate::auth::oidc_jwks::{JwkSet, VerifiedOidcClaims, verify_oidc_id_token};
-use crate::auth::password::hash_password;
-use crate::auth::profile::{ClientIp, load_user_profile, resolve_user_workspace};
+use crate::auth::oidc_http::{
+    build_callback_url, build_oidc_state_cookie, clear_oidc_state_cookie,
+    extract_oidc_state_cookie, fetch_discovery, fetch_oidc_json, post_token_exchange,
+    validate_oidc_url,
+};
+use crate::auth::oidc_identity::resolve_or_provision_oidc_identity;
+use crate::auth::oidc_jwks::{JwkSet, verify_oidc_id_token};
+use crate::auth::profile::{ClientIp, load_user_profile};
 use crate::auth::rbac::{generate_opaque_token, sha256_hex};
 use crate::auth::refresh::build_refresh_cookie;
 use crate::config::OidcProviderConfig;
@@ -75,13 +83,19 @@ pub async fn list_providers(
 }
 
 /// `GET /api/v1/auth/oidc/{provider}/start` — Starts PKCE S256 Authorization Code flow via 302 redirect.
-#[tracing::instrument(skip(state, headers), fields(provider = %provider_slug))]
+#[tracing::instrument(skip(state, runtime, headers), fields(provider = %provider_slug))]
 pub async fn oidc_start(
     State(state): State<AppState>,
+    Extension(runtime): Extension<Arc<AuthRuntime>>,
+    ClientIp(ip_addr): ClientIp,
     Path(provider_slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let provider = find_provider(&state, &provider_slug)?;
+    let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    runtime.rate_limiter.check_login_ip(ip_key).await?;
+
+    let redirect_uri = build_callback_url(&state, &headers, &provider.slug)?;
     let discovery = fetch_discovery(provider).await?;
     let mut auth_url = validate_oidc_url(&discovery.authorization_endpoint, "authorization")?;
 
@@ -91,14 +105,18 @@ pub async fn oidc_start(
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     let state_token = generate_opaque_token("oidcs_");
     let nonce = generate_opaque_token("oidcn_");
-    let redirect_uri = build_callback_url(&state, &headers, &provider.slug);
     let scope_str = provider.scopes.join(" ");
 
     state
         .ephemeral_tokens
         .insert_async(
             &state_token,
-            EphemeralTokenPayload::oidc_state(&provider.slug, &code_verifier, &nonce),
+            EphemeralTokenPayload::oidc_state(
+                &provider.slug,
+                &code_verifier,
+                &nonce,
+                &redirect_uri,
+            ),
             OIDC_STATE_TTL,
         )
         .await?;
@@ -114,13 +132,21 @@ pub async fn oidc_start(
         .append_pair("code_challenge", &code_challenge)
         .append_pair("code_challenge_method", "S256");
 
-    Ok(Redirect::to(auth_url.as_str()).into_response())
+    let state_cookie = build_oidc_state_cookie(
+        &state_token,
+        OIDC_STATE_TTL.as_secs(),
+        state.config.security.cookie_secure,
+    )?;
+    let mut resp = Redirect::to(auth_url.as_str()).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, state_cookie);
+    Ok(resp)
 }
 
 /// `GET /api/v1/auth/oidc/{provider}/callback` — Exchanges code, verifies JWKS ID token, creates session.
-#[tracing::instrument(skip(state, headers, query), fields(provider = %provider_slug))]
+#[tracing::instrument(skip(state, runtime, headers, query), fields(provider = %provider_slug))]
 pub async fn oidc_callback(
     State(state): State<AppState>,
+    Extension(runtime): Extension<Arc<AuthRuntime>>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     Path(provider_slug): Path<String>,
@@ -128,6 +154,28 @@ pub async fn oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, AppError> {
     let provider = find_provider(&state, &provider_slug)?;
+    let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    runtime.rate_limiter.check_login_ip(ip_key).await?;
+
+    let cookie_secure = state.config.security.cookie_secure;
+    let mut resp =
+        match oidc_callback_inner(&state, &req_id, ip_addr, provider, &headers, &query).await {
+            Ok(r) => r,
+            Err(err) => err.into_response(),
+        };
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_oidc_state_cookie(cookie_secure));
+    Ok(resp)
+}
+
+async fn oidc_callback_inner(
+    state: &AppState,
+    req_id: &RequestId,
+    ip_addr: Option<IpAddr>,
+    provider: &OidcProviderConfig,
+    headers: &HeaderMap,
+    query: &OidcCallbackQuery,
+) -> Result<Response, AppError> {
     if let Some(err_code) = query
         .error
         .as_deref()
@@ -146,6 +194,17 @@ pub async fn oidc_callback(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing OIDC state parameter"))?;
+    let cookie_state = extract_oidc_state_cookie(headers)
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing OIDC state cookie"))?;
+    if cookie_state.len() != state_token.len()
+        || !bool::from(cookie_state.as_bytes().ct_eq(state_token.as_bytes()))
+    {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "OIDC state cookie mismatch",
+        ));
+    }
+
     let auth_code = query
         .code
         .as_deref()
@@ -153,6 +212,7 @@ pub async fn oidc_callback(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "missing OIDC authorization code"))?;
 
+    let redirect_uri = build_callback_url(state, headers, &provider.slug)?;
     let stored_state = state
         .ephemeral_tokens
         .consume_async(state_token, EphemeralTokenKind::OidcState)
@@ -174,6 +234,17 @@ pub async fn oidc_callback(
             "OIDC state does not match provider",
         ));
     }
+    if stored_state
+        .metadata
+        .get("redirect_uri")
+        .and_then(|v| v.as_str())
+        != Some(redirect_uri.as_str())
+    {
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "OIDC callback redirect_uri mismatch",
+        ));
+    }
     let code_verifier = stored_state
         .metadata
         .get("code_verifier")
@@ -186,7 +257,6 @@ pub async fn oidc_callback(
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "invalid OIDC state nonce"))?;
 
     let discovery = fetch_discovery(provider).await?;
-    let redirect_uri = build_callback_url(&state, &headers, &provider.slug);
     let tok_resp = post_token_exchange(
         &discovery.token_endpoint,
         auth_code,
@@ -216,15 +286,37 @@ pub async fn oidc_callback(
         Utc::now().timestamp(),
     )?;
 
-    let (user_id, is_superadmin) =
-        resolve_or_provision_identity(&state, provider, &verified).await?;
-    let (workspace_id, active_role) = resolve_user_workspace(
-        &state.pool,
-        user_id,
-        is_superadmin,
-        provider.auto_provision_workspace_id,
-    )
-    .await?;
+    let resolved =
+        resolve_or_provision_oidc_identity(state, req_id, ip_addr, provider, &verified).await?;
+
+    if resolved.totp_enabled {
+        let challenge = sign_mfa_challenge_token_with_issuer(
+            &state.jwt_keys,
+            &state.config.jwt_and_totp.jwt_issuer,
+            resolved.user_id,
+            false,
+        )?;
+        return Err(
+            AppError::new(ErrorCode::MfaRequired, "TOTP verification required")
+                .with_details(serde_json::json!({ "mfa_challenge_token": challenge })),
+        );
+    }
+
+    if resolved.require_mfa {
+        let mfa_token = sign_mfa_enroll_token_with_issuer(
+            &state.jwt_keys,
+            &state.config.jwt_and_totp.jwt_issuer,
+            resolved.user_id,
+        )?;
+        return Ok(ok_json(
+            req_id,
+            serde_json::json!({
+                "mfa_enrollment_required": true,
+                "mfa_token": mfa_token,
+            }),
+        )
+        .into_response());
+    }
 
     let ttl_secs = state.config.jwt_and_totp.refresh_ttl_secs;
     let raw_refresh = generate_opaque_token("k8sr_");
@@ -232,15 +324,15 @@ pub async fn oidc_callback(
     let session_id = Uuid::new_v4();
     let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs);
 
-    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    let mut tx = begin_workspace_tx(&state.pool, resolved.workspace_id).await?;
     sqlx::query(
         "INSERT INTO auth_sessions \
          (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
          VALUES ($1, $2, $3, 'refresh', $4, $5)",
     )
     .bind(session_id)
-    .bind(user_id.as_uuid())
-    .bind(workspace_id.as_uuid())
+    .bind(resolved.user_id.as_uuid())
+    .bind(resolved.workspace_id.as_uuid())
     .bind(&token_hash)
     .bind(expires_at)
     .execute(&mut *tx)
@@ -249,13 +341,13 @@ pub async fn oidc_callback(
     record_audit_event(
         &mut tx,
         AuditEventInsert {
-            workspace_id,
-            actor_user_id: Some(user_id),
+            workspace_id: resolved.workspace_id,
+            actor_user_id: Some(resolved.user_id),
             request_id: req_id.as_uuid(),
             step_up: false,
             action: "auth.oidc.login",
             target_type: "user",
-            target_id: &user_id.to_string(),
+            target_id: &resolved.user_id.to_string(),
             metadata: serde_json::json!({
                 "provider": provider.slug,
                 "issuer": verified.issuer,
@@ -270,15 +362,21 @@ pub async fn oidc_callback(
     let access_token = sign_access_token_with_config(
         &state.jwt_keys,
         &state.config.jwt_and_totp,
-        user_id,
-        is_superadmin,
+        resolved.user_id,
+        resolved.is_superadmin,
         Some(session_id),
     )?;
-    let profile = load_user_profile(&state.pool, user_id, workspace_id, active_role).await?;
+    let profile = load_user_profile(
+        &state.pool,
+        resolved.user_id,
+        resolved.workspace_id,
+        resolved.active_role,
+    )
+    .await?;
     let cookie = build_refresh_cookie(&raw_refresh, ttl_secs, state.config.security.cookie_secure)?;
 
     let mut resp = ok_json(
-        &req_id,
+        req_id,
         serde_json::json!({
             "mfa_required": false,
             "access_token": access_token,
@@ -290,136 +388,6 @@ pub async fn oidc_callback(
     Ok(resp)
 }
 
-async fn resolve_or_provision_identity(
-    state: &AppState,
-    provider: &OidcProviderConfig,
-    claims: &VerifiedOidcClaims,
-) -> Result<(UserId, bool), AppError> {
-    if let Some(row) = sqlx::query(
-        "SELECT u.id, u.is_active, u.is_superadmin \
-         FROM user_identities ui \
-         JOIN users u ON u.id = ui.user_id \
-         WHERE ui.issuer = $1 AND ui.subject = $2",
-    )
-    .bind(&claims.issuer)
-    .bind(&claims.subject)
-    .fetch_optional(&state.pool)
-    .await?
-    {
-        let active: bool = row.try_get("is_active")?;
-        if !active {
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "user account is inactive",
-            ));
-        }
-        return Ok((
-            UserId::from_uuid(row.try_get("id")?),
-            row.try_get("is_superadmin")?,
-        ));
-    }
-
-    let email = claims
-        .email
-        .as_deref()
-        .filter(|_| claims.email_verified)
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::Forbidden,
-                "OIDC identity is not linked and verified email is required",
-            )
-        })?;
-
-    if let Some(user_row) =
-        sqlx::query("SELECT id, is_active, is_superadmin FROM users WHERE lower(email) = $1")
-            .bind(email)
-            .fetch_optional(&state.pool)
-            .await?
-    {
-        let active: bool = user_row.try_get("is_active")?;
-        if !active {
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "user account is inactive",
-            ));
-        }
-        let user_id = UserId::from_uuid(user_row.try_get("id")?);
-        let is_superadmin: bool = user_row.try_get("is_superadmin")?;
-        sqlx::query(
-            "INSERT INTO user_identities (id, user_id, issuer, subject, email) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (issuer, subject) DO NOTHING",
-        )
-        .bind(Uuid::new_v4())
-        .bind(user_id.as_uuid())
-        .bind(&claims.issuer)
-        .bind(&claims.subject)
-        .bind(email)
-        .execute(&state.pool)
-        .await?;
-        return Ok((user_id, is_superadmin));
-    }
-
-    let ws_id = provider.auto_provision_workspace_id.ok_or_else(|| {
-        AppError::new(
-            ErrorCode::Forbidden,
-            "user account not found and OIDC auto-provisioning is disabled",
-        )
-    })?;
-    let placeholder_pw = format!("OidcAuto_{}_Z9!", generate_opaque_token("k_"));
-    let pw_hash = hash_password(&placeholder_pw).await?;
-
-    let mut tx = state.pool.begin().await?;
-    let ws_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
-            .bind(ws_id.as_uuid())
-            .fetch_one(&mut *tx)
-            .await?;
-    if !ws_exists {
-        tx.rollback().await?;
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "OIDC auto_provision_workspace_id does not exist",
-        ));
-    }
-    let user_id = UserId::new_v4();
-    let display_name = claims.display_name.as_deref().unwrap_or(email);
-    sqlx::query(
-        "INSERT INTO users (id, email, display_name, password_hash, is_superadmin, is_active) \
-         VALUES ($1, $2, $3, $4, false, true)",
-    )
-    .bind(user_id.as_uuid())
-    .bind(email)
-    .bind(display_name)
-    .bind(&pw_hash)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
-        .bind(ws_id.to_string())
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO workspace_members (workspace_id, user_id, role) \
-         VALUES ($1, $2, 'viewer') ON CONFLICT DO NOTHING",
-    )
-    .bind(ws_id.as_uuid())
-    .bind(user_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO user_identities (id, user_id, issuer, subject, email) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(user_id.as_uuid())
-    .bind(&claims.issuer)
-    .bind(&claims.subject)
-    .bind(email)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok((user_id, false))
-}
-
 fn find_provider<'a>(state: &'a AppState, slug: &str) -> Result<&'a OidcProviderConfig, AppError> {
     state
         .config
@@ -427,27 +395,4 @@ fn find_provider<'a>(state: &'a AppState, slug: &str) -> Result<&'a OidcProvider
         .iter()
         .find(|p| p.slug == slug)
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "unknown OIDC provider"))
-}
-
-fn build_callback_url(state: &AppState, headers: &HeaderMap, slug: &str) -> String {
-    if let Some(ref base) = state.config.public_control_plane_url {
-        return format!("{base}/api/v1/auth/oidc/{slug}/callback");
-    }
-    if let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.contains('/') && !h.chars().any(char::is_whitespace))
-    {
-        let scheme = if state.config.security.cookie_secure {
-            "https"
-        } else {
-            "http"
-        };
-        return format!("{scheme}://{host}/api/v1/auth/oidc/{slug}/callback");
-    }
-    format!(
-        "http://{}/api/v1/auth/oidc/{slug}/callback",
-        state.config.control_plane_addr
-    )
 }

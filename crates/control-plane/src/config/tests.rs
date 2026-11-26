@@ -336,4 +336,25 @@ fn parses_kms_keyring_trusted_proxies_eddsa_pem_and_oidc_configs() {
     let mut dup_vars = valid_env();
     dup_vars.push(("OIDC_PROVIDERS_JSON", &dup_oidc));
     assert!(AppConfig::from_vars(dup_vars).is_err());
+
+    // 6. CRYPTO_BACKEND=kms with KMS_KEY_ID but missing AWS_REGION fails fast
+    let mut kms_no_region = with_override("CRYPTO_BACKEND", "kms");
+    kms_no_region.push(("KMS_KEY_ID", "alias/k8sagents-prod"));
+    assert!(AppConfig::from_vars(kms_no_region).is_err());
+
+    // 7. OIDC allow_email_linking defaults false and honors explicit true
+    assert!(!oidc_cfg.oidc_providers[0].allow_email_linking);
+    let link_oidc = serde_json::json!([{
+        "slug": "okta-link",
+        "display_name": "Okta Link",
+        "issuer_url": "https://sso.example.com/oauth2/link",
+        "client_id": "client-456",
+        "client_secret": "super-secret-link-val",
+        "allow_email_linking": true
+    }])
+    .to_string();
+    let mut link_vars = valid_env();
+    link_vars.push(("OIDC_PROVIDERS_JSON", &link_oidc));
+    let link_cfg = AppConfig::from_vars(link_vars).unwrap();
+    assert!(link_cfg.oidc_providers[0].allow_email_linking);
 }

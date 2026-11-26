@@ -3,16 +3,21 @@
 #[allow(dead_code)]
 mod pg_test_helpers;
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::routing::post;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::alerts::{NotifierClient, evaluate_workspace_alerts_at};
+use control_plane::auth::jwt::sign_access_token_with_config;
+use control_plane::auth::rbac::sha256_hex;
 use control_plane::config::{AppConfig, IpCidr, RetentionConfig};
 use control_plane::crypto::{decrypt_json_secret, is_encrypted_json_secret};
 use control_plane::db::{
@@ -264,4 +269,144 @@ async fn pg16_jsonb_secrets_encrypt_dispatch_mask_and_migrate_legacy_plaintext()
         || teardown_lifo(migrator_pool.clone(), vec![ws], vec![uid]),
     )
     .await;
+}
+
+async fn send_json_req(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    jwt: &str,
+    ws: Option<&str>,
+    body: Option<Value>,
+) -> StatusCode {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {jwt}"));
+    if let Some(w) = ws {
+        b = b.header("x-workspace-id", w);
+    }
+    let payload = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    app.clone()
+        .oneshot(b.body(payload).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn pg16_api_key_session_rejected_and_optimistic_conflict_returns_409() {
+    let Some((migrator_url, app_url)) = live_db_urls() else {
+        return;
+    };
+    run_migrations(&migrator_url).await.unwrap();
+    let (migrator_pool, app_pool) = (
+        build_pg_pool(&migrator_url).await.unwrap(),
+        build_pg_pool(&app_url).await.unwrap(),
+    );
+    let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
+    let email = format!("conc-409-{suffix}@example.test");
+    let rule_id_slot = Arc::new(tokio::sync::Mutex::new(None::<Uuid>));
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(&migrator_pool, ws, &format!("c409-{suffix}"), Some((uid, &email))).await?;
+            let (dek, bump_armed) = ([0x42u8; 32], Arc::new(AtomicBool::new(false)));
+            let kms_app = Router::new().route("/", post({
+                let (pool, bump, rid_slot) = (migrator_pool.clone(), bump_armed.clone(), rule_id_slot.clone());
+                move |headers: HeaderMap, raw_body: axum::body::Bytes| {
+                    let (pool, bump, rid_slot) = (pool.clone(), bump.clone(), rid_slot.clone());
+                    async move {
+                        let body: Value = serde_json::from_slice(&raw_body).unwrap();
+                        let target = headers.get("x-amz-target").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if target == "TrentService.GenerateDataKey" && bump.load(Ordering::SeqCst) {
+                            let mut tx = begin_workspace_tx(&pool, ws).await.unwrap();
+                            match body["EncryptionContext"]["purpose"].as_str().unwrap_or("") {
+                                "alert_channel.secret" => if let Some(rid) = *rid_slot.lock().await {
+                                    let res = sqlx::query("UPDATE alert_rules SET updated_at = updated_at + interval '2 seconds' WHERE id = $1")
+                                        .bind(rid).execute(&mut *tx).await.unwrap();
+                                    assert_eq!(res.rows_affected(), 1);
+                                }
+                                "ws_settings.webhook_secret" => {
+                                    let res = sqlx::query("UPDATE workspaces SET updated_at = updated_at + interval '2 seconds' WHERE id = $1")
+                                        .bind(ws.as_uuid()).execute(&mut *tx).await.unwrap();
+                                    assert_eq!(res.rows_affected(), 1);
+                                }
+                                _ => {}
+                            }
+                            tx.commit().await.unwrap();
+                        }
+                        if target == "TrentService.GenerateDataKey" {
+                            axum::Json(json!({"CiphertextBlob": BASE64_STD.encode(b"mock-kms-dek"), "Plaintext": BASE64_STD.encode(dek)}))
+                        } else {
+                            axum::Json(json!({ "Plaintext": BASE64_STD.encode(dek) }))
+                        }
+                    }
+                }
+            }));
+            let kms_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let kms_addr = kms_listener.local_addr().unwrap();
+            let kms_srv = tokio::spawn(async move { let _ = axum::serve(kms_listener, kms_app).await; });
+
+            let mut kms_cfg = AppConfig::from_vars([
+                ("DATABASE_URL", "postgres://app:secret@127.0.0.1:5432/k8s"),
+                ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+                ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                ("CRYPTO_BACKEND", "kms"), ("KMS_KEY_ID", "alias/k8s-test"),
+                ("AWS_REGION", "us-east-1"), ("AWS_ACCESS_KEY_ID", "AKIAKMSTESTCONC1"),
+                ("AWS_SECRET_ACCESS_KEY", "kms-conc-secret-key"), ("APP_CORS_ORIGINS", "https://console.example.com"),
+            ]).unwrap();
+            kms_cfg.aws.kms_endpoint_override = Some(format!("http://{kms_addr}"));
+            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+            let state = AppState::try_new(app_pool.clone(), Arc::new(kms_cfg), readiness, Arc::new(AtomicBool::new(true)), CancellationToken::new()).unwrap();
+            let app = build_router(state.clone());
+
+            // 1. Access JWT referencing an API key session must be rejected (401).
+            let api_sid = Uuid::new_v4();
+            let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            sqlx::query("INSERT INTO auth_sessions (id, user_id, workspace_id, token_kind, token_hash, expires_at) VALUES ($1, $2, $3, 'api_key', $4, now() + interval '1 hour')")
+                .bind(api_sid).bind(uid.as_uuid()).bind(ws.as_uuid()).bind(sha256_hex(&format!("k8s_mock_api_{suffix}"))).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            let api_jwt = sign_access_token_with_config(&state.jwt_keys, &state.config.jwt_and_totp, uid, false, Some(api_sid)).unwrap();
+            assert_eq!(send_json_req(&app, Method::GET, "/api/v1/auth/me", &api_jwt, None, None).await, StatusCode::UNAUTHORIZED);
+
+            // 2. Concurrent KMS update races must fail with 409 Conflict on both alert rules & workspace settings.
+            let (jwt, ws_s) = (create_test_session_jwt(&app_pool, &state, uid, ws, false).await?, ws.to_string());
+            let create_resp = app.clone().oneshot(
+                Request::builder().method(Method::POST).uri("/api/v1/alerts/rules")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}")).header("x-workspace-id", &ws_s).header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&json!({"name": "conc-rule", "metric_name": "cpu_pct", "operator": "gt", "threshold": 80.0, "window_secs": 30, "severity": "warning", "notify_channels": []})).unwrap()))
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(create_resp.status(), StatusCode::CREATED);
+            let created: Value = serde_json::from_slice(&to_bytes(create_resp.into_body(), 1_048_576).await.unwrap()).unwrap();
+            let rid: Uuid = created["data"]["id"].as_str().unwrap().parse().unwrap();
+            *rule_id_slot.lock().await = Some(rid);
+
+            bump_armed.store(true, Ordering::SeqCst);
+            assert_eq!(
+                send_json_req(&app, Method::PUT, &format!("/api/v1/alerts/rules/{rid}"), &jwt, Some(&ws_s), Some(json!({
+                    "notify_channels": [{ "kind": "webhook", "url": "https://hooks.example.com/a", "secret": "whsec_conc_1" }]
+                }))).await,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                send_json_req(&app, Method::PUT, "/api/v1/settings", &jwt, Some(&ws_s), Some(json!({
+                    "webhook_url": "https://hooks.example.com/ws", "webhook_secret": "whsec_ws_conc_1"
+                }))).await,
+                StatusCode::CONFLICT
+            );
+
+            kms_srv.abort();
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(migrator_pool.clone(), vec![ws], vec![uid]),
+    ).await;
 }

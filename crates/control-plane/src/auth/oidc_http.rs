@@ -3,17 +3,20 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use axum::http::{HeaderMap, HeaderValue, header};
 use common::ErrorCode;
 use common::ssrf::is_ssrf_blocked_ip;
 use reqwest::{Client, Url, redirect};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 
+use crate::AppState;
 use crate::config::OidcProviderConfig;
 use crate::error::AppError;
 
 const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OIDC_JSON_BYTES: usize = 256 * 1024;
+const OIDC_STATE_COOKIE_NAME: &str = "k8sagents_oidc_state";
 
 #[derive(Deserialize)]
 pub(super) struct OidcDiscovery {
@@ -217,4 +220,117 @@ async fn read_bounded_json<T: for<'de> Deserialize<'de>>(
             format!("invalid JSON from OIDC {label} endpoint"),
         )
     })
+}
+
+pub(super) fn build_callback_url(
+    state: &AppState,
+    headers: &HeaderMap,
+    slug: &str,
+) -> Result<String, AppError> {
+    if let Some(ref base) = state.config.public_control_plane_url {
+        return Ok(format!("{base}/api/v1/auth/oidc/{slug}/callback"));
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let _ = (headers, slug);
+        Err(AppError::new(
+            ErrorCode::InternalError,
+            "PUBLIC_CONTROL_PLANE_URL is required when OIDC is enabled",
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        if let Some(raw_hdr) = headers.get(header::HOST) {
+            let raw_str = raw_hdr
+                .to_str()
+                .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid Host header"))?;
+            let host = raw_str.trim();
+            if host.is_empty()
+                || host.len() > 255
+                || host.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '/' | '\\')
+                })
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Host header contains disallowed authority characters",
+                ));
+            }
+            let scheme = if state.config.security.cookie_secure {
+                "https"
+            } else {
+                "http"
+            };
+            let candidate = format!("{scheme}://{host}/api/v1/auth/oidc/{slug}/callback");
+            let parsed = Url::parse(&candidate)
+                .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid Host header"))?;
+            if parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "invalid Host header",
+                ));
+            }
+            return Ok(candidate);
+        }
+        Ok(format!(
+            "http://{}/api/v1/auth/oidc/{slug}/callback",
+            state.config.control_plane_addr
+        ))
+    }
+}
+
+pub(super) fn build_oidc_state_cookie(
+    state_token: &str,
+    max_age_secs: u64,
+    cookie_secure: bool,
+) -> Result<HeaderValue, AppError> {
+    let secure_attr = if cookie_secure { "; Secure" } else { "" };
+    let raw = format!(
+        "{OIDC_STATE_COOKIE_NAME}={state_token}; HttpOnly{secure_attr}; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age={max_age_secs}"
+    );
+    HeaderValue::from_str(&raw).map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "failed to build OIDC state cookie header",
+        )
+    })
+}
+
+pub(super) fn clear_oidc_state_cookie(cookie_secure: bool) -> HeaderValue {
+    if cookie_secure {
+        HeaderValue::from_static(
+            "k8sagents_oidc_state=; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+    } else {
+        HeaderValue::from_static(
+            "k8sagents_oidc_state=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+    }
+}
+
+pub(super) fn extract_oidc_state_cookie(headers: &HeaderMap) -> Option<String> {
+    for hdr in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((name, val)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() == OIDC_STATE_COOKIE_NAME {
+                let token = val.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
 }

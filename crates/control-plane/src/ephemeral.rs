@@ -72,7 +72,12 @@ impl EphemeralTokenPayload {
         }
     }
 
-    pub fn oidc_state(provider: &str, code_verifier: &str, nonce: &str) -> Self {
+    pub fn oidc_state(
+        provider: &str,
+        code_verifier: &str,
+        nonce: &str,
+        redirect_uri: &str,
+    ) -> Self {
         Self {
             kind: EphemeralTokenKind::OidcState,
             user_id: UserId::from_uuid(Uuid::nil()),
@@ -82,6 +87,7 @@ impl EphemeralTokenPayload {
                 "provider": provider,
                 "code_verifier": code_verifier,
                 "nonce": nonce,
+                "redirect_uri": redirect_uri,
             }),
         }
     }

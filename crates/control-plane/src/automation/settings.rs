@@ -335,7 +335,7 @@ pub async fn update_settings(
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let Some(row) = sqlx::query("SELECT name, settings FROM workspaces WHERE id = $1")
+    let Some(row) = sqlx::query("SELECT name, settings, updated_at FROM workspaces WHERE id = $1")
         .bind(ws.workspace_id.as_uuid())
         .fetch_optional(&mut *tx)
         .await?
@@ -347,6 +347,7 @@ pub async fn update_settings(
 
     let cur_name: String = row.try_get("name")?;
     let cur_settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
+    let prev_updated_at: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
     let next_name = match req.name.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -371,12 +372,23 @@ pub async fn update_settings(
         .await?;
 
     let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    sqlx::query("UPDATE workspaces SET name = $2, settings = $3, updated_at = now() WHERE id = $1")
-        .bind(ws.workspace_id.as_uuid())
-        .bind(&next_name)
-        .bind(sqlx::types::Json(&next_settings))
-        .execute(&mut *tx2)
-        .await?;
+    let updated = sqlx::query(
+        "UPDATE workspaces SET name = $2, settings = $3, updated_at = now() \
+         WHERE id = $1 AND updated_at = $4",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .bind(&next_name)
+    .bind(sqlx::types::Json(&next_settings))
+    .bind(prev_updated_at)
+    .execute(&mut *tx2)
+    .await?;
+    if updated.rows_affected() == 0 {
+        tx2.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "workspace settings were concurrently modified; reload and retry",
+        ));
+    }
 
     record_audit_event(
         &mut tx2,

@@ -59,16 +59,18 @@ fn sign_eddsa_id_token(ed_sk: &SigningKey, kid: &str, claims: &Value) -> String 
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
-async fn req_http(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Value) {
+async fn req_http(
+    app: &Router,
+    uri: &str,
+    headers: Vec<(&str, &str)>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = axum::http::Request::builder().method(Method::GET).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
     let resp = app
         .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(Method::GET)
-                .uri(uri)
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
+        .oneshot(builder.body(axum::body::Body::empty()).unwrap())
         .await
         .unwrap();
     let st = resp.status();
@@ -81,6 +83,19 @@ async fn req_http(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Value) {
         hdrs,
         serde_json::from_slice(&raw).unwrap_or(Value::Null),
     )
+}
+
+fn extract_cookie_pair(hdrs: &HeaderMap, name: &str) -> String {
+    let prefix = format!("{name}=");
+    for val in hdrs.get_all(header::SET_COOKIE) {
+        if let Ok(s) = val.to_str()
+            && let Some(first_part) = s.split(';').next()
+            && first_part.trim().starts_with(&prefix)
+        {
+            return first_part.trim().to_owned();
+        }
+    }
+    panic!("missing Set-Cookie header for {name}");
 }
 
 #[tokio::test]
@@ -164,6 +179,10 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
             ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("partitions: {e}"))?;
+            sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = 'ip:0.0.0.0'")
+                .execute(&app_pool)
+                .await
+                .unwrap();
 
             let providers_json = json!([{
                 "slug": "corp",
@@ -199,13 +218,16 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
             .unwrap();
             let app = build_router(state.clone());
 
-            let (st_list, _, list_body) = req_http(&app, "/api/v1/auth/oidc/providers").await;
+            let (st_list, _, list_body) =
+                req_http(&app, "/api/v1/auth/oidc/providers", vec![]).await;
             assert_eq!(st_list, StatusCode::OK);
             assert_eq!(list_body["data"][0]["slug"], "corp");
             assert!(!list_body.to_string().contains("oidc-client-secret-top"));
 
-            let (st_start, hdr_start, _) = req_http(&app, "/api/v1/auth/oidc/corp/start").await;
+            let (st_start, hdr_start, _) =
+                req_http(&app, "/api/v1/auth/oidc/corp/start", vec![]).await;
             assert_eq!(st_start, StatusCode::SEE_OTHER);
+            let oidc_cookie = extract_cookie_pair(&hdr_start, "k8sagents_oidc_state");
             let loc = url::Url::parse(hdr_start.get(header::LOCATION).unwrap().to_str().unwrap())
                 .unwrap();
             let qp: HashMap<String, String> = loc.query_pairs().into_owned().collect();
@@ -228,7 +250,20 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
                 "/api/v1/auth/oidc/corp/callback?code=c1&state={}",
                 qp.get("state").unwrap()
             );
-            let (st_cb, hdr_cb, cb_body) = req_http(&app, &cb_uri).await;
+            // Login CSRF check: missing/mismatched state cookie fails 401 WITHOUT burning OidcState
+            let (st_no_cookie, _, _) = req_http(&app, &cb_uri, vec![]).await;
+            assert_eq!(st_no_cookie, StatusCode::UNAUTHORIZED);
+            let (st_bad_cookie, _, _) = req_http(
+                &app,
+                &cb_uri,
+                vec![("cookie", "k8sagents_oidc_state=forged_state")],
+            )
+            .await;
+            assert_eq!(st_bad_cookie, StatusCode::UNAUTHORIZED);
+
+            // Real browser carrying HttpOnly state cookie completes flow and clears OIDC state cookie
+            let (st_cb, hdr_cb, cb_body) =
+                req_http(&app, &cb_uri, vec![("cookie", &oidc_cookie)]).await;
             assert_eq!(st_cb, StatusCode::OK);
             assert!(cb_body["data"]["access_token"].as_str().is_some());
             assert!(
@@ -237,6 +272,10 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
                     .iter()
                     .any(|c| c.to_str().unwrap_or("").contains("k8sagents_refresh="))
             );
+            assert!(hdr_cb.get_all(header::SET_COOKIE).iter().any(|c| {
+                let s = c.to_str().unwrap_or("");
+                s.contains("k8sagents_oidc_state=;") && s.contains("Max-Age=0")
+            }));
 
             let linked_cnt: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM user_identities WHERE issuer = $1 AND subject = $2",
@@ -248,10 +287,11 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
             .unwrap();
             assert_eq!(linked_cnt, 1);
 
-            let (st_replay, _, _) = req_http(&app, &cb_uri).await;
+            let (st_replay, _, _) = req_http(&app, &cb_uri, vec![("cookie", &oidc_cookie)]).await;
             assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
 
-            let (_, hdr2, _) = req_http(&app, "/api/v1/auth/oidc/corp/start").await;
+            let (_, hdr2, _) = req_http(&app, "/api/v1/auth/oidc/corp/start", vec![]).await;
+            let oidc_cookie2 = extract_cookie_pair(&hdr2, "k8sagents_oidc_state");
             let loc2 =
                 url::Url::parse(hdr2.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
             let qp2: HashMap<String, String> = loc2.query_pairs().into_owned().collect();
@@ -266,7 +306,8 @@ async fn pg16_oidc_pkce_rs256_eddsa_provision_and_audit_flow() {
                 "/api/v1/auth/oidc/corp/callback?code=c2&state={}",
                 qp2.get("state").unwrap()
             );
-            let (st_cb2, _, body2) = req_http(&app, &cb_uri2).await;
+            let (st_cb2, _, body2) =
+                req_http(&app, &cb_uri2, vec![("cookie", &oidc_cookie2)]).await;
             assert_eq!(st_cb2, StatusCode::OK);
             assert_eq!(body2["data"]["user"]["id"], cb_body["data"]["user"]["id"]);
 

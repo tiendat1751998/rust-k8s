@@ -7,6 +7,7 @@ pub mod jwt_keys;
 pub mod lockout;
 pub mod oidc;
 pub mod oidc_http;
+pub mod oidc_identity;
 pub mod oidc_jwks;
 pub mod password;
 pub mod profile;

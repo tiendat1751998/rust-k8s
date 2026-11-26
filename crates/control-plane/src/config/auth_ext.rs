@@ -12,7 +12,7 @@ use serde::Deserialize;
 #[cfg(any(test, feature = "test-support"))]
 use url::Host;
 use url::Url;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::parsers;
 
@@ -47,6 +47,7 @@ pub struct OidcProviderConfig {
     pub client_secret: SecretString,
     pub scopes: Vec<String>,
     pub auto_provision_workspace_id: Option<WorkspaceId>,
+    pub allow_email_linking: bool,
 }
 
 impl fmt::Debug for OidcProviderConfig {
@@ -62,6 +63,7 @@ impl fmt::Debug for OidcProviderConfig {
                 "auto_provision_workspace_id",
                 &self.auto_provision_workspace_id,
             )
+            .field("allow_email_linking", &self.allow_email_linking)
             .finish()
     }
 }
@@ -129,16 +131,20 @@ pub(super) fn parse_jwt_key_config(
     }
 
     let mut verifying_keys_pem = BTreeMap::new();
-    if let Some(raw_json) = parsers::parse_optional_trimmed(map.remove("JWT_VERIFYING_KEYS_JSON")) {
-        let parsed: BTreeMap<String, String> = serde_json::from_str(&raw_json)
-            .context("JWT_VERIFYING_KEYS_JSON must be a JSON object of kid -> SPKI PEM")?;
-        for (kid, pem_raw) in parsed {
-            validate_kid(&kid, "JWT_VERIFYING_KEYS_JSON key")?;
-            let normalized = normalize_pem_newlines(&pem_raw);
-            VerifyingKey::from_public_key_pem(&normalized).with_context(|| {
-                format!("JWT_VERIFYING_KEYS_JSON['{kid}'] must be a valid Ed25519 SPKI PEM")
-            })?;
-            verifying_keys_pem.insert(kid, normalized);
+    if let Some(mut raw_json_in) = map.remove("JWT_VERIFYING_KEYS_JSON") {
+        let raw_json = Zeroizing::new(raw_json_in.trim().to_owned());
+        raw_json_in.zeroize();
+        if !raw_json.is_empty() {
+            let parsed: BTreeMap<String, String> = serde_json::from_str(&raw_json)
+                .context("JWT_VERIFYING_KEYS_JSON must be a JSON object of kid -> SPKI PEM")?;
+            for (kid, pem_raw) in parsed {
+                validate_kid(&kid, "JWT_VERIFYING_KEYS_JSON key")?;
+                let normalized = normalize_pem_newlines(&pem_raw);
+                VerifyingKey::from_public_key_pem(&normalized).with_context(|| {
+                    format!("JWT_VERIFYING_KEYS_JSON['{kid}'] must be a valid Ed25519 SPKI PEM")
+                })?;
+                verifying_keys_pem.insert(kid, normalized);
+            }
         }
     }
 
@@ -160,18 +166,39 @@ struct RawOidcProvider {
     scopes: Vec<String>,
     #[serde(default)]
     auto_provision_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    allow_email_linking: bool,
 }
 
 pub(super) fn parse_oidc_providers(raw: Option<String>) -> anyhow::Result<Vec<OidcProviderConfig>> {
-    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+    let Some(mut raw_str) = raw else {
         return Ok(Vec::new());
     };
+    let trimmed = Zeroizing::new(raw_str.trim().to_owned());
+    raw_str.zeroize();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut parsed_list: Vec<RawOidcProvider> = serde_json::from_str(&trimmed)
         .context("OIDC_PROVIDERS_JSON must be a JSON array of provider configs")?;
+    let res = parse_oidc_providers_inner(&mut parsed_list);
+    for item in &mut parsed_list {
+        item.client_secret.zeroize();
+    }
+    res
+}
+
+fn parse_oidc_providers_inner(
+    parsed_list: &mut Vec<RawOidcProvider>,
+) -> anyhow::Result<Vec<OidcProviderConfig>> {
     let mut seen_slugs = HashSet::new();
     let mut out = Vec::with_capacity(parsed_list.len());
 
     for mut item in parsed_list.drain(..) {
+        let client_secret_trimmed = item.client_secret.trim().to_owned();
+        item.client_secret.zeroize();
+        let client_secret = SecretString::from(client_secret_trimmed);
+
         let slug = item.slug.trim().to_ascii_lowercase();
         ensure!(
             !slug.is_empty()
@@ -199,10 +226,8 @@ pub(super) fn parse_oidc_providers(raw: Option<String>) -> anyhow::Result<Vec<Oi
             !client_id.is_empty(),
             "OIDC client_id required for '{slug}'"
         );
-        let client_secret_trimmed = item.client_secret.trim().to_owned();
-        item.client_secret.zeroize();
         ensure!(
-            !client_secret_trimmed.is_empty(),
+            !secrecy::ExposeSecret::expose_secret(&client_secret).is_empty(),
             "OIDC client_secret required for '{slug}'"
         );
 
@@ -228,9 +253,10 @@ pub(super) fn parse_oidc_providers(raw: Option<String>) -> anyhow::Result<Vec<Oi
             display_name,
             issuer_url: issuer_raw,
             client_id,
-            client_secret: SecretString::from(client_secret_trimmed),
+            client_secret,
             scopes,
             auto_provision_workspace_id: item.auto_provision_workspace_id,
+            allow_email_linking: item.allow_email_linking,
         });
     }
     Ok(out)

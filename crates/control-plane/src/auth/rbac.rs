@@ -256,20 +256,21 @@ impl FromRequestParts<AppState> for AuthUser {
         }
 
         let token = extract_bearer_token(&parts.headers)?;
-        let (auth_user, api_key_scope) =
-            if !token.starts_with("k8s_") && token.matches('.').count() == 2 {
-                let claims = verify_access_token_with_issuer(
-                    &state.jwt_keys,
-                    &state.config.jwt_and_totp.jwt_issuer,
-                    token,
-                )?;
-                let sid = claims.sid.ok_or_else(|| {
-                    AppError::new(ErrorCode::Unauthorized, "access token missing session id")
-                })?;
-                let row = sqlx::query(
+        let (auth_user, api_key_scope) = if !token.starts_with("k8s_")
+            && token.matches('.').count() == 2
+        {
+            let claims = verify_access_token_with_issuer(
+                &state.jwt_keys,
+                &state.config.jwt_and_totp.jwt_issuer,
+                token,
+            )?;
+            let sid = claims.sid.ok_or_else(|| {
+                AppError::new(ErrorCode::Unauthorized, "access token missing session id")
+            })?;
+            let row = sqlx::query(
                     "SELECT u.is_active, u.is_superadmin, s.revoked_at, s.expires_at \
                  FROM users u \
-                 LEFT JOIN auth_sessions s ON s.id = $2 AND s.user_id = u.id \
+                 LEFT JOIN auth_sessions s ON s.id = $2 AND s.user_id = u.id AND s.token_kind = 'refresh' \
                  WHERE u.id = $1",
                 )
                 .bind(claims.sub.as_uuid())
@@ -278,95 +279,95 @@ impl FromRequestParts<AppState> for AuthUser {
                 .await?
                 .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
 
-                let is_active: bool = row.try_get("is_active")?;
-                let is_superadmin: bool = row.try_get("is_superadmin")?;
-                let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
-                let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
-                let session_valid = expires_at.is_some_and(|exp| exp > Utc::now());
-                if !is_active || revoked_at.is_some() || !session_valid {
-                    return Err(AppError::new(
-                        ErrorCode::Unauthorized,
-                        "session revoked or expired",
-                    ));
-                }
-                (
-                    AuthUser {
-                        user_id: claims.sub,
-                        is_superadmin,
-                        session_id: Some(sid),
-                    },
-                    None,
-                )
-            } else {
-                let token_hash = sha256_hex(token);
-                let row = sqlx::query(
-                    "SELECT s.id, s.user_id, s.workspace_id, s.expires_at, s.revoked_at, \
+            let is_active: bool = row.try_get("is_active")?;
+            let is_superadmin: bool = row.try_get("is_superadmin")?;
+            let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+            let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
+            let session_valid = expires_at.is_some_and(|exp| exp > Utc::now());
+            if !is_active || revoked_at.is_some() || !session_valid {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "session revoked or expired",
+                ));
+            }
+            (
+                AuthUser {
+                    user_id: claims.sub,
+                    is_superadmin,
+                    session_id: Some(sid),
+                },
+                None,
+            )
+        } else {
+            let token_hash = sha256_hex(token);
+            let row = sqlx::query(
+                "SELECT s.id, s.user_id, s.workspace_id, s.expires_at, s.revoked_at, \
                         s.max_role, s.allowed_cidrs, u.is_active \
                  FROM auth_sessions s \
                  JOIN users u ON u.id = s.user_id \
                  WHERE s.token_hash = $1 AND s.token_kind = 'api_key'",
-                )
-                .bind(token_hash)
-                .fetch_optional(&state.pool)
-                .await?
-                .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "invalid API key"))?;
+            )
+            .bind(token_hash)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "invalid API key"))?;
 
-                let is_active: bool = row.try_get("is_active")?;
-                let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
-                let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
-                if !is_active || revoked_at.is_some() {
+            let is_active: bool = row.try_get("is_active")?;
+            let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
+            let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+            if !is_active || revoked_at.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "API key revoked or account inactive",
+                ));
+            }
+            if expires_at <= Utc::now() {
+                return Err(AppError::new(ErrorCode::TokenExpired, "API key expired"));
+            }
+
+            let allowed_cidrs: Option<Vec<IpNet>> = row.try_get("allowed_cidrs")?;
+            if let Some(ref cidrs) = allowed_cidrs
+                && !cidrs.is_empty()
+            {
+                let ClientIp(ip_opt) = ClientIp::from_request_parts(parts, state).await?;
+                let ip = ip_opt.ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::Forbidden,
+                        "client IP required for CIDR-restricted API key",
+                    )
+                })?;
+                if !cidrs.iter().any(|net| net.contains(&ip)) {
                     return Err(AppError::new(
-                        ErrorCode::Unauthorized,
-                        "API key revoked or account inactive",
+                        ErrorCode::Forbidden,
+                        "client IP address is not in API key allowed_cidrs",
                     ));
                 }
-                if expires_at <= Utc::now() {
-                    return Err(AppError::new(ErrorCode::TokenExpired, "API key expired"));
-                }
+            }
 
-                let allowed_cidrs: Option<Vec<IpNet>> = row.try_get("allowed_cidrs")?;
-                if let Some(ref cidrs) = allowed_cidrs
-                    && !cidrs.is_empty()
-                {
-                    let ClientIp(ip_opt) = ClientIp::from_request_parts(parts, state).await?;
-                    let ip = ip_opt.ok_or_else(|| {
-                        AppError::new(
-                            ErrorCode::Forbidden,
-                            "client IP required for CIDR-restricted API key",
-                        )
-                    })?;
-                    if !cidrs.iter().any(|net| net.contains(&ip)) {
-                        return Err(AppError::new(
-                            ErrorCode::Forbidden,
-                            "client IP address is not in API key allowed_cidrs",
-                        ));
-                    }
-                }
+            let key_id: Uuid = row.try_get("id")?;
+            let user_id = UserId::from_uuid(row.try_get("user_id")?);
+            let workspace_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
+            let max_role = row
+                .try_get::<Option<String>, _>("max_role")?
+                .map(|r| WorkspaceRole::from_db_str(&r))
+                .transpose()?;
+            sqlx::query("UPDATE auth_sessions SET last_used_at = now() WHERE id = $1")
+                .bind(key_id)
+                .execute(&state.pool)
+                .await?;
 
-                let key_id: Uuid = row.try_get("id")?;
-                let user_id = UserId::from_uuid(row.try_get("user_id")?);
-                let workspace_id = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
-                let max_role = row
-                    .try_get::<Option<String>, _>("max_role")?
-                    .map(|r| WorkspaceRole::from_db_str(&r))
-                    .transpose()?;
-                sqlx::query("UPDATE auth_sessions SET last_used_at = now() WHERE id = $1")
-                    .bind(key_id)
-                    .execute(&state.pool)
-                    .await?;
-
-                (
-                    AuthUser {
-                        user_id,
-                        is_superadmin: false,
-                        session_id: None,
-                    },
-                    Some(ApiKeyWorkspaceScope {
-                        workspace_id,
-                        max_role,
-                    }),
-                )
-            };
+            (
+                AuthUser {
+                    user_id,
+                    is_superadmin: false,
+                    session_id: None,
+                },
+                Some(ApiKeyWorkspaceScope {
+                    workspace_id,
+                    max_role,
+                }),
+            )
+        };
 
         if let Some(scope) = api_key_scope {
             parts.extensions.insert(scope);

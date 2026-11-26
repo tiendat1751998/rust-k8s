@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, bail, ensure};
 use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Url};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::parsers;
 use super::sections::MasterEncryptionKey;
@@ -333,7 +333,7 @@ pub(super) fn parse_crypto_config(
 
     let mut keyring: BTreeMap<u16, MasterEncryptionKey> = BTreeMap::new();
     if let Some(mut raw_ring) = map.remove("ENCRYPTION_KEYRING_JSON") {
-        let trimmed = raw_ring.trim().to_owned();
+        let trimmed = Zeroizing::new(raw_ring.trim().to_owned());
         raw_ring.zeroize();
         if !trimmed.is_empty() {
             let parsed_map: HashMap<String, String> = serde_json::from_str(&trimmed)

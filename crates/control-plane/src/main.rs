@@ -13,10 +13,12 @@ use tokio_util::sync::CancellationToken;
 
 use control_plane::aws::spawn_rds_iam_token_refresher_for_pools;
 use control_plane::backups::spawn_workers as spawn_backup_workers;
-use control_plane::config::{AwsEnvConfig, DatabasePoolConfig, RdsConfig, RetentionConfig};
+use control_plane::config::{
+    AwsEnvConfig, DatabasePoolConfig, MigratorCliConfig, RdsConfig, RetentionConfig,
+};
 use control_plane::db::{
     connect_migrator_pool_with_rds, connect_pool_from_config, ensure_upcoming_partitions,
-    run_migrations_with_rds,
+    prune_expired_partitions, run_migrations_with_rds,
 };
 use control_plane::ha::drain::{
     DrainHandles, run_healthcheck_cli, run_until_shutdown, start_cluster_ha,
@@ -24,13 +26,17 @@ use control_plane::ha::drain::{
 use control_plane::http::probes::spawn_readiness_probe_with_interval;
 use control_plane::telemetry::{spawn_ingest_worker, spawn_rollup_worker_only};
 use control_plane::{
-    AppConfig, AppState, OtlpExporter, ReadinessSnapshot, build_router, init_tracing, service_info,
+    AppConfig, AppState, OtlpExporter, ReadinessSnapshot, build_router, init_tracing,
+    init_tracing_parts, service_info,
 };
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--healthcheck") {
         return run_healthcheck_cli().await;
+    }
+    if std::env::args().any(|arg| arg == "--migrate-only") {
+        return run_migrate_only_cli().await;
     }
 
     let config = Arc::new(
@@ -199,6 +205,41 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_migrate_only_cli() -> anyhow::Result<()> {
+    let cfg = MigratorCliConfig::from_env()
+        .context("loading control-plane --migrate-only configuration")?;
+    init_tracing_parts(&cfg.log_filter, cfg.log_format, None)?;
+    run_migrate_only_with_config(&cfg).await
+}
+
+async fn run_migrate_only_with_config(cfg: &MigratorCliConfig) -> anyhow::Result<()> {
+    let Some(migrator_pool) = run_migrator_boot_with_url(
+        Some(cfg.migrator_database_url()),
+        &cfg.db_pool,
+        &cfg.retention,
+        &cfg.rds,
+        &cfg.aws,
+    )
+    .await?
+    else {
+        anyhow::bail!("MIGRATOR_DATABASE_URL must be non-empty for --migrate-only");
+    };
+
+    let prune_res = prune_expired_partitions(&migrator_pool, chrono::Utc::now(), &cfg.retention)
+        .await
+        .context("pruning expired PostgreSQL partitions");
+    migrator_pool.close().await;
+
+    let dropped_partitions = prune_res?;
+    tracing::info!(
+        dropped_partitions,
+        raw_upcoming_days = cfg.retention.raw_upcoming_days,
+        monthly_upcoming_months = cfg.retention.monthly_upcoming_months,
+        "control-plane --migrate-only completed migrations and partition maintenance"
+    );
+    Ok(())
+}
+
 async fn run_migrator_boot_with_url(
     raw_url: Option<&str>,
     db_pool: &DatabasePoolConfig,
@@ -285,5 +326,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!err.to_string().contains(secret) && !format!("{err:?}").contains(secret));
+    }
+
+    #[tokio::test]
+    async fn migrate_only_redacts_unreachable_dsn_secret_and_reports_db_failure() {
+        let secret = "MigrateOnlyUnreachableSecret_5512";
+        let dsn = format!("postgres://k8sagents_migrator:{secret}@127.0.0.1:1/k8sagents");
+        let cfg = MigratorCliConfig::from_vars([("MIGRATOR_DATABASE_URL", dsn.as_str())]).unwrap();
+        let err = run_migrate_only_with_config(&cfg).await.unwrap_err();
+        let msg = err.to_string();
+        let dbg = format!("{err:?}");
+        assert!(
+            msg.contains("PostgreSQL") || msg.contains("connecting"),
+            "unexpected error: {msg}"
+        );
+        assert!(!msg.contains(secret) && !dbg.contains(secret));
     }
 }

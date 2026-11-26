@@ -216,7 +216,11 @@ pub(super) fn parse_bool_default(
     }
 }
 
-fn parse_non_empty_default(map: &mut HashMap<String, String>, key: &str, default: &str) -> String {
+pub(super) fn parse_non_empty_default(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    default: &str,
+) -> String {
     parse_optional_trimmed(map.remove(key)).unwrap_or_else(|| default.to_owned())
 }
 
@@ -241,7 +245,9 @@ pub(super) fn parse_optional_trimmed(raw: Option<String>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn parse_db_pool(map: &mut HashMap<String, String>) -> anyhow::Result<DatabasePoolConfig> {
+pub(super) fn parse_db_pool(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<DatabasePoolConfig> {
     let min_connections = parse_range(map, "DB_POOL_MIN_CONNECTIONS", 5_u32, 1, 500)?;
     let max_connections = parse_range(map, "DB_POOL_MAX_CONNECTIONS", 25_u32, 1, 1000)?;
     ensure!(
@@ -339,7 +345,9 @@ fn parse_bootstrap(map: &mut HashMap<String, String>) -> anyhow::Result<Bootstra
     })
 }
 
-fn parse_retention(map: &mut HashMap<String, String>) -> anyhow::Result<RetentionConfig> {
+pub(super) fn parse_retention(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<RetentionConfig> {
     Ok(RetentionConfig {
         raw_metrics_days: parse_range(map, "METRICS_RAW_RETENTION_DAYS", 7_i64, 1, 3_650)?,
         metrics_1m_days: parse_range(map, "METRICS_1M_RETENTION_DAYS", 90_i64, 1, 3_650)?,

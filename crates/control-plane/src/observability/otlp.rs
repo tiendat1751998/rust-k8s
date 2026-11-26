@@ -274,12 +274,16 @@ where
     }
 }
 
-/// Initializes process tracing supporting `LOG_FORMAT=text|json` and optional OTLP span layer.
-pub fn init_tracing(config: &AppConfig, otlp: Option<&OtlpExporter>) -> anyhow::Result<()> {
-    let filter = EnvFilter::try_new(&config.log_filter)
-        .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
+/// Initializes process tracing from explicit filter, log format, and optional OTLP span layer.
+pub fn init_tracing_parts(
+    log_filter: &str,
+    log_format: LogFormat,
+    otlp: Option<&OtlpExporter>,
+) -> anyhow::Result<()> {
+    let filter = EnvFilter::try_new(log_filter)
+        .with_context(|| format!("invalid RUST_LOG filter '{log_filter}'"))?;
     let otlp_layer = otlp.map(OtlpExporter::layer);
-    let init_res = match config.observability.log_format {
+    let init_res = match log_format {
         LogFormat::Text => tracing_subscriber::registry()
             .with(filter)
             .with(otlp_layer)
@@ -295,6 +299,11 @@ pub fn init_tracing(config: &AppConfig, otlp: Option<&OtlpExporter>) -> anyhow::
         tracing::debug!(error = %err, "tracing subscriber already initialized");
     }
     Ok(())
+}
+
+/// Initializes process tracing supporting `LOG_FORMAT=text|json` and optional OTLP span layer.
+pub fn init_tracing(config: &AppConfig, otlp: Option<&OtlpExporter>) -> anyhow::Result<()> {
+    init_tracing_parts(&config.log_filter, config.observability.log_format, otlp)
 }
 
 fn normalize_traces_url(raw: &str) -> String {
@@ -384,5 +393,17 @@ async fn run_otlp_worker(
                 client_builds_total.store(cache.client_builds, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_tracing_parts_rejects_invalid_rust_log_filter() {
+        let err = init_tracing_parts("invalid[directive", LogFormat::Text, None).unwrap_err();
+        assert!(err.to_string().contains("invalid RUST_LOG filter"));
     }
 }

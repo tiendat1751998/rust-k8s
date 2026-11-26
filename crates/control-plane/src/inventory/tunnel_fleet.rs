@@ -6,14 +6,17 @@ use std::sync::Arc;
 use common::{NodeId, TunnelHeartbeat, WorkspaceId};
 use sqlx::{PgPool, Row};
 
+use tokio::time::Instant;
+
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 #[cfg(any(test, feature = "test-support"))]
 use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{ConnectedAgentDto, LiveNodeTelemetry};
 use crate::inventory::tunnel_hub::TunnelHub;
-use crate::inventory::tunnel_stream::ActiveSession;
+use crate::inventory::tunnel_stream::{ActiveSession, SessionSlotGuard};
 use crate::inventory::{NodeStatus, RuntimeKind};
+use crate::{AppState, SystemEvent};
 
 impl TunnelHub {
     pub fn connected_agents_for_workspace(
@@ -341,4 +344,43 @@ pub(crate) async fn mark_node_status_pg(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn detach_and_release_reserved(
+    state: &AppState,
+    session: &ActiveSession,
+    guard: SessionSlotGuard,
+    stage: &str,
+) {
+    let detached_offline = state
+        .tunnel_hub
+        .detach_cluster_route_and_should_mark_offline(session)
+        .await;
+    tracing::warn!(
+        workspace_id = %session.workspace_id,
+        node_id = %session.node_id,
+        detached_offline,
+        stage,
+        "detached revoked tunnel session"
+    );
+    guard.release_now();
+}
+
+pub(super) fn parse_ping_rtt_ms(epoch: Instant, payload: &[u8]) -> Option<u32> {
+    let bytes: [u8; 8] = payload.try_into().ok()?;
+    let sent_us = u64::from_be_bytes(bytes);
+    let now_us = epoch.elapsed().as_micros() as u64;
+    let rtt_ms = now_us.saturating_sub(sent_us) / 1000;
+    Some(u32::try_from(rtt_ms).unwrap_or(u32::MAX))
+}
+
+pub(super) fn emit_system_event(state: &AppState, event: SystemEvent) {
+    crate::ha::event_bus::spawn_publish_system_event(
+        state.pool.clone(),
+        state.event_tx.clone(),
+        state.replica_id,
+        state.config.ha.internal_mesh_shared_secret.clone(),
+        state.config.ha.is_cluster(),
+        event,
+    );
 }

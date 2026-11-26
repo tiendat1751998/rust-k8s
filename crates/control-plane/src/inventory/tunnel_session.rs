@@ -25,7 +25,9 @@ use crate::inventory::mtls_auth::{
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::inventory::tunnel_fleet::mark_node_online_pg_returning_approval;
-use crate::inventory::tunnel_fleet::mark_node_status_pg;
+use crate::inventory::tunnel_fleet::{
+    detach_and_release_reserved, emit_system_event, mark_node_status_pg, parse_ping_rtt_ms,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::inventory::tunnel_fleet::{mark_node_online, mark_node_online_with_approval};
 use crate::inventory::tunnel_stream::{ActiveSession, ReservedSession};
@@ -126,6 +128,13 @@ pub async fn agent_tunnel_ws(
         )
         .await?
     {
+        detach_and_release_reserved(
+            &state,
+            &reserved.session,
+            reserved.guard,
+            "handshake CRL check",
+        )
+        .await;
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "agent certificate was revoked or expired during handshake",
@@ -163,7 +172,6 @@ async fn run_tunnel_session(
             Ok(true)
         )
     {
-        tracing::warn!(%workspace_id, %node_id, "closing tunnel immediately: certificate revoked");
         if let Err(err) = tokio::time::timeout(
             Duration::from_secs(1),
             socket.send(Message::Close(Some(CloseFrame {
@@ -175,17 +183,7 @@ async fn run_tunnel_session(
         {
             tracing::debug!(%node_id, error = ?err, "close frame skipped for revoked tunnel");
         }
-        let detached_offline = state
-            .tunnel_hub
-            .detach_cluster_route_and_should_mark_offline(&session)
-            .await;
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            node_id = %node_id,
-            detached_offline,
-            "rejected tunnel session after CRL re-check"
-        );
-        guard.release_now();
+        detach_and_release_reserved(&state, &session, guard, "post-attach CRL re-check").await;
         return;
     }
 
@@ -469,23 +467,4 @@ async fn handle_agent_binary_frame(
         }
     }
     Ok(())
-}
-
-fn parse_ping_rtt_ms(epoch: Instant, payload: &[u8]) -> Option<u32> {
-    let bytes: [u8; 8] = payload.try_into().ok()?;
-    let sent_us = u64::from_be_bytes(bytes);
-    let now_us = epoch.elapsed().as_micros() as u64;
-    let rtt_ms = now_us.saturating_sub(sent_us) / 1000;
-    Some(u32::try_from(rtt_ms).unwrap_or(u32::MAX))
-}
-
-fn emit_system_event(state: &AppState, event: SystemEvent) {
-    crate::ha::event_bus::spawn_publish_system_event(
-        state.pool.clone(),
-        state.event_tx.clone(),
-        state.replica_id,
-        state.config.ha.internal_mesh_shared_secret.clone(),
-        state.config.ha.is_cluster(),
-        event,
-    );
 }

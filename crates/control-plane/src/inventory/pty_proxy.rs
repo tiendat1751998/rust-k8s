@@ -335,6 +335,15 @@ async fn host_pty_ws_with_timeout(
         state
             .active_ws
             .register_host_pty(workspace_id, user_id, node_id, cancel.clone());
+    if !lookup_node_host_shell(&state, workspace_id, node_id).await? {
+        if let Err(err) = stream.close().await {
+            tracing::debug!(error = ?err, %node_id, "closed PTY stream after concurrent revocation");
+        }
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "host shell access was revoked before PTY upgrade completed",
+        ));
+    }
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;

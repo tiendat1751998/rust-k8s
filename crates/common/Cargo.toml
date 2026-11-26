@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [lints]
 workspace = true
 
@@ -15,3 +18,8 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 memchr = { workspace = true }
 secrecy = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }

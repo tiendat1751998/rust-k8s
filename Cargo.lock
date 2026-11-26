@@ -398,12 +398,17 @@ name = "common"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
+ "hmac",
  "memchr",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -193,6 +193,8 @@ pub enum AgentCommand {
             serialize_with = "serialize_redacted_opt"
         )]
         presigned_get_url: Option<SecretString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256_manifest: Option<String>,
     },
     OpenHostPty {
         cols: u16,
@@ -286,6 +288,8 @@ enum AgentCommandDef {
         x25519_private_key: SecretString,
         #[serde(default)]
         presigned_get_url: Option<SecretString>,
+        #[serde(default)]
+        expected_sha256_manifest: Option<String>,
     },
     OpenHostPty {
         cols: u16,
@@ -390,6 +394,7 @@ impl AgentCommand {
                 artifact_uri: u,
                 x25519_private_key: k,
                 presigned_get_url: p,
+                expected_sha256_manifest: sha,
                 ..
             } if blank(t)
                 || blank(u)
@@ -397,6 +402,9 @@ impl AgentCommand {
                 || p.as_ref().is_some_and(|s| {
                     let v = s.expose_secret().trim();
                     v.is_empty() || (!v.starts_with("https://") && !v.starts_with("http://"))
+                })
+                || sha.as_ref().is_some_and(|h| {
+                    h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())
                 }) =>
             {
                 "restore fields empty or invalid"

@@ -122,6 +122,8 @@ enum WireRunRestore<'a> {
         x25519_private_key: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         presigned_get_url: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_sha256_manifest: Option<&'a str>,
     },
 }
 
@@ -139,6 +141,7 @@ impl serde::Serialize for WireCmd<'_> {
                 dry_run,
                 x25519_private_key,
                 presigned_get_url,
+                expected_sha256_manifest,
             } => WireRunRestore::RunRestore {
                 run_id: *run_id,
                 source_run_id: *source_run_id,
@@ -150,6 +153,7 @@ impl serde::Serialize for WireCmd<'_> {
                 dry_run: *dry_run,
                 x25519_private_key: x25519_private_key.expose_secret(),
                 presigned_get_url: presigned_get_url.as_ref().map(ExposeSecret::expose_secret),
+                expected_sha256_manifest: expected_sha256_manifest.as_deref(),
             }
             .serialize(serializer),
             other => other.serialize(serializer),

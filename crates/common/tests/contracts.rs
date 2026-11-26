@@ -90,6 +90,7 @@ fn validated_unit_name_and_secret_ref_enforce_allowlists() {
 fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     let raw_key = "AGE-SECRET-KEY-1TESTPRIVATEKEYMATERIAL999999";
     let raw_url = "https://s3.example.com/backups/run-1.k8sbk?X-Amz-Signature=deadbeef999";
+    let expected_sha = "a".repeat(64);
     let src_id = BackupRunId::new_v4();
     let cmd = AgentCommand::RunRestore {
         run_id: BackupRunId::new_v4(),
@@ -102,6 +103,7 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         dry_run: true,
         x25519_private_key: SecretString::from(raw_key),
         presigned_get_url: Some(SecretString::from(raw_url)),
+        expected_sha256_manifest: Some(expected_sha.clone()),
     };
     let dbg = format!("{cmd:?}");
     assert!(dbg.contains("[REDACTED]") && !dbg.contains(raw_key) && !dbg.contains("deadbeef999"));
@@ -109,6 +111,7 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
     let audit_json = serde_json::to_string(&cmd).unwrap();
     assert!(audit_json.contains(r#""x25519_private_key":"[REDACTED]""#));
     assert!(audit_json.contains(r#""presigned_get_url":"[REDACTED]""#));
+    assert!(audit_json.contains(&expected_sha));
     assert!(!audit_json.contains(raw_key) && !audit_json.contains("deadbeef999"));
 
     let req = RpcRequest {
@@ -131,11 +134,16 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
             source_run_id,
             x25519_private_key,
             presigned_get_url,
+            expected_sha256_manifest,
             ..
         } => {
             assert_eq!(source_run_id, src_id);
             assert_eq!(x25519_private_key.expose_secret(), raw_key);
             assert_eq!(presigned_get_url.unwrap().expose_secret(), raw_url);
+            assert_eq!(
+                expected_sha256_manifest.as_deref(),
+                Some(expected_sha.as_str())
+            );
         }
         _ => panic!("expected RunRestore variant"),
     }

@@ -22,7 +22,8 @@ pub(crate) fn build_object_url(
     let clean_key = common::validate_s3_key(key, false)
         .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
     let endpoint_str = base_url.map(|u| u.as_str().trim_end_matches('/'));
-    let raw = common::build_s3_object_url(endpoint_str, region, bucket, &clean_key);
+    let raw = common::build_s3_object_url(endpoint_str, region, bucket, &clean_key)
+        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
     Url::parse(&raw).map_err(|err| {
         AppError::new(
             ErrorCode::InvalidInput,

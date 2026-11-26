@@ -112,7 +112,8 @@ pub fn build_s3_object_url(
     }
     let clean_key = common::validate_s3_key(key, false)
         .map_err(|msg| S3WriterError::InvalidUri(msg.to_owned()))?;
-    let raw = common::build_s3_object_url(trimmed_ep, region, bucket_trimmed, &clean_key);
+    let raw = common::build_s3_object_url(trimmed_ep, region, bucket_trimmed, &clean_key)
+        .map_err(|msg| S3WriterError::InvalidUri(msg.to_owned()))?;
     let url =
         Url::parse(&raw).map_err(|e| S3WriterError::InvalidUri(format!("bad endpoint: {e}")))?;
     #[cfg(any(test, feature = "test-support"))]

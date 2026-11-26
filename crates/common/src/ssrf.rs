@@ -282,9 +282,8 @@ fn is_loopback_domain(lower_no_trailing_dot: &str) -> bool {
 pub fn validate_https_url_and_port(
     raw: &str,
     allowed_ports: Option<&[u16]>,
-    allow_http_loopback_test: bool,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_https_url_with_allowed_private(raw, allowed_ports, &[], allow_http_loopback_test)
+    validate_url_inner(raw, allowed_ports, &[], false)
 }
 
 /// Validates an outbound HTTPS URL while permitting specified RFC1918 CIDRs (`allowed_private`).
@@ -292,7 +291,25 @@ pub fn validate_https_url_with_allowed_private(
     raw: &str,
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
-    allow_http_loopback_test: bool,
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    validate_url_inner(raw, allowed_ports, allowed_private, false)
+}
+
+/// Test-only helper allowing `http://` exclusively for loopback test targets (`127.0.0.0/8`, `::1`, `localhost`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn validate_url_allowing_http_loopback_for_test(
+    raw: &str,
+    allowed_ports: Option<&[u16]>,
+    allowed_private: &[IpCidr],
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    validate_url_inner(raw, allowed_ports, allowed_private, true)
+}
+
+fn validate_url_inner(
+    raw: &str,
+    allowed_ports: Option<&[u16]>,
+    allowed_private: &[IpCidr],
+    allow_http_loopback: bool,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control)
@@ -318,7 +335,7 @@ pub fn validate_https_url_with_allowed_private(
         ));
     }
 
-    let allow_test_loopback = cfg!(any(test, feature = "test-support")) && allow_http_loopback_test;
+    let allow_test_loopback = cfg!(any(test, feature = "test-support")) && allow_http_loopback;
     match url.scheme() {
         "https" => {}
         "http" if allow_test_loopback => {}
@@ -419,42 +436,33 @@ mod tests {
 
     #[test]
     fn loopback_test_helper_and_http_loopback_work_only_for_loopback() -> Result<(), String> {
-        let local_v4: IpAddr = "127.0.0.1".parse().map_err(|e| format!("{e}"))?;
-        let local_v6: IpAddr = "::1".parse().map_err(|e| format!("{e}"))?;
-        let imds_v4: IpAddr = "169.254.169.254".parse().map_err(|e| format!("{e}"))?;
-        let imds_v6: IpAddr = "fd00:ec2::254".parse().map_err(|e| format!("{e}"))?;
-
-        assert!(is_ssrf_blocked_ip(local_v4, &[]));
-        assert!(is_ssrf_blocked_ip(local_v6, &[]));
-        assert!(!is_ssrf_blocked_ip_allowing_loopback_for_test(
-            local_v4,
-            &[]
-        ));
-        assert!(!is_ssrf_blocked_ip_allowing_loopback_for_test(
-            local_v6,
-            &[]
-        ));
-        assert!(is_ssrf_blocked_ip_allowing_loopback_for_test(imds_v4, &[]));
-        assert!(is_ssrf_blocked_ip_allowing_loopback_for_test(imds_v6, &[]));
-
-        let ok_loopback = validate_https_url_and_port("http://127.0.0.1:9000/bucket", None, true)
-            .map_err(|e| e.to_string())?;
-        assert_eq!(ok_loopback.authority, "127.0.0.1:9000");
-
-        let ok_v6_loopback = validate_https_url_and_port("http://[::1]:9000/bucket", None, true)
-            .map_err(|e| e.to_string())?;
-        assert_eq!(ok_v6_loopback.authority, "[::1]:9000");
-
-        assert!(validate_https_url_and_port("http://169.254.169.254/latest", None, true).is_err());
-        assert!(validate_https_url_and_port("http://example.com/hook", None, true).is_err());
-        assert!(validate_https_url_and_port("https://example.com\t/hook", None, false).is_err());
+        for loopback in ["127.0.0.1", "::1"] {
+            let ip: IpAddr = loopback.parse().map_err(|e| format!("{e}"))?;
+            assert!(is_ssrf_blocked_ip(ip, &[]));
+            assert!(!is_ssrf_blocked_ip_allowing_loopback_for_test(ip, &[]));
+        }
+        for imds in ["169.254.169.254", "fd00:ec2::254"] {
+            let ip: IpAddr = imds.parse().map_err(|e| format!("{e}"))?;
+            assert!(is_ssrf_blocked_ip_allowing_loopback_for_test(ip, &[]));
+        }
+        for (url, exp) in [
+            ("http://127.0.0.1:9000/bucket", "127.0.0.1:9000"),
+            ("http://[::1]:9000/bucket", "[::1]:9000"),
+        ] {
+            let ok = validate_url_allowing_http_loopback_for_test(url, None, &[])
+                .map_err(|e| e.to_string())?;
+            assert_eq!(ok.authority, exp);
+        }
+        for bad in ["http://169.254.169.254/latest", "http://example.com/hook"] {
+            assert!(validate_url_allowing_http_loopback_for_test(bad, None, &[]).is_err());
+        }
+        assert!(validate_https_url_and_port("https://example.com\t/hook", None).is_err());
 
         let cidr_10 = [IpCidr::parse("10.0.0.0/8")?];
         let ok_priv = validate_https_url_with_allowed_private(
             "https://10.0.0.5:6443/api",
             Some(&[6443]),
             &cidr_10,
-            false,
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(ok_priv.port, 6443);
@@ -463,7 +471,6 @@ mod tests {
                 "https://169.254.169.254/latest",
                 None,
                 &cidr_10,
-                false,
             )
             .is_err()
         );

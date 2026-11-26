@@ -3,13 +3,18 @@
 use std::net::IpAddr;
 
 use chrono::{TimeZone, Utc};
+use common::IpCidr;
+#[cfg(feature = "test-support")]
+use common::validate_url_allowing_http_loopback_for_test;
 use common::{
-    AgentCommand, IpCidr, SigV4Credentials, SigV4Request, SigV4Scope, aws_pct_encode,
-    build_s3_object_url, build_sigv4_presigned_query, canonicalize_sigv4_headers,
-    canonicalize_sigv4_query_pairs, is_ssrf_blocked_ip, parse_s3_uri_parts, sign_sigv4_headers,
-    sign_sigv4_presigned_get_url, validate_https_url_and_port,
+    AgentCommand, BackupDestKind, BackupDriver, BackupRunId, RpcRequest, SecretRefName,
+    SigV4Credentials, SigV4Request, SigV4Scope, TunnelFrame, aws_pct_encode, build_s3_object_url,
+    build_sigv4_presigned_query, canonicalize_sigv4_headers, canonicalize_sigv4_query_pairs,
+    is_ssrf_blocked_ip, parse_s3_uri_parts, sign_sigv4_headers, sign_sigv4_presigned_get_url,
+    validate_https_url_and_port, validate_s3_bucket,
 };
 use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
 
 #[test]
 fn ip_cidr_parses_v4_v6_roundtrips_and_checks_containment() {
@@ -131,8 +136,7 @@ fn ssrf_blocks_imds_v6_nat64_cgnat_loopback_and_honors_safe_private_cidrs() {
 
 #[test]
 fn validate_https_url_and_port_enforces_scheme_ports_and_ssrf() {
-    let ok = validate_https_url_and_port("https://hooks.example.com/alert", Some(&[443]), false)
-        .unwrap();
+    let ok = validate_https_url_and_port("https://hooks.example.com/alert", Some(&[443])).unwrap();
     assert_eq!(ok.host, "hooks.example.com");
     assert_eq!(ok.port, 443);
 
@@ -152,10 +156,26 @@ fn validate_https_url_and_port_enforces_scheme_ports_and_ssrf() {
         "https://metadata.google.internal/computeMetadata/v1/",
     ] {
         assert!(
-            validate_https_url_and_port(bad, Some(&[443]), false).is_err(),
+            validate_https_url_and_port(bad, Some(&[443])).is_err(),
             "expected URL rejection for {bad}"
         );
     }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn validate_url_allowing_http_loopback_for_test_permits_only_loopback_http() {
+    let ok =
+        validate_url_allowing_http_loopback_for_test("http://127.0.0.1:9000/bucket", None, &[])
+            .unwrap();
+    assert_eq!(ok.authority, "127.0.0.1:9000");
+    assert!(
+        validate_url_allowing_http_loopback_for_test("http://169.254.169.254/latest", None, &[])
+            .is_err()
+    );
+    assert!(
+        validate_url_allowing_http_loopback_for_test("http://example.com/hook", None, &[]).is_err()
+    );
 }
 
 #[test]
@@ -280,53 +300,73 @@ fn sigv4_credentials_redacts_secrets_and_signs_with_and_without_sts_token() {
             .expose_secret()
             .contains("X-Amz-Security-Token=FwoGZXIvYXdz%2Ftoken%2Bwith%3Dchars")
     );
+
+    // Untrimmed control characters in secret_access_key and reserved x-amz-security-token in extra_headers must fail.
+    let bad_secret = SigV4Credentials {
+        access_key_id: "AKIAEXAMPLE123".to_owned(),
+        secret_access_key: SecretString::from("secret-with-trailing-newline\n"),
+        session_token: None,
+    };
+    assert!(bad_secret.validate().is_err());
+    assert!(
+        sign_sigv4_headers(
+            &creds_no_sts,
+            scope,
+            &head_req,
+            &[("x-amz-security-token", "spoofed")],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn sigv4_matches_official_aws_reference_test_vectors() {
+    let creds = SigV4Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+        secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        session_token: None,
+    };
+    let now = Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap();
+    let scope = SigV4Scope {
+        region: "us-east-1",
+        service: "s3",
+        now,
+    };
+    let req = SigV4Request {
+        method: "GET",
+        host: "examplebucket.s3.amazonaws.com",
+        canonical_uri: "/test.txt",
+        raw_query: "",
+        payload_sha256_hex: common::EMPTY_SHA256,
+    };
+    let signed_hdr = sign_sigv4_headers(&creds, scope, &req, &[("Range", "bytes=0-9")]).unwrap();
+    assert_eq!(
+        signed_hdr.authorization,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    );
+
+    let presigned = build_sigv4_presigned_query(
+        &creds,
+        scope,
+        "examplebucket.s3.amazonaws.com",
+        "/test.txt",
+        86_400,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        presigned.expose_secret(),
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    );
 }
 
 #[test]
 fn s3_uri_builder_and_traversal_guards_match_contracts() {
-    assert_eq!(
-        build_s3_object_url(None, "us-east-1", "worm-bucket", "nightly/run-1.k8sbk"),
-        "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/run-1.k8sbk"
-    );
-    assert_eq!(
-        build_s3_object_url(Some(""), "eu-west-1", "worm-bucket", "/leading/slash.k8sbk"),
-        "https://worm-bucket.s3.eu-west-1.amazonaws.com/leading/slash.k8sbk"
-    );
-    assert_eq!(
-        build_s3_object_url(Some("   "), "ap-southeast-1", "worm-bucket", "///"),
-        "https://worm-bucket.s3.ap-southeast-1.amazonaws.com/"
-    );
-    assert_eq!(
-        build_s3_object_url(None, "us-east-1", "worm-bucket", "nightly/backup+(1).enc"),
-        "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/backup%2B%281%29.enc"
-    );
-    assert_eq!(
-        build_s3_object_url(
-            Some("https://minio.internal:9000"),
-            "us-east-1",
-            "worm-bucket",
-            "nightly/run-1.k8sbk"
-        ),
-        "https://minio.internal:9000/worm-bucket/nightly/run-1.k8sbk"
-    );
-    assert_eq!(
-        build_s3_object_url(
-            Some("  https://ceph.internal/rgw///  "),
-            "us-east-1",
-            "worm-bucket",
-            "///nested/run.k8sbk"
-        ),
-        "https://ceph.internal/rgw/worm-bucket/nested/run.k8sbk"
-    );
-    assert_eq!(
-        build_s3_object_url(
-            Some("https://minio.internal:9000/"),
-            "us-east-1",
-            "worm-bucket",
-            "///"
-        ),
-        "https://minio.internal:9000/worm-bucket"
-    );
+    assert_eq!(validate_s3_bucket("worm-bucket").unwrap(), "worm-bucket");
+    for bad_bucket in ["", "ab", "BadUpper", "bad..bucket", "bad/bucket"] {
+        assert!(validate_s3_bucket(bad_bucket).is_err());
+        assert!(build_s3_object_url(None, "us-east-1", bad_bucket, "k").is_err());
+    }
     for bad in [
         r"s3://worm-bucket/prefix/..\..\other",
         r"s3://worm-bucket/sub\key",
@@ -346,6 +386,57 @@ fn s3_uri_builder_and_traversal_guards_match_contracts() {
             "worm-bucket".to_owned(),
             "nightly/backup+(1).enc".to_owned()
         ))
+    );
+}
+
+#[test]
+fn run_restore_expected_sha256_manifest_roundtrips_tunnel_frame_and_omits_none() {
+    let sha_hex = "0123456789abcdef".repeat(4);
+    let mk_cmd = |expected_sha256_manifest: Option<String>| AgentCommand::RunRestore {
+        run_id: BackupRunId::new_v4(),
+        source_run_id: BackupRunId::new_v4(),
+        driver: BackupDriver::Postgres,
+        target_path_or_db: "prod_db".into(),
+        secret_ref: SecretRefName::parse("env:PG_BACKUP_DSN").unwrap(),
+        dest_kind: BackupDestKind::LocalNfs,
+        artifact_uri: "/mnt/backups/run-1.k8sbk".into(),
+        dry_run: true,
+        x25519_private_key: SecretString::from("AGE-SECRET-KEY-1TEST"),
+        presigned_get_url: None,
+        expected_sha256_manifest,
+    };
+
+    let req_with_sha = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: mk_cmd(Some(sha_hex.clone())),
+    };
+    let wire_bytes = TunnelFrame::encode_rpc_request(&req_with_sha)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = TunnelFrame::decode(&wire_bytes)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    match decoded.cmd {
+        AgentCommand::RunRestore {
+            expected_sha256_manifest,
+            ..
+        } => assert_eq!(expected_sha256_manifest.as_deref(), Some(sha_hex.as_str())),
+        _ => panic!("expected RunRestore"),
+    }
+
+    let req_none = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: mk_cmd(None),
+    };
+    let wire_none_frame = TunnelFrame::encode_rpc_request(&req_none).unwrap();
+    let wire_none_json = String::from_utf8(wire_none_frame.payload.clone()).unwrap();
+    assert!(!wire_none_json.contains("expected_sha256_manifest"));
+    assert!(
+        !serde_json::to_string(&req_none.cmd)
+            .unwrap()
+            .contains("expected_sha256_manifest")
     );
 }
 

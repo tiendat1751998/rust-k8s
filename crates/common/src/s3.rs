@@ -21,21 +21,25 @@ pub struct SigV4Credentials {
 impl SigV4Credentials {
     /// Validates that key ID, secret key, and optional STS session token are non-empty and free of control bytes.
     pub fn validate(&self) -> Result<(), &'static str> {
-        let ak = self.access_key_id.trim();
-        let sk = self.secret_access_key.expose_secret().trim();
-        if ak.is_empty() || sk.is_empty() {
-            return Err("SigV4 access_key_id and secret_access_key must be non-empty");
-        }
-        if ak.chars().any(char::is_control) || sk.chars().any(char::is_control) {
+        let ak_raw = self.access_key_id.as_str();
+        let sk_raw = self.secret_access_key.expose_secret();
+        if ak_raw.chars().any(char::is_control) || sk_raw.chars().any(char::is_control) {
             return Err("SigV4 credentials must not contain control characters");
         }
+        if ak_raw.trim().is_empty() || sk_raw.trim().is_empty() {
+            return Err("SigV4 access_key_id and secret_access_key must be non-empty");
+        }
         if let Some(tok) = &self.session_token {
-            let trimmed = tok.expose_secret().trim();
-            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            let tok_raw = tok.expose_secret();
+            if tok_raw.chars().any(char::is_control) || tok_raw.trim().is_empty() {
                 return Err("SigV4 session_token must be non-empty and printable when provided");
             }
         }
         Ok(())
+    }
+
+    pub fn normalized_secret_access_key(&self) -> &str {
+        self.secret_access_key.expose_secret().trim()
     }
 
     pub fn normalized_session_token(&self) -> Option<&str> {
@@ -89,6 +93,24 @@ pub fn validate_s3_key(raw_key: &str, require_non_empty: bool) -> Result<String,
     Ok(clean_key.to_owned())
 }
 
+/// Validates an S3 bucket name (`3..=63` lowercase ASCII alphanumeric, `-`, or `.`, no `..`).
+pub fn validate_s3_bucket(raw_bucket: &str) -> Result<String, &'static str> {
+    let bucket = raw_bucket.trim();
+    let b = bucket.as_bytes();
+    let valid = (3..=63).contains(&b.len())
+        && !bucket.contains("..")
+        && b.first()
+            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
+        && b.last()
+            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
+        && b.iter()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
+    if !valid {
+        return Err("S3 bucket name is invalid");
+    }
+    Ok(bucket.to_owned())
+}
+
 /// Strictly parses `s3://bucket[/key]`, rejecting invalid bucket names, traversal, `\`, query, fragment, and control chars.
 pub fn parse_s3_uri_parts(raw: &str, require_key: bool) -> Result<(String, String), &'static str> {
     let trimmed = raw.trim();
@@ -107,21 +129,10 @@ pub fn parse_s3_uri_parts(raw: &str, require_key: bool) -> Result<(String, Strin
             "S3 URI contains forbidden query, fragment, port, userinfo, backslash, or control bytes",
         );
     }
-    let (bucket, raw_key) = rest.split_once('/').unwrap_or((rest, ""));
-    let b = bucket.as_bytes();
-    let valid_bucket = (3..=63).contains(&b.len())
-        && !bucket.contains("..")
-        && b.first()
-            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
-        && b.last()
-            .is_some_and(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9'))
-        && b.iter()
-            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
-    if !valid_bucket {
-        return Err("S3 bucket name is invalid");
-    }
+    let (raw_bucket, raw_key) = rest.split_once('/').unwrap_or((rest, ""));
+    let bucket = validate_s3_bucket(raw_bucket)?;
     let clean_key = validate_s3_key(raw_key, require_key)?;
-    Ok((bucket.to_owned(), clean_key))
+    Ok((bucket, clean_key))
 }
 
 /// Formats an S3 object URL using AWS virtual-hosted style when `endpoint` is unset or blank,
@@ -131,10 +142,11 @@ pub fn build_s3_object_url(
     region: &str,
     bucket: &str,
     key: &str,
-) -> String {
-    let trimmed_bucket = bucket.trim().trim_matches('/');
+) -> Result<String, &'static str> {
+    let valid_bucket = validate_s3_bucket(bucket)?;
+    let clean_key = validate_s3_key(key, false)?;
     let trimmed_region = region.trim();
-    let encoded_key: String = key
+    let encoded_key: String = clean_key
         .split('/')
         .filter(|s| !s.is_empty())
         .map(aws_pct_encode)
@@ -145,11 +157,11 @@ pub fn build_s3_object_url(
         .map(|ep| ep.trim_end_matches('/'))
         .filter(|ep| !ep.is_empty());
 
-    match custom_endpoint {
-        Some(ep) if encoded_key.is_empty() => format!("{ep}/{trimmed_bucket}"),
-        Some(ep) => format!("{ep}/{trimmed_bucket}/{encoded_key}"),
-        None => format!("https://{trimmed_bucket}.s3.{trimmed_region}.amazonaws.com/{encoded_key}"),
-    }
+    Ok(match custom_endpoint {
+        Some(ep) if encoded_key.is_empty() => format!("{ep}/{valid_bucket}"),
+        Some(ep) => format!("{ep}/{valid_bucket}/{encoded_key}"),
+        None => format!("https://{valid_bucket}.s3.{trimmed_region}.amazonaws.com/{encoded_key}"),
+    })
 }
 
 fn collapse_header_ws(raw: &str) -> String {
@@ -283,6 +295,68 @@ mod tests {
         let with_sts = sign_sigv4_headers(&sts, scope, &req, &[])?;
         assert!(with_sts.authorization.contains("x-amz-security-token"));
         assert!(!format!("{with_sts:?}").contains("tok+abc"));
+        let padded = SigV4Credentials {
+            access_key_id: " AKIAUNITTEST ".to_owned(),
+            secret_access_key: SecretString::from("  unit-secret-key  "),
+            session_token: None,
+        };
+        assert_eq!(
+            sign_sigv4_headers(&padded, scope, &req, &[])?.authorization,
+            no_sts.authorization
+        );
+        for (ep, reg, bkt, key, exp) in [
+            (
+                None,
+                "us-east-1",
+                "worm-bucket",
+                "nightly/run-1.k8sbk",
+                "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/run-1.k8sbk",
+            ),
+            (
+                Some(""),
+                "eu-west-1",
+                "worm-bucket",
+                "/leading/slash.k8sbk",
+                "https://worm-bucket.s3.eu-west-1.amazonaws.com/leading/slash.k8sbk",
+            ),
+            (
+                Some("   "),
+                "ap-southeast-1",
+                "worm-bucket",
+                "///",
+                "https://worm-bucket.s3.ap-southeast-1.amazonaws.com/",
+            ),
+            (
+                None,
+                "us-east-1",
+                "worm-bucket",
+                "nightly/backup+(1).enc",
+                "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/backup%2B%281%29.enc",
+            ),
+            (
+                Some("https://minio.internal:9000"),
+                "us-east-1",
+                "worm-bucket",
+                "nightly/run-1.k8sbk",
+                "https://minio.internal:9000/worm-bucket/nightly/run-1.k8sbk",
+            ),
+            (
+                Some("  https://ceph.internal/rgw///  "),
+                "us-east-1",
+                "worm-bucket",
+                "///nested/run.k8sbk",
+                "https://ceph.internal/rgw/worm-bucket/nested/run.k8sbk",
+            ),
+            (
+                Some("https://minio.internal:9000/"),
+                "us-east-1",
+                "worm-bucket",
+                "///",
+                "https://minio.internal:9000/worm-bucket",
+            ),
+        ] {
+            assert_eq!(build_s3_object_url(ep, reg, bkt, key)?, exp);
+        }
         Ok(())
     }
 }

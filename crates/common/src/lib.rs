@@ -22,13 +22,15 @@ pub use s3::{
     EMPTY_SHA256, SigV4Credentials, SigV4Request, SigV4Scope, SigV4SignedHeaders, aws_pct_encode,
     build_s3_object_url, build_sigv4_presigned_query, canonicalize_sigv4_headers,
     canonicalize_sigv4_query_pairs, parse_s3_uri_parts, sha256_hex, sign_sigv4_headers,
-    sign_sigv4_presigned_get_url, validate_s3_key,
+    sign_sigv4_presigned_get_url, validate_s3_bucket, validate_s3_key,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use ssrf::is_ssrf_blocked_ip_allowing_loopback_for_test;
 pub use ssrf::{
     IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_ssrf_blocked_ip,
     validate_https_url_and_port, validate_https_url_with_allowed_private,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use ssrf::{
+    is_ssrf_blocked_ip_allowing_loopback_for_test, validate_url_allowing_http_loopback_for_test,
 };
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo,

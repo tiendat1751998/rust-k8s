@@ -181,7 +181,7 @@ pub fn build_sigv4_presigned_query(
         "GET\n{uri}\n{canonical_query}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
         ps.host
     );
-    let sig = ps.sign_canonical(creds.secret_access_key.expose_secret(), &canonical_request)?;
+    let sig = ps.sign_canonical(creds.normalized_secret_access_key(), &canonical_request)?;
     Ok(SecretString::from(format!(
         "{canonical_query}&X-Amz-Signature={sig}"
     )))
@@ -201,7 +201,11 @@ pub fn sign_sigv4_headers(
     for &(name, _) in extra_headers {
         if matches!(
             name.trim().to_ascii_lowercase().as_str(),
-            "host" | "x-amz-date" | "x-amz-content-sha256" | "authorization"
+            "host"
+                | "x-amz-date"
+                | "x-amz-content-sha256"
+                | "x-amz-security-token"
+                | "authorization"
         ) {
             return Err(format!("reserved SigV4 header '{name}'"));
         }
@@ -229,7 +233,7 @@ pub fn sign_sigv4_headers(
     let canonical_req = format!(
         "{meth}\n{uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{p_hash}"
     );
-    let sig = ps.sign_canonical(creds.secret_access_key.expose_secret(), &canonical_req)?;
+    let sig = ps.sign_canonical(creds.normalized_secret_access_key(), &canonical_req)?;
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={signed_headers}, Signature={sig}",
         creds.access_key_id.trim(),
@@ -256,7 +260,7 @@ pub fn sign_sigv4_presigned_get_url(
     now: DateTime<Utc>,
 ) -> Result<SecretString, String> {
     let clean_key = validate_s3_key(key, false).map_err(str::to_owned)?;
-    let raw_url = build_s3_object_url(endpoint, region, bucket, &clean_key);
+    let raw_url = build_s3_object_url(endpoint, region, bucket, &clean_key)?;
     let mut url = Url::parse(&raw_url).map_err(|e| format!("invalid S3 URL: {e}"))?;
     let host = url.host_str().ok_or("S3 URL missing host")?;
     let host_hdr = match url.port() {

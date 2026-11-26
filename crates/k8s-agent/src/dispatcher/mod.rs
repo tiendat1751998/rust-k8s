@@ -18,12 +18,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use backoff::{
-    SessionEndReason, TunnelConnectError, next_backoff_duration, next_backoff_duration_with_max,
+    SessionEndReason, TunnelConnectError, fast_reconnect_delay, next_backoff_duration,
+    next_backoff_duration_with_max,
 };
 use backup_exec::{RunBackupInput, RunRestoreInput, execute_backup_cmd, execute_restore_cmd};
 pub use stream_registry::StreamRegistry;
 
 use crate::backup::BackupRuntimeConfig;
+use crate::backup::aws_creds::AwsCredentialProvider;
 use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
@@ -99,6 +101,7 @@ pub struct AgentDispatcher {
     telemetry: Arc<AgentTelemetryState>,
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
+    allowed_systemd_units: Vec<String>,
     stream_hub: LogStreamHub,
     backup_cfg: BackupRuntimeConfig,
     backup_sem: Arc<Semaphore>,
@@ -148,6 +151,17 @@ impl AgentDispatcher {
         log_sources: Vec<LogSourceSpec>,
         docker: DockerOps,
     ) -> Self {
+        let aws_creds = if config.aws_creds.has_any_source() {
+            match AwsCredentialProvider::new(config.aws_creds.clone()) {
+                Ok(provider) => Some(Arc::new(provider)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to initialize AWS credential provider");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
@@ -163,11 +177,15 @@ impl AgentDispatcher {
             telemetry,
             slab,
             log_sources,
+            allowed_systemd_units: config.allowed_systemd_units.clone(),
             backup_cfg: BackupRuntimeConfig {
                 workspace_id: config.workspace_id,
                 secrets_env_path: config.secrets_env_path.clone(),
                 s3_writer: config.s3_writer.clone(),
+                aws_creds,
                 secret_overrides: Default::default(),
+                allowed_volume_roots: config.allowed_volume_roots.clone(),
+                allowed_local_nfs_roots: config.allowed_local_nfs_roots.clone(),
             },
             backup_sem: Arc::new(Semaphore::new(1)),
         }
@@ -272,8 +290,14 @@ impl CommandHandler for AgentDispatcher {
                 )
                 .await
             }
-            AgentCommand::ReadJournal { unit, lines } => host_ops::read_journal(&unit, lines).await,
-            AgentCommand::SystemdOp { unit, action } => host_ops::systemd_op(&unit, action).await,
+            AgentCommand::ReadJournal { unit, lines } => {
+                host_ops::read_journal_with_allowlist(&unit, lines, &self.allowed_systemd_units)
+                    .await
+            }
+            AgentCommand::SystemdOp { unit, action } => {
+                host_ops::systemd_op_with_allowlist(&unit, action, &self.allowed_systemd_units)
+                    .await
+            }
             AgentCommand::ListHostDisks {} => {
                 host_ops::list_host_disks(self.proc_root.clone()).await
             }
@@ -425,7 +449,7 @@ impl CommandHandler for AgentDispatcher {
                 dry_run,
                 x25519_private_key,
                 presigned_get_url,
-                expected_sha256_manifest: _,
+                expected_sha256_manifest,
             } => {
                 execute_restore_cmd(
                     &self.backup_cfg,
@@ -441,6 +465,7 @@ impl CommandHandler for AgentDispatcher {
                         dry_run,
                         x25519_private_key,
                         presigned_get_url,
+                        expected_sha256_manifest,
                     },
                 )
                 .await

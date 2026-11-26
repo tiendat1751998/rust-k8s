@@ -7,6 +7,14 @@ license.workspace = true
 [features]
 test-support = ["common/test-support"]
 
+[[test]]
+name = "aws_creds_and_sigv4"
+required-features = ["test-support"]
+
+[[test]]
+name = "aws_creds_hardening"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 
@@ -35,6 +43,7 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["c
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
@@ -49,5 +58,9 @@ notify = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rustls = { workspace = true }
+rustls-pki-types = "1"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+webpki-roots = "0.26"
+x509-parser = { workspace = true }
 zstd = { workspace = true }

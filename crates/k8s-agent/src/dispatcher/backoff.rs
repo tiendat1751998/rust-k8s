@@ -9,6 +9,7 @@ const MAX_BACKOFF_SECS: u64 = 30;
 pub enum SessionEndReason {
     Shutdown,
     RemoteClosed,
+    ServerDraining,
     HeartbeatTimeout,
 }
 
@@ -44,6 +45,13 @@ pub fn next_backoff_duration_with_max(
     let clamped = jitter_unit.clamp(0.0, 1.0);
     let jittered_ms = (base_ms * (0.5 + 0.5 * clamped)).round() as u64;
     Duration::from_millis(jittered_ms.clamp(500, max_ms))
+}
+
+/// Computes uniform `200ms..=2000ms` fast-reconnect jitter after `Close(1001 GoingAway)`.
+pub fn fast_reconnect_delay(jitter_unit: f64) -> Duration {
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let ms = (200.0 + 1800.0 * clamped).round() as u64;
+    Duration::from_millis(ms.clamp(200, 2000))
 }
 
 #[cfg(test)]

@@ -5,14 +5,16 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use k8s_agent::config::AgentConfig;
 use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
+use k8s_agent::mtls;
 use k8s_agent::telemetry_proc::spawn_proc_collector;
-use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client};
+use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client_with_mtls};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -66,17 +68,36 @@ async fn main() -> anyhow::Result<()> {
     let log_handle = dispatcher
         .start_log_pipeline(shutdown.child_token())
         .context("starting k8s-agent log watcher pipeline")?;
+    let initial_mtls = mtls::bootstrap_mtls_identity(&config)
+        .await
+        .context("bootstrapping k8s-agent mTLS identity")?;
+    let (mtls_state, renewal_handle) = if initial_mtls.is_some() {
+        let state = Arc::new(RwLock::new(initial_mtls));
+        let handle =
+            mtls::spawn_renewal_task(config.clone(), Arc::clone(&state), shutdown.child_token());
+        (Some(state), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let tunnel_cfg = config.tunnel_config;
-    let tunnel_handle = tokio::spawn(run_tunnel_client(
+    let tunnel_handle = tokio::spawn(run_tunnel_client_with_mtls(
         config,
         telemetry,
         dispatcher,
         tunnel_cfg,
+        mtls_state,
         shutdown.child_token(),
     ));
 
     wait_for_shutdown(shutdown.clone()).await;
     shutdown.cancel();
+
+    if let Some(handle) = renewal_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "mTLS renewal task join failed");
+    }
 
     if let Some(handle) = log_handle
         && let Err(err) = handle.await

@@ -119,6 +119,16 @@ pub async fn restore_run(
         .artifact_uri
         .clone()
         .ok_or_else(|| AppError::new(ErrorCode::Conflict, "backup run has no artifact_uri"))?;
+    let expected_sha256_manifest = source_run
+        .sha256_manifest
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::Conflict,
+                "backup run has no sha256_manifest; cannot safely restore",
+            )
+        })?;
 
     let policy_row = sqlx::query(
         "SELECT id, node_id, driver, target_path_or_db, secret_ref, dest_kind, dest_uri \
@@ -212,7 +222,7 @@ pub async fn restore_run(
         dry_run: req.dry_run,
         x25519_private_key: wire_private_key,
         presigned_get_url,
-        expected_sha256_manifest: None,
+        expected_sha256_manifest: Some(expected_sha256_manifest),
     };
 
     let state_bg = state.clone();

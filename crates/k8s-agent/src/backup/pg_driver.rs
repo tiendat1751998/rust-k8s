@@ -1,20 +1,24 @@
 //! Shell-free `pg_dump` and `pg_restore` subprocess streaming drivers with child-env credential isolation.
 
 use core::fmt;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use common::{BackupManifestInfo, InStreamRedactor};
 use reqwest::Url;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::crypto_stream::decrypt_stream;
+use super::path_jail::verify_manifest_constant_time;
 use super::{
-    BackupExecError, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    BlockingChannelWriter, RestoreExecRequest, execute_backup_sink_pipeline, resolve_agent_secret,
+    BackupExecError, BackupRequest, BackupRuntimeConfig, BlockingChannelReader, RestoreExecRequest,
+    execute_backup_sink_pipeline, resolve_agent_secret,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -198,67 +202,81 @@ pub(crate) async fn execute_postgres_backup(
     execute_backup_sink_pipeline(cfg, req, pub_key, rx, producer_check).await
 }
 
+struct StagedPgFileGuard(PathBuf);
+
+impl Drop for StagedPgFileGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.0)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %self.0.display(), error = %err, "cleanup staged postgres dump failed");
+        }
+    }
+}
+
 pub(crate) async fn execute_postgres_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
     priv_key: Zeroizing<[u8; 32]>,
+    expected_manifest: [u8; 32],
 ) -> Result<String, BackupExecError> {
+    let staging_dir = std::env::temp_dir().join("agent_restore_staging");
+    let staged_path = staging_dir.join(format!(
+        ".k8s-pg-restore-{}-{}.dump",
+        req.run_id,
+        Uuid::new_v4()
+    ));
+    let _staged_guard = StagedPgFileGuard(staged_path.clone());
+
+    let ws_id = cfg.workspace_id;
+    let source_run_id = req.source_run_id;
+    let stage_write_path = staged_path.clone();
+    let dec_res = tokio::task::spawn_blocking(move || {
+        prepare_private_pg_staging_dir(&staging_dir)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&stage_write_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        decrypt_stream(
+            BlockingChannelReader::new(rx_in),
+            &mut writer,
+            ws_id,
+            source_run_id,
+            &priv_key,
+        )
+        .map_err(BackupExecError::from)
+    })
+    .await
+    .map_err(|e| BackupExecError::Process(format!("decrypt task failed: {e}")))??;
+
+    // Enforce verified EOF (`is_final`) + manifest digest BEFORE touching or spawning pg_restore.
+    verify_manifest_constant_time(&dec_res.sha256_manifest, &expected_manifest)?;
+
     let dsn = resolve_agent_secret(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
         Some(&cfg.secret_overrides),
     )?;
     let spec = build_pg_restore_spec(&req.target_path_or_db, &dsn, req.dry_run)?;
+    let staged_file = File::open(&staged_path)?;
+
     let mut cmd = Command::new(spec.program);
     cmd.args(&spec.args)
         .envs(spec.env)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(staged_file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| BackupExecError::Process(format!("spawning {}: {e}", spec.program)))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| BackupExecError::Process("pg_restore stdin missing".to_owned()))?;
-
-    let (tx_plain, mut rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let ws_id = cfg.workspace_id;
-    let source_run_id = req.source_run_id;
-    let dec_task = tokio::task::spawn_blocking(move || {
-        decrypt_stream(
-            BlockingChannelReader::new(rx_in),
-            BlockingChannelWriter(tx_plain),
-            ws_id,
-            source_run_id,
-            &priv_key,
-        )
-    });
-    let write_task = tokio::spawn(async move {
-        while let Some(chunk) = rx_plain.recv().await {
-            stdin.write_all(&chunk).await?;
-        }
-        stdin.shutdown().await
-    });
-
-    let output = child
-        .wait_with_output()
+    let output = cmd
+        .output()
         .await
-        .map_err(|e| BackupExecError::Process(format!("waiting on pg_restore: {e}")))?;
-    let write_res = write_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("pg_restore writer join failed: {e}")))?;
-    if let Err(err) = write_res
-        && output.status.success()
-    {
-        return Err(BackupExecError::Io(err));
-    }
-    dec_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("decrypt task failed: {e}")))??;
+        .map_err(|e| BackupExecError::Process(format!("running {}: {e}", spec.program)))?;
 
     if !output.status.success() {
         let stderr = InStreamRedactor::redact_str(&String::from_utf8_lossy(&output.stderr));
@@ -272,4 +290,54 @@ pub(crate) async fn execute_postgres_restore(
         "postgres pg_restore completed (dry_run={})",
         req.dry_run
     ))
+}
+
+fn prepare_private_pg_staging_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => verify_private_staging_dir(dir, &meta),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            match builder.create(dir) {
+                Ok(()) => Ok(()),
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(dir)?;
+                    verify_private_staging_dir(dir, &meta)
+                }
+                Err(create_err) => Err(create_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_private_staging_dir(dir: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "agent_restore_staging must be a regular directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let checked = fs::symlink_metadata(dir)?;
+        if (checked.permissions().mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "agent_restore_staging permissions must be owner-only (0700)",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }

@@ -12,6 +12,7 @@ pub mod logs_coalesce;
 pub mod logs_query;
 pub mod logs_ring;
 pub mod logs_watcher;
+pub mod mtls;
 pub mod pty_session;
 pub mod telemetry_proc;
 pub mod tunnel_client;

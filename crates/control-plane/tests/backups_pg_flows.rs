@@ -239,7 +239,10 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
                 workspace_id: ws,
                 secrets_env_path: None,
                 s3_writer: None,
+                aws_creds: None,
                 secret_overrides: Default::default(),
+                allowed_volume_roots: vec![std::env::temp_dir()],
+                allowed_local_nfs_roots: vec![std::env::temp_dir()],
             };
             let run_old = BackupRunId::new_v4();
             let run_new = BackupRunId::new_v4();

@@ -34,6 +34,7 @@ pub(super) struct RunRestoreInput {
     pub dry_run: bool,
     pub x25519_private_key: SecretString,
     pub presigned_get_url: Option<SecretString>,
+    pub expected_sha256_manifest: Option<String>,
 }
 
 pub(super) async fn execute_backup_cmd(
@@ -88,6 +89,7 @@ pub(super) async fn execute_restore_cmd(
         dry_run: input.dry_run,
         x25519_private_key: input.x25519_private_key,
         presigned_get_url: input.presigned_get_url,
+        expected_sha256_manifest: input.expected_sha256_manifest,
     };
     match execute_run_restore(cfg, req).await {
         Ok(message) => AgentResponse::CommandOk {

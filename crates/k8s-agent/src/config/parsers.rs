@@ -193,11 +193,6 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(super) fn parse_auth_token(raw: Option<String>) -> anyhow::Result<SecretString> {
-    let val = raw.context("AGENT_AUTH_TOKEN is required")?;
-    trim_to_secret(val).context("AGENT_AUTH_TOKEN must not be empty")
-}
-
 pub(super) fn parse_loopback_bind(raw: Option<String>) -> anyhow::Result<SocketAddr> {
     let addr = match raw {
         Some(val) if !val.trim().is_empty() => val

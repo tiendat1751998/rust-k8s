@@ -223,6 +223,7 @@ pub fn spawn_current_thread_agent(
             .build()
             .unwrap();
         rt.block_on(async move {
+            let tmp_root = std::env::temp_dir().to_string_lossy().into_owned();
             let mut cfg = AgentConfig::from_vars([
                 ("CONTROL_PLANE_URL", ws_url.as_str()),
                 ("AGENT_AUTH_TOKEN", token.as_str()),
@@ -231,6 +232,8 @@ pub fn spawn_current_thread_agent(
                 ("AWS_SECRET_ACCESS_KEY", "write-only-secret-key"),
                 ("AWS_REGION", "us-east-1"),
                 ("AWS_ENDPOINT_URL", s3_endpoint.as_str()),
+                ("AGENT_ALLOWED_VOLUME_ROOTS", tmp_root.as_str()),
+                ("AGENT_ALLOWED_LOCAL_NFS_ROOTS", tmp_root.as_str()),
             ])
             .unwrap();
             if let Some(ref mut w) = cfg.s3_writer {

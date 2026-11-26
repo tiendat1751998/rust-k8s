@@ -190,7 +190,7 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
                 dry_run: false,
                 x25519_private_key: SecretString::from(priv_hex.to_string()),
                 presigned_get_url: Some(presigned),
-                expected_sha256_manifest: None,
+                expected_sha256_manifest: Some(manifest.sha256_manifest.clone()),
             },
             Duration::from_secs(30),
         )

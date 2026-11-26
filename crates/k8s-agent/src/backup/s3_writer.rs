@@ -1,21 +1,21 @@
 //! Write-Only AWS SigV4 S3 async multipart uploader (`PutObject`/`Multipart`) and safe `local_nfs` writer.
 
 use core::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use common::{BackupRunId, PolicyId};
-use reqwest::header::CONTENT_TYPE;
+use common::SigV4Credentials;
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, Method, Url};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use super::aws_creds::AwsCredentialProvider;
+pub use super::path_jail::LocalNfsFileWriter;
 pub use super::sigv4::{
-    ParsedS3Uri, S3WriterError, build_s3_object_url, sign_aws_sigv4,
+    ParsedS3Uri, S3WriterError, build_s3_object_url, sign_aws_sigv4_with_creds,
     validate_local_nfs_artifact_path, validate_local_nfs_dir,
 };
 
@@ -49,11 +49,24 @@ impl fmt::Debug for S3WriterConfig {
     }
 }
 
+#[derive(Clone)]
+enum S3AuthSource {
+    Static(S3WriterConfig),
+    Dynamic {
+        endpoint_url: Option<String>,
+        region: String,
+        part_size_bytes: usize,
+        provider: Arc<AwsCredentialProvider>,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_insecure_http_for_tests: bool,
+    },
+}
+
 /// Strictly Write-Only S3 SigV4 client (zero `GetObject`/`DeleteObject` methods).
 #[derive(Clone)]
 pub struct S3WriteOnlyClient {
     http: Client,
-    cfg: S3WriterConfig,
+    auth: S3AuthSource,
 }
 
 impl S3WriteOnlyClient {
@@ -65,28 +78,130 @@ impl S3WriteOnlyClient {
             .read_timeout(S3_READ_TIMEOUT)
             .build()
             .map_err(|e| S3WriterError::Client(e.to_string()))?;
-        Ok(Self { http, cfg })
+        Ok(Self {
+            http,
+            auth: S3AuthSource::Static(cfg),
+        })
+    }
+
+    /// Creates a Write-Only S3 client backed by the async AWS credential provider (`IRSA`/`PodIdentity`/`ECS`/`IMDSv2`).
+    pub fn with_provider(
+        endpoint_url: Option<String>,
+        region: String,
+        part_size_bytes: usize,
+        provider: Arc<AwsCredentialProvider>,
+    ) -> Result<Self, S3WriterError> {
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(S3_CONNECT_TIMEOUT)
+            .read_timeout(S3_READ_TIMEOUT)
+            .build()
+            .map_err(|e| S3WriterError::Client(e.to_string()))?;
+        Ok(Self {
+            http,
+            auth: S3AuthSource::Dynamic {
+                endpoint_url,
+                region,
+                part_size_bytes,
+                provider,
+                #[cfg(any(test, feature = "test-support"))]
+                allow_insecure_http_for_tests: false,
+            },
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_insecure_http_for_tests(mut self, allow: bool) -> Self {
+        match &mut self.auth {
+            #[cfg(feature = "test-support")]
+            S3AuthSource::Static(cfg) => cfg.allow_insecure_http_for_tests = allow,
+            #[cfg(not(feature = "test-support"))]
+            S3AuthSource::Static(_) => {}
+            S3AuthSource::Dynamic {
+                allow_insecure_http_for_tests,
+                ..
+            } => *allow_insecure_http_for_tests = allow,
+        }
+        self
     }
 
     pub const fn part_size_bytes(&self) -> usize {
-        if self.cfg.part_size_bytes < MIN_S3_PART_SIZE_BYTES {
+        let raw = match &self.auth {
+            S3AuthSource::Static(cfg) => cfg.part_size_bytes,
+            S3AuthSource::Dynamic {
+                part_size_bytes, ..
+            } => *part_size_bytes,
+        };
+        if raw < MIN_S3_PART_SIZE_BYTES {
             DEFAULT_S3_PART_SIZE_BYTES
         } else {
-            self.cfg.part_size_bytes
+            raw
+        }
+    }
+
+    fn region(&self) -> &str {
+        match &self.auth {
+            S3AuthSource::Static(cfg) => &cfg.region,
+            S3AuthSource::Dynamic { region, .. } => region,
         }
     }
 
     fn object_url(&self, bucket: &str, key: &str) -> Result<Url, S3WriterError> {
-        #[cfg(feature = "test-support")]
-        let allow_http = self.cfg.allow_insecure_http_for_tests;
-        #[cfg(not(feature = "test-support"))]
-        let allow_http = false;
-        build_s3_object_url(
-            self.cfg.endpoint_url.as_deref(),
-            &self.cfg.region,
-            bucket,
-            key,
-            allow_http,
+        let (endpoint_url, region, allow_http) = match &self.auth {
+            S3AuthSource::Static(cfg) => {
+                #[cfg(feature = "test-support")]
+                let allow = cfg.allow_insecure_http_for_tests;
+                #[cfg(not(feature = "test-support"))]
+                let allow = false;
+                (cfg.endpoint_url.as_deref(), cfg.region.as_str(), allow)
+            }
+            S3AuthSource::Dynamic {
+                endpoint_url,
+                region,
+                ..
+            } => {
+                #[cfg(any(test, feature = "test-support"))]
+                let allow = match &self.auth {
+                    S3AuthSource::Dynamic {
+                        allow_insecure_http_for_tests,
+                        ..
+                    } => *allow_insecure_http_for_tests,
+                    S3AuthSource::Static(_) => false,
+                };
+                #[cfg(not(any(test, feature = "test-support")))]
+                let allow = false;
+                (endpoint_url.as_deref(), region.as_str(), allow)
+            }
+        };
+        build_s3_object_url(endpoint_url, region, bucket, key, allow_http)
+    }
+
+    async fn sign_request(
+        &self,
+        method: &Method,
+        url: &Url,
+        payload: &[u8],
+        extra_headers: &[(&str, &str)],
+    ) -> Result<HeaderMap, S3WriterError> {
+        let creds = match &self.auth {
+            S3AuthSource::Static(cfg) => SigV4Credentials {
+                access_key_id: cfg.access_key_id.expose_secret().to_owned(),
+                secret_access_key: SecretString::from(cfg.secret_access_key.expose_secret()),
+                session_token: None,
+            },
+            S3AuthSource::Dynamic { provider, .. } => provider.resolve_credentials().await?,
+        };
+        sign_aws_sigv4_with_creds(
+            method,
+            url,
+            self.region(),
+            "s3",
+            &creds,
+            payload,
+            extra_headers,
+            Utc::now(),
         )
     }
 
@@ -97,17 +212,7 @@ impl S3WriteOnlyClient {
         body: Vec<u8>,
     ) -> Result<(), S3WriterError> {
         let url = self.object_url(bucket, key)?;
-        let headers = sign_aws_sigv4(
-            &Method::PUT,
-            &url,
-            &self.cfg.region,
-            "s3",
-            self.cfg.access_key_id.expose_secret(),
-            self.cfg.secret_access_key.expose_secret(),
-            &body,
-            &[],
-            Utc::now(),
-        )?;
+        let headers = self.sign_request(&Method::PUT, &url, &body, &[]).await?;
         let resp = self
             .http
             .put(url)
@@ -127,17 +232,7 @@ impl S3WriteOnlyClient {
     ) -> Result<String, S3WriterError> {
         let mut url = self.object_url(bucket, key)?;
         url.set_query(Some("uploads="));
-        let headers = sign_aws_sigv4(
-            &Method::POST,
-            &url,
-            &self.cfg.region,
-            "s3",
-            self.cfg.access_key_id.expose_secret(),
-            self.cfg.secret_access_key.expose_secret(),
-            b"",
-            &[],
-            Utc::now(),
-        )?;
+        let headers = self.sign_request(&Method::POST, &url, b"", &[]).await?;
         let resp = self
             .http
             .post(url)
@@ -163,17 +258,7 @@ impl S3WriteOnlyClient {
         url.query_pairs_mut()
             .append_pair("partNumber", &part_number.to_string())
             .append_pair("uploadId", upload_id);
-        let headers = sign_aws_sigv4(
-            &Method::PUT,
-            &url,
-            &self.cfg.region,
-            "s3",
-            self.cfg.access_key_id.expose_secret(),
-            self.cfg.secret_access_key.expose_secret(),
-            &body,
-            &[],
-            Utc::now(),
-        )?;
+        let headers = self.sign_request(&Method::PUT, &url, &body, &[]).await?;
         let resp = self
             .http
             .put(url)
@@ -209,17 +294,14 @@ impl S3WriteOnlyClient {
         }
         xml.push_str("</CompleteMultipartUpload>");
         let body = xml.into_bytes();
-        let headers = sign_aws_sigv4(
-            &Method::POST,
-            &url,
-            &self.cfg.region,
-            "s3",
-            self.cfg.access_key_id.expose_secret(),
-            self.cfg.secret_access_key.expose_secret(),
-            &body,
-            &[(CONTENT_TYPE.as_str(), "application/xml")],
-            Utc::now(),
-        )?;
+        let headers = self
+            .sign_request(
+                &Method::POST,
+                &url,
+                &body,
+                &[(CONTENT_TYPE.as_str(), "application/xml")],
+            )
+            .await?;
         let resp = self
             .http
             .post(url)
@@ -240,17 +322,7 @@ impl S3WriteOnlyClient {
     ) -> Result<(), S3WriterError> {
         let mut url = self.object_url(bucket, key)?;
         url.query_pairs_mut().append_pair("uploadId", upload_id);
-        let headers = sign_aws_sigv4(
-            &Method::DELETE,
-            &url,
-            &self.cfg.region,
-            "s3",
-            self.cfg.access_key_id.expose_secret(),
-            self.cfg.secret_access_key.expose_secret(),
-            b"",
-            &[],
-            Utc::now(),
-        )?;
+        let headers = self.sign_request(&Method::DELETE, &url, b"", &[]).await?;
         let resp = self
             .http
             .delete(url)
@@ -420,74 +492,5 @@ async fn abort_if_started(
         && let Err(err) = client.abort_multipart_upload(bucket, key, uid).await
     {
         tracing::warn!(upload_id = uid, error = %err, "S3 AbortMultipartUpload failed");
-    }
-}
-
-/// Safe atomic `local_nfs` writer staging via `.tmp` file then renaming on completion.
-pub struct LocalNfsFileWriter {
-    tmp_path: PathBuf,
-    final_path: PathBuf,
-    inner: Option<BufWriter<File>>,
-}
-
-impl LocalNfsFileWriter {
-    pub fn create(dest_dir: &Path, policy_id: PolicyId, run_id: BackupRunId) -> io::Result<Self> {
-        fs::create_dir_all(dest_dir)?;
-        let final_path = dest_dir.join(format!("{policy_id}_{run_id}.k8sbk"));
-        let tmp_path = dest_dir.join(format!(".{policy_id}_{run_id}.k8sbk.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&tmp_path)?;
-        Ok(Self {
-            tmp_path,
-            final_path,
-            inner: Some(BufWriter::with_capacity(64 * 1024, file)),
-        })
-    }
-
-    pub fn finish(mut self) -> io::Result<PathBuf> {
-        if let Some(mut bw) = self.inner.take() {
-            bw.flush()?;
-            let file = bw.into_inner().map_err(|e| e.into_error())?;
-            file.sync_all()?;
-        }
-        fs::rename(&self.tmp_path, &self.final_path)?;
-        Ok(self.final_path.clone())
-    }
-}
-
-impl Drop for LocalNfsFileWriter {
-    fn drop(&mut self) {
-        if self.inner.is_some() {
-            self.inner.take();
-            if let Err(err) = fs::remove_file(&self.tmp_path) {
-                tracing::debug!(
-                    path = %self.tmp_path.display(),
-                    error = %err,
-                    "cleanup temp backup file failed"
-                );
-            }
-        }
-    }
-}
-
-impl Write for LocalNfsFileWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(ref mut bw) = self.inner else {
-            return Err(io::Error::other("writer already finalized"));
-        };
-        bw.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let Some(ref mut bw) = self.inner else {
-            return Ok(());
-        };
-        bw.flush()
     }
 }

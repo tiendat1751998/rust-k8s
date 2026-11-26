@@ -227,14 +227,37 @@ pub fn scrub_docker_env(vars: &[String]) -> Vec<String> {
     vars.iter()
         .take(200)
         .map(|entry| match entry.split_once('=') {
-            Some((k, v)) if is_sensitive_env_key(k) => {
-                let _ = v;
+            Some((k, v)) if is_sensitive_env_key(k) || has_sensitive_value_prefix(v) => {
                 format!("{k}=[REDACTED]")
             }
             Some((k, v)) => format!("{k}={}", InStreamRedactor::redact_str(v)),
+            None if has_sensitive_value_prefix(entry) => "[REDACTED]".to_owned(),
             None => InStreamRedactor::redact_str(entry),
         })
         .collect()
+}
+
+fn has_sensitive_value_prefix(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "postgres://",
+        "postgresql://",
+        "redis://",
+        "rediss://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "amqp://",
+        "amqps://",
+        "bearer ",
+        "basic ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || ["ghp_", "github_pat_", "AKIA", "ASIA"]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
@@ -244,11 +267,26 @@ fn is_sensitive_env_key(key: &str) -> bool {
         "TOKEN",
         "PASSWORD",
         "PASSWD",
+        "_PASS",
         "PRIVATE_KEY",
         "API_KEY",
+        "APIKEY",
         "ACCESS_KEY",
         "AUTH_KEY",
+        "AUTHORIZATION",
+        "BASIC_AUTH",
+        "BEARER",
         "CREDENTIAL",
+        "DATABASE_URL",
+        "DATABASE_URI",
+        "REDIS_URL",
+        "REDIS_URI",
+        "POSTGRES_URL",
+        "MONGO_URL",
+        "AMQP_URL",
+        "PGPASS",
+        "COOKIE",
+        "SALT",
         "DSN",
         "JWT",
     ]

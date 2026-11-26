@@ -79,3 +79,7 @@ tar = "0.4"
 notify = "8.0"
 rust-embed = { version = "8.14", features = ["mime-guess", "debug-embed"] }
 rand = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+x509-parser = "0.18"
+time = { version = "0.3", default-features = false }

@@ -6,7 +6,24 @@ use super::{
     ContState, PEM_BEGIN_PREFIX, PEM_KEY_SUFFIX, REDACTED, REDACTOR_TAIL_CAPACITY, is_uri_stop,
 };
 
-const KV_KEYS: [&[u8]; 4] = [b"password", b"secret", b"token", b"api_key"];
+const KV_KEYS: [&[u8]; 15] = [
+    b"password",
+    b"secret",
+    b"token",
+    b"api_key",
+    b"database_url",
+    b"redis_url",
+    b"database_uri",
+    b"redis_uri",
+    b"postgres_url",
+    b"mongo_url",
+    b"amqp_url",
+    b"pgpass",
+    b"apikey",
+    b"basic_auth",
+    b"authorization",
+];
+const MAX_KV_KEY_LEN: usize = 13;
 
 pub(super) enum Match {
     None,
@@ -71,7 +88,7 @@ fn scan_unquoted_secret(buf: &[u8], hold: usize, val_start: usize) -> Match {
 pub(super) fn find_next_trigger(buf: &[u8], from: usize, end: usize) -> Option<usize> {
     let s = &buf[from..end];
     let mut best = memchr3(b'=', b':', b'-', s);
-    for h in [memchr2(b'B', b'b', s), memchr2(b'e', b'A', s)]
+    for h in [memchr2(b'B', b'b', s), memchr3(b'e', b'A', b'g', s)]
         .into_iter()
         .flatten()
     {
@@ -86,7 +103,8 @@ pub(super) fn match_trigger_at(buf: &[u8], idx: usize) -> Match {
         b':' => match_uri_password(buf, idx),
         b'B' | b'b' => match_bearer(buf, idx),
         b'e' => match_jwt(buf, idx),
-        b'A' => match_aws_akia(buf, idx),
+        b'A' => match_aws_key(buf, idx),
+        b'g' => match_github_token(buf, idx),
         b'=' => match_kv_secret(buf, idx),
         _ => Match::None,
     }
@@ -143,20 +161,19 @@ fn match_uri_password(buf: &[u8], idx: usize) -> Match {
     while scan < buf.len() {
         match buf[scan] {
             b'@' => {
-                return match colon_pos {
-                    Some(c) if scan.saturating_sub(c) > 1 => {
-                        if &buf[c + 1..scan] == REDACTED {
-                            Match::None
-                        } else {
-                            Match::Sub {
-                                hold: start,
-                                start: c + 1,
-                                end: scan,
-                                open: false,
-                                cont: None,
-                            }
-                        }
-                    }
+                let redacted_start = match colon_pos {
+                    Some(c) if scan.saturating_sub(c) > 1 => Some(c + 1),
+                    None if scan > body_start => Some(body_start),
+                    _ => None,
+                };
+                return match redacted_start {
+                    Some(s) if &buf[s..scan] != REDACTED => Match::Sub {
+                        hold: start,
+                        start: s,
+                        end: scan,
+                        open: false,
+                        cont: None,
+                    },
                     _ => Match::None,
                 };
             }
@@ -251,20 +268,24 @@ fn match_jwt(buf: &[u8], idx: usize) -> Match {
     }
 }
 
-fn match_aws_akia(buf: &[u8], idx: usize) -> Match {
+fn match_aws_key(buf: &[u8], idx: usize) -> Match {
     if idx > 0 && buf[idx - 1].is_ascii_alphanumeric() {
         return Match::None;
     }
     let rem = &buf[idx..];
-    if let Err(m) = check_prefix(rem, b"AKIA", idx) {
-        return m;
+    if rem.len() < 4 {
+        return hold_if(b"AKIA".starts_with(rem) || b"ASIA".starts_with(rem), idx);
     }
-    let is_akia = |b: &u8| matches!(b, b'0'..=b'9' | b'A'..=b'Z');
+    if !rem.starts_with(b"AKIA") && !rem.starts_with(b"ASIA") {
+        return Match::None;
+    }
+    let is_key_char = |b: &u8| matches!(b, b'0'..=b'9' | b'A'..=b'Z');
     if rem.len() < 20 {
-        return hold_if(rem[4..].iter().all(is_akia), idx);
+        return hold_if(rem[4..].iter().all(is_key_char), idx);
     }
     let end = idx + 20;
-    if rem[4..20].iter().all(is_akia) && (end == buf.len() || !buf[end].is_ascii_alphanumeric()) {
+    if rem[4..20].iter().all(is_key_char) && (end == buf.len() || !buf[end].is_ascii_alphanumeric())
+    {
         Match::Sub {
             hold: idx,
             start: idx,
@@ -275,6 +296,29 @@ fn match_aws_akia(buf: &[u8], idx: usize) -> Match {
     } else {
         Match::None
     }
+}
+
+fn match_github_token(buf: &[u8], idx: usize) -> Match {
+    if idx > 0 && buf[idx - 1].is_ascii_alphanumeric() {
+        return Match::None;
+    }
+    let rem = &buf[idx..];
+    let prefix_len = if rem.starts_with(b"ghp_") {
+        4
+    } else if rem.starts_with(b"github_pat_") {
+        11
+    } else {
+        let hold = (rem.len() < 4 && b"ghp_".starts_with(rem))
+            || (rem.len() < 11 && b"github_pat_".starts_with(rem));
+        return hold_if(hold, idx);
+    };
+    if rem.len() == prefix_len {
+        return Match::Hold(idx);
+    }
+    if is_token_delim(buf[idx + prefix_len]) {
+        return Match::None;
+    }
+    scan_unquoted_secret(buf, idx, idx)
 }
 
 fn match_kv_secret(buf: &[u8], eq_idx: usize) -> Match {
@@ -318,8 +362,8 @@ pub(super) fn holdback_tail(buf: &[u8], pos: usize, floor: usize, utf8_end: usiz
     let tail = &buf[start..utf8_end];
     let mut hold = utf8_end;
 
-    // 1. KV keys (`password`, `secret`, `token`, `api_key`) & `bearer` after any non-alnum boundary.
-    for p in tail.len().saturating_sub(8)..tail.len() {
+    // 1. KV keys & `bearer` after any non-alnum boundary.
+    for p in tail.len().saturating_sub(MAX_KV_KEY_LEN)..tail.len() {
         let prev_ok = p == 0 || !tail[p - 1].is_ascii_alphanumeric();
         if prev_ok {
             let cand = &tail[p..];
@@ -332,7 +376,7 @@ pub(super) fn holdback_tail(buf: &[u8], pos: usize, floor: usize, utf8_end: usiz
             }
         }
     }
-    // 2. Partial JWT (`eyJ`), AWS (`AKIA`), or PEM begin prefix (`-----BEGIN `).
+    // 2. Partial JWT (`eyJ`), AWS (`AKIA`/`ASIA`), GitHub (`ghp_`/`github_pat_`), or PEM begin.
     for p in tail.len().saturating_sub(PEM_BEGIN_PREFIX.len() - 1)..tail.len() {
         let cand = &tail[p..];
         let prev_byte = if p > 0 {
@@ -342,11 +386,14 @@ pub(super) fn holdback_tail(buf: &[u8], pos: usize, floor: usize, utf8_end: usiz
         };
         let jwt_ok =
             cand.len() < 3 && b"eyJ".starts_with(cand) && prev_byte.is_none_or(|b| !is_jwt_char(b));
-        let akia_ok = cand.len() < 4
-            && b"AKIA".starts_with(cand)
+        let aws_ok = cand.len() < 4
+            && (b"AKIA".starts_with(cand) || b"ASIA".starts_with(cand))
+            && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric());
+        let gh_ok = ((cand.len() < 4 && b"ghp_".starts_with(cand))
+            || (cand.len() < 11 && b"github_pat_".starts_with(cand)))
             && prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric());
         let pem_ok = cand.len() < PEM_BEGIN_PREFIX.len() && PEM_BEGIN_PREFIX.starts_with(cand);
-        if jwt_ok || akia_ok || pem_ok {
+        if jwt_ok || aws_ok || gh_ok || pem_ok {
             hold = hold.min(start + p);
         }
     }

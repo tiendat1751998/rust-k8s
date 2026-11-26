@@ -108,11 +108,43 @@ impl AwsEnvConfig {
     }
 
     pub fn has_any_source(&self) -> bool {
+        self.has_explicit_sources() || !self.ec2_metadata_disabled
+    }
+
+    pub fn has_explicit_sources(&self) -> bool {
         (self.access_key_id.is_some() && self.secret_access_key.is_some())
             || (self.web_identity_token_file.is_some() && self.role_arn.is_some())
             || self.container_credentials_full_uri.is_some()
             || self.container_credentials_relative_uri.is_some()
-            || !self.ec2_metadata_disabled
+    }
+
+    /// Returns an empty [`AwsEnvConfig`] with `ec2_metadata_disabled = true` (no implicit IMDS).
+    pub fn empty_defaults() -> Self {
+        Self {
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            web_identity_token_file: None,
+            role_arn: None,
+            role_session_name: DEFAULT_ROLE_SESSION_NAME.to_owned(),
+            container_credentials_full_uri: None,
+            container_authorization_token_file: None,
+            container_authorization_token: None,
+            container_credentials_relative_uri: None,
+            ec2_metadata_disabled: true,
+            region: None,
+            secrets_manager_secret_id: None,
+            #[cfg(any(test, feature = "test-support"))]
+            sts_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            ecs_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            imds_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            kms_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            secrets_manager_endpoint_override: None,
+        }
     }
 }
 

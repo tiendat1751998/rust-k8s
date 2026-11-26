@@ -292,6 +292,7 @@ async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_ove
         os_arch: None,
         status: NodeStatus::Offline,
         host_shell_enabled: false,
+        host_shell_approved: false,
         last_heartbeat_at: None,
         checked_at: None,
         metadata: json!({}),

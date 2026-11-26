@@ -29,13 +29,16 @@ use crate::auth::{WorkspaceRole, WsScope};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
+use crate::inventory::pty_recording::{
+    PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
+};
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
 use crate::terminal_relay::{
     RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
-    relay_ws_to_agent_stream, verify_ws_ticket_target,
+    relay_ws_to_agent_stream_recorded, verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -328,7 +331,7 @@ async fn host_pty_ws_with_timeout(
     let user_id = auth_user.user_id;
     let target_id = node_id.to_string();
     let cancel = state.shutdown.child_token();
-    let (_stream_id, ws_guard) = state
+    let (session_uuid, ws_guard) = state
         .active_ws
         .register(workspace_id, user_id, cancel.clone());
 
@@ -352,24 +355,22 @@ async fn host_pty_ws_with_timeout(
             return;
         }
 
-        let outcome = relay_ws_to_agent_stream(
-            socket,
-            stream,
-            RelayTimeoutMode::HardCap(max_duration),
-            cancel,
-        )
-        .await;
-
-        if let Err(err) = record_audit_entry(
-            &state,
-            #[cfg(any(test, feature = "test-support"))]
-            &audit_backend,
-            build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome),
-        )
-        .await
-        {
-            tracing::error!(error = ?err, node_id = %node_id, "failed to record host.pty.closed audit event");
-        }
+    let mut recorder = state
+        .config
+        .terminal
+        .recordings_s3_uri
+        .as_ref()
+        .map(|_| PtyRecorder::new(cols, rows, format!("host-pty:{node_id}")));
+    let idle = state.config.terminal.idle_timeout.min(max_duration);
+    let outcome = relay_ws_to_agent_stream_recorded(
+        socket, stream, RelayTimeoutMode::IdleAndHardCap { idle, hard_cap: max_duration }, cancel, recorder.as_mut(),
+    ).await;
+    let uploaded = finalize_and_upload_recording(&state, workspace_id, "host-pty", session_uuid, recorder).await;
+    let mut close_audit = build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome);
+    attach_recording_metadata(&mut close_audit.metadata, uploaded.as_ref());
+    if let Err(err) = record_audit_entry(&state, #[cfg(any(test, feature = "test-support"))] &audit_backend, close_audit).await {
+        tracing::error!(error = ?err, node_id = %node_id, "failed to record host.pty.closed audit event");
+    }
     }))
 }
 
@@ -384,12 +385,13 @@ async fn lookup_node_host_shell(
             .get(node_id)
             .filter(|n| n.workspace_id == workspace_id)
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "host not found in workspace"))?;
-        return Ok(rec.host_shell_enabled);
+        return Ok(rec.host_shell_enabled && rec.host_shell_approved);
     }
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let enabled: Option<bool> = sqlx::query_scalar(
-        "SELECT host_shell_enabled FROM nodes WHERE id = $1 AND workspace_id = $2",
+        "SELECT (host_shell_enabled AND host_shell_approved) \
+         FROM nodes WHERE id = $1 AND workspace_id = $2",
     )
     .bind(node_id.as_uuid())
     .bind(workspace_id.as_uuid())

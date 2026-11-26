@@ -20,6 +20,7 @@ base64 = { workspace = true }
 bytes = "1"
 chrono = { workspace = true }
 ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hkdf = { workspace = true }
@@ -214,4 +215,20 @@ required-features = ["test-support"]
 
 [[test]]
 name = "wave14a_ha_security"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave14b_aws_and_obs"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave14b_mtls_and_aws"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave14b_obs_and_metrics"
+required-features = ["test-support"]
+
+[[test]]
+name = "wave14b_pty_recording"
 required-features = ["test-support"]

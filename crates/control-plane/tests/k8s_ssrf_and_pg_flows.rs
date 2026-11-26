@@ -14,13 +14,16 @@ use control_plane::auth::WorkspaceRole;
 use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::inventory::InMemoryNodeStore;
 use control_plane::inventory::clusters::{
-    ClusterKind, ClusterStatus, ClusterSummary, decrypt_kubeconfig, encrypt_kubeconfig,
-    encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once, status_for_probe_error,
+    ClusterAuthMode, ClusterKind, ClusterStatus, ClusterSummary, decrypt_kubeconfig,
+    encrypt_kubeconfig, encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once,
+    status_for_probe_error,
 };
 use control_plane::workloads::k8s_client::{
-    K8S_CONNECT_TIMEOUT, K8sClient, K8sEndpointPolicy, is_ssrf_blocked_ip, resolve_and_pin,
+    K8S_CONNECT_TIMEOUT, K8sClient, K8sEndpointPolicy, is_ssrf_blocked_ip,
+    is_ssrf_blocked_ip_with_cidrs, resolve_and_pin, resolve_and_pin_with_cidrs,
     validate_api_endpoint,
 };
+use control_plane::workloads::k8s_ssrf::validate_api_endpoint_with_cidrs;
 use control_plane::{EphemeralTokenPayload, build_router};
 use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
 use pg_test_helpers::{
@@ -58,6 +61,9 @@ fn kubeconfig_aes_gcm_aad_roundtrip_tamper_and_cluster_summary_masking() {
         id: c_1,
         name: "lan-prod".into(),
         kind: ClusterKind::Kubernetes,
+        auth_mode: ClusterAuthMode::Kubeconfig,
+        eks_cluster_name: None,
+        aws_region: None,
         api_endpoint: Some("https://192.168.1.10:6443".into()),
         has_credentials: true,
         status: ClusterStatus::Healthy,
@@ -104,13 +110,25 @@ async fn ssrf_dns_pinning_blocks_loopback_metadata_cgnat_allows_lan_and_fails_fa
         IpAddr::V6("fe80::1".parse().unwrap()),
         IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
         IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        IpAddr::V6("fd00:ec2::254".parse().unwrap()),
+        IpAddr::V6("fd12:3456::1".parse().unwrap()),
+        IpAddr::V6("64:ff9b::a9fe:a9fe".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 12, 4)),
+        IpAddr::V6("::ffff:192.168.1.10".parse().unwrap()),
     ] {
         assert!(
             is_ssrf_blocked_ip(blocked, false),
-            "expected SSRF block for {blocked}"
+            "expected default SSRF block for {blocked}"
         );
     }
 
+    let allowed_lan_cidrs = [
+        common::ssrf::IpCidr::parse("192.168.0.0/16").unwrap(),
+        common::ssrf::IpCidr::parse("10.0.0.0/8").unwrap(),
+        common::ssrf::IpCidr::parse("172.16.0.0/12").unwrap(),
+    ];
     for allowed_lan in [
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
@@ -118,18 +136,27 @@ async fn ssrf_dns_pinning_blocks_loopback_metadata_cgnat_allows_lan_and_fails_fa
         IpAddr::V6("::ffff:192.168.1.10".parse().unwrap()),
     ] {
         assert!(
-            !is_ssrf_blocked_ip(allowed_lan, false),
-            "expected LAN allow for {allowed_lan}"
+            !is_ssrf_blocked_ip_with_cidrs(allowed_lan, false, &allowed_lan_cidrs),
+            "expected explicit ALLOW_PRIVATE_K8S_CIDRS allow for {allowed_lan}"
         );
     }
+    // Even with RFC1918 allowed, AWS IMDSv6 / IMDSv4 remain strictly blocked
+    assert!(is_ssrf_blocked_ip_with_cidrs(
+        IpAddr::V6("fd00:ec2::254".parse().unwrap()),
+        false,
+        &allowed_lan_cidrs,
+    ));
 
     for bad_url in [
         "https://127.0.0.1:6443",
         "https://[::1]:6443",
         "https://169.254.169.254:6443",
         "https://[::ffff:169.254.169.254]:6443",
+        "https://[fd00:ec2::254]:6443",
         "https://localhost:6443",
         "http://192.168.1.10:6443",
+        "https://192.168.1.10:6443",
+        "https://8.8.8.8:9000",
         "https://user:pass@192.168.1.10:6443",
         "https://192.168.1.10:6443?token=leak",
     ] {
@@ -139,11 +166,27 @@ async fn ssrf_dns_pinning_blocks_loopback_metadata_cgnat_allows_lan_and_fails_fa
         );
     }
 
+    let pub_ep =
+        validate_api_endpoint("https://8.8.8.8:6443", K8sEndpointPolicy::StrictProduction).unwrap();
+    let pub_pinned = resolve_and_pin(&pub_ep, K8sEndpointPolicy::StrictProduction)
+        .await
+        .unwrap();
+    assert_eq!(pub_pinned[0].port(), 6443);
+
     for ok_url in ["https://192.168.1.10:6443", "https://10.0.0.5"] {
-        let ep = validate_api_endpoint(ok_url, K8sEndpointPolicy::StrictProduction).unwrap();
-        let pinned = resolve_and_pin(&ep, K8sEndpointPolicy::StrictProduction)
-            .await
-            .unwrap();
+        let ep = validate_api_endpoint_with_cidrs(
+            ok_url,
+            K8sEndpointPolicy::StrictProduction,
+            &allowed_lan_cidrs,
+        )
+        .unwrap();
+        let pinned = resolve_and_pin_with_cidrs(
+            &ep,
+            K8sEndpointPolicy::StrictProduction,
+            &allowed_lan_cidrs,
+        )
+        .await
+        .unwrap();
         assert_eq!(pinned[0].port(), 6443);
     }
 

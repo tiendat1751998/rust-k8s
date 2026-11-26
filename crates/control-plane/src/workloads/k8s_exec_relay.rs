@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::Message as TungMsg;
 use tokio_util::sync::CancellationToken;
 
 use crate::http::ws_keepalive::{WS_PING_SEND_TIMEOUT, WsKeepalive, WsKeepaliveAction};
+use crate::inventory::pty_recording::PtyRecorder;
 use crate::terminal_relay::RelayOutcome;
 use crate::workloads::k8s_client::PinnedStream;
 
@@ -21,21 +22,26 @@ pub(crate) async fn relay_k8s_exec_ws(
     mut client_ws: WebSocket,
     mut k8s_ws: WebSocketStream<PinnedStream>,
     idle_timeout: Duration,
+    hard_cap: Duration,
     shutdown: CancellationToken,
+    mut recorder: Option<&mut PtyRecorder>,
 ) -> RelayOutcome {
     let started = Instant::now();
     let mut exit_code = 0_i32;
     let mut redactor_out = InStreamRedactor::new();
     let mut redactor_err = InStreamRedactor::new();
-    let timer = tokio::time::sleep(idle_timeout);
-    tokio::pin!(timer);
+    let idle_timer = tokio::time::sleep(idle_timeout);
+    let hard_timer = tokio::time::sleep(hard_cap);
+    tokio::pin!(idle_timer);
+    tokio::pin!(hard_timer);
     let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            () = &mut timer => break,
+            () = &mut hard_timer => break,
+            () = &mut idle_timer => break,
             action = keepalive.next_action() => {
                 match action {
                     WsKeepaliveAction::TimedOut => {
@@ -59,18 +65,24 @@ pub(crate) async fn relay_k8s_exec_ws(
             up_msg = k8s_ws.next() => {
                 match up_msg {
                     Some(Ok(TungMsg::Binary(bytes))) if !bytes.is_empty() => {
-                        timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                         let ch = bytes[0];
                         let body = &bytes[1..];
                         let frame_opt = match ch {
                             1 => {
                                 let scrubbed = redactor_out.redact_chunk(body);
+                                if let Some(ref mut rec) = recorder {
+                                    rec.record_scrubbed_output(&scrubbed);
+                                }
                                 (!scrubbed.is_empty()).then(|| TerminalStreamFrame::Stdout {
                                     data_b64: B64.encode(&scrubbed),
                                 })
                             }
                             2 => {
                                 let scrubbed = redactor_err.redact_chunk(body);
+                                if let Some(ref mut rec) = recorder {
+                                    rec.record_scrubbed_output(&scrubbed);
+                                }
                                 (!scrubbed.is_empty()).then(|| TerminalStreamFrame::Stderr {
                                     data_b64: B64.encode(&scrubbed),
                                 })
@@ -131,6 +143,9 @@ pub(crate) async fn relay_k8s_exec_ws(
                             }
                             TerminalStreamFrame::Resize { cols, rows } => {
                                 let (c, r) = TerminalStreamFrame::clamped_dims(cols, rows);
+                                if let Some(ref mut rec) = recorder {
+                                    rec.set_size(c, r);
+                                }
                                 let resize_json = serde_json::to_vec(&json!({ "Width": c, "Height": r }))
                                     .unwrap_or_default();
                                 let mut buf = Vec::with_capacity(1 + resize_json.len());
@@ -141,7 +156,7 @@ pub(crate) async fn relay_k8s_exec_ws(
                             _ => None,
                         };
                         if let Some(payload) = payload_opt {
-                            timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                            idle_timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                             if !matches!(
                                 tokio::time::timeout(
                                     WS_PING_SEND_TIMEOUT,

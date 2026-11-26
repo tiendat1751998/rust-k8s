@@ -171,7 +171,7 @@ pub async fn restore_run(
                     "S3 auditor credentials not configured on control-plane",
                 )
             })?;
-            Some(auditor.presign_get_url(&artifact_uri, 300)?)
+            Some(auditor.presign_get_url_async(&artifact_uri, 300).await?)
         }
         BackupDestKind::LocalNfs => None,
     };

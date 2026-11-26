@@ -58,6 +58,7 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
         os_arch: None,
         status: NodeStatus::Offline,
         host_shell_enabled: false,
+        host_shell_approved: false,
         last_heartbeat_at: None,
         checked_at: None,
         metadata: json!({}),
@@ -104,6 +105,9 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
+        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
+        otlp_exporter: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cp_addr = listener.local_addr().unwrap();

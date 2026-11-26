@@ -82,6 +82,9 @@ pub fn make_in_memory_state(store: Arc<InMemoryNodeStore>) -> AppState {
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
+        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
+        otlp_exporter: None,
     }
 }
 
@@ -104,6 +107,7 @@ pub fn seed_in_memory_node(
         os_arch: None,
         status: NodeStatus::Online,
         host_shell_enabled: false,
+        host_shell_approved: false,
         last_heartbeat_at: None,
         checked_at: None,
         metadata: json!({}),

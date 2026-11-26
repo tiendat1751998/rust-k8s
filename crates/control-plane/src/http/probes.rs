@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::error::AppError;
+use crate::observability::LatencyHistogram;
 
 #[cfg(any(test, feature = "test-support"))]
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -64,6 +65,7 @@ impl ReadinessSnapshot {
 pub struct HttpMetrics {
     requests_total: AtomicU64,
     errors_5xx_total: AtomicU64,
+    latency: LatencyHistogram,
     started_at: Instant,
 }
 
@@ -72,15 +74,21 @@ impl HttpMetrics {
         Self {
             requests_total: AtomicU64::new(0),
             errors_5xx_total: AtomicU64::new(0),
+            latency: LatencyHistogram::new(),
             started_at: Instant::now(),
         }
     }
 
     pub fn record_response(&self, status: StatusCode) {
+        self.record_response_with_latency(status, Duration::ZERO);
+    }
+
+    pub fn record_response_with_latency(&self, status: StatusCode, elapsed: Duration) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         if status.is_server_error() {
             self.errors_5xx_total.fetch_add(1, Ordering::Relaxed);
         }
+        self.latency.observe(elapsed);
     }
 
     pub fn requests_total(&self) -> u64 {
@@ -89,6 +97,10 @@ impl HttpMetrics {
 
     pub fn errors_5xx_total(&self) -> u64 {
         self.errors_5xx_total.load(Ordering::Relaxed)
+    }
+
+    pub fn latency(&self) -> &LatencyHistogram {
+        &self.latency
     }
 
     pub fn uptime_seconds(&self) -> u64 {
@@ -183,8 +195,11 @@ pub async fn metrics(
     let tunnel_agents_connected = state.tunnel_hub.connected_count();
     let tunnel_rpc_requests_total = state.tunnel_hub.rpc_requests_total();
     let tunnel_rpc_timeouts_total = state.tunnel_hub.rpc_timeouts_total();
+    let pool_size = state.pool.size();
+    let pool_idle = state.pool.num_idle();
+    let ingest_dropped_total = state.telemetry_ingest.dropped_samples_total();
 
-    let body = format!(
+    let mut body = format!(
         "# HELP control_plane_up Process liveness gauge.\n\
          # TYPE control_plane_up gauge\n\
          control_plane_up 1\n\
@@ -194,6 +209,12 @@ pub async fn metrics(
          # HELP control_plane_postgres_up PostgreSQL probe status.\n\
          # TYPE control_plane_postgres_up gauge\n\
          control_plane_postgres_up {postgres_up}\n\
+         # HELP control_plane_db_pool_size Total connections currently held by the sqlx pool.\n\
+         # TYPE control_plane_db_pool_size gauge\n\
+         control_plane_db_pool_size {pool_size}\n\
+         # HELP control_plane_db_pool_idle Idle connections currently available in the sqlx pool.\n\
+         # TYPE control_plane_db_pool_idle gauge\n\
+         control_plane_db_pool_idle {pool_idle}\n\
          # HELP control_plane_tunnel_hub_up Tunnel hub liveness status.\n\
          # TYPE control_plane_tunnel_hub_up gauge\n\
          control_plane_tunnel_hub_up {tunnel_up}\n\
@@ -206,6 +227,9 @@ pub async fn metrics(
          # HELP control_plane_tunnel_rpc_timeouts_total Total timed-out agent RPC requests.\n\
          # TYPE control_plane_tunnel_rpc_timeouts_total counter\n\
          control_plane_tunnel_rpc_timeouts_total {tunnel_rpc_timeouts_total}\n\
+         # HELP control_plane_telemetry_ingest_dropped_total Telemetry samples dropped due to bounded ingest channel saturation.\n\
+         # TYPE control_plane_telemetry_ingest_dropped_total counter\n\
+         control_plane_telemetry_ingest_dropped_total {ingest_dropped_total}\n\
          # HELP control_plane_http_requests_total Total HTTP requests processed.\n\
          # TYPE control_plane_http_requests_total counter\n\
          control_plane_http_requests_total {requests_total}\n\
@@ -218,6 +242,16 @@ pub async fn metrics(
          # HELP control_plane_uptime_seconds Control-plane process uptime in seconds.\n\
          # TYPE control_plane_uptime_seconds gauge\n\
          control_plane_uptime_seconds {uptime_secs}\n"
+    );
+    metrics.latency().write_prometheus(
+        &mut body,
+        "control_plane_http_request_duration_seconds",
+        "HTTP request latency distribution in seconds.",
+    );
+    state.tunnel_hub.rpc_latency().write_prometheus(
+        &mut body,
+        "control_plane_tunnel_rpc_duration_seconds",
+        "Agent tunnel RPC latency distribution in seconds.",
     );
 
     (
@@ -332,7 +366,8 @@ mod readiness_threshold_tests {
     use super::{ReadinessSnapshot, readiness_stale_threshold, readyz};
     use crate::config::AppConfig;
     use crate::telemetry::TelemetryIngestBuffer;
-    use crate::{AppState, EphemeralTokenStore, TunnelHub};
+    use crate::workloads::k8s_pool::K8sClientPool;
+    use crate::{AppState, EphemeralTokenStore, HttpMetrics, TunnelHub};
 
     #[tokio::test]
     async fn readyz_uses_dynamic_interval_threshold_when_interval_is_60s() -> anyhow::Result<()> {
@@ -379,6 +414,9 @@ mod readiness_threshold_tests {
             replica_id: uuid::Uuid::new_v4(),
             draining: Arc::new(AtomicBool::new(false)),
             advisory_leader: crate::AdvisoryLeaderElection::single_node(),
+            k8s_pool: Arc::new(K8sClientPool::new()),
+            http_metrics: Arc::new(HttpMetrics::new()),
+            otlp_exporter: None,
         };
         let resp = readyz(State(state)).await.into_response();
         assert_eq!(resp.status(), StatusCode::OK);

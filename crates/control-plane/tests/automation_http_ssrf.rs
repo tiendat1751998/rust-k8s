@@ -70,6 +70,9 @@ fn make_lazy_state() -> AppState {
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
+        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
+        otlp_exporter: None,
     }
 }
 

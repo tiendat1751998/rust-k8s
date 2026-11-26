@@ -11,6 +11,7 @@ use crate::error::AppError;
 use crate::inventory::RuntimeKind;
 use crate::workloads::k8s::{K8sResourceKind, validate_k8s_ident};
 use crate::workloads::k8s_client::K8sClient;
+use crate::workloads::k8s_pss::reject_privileged_pod_spec;
 use crate::workloads::yaml_subset::{MAX_MANIFEST_BYTES, parse_yaml_or_json};
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +241,10 @@ pub fn validate_k8s_apply_manifest(
         && let Some(pod_spec) = doc.pointer("/spec/template/spec")
     {
         reject_privileged_pod_spec(pod_spec)?;
+    } else if kind == K8sResourceKind::Pod
+        && let Some(pod_spec) = doc.get("spec")
+    {
+        reject_privileged_pod_spec(pod_spec)?;
     }
     Ok(ValidatedApplyManifest {
         kind,
@@ -247,62 +252,6 @@ pub fn validate_k8s_apply_manifest(
         name,
         body: doc,
     })
-}
-
-fn reject_privileged_pod_spec(pod_spec: &Value) -> Result<(), AppError> {
-    for flag in ["hostNetwork", "hostPID", "hostIPC"] {
-        if pod_spec.get(flag).and_then(Value::as_bool) == Some(true) {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                format!("Deployment pod template forbids '{flag}: true'"),
-            ));
-        }
-    }
-    if let Some(vols) = pod_spec.get("volumes").and_then(Value::as_array)
-        && vols.iter().any(|v| v.get("hostPath").is_some())
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "Deployment pod template forbids hostPath volumes",
-        ));
-    }
-    for list_key in ["containers", "initContainers", "ephemeralContainers"] {
-        let Some(containers) = pod_spec.get(list_key).and_then(Value::as_array) else {
-            continue;
-        };
-        for c in containers {
-            if let Some(sc) = c.get("securityContext") {
-                if sc.get("privileged").and_then(Value::as_bool) == Some(true) {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Deployment container forbids 'securityContext.privileged: true'",
-                    ));
-                }
-                if sc.get("allowPrivilegeEscalation").and_then(Value::as_bool) == Some(true) {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Deployment container forbids 'allowPrivilegeEscalation: true'",
-                    ));
-                }
-                if let Some(caps) = sc.pointer("/capabilities/add").and_then(Value::as_array) {
-                    for cap in caps.iter().filter_map(Value::as_str) {
-                        let upper = cap.trim().to_ascii_uppercase();
-                        let stripped = upper.strip_prefix("CAP_").unwrap_or(&upper);
-                        if matches!(
-                            stripped,
-                            "ALL" | "SYS_ADMIN" | "NET_ADMIN" | "SYS_PTRACE" | "SYS_MODULE"
-                        ) {
-                            return Err(AppError::new(
-                                ErrorCode::InvalidInput,
-                                format!("Deployment container forbids capability '{cap}'"),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 pub async fn apply_k8s_manifest(

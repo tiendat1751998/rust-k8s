@@ -69,34 +69,63 @@ pub async fn verify_run(
 pub(crate) fn build_s3_auditor_from_config(
     state: &AppState,
 ) -> Result<Option<S3AuditorClient>, AppError> {
-    let (Some(ak), Some(sk)) = (
-        state.config.s3_auditor_access_key_id.clone(),
-        state.config.s3_auditor_secret_access_key.clone(),
-    ) else {
-        return Ok(None);
-    };
-    let region = state
+    let explicit_region = state
         .config
         .s3_auditor_region
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    if let (Some(ak), Some(sk)) = (
+        state.config.s3_auditor_access_key_id.clone(),
+        state.config.s3_auditor_secret_access_key.clone(),
+    ) {
+        let region = explicit_region
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "S3_AUDITOR_REGION is required when S3 auditor credentials are configured",
+                )
+            })?
+            .to_owned();
+        let cfg = S3AuditorConfig {
+            endpoint_url: state.config.s3_auditor_endpoint_url.clone(),
+            region,
+            access_key_id: ak,
+            secret_access_key: sk,
+            #[cfg(any(test, feature = "test-support"))]
+            allow_insecure_http_for_tests: state.config.allow_insecure_s3_for_tests,
+        };
+        return Ok(Some(S3AuditorClient::new(cfg)?));
+    }
+    let use_aws_provider = state.config.aws.has_explicit_sources()
+        || (!state.config.aws.ec2_metadata_disabled && explicit_region.is_some());
+    if !use_aws_provider {
+        return Ok(None);
+    }
+    let region = explicit_region
+        .or_else(|| {
+            state
+                .config
+                .aws
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .ok_or_else(|| {
             AppError::new(
                 ErrorCode::InvalidInput,
-                "S3_AUDITOR_REGION is required when S3 auditor credentials are configured",
+                "S3_AUDITOR_REGION or AWS_REGION is required for S3 auditor STS credentials",
             )
         })?
         .to_owned();
-    let cfg = S3AuditorConfig {
-        endpoint_url: state.config.s3_auditor_endpoint_url.clone(),
+    Ok(Some(S3AuditorClient::from_aws_provider(
+        state.config.s3_auditor_endpoint_url.clone(),
         region,
-        access_key_id: ak,
-        secret_access_key: sk,
+        state.config.aws.clone(),
         #[cfg(any(test, feature = "test-support"))]
-        allow_insecure_http_for_tests: state.config.allow_insecure_s3_for_tests,
-    };
-    Ok(Some(S3AuditorClient::new(cfg)?))
+        state.config.allow_insecure_s3_for_tests,
+    )?))
 }
 
 /// Inserts a `trigger_kind = 'verify'` run row, validates via Read-Only S3 Auditor / NFS, and updates status.

@@ -21,7 +21,10 @@ use crate::AppState;
 use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
-use crate::inventory::pty_proxy::PtyAuditMeta;
+use crate::inventory::pty_proxy::{DEFAULT_PTY_MAX_DURATION, PtyAuditMeta};
+use crate::inventory::pty_recording::{
+    PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
+};
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
@@ -31,7 +34,6 @@ use crate::terminal_relay::{
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
-use crate::workloads::docker::DEFAULT_EXEC_IDLE_TIMEOUT;
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
 use crate::workloads::k8s::{K8sResourceKind, parse_k8s_target, validate_k8s_ident};
@@ -97,6 +99,7 @@ pub async fn exec_k8s_ws(
     #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<K8sTestOverride>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
+    let idle_timeout = state.config.terminal.idle_timeout;
     exec_k8s_ws_with_timeout(
         state,
         meta,
@@ -108,7 +111,7 @@ pub async fn exec_k8s_ws(
         #[cfg(any(test, feature = "test-support"))]
         k8s_ov,
         ws,
-        DEFAULT_EXEC_IDLE_TIMEOUT,
+        idle_timeout,
     )
     .await
 }
@@ -237,9 +240,10 @@ async fn exec_k8s_ws_with_timeout(
         .await?;
     let cancel = state.shutdown.child_token();
     let actor_uid = auth_user.user_id;
-    let (_stream_id, ws_guard) = state
-        .active_ws
-        .register(workspace_id, actor_uid, cancel.clone());
+    let (session_uuid, ws_guard) =
+        state
+            .active_ws
+            .register(workspace_id, actor_uid, cancel.clone());
     let target_id = format!("pod:{}:{}", target.namespace, target.name);
 
     Ok(ws.on_upgrade(move |mut socket| async move {
@@ -269,7 +273,29 @@ async fn exec_k8s_ws_with_timeout(
             }
             return;
         }
-        let outcome = relay_k8s_exec_ws(socket, k8s_ws, idle_timeout, cancel).await;
+        let mut recorder = state.config.terminal.recordings_s3_uri.as_ref().map(|_| {
+            PtyRecorder::new(80, 24, format!("k8s-exec:{}:{}", target.namespace, target.name))
+        });
+        let outcome = relay_k8s_exec_ws(
+            socket,
+            k8s_ws,
+            idle_timeout,
+            DEFAULT_PTY_MAX_DURATION,
+            cancel,
+            recorder.as_mut(),
+        )
+        .await;
+        let uploaded =
+            finalize_and_upload_recording(&state, workspace_id, "k8s-exec", session_uuid, recorder)
+                .await;
+        let mut close_meta = json!({
+            "runtime": "k8s",
+            "namespace": target.namespace,
+            "pod": target.name,
+            "duration_secs": outcome.duration_secs,
+            "exit_code": outcome.exit_code,
+        });
+        attach_recording_metadata(&mut close_meta, uploaded.as_ref());
         if let Err(err) = record_exec_ws_audit(
             &state,
             ExecWsAudit {
@@ -279,13 +305,7 @@ async fn exec_k8s_ws_with_timeout(
                 ip_addr: meta.ip_addr,
                 action: "exec.closed",
                 target_id: &target_id,
-                metadata: json!({
-                    "runtime": "k8s",
-                    "namespace": target.namespace,
-                    "pod": target.name,
-                    "duration_secs": outcome.duration_secs,
-                    "exit_code": outcome.exit_code,
-                }),
+                metadata: close_meta,
             },
         )
         .await

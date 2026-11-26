@@ -208,6 +208,30 @@ impl TunnelHub {
             swarm_active: Some(r.get::<bool, _>("swarm_active")),
         }))
     }
+
+    pub fn set_host_shell_approved(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        approved: bool,
+    ) {
+        let session = {
+            let guard = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&node_id)
+                .filter(|s| s.workspace_id == workspace_id)
+                .cloned()
+        };
+        if let Some(sess) = session {
+            sess.update_telemetry(|t| {
+                t.host_shell_approved = approved;
+                t.host_shell_enabled = t.host_shell_reported && approved;
+            });
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -218,11 +242,24 @@ pub async fn mark_node_online(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<(), AppError> {
+    mark_node_online_with_approval(pool, in_memory, workspace_id, node_id, hb)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn mark_node_online_with_approval(
+    pool: &PgPool,
+    in_memory: Option<&InMemoryNodeStore>,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<bool, AppError> {
     if let Some(store) = in_memory {
         store.mark_online(node_id, hb);
-        return Ok(());
+        return Ok(store.get(node_id).is_some_and(|n| n.host_shell_approved));
     }
-    mark_node_online_pg(pool, workspace_id, node_id, hb).await
+    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb).await
 }
 
 /// Marks a node `'online'` in PostgreSQL with refreshed timestamps and telemetry metadata.
@@ -232,6 +269,17 @@ pub async fn mark_node_online_pg(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<(), AppError> {
+    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn mark_node_online_pg_returning_approval(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<bool, AppError> {
     let host_shell = hb.map(|h| h.host_shell_enabled);
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
@@ -247,7 +295,7 @@ pub async fn mark_node_online_pg(
     });
 
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
+    let approved: Option<bool> = sqlx::query_scalar(
         "UPDATE nodes \
          SET status = 'online', \
              last_heartbeat_at = now(), \
@@ -257,17 +305,18 @@ pub async fn mark_node_online_pg(
              os_arch = COALESCE($4, os_arch), \
              metadata = CASE WHEN $5::jsonb IS NULL THEN metadata ELSE metadata || $5::jsonb END, \
              updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 \
+         RETURNING host_shell_approved",
     )
     .bind(node_id.as_uuid())
     .bind(host_shell)
     .bind(agent_ver)
     .bind(os_arch)
     .bind(meta.map(sqlx::types::Json))
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(approved.unwrap_or(false))
 }
 
 pub(crate) async fn mark_node_status_pg(

@@ -1,17 +1,17 @@
-//! Pure-Rust AWS SigV4 header signing and 300s read-only pre-signed `GET` URL generator.
+//! Pure-Rust AWS SigV4 header signing and pre-signed `GET` URL helpers delegating to `common::s3_sigv4`.
 
 use chrono::{DateTime, Utc};
-use common::ErrorCode;
-use hmac::{Hmac, Mac};
+use common::{
+    ErrorCode, SigV4Credentials, SigV4Request, SigV4Scope, sign_sigv4_headers,
+    sign_sigv4_presigned_get_url,
+};
 use reqwest::Url;
 use secrecy::SecretString;
-use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
 
-type HmacSha256 = Hmac<Sha256>;
-pub(crate) const EMPTY_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub(crate) const EMPTY_SHA256: &str = common::EMPTY_SHA256;
+pub(crate) const MAX_BACKUP_PRESIGN_SECS: u64 = 3_600;
 
 pub(crate) fn build_object_url(
     base_url: Option<&Url>,
@@ -32,52 +32,56 @@ pub(crate) fn build_object_url(
     })
 }
 
-pub(crate) fn build_sigv4_auth_header(
+pub(crate) fn build_sigv4_auth_headers_with_creds(
     method: &reqwest::Method,
     url: &Url,
     region: &str,
-    access_key: &str,
-    secret_key: &str,
+    creds: &SigV4Credentials,
     range_header: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<(String, String, String), AppError> {
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+) -> Result<(String, String, String, Option<SecretString>), AppError> {
     let host = host_header(url)?;
-    let mut canonical_headers = format!("host:{host}\n");
-    let signed_headers = if let Some(range) = range_header {
-        canonical_headers.push_str(&format!("range:{range}\n"));
-        canonical_headers.push_str(&format!("x-amz-content-sha256:{EMPTY_SHA256}\n"));
-        canonical_headers.push_str(&format!("x-amz-date:{amz_date}\n"));
-        "host;range;x-amz-content-sha256;x-amz-date"
-    } else {
-        canonical_headers.push_str(&format!("x-amz-content-sha256:{EMPTY_SHA256}\n"));
-        canonical_headers.push_str(&format!("x-amz-date:{amz_date}\n"));
-        "host;x-amz-content-sha256;x-amz-date"
-    };
-
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        method.as_str(),
-        url.path(),
-        url.query().unwrap_or(""),
-        canonical_headers,
-        signed_headers,
-        EMPTY_SHA256
-    );
-    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical_request.as_bytes()))
-    );
-    let sig = sign_sigv4(secret_key, &date_stamp, region, &string_to_sign)?;
-    let auth = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
-    );
-    Ok((host, amz_date, auth))
+    let extra: Vec<(&str, &str)> = range_header.map(|r| ("range", r)).into_iter().collect();
+    let signed = sign_sigv4_headers(
+        creds,
+        SigV4Scope {
+            region: region.trim(),
+            service: "s3",
+            now,
+        },
+        &SigV4Request {
+            method: method.as_str(),
+            host: &host,
+            canonical_uri: url.path(),
+            raw_query: url.query().unwrap_or(""),
+            payload_sha256_hex: EMPTY_SHA256,
+        },
+        &extra,
+    )
+    .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
+    Ok((
+        host,
+        signed.amz_date,
+        signed.authorization,
+        signed.security_token,
+    ))
 }
 
-/// Generates a short-lived (`<= 300s`) AWS SigV4 pre-signed `GET` URL scoped strictly to one S3 object.
+/// Generates a bounded (`1..=3600s`) AWS SigV4 pre-signed `GET` URL (embedding `X-Amz-Security-Token` if STS).
+pub(crate) fn presign_s3_get_url_with_creds(
+    base_url: Option<&Url>,
+    region: &str,
+    creds: &SigV4Credentials,
+    bucket: &str,
+    key: &str,
+    expires_secs: u64,
+) -> Result<SecretString, AppError> {
+    let ttl = expires_secs.clamp(1, MAX_BACKUP_PRESIGN_SECS);
+    let endpoint = base_url.map(|u| u.as_str().trim_end_matches('/'));
+    sign_sigv4_presigned_get_url(endpoint, region, bucket, key, creds, ttl, Utc::now())
+        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))
+}
+
 pub(crate) fn presign_s3_get_url(
     base_url: Option<&Url>,
     region: &str,
@@ -87,47 +91,12 @@ pub(crate) fn presign_s3_get_url(
     key: &str,
     expires_secs: u64,
 ) -> Result<SecretString, AppError> {
-    let mut url = build_object_url(base_url, region, bucket, key)?;
-    let ttl = expires_secs.clamp(1, 300);
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
-    let host = host_header(&url)?;
-    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
-    let credential = format!("{}/{scope}", access_key.trim());
-
-    let mut pairs = [
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
-        ("X-Amz-Credential", credential),
-        ("X-Amz-Date", amz_date.clone()),
-        ("X-Amz-Expires", ttl.to_string()),
-        ("X-Amz-SignedHeaders", "host".to_owned()),
-    ];
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
-
-    let canonical_query: String = pairs
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                common::aws_pct_encode(k),
-                common::aws_pct_encode(v)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let canonical_request = format!(
-        "GET\n{}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
-        url.path()
-    );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical_request.as_bytes()))
-    );
-    let sig = sign_sigv4(secret_key, &date_stamp, region, &string_to_sign)?;
-    url.set_query(Some(&format!("{canonical_query}&X-Amz-Signature={sig}")));
-    Ok(SecretString::from(String::from(url)))
+    let creds = SigV4Credentials {
+        access_key_id: access_key.to_owned(),
+        secret_access_key: SecretString::from(secret_key.to_owned()),
+        session_token: None,
+    };
+    presign_s3_get_url_with_creds(base_url, region, &creds, bucket, key, expires_secs)
 }
 
 pub(crate) fn host_header(url: &Url) -> Result<String, AppError> {
@@ -138,27 +107,4 @@ pub(crate) fn host_header(url: &Url) -> Result<String, AppError> {
         Some(p) => format!("{host}:{p}"),
         None => host.to_owned(),
     })
-}
-
-fn sign_sigv4(
-    secret: &str,
-    date_stamp: &str,
-    region: &str,
-    string_to_sign: &str,
-) -> Result<String, AppError> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"s3")?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-    Ok(hex::encode(hmac_sha256(
-        &k_signing,
-        string_to_sign.as_bytes(),
-    )?))
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], AppError> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|_| AppError::new(ErrorCode::InternalError, "HMAC key error"))?;
-    mac.update(data);
-    Ok(mac.finalize().into_bytes().into())
 }

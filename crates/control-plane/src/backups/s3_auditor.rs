@@ -1,20 +1,24 @@
 //! Dedicated Read-Only S3 Auditor (`HEAD`, bounded range `GET 0-255`, streaming `GET` SHA-256) with DNS pinning.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use common::ErrorCode;
+use common::{ErrorCode, SigV4Credentials};
 use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::aws::AwsCredentialProvider;
 use crate::backups::net_guard::{check_ip_public, is_blocked_domain, parse_strict_s3_uri};
 use crate::backups::s3_sigv4::{
-    EMPTY_SHA256, build_object_url, build_sigv4_auth_header, presign_s3_get_url,
+    EMPTY_SHA256, build_object_url, build_sigv4_auth_headers_with_creds, presign_s3_get_url,
+    presign_s3_get_url_with_creds,
 };
+use crate::config::AwsEnvConfig;
 use crate::error::AppError;
 
 pub const ENVELOPE_MAGIC: &[u8; 8] = b"K8SBK1\0\x01";
@@ -66,6 +70,7 @@ pub struct S3AuditorClient {
     http: reqwest::Client,
     config: S3AuditorConfig,
     base_url: Option<Url>,
+    aws_provider: Option<Arc<AwsCredentialProvider>>,
 }
 
 impl S3AuditorClient {
@@ -79,6 +84,39 @@ impl S3AuditorClient {
                 "S3 auditor region and credentials must be non-empty",
             ));
         }
+        Self::build_inner(config, None)
+    }
+
+    /// Builds a Read-Only S3 Auditor backed by [`AwsCredentialProvider`] (STS / IRSA / IMDS / static).
+    pub fn from_aws_provider(
+        endpoint_url: Option<String>,
+        region: String,
+        aws_cfg: AwsEnvConfig,
+        #[cfg(any(test, feature = "test-support"))] allow_insecure_http_for_tests: bool,
+    ) -> Result<Self, AppError> {
+        if region.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "S3 auditor region must be non-empty",
+            ));
+        }
+        let provider = AwsCredentialProvider::new(aws_cfg)
+            .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;
+        let cfg = S3AuditorConfig {
+            endpoint_url,
+            region,
+            access_key_id: SecretString::from("aws-provider"),
+            secret_access_key: SecretString::from("aws-provider"),
+            #[cfg(any(test, feature = "test-support"))]
+            allow_insecure_http_for_tests,
+        };
+        Self::build_inner(cfg, Some(Arc::new(provider)))
+    }
+
+    fn build_inner(
+        config: S3AuditorConfig,
+        aws_provider: Option<Arc<AwsCredentialProvider>>,
+    ) -> Result<Self, AppError> {
         #[cfg(any(test, feature = "test-support"))]
         let allow_http = config.allow_insecure_http_for_tests;
         #[cfg(not(any(test, feature = "test-support")))]
@@ -99,6 +137,21 @@ impl S3AuditorClient {
             http,
             config,
             base_url,
+            aws_provider,
+        })
+    }
+
+    async fn resolve_creds(&self) -> Result<SigV4Credentials, AppError> {
+        if let Some(ref provider) = self.aws_provider {
+            return provider
+                .resolve_credentials()
+                .await
+                .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()));
+        }
+        Ok(SigV4Credentials {
+            access_key_id: self.config.access_key_id.expose_secret().trim().to_owned(),
+            secret_access_key: self.config.secret_access_key.clone(),
+            session_token: None,
         })
     }
 
@@ -111,7 +164,7 @@ impl S3AuditorClient {
         )
     }
 
-    /// Issues a short-lived (`<= 300s`) AWS SigV4 pre-signed `GET` URL using Read-Only auditor credentials.
+    /// Issues a bounded (`1..=3600s`) AWS SigV4 pre-signed `GET` URL using Read-Only auditor credentials.
     pub fn presign_get_url(
         &self,
         artifact_uri: &str,
@@ -123,6 +176,24 @@ impl S3AuditorClient {
             self.config.region.trim(),
             self.config.access_key_id.expose_secret(),
             self.config.secret_access_key.expose_secret(),
+            &bucket,
+            &key,
+            expires_secs,
+        )
+    }
+
+    /// Async presign supporting dynamic STS credentials (`X-Amz-Security-Token`) from [`AwsCredentialProvider`].
+    pub async fn presign_get_url_async(
+        &self,
+        artifact_uri: &str,
+        expires_secs: u64,
+    ) -> Result<SecretString, AppError> {
+        let (bucket, key) = parse_strict_s3_uri(artifact_uri, true)?;
+        let creds = self.resolve_creds().await?;
+        presign_s3_get_url_with_creds(
+            self.base_url.as_ref(),
+            self.config.region.trim(),
+            &creds,
             &bucket,
             &key,
             expires_secs,
@@ -178,12 +249,12 @@ impl S3AuditorClient {
         url: &Url,
         range_header: Option<&str>,
     ) -> Result<reqwest::Response, AppError> {
-        let (host, amz_date, auth) = build_sigv4_auth_header(
+        let creds = self.resolve_creds().await?;
+        let (host, amz_date, auth, security_token) = build_sigv4_auth_headers_with_creds(
             &method,
             url,
             self.config.region.trim(),
-            self.config.access_key_id.expose_secret().trim(),
-            self.config.secret_access_key.expose_secret(),
+            &creds,
             range_header,
             Utc::now(),
         )?;
@@ -194,6 +265,9 @@ impl S3AuditorClient {
             .header("x-amz-date", &amz_date)
             .header("x-amz-content-sha256", EMPTY_SHA256)
             .header("authorization", auth);
+        if let Some(ref st) = security_token {
+            req = req.header("x-amz-security-token", st.expose_secret());
+        }
         if let Some(range) = range_header {
             req = req.header("range", range);
         }

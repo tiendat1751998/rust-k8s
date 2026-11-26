@@ -14,7 +14,6 @@ use crate::http::middleware::{
     RequestId, apply_rest_timeout_with, apply_security_headers_with, build_cors_layer,
     request_context_middleware,
 };
-use crate::http::probes::HttpMetrics;
 
 pub mod middleware;
 pub mod probes;
@@ -89,7 +88,7 @@ fn build_router_inner(
     let cors = build_cors_layer(state.config.cors_origins());
     let request_timeout = state.config.timings.http_request_timeout;
     let hsts_enabled = state.config.security.hsts_enabled;
-    let metrics = Arc::new(HttpMetrics::new());
+    let metrics = Arc::clone(&state.http_metrics);
 
     let core_router = Router::new()
         .route("/healthz", get(probes::healthz))

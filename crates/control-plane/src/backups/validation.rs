@@ -53,9 +53,30 @@ pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<Str
                     "volume_dir target_path_or_db must not contain '..' path traversal",
                 ));
             }
+            if is_forbidden_system_dir(trimmed) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "volume_dir target_path_or_db must not target protected system directories (/etc, /usr, /bin, /sbin, /boot, /root, /proc, /sys)",
+                ));
+            }
         }
     }
     Ok(trimmed.to_owned())
+}
+
+fn is_forbidden_system_dir(raw: &str) -> bool {
+    let mut segs = raw
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".");
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "etc" | "usr" | "bin" | "sbin" | "boot" | "root" | "proc" | "sys"
+    )
 }
 
 pub fn validate_dest_uri(dest_kind: BackupDestKind, raw: &str) -> Result<String, AppError> {
@@ -348,4 +369,36 @@ pub fn validate_cron_expr(raw: &str) -> Result<CronSchedule, AppError> {
 
 pub fn next_cron_after(raw: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, AppError> {
     CronSchedule::parse(raw)?.next_after(after)
+}
+
+#[cfg(test)]
+mod tests {
+    use common::BackupDriver;
+
+    use super::validate_target_path_or_db;
+
+    #[test]
+    fn volume_dir_rejects_system_directories_and_traversal() {
+        for bad in [
+            "/etc/cron.d",
+            "/ETC/k8s-agent",
+            "/usr/local/bin",
+            "\\usr\\bin",
+            "/bin/sh",
+            "/sbin/init",
+            "/boot/grub",
+            "/root/.ssh",
+            "/proc/1",
+            "/sys/kernel",
+            "/var/lib/../etc/passwd",
+        ] {
+            assert!(
+                validate_target_path_or_db(BackupDriver::VolumeDir, bad).is_err(),
+                "expected system/traversal path rejection for {bad}"
+            );
+        }
+        assert!(
+            validate_target_path_or_db(BackupDriver::VolumeDir, "/var/lib/postgresql/data").is_ok()
+        );
+    }
 }

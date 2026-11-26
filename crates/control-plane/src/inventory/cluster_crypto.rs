@@ -12,15 +12,18 @@ use rand::rngs::OsRng;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::AppState;
+use crate::config::{AwsEnvConfig, K8sSecurityConfig};
 use crate::crypto::{EnvelopeCipher, SealedEnvelope};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
-use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
+use crate::inventory::cluster_eks::{ClusterClientParams, build_pooled_k8s_client};
+use crate::workloads::k8s_client::K8sEndpointPolicy;
+use crate::workloads::k8s_pool::K8sClientPool;
+
+pub use crate::inventory::cluster_eks::ClusterAuthMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +97,12 @@ pub struct ClusterSummary {
     pub id: ClusterId,
     pub name: String,
     pub kind: ClusterKind,
+    #[serde(default)]
+    pub auth_mode: ClusterAuthMode,
+    #[serde(default)]
+    pub eks_cluster_name: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
     pub api_endpoint: Option<String>,
     pub has_credentials: bool,
     pub status: ClusterStatus,
@@ -117,11 +126,25 @@ pub struct CreateClusterRequest {
     pub name: String,
     pub kind: ClusterKind,
     #[serde(default)]
+    pub auth_mode: ClusterAuthMode,
+    #[serde(default)]
     pub api_endpoint: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
     #[serde(default)]
     pub kubeconfig: Option<SecretString>,
     #[serde(default)]
     pub bearer_token: Option<SecretString>,
+    #[serde(default)]
+    pub eks_cluster_name: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    #[serde(default)]
+    pub eks_assume_role_arn: Option<String>,
+    #[serde(default)]
+    pub eks_external_id: Option<String>,
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
 }
 
 impl fmt::Debug for CreateClusterRequest {
@@ -129,9 +152,14 @@ impl fmt::Debug for CreateClusterRequest {
         f.debug_struct("CreateClusterRequest")
             .field("name", &self.name)
             .field("kind", &self.kind)
+            .field("auth_mode", &self.auth_mode)
             .field("api_endpoint", &self.api_endpoint)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("eks_cluster_name", &self.eks_cluster_name)
+            .field("aws_region", &self.aws_region)
             .field("has_kubeconfig", &self.kubeconfig.is_some())
             .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_ca_cert_pem", &self.ca_cert_pem.is_some())
             .finish()
     }
 }
@@ -263,26 +291,53 @@ pub fn sanitize_cluster_error(raw: &str) -> String {
     }
 }
 
-pub(crate) async fn probe_cluster_outside_tx(
+pub(crate) struct ProbeClusterParams<'a> {
+    pub workspace_id: WorkspaceId,
+    pub cluster_id: ClusterId,
+    pub kind: ClusterKind,
+    pub auth_mode: ClusterAuthMode,
+    pub api_endpoint: Option<&'a str>,
+    pub eks_cluster_name: Option<&'a str>,
+    pub aws_region: Option<&'a str>,
+    pub eks_assume_role_arn: Option<&'a str>,
+    pub eks_external_id: Option<&'a str>,
+    pub kubeconfig_enc: Option<&'a [u8]>,
+    pub policy: K8sEndpointPolicy,
+}
+
+pub(crate) async fn probe_cluster_outside_tx_with_config(
     cipher: &EnvelopeCipher,
-    workspace_id: WorkspaceId,
-    cluster_id: ClusterId,
-    kind: ClusterKind,
-    api_endpoint: Option<&str>,
-    kubeconfig_enc: Option<&[u8]>,
-    policy: K8sEndpointPolicy,
+    params: ProbeClusterParams<'_>,
+    k8s_cfg: &K8sSecurityConfig,
+    aws_cfg: &AwsEnvConfig,
+    k8s_pool: &K8sClientPool,
 ) -> Result<String, AppError> {
-    if kind != ClusterKind::Kubernetes {
+    if params.kind != ClusterKind::Kubernetes {
         return Ok("docker_swarm".to_owned());
     }
-    let dec: Option<Zeroizing<Vec<u8>>> = match kubeconfig_enc {
-        Some(enc) => {
-            Some(decrypt_kubeconfig_with_cipher(cipher, workspace_id, cluster_id, enc).await?)
-        }
+    let dec: Option<Zeroizing<Vec<u8>>> = match params.kubeconfig_enc {
+        Some(enc) => Some(
+            decrypt_kubeconfig_with_cipher(cipher, params.workspace_id, params.cluster_id, enc)
+                .await?,
+        ),
         None => None,
     };
-    let client =
-        K8sClient::from_kubeconfig_bytes(api_endpoint, dec.as_deref().map(Vec::as_slice), policy)?;
+    let client = build_pooled_k8s_client(
+        ClusterClientParams {
+            cluster_id: params.cluster_id,
+            api_endpoint: params.api_endpoint,
+            auth_mode: params.auth_mode,
+            eks_cluster_name: params.eks_cluster_name,
+            aws_region: params.aws_region,
+            eks_assume_role_arn: params.eks_assume_role_arn,
+            eks_external_id: params.eks_external_id,
+            kubeconfig_bytes: dec.as_deref().map(Vec::as_slice),
+            policy: params.policy,
+        },
+        k8s_cfg,
+        aws_cfg,
+        k8s_pool,
+    )?;
     client.probe_version().await
 }
 
@@ -302,6 +357,31 @@ pub async fn probe_kubernetes_clusters_once(
     cipher: &EnvelopeCipher,
     override_policy: Option<K8sEndpointPolicy>,
 ) -> Result<u64, AppError> {
+    let k8s_cfg = K8sSecurityConfig {
+        allow_private_cidrs: Vec::new(),
+        allow_insecure_tls: false,
+    };
+    let empty_pool = K8sClientPool::new();
+    let aws_cfg = AwsEnvConfig::empty_defaults();
+    probe_kubernetes_clusters_once_with_config(
+        pool,
+        cipher,
+        override_policy,
+        &k8s_cfg,
+        &aws_cfg,
+        &empty_pool,
+    )
+    .await
+}
+
+pub(crate) async fn probe_kubernetes_clusters_once_with_config(
+    pool: &PgPool,
+    cipher: &EnvelopeCipher,
+    override_policy: Option<K8sEndpointPolicy>,
+    k8s_cfg: &K8sSecurityConfig,
+    aws_cfg: &AwsEnvConfig,
+    k8s_pool: &K8sClientPool,
+) -> Result<u64, AppError> {
     let policy = override_policy.unwrap_or(K8sEndpointPolicy::StrictProduction);
     let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
         .fetch_all(pool)
@@ -312,7 +392,9 @@ pub async fn probe_kubernetes_clusters_once(
         let ws = WorkspaceId::from_uuid(ws_uuid);
         let mut tx = begin_workspace_tx(pool, ws).await?;
         let rows = sqlx::query(
-            "SELECT id, api_endpoint, kubeconfig_enc FROM clusters \
+            "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
+                    aws_region, eks_assume_role_arn, eks_external_id \
+             FROM clusters \
              WHERE workspace_id = $1 AND kind = 'kubernetes' AND api_endpoint IS NOT NULL",
         )
         .bind(ws.as_uuid())
@@ -324,15 +406,30 @@ pub async fn probe_kubernetes_clusters_once(
             let cid = ClusterId::from_uuid(row.try_get::<Uuid, _>("id")?);
             let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
             let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
+            let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+            let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
+            let aws_region: Option<String> = row.try_get("aws_region")?;
+            let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
+            let eks_external_id: Option<String> = row.try_get("eks_external_id")?;
 
-            let res = probe_cluster_outside_tx(
+            let res = probe_cluster_outside_tx_with_config(
                 cipher,
-                ws,
-                cid,
-                ClusterKind::Kubernetes,
-                api_endpoint.as_deref(),
-                kubeconfig_enc.as_deref(),
-                policy,
+                ProbeClusterParams {
+                    workspace_id: ws,
+                    cluster_id: cid,
+                    kind: ClusterKind::Kubernetes,
+                    auth_mode,
+                    api_endpoint: api_endpoint.as_deref(),
+                    eks_cluster_name: eks_cluster_name.as_deref(),
+                    aws_region: aws_region.as_deref(),
+                    eks_assume_role_arn: eks_assume_role_arn.as_deref(),
+                    eks_external_id: eks_external_id.as_deref(),
+                    kubeconfig_enc: kubeconfig_enc.as_deref(),
+                    policy,
+                },
+                k8s_cfg,
+                aws_cfg,
+                k8s_pool,
             )
             .await;
 
@@ -370,39 +467,4 @@ pub async fn probe_kubernetes_clusters_once(
     Ok(probed)
 }
 
-/// Spawns the configured background Kubernetes cluster probe worker listening to `CancellationToken`.
-pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
-    let pool = state.pool.clone();
-    let cipher = state.crypto.clone();
-    let probe_interval = state.config.timings.readiness_probe_interval;
-    let leader = std::sync::Arc::clone(&state.advisory_leader);
-    let shutdown = state.shutdown.child_token();
-
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(probe_interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {
-                    tracing::info!("cluster probe worker shutting down");
-                    break;
-                }
-                _ = tick.tick() => {
-                    if !leader.is_leader(crate::ha::advisory_leader::LOCK_CLUSTER_PROBE) {
-                        continue;
-                    }
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => break,
-                        res = probe_kubernetes_clusters_once(&pool, &cipher, None) => {
-                            if let Err(err) = res {
-                                tracing::warn!(error = ?err, "cluster background probe cycle failed");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
+pub use crate::inventory::cluster_eks::spawn_cluster_probe_worker;

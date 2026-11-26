@@ -3,6 +3,7 @@
 pub mod auth_ext;
 pub mod aws;
 pub mod ha;
+pub mod mtls_obs;
 mod parsers;
 pub mod sections;
 
@@ -25,6 +26,10 @@ use zeroize::{Zeroize, Zeroizing};
 pub use auth_ext::{JwtKeyConfig, OidcProviderConfig};
 pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
+pub use mtls_obs::{
+    AgentPkiConfig, K8sSecurityConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig,
+    TerminalConfig,
+};
 pub use sections::{
     BootstrapConfig, DatabasePoolConfig, IpCidr, JwtAndTotpConfig, MasterEncryptionKey,
     RetentionConfig, SloConfig, TimingsConfig, TransportSecurityConfig,
@@ -74,6 +79,11 @@ pub struct AppConfig {
     pub audit_siem_endpoint_url: Option<String>,
     pub audit_siem_flush_interval: Duration,
     pub audit_chain_hmac_key: Option<MasterEncryptionKey>,
+    pub agent_pki: AgentPkiConfig,
+    pub terminal: TerminalConfig,
+    pub rds: RdsConfig,
+    pub k8s: K8sSecurityConfig,
+    pub observability: ObservabilityConfig,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
 }
@@ -267,6 +277,11 @@ impl fmt::Debug for AppConfig {
                 "audit_chain_hmac_key",
                 &self.audit_chain_hmac_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("agent_pki", &self.agent_pki)
+            .field("terminal", &self.terminal)
+            .field("rds", &self.rds)
+            .field("k8s", &self.k8s)
+            .field("observability", &self.observability)
             .finish()
     }
 }

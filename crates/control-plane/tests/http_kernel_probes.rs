@@ -80,6 +80,9 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
+        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
+        otlp_exporter: None,
     };
     (state, readiness_tx)
 }
@@ -455,21 +458,19 @@ async fn readiness_probe_and_server_shut_down_cleanly_on_cancellation_token() {
         shutdown.child_token(),
     );
 
-    let router = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_shutdown = shutdown.child_token();
+    let server_app = build_router(state.clone());
     let server_handle = tokio::spawn(async move {
-        axum::serve(listener, router)
+        axum::serve(listener, server_app)
             .with_graceful_shutdown(server_shutdown.cancelled_owned())
             .await
     });
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    let probe_req = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(probe_req).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"));

@@ -175,11 +175,14 @@ pub async fn attach_node_route(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let previous = prev_row.map(|row| PreviousRoute {
-        replica_id: row.get::<Uuid, _>("replica_id"),
-        internal_url: row.get::<String, _>("internal_url"),
-        generation: row.get::<i64, _>("generation"),
-    });
+    let previous = match prev_row {
+        Some(row) => Some(PreviousRoute {
+            replica_id: row.try_get::<Uuid, _>("replica_id")?,
+            internal_url: row.try_get::<String, _>("internal_url")?,
+            generation: row.try_get::<i64, _>("generation")?,
+        }),
+        None => None,
+    };
 
     let generation: i64 = sqlx::query_scalar("SELECT nextval('tunnel_generation_seq')")
         .fetch_one(&mut *tx)
@@ -323,12 +326,15 @@ pub async fn lookup_node_route(
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|r| NodeRouteTarget {
-        replica_id: r.get::<Uuid, _>("replica_id"),
-        internal_url: r.get::<String, _>("internal_url"),
-        generation: r.get::<i64, _>("generation"),
-        workspace_id: WorkspaceId::from(r.get::<Uuid, _>("workspace_id")),
-    }))
+    match row {
+        Some(r) => Ok(Some(NodeRouteTarget {
+            replica_id: r.try_get::<Uuid, _>("replica_id")?,
+            internal_url: r.try_get::<String, _>("internal_url")?,
+            generation: r.try_get::<i64, _>("generation")?,
+            workspace_id: WorkspaceId::from(r.try_get::<Uuid, _>("workspace_id")?),
+        })),
+        None => Ok(None),
+    }
 }
 
 /// Acquires a transaction-scoped PG advisory lock keyed by `(workspace_id, event_dedup_hash)`.

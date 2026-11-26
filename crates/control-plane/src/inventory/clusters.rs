@@ -5,9 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use common::{ClusterId, DomainError, ErrorCode, PageCursor, clamp_limit};
-use secrecy::ExposeSecret;
 use sqlx::{Postgres, QueryBuilder, Row};
-use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::auth::profile::ClientIp;
@@ -17,14 +15,13 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::RuntimeKind;
-use crate::inventory::cluster_crypto::probe_cluster_outside_tx;
-use crate::workloads::k8s_client::{
-    K8sEndpointPolicy, KubeconfigCredentials, validate_api_endpoint,
-};
+use crate::inventory::cluster_crypto::{ProbeClusterParams, probe_cluster_outside_tx_with_config};
+use crate::inventory::cluster_eks::prepare_create_cluster;
+use crate::workloads::k8s_client::K8sEndpointPolicy;
 
 pub use crate::inventory::cluster_crypto::{
-    ClusterKind, ClusterStatus, ClusterSummary, CreateClusterRequest, ListClustersQuery,
-    decrypt_kubeconfig, decrypt_kubeconfig_with_cipher, encrypt_kubeconfig,
+    ClusterAuthMode, ClusterKind, ClusterStatus, ClusterSummary, CreateClusterRequest,
+    ListClustersQuery, decrypt_kubeconfig, decrypt_kubeconfig_with_cipher, encrypt_kubeconfig,
     encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once, sanitize_cluster_error,
     spawn_cluster_probe_worker, status_for_probe_error,
 };
@@ -36,6 +33,9 @@ fn map_cluster_row(row: &sqlx::postgres::PgRow) -> Result<ClusterSummary, AppErr
         id: ClusterId::from_uuid(row.try_get("id")?),
         name: row.try_get("name")?,
         kind: row.try_get::<String, _>("kind")?.parse()?,
+        auth_mode: row.try_get::<String, _>("auth_mode")?.parse()?,
+        eks_cluster_name: row.try_get("eks_cluster_name")?,
+        aws_region: row.try_get("aws_region")?,
         api_endpoint: row.try_get("api_endpoint")?,
         has_credentials: row.try_get("has_credentials")?,
         status: row.try_get::<String, _>("status")?.parse()?,
@@ -69,7 +69,8 @@ pub async fn list_clusters(
     };
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-        "SELECT id, name, kind, api_endpoint, (kubeconfig_enc IS NOT NULL) AS has_credentials, \
+        "SELECT id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
+                (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
                 status, checked_at, last_error, created_at, updated_at \
          FROM clusters WHERE workspace_id = ",
     );
@@ -127,7 +128,8 @@ pub async fn get_cluster(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
-        "SELECT id, name, kind, api_endpoint, (kubeconfig_enc IS NOT NULL) AS has_credentials, \
+        "SELECT id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
+                (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
                 status, checked_at, last_error, created_at, updated_at \
          FROM clusters WHERE id = $1 AND workspace_id = $2",
     )
@@ -162,61 +164,14 @@ pub async fn create_cluster(
         ));
     }
 
-    let mut parsed_server: Option<String> = None;
-    let raw_creds: Option<Zeroizing<Vec<u8>>> = match (&payload.kubeconfig, &payload.bearer_token) {
-        (Some(kc), _) => {
-            let trimmed = kc.expose_secret().trim();
-            if trimmed.is_empty() {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "kubeconfig must not be empty",
-                ));
-            }
-            let parsed = KubeconfigCredentials::parse_bytes(trimmed.as_bytes())?;
-            parsed_server = parsed.parsed_server;
-            Some(Zeroizing::new(trimmed.as_bytes().to_vec()))
-        }
-        (None, Some(tok)) => {
-            let trimmed = tok.expose_secret().trim();
-            if trimmed.is_empty() {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "bearer_token must not be empty",
-                ));
-            }
-            let json_bytes = serde_json::to_vec(&serde_json::json!({ "bearer_token": trimmed }))
-                .map_err(|_| {
-                    AppError::new(ErrorCode::InternalError, "failed to encode bearer token")
-                })?;
-            Some(Zeroizing::new(json_bytes))
-        }
-        (None, None) => None,
-    };
-
-    let endpoint_opt = payload
-        .api_endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or(parsed_server);
-
-    let normalized_ep = match payload.kind {
-        ClusterKind::Kubernetes => {
-            let raw_ep = endpoint_opt.ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::InvalidInput,
-                    "Kubernetes cluster requires api_endpoint or kubeconfig server",
-                )
-            })?;
-            let valid = validate_api_endpoint(&raw_ep, K8sEndpointPolicy::StrictProduction)?;
-            Some(format!("https://{}{}", valid.authority, valid.base_path))
-        }
-        ClusterKind::DockerSwarm => endpoint_opt,
-    };
+    let prepared = prepare_create_cluster(
+        &payload,
+        &state.config.k8s,
+        K8sEndpointPolicy::StrictProduction,
+    )?;
 
     let cluster_id = ClusterId::new_v4();
-    let (enc_blob, enc_key_ver) = match raw_creds {
+    let (enc_blob, enc_key_ver) = match prepared.raw_creds {
         Some(bytes) => {
             let sealed =
                 encrypt_kubeconfig_with_cipher(&state.crypto, ws.workspace_id, cluster_id, &bytes)
@@ -228,18 +183,26 @@ pub async fn create_cluster(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
-        "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'unknown') \
-         RETURNING id, name, kind, api_endpoint, (kubeconfig_enc IS NOT NULL) AS has_credentials, \
+        "INSERT INTO clusters \
+         (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, \
+          auth_mode, eks_cluster_name, aws_region, eks_assume_role_arn, eks_external_id, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'unknown') \
+         RETURNING id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
+                   (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
                    status, checked_at, last_error, created_at, updated_at",
     )
     .bind(cluster_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .bind(name)
     .bind(payload.kind.as_str())
-    .bind(&normalized_ep)
+    .bind(&prepared.normalized_ep)
     .bind(enc_blob.as_deref())
     .bind(enc_key_ver)
+    .bind(prepared.auth_mode.as_str())
+    .bind(prepared.eks_cluster_name.as_deref())
+    .bind(prepared.aws_region.as_deref())
+    .bind(prepared.eks_assume_role_arn.as_deref())
+    .bind(prepared.eks_external_id.as_deref())
     .fetch_one(&mut *tx)
     .await?;
 
@@ -281,7 +244,9 @@ pub async fn test_cluster(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
-        "SELECT id, kind, api_endpoint, kubeconfig_enc FROM clusters WHERE id = $1 AND workspace_id = $2",
+        "SELECT id, kind, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
+                aws_region, eks_assume_role_arn, eks_external_id \
+         FROM clusters WHERE id = $1 AND workspace_id = $2",
     )
     .bind(cluster_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
@@ -295,6 +260,11 @@ pub async fn test_cluster(
     let kind: ClusterKind = row.try_get::<String, _>("kind")?.parse()?;
     let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
     let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
+    let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+    let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
+    let aws_region: Option<String> = row.try_get("aws_region")?;
+    let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
+    let eks_external_id: Option<String> = row.try_get("eks_external_id")?;
 
     let probe_res = if kind == ClusterKind::DockerSwarm {
         let active_swarm = state
@@ -312,14 +282,25 @@ pub async fn test_cluster(
             ))
         }
     } else {
-        probe_cluster_outside_tx(
+        probe_cluster_outside_tx_with_config(
             &state.crypto,
-            ws.workspace_id,
-            cluster_id,
-            kind,
-            api_endpoint.as_deref(),
-            kubeconfig_enc.as_deref(),
-            K8sEndpointPolicy::StrictProduction,
+            ProbeClusterParams {
+                workspace_id: ws.workspace_id,
+                cluster_id,
+                kind,
+                auth_mode,
+                api_endpoint: api_endpoint.as_deref(),
+                eks_cluster_name: eks_cluster_name.as_deref(),
+                aws_region: aws_region.as_deref(),
+                eks_assume_role_arn: eks_assume_role_arn.as_deref(),
+                eks_external_id: eks_external_id.as_deref(),
+                kubeconfig_enc: kubeconfig_enc.as_deref(),
+                policy: K8sEndpointPolicy::StrictProduction,
+                aws_provider: &state.aws_provider,
+            },
+            &state.config.k8s,
+            &state.config.aws,
+            &state.k8s_pool,
         )
         .await
     };
@@ -338,7 +319,8 @@ pub async fn test_cluster(
         "UPDATE clusters \
          SET status = $3, checked_at = now(), last_error = $4, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
-         RETURNING id, name, kind, api_endpoint, (kubeconfig_enc IS NOT NULL) AS has_credentials, \
+         RETURNING id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
+                   (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
                    status, checked_at, last_error, created_at, updated_at",
     )
     .bind(cluster_id.as_uuid())
@@ -420,6 +402,7 @@ pub async fn delete_cluster(
     )
     .await?;
     tx.commit().await?;
+    state.k8s_pool.evict_cluster(cluster_id);
 
     Ok(ok_json(
         &req_id,

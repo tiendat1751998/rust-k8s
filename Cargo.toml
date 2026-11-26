@@ -76,6 +76,7 @@ ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem", "zeroi
 rsa = { version = "0.9", features = ["sha2"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zstd = "0.13"
 tar = "0.4"
 notify = "8.0"

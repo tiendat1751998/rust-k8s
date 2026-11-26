@@ -144,17 +144,52 @@ pub fn validate_hostname(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
-fn derive_tunnel_url(public_url: Option<&str>, headers: &HeaderMap) -> String {
+fn derive_tunnel_url(public_url: Option<&str>, headers: &HeaderMap) -> Result<String, AppError> {
+    derive_tunnel_url_checked(
+        public_url,
+        headers,
+        cfg!(any(test, feature = "test-support")),
+    )
+}
+
+pub fn derive_tunnel_url_checked(
+    public_url: Option<&str>,
+    headers: &HeaderMap,
+    allow_insecure_fallback: bool,
+) -> Result<String, AppError> {
     if let Some(base) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
         let trimmed = base.trim_end_matches('/');
         let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
             format!("wss://{rest}")
+        } else if trimmed.starts_with("wss://") {
+            trimmed.to_owned()
         } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            if !allow_insecure_fallback {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "PUBLIC_CONTROL_PLANE_URL must use https:// outside test-support (http:// -> ws:// is disabled)",
+                ));
+            }
             format!("ws://{rest}")
         } else {
+            if !allow_insecure_fallback {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "PUBLIC_CONTROL_PLANE_URL must start with https:// or wss://",
+                ));
+            }
             trimmed.to_owned()
         };
-        return format!("{}/api/v1/agents/tunnel", ws_base.trim_end_matches('/'));
+        return Ok(format!(
+            "{}/api/v1/agents/tunnel",
+            ws_base.trim_end_matches('/')
+        ));
+    }
+    if !allow_insecure_fallback {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "PUBLIC_CONTROL_PLANE_URL must be configured before issuing agent enrollment tokens",
+        ));
     }
     if let Some(host) = headers
         .get(header::HOST)
@@ -162,9 +197,9 @@ fn derive_tunnel_url(public_url: Option<&str>, headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
     {
-        return format!("wss://{host}/api/v1/agents/tunnel");
+        return Ok(format!("wss://{host}/api/v1/agents/tunnel"));
     }
-    "wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel".to_owned()
+    Ok("wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel".to_owned())
 }
 
 /// `POST /api/v1/agents/tokens` (`admin`) — Mints a single-use enrollment token (`SHA-256` persisted).
@@ -255,7 +290,7 @@ pub async fn issue_agent_token(
         .disconnect_node_in_workspace(ws.workspace_id, node_id)
         .await;
 
-    let tunnel_url = derive_tunnel_url(state.config.public_control_plane_url.as_deref(), &headers);
+    let tunnel_url = derive_tunnel_url(state.config.public_control_plane_url.as_deref(), &headers)?;
     let enroll_snippet = format!(
         "sudo mkdir -p /etc/k8s-agent && sudo tee /etc/k8s-agent/secrets.env >/dev/null <<'EOF'\n\
          CONTROL_PLANE_URL={tunnel_url}\n\
@@ -410,22 +445,31 @@ mod tests {
     fn derives_tunnel_url_from_public_url_host_header_or_placeholder() {
         let empty = HeaderMap::new();
         assert_eq!(
-            derive_tunnel_url(Some("https://cp.example.com:8443/"), &empty),
+            derive_tunnel_url(Some("https://cp.example.com:8443/"), &empty).unwrap(),
             "wss://cp.example.com:8443/api/v1/agents/tunnel"
         );
         assert_eq!(
-            derive_tunnel_url(Some("http://cp.internal:8080"), &empty),
+            derive_tunnel_url(Some("http://cp.internal:8080"), &empty).unwrap(),
             "ws://cp.internal:8080/api/v1/agents/tunnel"
         );
         let mut with_host = HeaderMap::new();
         with_host.insert(header::HOST, "ops.lan:8080".parse().unwrap());
         assert_eq!(
-            derive_tunnel_url(None, &with_host),
+            derive_tunnel_url(None, &with_host).unwrap(),
             "wss://ops.lan:8080/api/v1/agents/tunnel"
         );
         assert_eq!(
-            derive_tunnel_url(None, &empty),
+            derive_tunnel_url(None, &empty).unwrap(),
             "wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel"
+        );
+
+        // Strict production mode rejects unset PUBLIC_CONTROL_PLANE_URL and plaintext http://
+        assert!(derive_tunnel_url_checked(None, &with_host, false).is_err());
+        assert!(derive_tunnel_url_checked(None, &empty, false).is_err());
+        assert!(derive_tunnel_url_checked(Some("http://cp.internal:8080"), &empty, false).is_err());
+        assert_eq!(
+            derive_tunnel_url_checked(Some("https://cp.example.com:8443/"), &empty, false).unwrap(),
+            "wss://cp.example.com:8443/api/v1/agents/tunnel"
         );
     }
 

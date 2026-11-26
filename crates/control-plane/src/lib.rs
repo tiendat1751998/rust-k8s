@@ -17,6 +17,7 @@ pub mod ha;
 pub mod http;
 pub mod inventory;
 pub mod logs;
+pub mod observability;
 pub mod spa;
 pub mod telemetry;
 pub mod terminal_relay;
@@ -35,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use auth::JwtKeys;
+pub use aws::AwsCredentialProvider;
 pub use config::{AppConfig, HaMode, MasterEncryptionKey};
 pub use crypto::EnvelopeCipher;
 pub use db::AuditChainKey;
@@ -45,9 +47,11 @@ pub use ha::mesh::MeshClient;
 pub use http::build_router;
 #[cfg(any(test, feature = "test-support"))]
 pub use http::build_router_with;
-pub use http::probes::{ReadinessChecks, ReadinessSnapshot};
+pub use http::probes::{HttpMetrics, ReadinessChecks, ReadinessSnapshot};
 pub use inventory::TunnelHub;
+pub use observability::{OtlpExporter, init_tracing};
 pub use telemetry::TelemetryIngestBuffer;
+pub use workloads::k8s_pool::K8sClientPool;
 pub use ws_registry::{ActiveWsGuard, ActiveWsRegistry};
 
 const EVENT_BUS_CAPACITY: usize = 256;
@@ -126,6 +130,10 @@ pub enum SystemEvent {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     },
+    HostShellRevoked {
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    },
 }
 
 /// Shared application state cloned cheaply across Axum handlers and background workers.
@@ -134,6 +142,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<AppConfig>,
     pub crypto: Arc<EnvelopeCipher>,
+    pub aws_provider: Arc<AwsCredentialProvider>,
     pub jwt_keys: Arc<JwtKeys>,
     pub audit_chain_key: Arc<AuditChainKey>,
     pub readiness: watch::Receiver<ReadinessSnapshot>,
@@ -147,6 +156,9 @@ pub struct AppState {
     pub replica_id: Uuid,
     pub draining: Arc<AtomicBool>,
     pub advisory_leader: Arc<AdvisoryLeaderElection>,
+    pub k8s_pool: Arc<K8sClientPool>,
+    pub http_metrics: Arc<HttpMetrics>,
+    pub otlp_exporter: Option<Arc<OtlpExporter>>,
 }
 
 impl AppState {
@@ -157,9 +169,34 @@ impl AppState {
         tunnel_liveness: Arc<AtomicBool>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        let otlp_exporter = config.observability.otlp_endpoint.as_ref().map(|ep| {
+            Arc::new(OtlpExporter::with_config(
+                ep.clone(),
+                config.observability.allow_private_cidrs.clone(),
+            ))
+        });
+        Self::try_new_with_otlp(
+            pool,
+            config,
+            readiness,
+            tunnel_liveness,
+            shutdown,
+            otlp_exporter,
+        )
+    }
+
+    pub fn try_new_with_otlp(
+        pool: PgPool,
+        config: Arc<AppConfig>,
+        readiness: watch::Receiver<ReadinessSnapshot>,
+        tunnel_liveness: Arc<AtomicBool>,
+        shutdown: CancellationToken,
+        otlp_exporter: Option<Arc<OtlpExporter>>,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
 
         let crypto = Arc::new(EnvelopeCipher::from_config(&config)?);
+        let aws_provider = Arc::new(AwsCredentialProvider::new(config.aws.clone())?);
         let jwt_keys = Arc::new(JwtKeys::from_config(&config)?);
         let audit_chain_key = Arc::new(AuditChainKey::derive_from_config(&config));
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
@@ -186,6 +223,7 @@ impl AppState {
             pool,
             config,
             crypto,
+            aws_provider,
             jwt_keys,
             audit_chain_key,
             readiness,
@@ -199,6 +237,9 @@ impl AppState {
             replica_id,
             draining,
             advisory_leader,
+            k8s_pool: Arc::new(K8sClientPool::new()),
+            http_metrics: Arc::new(HttpMetrics::new()),
+            otlp_exporter,
         })
     }
 }

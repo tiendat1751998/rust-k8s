@@ -21,17 +21,15 @@ use control_plane::http::ok_json;
 use control_plane::http::probes::{
     ReadinessChecks, ReadinessSnapshot, probe_once, spawn_readiness_probe,
 };
-use control_plane::telemetry::TelemetryIngestBuffer;
 use control_plane::{
-    AlertSeverity, AppState, EphemeralTokenStore, IncidentEventPayload, SystemEvent, TunnelHub,
-    build_router, build_router_with,
+    AlertSeverity, AppState, IncidentEventPayload, SystemEvent, build_router, build_router_with,
 };
 use serde_json::Value;
 use sqlx::error::{DatabaseError, ErrorKind};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -61,26 +59,14 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
         .unwrap();
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _event_rx) = broadcast::channel(32);
-    let cfg = test_config();
-    let state = AppState {
+    let state = AppState::try_new(
         pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness: readiness_rx,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: Arc::new(TunnelHub::new()),
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-    };
+        test_config(),
+        readiness_rx,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap();
     (state, readiness_tx)
 }
 
@@ -455,21 +441,19 @@ async fn readiness_probe_and_server_shut_down_cleanly_on_cancellation_token() {
         shutdown.child_token(),
     );
 
-    let router = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_shutdown = shutdown.child_token();
+    let server_app = build_router(state.clone());
     let server_handle = tokio::spawn(async move {
-        axum::serve(listener, router)
+        axum::serve(listener, server_app)
             .with_graceful_shutdown(server_shutdown.cancelled_owned())
             .await
     });
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    let probe_req = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(probe_req).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"));

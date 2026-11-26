@@ -1,12 +1,13 @@
 //! SSRF CIDR filter, DNS IP-pinning resolver, and kubeconfig secret parser.
 
 use core::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::ErrorCode;
+use common::ssrf::{IpCidr, is_blocked_domain};
 use secrecy::SecretString;
 use serde_json::Value;
 use url::{Host, Url};
@@ -16,6 +17,7 @@ use crate::error::AppError;
 use crate::workloads::yaml_subset::parse_yaml_or_json;
 
 pub const K8S_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+pub const ALLOWED_K8S_API_PORTS: &[u16] = &[443, 6443, 8443, 10443];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum K8sEndpointPolicy {
@@ -59,45 +61,48 @@ pub struct ValidatedEndpoint {
     pub authority: String,
 }
 
-/// Returns `true` when `ip` falls in loopback, metadata/link-local, CGNAT, unspecified, multicast, or reserved ranges.
+/// Returns `true` when `ip` is blocked by SSRF policy (`fd00:ec2::254`, ULA, NAT64, CGNAT, IMDS, unapproved RFC1918).
 pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_loopback_for_test: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback_for_test),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_ipv4(mapped, allow_loopback_for_test);
-            }
-            let segs = v6.segments();
-            if v6 == Ipv6Addr::LOCALHOST {
-                return !allow_loopback_for_test;
-            }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-                return true;
-            }
-            (segs[0] & 0xffc0) == 0xfe80
-        }
-    }
+    is_ssrf_blocked_ip_with_cidrs(ip, allow_loopback_for_test, &[])
 }
 
-fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback_for_test: bool) -> bool {
-    let oct = v4.octets();
-    if v4.is_loopback() {
-        return !allow_loopback_for_test;
+/// Checks SSRF IP policy honoring configured `ALLOW_PRIVATE_K8S_CIDRS` for RFC1918 LAN clusters.
+pub fn is_ssrf_blocked_ip_with_cidrs(
+    ip: IpAddr,
+    allow_loopback_for_test: bool,
+    allowed_private: &[IpCidr],
+) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if allow_loopback_for_test {
+        return common::ssrf::is_ssrf_blocked_ip_allowing_loopback_for_test(ip, allowed_private);
     }
-    oct[0] == 0
-        || v4.is_link_local()
-        || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-        || v4.is_multicast()
-        || oct[0] >= 240
+    let _ = allow_loopback_for_test;
+    common::ssrf::is_ssrf_blocked_ip(ip, allowed_private)
 }
 
-/// Validates a Kubernetes cluster API URL against scheme, userinfo, query, port, and literal SSRF rules.
+/// Validates a Kubernetes cluster API URL against scheme, port allowlist, query, and SSRF rules.
 pub fn validate_api_endpoint(
     raw: &str,
     policy: K8sEndpointPolicy,
+) -> Result<ValidatedEndpoint, AppError> {
+    validate_api_endpoint_with_cidrs(raw, policy, &[])
+}
+
+/// Validates a Kubernetes cluster API URL honoring configured `ALLOW_PRIVATE_K8S_CIDRS`.
+pub fn validate_api_endpoint_with_cidrs(
+    raw: &str,
+    policy: K8sEndpointPolicy,
+    allowed_private: &[IpCidr],
+) -> Result<ValidatedEndpoint, AppError> {
+    validate_api_endpoint_with_default_port(raw, policy, allowed_private, 6443)
+}
+
+/// Validates a Kubernetes cluster API URL with explicit default HTTPS port (`6443` kubeadm, `443` EKS).
+pub fn validate_api_endpoint_with_default_port(
+    raw: &str,
+    policy: K8sEndpointPolicy,
+    allowed_private: &[IpCidr],
+    default_https_port: u16,
 ) -> Result<ValidatedEndpoint, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 {
@@ -138,17 +143,30 @@ pub fn validate_api_endpoint(
     };
     let port = parsed
         .port()
-        .unwrap_or(if scheme_https { 6443 } else { 80 });
+        .unwrap_or(if scheme_https { default_https_port } else { 80 });
     if port == 0 {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "api_endpoint port must be in 1..=65535",
         ));
     }
+    let is_loopback_target = match host_parsed {
+        Host::Domain(dom) => {
+            let l = dom.trim_end_matches('.').to_ascii_lowercase();
+            l == "localhost" || l.ends_with(".localhost")
+        }
+        Host::Ipv4(v4) => v4.is_loopback(),
+        Host::Ipv6(v6) => v6.is_loopback(),
+    };
+    if !(policy.allow_loopback() && is_loopback_target) && !ALLOWED_K8S_API_PORTS.contains(&port) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "api_endpoint port must be one of 443, 6443, 8443, or 10443",
+        ));
+    }
     let host = match host_parsed {
         Host::Domain(dom) => {
-            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
-            if !policy.allow_loopback() && (lower == "localhost" || lower.ends_with(".localhost")) {
+            if !(policy.allow_loopback() && is_loopback_target) && is_blocked_domain(dom) {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "api_endpoint host is blocked by SSRF policy",
@@ -157,7 +175,11 @@ pub fn validate_api_endpoint(
             dom.to_owned()
         }
         Host::Ipv4(v4) => {
-            if is_ssrf_blocked_ip(IpAddr::V4(v4), policy.allow_loopback()) {
+            if is_ssrf_blocked_ip_with_cidrs(
+                IpAddr::V4(v4),
+                policy.allow_loopback(),
+                allowed_private,
+            ) {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "api_endpoint IP is blocked by SSRF policy",
@@ -166,7 +188,11 @@ pub fn validate_api_endpoint(
             v4.to_string()
         }
         Host::Ipv6(v6) => {
-            if is_ssrf_blocked_ip(IpAddr::V6(v6), policy.allow_loopback()) {
+            if is_ssrf_blocked_ip_with_cidrs(
+                IpAddr::V6(v6),
+                policy.allow_loopback(),
+                allowed_private,
+            ) {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "api_endpoint IPv6 address is blocked by SSRF policy",
@@ -194,8 +220,17 @@ pub async fn resolve_and_pin(
     endpoint: &ValidatedEndpoint,
     policy: K8sEndpointPolicy,
 ) -> Result<Vec<SocketAddr>, AppError> {
+    resolve_and_pin_with_cidrs(endpoint, policy, &[]).await
+}
+
+/// Resolves DNS hostnames upfront and pins validated [`SocketAddr`] honoring `ALLOW_PRIVATE_K8S_CIDRS`.
+pub async fn resolve_and_pin_with_cidrs(
+    endpoint: &ValidatedEndpoint,
+    policy: K8sEndpointPolicy,
+    allowed_private: &[IpCidr],
+) -> Result<Vec<SocketAddr>, AppError> {
     if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        if is_ssrf_blocked_ip(ip, policy.allow_loopback()) {
+        if is_ssrf_blocked_ip_with_cidrs(ip, policy.allow_loopback(), allowed_private) {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "cluster endpoint IP is blocked by SSRF policy",
@@ -230,7 +265,7 @@ pub async fn resolve_and_pin(
         ));
     }
     for addr in &addrs {
-        if is_ssrf_blocked_ip(addr.ip(), policy.allow_loopback()) {
+        if is_ssrf_blocked_ip_with_cidrs(addr.ip(), policy.allow_loopback(), allowed_private) {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
                 "resolved cluster IP is blocked by SSRF policy",

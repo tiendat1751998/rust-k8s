@@ -6,22 +6,26 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Context;
+use secrecy::SecretString;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
+use control_plane::aws::spawn_rds_iam_token_refresher_for_pools;
 use control_plane::backups::spawn_workers as spawn_backup_workers;
-use control_plane::config::{DatabasePoolConfig, RetentionConfig};
+use control_plane::config::{AwsEnvConfig, DatabasePoolConfig, RdsConfig, RetentionConfig};
 use control_plane::db::{
-    connect_migrator_pool, connect_pool, ensure_upcoming_partitions, run_migrations_with_config,
+    connect_migrator_pool_with_rds, connect_pool_from_config, ensure_upcoming_partitions,
+    run_migrations_with_rds,
 };
 use control_plane::ha::drain::{
     DrainHandles, run_healthcheck_cli, run_until_shutdown, start_cluster_ha,
 };
 use control_plane::http::probes::spawn_readiness_probe_with_interval;
 use control_plane::telemetry::{spawn_ingest_worker, spawn_rollup_worker_only};
-use control_plane::{AppConfig, AppState, ReadinessSnapshot, build_router, service_info};
+use control_plane::{
+    AppConfig, AppState, OtlpExporter, ReadinessSnapshot, build_router, init_tracing, service_info,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,9 +38,13 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("loading control-plane configuration")?,
     );
-    let filter = EnvFilter::try_new(&config.log_filter)
-        .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let otlp_exporter = config.observability.otlp_endpoint.as_ref().map(|ep| {
+        Arc::new(OtlpExporter::with_config(
+            ep.clone(),
+            config.observability.allow_private_cidrs.clone(),
+        ))
+    });
+    init_tracing(&config, otlp_exporter.as_deref())?;
 
     if !config.security.cookie_secure {
         tracing::warn!("APP_COOKIE_SECURE is false; refresh cookies will NOT carry Secure flag");
@@ -49,9 +57,11 @@ async fn main() -> anyhow::Result<()> {
         config.migrator_database_url(),
         &config.db_pool,
         &config.retention,
+        &config.rds,
+        &config.aws,
     )
     .await?;
-    let pool = connect_pool(config.database_url(), &config.db_pool)
+    let pool = connect_pool_from_config(&config)
         .await
         .context("connecting PostgreSQL 16 runtime pool")?;
     let chain_key = config.derive_audit_chain_key();
@@ -71,12 +81,13 @@ async fn main() -> anyhow::Result<()> {
         config.timings.readiness_probe_interval,
     );
 
-    let state = AppState::try_new(
+    let state = AppState::try_new_with_otlp(
         pool.clone(),
         config.clone(),
         readiness_rx,
         tunnel_liveness.clone(),
         shutdown.clone(),
+        otlp_exporter.clone(),
     )
     .context("initializing control-plane runtime state")?;
 
@@ -95,12 +106,38 @@ async fn main() -> anyhow::Result<()> {
         probe_handle,
         spawn_rollup_worker_only(&state, migrator_pool.clone()),
         control_plane::inventory::spawn_cluster_probe_worker(&state),
+        control_plane::inventory::shell_approval::spawn_host_shell_revocation_listener(
+            state.clone(),
+            worker_shutdown.child_token(),
+        ),
         control_plane::alerts::spawn_evaluator(&state),
         control_plane::automation::spawn_runner(&state),
     ];
     background_handles.extend(spawn_backup_workers(&state));
     if let Some(siem_handle) = control_plane::automation::spawn_audit_siem_worker(&state) {
         background_handles.push(siem_handle);
+    }
+    let mut iam_pools = vec![(
+        pool.clone(),
+        SecretString::from(config.database_url().to_owned()),
+    )];
+    if let (Some(mig), Some(url)) = (migrator_pool.as_ref(), config.migrator_database_url()) {
+        iam_pools.push((mig.clone(), SecretString::from(url.to_owned())));
+    }
+    if let Some(iam_handle) = spawn_rds_iam_token_refresher_for_pools(
+        iam_pools,
+        config.rds.clone(),
+        config.aws.clone(),
+        worker_shutdown.child_token(),
+    )
+    .context("initializing RDS IAM token refresher")?
+    {
+        background_handles.push(iam_handle);
+    }
+    if let Some(ref otlp) = otlp_exporter
+        && let Some(otlp_handle) = otlp.spawn_worker(worker_shutdown.child_token())
+    {
+        background_handles.push(otlp_handle);
     }
     let mesh_handle = cluster_runtime.map(|rt| {
         background_handles.extend(rt.background_handles);
@@ -122,6 +159,12 @@ async fn main() -> anyhow::Result<()> {
         "control-plane HTTP kernel listening"
     );
 
+    let mtls_handle = control_plane::http::server::bind_and_spawn_optional_agent_mtls_listener(
+        &config,
+        router.clone(),
+        &http_shutdown,
+    )
+    .await?;
     let keepalive = config.ha.http_keepalive_timeout;
     let http_tok = http_shutdown.clone();
     let http_handle = tokio::spawn(async move {
@@ -139,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
         ingest_shutdown,
         worker_shutdown,
         http_handle,
+        mtls_handle,
         mesh_handle,
         ingest_handle,
         background_handles,
@@ -159,6 +203,8 @@ async fn run_migrator_boot_with_url(
     raw_url: Option<&str>,
     db_pool: &DatabasePoolConfig,
     retention: &RetentionConfig,
+    rds: &RdsConfig,
+    aws: &AwsEnvConfig,
 ) -> anyhow::Result<Option<sqlx::PgPool>> {
     let Some(trimmed) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -167,8 +213,8 @@ async fn run_migrator_boot_with_url(
     tracing::info!(
         "MIGRATOR_DATABASE_URL configured; applying schema migrations and upcoming partitions"
     );
-    run_migrations_with_config(trimmed, db_pool).await?;
-    let migrator_pool = connect_migrator_pool(trimmed, db_pool).await?;
+    run_migrations_with_rds(trimmed, db_pool, rds, aws).await?;
+    let migrator_pool = connect_migrator_pool_with_rds(trimmed, db_pool, rds, aws).await?;
 
     if let Err(err) = ensure_upcoming_partitions(&migrator_pool, chrono::Utc::now(), retention)
         .await
@@ -209,16 +255,25 @@ mod tests {
 
     #[tokio::test]
     async fn migrator_boot_skips_when_unset_or_blank_and_redacts_invalid_dsn() {
-        let db = test_db_cfg();
-        let ret = test_retention();
+        use control_plane::config::RdsAuthMode;
+
+        let (db, ret, aws) = (
+            test_db_cfg(),
+            test_retention(),
+            AwsEnvConfig::empty_defaults(),
+        );
+        let rds = RdsConfig {
+            ca_bundle_path: None,
+            auth_mode: RdsAuthMode::Password,
+        };
         assert!(
-            run_migrator_boot_with_url(None, &db, &ret)
+            run_migrator_boot_with_url(None, &db, &ret, &rds, &aws)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            run_migrator_boot_with_url(Some("   \t"), &db, &ret)
+            run_migrator_boot_with_url(Some("   \t"), &db, &ret, &rds, &aws)
                 .await
                 .unwrap()
                 .is_none()
@@ -226,10 +281,9 @@ mod tests {
 
         let secret = "MigratorBootSecret_8821";
         let malformed = format!("://k8sagents_migrator:{secret}@127.0.0.1/k8sagents");
-        let err = run_migrator_boot_with_url(Some(&malformed), &db, &ret)
+        let err = run_migrator_boot_with_url(Some(&malformed), &db, &ret, &rds, &aws)
             .await
             .unwrap_err();
-        assert!(!err.to_string().contains(secret));
-        assert!(!format!("{err:?}").contains(secret));
+        assert!(!err.to_string().contains(secret) && !format!("{err:?}").contains(secret));
     }
 }

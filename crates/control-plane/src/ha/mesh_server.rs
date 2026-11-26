@@ -383,8 +383,14 @@ async fn bridge_socket_to_agent_handle(
                     };
                     match frame.kind {
                         FrameKind::StreamData => {
-                            if handle.send_data(frame.payload).await.is_err() {
-                                break;
+                            match tokio::time::timeout(
+                                WS_PING_SEND_TIMEOUT,
+                                handle.send_data(frame.payload),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) | Err(_) => break,
                             }
                         }
                         FrameKind::StreamClose => {

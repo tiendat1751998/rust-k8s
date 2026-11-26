@@ -83,6 +83,12 @@ fn make_in_memory_state(
         replica_id: uuid::Uuid::new_v4(),
         draining: Arc::new(AtomicBool::new(false)),
         advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
+        aws_provider: Arc::new(
+            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
+        ),
+        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
+        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
+        otlp_exporter: None,
     };
     (state, hub)
 }
@@ -107,6 +113,7 @@ fn seed_in_memory_node(
         os_arch: None,
         status: NodeStatus::Offline,
         host_shell_enabled: false,
+        host_shell_approved: false,
         last_heartbeat_at: None,
         checked_at: None,
         metadata: json!({}),

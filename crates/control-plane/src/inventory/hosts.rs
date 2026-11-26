@@ -47,6 +47,7 @@ pub struct HostSummaryDto {
     pub agent_version: Option<String>,
     pub os_arch: Option<String>,
     pub host_shell_enabled: bool,
+    pub host_shell_approved: bool,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub checked_at: Option<DateTime<Utc>>,
     pub metadata: serde_json::Value,
@@ -123,7 +124,7 @@ pub async fn list_hosts(
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
-                agent_version, os_arch, host_shell_enabled, last_heartbeat_at, \
+                agent_version, os_arch, host_shell_enabled, host_shell_approved, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE workspace_id = ",
     );
@@ -211,7 +212,7 @@ pub async fn get_host(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
-                agent_version, os_arch, host_shell_enabled, last_heartbeat_at, \
+                agent_version, os_arch, host_shell_enabled, host_shell_approved, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE id = $1 AND workspace_id = $2",
     )
@@ -319,6 +320,9 @@ fn map_host_row(
     let status = row.try_get::<String, _>("status")?.parse()?;
     let metadata: sqlx::types::Json<serde_json::Value> = row.try_get("metadata")?;
 
+    let db_enabled: bool = row.try_get("host_shell_enabled")?;
+    let approved: bool = row.try_get("host_shell_approved")?;
+
     Ok(HostSummaryDto {
         id: node_id,
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
@@ -328,7 +332,8 @@ fn map_host_row(
         status,
         agent_version: row.try_get("agent_version")?,
         os_arch: row.try_get("os_arch")?,
-        host_shell_enabled: row.try_get("host_shell_enabled")?,
+        host_shell_enabled: db_enabled && approved,
+        host_shell_approved: approved,
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
         checked_at: row.try_get("checked_at")?,
         metadata: metadata.0,

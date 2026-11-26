@@ -27,6 +27,21 @@ pub const ALL_ADVISORY_LOCKS: [i64; 6] = [
 const DEFAULT_ELECTION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
+#[derive(Clone)]
+enum ConnectSource {
+    Pool(PgPool),
+    Static(Box<PgConnectOptions>),
+}
+
+impl ConnectSource {
+    fn current_options(&self) -> PgConnectOptions {
+        match self {
+            Self::Pool(pool) => pool.connect_options().as_ref().clone(),
+            Self::Static(opts) => opts.as_ref().clone(),
+        }
+    }
+}
+
 /// Holds leader-election state for cluster singleton background workers.
 #[derive(Debug)]
 pub struct AdvisoryLeaderElection {
@@ -83,19 +98,32 @@ impl AdvisoryLeaderElection {
         }
     }
 
-    /// Spawns a persistent single-connection supervisor holding session advisory locks.
+    /// Spawns a persistent single-connection supervisor reading fresh `pool.connect_options()` on every reconnect.
     pub fn spawn(self: &Arc<Self>, pool: &PgPool, shutdown: CancellationToken) -> JoinHandle<()> {
-        self.spawn_with_interval(
-            pool.connect_options().as_ref().clone(),
+        self.spawn_loop(
+            ConnectSource::Pool(pool.clone()),
             DEFAULT_ELECTION_POLL_INTERVAL,
             shutdown,
         )
     }
 
-    /// Spawns the supervisor with a custom poll interval (used in HA failover tests).
+    /// Spawns the supervisor with explicit `PgConnectOptions` and a custom poll interval.
     pub fn spawn_with_interval(
         self: &Arc<Self>,
         connect_options: PgConnectOptions,
+        poll_interval: Duration,
+        shutdown: CancellationToken,
+    ) -> JoinHandle<()> {
+        self.spawn_loop(
+            ConnectSource::Static(Box::new(connect_options)),
+            poll_interval,
+            shutdown,
+        )
+    }
+
+    fn spawn_loop(
+        self: &Arc<Self>,
+        source: ConnectSource,
         poll_interval: Duration,
         shutdown: CancellationToken,
     ) -> JoinHandle<()> {
@@ -112,6 +140,7 @@ impl AdvisoryLeaderElection {
 
             loop {
                 if conn.is_none() {
+                    let connect_options = source.current_options();
                     match PgConnection::connect_with(&connect_options).await {
                         Ok(c) => {
                             conn = Some(c);

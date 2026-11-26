@@ -1,10 +1,15 @@
 //! Host inventory, outbound agent WebSocket tunnel hub, and per-node enrollment tokens.
 
 pub mod cluster_crypto;
+pub mod cluster_eks;
 pub mod clusters;
 pub mod hosts;
+mod mtls_auth;
 pub mod node_state;
+pub mod pki;
 pub mod pty_proxy;
+pub mod pty_recording;
+pub mod shell_approval;
 pub mod tokens;
 pub mod tunnel_cluster;
 pub mod tunnel_fleet;
@@ -16,13 +21,14 @@ use core::fmt;
 use core::str::FromStr;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 
 pub use clusters::spawn_cluster_probe_worker;
+pub use mtls_auth::AgentMtlsPeer;
 pub use node_state::{
     ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, StreamChunk, TunnelPushEvent,
     evaluate_heartbeat_staleness,
@@ -119,11 +125,22 @@ impl FromStr for NodeStatus {
 pub fn rest_router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/agents/tokens", post(tokens::issue_agent_token))
+        .route("/api/v1/agents/enroll", post(pki::enroll_agent))
+        .route("/api/v1/agents/renew", post(pki::renew_agent))
         .route("/api/v1/agents", get(hosts::list_connected_agents))
         .route("/api/v1/hosts", get(hosts::list_hosts))
+        .route("/api/v1/hosts/enroll-tokens", post(pki::issue_enroll_token))
         .route(
             "/api/v1/hosts/{id}",
             get(hosts::get_host).delete(hosts::delete_host),
+        )
+        .route(
+            "/api/v1/hosts/{id}/revoke-cert",
+            post(pki::revoke_host_cert),
+        )
+        .route(
+            "/api/v1/hosts/{id}/shell-approval",
+            patch(shell_approval::update_host_shell_approval),
         )
         .route(
             "/api/v1/clusters",

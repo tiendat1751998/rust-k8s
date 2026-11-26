@@ -5,13 +5,21 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use common::ErrorCode;
+use common::ssrf::IpCidr;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::error::AppError;
 use crate::workloads::k8s_ssrf::{
-    K8sEndpointPolicy, KubeconfigCredentials, ValidatedEndpoint, resolve_and_pin,
+    K8sEndpointPolicy, KubeconfigCredentials, ValidatedEndpoint, resolve_and_pin_with_cidrs,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NegotiatedProto {
+    Http1,
+    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+    Http2,
+}
 
 pub enum PinnedStream {
     Plain(TcpStream),
@@ -63,13 +71,22 @@ impl AsyncWrite for PinnedStream {
     }
 }
 
-pub(crate) async fn connect_pinned_stream(
+pub(crate) async fn connect_pinned_stream_with_options(
     endpoint: &ValidatedEndpoint,
     policy: K8sEndpointPolicy,
+    allowed_private: &[IpCidr],
     creds: &KubeconfigCredentials,
+    allow_insecure_tls: bool,
+    enable_h2: bool,
     connect_timeout: Duration,
-) -> Result<PinnedStream, AppError> {
-    let addrs = resolve_and_pin(endpoint, policy).await?;
+) -> Result<(PinnedStream, NegotiatedProto), AppError> {
+    if creds.insecure_skip_tls_verify && !allow_insecure_tls {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "kubeconfig insecure-skip-tls-verify is disallowed (ALLOW_INSECURE_K8S_TLS=false)",
+        ));
+    }
+    let addrs = resolve_and_pin_with_cidrs(endpoint, policy, allowed_private).await?;
     tokio::time::timeout(connect_timeout, async {
         let mut last_err: Option<std::io::Error> = None;
         let mut connected: Option<TcpStream> = None;
@@ -91,11 +108,11 @@ pub(crate) async fn connect_pinned_stream(
         })?;
 
         if !endpoint.scheme_https {
-            return Ok(PinnedStream::Plain(tcp));
+            return Ok((PinnedStream::Plain(tcp), NegotiatedProto::Http1));
         }
         #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
         {
-            let tls_cfg = build_rustls_config(creds)?;
+            let tls_cfg = build_rustls_config(creds, allow_insecure_tls, enable_h2)?;
             let server_name = rustls_pki_types::ServerName::try_from(endpoint.host.clone())
                 .map_err(|_| {
                     AppError::new(
@@ -111,11 +128,16 @@ pub(crate) async fn connect_pinned_stream(
                     "Kubernetes API TLS handshake failed",
                 )
             })?;
-            Ok(PinnedStream::Tls(Box::new(tls)))
+            let proto = if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                NegotiatedProto::Http2
+            } else {
+                NegotiatedProto::Http1
+            };
+            Ok((PinnedStream::Tls(Box::new(tls)), proto))
         }
         #[cfg(all(target_os = "windows", target_env = "gnu"))]
         {
-            let _unused = (tcp, creds);
+            let _unused = (tcp, creds, enable_h2);
             Err(AppError::new(
                 ErrorCode::InternalError,
                 "HTTPS TLS transport to Kubernetes requires non-windows-gnu build",
@@ -204,10 +226,21 @@ impl rustls::client::danger::ServerCertVerifier for InsecureSkipVerifier {
 }
 
 #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-fn build_rustls_config(creds: &KubeconfigCredentials) -> Result<rustls::ClientConfig, AppError> {
+fn build_rustls_config(
+    creds: &KubeconfigCredentials,
+    allow_insecure_tls: bool,
+    enable_h2: bool,
+) -> Result<rustls::ClientConfig, AppError> {
     use rustls_pki_types::{
         CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
     };
+
+    if creds.insecure_skip_tls_verify && !allow_insecure_tls {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "kubeconfig insecure-skip-tls-verify is forbidden when ALLOW_INSECURE_K8S_TLS=false",
+        ));
+    }
 
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca) = &creds.ca_pem {
@@ -232,33 +265,38 @@ fn build_rustls_config(creds: &KubeconfigCredentials) -> Result<rustls::ClientCo
     } else {
         base.with_root_certificates(roots)
     };
-    if let (Some(cert_pem), Some(key_pem)) = (&creds.client_cert_pem, &creds.client_key_pem) {
-        let certs: Vec<CertificateDer<'static>> = parse_pem_blocks(cert_pem)?
-            .into_iter()
-            .filter(|(l, _)| l == "CERTIFICATE")
-            .map(|(_, d)| CertificateDer::from(d))
-            .collect();
-        let key = parse_pem_blocks(key_pem)?
-            .into_iter()
-            .find_map(|(l, d)| match l.as_str() {
-                "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(d))),
-                "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(d))),
-                "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(d))),
-                _ => None,
-            })
-            .ok_or_else(|| {
+    let mut cfg =
+        if let (Some(cert_pem), Some(key_pem)) = (&creds.client_cert_pem, &creds.client_key_pem) {
+            let certs: Vec<CertificateDer<'static>> = parse_pem_blocks(cert_pem)?
+                .into_iter()
+                .filter(|(l, _)| l == "CERTIFICATE")
+                .map(|(_, d)| CertificateDer::from(d))
+                .collect();
+            let key = parse_pem_blocks(key_pem)?
+                .into_iter()
+                .find_map(|(l, d)| match l.as_str() {
+                    "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(d))),
+                    "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(d))),
+                    "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(d))),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "kubeconfig client-key-data missing valid private key",
+                    )
+                })?;
+            wants_auth.with_client_auth_cert(certs, key).map_err(|_| {
                 AppError::new(
                     ErrorCode::InvalidInput,
-                    "kubeconfig client-key-data missing valid private key",
+                    "invalid kubeconfig client certificate/key pair",
                 )
-            })?;
-        wants_auth.with_client_auth_cert(certs, key).map_err(|_| {
-            AppError::new(
-                ErrorCode::InvalidInput,
-                "invalid kubeconfig client certificate/key pair",
-            )
-        })
-    } else {
-        Ok(wants_auth.with_no_client_auth())
+            })?
+        } else {
+            wants_auth.with_no_client_auth()
+        };
+    if enable_h2 {
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     }
+    Ok(cfg)
 }

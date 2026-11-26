@@ -10,6 +10,9 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use common::{UserId, WorkspaceId};
+use secrecy::ExposeSecret;
+#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+use sqlx::postgres::PgSslMode;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -22,7 +25,8 @@ pub use partitions::{
     ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits, prune_expired_partitions,
 };
 
-use crate::config::DatabasePoolConfig;
+use crate::aws::{AwsCredentialProvider, fetch_rds_auth_token};
+use crate::config::{AppConfig, AwsEnvConfig, DatabasePoolConfig, RdsAuthMode, RdsConfig};
 
 /// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0008_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -47,10 +51,76 @@ fn parse_pg_connect_options(database_url: &str) -> anyhow::Result<PgConnectOptio
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))
 }
 
-/// Builds the runtime PostgreSQL 16 connection pool from [`DatabasePoolConfig`].
-#[tracing::instrument(skip(database_url, cfg))]
-pub async fn connect_pool(database_url: &str, cfg: &DatabasePoolConfig) -> anyhow::Result<PgPool> {
-    let options = parse_pg_connect_options(database_url)?;
+/// Builds `PgConnectOptions` applying RDS TLS (`Require` default in prod; `VerifyFull` + CA bundle if set) and optional IAM token.
+pub fn build_pg_connect_options(
+    database_url: &str,
+    rds: &RdsConfig,
+    iam_password: Option<&str>,
+    enforce_prod_tls: bool,
+) -> anyhow::Result<PgConnectOptions> {
+    let mut options = parse_pg_connect_options(database_url)?;
+    if let Some(pw) = iam_password {
+        options = options.password(pw);
+    }
+    #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+    {
+        if let Some(ref ca_path) = rds.ca_bundle_path {
+            options = options
+                .ssl_mode(PgSslMode::VerifyFull)
+                .ssl_root_cert(ca_path);
+        } else if enforce_prod_tls {
+            options = options.ssl_mode(PgSslMode::Require);
+        }
+    }
+    #[cfg(all(target_os = "windows", target_env = "gnu"))]
+    let _unused = (rds, enforce_prod_tls);
+    Ok(options)
+}
+
+async fn resolve_pg_connect_options_with_iam(
+    url: &str,
+    rds: &RdsConfig,
+    aws: &AwsEnvConfig,
+    enforce_prod_tls: bool,
+) -> anyhow::Result<PgConnectOptions> {
+    let base_opts = build_pg_connect_options(url, rds, None, enforce_prod_tls)?;
+    if rds.auth_mode != RdsAuthMode::Iam {
+        return Ok(base_opts);
+    }
+    let region = aws
+        .region
+        .as_deref()
+        .context("AWS_REGION is required when RDS_AUTH_MODE=iam")?;
+    let provider = AwsCredentialProvider::new(aws.clone())?;
+    let token = fetch_rds_auth_token(
+        &provider,
+        base_opts.get_host(),
+        base_opts.get_port(),
+        region,
+        base_opts.get_username(),
+    )
+    .await?;
+    Ok(base_opts.password(token.expose_secret()))
+}
+
+/// Builds the runtime PostgreSQL 16 pool from [`AppConfig`] (RDS TLS + optional RDS IAM auth).
+#[tracing::instrument(skip(config))]
+pub async fn connect_pool_from_config(config: &AppConfig) -> anyhow::Result<PgPool> {
+    let enforce_prod_tls = !cfg!(any(test, feature = "test-support"));
+    let options = resolve_pg_connect_options_with_iam(
+        config.database_url(),
+        &config.rds,
+        &config.aws,
+        enforce_prod_tls,
+    )
+    .await?;
+    connect_pool_with_options(options, &config.db_pool).await
+}
+
+async fn connect_pool_with_options(
+    options: PgConnectOptions,
+    cfg: &DatabasePoolConfig,
+) -> anyhow::Result<PgPool> {
     PgPoolOptions::new()
         .min_connections(cfg.min_connections)
         .max_connections(cfg.max_connections)
@@ -63,6 +133,13 @@ pub async fn connect_pool(database_url: &str, cfg: &DatabasePoolConfig) -> anyho
         .map_err(|err| anyhow::anyhow!("connecting PostgreSQL pool: {err}"))
 }
 
+/// Builds the runtime PostgreSQL 16 connection pool from [`DatabasePoolConfig`].
+#[tracing::instrument(skip(database_url, cfg))]
+pub async fn connect_pool(database_url: &str, cfg: &DatabasePoolConfig) -> anyhow::Result<PgPool> {
+    let options = parse_pg_connect_options(database_url)?;
+    connect_pool_with_options(options, cfg).await
+}
+
 /// Builds the dedicated migrator PostgreSQL 16 pool from [`DatabasePoolConfig`].
 #[tracing::instrument(skip(migrator_url, cfg))]
 pub async fn connect_migrator_pool(
@@ -70,6 +147,31 @@ pub async fn connect_migrator_pool(
     cfg: &DatabasePoolConfig,
 ) -> anyhow::Result<PgPool> {
     let options = parse_pg_connect_options(migrator_url)?;
+    connect_migrator_pool_with_options(options, cfg).await
+}
+
+/// Builds the dedicated migrator PostgreSQL 16 pool honoring [`RdsConfig`] TLS & optional IAM auth.
+#[tracing::instrument(skip(migrator_url, cfg, rds, aws))]
+pub async fn connect_migrator_pool_with_rds(
+    migrator_url: &str,
+    cfg: &DatabasePoolConfig,
+    rds: &RdsConfig,
+    aws: &AwsEnvConfig,
+) -> anyhow::Result<PgPool> {
+    let options = resolve_pg_connect_options_with_iam(
+        migrator_url,
+        rds,
+        aws,
+        !cfg!(any(test, feature = "test-support")),
+    )
+    .await?;
+    connect_migrator_pool_with_options(options, cfg).await
+}
+
+async fn connect_migrator_pool_with_options(
+    options: PgConnectOptions,
+    cfg: &DatabasePoolConfig,
+) -> anyhow::Result<PgPool> {
     PgPoolOptions::new()
         .min_connections(1)
         .max_connections(cfg.migrator_max_connections)
@@ -86,6 +188,23 @@ pub async fn run_migrations_with_config(
     cfg: &DatabasePoolConfig,
 ) -> anyhow::Result<()> {
     let pool = connect_migrator_pool(migrator_url, cfg).await?;
+    let result = MIGRATOR
+        .run(&pool)
+        .await
+        .context("applying embedded PostgreSQL schema migrations");
+    pool.close().await;
+    result
+}
+
+/// Applies all embedded schema migrations honoring [`RdsConfig`] TLS & optional IAM auth.
+#[tracing::instrument(skip(migrator_url, cfg, rds, aws))]
+pub async fn run_migrations_with_rds(
+    migrator_url: &str,
+    cfg: &DatabasePoolConfig,
+    rds: &RdsConfig,
+    aws: &AwsEnvConfig,
+) -> anyhow::Result<()> {
+    let pool = connect_migrator_pool_with_rds(migrator_url, cfg, rds, aws).await?;
     let result = MIGRATOR
         .run(&pool)
         .await

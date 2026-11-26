@@ -1,12 +1,13 @@
-//! Direct LAN `:6443` Kubernetes HTTP/WS client enforcing `800 ms` dial timeout and `5s` RPC deadline.
+//! Direct LAN / EKS Kubernetes HTTP/WS client enforcing SSRF pinning, TLS policy, pooled connections, and `5s` RPC deadlines.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use common::ErrorCode;
+use common::ssrf::IpCidr;
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use secrecy::ExposeSecret;
@@ -18,23 +19,29 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
-use crate::workloads::k8s_tls::connect_pinned_stream;
+use crate::workloads::k8s_pool::{EksStsAuth, PooledHttpTransport, PooledSendParams};
+use crate::workloads::k8s_ssrf::validate_api_endpoint_with_cidrs;
+use crate::workloads::k8s_tls::connect_pinned_stream_with_options;
 
 pub use crate::workloads::k8s_ssrf::{
     K8S_CONNECT_TIMEOUT, K8sEndpointPolicy, KubeconfigCredentials, ValidatedEndpoint,
-    is_ssrf_blocked_ip, resolve_and_pin, validate_api_endpoint,
+    is_ssrf_blocked_ip, is_ssrf_blocked_ip_with_cidrs, resolve_and_pin, resolve_and_pin_with_cidrs,
+    validate_api_endpoint,
 };
 pub use crate::workloads::k8s_tls::PinnedStream;
 
 pub const K8S_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_K8S_JSON_BYTES: usize = 4 * 1024 * 1024;
 
-/// DNS-pinned Kubernetes `:6443` client enforcing `800 ms` dial timeout, `5s` RPC deadline, and SSRF policy.
+/// DNS-pinned Kubernetes API client supporting pooled HTTP/1+HTTP/2 TLS reuse and live EKS STS auth.
 #[derive(Clone, Debug)]
 pub struct K8sClient {
     endpoint: ValidatedEndpoint,
     policy: K8sEndpointPolicy,
+    allowed_private_cidrs: Arc<[IpCidr]>,
     creds: Arc<KubeconfigCredentials>,
+    allow_insecure_tls: bool,
+    eks_auth: Option<Arc<EksStsAuth>>,
+    transport: Arc<PooledHttpTransport>,
     connect_timeout: Duration,
     rpc_timeout: Duration,
 }
@@ -45,10 +52,36 @@ impl K8sClient {
         kubeconfig_bytes: Option<&[u8]>,
         policy: K8sEndpointPolicy,
     ) -> Result<Self, AppError> {
+        Self::from_cluster_spec(
+            api_endpoint,
+            kubeconfig_bytes,
+            policy,
+            &[],
+            false,
+            None,
+            None,
+        )
+    }
+
+    pub fn from_cluster_spec(
+        api_endpoint: Option<&str>,
+        kubeconfig_bytes: Option<&[u8]>,
+        policy: K8sEndpointPolicy,
+        allowed_private_cidrs: &[IpCidr],
+        allow_insecure_tls: bool,
+        eks_auth: Option<Arc<EksStsAuth>>,
+        pooled_transport: Option<Arc<PooledHttpTransport>>,
+    ) -> Result<Self, AppError> {
         let creds = match kubeconfig_bytes {
             Some(bytes) if !bytes.is_empty() => KubeconfigCredentials::parse_bytes(bytes)?,
             _ => KubeconfigCredentials::default(),
         };
+        if creds.insecure_skip_tls_verify && !allow_insecure_tls {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "kubeconfig insecure-skip-tls-verify is disallowed (ALLOW_INSECURE_K8S_TLS=false)",
+            ));
+        }
         let raw_ep = api_endpoint
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -59,11 +92,15 @@ impl K8sClient {
                     "Kubernetes cluster requires api_endpoint or kubeconfig server",
                 )
             })?;
-        let endpoint = validate_api_endpoint(raw_ep, policy)?;
+        let endpoint = validate_api_endpoint_with_cidrs(raw_ep, policy, allowed_private_cidrs)?;
         Ok(Self {
             endpoint,
             policy,
+            allowed_private_cidrs: Arc::from(allowed_private_cidrs),
             creds: Arc::new(creds),
+            allow_insecure_tls,
+            eks_auth,
+            transport: pooled_transport.unwrap_or_else(|| Arc::new(PooledHttpTransport::new())),
             connect_timeout: K8S_CONNECT_TIMEOUT,
             rpc_timeout: K8S_RPC_TIMEOUT,
         })
@@ -84,7 +121,11 @@ impl K8sClient {
         Ok(Self {
             endpoint,
             policy,
+            allowed_private_cidrs: Arc::from([]),
             creds: Arc::new(creds),
+            allow_insecure_tls: false,
+            eks_auth: None,
+            transport: Arc::new(PooledHttpTransport::new()),
             connect_timeout: K8S_CONNECT_TIMEOUT,
             rpc_timeout: K8S_RPC_TIMEOUT,
         })
@@ -97,7 +138,27 @@ impl K8sClient {
         self
     }
 
-    fn build_http_request(
+    async fn resolve_auth_header(&self) -> Result<Option<HeaderValue>, AppError> {
+        if let Some(ref eks) = self.eks_auth {
+            let tok = eks.bearer_token().await?;
+            let mut val = Zeroizing::new(format!("Bearer {}", tok.expose_secret()));
+            let hdr = HeaderValue::from_str(&val)
+                .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid EKS bearer token"))?;
+            val.zeroize();
+            return Ok(Some(hdr));
+        }
+        if let Some(ref tok) = self.creds.bearer_token {
+            let mut val = Zeroizing::new(format!("Bearer {}", tok.expose_secret()));
+            let hdr = HeaderValue::from_str(&val).map_err(|_| {
+                AppError::new(ErrorCode::InvalidInput, "invalid Kubernetes bearer token")
+            })?;
+            val.zeroize();
+            return Ok(Some(hdr));
+        }
+        Ok(None)
+    }
+
+    async fn build_http_request(
         &self,
         method: Method,
         path_and_query: &str,
@@ -113,13 +174,8 @@ impl K8sClient {
         if let Some(ct) = content_type {
             builder = builder.header(http::header::CONTENT_TYPE, ct);
         }
-        if let Some(ref tok) = self.creds.bearer_token {
-            let mut val = Zeroizing::new(format!("Bearer {}", tok.expose_secret()));
-            let hdr = HeaderValue::from_str(&val).map_err(|_| {
-                AppError::new(ErrorCode::InvalidInput, "invalid Kubernetes bearer token")
-            })?;
-            val.zeroize();
-            builder = builder.header(http::header::AUTHORIZATION, hdr);
+        if let Some(auth_hdr) = self.resolve_auth_header().await? {
+            builder = builder.header(http::header::AUTHORIZATION, auth_hdr);
         }
         builder
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
@@ -133,74 +189,23 @@ impl K8sClient {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<(StatusCode, Value), AppError> {
-        let req = self.build_http_request(method, path_and_query, content_type, body)?;
-        let stream = connect_pinned_stream(
-            &self.endpoint,
-            self.policy,
-            &self.creds,
-            self.connect_timeout,
-        )
-        .await?;
-        let cancel = CancellationToken::new();
-        let conn_cancel = cancel.clone();
-        let req_cancel = cancel.clone();
-
-        tokio::time::timeout(self.rpc_timeout, async move {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "k8s http1 handshake failed");
-                    AppError::new(
-                        ErrorCode::AgentUnreachable,
-                        "Kubernetes API handshake failed",
-                    )
-                })?;
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    () = conn_cancel.cancelled() => {}
-                    res = conn => {
-                        if let Err(err) = res {
-                            tracing::debug!(error = %err, "k8s http1 connection closed");
-                        }
-                    }
-                }
-            });
-            let resp = sender.send_request(req).await.map_err(|err| {
-                tracing::warn!(error = %err, "k8s API request failed");
-                AppError::new(ErrorCode::AgentUnreachable, "Kubernetes API request failed")
-            })?;
-            let status = resp.status();
-            let collected = Limited::new(resp.into_body(), MAX_K8S_JSON_BYTES)
-                .collect()
-                .await
-                .map_err(|err| {
-                    if err.is::<LengthLimitError>() {
-                        AppError::new(
-                            ErrorCode::AgentUnreachable,
-                            "Kubernetes API response exceeded 4 MiB safety limit",
-                        )
-                    } else {
-                        tracing::warn!(error = %err, "k8s response body read failed");
-                        AppError::new(
-                            ErrorCode::AgentUnreachable,
-                            "Kubernetes API response read failed",
-                        )
-                    }
-                })?;
-            req_cancel.cancel();
-            let bytes = collected.to_bytes();
-            let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            Ok((status, json))
-        })
-        .await
-        .map_err(|_| {
-            cancel.cancel();
-            AppError::new(
-                ErrorCode::UpstreamTimeout,
-                "Kubernetes API request exceeded 5s deadline",
+        let req = self
+            .build_http_request(method, path_and_query, content_type, body)
+            .await?;
+        self.transport
+            .send_json_request(
+                PooledSendParams {
+                    endpoint: &self.endpoint,
+                    policy: self.policy,
+                    allowed_private: &self.allowed_private_cidrs,
+                    creds: &self.creds,
+                    allow_insecure_tls: self.allow_insecure_tls,
+                    connect_timeout: self.connect_timeout,
+                    rpc_timeout: self.rpc_timeout,
+                },
+                req,
             )
-        })?
+            .await
     }
 
     pub async fn probe_version(&self) -> Result<String, AppError> {
@@ -235,11 +240,16 @@ impl K8sClient {
         if let Some(c) = container {
             pq.push_str(&format!("&container={c}"));
         }
-        let req = self.build_http_request(Method::GET, &pq, None, None)?;
-        let stream = connect_pinned_stream(
+        let req = self
+            .build_http_request(Method::GET, &pq, None, None)
+            .await?;
+        let (stream, _) = connect_pinned_stream_with_options(
             &self.endpoint,
             self.policy,
+            &self.allowed_private_cidrs,
             &self.creds,
+            self.allow_insecure_tls,
+            false,
             self.connect_timeout,
         )
         .await?;
@@ -327,19 +337,18 @@ impl K8sClient {
             HeaderName::from_static("sec-websocket-protocol"),
             HeaderValue::from_static("v4.channel.k8s.io"),
         );
-        if let Some(ref tok) = self.creds.bearer_token {
-            let mut val = Zeroizing::new(format!("Bearer {}", tok.expose_secret()));
-            let hdr = HeaderValue::from_str(&val).map_err(|_| {
-                AppError::new(ErrorCode::InvalidInput, "invalid Kubernetes bearer token")
-            })?;
-            val.zeroize();
-            req.headers_mut().insert(http::header::AUTHORIZATION, hdr);
+        if let Some(auth_hdr) = self.resolve_auth_header().await? {
+            req.headers_mut()
+                .insert(http::header::AUTHORIZATION, auth_hdr);
         }
 
-        let stream = connect_pinned_stream(
+        let (stream, _) = connect_pinned_stream_with_options(
             &self.endpoint,
             self.policy,
+            &self.allowed_private_cidrs,
             &self.creds,
+            self.allow_insecure_tls,
+            false,
             self.connect_timeout,
         )
         .await?;

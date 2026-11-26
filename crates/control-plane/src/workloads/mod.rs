@@ -7,6 +7,8 @@ pub mod k8s_client;
 mod k8s_exec_relay;
 pub mod k8s_ops;
 pub mod k8s_pod_logs;
+pub mod k8s_pool;
+mod k8s_pss;
 pub mod k8s_redact;
 pub mod k8s_ssrf;
 pub mod k8s_streams;

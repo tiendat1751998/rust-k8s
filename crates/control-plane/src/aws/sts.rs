@@ -60,13 +60,25 @@ impl StsClient {
         cfg: &AwsEnvConfig,
     ) -> Result<Self, AwsClientError> {
         let region = require_non_empty_region(cfg.region.as_deref())?;
+        Self::for_region(creds, &region, cfg)
+    }
+
+    pub fn for_region(
+        creds: Arc<AwsCredentialProvider>,
+        region: &str,
+        cfg: &AwsEnvConfig,
+    ) -> Result<Self, AwsClientError> {
+        let region = require_non_empty_region(Some(region))?;
         #[cfg(any(test, feature = "test-support"))]
         let raw_endpoint = cfg
             .sts_endpoint_override
             .clone()
             .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com"));
         #[cfg(not(any(test, feature = "test-support")))]
-        let raw_endpoint = format!("https://sts.{region}.amazonaws.com");
+        let raw_endpoint = {
+            let _cfg = cfg;
+            format!("https://sts.{region}.amazonaws.com")
+        };
 
         let endpoint_url = Url::parse(&raw_endpoint).map_err(|err| {
             AwsClientError::InvalidUri(format!("invalid STS endpoint URL: {err}"))
@@ -91,21 +103,23 @@ impl StsClient {
         validate_role_arn(role_arn).map_err(AwsClientError::InvalidInput)?;
         let session_name = validate_role_session_name(role_session_name)?;
 
-        let mut serializer = form_urlencoded::Serializer::new(String::new());
-        serializer
-            .append_pair("Action", "AssumeRole")
-            .append_pair("Version", "2011-06-15")
-            .append_pair("RoleArn", role_arn.trim())
-            .append_pair("RoleSessionName", session_name);
-        if let Some(ext) = external_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if ext.len() < 2 || ext.len() > 1224 {
-                return Err(AwsClientError::InvalidInput(
-                    "STS ExternalId must be 2..=1224 characters".to_owned(),
-                ));
+        let body = {
+            let mut serializer = form_urlencoded::Serializer::new(String::new());
+            serializer
+                .append_pair("Action", "AssumeRole")
+                .append_pair("Version", "2011-06-15")
+                .append_pair("RoleArn", role_arn.trim())
+                .append_pair("RoleSessionName", session_name);
+            if let Some(ext) = external_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if ext.len() < 2 || ext.len() > 1224 {
+                    return Err(AwsClientError::InvalidInput(
+                        "STS ExternalId must be 2..=1224 characters".to_owned(),
+                    ));
+                }
+                serializer.append_pair("ExternalId", ext);
             }
-            serializer.append_pair("ExternalId", ext);
-        }
-        let body = serializer.finish();
+            serializer.finish()
+        };
 
         let base_creds = self.creds.resolve_credentials().await?;
         let payload_hash = sha256_hex(body.as_bytes());

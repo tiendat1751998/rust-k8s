@@ -23,6 +23,7 @@ use crate::inventory::tunnel_cluster::ClusterMeshContext;
 use crate::inventory::tunnel_stream::{
     ActiveSession, AgentStreamHandle, ReservedSession, SessionSlotGuard,
 };
+use crate::observability::LatencyHistogram;
 
 pub const OUTBOUND_FRAME_CAPACITY: usize = 64;
 const STREAM_CHANNEL_CAPACITY: usize = 128;
@@ -40,6 +41,7 @@ pub struct TunnelHub {
     push_tx: broadcast::Sender<TunnelPushEvent>,
     rpc_requests_total: AtomicU64,
     rpc_timeouts_total: AtomicU64,
+    rpc_latency: LatencyHistogram,
     pub(super) cluster: OnceLock<ClusterMeshContext>,
 }
 
@@ -59,8 +61,13 @@ impl TunnelHub {
             push_tx,
             rpc_requests_total: AtomicU64::new(0),
             rpc_timeouts_total: AtomicU64::new(0),
+            rpc_latency: LatencyHistogram::new(),
             cluster: OnceLock::new(),
         }
+    }
+
+    pub fn rpc_latency(&self) -> &LatencyHistogram {
+        &self.rpc_latency
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -207,13 +214,14 @@ impl TunnelHub {
     ) -> Result<AgentResponse, AppError> {
         cmd.validate()?;
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
 
         let rpc_id = Uuid::new_v4();
         let frame = TunnelFrame::encode_rpc_request(&RpcRequest { id: rpc_id, cmd })?;
         let (tx_resp, rx_resp) = oneshot::channel();
         insert_pending_rpc(session, rpc_id, tx_resp)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = started + timeout;
         match tokio::time::timeout_at(deadline, session.outbound_tx.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
@@ -233,7 +241,7 @@ impl TunnelHub {
             }
         }
 
-        match tokio::time::timeout_at(deadline, rx_resp).await {
+        let res = match tokio::time::timeout_at(deadline, rx_resp).await {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(_)) => Err(AppError::new(
                 ErrorCode::AgentUnreachable,
@@ -247,7 +255,9 @@ impl TunnelHub {
                     "agent RPC response timed out",
                 ))
             }
-        }
+        };
+        self.rpc_latency.observe(started.elapsed());
+        res
     }
 
     /// Opens a multiplexed bidirectional stream (`StreamLogs`, `ExecContainer`, `OpenHostPty`).

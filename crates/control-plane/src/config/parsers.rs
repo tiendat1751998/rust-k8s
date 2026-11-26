@@ -56,6 +56,11 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
         parse_audit_siem(map, aws.region.as_deref())?;
     let audit_siem_flush_interval = parse_secs(map, "AUDIT_SIEM_FLUSH_INTERVAL_SECS", 10, 3_600)?;
     let audit_chain_hmac_key = parse_optional_hex_key(map.remove("AUDIT_CHAIN_HMAC_KEY"))?;
+    let agent_pki = super::mtls_obs::parse_agent_pki(map)?;
+    let terminal = super::mtls_obs::parse_terminal_config(map, aws.region.as_deref())?;
+    let rds = super::mtls_obs::parse_rds_config(map, aws.region.as_deref())?;
+    let k8s = super::mtls_obs::parse_k8s_security(map)?;
+    let observability = super::mtls_obs::parse_observability(map)?;
 
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
@@ -97,6 +102,11 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
         audit_siem_endpoint_url,
         audit_siem_flush_interval,
         audit_chain_hmac_key,
+        agent_pki,
+        terminal,
+        rds,
+        k8s,
+        observability,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
     })
@@ -191,7 +201,7 @@ fn parse_secs(
     )?))
 }
 
-fn parse_bool_default(
+pub(super) fn parse_bool_default(
     map: &mut HashMap<String, String>,
     key: &str,
     default: bool,

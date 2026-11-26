@@ -398,3 +398,59 @@ fn parses_wave13b_governance_metrics_and_siem_configs() {
     missing_region.push(("AUDIT_SIEM_S3_URI", "s3://audit-worm-bucket/prefix"));
     assert!(AppConfig::from_vars(missing_region).is_err());
 }
+
+#[test]
+fn parses_and_validates_wave14b_mtls_terminal_rds_k8s_and_obs_config() {
+    use common::pki::generate_ca_cert;
+
+    let ca = generate_ca_cert("test-ca", 365).unwrap();
+    let ca_key_marker = "BEGIN PRIVATE KEY";
+    let mut vars = valid_env();
+    vars.push(("AGENT_CA_CERT_PEM", &ca.cert_pem));
+    vars.push(("AGENT_CA_KEY_PEM", ca.key_pem.as_str()));
+    vars.push(("AGENT_REQUIRE_MTLS", "true"));
+    vars.push(("AGENT_CERT_TTL_DAYS", "14"));
+    vars.push(("TERMINAL_IDLE_TIMEOUT_SECS", "900"));
+    vars.push(("TERMINAL_RECORDINGS_S3_URI", "s3://term-rec/prefix/"));
+    vars.push(("TERMINAL_RECORDINGS_REGION", "ap-southeast-1"));
+    vars.push(("RDS_AUTH_MODE", "iam"));
+    vars.push(("AWS_REGION", "ap-southeast-1"));
+    vars.push(("ALLOW_PRIVATE_K8S_CIDRS", "10.0.0.0/8,192.168.1.0/24"));
+    vars.push(("ALLOW_INSECURE_K8S_TLS", "true"));
+    vars.push(("LOG_FORMAT", "json"));
+    vars.push(("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318/"));
+
+    let cfg = AppConfig::from_vars(vars).unwrap();
+    assert!(cfg.agent_pki.require_mtls);
+    assert_eq!(cfg.agent_pki.cert_ttl_days, 14);
+    assert_eq!(cfg.terminal.idle_timeout.as_secs(), 900);
+    assert_eq!(
+        cfg.terminal.recordings_s3_uri.as_deref(),
+        Some("s3://term-rec/prefix")
+    );
+    assert_eq!(cfg.rds.auth_mode, super::RdsAuthMode::Iam);
+    assert_eq!(cfg.k8s.allow_private_cidrs.len(), 2);
+    assert!(cfg.k8s.allow_insecure_tls);
+    assert_eq!(cfg.observability.log_format, super::LogFormat::Json);
+    assert_eq!(
+        cfg.observability.otlp_endpoint.as_deref(),
+        Some("http://127.0.0.1:4318")
+    );
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains(ca_key_marker));
+
+    // Fail-fast bounds & missing prerequisites
+    assert!(AppConfig::from_vars(with_override("AGENT_REQUIRE_MTLS", "true")).is_err());
+    assert!(AppConfig::from_vars(with_override("AGENT_CERT_TTL_DAYS", "0")).is_err());
+    assert!(AppConfig::from_vars(with_override("AGENT_CERT_TTL_DAYS", "31")).is_err());
+    assert!(AppConfig::from_vars(with_override("TERMINAL_IDLE_TIMEOUT_SECS", "29")).is_err());
+    assert!(AppConfig::from_vars(with_override("RDS_AUTH_MODE", "iam")).is_err());
+    assert!(
+        AppConfig::from_vars(with_override(
+            "RDS_CA_BUNDLE_PATH",
+            "/nonexistent/rds-ca.pem"
+        ))
+        .is_err()
+    );
+    assert!(AppConfig::from_vars(with_override("LOG_FORMAT", "yaml")).is_err());
+}

@@ -108,11 +108,43 @@ impl AwsEnvConfig {
     }
 
     pub fn has_any_source(&self) -> bool {
+        self.has_explicit_sources() || !self.ec2_metadata_disabled
+    }
+
+    pub fn has_explicit_sources(&self) -> bool {
         (self.access_key_id.is_some() && self.secret_access_key.is_some())
             || (self.web_identity_token_file.is_some() && self.role_arn.is_some())
             || self.container_credentials_full_uri.is_some()
             || self.container_credentials_relative_uri.is_some()
-            || !self.ec2_metadata_disabled
+    }
+
+    /// Returns an empty [`AwsEnvConfig`] with `ec2_metadata_disabled = true` (no implicit IMDS).
+    pub fn empty_defaults() -> Self {
+        Self {
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            web_identity_token_file: None,
+            role_arn: None,
+            role_session_name: DEFAULT_ROLE_SESSION_NAME.to_owned(),
+            container_credentials_full_uri: None,
+            container_authorization_token_file: None,
+            container_authorization_token: None,
+            container_credentials_relative_uri: None,
+            ec2_metadata_disabled: true,
+            region: None,
+            secrets_manager_secret_id: None,
+            #[cfg(any(test, feature = "test-support"))]
+            sts_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            ecs_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            imds_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            kms_endpoint_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            secrets_manager_endpoint_override: None,
+        }
     }
 }
 
@@ -147,18 +179,42 @@ impl fmt::Debug for AwsEnvConfig {
     }
 }
 
-/// Validates an AWS IAM role ARN (`arn:<partition>:iam::<account>:role/...`).
+/// Strictly validates an AWS IAM role ARN (`arn:(aws|aws-cn|aws-us-gov):iam::\d{12}:role/[\w+=,.@/-]+`).
 pub fn validate_role_arn(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || !trimmed.starts_with("arn:")
-        || !trimmed.contains(":role/")
-        || trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    if trimmed.len() > 2048 {
+        return Err("AWS IAM role ARN exceeds 2048 characters".to_owned());
+    }
+    let mut parts = trimmed.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err("invalid AWS IAM role ARN format".to_owned());
+    };
+    if !matches!(partition, "aws" | "aws-cn" | "aws-us-gov")
+        || account.len() != 12
+        || !account.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err("invalid AWS IAM role ARN".to_owned());
+        return Err("invalid AWS partition or 12-digit account ID in IAM role ARN".to_owned());
+    }
+    let Some(role_name) = resource.strip_prefix("role/") else {
+        return Err("IAM role ARN must target ':role/<name>'".to_owned());
+    };
+    if role_name.is_empty()
+        || role_name.starts_with('/')
+        || role_name.ends_with('/')
+        || role_name.contains("//")
+        || !role_name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'+' | b'=' | b',' | b'.' | b'@' | b'/' | b'-')
+        })
+    {
+        return Err("invalid role name characters in AWS IAM role ARN".to_owned());
     }
     Ok(())
 }

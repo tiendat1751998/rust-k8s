@@ -20,6 +20,9 @@ use crate::AppState;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::inventory::cluster_crypto::decrypt_kubeconfig_with_cipher;
+use crate::inventory::cluster_eks::{
+    ClusterAuthMode, ClusterClientParams, build_pooled_k8s_client,
+};
 use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
 use crate::workloads::k8s_ops::map_k8s_http_status;
 
@@ -215,8 +218,10 @@ pub async fn resolve_workspace_k8s_client_pg(
     let row = match cluster_id {
         Some(cid) => {
             sqlx::query(
-                "SELECT id, api_endpoint, kubeconfig_enc FROM clusters \
-             WHERE id = $1 AND workspace_id = $2 AND kind = 'kubernetes'",
+                "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
+                        aws_region, eks_assume_role_arn, eks_external_id \
+                 FROM clusters \
+                 WHERE id = $1 AND workspace_id = $2 AND kind = 'kubernetes'",
             )
             .bind(cid.as_uuid())
             .bind(workspace_id.as_uuid())
@@ -225,9 +230,11 @@ pub async fn resolve_workspace_k8s_client_pg(
         }
         None => {
             sqlx::query(
-                "SELECT id, api_endpoint, kubeconfig_enc FROM clusters \
-             WHERE workspace_id = $1 AND kind = 'kubernetes' \
-             ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
+                "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
+                        aws_region, eks_assume_role_arn, eks_external_id \
+                 FROM clusters \
+                 WHERE workspace_id = $1 AND kind = 'kubernetes' \
+                 ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
             )
             .bind(workspace_id.as_uuid())
             .fetch_optional(&mut *tx)
@@ -249,16 +256,35 @@ pub async fn resolve_workspace_k8s_client_pg(
     let cid = ClusterId::from_uuid(row.try_get::<Uuid, _>("id")?);
     let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
     let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
+    let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+    let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
+    let aws_region: Option<String> = row.try_get("aws_region")?;
+    let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
+    let eks_external_id: Option<String> = row.try_get("eks_external_id")?;
+
     let decrypted: Option<Zeroizing<Vec<u8>>> = match kubeconfig_enc {
         Some(enc) => {
             Some(decrypt_kubeconfig_with_cipher(&state.crypto, workspace_id, cid, &enc).await?)
         }
         None => None,
     };
-    let client = K8sClient::from_kubeconfig_bytes(
-        api_endpoint.as_deref(),
-        decrypted.as_deref().map(Vec::as_slice),
-        K8sEndpointPolicy::StrictProduction,
+    let client = build_pooled_k8s_client(
+        ClusterClientParams {
+            workspace_id,
+            cluster_id: cid,
+            api_endpoint: api_endpoint.as_deref(),
+            auth_mode,
+            eks_cluster_name: eks_cluster_name.as_deref(),
+            aws_region: aws_region.as_deref(),
+            eks_assume_role_arn: eks_assume_role_arn.as_deref(),
+            eks_external_id: eks_external_id.as_deref(),
+            kubeconfig_bytes: decrypted.as_deref().map(Vec::as_slice),
+            policy: K8sEndpointPolicy::StrictProduction,
+            aws_provider: &state.aws_provider,
+        },
+        &state.config.k8s,
+        &state.config.aws,
+        &state.k8s_pool,
     )?;
     Ok(Some(client))
 }

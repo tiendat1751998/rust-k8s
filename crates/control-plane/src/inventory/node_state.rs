@@ -114,6 +114,7 @@ pub struct InMemoryNodeRecord {
     pub os_arch: Option<String>,
     pub status: NodeStatus,
     pub host_shell_enabled: bool,
+    pub host_shell_approved: bool,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub checked_at: Option<DateTime<Utc>>,
     pub metadata: serde_json::Value,
@@ -202,6 +203,16 @@ impl InMemoryNodeStore {
         if let Some(node) = guard.get_mut(&node_id) {
             node.status = NodeStatus::Offline;
             node.checked_at = Some(Utc::now());
+        }
+    }
+
+    pub fn set_host_shell_approved(&self, node_id: NodeId, approved: bool) {
+        let mut guard = self
+            .nodes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(node) = guard.get_mut(&node_id) {
+            node.host_shell_approved = approved;
         }
     }
 }

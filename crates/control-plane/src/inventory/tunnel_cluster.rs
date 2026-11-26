@@ -371,12 +371,12 @@ impl TunnelHub {
             .await
     }
 
-    /// Workspace-scoped disconnect routing across local sessions or `:8081` replica mesh.
-    pub async fn disconnect_node_in_workspace(
+    /// Workspace-scoped disconnect routing across local sessions or `:8081` replica mesh with retries.
+    pub async fn disconnect_node_in_workspace_checked(
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
-    ) -> bool {
+    ) -> Result<bool, AppError> {
         let local = {
             let guard = self
                 .sessions
@@ -389,25 +389,65 @@ impl TunnelHub {
         };
         if let Some(s) = local {
             s.close_notify.cancel();
-            return true;
+            return Ok(true);
         }
         let Some(ctx) = self.cluster.get() else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Some(target)) = lookup_node_route(&ctx.pool, workspace_id, node_id).await else {
-            return false;
+        let Some(target) = lookup_node_route(&ctx.pool, workspace_id, node_id).await? else {
+            return Ok(false);
         };
         if target.replica_id == ctx.replica_id {
-            return false;
+            return Ok(false);
         }
-        ctx.mesh
-            .fence_node(
-                &target.internal_url,
-                workspace_id,
-                node_id,
-                target.generation,
-            )
+
+        const RETRY_DELAYS_MS: [u64; 2] = [50, 150];
+        let mut attempt = 0_usize;
+        loop {
+            match ctx
+                .mesh
+                .fence_node(
+                    &target.internal_url,
+                    workspace_id,
+                    node_id,
+                    target.generation,
+                )
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(err) if attempt < RETRY_DELAYS_MS.len() => {
+                    let backoff = Duration::from_millis(RETRY_DELAYS_MS[attempt]);
+                    attempt += 1;
+                    tracing::warn!(
+                        %workspace_id,
+                        %node_id,
+                        replica_id = %target.replica_id,
+                        attempt,
+                        error = ?err,
+                        "transient :8081 mesh fence_node failed; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Best-effort workspace-scoped disconnect routing across local sessions or `:8081` replica mesh.
+    pub async fn disconnect_node_in_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> bool {
+        match self
+            .disconnect_node_in_workspace_checked(workspace_id, node_id)
             .await
-            .is_ok()
+        {
+            Ok(disconnected) => disconnected,
+            Err(err) => {
+                tracing::warn!(%workspace_id, %node_id, error = ?err, "mesh node disconnect failed");
+                false
+            }
+        }
     }
 }

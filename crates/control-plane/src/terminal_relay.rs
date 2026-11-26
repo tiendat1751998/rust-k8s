@@ -10,7 +10,11 @@ use axum::extract::ws::{Message, WebSocket};
 #[cfg(any(test, feature = "test-support"))]
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
-use common::{ErrorCode, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::{
+    ErrorCode, InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId,
+};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -71,12 +75,14 @@ use crate::error::AppError;
 use crate::http::ws_keepalive::{
     WS_PING_INTERVAL, WS_PING_SEND_TIMEOUT, WS_PONG_TIMEOUT, WsKeepalive, WsKeepaliveAction,
 };
+use crate::inventory::pty_recording::PtyRecorder;
 use crate::inventory::{AgentStreamHandle, StreamChunk};
 
 #[derive(Debug, Clone, Copy)]
 pub enum RelayTimeoutMode {
     HardCap(Duration),
     IdleTimeout(Duration),
+    IdleAndHardCap { idle: Duration, hard_cap: Duration },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +267,27 @@ pub async fn relay_ws_to_agent_stream(
         shutdown,
         WS_PING_INTERVAL,
         WS_PONG_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+/// Bridges a browser WS and [`AgentStreamHandle`], teeing redacted output into an optional `PtyRecorder`.
+pub async fn relay_ws_to_agent_stream_recorded(
+    ws: WebSocket,
+    stream: AgentStreamHandle,
+    mode: RelayTimeoutMode,
+    shutdown: CancellationToken,
+    recorder: Option<&mut PtyRecorder>,
+) -> RelayOutcome {
+    relay_ws_to_agent_stream_with_keepalive(
+        ws,
+        stream,
+        mode,
+        shutdown,
+        WS_PING_INTERVAL,
+        WS_PONG_TIMEOUT,
+        recorder,
     )
     .await
 }
@@ -272,22 +299,30 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
     shutdown: CancellationToken,
     ping_interval: Duration,
     pong_timeout: Duration,
+    mut recorder: Option<&mut PtyRecorder>,
 ) -> RelayOutcome {
     let started = Instant::now();
     let mut exit_code = 0_i32;
-
-    let initial_dur = match mode {
-        RelayTimeoutMode::HardCap(d) | RelayTimeoutMode::IdleTimeout(d) => d,
+    let mut redactor_out = InStreamRedactor::new();
+    let mut redactor_err = InStreamRedactor::new();
+    let far_future = Duration::from_secs(365 * 86_400);
+    let (idle_opt, hard_opt) = match mode {
+        RelayTimeoutMode::HardCap(d) => (None, Some(d)),
+        RelayTimeoutMode::IdleTimeout(d) => (Some(d), None),
+        RelayTimeoutMode::IdleAndHardCap { idle, hard_cap } => (Some(idle), Some(hard_cap)),
     };
-    let timer = tokio::time::sleep(initial_dur);
-    tokio::pin!(timer);
+    let idle_timer = tokio::time::sleep(idle_opt.unwrap_or(far_future));
+    let hard_timer = tokio::time::sleep(hard_opt.unwrap_or(far_future));
+    tokio::pin!(idle_timer);
+    tokio::pin!(hard_timer);
     let mut keepalive = WsKeepalive::with_durations(ping_interval, pong_timeout);
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            () = &mut timer => break,
+            () = &mut hard_timer => break,
+            () = &mut idle_timer => break,
             action = keepalive.next_action() => {
                 match action {
                     WsKeepaliveAction::TimedOut => {
@@ -307,14 +342,34 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
             chunk = stream.recv() => {
                 match chunk {
                     Some(StreamChunk::Data(bytes)) => {
-                        if let RelayTimeoutMode::IdleTimeout(d) = mode {
-                            timer.as_mut().reset(tokio::time::Instant::now() + d);
+                        if let Some(d) = idle_opt {
+                            idle_timer.as_mut().reset(tokio::time::Instant::now() + d);
                         }
                         if let Ok(parsed) = serde_json::from_slice::<TerminalStreamFrame>(&bytes) {
-                            if let TerminalStreamFrame::Exit { code } = parsed {
-                                exit_code = code;
-                            }
-                            if let Ok(text) = serde_json::to_string(&parsed)
+                            let scrubbed_frame = match parsed {
+                                TerminalStreamFrame::Stdout { ref data_b64 } => {
+                                    let raw = B64.decode(data_b64).unwrap_or_default();
+                                    let scrubbed = redactor_out.redact_chunk(&raw);
+                                    if let Some(ref mut rec) = recorder {
+                                        rec.record_scrubbed_output(&scrubbed);
+                                    }
+                                    TerminalStreamFrame::Stdout { data_b64: B64.encode(&scrubbed) }
+                                }
+                                TerminalStreamFrame::Stderr { ref data_b64 } => {
+                                    let raw = B64.decode(data_b64).unwrap_or_default();
+                                    let scrubbed = redactor_err.redact_chunk(&raw);
+                                    if let Some(ref mut rec) = recorder {
+                                        rec.record_scrubbed_output(&scrubbed);
+                                    }
+                                    TerminalStreamFrame::Stderr { data_b64: B64.encode(&scrubbed) }
+                                }
+                                TerminalStreamFrame::Exit { code } => {
+                                    exit_code = code;
+                                    TerminalStreamFrame::Exit { code }
+                                }
+                                other => other,
+                            };
+                            if let Ok(text) = serde_json::to_string(&scrubbed_frame)
                                 && !matches!(
                                     tokio::time::timeout(
                                         WS_PING_SEND_TIMEOUT,
@@ -346,14 +401,17 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
                             }
                             TerminalStreamFrame::Resize { cols, rows } => {
                                 let (c, r) = TerminalStreamFrame::clamped_dims(cols, rows);
+                                if let Some(ref mut rec) = recorder {
+                                    rec.set_size(c, r);
+                                }
                                 TerminalStreamFrame::Resize { cols: c, rows: r }
                             }
                             TerminalStreamFrame::Stdout { .. }
                             | TerminalStreamFrame::Stderr { .. }
                             | TerminalStreamFrame::Exit { .. } => continue,
                         };
-                        if let RelayTimeoutMode::IdleTimeout(d) = mode {
-                            timer.as_mut().reset(tokio::time::Instant::now() + d);
+                        if let Some(d) = idle_opt {
+                            idle_timer.as_mut().reset(tokio::time::Instant::now() + d);
                         }
                         if let Ok(bytes) = serde_json::to_vec(&normalized)
                             && !matches!(
@@ -381,6 +439,33 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
+        }
+    }
+
+    for (is_err, tail) in [
+        (false, redactor_out.finish()),
+        (true, redactor_err.finish()),
+    ] {
+        if tail.is_empty() {
+            continue;
+        }
+        if let Some(ref mut rec) = recorder {
+            rec.record_scrubbed_output(&tail);
+        }
+        let data_b64 = B64.encode(&tail);
+        let frame = if is_err {
+            TerminalStreamFrame::Stderr { data_b64 }
+        } else {
+            TerminalStreamFrame::Stdout { data_b64 }
+        };
+        if let Ok(text) = serde_json::to_string(&frame)
+            && let Ok(Err(err)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                ws.send(Message::Text(text.into())),
+            )
+            .await
+        {
+            tracing::trace!(error = %err, "trailing redacted PTY tail send skipped");
         }
     }
 

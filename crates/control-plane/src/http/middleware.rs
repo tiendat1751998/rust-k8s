@@ -1,7 +1,7 @@
 //! Request ID tracing, security response headers, CORS allowlist, and REST timeout layers.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
@@ -89,11 +89,12 @@ pub async fn request_context_middleware(
         request_id = %request_id,
     );
 
+    let started = Instant::now();
     let mut response = CURRENT_REQUEST_ID
         .scope(request_id.clone(), next.run(req).instrument(span))
         .await;
 
-    metrics.record_response(response.status());
+    metrics.record_response_with_latency(response.status(), started.elapsed());
 
     if let Ok(header_val) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(X_REQUEST_ID, header_val);

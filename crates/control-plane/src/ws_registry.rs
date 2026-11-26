@@ -3,16 +3,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use common::{UserId, WorkspaceId};
+use common::{NodeId, UserId, WorkspaceId};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 type RegistryMap = HashMap<(WorkspaceId, UserId), Vec<(Uuid, CancellationToken)>>;
+type HostPtyMap = HashMap<(WorkspaceId, NodeId), Vec<(Uuid, CancellationToken)>>;
 
 /// Tracks active Logs, Host PTY, and Container/Pod Exec WebSocket streams per `(workspace_id, user_id)`.
 #[derive(Debug, Default)]
 pub struct ActiveWsRegistry {
     streams: Mutex<RegistryMap>,
+    host_ptys: Mutex<HostPtyMap>,
 }
 
 /// RAII guard removing a registered WebSocket stream from [`ActiveWsRegistry`] when dropped.
@@ -20,13 +22,18 @@ pub struct ActiveWsGuard {
     registry: Arc<ActiveWsRegistry>,
     workspace_id: WorkspaceId,
     user_id: UserId,
+    node_id: Option<NodeId>,
     stream_id: Uuid,
 }
 
 impl Drop for ActiveWsGuard {
     fn drop(&mut self) {
-        self.registry
-            .unregister(self.workspace_id, self.user_id, self.stream_id);
+        self.registry.unregister(
+            self.workspace_id,
+            self.user_id,
+            self.node_id,
+            self.stream_id,
+        );
     }
 }
 
@@ -42,6 +49,27 @@ impl ActiveWsRegistry {
         user_id: UserId,
         token: CancellationToken,
     ) -> (Uuid, ActiveWsGuard) {
+        self.register_inner(workspace_id, user_id, None, token)
+    }
+
+    /// Registers an active Host PTY stream indexed by both `(workspace_id, user_id)` and `(workspace_id, node_id)`.
+    pub fn register_host_pty(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+        node_id: NodeId,
+        token: CancellationToken,
+    ) -> (Uuid, ActiveWsGuard) {
+        self.register_inner(workspace_id, user_id, Some(node_id), token)
+    }
+
+    fn register_inner(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+        node_id: Option<NodeId>,
+        token: CancellationToken,
+    ) -> (Uuid, ActiveWsGuard) {
         let stream_id = Uuid::new_v4();
         let mut guard = self
             .streams
@@ -50,19 +78,37 @@ impl ActiveWsRegistry {
         guard
             .entry((workspace_id, user_id))
             .or_default()
-            .push((stream_id, token));
+            .push((stream_id, token.clone()));
         drop(guard);
+
+        if let Some(nid) = node_id {
+            let mut pty_guard = self
+                .host_ptys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pty_guard
+                .entry((workspace_id, nid))
+                .or_default()
+                .push((stream_id, token));
+        }
 
         let drop_guard = ActiveWsGuard {
             registry: Arc::clone(self),
             workspace_id,
             user_id,
+            node_id,
             stream_id,
         };
         (stream_id, drop_guard)
     }
 
-    fn unregister(&self, workspace_id: WorkspaceId, user_id: UserId, stream_id: Uuid) {
+    fn unregister(
+        &self,
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+        node_id: Option<NodeId>,
+        stream_id: Uuid,
+    ) {
         let mut guard = self
             .streams
             .lock()
@@ -74,6 +120,37 @@ impl ActiveWsRegistry {
                 guard.remove(&key);
             }
         }
+        drop(guard);
+
+        if let Some(nid) = node_id {
+            let mut pty_guard = self
+                .host_ptys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pty_key = (workspace_id, nid);
+            if let Some(entries) = pty_guard.get_mut(&pty_key) {
+                entries.retain(|(id, _)| *id != stream_id);
+                if entries.is_empty() {
+                    pty_guard.remove(&pty_key);
+                }
+            }
+        }
+    }
+
+    /// Immediately cancels and removes all active Host PTY streams targeting `(workspace_id, node_id)`.
+    pub fn cancel_host_ptys(&self, workspace_id: WorkspaceId, node_id: NodeId) -> usize {
+        let tokens = {
+            let mut guard = self
+                .host_ptys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&(workspace_id, node_id)).unwrap_or_default()
+        };
+        let count = tokens.len();
+        for (_id, token) in tokens {
+            token.cancel();
+        }
+        count
     }
 
     /// Immediately cancels and removes all active WebSocket streams for `(workspace_id, user_id)`.

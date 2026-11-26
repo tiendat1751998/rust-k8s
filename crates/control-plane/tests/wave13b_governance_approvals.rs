@@ -109,8 +109,8 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
                 .unwrap();
             }
             sqlx::query(
-                "INSERT INTO nodes (id, workspace_id, cluster_id, hostname, agent_token_hash, runtime_kind, status, host_shell_enabled) \
-                 VALUES ($1, $2, $3, 'k8s-drain-01', $4, 'kubernetes', 'online', true)",
+                "INSERT INTO nodes (id, workspace_id, cluster_id, hostname, agent_token_hash, runtime_kind, status, host_shell_enabled, host_shell_approved) \
+                 VALUES ($1, $2, $3, 'k8s-drain-01', $4, 'kubernetes', 'online', true, true)",
             )
             .bind(node_id.as_uuid())
             .bind(ws.as_uuid())

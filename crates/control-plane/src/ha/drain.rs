@@ -30,6 +30,7 @@ pub struct DrainHandles {
     pub ingest_shutdown: CancellationToken,
     pub worker_shutdown: CancellationToken,
     pub http_handle: JoinHandle<anyhow::Result<()>>,
+    pub mtls_handle: Option<JoinHandle<anyhow::Result<()>>>,
     pub mesh_handle: Option<JoinHandle<anyhow::Result<()>>>,
     pub ingest_handle: Option<JoinHandle<()>>,
     pub background_handles: Vec<JoinHandle<()>>,
@@ -169,6 +170,7 @@ pub async fn execute_graceful_drain(handles: DrainHandles) {
         ingest_shutdown,
         worker_shutdown,
         http_handle,
+        mtls_handle,
         mesh_handle,
         ingest_handle,
         background_handles,
@@ -215,6 +217,19 @@ pub async fn execute_graceful_drain(handles: DrainHandles) {
         Err(_) => tracing::warn!("HTTP/WS server shutdown exceeded 10s drain bound"),
     }
 
+    if let Some(mtls_join) = mtls_handle {
+        match tokio::time::timeout(HTTP_SHUTDOWN_BOUND, mtls_join).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                tracing::warn!(error = %err, "agent mTLS server exit error during drain");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "agent mTLS server task join error during drain");
+            }
+            Err(_) => tracing::warn!("agent mTLS server shutdown exceeded 10s drain bound"),
+        }
+    }
+
     if let Some(mesh_join) = mesh_handle {
         match tokio::time::timeout(HTTP_SHUTDOWN_BOUND, mesh_join).await {
             Ok(Ok(Ok(()))) => {}
@@ -234,7 +249,10 @@ pub async fn execute_graceful_drain(handles: DrainHandles) {
         }
     }
 
-    // 7. Stop remaining background workers (advisory leader, event bus, rollup, evaluator, automation).
+    // 7. Flush OTLP spans if enabled, then stop remaining background workers.
+    if let Some(ref otlp) = state.otlp_exporter {
+        otlp.flush().await;
+    }
     worker_shutdown.cancel();
     state.shutdown.cancel();
     for handle in background_handles {

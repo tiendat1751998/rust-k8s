@@ -19,17 +19,17 @@ use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::inventory::NodeStatus;
+use crate::inventory::mtls_auth::{
+    AgentMtlsPeer, authenticate_tunnel_connection, is_agent_cert_active_pg,
+};
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
-use crate::inventory::tokens::AuthenticatedNode;
-#[cfg(any(test, feature = "test-support"))]
-use crate::inventory::tokens::authenticate_agent_token;
 #[cfg(not(any(test, feature = "test-support")))]
-use crate::inventory::tokens::authenticate_agent_token_pg;
+use crate::inventory::tunnel_fleet::mark_node_online_pg_returning_approval;
+use crate::inventory::tunnel_fleet::{
+    detach_and_release_reserved, emit_system_event, mark_node_status_pg, parse_ping_rtt_ms,
+};
 #[cfg(any(test, feature = "test-support"))]
-pub use crate::inventory::tunnel_fleet::mark_node_online;
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::inventory::tunnel_fleet::mark_node_online_pg;
-use crate::inventory::tunnel_fleet::mark_node_status_pg;
+pub use crate::inventory::tunnel_fleet::{mark_node_online, mark_node_online_with_approval};
 use crate::inventory::tunnel_stream::{ActiveSession, ReservedSession};
 use crate::{AppState, SystemEvent};
 
@@ -39,45 +39,14 @@ enum WsControlItem {
     Close(Option<CloseFrame>),
 }
 
-fn extract_agent_bearer(headers: &HeaderMap) -> Result<&str, AppError> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing Authorization header"))?;
-    let (scheme, token) = raw.split_once(' ').ok_or_else(|| {
-        AppError::new(
-            ErrorCode::Unauthorized,
-            "invalid Authorization header format",
-        )
-    })?;
-    if !scheme.eq_ignore_ascii_case("Bearer") || token.trim().is_empty() {
-        return Err(AppError::new(
-            ErrorCode::Unauthorized,
-            "Authorization header must use Bearer scheme",
-        ));
-    }
-    Ok(token.trim())
-}
-
-async fn authenticate_tunnel_node(
-    state: &AppState,
-    token: &str,
-) -> Result<AuthenticatedNode, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    return authenticate_agent_token(&state.pool, state.tunnel_hub.in_memory_store(), token).await;
-    #[cfg(not(any(test, feature = "test-support")))]
-    return authenticate_agent_token_pg(&state.pool, token).await;
-}
-
 async fn persist_online(
     state: &AppState,
     ws: WorkspaceId,
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     #[cfg(any(test, feature = "test-support"))]
-    return mark_node_online(
+    return mark_node_online_with_approval(
         &state.pool,
         state.tunnel_hub.in_memory_store(),
         ws,
@@ -86,7 +55,7 @@ async fn persist_online(
     )
     .await;
     #[cfg(not(any(test, feature = "test-support")))]
-    return mark_node_online_pg(&state.pool, ws, node_id, hb).await;
+    return mark_node_online_pg_returning_approval(&state.pool, ws, node_id, hb).await;
 }
 
 async fn persist_degraded(
@@ -115,10 +84,11 @@ async fn persist_offline(
     mark_node_status_pg(&state.pool, ws, node_id, "offline").await
 }
 
-/// `GET /api/v1/agents/tunnel` — Constant-time node auth, `409 TUNNEL_ALREADY_ACTIVE` guard, and WS multiplexer.
-#[tracing::instrument(skip(state, headers, ws))]
+/// `GET /api/v1/agents/tunnel` — Constant-time / mTLS+CRL node auth, `409 TUNNEL_ALREADY_ACTIVE` guard, and WS multiplexer.
+#[tracing::instrument(skip(state, peer, headers, ws))]
 pub async fn agent_tunnel_ws(
     State(state): State<AppState>,
+    peer: AgentMtlsPeer,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
@@ -132,8 +102,8 @@ pub async fn agent_tunnel_ws(
         )
             .into_response());
     }
-    let token = extract_agent_bearer(&headers)?;
-    let auth_node = authenticate_tunnel_node(&state, token).await?;
+    let (auth_node, mtls_approved, mtls_serial) =
+        authenticate_tunnel_connection(&state, &peer, &headers).await?;
 
     let reserved = match state
         .tunnel_hub
@@ -149,14 +119,45 @@ pub async fn agent_tunnel_ws(
             .tunnel_hub
             .reserve_session(auth_node, state.shutdown.child_token())?,
     };
+    if let Some(ref serial) = mtls_serial
+        && !is_agent_cert_active_pg(
+            &state.pool,
+            reserved.session.workspace_id,
+            reserved.session.node_id,
+            serial,
+        )
+        .await?
+    {
+        detach_and_release_reserved(
+            &state,
+            &reserved.session,
+            reserved.guard,
+            "handshake CRL check",
+        )
+        .await;
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "agent certificate was revoked or expired during handshake",
+        ));
+    }
+    if let Some(approved) = mtls_approved {
+        reserved.session.update_telemetry(|t| {
+            t.host_shell_approved = approved;
+        });
+    }
 
     Ok(ws
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
-        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved)))
+        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved, mtls_serial)))
 }
 
-async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: ReservedSession) {
+async fn run_tunnel_session(
+    mut socket: WebSocket,
+    state: AppState,
+    reserved: ReservedSession,
+    mtls_serial: Option<String>,
+) {
     let ReservedSession {
         session,
         mut outbound_rx,
@@ -164,6 +165,27 @@ async fn run_tunnel_session(socket: WebSocket, state: AppState, reserved: Reserv
     } = reserved;
     let node_id = session.node_id;
     let workspace_id = session.workspace_id;
+
+    if let Some(ref serial) = mtls_serial
+        && !matches!(
+            is_agent_cert_active_pg(&state.pool, workspace_id, node_id, serial).await,
+            Ok(true)
+        )
+    {
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_secs(1),
+            socket.send(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "client certificate revoked".into(),
+            }))),
+        )
+        .await
+        {
+            tracing::debug!(%node_id, error = ?err, "close frame skipped for revoked tunnel");
+        }
+        detach_and_release_reserved(&state, &session, guard, "post-attach CRL re-check").await;
+        return;
+    }
 
     if let Err(err) = persist_online(&state, workspace_id, node_id, None).await {
         tracing::warn!(node_id = %node_id, error = ?err, "failed to persist initial online status");
@@ -387,20 +409,25 @@ async fn handle_agent_binary_frame(
     match frame.kind {
         FrameKind::Heartbeat => {
             let hb = frame.decode_heartbeat()?;
+            let approved =
+                persist_online(state, session.workspace_id, session.node_id, hb.as_ref()).await?;
             let now = Utc::now();
             session.update_telemetry(|t| {
                 t.status = NodeStatus::Online;
                 t.last_heartbeat_at = Some(now);
+                t.host_shell_approved = approved;
                 if let Some(ref info) = hb {
                     t.dropped_logs_total = info.dropped_logs_total;
-                    t.host_shell_enabled = info.host_shell_enabled;
+                    t.host_shell_reported = info.host_shell_enabled;
+                    t.host_shell_enabled = info.host_shell_enabled && approved;
                     t.docker_available = info.docker_available;
                     t.swarm_active = info.swarm_active;
                     t.agent_version = Some(info.agent_version.clone());
                     t.os_arch = Some(info.os_arch.clone());
+                } else {
+                    t.host_shell_enabled = t.host_shell_reported && approved;
                 }
             });
-            persist_online(state, session.workspace_id, session.node_id, hb.as_ref()).await?;
             state.tunnel_hub.sync_cluster_heartbeat(session).await;
         }
         FrameKind::RpcResponse => {
@@ -440,23 +467,4 @@ async fn handle_agent_binary_frame(
         }
     }
     Ok(())
-}
-
-fn parse_ping_rtt_ms(epoch: Instant, payload: &[u8]) -> Option<u32> {
-    let bytes: [u8; 8] = payload.try_into().ok()?;
-    let sent_us = u64::from_be_bytes(bytes);
-    let now_us = epoch.elapsed().as_micros() as u64;
-    let rtt_ms = now_us.saturating_sub(sent_us) / 1000;
-    Some(u32::try_from(rtt_ms).unwrap_or(u32::MAX))
-}
-
-fn emit_system_event(state: &AppState, event: SystemEvent) {
-    crate::ha::event_bus::spawn_publish_system_event(
-        state.pool.clone(),
-        state.event_tx.clone(),
-        state.replica_id,
-        state.config.ha.internal_mesh_shared_secret.clone(),
-        state.config.ha.is_cluster(),
-        event,
-    );
 }

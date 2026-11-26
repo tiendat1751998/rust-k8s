@@ -6,14 +6,17 @@ use std::sync::Arc;
 use common::{NodeId, TunnelHeartbeat, WorkspaceId};
 use sqlx::{PgPool, Row};
 
+use tokio::time::Instant;
+
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 #[cfg(any(test, feature = "test-support"))]
 use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{ConnectedAgentDto, LiveNodeTelemetry};
 use crate::inventory::tunnel_hub::TunnelHub;
-use crate::inventory::tunnel_stream::ActiveSession;
+use crate::inventory::tunnel_stream::{ActiveSession, SessionSlotGuard};
 use crate::inventory::{NodeStatus, RuntimeKind};
+use crate::{AppState, SystemEvent};
 
 impl TunnelHub {
     pub fn connected_agents_for_workspace(
@@ -197,16 +200,44 @@ impl TunnelHub {
         .fetch_optional(&ctx.pool)
         .await?;
 
-        Ok(row.map(|r| LiveNodeTelemetry {
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        Ok(Some(LiveNodeTelemetry {
             connected: true,
             rtt_ms: r
-                .get::<Option<i32>, _>("rtt_ms")
+                .try_get::<Option<i32>, _>("rtt_ms")?
                 .and_then(|v| u32::try_from(v).ok()),
-            dropped_logs_total: u64::try_from(r.get::<i64, _>("dropped_logs_total")).unwrap_or(0),
-            host_shell_enabled: r.get::<bool, _>("host_shell_enabled"),
-            docker_available: Some(r.get::<bool, _>("docker_available")),
-            swarm_active: Some(r.get::<bool, _>("swarm_active")),
+            dropped_logs_total: u64::try_from(r.try_get::<i64, _>("dropped_logs_total")?)
+                .unwrap_or(0),
+            host_shell_enabled: r.try_get::<bool, _>("host_shell_enabled")?,
+            docker_available: Some(r.try_get::<bool, _>("docker_available")?),
+            swarm_active: Some(r.try_get::<bool, _>("swarm_active")?),
         }))
+    }
+
+    pub fn set_host_shell_approved(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        approved: bool,
+    ) {
+        let session = {
+            let guard = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&node_id)
+                .filter(|s| s.workspace_id == workspace_id)
+                .cloned()
+        };
+        if let Some(sess) = session {
+            sess.update_telemetry(|t| {
+                t.host_shell_approved = approved;
+                t.host_shell_enabled = t.host_shell_reported && approved;
+            });
+        }
     }
 }
 
@@ -218,11 +249,24 @@ pub async fn mark_node_online(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<(), AppError> {
+    mark_node_online_with_approval(pool, in_memory, workspace_id, node_id, hb)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn mark_node_online_with_approval(
+    pool: &PgPool,
+    in_memory: Option<&InMemoryNodeStore>,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<bool, AppError> {
     if let Some(store) = in_memory {
         store.mark_online(node_id, hb);
-        return Ok(());
+        return Ok(store.get(node_id).is_some_and(|n| n.host_shell_approved));
     }
-    mark_node_online_pg(pool, workspace_id, node_id, hb).await
+    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb).await
 }
 
 /// Marks a node `'online'` in PostgreSQL with refreshed timestamps and telemetry metadata.
@@ -232,6 +276,17 @@ pub async fn mark_node_online_pg(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<(), AppError> {
+    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn mark_node_online_pg_returning_approval(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    hb: Option<&TunnelHeartbeat>,
+) -> Result<bool, AppError> {
     let host_shell = hb.map(|h| h.host_shell_enabled);
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
@@ -247,7 +302,7 @@ pub async fn mark_node_online_pg(
     });
 
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
+    let approved: Option<bool> = sqlx::query_scalar(
         "UPDATE nodes \
          SET status = 'online', \
              last_heartbeat_at = now(), \
@@ -257,17 +312,18 @@ pub async fn mark_node_online_pg(
              os_arch = COALESCE($4, os_arch), \
              metadata = CASE WHEN $5::jsonb IS NULL THEN metadata ELSE metadata || $5::jsonb END, \
              updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 \
+         RETURNING host_shell_approved",
     )
     .bind(node_id.as_uuid())
     .bind(host_shell)
     .bind(agent_ver)
     .bind(os_arch)
     .bind(meta.map(sqlx::types::Json))
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(approved.unwrap_or(false))
 }
 
 pub(crate) async fn mark_node_status_pg(
@@ -288,4 +344,43 @@ pub(crate) async fn mark_node_status_pg(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn detach_and_release_reserved(
+    state: &AppState,
+    session: &ActiveSession,
+    guard: SessionSlotGuard,
+    stage: &str,
+) {
+    let detached_offline = state
+        .tunnel_hub
+        .detach_cluster_route_and_should_mark_offline(session)
+        .await;
+    tracing::warn!(
+        workspace_id = %session.workspace_id,
+        node_id = %session.node_id,
+        detached_offline,
+        stage,
+        "detached revoked tunnel session"
+    );
+    guard.release_now();
+}
+
+pub(super) fn parse_ping_rtt_ms(epoch: Instant, payload: &[u8]) -> Option<u32> {
+    let bytes: [u8; 8] = payload.try_into().ok()?;
+    let sent_us = u64::from_be_bytes(bytes);
+    let now_us = epoch.elapsed().as_micros() as u64;
+    let rtt_ms = now_us.saturating_sub(sent_us) / 1000;
+    Some(u32::try_from(rtt_ms).unwrap_or(u32::MAX))
+}
+
+pub(super) fn emit_system_event(state: &AppState, event: SystemEvent) {
+    crate::ha::event_bus::spawn_publish_system_event(
+        state.pool.clone(),
+        state.event_tx.clone(),
+        state.replica_id,
+        state.config.ha.internal_mesh_shared_secret.clone(),
+        state.config.ha.is_cluster(),
+        event,
+    );
 }

@@ -35,6 +35,14 @@ pub struct AwsCredentialProvider {
     refresh_lock: Mutex<()>,
 }
 
+impl core::fmt::Debug for AwsCredentialProvider {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AwsCredentialProvider")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AwsCredentialProvider {
     pub fn new(cfg: AwsEnvConfig) -> Result<Self, AwsClientError> {
         let http = Client::builder()

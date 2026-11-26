@@ -1,65 +1,24 @@
 //! SSRF IP/domain allowlisting and S3/`local_nfs` artifact URI containment guards.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Component, Path};
 
+use common::ssrf::is_ssrf_blocked_ip;
 use common::{BackupDestKind, ErrorCode};
+use reqwest::Url;
+use subtle::ConstantTimeEq;
 
+use crate::backups::s3_auditor::{BACKUP_HEADER_LEN, ENVELOPE_MAGIC, EXPECTED_CHUNK_SIZE};
 use crate::error::AppError;
 
 pub(crate) fn check_ip_public(ip: IpAddr) -> Result<(), AppError> {
-    let blocked = match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6),
-    };
-    if blocked {
+    if is_ssrf_blocked_ip(ip, &[]) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "S3 auditor resolved IP is private/loopback/link-local",
         ));
     }
     Ok(())
-}
-
-const fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || o[0] == 0
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || o[0] >= 240
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let segs = ip.segments();
-    if (segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1))
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
-    {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded);
-    }
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
-        return true;
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (segs[0] & 0xfe00) == 0xfc00
-        || (segs[0] & 0xffc0) == 0xfe80
 }
 
 pub(crate) fn is_blocked_domain(host: &str) -> bool {
@@ -143,5 +102,108 @@ pub fn validate_contained_artifact_uri(
             }
             Ok(())
         }
+    }
+}
+
+pub(crate) fn verify_k8sbk1_header(
+    bytes: &[u8],
+    expected_recipient_pubkey: &[u8; 32],
+) -> Result<(), AppError> {
+    if bytes.len() < BACKUP_HEADER_LEN || &bytes[0..8] != ENVELOPE_MAGIC {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "invalid or missing K8SBK1 backup envelope header",
+        ));
+    }
+    if bytes[9..12] != [0, 0, 0] || !matches!(bytes[8], 0..=2) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "corrupted backup envelope codec/reserved flags",
+        ));
+    }
+    let chunk_size = u32::from_be_bytes([bytes[148], bytes[149], bytes[150], bytes[151]]);
+    if chunk_size != EXPECTED_CHUNK_SIZE {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "unexpected backup envelope chunk size",
+        ));
+    }
+    if !bool::from(bytes[44..76].ct_eq(expected_recipient_pubkey)) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "backup header X25519 recipient public key mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_sha256_ct(expected_hex: &str, actual_hex: &str) -> Result<(), AppError> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !bool::from(expected.as_bytes().ct_eq(actual_hex.as_bytes())) {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "backup artifact SHA-256 manifest mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_auditor_endpoint(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<Url, AppError> {
+    let url = Url::parse(raw)
+        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid S3 auditor endpoint URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "S3 auditor endpoint URL must not contain embedded credentials",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() || raw.contains('?') || raw.contains('#') {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "S3 auditor endpoint URL must not contain query or fragment",
+        ));
+    }
+    if allow_insecure_http {
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "S3 auditor endpoint scheme must be http or https",
+            ));
+        }
+        return Ok(url);
+    }
+    if url.scheme() != "https" {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "S3 auditor endpoint must use https://",
+        ));
+    }
+    let host = url.host_str().ok_or_else(|| {
+        AppError::new(ErrorCode::InvalidInput, "S3 auditor endpoint missing host")
+    })?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        check_ip_public(ip)?;
+    } else if is_blocked_domain(host) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "S3 auditor endpoint domain is blocked by SSRF guard",
+        ));
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_auditor_endpoint;
+
+    #[test]
+    fn rejects_query_fragment_and_userinfo_in_auditor_endpoint() {
+        assert!(validate_auditor_endpoint("https://s3.example.com?foo=bar", false).is_err());
+        assert!(validate_auditor_endpoint("https://s3.example.com#frag", false).is_err());
+        assert!(validate_auditor_endpoint("https://user:pass@s3.example.com", false).is_err());
+        assert!(validate_auditor_endpoint("https://s3.example.com/custom", false).is_ok());
     }
 }

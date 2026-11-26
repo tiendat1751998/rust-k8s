@@ -20,14 +20,17 @@ use crate::AppState;
 use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
-use crate::inventory::pty_proxy::PtyAuditMeta;
+use crate::inventory::pty_proxy::{DEFAULT_PTY_MAX_DURATION, PtyAuditMeta};
+use crate::inventory::pty_recording::{
+    PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
+};
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
 use crate::terminal_relay::{
-    RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, relay_ws_to_agent_stream,
-    verify_ws_ticket_target,
+    RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
+    relay_ws_to_agent_stream_recorded, verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -35,7 +38,7 @@ use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_works
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
 use super::rbac_scope::{ExecWsAudit, check_docker_node_scope, record_exec_ws_audit};
 
-pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Deserialize)]
 pub struct ExecContainerWsQuery {
@@ -87,6 +90,7 @@ pub async fn exec_container_ws(
     OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
+    let idle_timeout = state.config.terminal.idle_timeout;
     exec_container_ws_with_timeout(
         state,
         meta,
@@ -96,7 +100,7 @@ pub async fn exec_container_ws(
         #[cfg(any(test, feature = "test-support"))]
         ext_ws,
         ws,
-        DEFAULT_EXEC_IDLE_TIMEOUT,
+        idle_timeout,
     )
     .await
 }
@@ -188,9 +192,10 @@ async fn exec_container_ws_with_timeout(
     let actor_uid = auth_user.user_id;
     let target_id = format!("docker:{node_id}:{container_id_audit}");
     let cancel = state.shutdown.child_token();
-    let (_stream_id, ws_guard) = state
-        .active_ws
-        .register(workspace_id, actor_uid, cancel.clone());
+    let (session_uuid, ws_guard) =
+        state
+            .active_ws
+            .register(workspace_id, actor_uid, cancel.clone());
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;
@@ -217,13 +222,36 @@ async fn exec_container_ws_with_timeout(
             }
             return;
         }
-        let outcome = relay_ws_to_agent_stream(
+        let mut recorder = state.config.terminal.recordings_s3_uri.as_ref().map(|_| {
+            PtyRecorder::new(cols, rows, format!("docker-exec:{node_id}:{container_id_audit}"))
+        });
+        let outcome = relay_ws_to_agent_stream_recorded(
             socket,
             stream,
-            RelayTimeoutMode::IdleTimeout(idle_timeout),
+            RelayTimeoutMode::IdleAndHardCap {
+                idle: idle_timeout,
+                hard_cap: DEFAULT_PTY_MAX_DURATION,
+            },
             cancel,
+            recorder.as_mut(),
         )
         .await;
+        let uploaded = finalize_and_upload_recording(
+            &state,
+            workspace_id,
+            "docker-exec",
+            session_uuid,
+            recorder,
+        )
+        .await;
+        let mut close_meta = json!({
+            "runtime": "docker",
+            "node_id": node_id,
+            "container_id": container_id_audit,
+            "duration_secs": outcome.duration_secs,
+            "exit_code": outcome.exit_code,
+        });
+        attach_recording_metadata(&mut close_meta, uploaded.as_ref());
         if let Err(err) = record_exec_ws_audit(
             &state,
             ExecWsAudit {
@@ -233,13 +261,7 @@ async fn exec_container_ws_with_timeout(
                 ip_addr: meta.ip_addr,
                 action: "exec.closed",
                 target_id: &target_id,
-                metadata: json!({
-                    "runtime": "docker",
-                    "node_id": node_id,
-                    "container_id": container_id_audit,
-                    "duration_secs": outcome.duration_secs,
-                    "exit_code": outcome.exit_code,
-                }),
+                metadata: close_meta,
             },
         )
         .await

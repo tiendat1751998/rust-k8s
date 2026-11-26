@@ -300,17 +300,21 @@ pub(super) fn parse_k8s_security(
     })
 }
 
+pub(super) fn parse_log_format(map: &mut HashMap<String, String>) -> anyhow::Result<LogFormat> {
+    match parse_optional_trimmed(map.remove("LOG_FORMAT")) {
+        None => Ok(LogFormat::Text),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "text" => Ok(LogFormat::Text),
+            "json" => Ok(LogFormat::Json),
+            other => bail!("LOG_FORMAT must be 'text' or 'json' (got '{other}')"),
+        },
+    }
+}
+
 pub(super) fn parse_observability(
     map: &mut HashMap<String, String>,
 ) -> anyhow::Result<ObservabilityConfig> {
-    let log_format = match parse_optional_trimmed(map.remove("LOG_FORMAT")) {
-        None => LogFormat::Text,
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
-            "text" => LogFormat::Text,
-            "json" => LogFormat::Json,
-            other => bail!("LOG_FORMAT must be 'text' or 'json' (got '{other}')"),
-        },
-    };
+    let log_format = parse_log_format(map)?;
     let allow_private_cidrs = match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_OTEL_CIDRS")) {
         None => Vec::new(),
         Some(raw) => raw

@@ -3,6 +3,7 @@
 pub mod auth_ext;
 pub mod aws;
 pub mod ha;
+pub mod migrator_cli;
 pub mod mtls_obs;
 mod parsers;
 pub mod sections;
@@ -26,6 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub use auth_ext::{JwtKeyConfig, OidcProviderConfig};
 pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
+pub use migrator_cli::MigratorCliConfig;
 pub use mtls_obs::{
     AgentPkiConfig, K8sSecurityConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig,
     TerminalConfig,

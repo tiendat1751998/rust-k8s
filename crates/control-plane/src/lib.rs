@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 pub use auth::JwtKeys;
 pub use aws::AwsCredentialProvider;
-pub use config::{AppConfig, HaMode, MasterEncryptionKey};
+pub use config::{AppConfig, HaMode, MasterEncryptionKey, MigratorCliConfig};
 pub use crypto::EnvelopeCipher;
 pub use db::AuditChainKey;
 pub use ephemeral::{EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore};
@@ -49,7 +49,7 @@ pub use http::build_router;
 pub use http::build_router_with;
 pub use http::probes::{HttpMetrics, ReadinessChecks, ReadinessSnapshot};
 pub use inventory::TunnelHub;
-pub use observability::{OtlpExporter, init_tracing};
+pub use observability::{OtlpExporter, init_tracing, init_tracing_parts};
 pub use telemetry::TelemetryIngestBuffer;
 pub use workloads::k8s_pool::K8sClientPool;
 pub use ws_registry::{ActiveWsGuard, ActiveWsRegistry};

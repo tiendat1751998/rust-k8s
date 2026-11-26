@@ -16,7 +16,7 @@ pub use partitions::{ensure_upcoming_partitions, prune_expired_partitions};
 
 use crate::config::DatabasePoolConfig;
 
-/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0005_*.sql`.
+/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0007_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Immutable audit row payload inserted via [`record_audit_event`] inside an active RLS transaction.
@@ -165,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrator_resolves_all_five_canonical_migrations() {
+    fn migrator_resolves_all_canonical_migrations() {
         let migrations: Vec<(i64, &str)> = MIGRATOR
             .iter()
             .map(|m| (m.version, m.description.as_ref()))
@@ -178,6 +178,8 @@ mod tests {
                 (3, "telemetry partitioned"),
                 (4, "alerts backups automation"),
                 (5, "audit and rls"),
+                (6, "aws ha and zero trust"),
+                (7, "change requests approval check"),
             ]
         );
     }

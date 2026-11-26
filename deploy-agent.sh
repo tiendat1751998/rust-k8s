@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_TRIPLE="x86_64-unknown-linux-musl"
-BIN_PATH="${SCRIPT_DIR}/target/${TARGET_TRIPLE}/release/k8s-agent"
+TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-musl}"
+BIN_PATH=""
 UNIT_PATH="${SCRIPT_DIR}/deploy/systemd/k8s-agent.service"
 BUILDER="${BUILDER:-zigbuild}"
 STAGE_REGEX='^/tmp/k8s-agent-deploy\.[A-Za-z0-9_-]+$'
@@ -24,15 +24,17 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: ./deploy-agent.sh [--help] [--build-only] [<user>@<host> ...]
+Usage: ./deploy-agent.sh [--help] [--build-only] [--target <triple>] [<user>@<host> ...]
 
 Canonical Phase 1 static musl rollout for k8s-agent:
   --build-only          Cross-compile and verify static linkage + SHA-256 only
+  --target <triple>     x86_64-unknown-linux-musl (default) or aarch64-unknown-linux-musl
   (no targets)          Build and install locally on the current Linux host
   <user>@<host> ...     Build once and roll out sequentially to remote Linux nodes
 
 Environment:
-  BUILDER=zigbuild|cross  Compiler frontend (default: zigbuild)
+  BUILDER=zigbuild|cross               Compiler frontend (default: zigbuild)
+  TARGET_TRIPLE=x86_64|aarch64-...     Target triple override
 EOF
 }
 
@@ -183,11 +185,109 @@ if [[ "$cfg_cp_url" == ws://* && ! "$cfg_cp_url" =~ $ws_loopback_regex ]]; then
   exit 1
 fi
 
-cfg_auth_tok="$(read_secret_env_var AGENT_AUTH_TOKEN)"
-token_regex='^k8sa_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[^[:space:]<>]+$'
-if [[ ! "$cfg_auth_tok" =~ $token_regex ]]; then
-  echo "ERROR: AGENT_AUTH_TOKEN in /etc/k8s-agent/secrets.env must match k8sa_<workspace_uuid>_<secret>" >&2
+for var_name in \
+  AGENT_CA_CERT_PATH \
+  AGENT_MTLS_CERT_DIR \
+  AGENT_ALLOWED_VOLUME_ROOTS \
+  AGENT_ALLOWED_LOCAL_NFS_ROOTS \
+  AGENT_ALLOWED_SYSTEMD_UNITS; do
+  var_val="$(read_secret_env_var "$var_name")"
+  if [[ "$var_val" == *"<"* || "$var_val" == *">"* ]]; then
+    echo "ERROR: $var_name in /etc/k8s-agent/secrets.env contains placeholder characters (< or >)" >&2
+    exit 1
+  fi
+done
+
+cfg_ca_cert_path="$(read_secret_env_var AGENT_CA_CERT_PATH)"
+if [[ -n "$cfg_ca_cert_path" ]]; then
+  if $SUDO test -L "$cfg_ca_cert_path" || ! $SUDO test -f "$cfg_ca_cert_path"; then
+    echo "ERROR: AGENT_CA_CERT_PATH '$cfg_ca_cert_path' must be an existing regular non-symlink file" >&2
+    exit 1
+  fi
+fi
+
+cfg_host_shell="$(read_secret_env_var AGENT_ENABLE_HOST_SHELL)"
+if [[ -n "$cfg_host_shell" ]]; then
+  case "$(printf '%s' "$cfg_host_shell" | tr '[:upper:]' '[:lower:]')" in
+    true|false|1|0) ;;
+    *)
+      echo "ERROR: AGENT_ENABLE_HOST_SHELL in /etc/k8s-agent/secrets.env must be true, false, 1, or 0" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if $SUDO test -L /var/lib/k8s-agent; then
+  echo "ERROR: /var/lib/k8s-agent must not be a symlink" >&2
   exit 1
+fi
+
+cfg_mtls_dir="$(read_secret_env_var AGENT_MTLS_CERT_DIR)"
+cfg_mtls_dir="${cfg_mtls_dir:-/var/lib/k8s-agent/certs}"
+if [[ "$cfg_mtls_dir" != /* ]]; then
+  echo "ERROR: AGENT_MTLS_CERT_DIR '$cfg_mtls_dir' must be an absolute path" >&2
+  exit 1
+fi
+if $SUDO test -L "$cfg_mtls_dir"; then
+  echo "ERROR: AGENT_MTLS_CERT_DIR '$cfg_mtls_dir' must not be a symlink" >&2
+  exit 1
+fi
+if [[ "$cfg_mtls_dir" == /var/lib/k8s-agent/* ]]; then
+  if ! $SUDO test -d /var/lib/k8s-agent; then
+    $SUDO install -d -o root -g root -m 0700 /var/lib/k8s-agent
+  else
+    $SUDO chown root:root /var/lib/k8s-agent
+    $SUDO chmod 0700 /var/lib/k8s-agent
+  fi
+fi
+if ! $SUDO test -d "$cfg_mtls_dir"; then
+  $SUDO install -d -o root -g root -m 0700 "$cfg_mtls_dir"
+else
+  $SUDO chown root:root "$cfg_mtls_dir"
+  $SUDO chmod 0700 "$cfg_mtls_dir"
+fi
+
+cfg_auth_tok="$(read_secret_env_var AGENT_AUTH_TOKEN)"
+cfg_enroll_tok="$(read_secret_env_var AGENT_ENROLL_TOKEN)"
+token_regex='^k8sa_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[^[:space:]<>]+$'
+enroll_regex='^k8se_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[0-9a-fA-F]{64}$'
+auth_ok=0
+enroll_ok=0
+if [[ -n "$cfg_auth_tok" ]]; then
+  if [[ ! "$cfg_auth_tok" =~ $token_regex ]]; then
+    echo "ERROR: AGENT_AUTH_TOKEN in /etc/k8s-agent/secrets.env must match k8sa_<workspace_uuid>_<secret>" >&2
+    exit 1
+  fi
+  auth_ok=1
+fi
+if [[ -n "$cfg_enroll_tok" ]]; then
+  if [[ ! "$cfg_enroll_tok" =~ $enroll_regex ]]; then
+    echo "ERROR: AGENT_ENROLL_TOKEN in /etc/k8s-agent/secrets.env must match k8se_<workspace_uuid>_<64_hex_secret>" >&2
+    exit 1
+  fi
+  enroll_ok=1
+fi
+if [[ "$auth_ok" -eq 0 && "$enroll_ok" -eq 0 ]]; then
+  client_crt="${cfg_mtls_dir}/client.crt"
+  client_key="${cfg_mtls_dir}/client.key"
+  if ! $SUDO test -f "$client_crt" || $SUDO test -L "$client_crt"; then
+    echo "ERROR: require AGENT_AUTH_TOKEN, AGENT_ENROLL_TOKEN, or regular non-symlink ${client_crt}" >&2
+    exit 1
+  fi
+  if ! $SUDO test -f "$client_key" || $SUDO test -L "$client_key"; then
+    echo "ERROR: require AGENT_AUTH_TOKEN, AGENT_ENROLL_TOKEN, or regular non-symlink ${client_key}" >&2
+    exit 1
+  fi
+  key_owner="$($SUDO stat -c '%u:%g' "$client_key")"
+  if [[ "$key_owner" != "0:0" ]]; then
+    echo "ERROR: persisted client key ${client_key} must be owned by root:root (0:0, got ${key_owner})" >&2
+    exit 1
+  fi
+  key_mode="$($SUDO stat -c '%a' "$client_key")"
+  if [[ "$key_mode" != "600" && "$key_mode" != "400" ]]; then
+    echo "ERROR: persisted client key ${client_key} must have owner-only mode 0600 or 0400 (got ${key_mode})" >&2
+    exit 1
+  fi
 fi
 
 cfg_health_bind="$(read_secret_env_var AGENT_HEALTH_BIND)"
@@ -224,9 +324,14 @@ $SUDO systemctl daemon-reload
 $SUDO systemctl enable k8s-agent
 $SUDO systemctl restart k8s-agent
 
+if command -v curl >/dev/null 2>&1; then
+  health_cmd=(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:9100/healthz)
+else
+  health_cmd=(/usr/local/bin/k8s-agent --healthcheck)
+fi
 ready=0
 for _ in $(seq 1 20); do
-  if curl -fsS --max-time 2 http://127.0.0.1:9100/healthz >/dev/null 2>&1; then
+  if "${health_cmd[@]}" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -291,11 +396,26 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)    usage; exit 0 ;;
     --build-only) BUILD_ONLY=1; shift ;;
+    --target)
+      [[ $# -ge 2 ]] || die "--target requires an argument"
+      TARGET_TRIPLE="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET_TRIPLE="${1#*=}"
+      shift
+      ;;
     --)           shift; while [[ $# -gt 0 ]]; do TARGETS+=("$1"); shift; done ;;
     -*)           die "Unknown option '$1' (use --help for usage)" ;;
     *)            TARGETS+=("$1"); shift ;;
   esac
 done
+
+case "$TARGET_TRIPLE" in
+  x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+  *) die "Unsupported TARGET_TRIPLE='$TARGET_TRIPLE' (expected x86_64-unknown-linux-musl or aarch64-unknown-linux-musl)" ;;
+esac
+BIN_PATH="${SCRIPT_DIR}/target/${TARGET_TRIPLE}/release/k8s-agent"
 
 [[ "$BUILD_ONLY" -eq 1 && "${#TARGETS[@]}" -gt 0 ]] && die "--build-only cannot be combined with targets"
 for t in "${TARGETS[@]}"; do validate_target "$t"; done

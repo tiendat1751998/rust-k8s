@@ -1,0 +1,283 @@
+{{- $roleArn := include "k8sagents-control-plane.roleArn" . -}}
+{{- $srvSecret := coalesce .Values.agentMtls.directListener.serverSecretName .Values.agentMtls.directListener.serverTlsSecretName -}}
+{{- if and .Values.agentMtls.directListener.enabled (or (not .Values.agentMtls.caSecretName) (not $srvSecret)) }}
+{{- fail "agentMtls.directListener.enabled=true requires both agentMtls.caSecretName and agentMtls.directListener.serverSecretName" }}
+{{- end }}
+{{- if and (eq (.Values.config.agentRequireMtls | toString) "true") (not .Values.agentMtls.caSecretName) }}
+{{- fail "config.agentRequireMtls=true requires non-empty agentMtls.caSecretName" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "k8sagents-control-plane.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "k8sagents-control-plane.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "k8sagents-control-plane.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.topologySpreadConstraints.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.topologySpreadConstraints.maxSkew }}
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "k8sagents-control-plane.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      containers:
+        - name: control-plane
+          image: {{ include "k8sagents-control-plane.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+            - name: mesh
+              containerPort: {{ .Values.service.meshPort }}
+              protocol: TCP
+            {{- if .Values.agentMtls.directListener.enabled }}
+            - name: agent-mtls
+              containerPort: {{ .Values.agentMtls.directListener.port }}
+              protocol: TCP
+            {{- end }}
+          env:
+            # NOTE: Requires IPv4 pod CIDR (`http://$(POD_IP):8081`); encrypt pod-to-pod mesh
+            # traffic via EKS CNI WireGuard/IPsec or VPC node-level encryption.
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: REPLICA_ADVERTISE_URL
+              value: "http://$(POD_IP):{{ .Values.service.meshPort }}"
+            - name: CONTROL_PLANE_ADDR
+              value: {{ .Values.config.controlPlaneAddr | quote }}
+            - name: HA_MODE
+              value: {{ .Values.config.haMode | quote }}
+            - name: INTERNAL_MESH_BIND_ADDR
+              value: {{ .Values.config.internalMeshBindAddr | quote }}
+            - name: DRAIN_READY_GRACE_SECS
+              value: {{ .Values.config.drainReadyGraceSecs | quote }}
+            - name: DRAIN_TUNNEL_STAGGER_SECS
+              value: {{ .Values.config.drainTunnelStaggerSecs | quote }}
+            - name: HTTP_KEEPALIVE_TIMEOUT_SECS
+              value: {{ .Values.config.httpKeepaliveTimeoutSecs | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.config.rustLog | quote }}
+            - name: RDS_AUTH_MODE
+              value: {{ .Values.config.rdsAuthMode | quote }}
+            - name: RDS_CA_BUNDLE_PATH
+              value: {{ .Values.config.rdsCaBundlePath | quote }}
+            - name: CRYPTO_BACKEND
+              value: {{ .Values.config.cryptoBackend | quote }}
+            {{- if .Values.config.kmsKeyId }}
+            - name: KMS_KEY_ID
+              value: {{ .Values.config.kmsKeyId | quote }}
+            {{- end }}
+            {{- if .Values.config.awsRegion }}
+            - name: AWS_REGION
+              value: {{ .Values.config.awsRegion | quote }}
+            {{- end }}
+            - name: AWS_EC2_METADATA_DISABLED
+              value: {{ .Values.config.awsEc2MetadataDisabled | quote }}
+            - name: AWS_WEB_IDENTITY_TOKEN_FILE
+              value: "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+            {{- if $roleArn }}
+            - name: AWS_ROLE_ARN
+              value: {{ $roleArn | quote }}
+            {{- end }}
+            {{- if .Values.config.secretsManagerSecretId }}
+            - name: SECRETS_MANAGER_SECRET_ID
+              value: {{ .Values.config.secretsManagerSecretId | quote }}
+            {{- end }}
+            {{- if .Values.config.trustedProxyCidrs }}
+            - name: TRUSTED_PROXY_CIDRS
+              value: {{ .Values.config.trustedProxyCidrs | quote }}
+            {{- end }}
+            {{- if .Values.config.publicControlPlaneUrl }}
+            - name: PUBLIC_CONTROL_PLANE_URL
+              value: {{ .Values.config.publicControlPlaneUrl | quote }}
+            {{- end }}
+            - name: APP_COOKIE_SECURE
+              value: {{ .Values.config.appCookieSecure | quote }}
+            - name: APP_HSTS_ENABLED
+              value: {{ .Values.config.appHstsEnabled | quote }}
+            {{- if .Values.config.appCorsOrigins }}
+            - name: APP_CORS_ORIGINS
+              value: {{ .Values.config.appCorsOrigins | quote }}
+            {{- end }}
+            - name: APP_REQUIRE_FOUR_EYES_DEFAULT
+              value: {{ .Values.config.appRequireFourEyesDefault | quote }}
+            - name: AGENT_REQUIRE_MTLS
+              value: {{ .Values.config.agentRequireMtls | quote }}
+            - name: AGENT_MTLS_PROXY_HEADER_MODE
+              value: {{ .Values.agentMtls.proxyHeaderMode | default "off" | quote }}
+            - name: AGENT_CERT_TTL_DAYS
+              value: {{ .Values.config.agentCertTtlDays | quote }}
+            {{- if .Values.agentMtls.caSecretName }}
+            - name: AGENT_CA_CERT_PATH
+              value: "/etc/k8s-control/pki/ca.crt"
+            - name: AGENT_CA_KEY_PATH
+              value: "/etc/k8s-control/pki/ca.key"
+            {{- end }}
+            {{- if .Values.agentMtls.directListener.enabled }}
+            - name: AGENT_MTLS_BIND_ADDR
+              value: "0.0.0.0:{{ .Values.agentMtls.directListener.port }}"
+            - name: AGENT_MTLS_SERVER_CERT_PATH
+              value: "/etc/k8s-control/mtls-server/tls.crt"
+            - name: AGENT_MTLS_SERVER_KEY_PATH
+              value: "/etc/k8s-control/mtls-server/tls.key"
+            {{- end }}
+            - name: TERMINAL_IDLE_TIMEOUT_SECS
+              value: {{ .Values.config.terminalIdleTimeoutSecs | quote }}
+            {{- if .Values.config.terminalRecordingsS3Uri }}
+            - name: TERMINAL_RECORDINGS_S3_URI
+              value: {{ .Values.config.terminalRecordingsS3Uri | quote }}
+            {{- end }}
+            {{- if .Values.config.auditSiemS3Uri }}
+            - name: AUDIT_SIEM_S3_URI
+              value: {{ .Values.config.auditSiemS3Uri | quote }}
+            {{- end }}
+            {{- if .Values.config.otelExporterOtlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.config.otelExporterOtlpEndpoint | quote }}
+            {{- end }}
+            - name: METRICS_PUBLIC_ALLOW
+              value: {{ .Values.config.metricsPublicAllow | quote }}
+            {{- if .Values.secrets.runtimeSecretName }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: DATABASE_URL
+                  optional: {{ if .Values.config.secretsManagerSecretId }}true{{ else }}false{{ end }}
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: JWT_SECRET
+                  optional: true
+            - name: JWT_SIGNING_KEY_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: JWT_SIGNING_KEY_PEM
+                  optional: true
+            - name: MASTER_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: MASTER_ENCRYPTION_KEY
+                  optional: true
+            - name: INTERNAL_MESH_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: INTERNAL_MESH_SHARED_SECRET
+                  optional: {{ if .Values.config.secretsManagerSecretId }}true{{ else }}false{{ end }}
+            - name: METRICS_SCRAPE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: {{ .Values.secrets.metricsScrapeTokenKey }}
+                  optional: {{ if or (eq .Values.config.metricsPublicAllow "true") (ne .Values.config.secretsManagerSecretId "") }}true{{ else }}false{{ end }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: aws-iam-token
+              mountPath: /var/run/secrets/eks.amazonaws.com/serviceaccount
+              readOnly: true
+            {{- if .Values.agentMtls.caSecretName }}
+            - name: agent-ca
+              mountPath: /etc/k8s-control/pki
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.agentMtls.directListener.enabled $srvSecret }}
+            - name: agent-mtls-server
+              mountPath: /etc/k8s-control/mtls-server
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: aws-iam-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: sts.amazonaws.com
+                  expirationSeconds: 86400
+                  path: token
+        {{- if .Values.agentMtls.caSecretName }}
+        - name: agent-ca
+          secret:
+            secretName: {{ .Values.agentMtls.caSecretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if and .Values.agentMtls.directListener.enabled $srvSecret }}
+        - name: agent-mtls-server
+          secret:
+            secretName: {{ $srvSecret }}
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

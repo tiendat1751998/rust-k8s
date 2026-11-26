@@ -1,0 +1,44 @@
+{{- if .Values.ingress.enabled }}
+{{- if and .Values.ingress.enabled .Values.ingress.mtls.enabled (not .Values.ingress.mtls.trustStoreArn) }}
+{{- fail "ingress.mtls.enabled=true requires non-empty ingress.mtls.trustStoreArn" }}
+{{- end }}
+# NOTE: UI ALB MUST keep mtls.enabled=false (browsers do not carry SPIFFE client certs).
+# Edge agent mTLS should use the dedicated :8443 NLB passthrough Service (agentMtls.directListener)
+# or a separate dedicated agent ALB hostname with AGENT_MTLS_PROXY_HEADER_MODE=amzn_leaf.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+  annotations:
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if .Values.ingress.certificateArn }}
+    alb.ingress.kubernetes.io/certificate-arn: {{ .Values.ingress.certificateArn | quote }}
+    {{- end }}
+    {{- if .Values.ingress.wafv2AclArn }}
+    alb.ingress.kubernetes.io/wafv2-acl-arn: {{ .Values.ingress.wafv2AclArn | quote }}
+    {{- end }}
+    {{- if and .Values.ingress.mtls.enabled .Values.ingress.mtls.trustStoreArn }}
+    alb.ingress.kubernetes.io/mutual-authentication: {{ printf "[{\"port\":443,\"mode\":%q,\"trustStore\":%q}]" .Values.ingress.mtls.mode .Values.ingress.mtls.trustStoreArn | quote }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "k8sagents-control-plane.fullname" $ }}
+                port:
+                  number: {{ $.Values.service.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}

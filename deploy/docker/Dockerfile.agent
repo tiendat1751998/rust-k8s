@@ -1,0 +1,29 @@
+FROM rust:1.100-alpine AS rust-builder
+WORKDIR /app
+
+# hadolint ignore=DL3018
+RUN apk add --no-cache musl-dev ca-certificates file
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --locked --release -p k8s-agent --bin k8s-agent \
+    && bin_path="/app/target/release/k8s-agent" \
+    && file_out="$(file "$bin_path")" \
+    && echo "$file_out" \
+    && case "$file_out" in \
+         *"dynamically linked"*|*"interpreter /lib"*|*"libc.so"*) \
+           echo "ERROR: non-static binary produced: $file_out" >&2; exit 1 ;; \
+       esac \
+    && install -m 0755 "$bin_path" /usr/local/bin/k8s-agent
+
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rust-builder /usr/local/bin/k8s-agent /usr/local/bin/k8s-agent
+
+USER 65532:65532
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/k8s-agent", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/k8s-agent"]

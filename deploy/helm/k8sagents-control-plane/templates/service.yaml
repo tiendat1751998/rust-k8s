@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "k8sagents-control-plane.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}-mesh
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: mesh
+      port: {{ .Values.service.meshPort }}
+      targetPort: mesh
+      protocol: TCP
+  selector:
+    {{- include "k8sagents-control-plane.selectorLabels" . | nindent 4 }}
+{{- if .Values.agentMtls.directListener.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}-agent-mtls
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+  {{- with .Values.agentMtls.directListener.serviceAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.agentMtls.directListener.serviceType }}
+  ports:
+    - name: agent-mtls
+      port: {{ .Values.agentMtls.directListener.port }}
+      targetPort: agent-mtls
+      protocol: TCP
+  selector:
+    {{- include "k8sagents-control-plane.selectorLabels" . | nindent 4 }}
+{{- end }}

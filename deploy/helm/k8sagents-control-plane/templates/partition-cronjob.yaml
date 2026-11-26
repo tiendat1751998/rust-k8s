@@ -1,0 +1,58 @@
+{{- if .Values.partitionCronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}-partitions
+  labels:
+    {{- include "k8sagents-control-plane.migratorLabels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.partitionCronJob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.partitionCronJob.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.partitionCronJob.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.partitionCronJob.backoffLimit }}
+      template:
+        metadata:
+          labels:
+            {{- include "k8sagents-control-plane.migratorLabels" . | nindent 12 }}
+        spec:
+          serviceAccountName: {{ include "k8sagents-control-plane.migratorServiceAccountName" . }}
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: partition-maintenance
+              image: {{ include "k8sagents-control-plane.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["--migrate-only"]
+              securityContext:
+                {{- toYaml .Values.containerSecurityContext | nindent 16 }}
+              env:
+                {{- include "k8sagents-control-plane.migratorEnv" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.partitionCronJob.resources | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: aws-iam-token
+                  mountPath: /var/run/secrets/eks.amazonaws.com/serviceaccount
+                  readOnly: true
+          volumes:
+            - name: tmp
+              emptyDir: {}
+            - name: aws-iam-token
+              projected:
+                defaultMode: 0440
+                sources:
+                  - serviceAccountToken:
+                      audience: sts.amazonaws.com
+                      expirationSeconds: 86400
+                      path: token
+{{- end }}

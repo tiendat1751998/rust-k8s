@@ -1,0 +1,106 @@
+image:
+  repository: "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/k8sagents-agent"
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  # S3 Write-Only IRSA role ARN (PutObject + AbortMultipartUpload + ListBucketMultipartUploads only)
+  roleArn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-agent"
+  annotations: {}
+
+# Hardened defaults for distroless:nonroot (Restricted PSS compatible).
+# If mounting host /var/run/docker.sock (root:docker) or switching persistence.type to "hostPath"
+# (/var/lib/k8s-agent/certs pre-chowned 0700 65532:65532), configure supplementalGroups or UID/GID
+# overrides only as required by the host node filesystem.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+hostNetwork: false
+
+probes:
+  enabled: true
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+secrets:
+  secretName: "k8sagents-agent-credentials"
+  # Public CA bundle ONLY (`ca.crt`); NEVER store or expose `ca.key` to node DaemonSets.
+  # Initial `k8se_` enrollment connects via :443 (not :8443 direct mTLS), and IRSA STS / S3 APIs use :443.
+  agentCaSecretName: ""
+
+# Default "emptyDir" works out of the box with fsGroup: 65532 under Restricted PSS.
+# For persistent node leaf certs across pod restarts, pre-create /var/lib/k8s-agent/certs
+# on each node with `chown 65532:65532 && chmod 0700` and set type: "hostPath".
+persistence:
+  type: "emptyDir"
+  hostPath: "/var/lib/k8s-agent/certs"
+
+dockerSocket:
+  enabled: false
+  path: "/var/run/docker.sock"
+
+config:
+  controlPlaneUrl: "wss://agent-mtls.k8sagents.example.com:8443/api/v1/agents/tunnel"
+  healthBind: "127.0.0.1:9100"
+  mtlsCertDir: "/var/lib/k8s-agent/certs"
+  procRoot: "/host/proc"
+  rootMount: "/"
+  osReleasePath: "/etc/os-release"
+  dockerSock: "/var/run/docker.sock"
+  logPaths: ""
+  metricsIntervalSecs: "15"
+  heartbeatIntervalSecs: "15"
+  serverSilenceTimeoutSecs: "45"
+  connectTimeoutSecs: "10"
+  maxBackoffSecs: "30"
+  awsRegion: "us-east-1"
+  awsEc2MetadataDisabled: "true"
+  rustLog: "info,k8s_agent=info"
+
+networkPolicy:
+  enabled: true
+  controlPlanePort: 8443
+  controlPlaneCidrs:
+    - 10.20.0.0/16
+  # Set false if S3 backups route exclusively via VPC Gateway Endpoint prefix-list rules
+  # or if backups are disabled and no outbound HTTPS 443 egress is required.
+  awsS3EgressEnabled: true
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

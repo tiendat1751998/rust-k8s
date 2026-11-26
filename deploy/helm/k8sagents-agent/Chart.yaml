@@ -1,0 +1,6 @@
+apiVersion: v2
+name: k8sagents-agent
+description: Zero-inbound-port edge daemon for k8sagents-rust (outbound WSS/mTLS tunnel, /proc telemetry, Docker/Swarm, encrypted S3 backups)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

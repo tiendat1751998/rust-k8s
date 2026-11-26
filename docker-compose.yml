@@ -2,6 +2,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    entrypoint: ["/usr/local/bin/docker-entrypoint-tls.sh"]
     environment:
       POSTGRES_DB: k8sagents
       POSTGRES_USER: postgres
@@ -9,6 +10,7 @@ services:
       MIGRATOR_PASSWORD: "${MIGRATOR_PASSWORD:?set MIGRATOR_PASSWORD in .env}"
       APP_USER_PASSWORD: "${APP_USER_PASSWORD:?set APP_USER_PASSWORD in .env}"
     volumes:
+      - ./deploy/postgres/docker-entrypoint-tls.sh:/usr/local/bin/docker-entrypoint-tls.sh:ro
       - ./deploy/postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
       - pg16_data:/var/lib/postgresql/data
     healthcheck:
@@ -83,8 +85,25 @@ services:
       S3_AUDITOR_SECRET_ACCESS_KEY: "${S3_AUDITOR_SECRET_ACCESS_KEY:-}"
       S3_AUDITOR_ENDPOINT_URL: "${S3_AUDITOR_ENDPOINT_URL:-}"
       S3_AUDITOR_REGION: "${S3_AUDITOR_REGION:-}"
+      HA_MODE: "${HA_MODE:-single}"
+      LOG_FORMAT: "${LOG_FORMAT:-text}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-}"
+      APP_REQUIRE_FOUR_EYES_DEFAULT: "${APP_REQUIRE_FOUR_EYES_DEFAULT:-false}"
+      AGENT_REQUIRE_MTLS: "${AGENT_REQUIRE_MTLS:-false}"
+      AGENT_MTLS_PROXY_HEADER_MODE: "${AGENT_MTLS_PROXY_HEADER_MODE:-off}"
+      CRYPTO_BACKEND: "${CRYPTO_BACKEND:-master_key}"
+      RDS_AUTH_MODE: "${RDS_AUTH_MODE:-password}"
+      TERMINAL_IDLE_TIMEOUT_SECS: "${TERMINAL_IDLE_TIMEOUT_SECS:-600}"
+      METRICS_SCRAPE_TOKEN: "${METRICS_SCRAPE_TOKEN:-}"
+      METRICS_PUBLIC_ALLOW: "${METRICS_PUBLIC_ALLOW:-false}"
       RUST_LOG: "${RUST_LOG:-info,control_plane=info}"
-    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/control-plane", "--healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    mem_limit: 1g
     cap_drop:
       - ALL
     security_opt:

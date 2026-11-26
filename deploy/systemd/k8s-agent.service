@@ -21,6 +21,8 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 LockPersonality=true
 ReadOnlyPaths=/proc
+StateDirectory=k8s-agent
+StateDirectoryMode=0700
 ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket
 # Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
 #   sudo systemctl edit k8s-agent

@@ -1,0 +1,147 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if and (empty .Values.networkPolicy.ingressFromCidrs) (empty .Values.networkPolicy.ingressNamespaceSelector) }}
+{{- fail "networkPolicy.enabled=true requires non-empty networkPolicy.ingressFromCidrs or networkPolicy.ingressNamespaceSelector" }}
+{{- end }}
+{{- if empty .Values.networkPolicy.postgresCidrs }}
+{{- fail "networkPolicy.enabled=true requires non-empty networkPolicy.postgresCidrs" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "k8sagents-control-plane.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.meshPort }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "k8sagents-control-plane.selectorLabels" . | nindent 14 }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+      from:
+        {{- range .Values.networkPolicy.ingressFromCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.networkPolicy.ingressNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+        {{- with .Values.networkPolicy.monitoringNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+    {{- if .Values.agentMtls.directListener.enabled }}
+    {{- $mtlsCidrs := default .Values.networkPolicy.ingressFromCidrs .Values.agentMtls.directListener.ingressFromCidrs }}
+    {{- if empty $mtlsCidrs }}
+    {{- fail "agentMtls.directListener.enabled=true requires non-empty agentMtls.directListener.ingressFromCidrs or networkPolicy.ingressFromCidrs" }}
+    {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.agentMtls.directListener.port }}
+      from:
+        {{- range $mtlsCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.meshPort }}
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "k8sagents-control-plane.selectorLabels" . | nindent 14 }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+      to:
+        {{- range .Values.networkPolicy.postgresCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 80
+      to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+    {{- range .Values.networkPolicy.extraEgressPorts }}
+    - ports:
+        - protocol: {{ .protocol | default "TCP" }}
+          port: {{ .port }}
+      {{- if .cidrs }}
+      to:
+        {{- range .cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}-migrator
+  labels:
+    {{- include "k8sagents-control-plane.migratorLabels" . | nindent 4 }}
+  {{- if .Values.migratorServiceAccount.hookEnabled }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "k8sagents-control-plane.migratorSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+      to:
+        {{- range .Values.networkPolicy.postgresCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 80
+      to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+    - ports:
+        - protocol: TCP
+          port: 443
+{{- end }}

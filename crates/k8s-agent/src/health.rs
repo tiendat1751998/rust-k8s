@@ -172,6 +172,72 @@ struct AgentHealthzPayload {
     tunnel_connected: bool,
 }
 
+/// Executes `k8s-agent --healthcheck` against the configured loopback `/healthz` endpoint.
+pub async fn run_healthcheck_cli() -> anyhow::Result<()> {
+    let addr = crate::config::parse_healthcheck_bind_from_env()
+        .context("parsing AGENT_HEALTH_BIND for --healthcheck")?;
+    run_healthcheck_cli_with_addr(addr).await
+}
+
+/// Probes `GET /healthz` over TCP on `addr` with a 2s timeout, verifying HTTP `200`.
+pub async fn run_healthcheck_cli_with_addr(addr: SocketAddr) -> anyhow::Result<()> {
+    ensure!(
+        addr.ip().is_loopback(),
+        "refusing non-loopback healthcheck target: {addr}"
+    );
+    tokio::time::timeout(HTTP_CONN_TIMEOUT, probe_loopback_healthz(addr))
+        .await
+        .with_context(|| format!("healthcheck GET http://{addr}/healthz timed out"))?
+}
+
+async fn probe_loopback_healthz(addr: SocketAddr) -> anyhow::Result<()> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connecting to agent health endpoint {addr}"))?;
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .context("writing /healthz healthcheck request")?;
+    stream
+        .flush()
+        .await
+        .context("flushing /healthz healthcheck request")?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .context("reading /healthz healthcheck response")?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(MAX_HTTP_REQ_BYTES.saturating_sub(buf.len()));
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HTTP_REQ_BYTES {
+            break;
+        }
+    }
+
+    let resp = String::from_utf8_lossy(&buf);
+    let status_line = resp
+        .lines()
+        .next()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .context("empty HTTP response from /healthz")?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let status_code = parts.next().unwrap_or("");
+    ensure!(
+        version.starts_with("HTTP/1.") && status_code == "200",
+        "GET http://{addr}/healthz returned unexpected status '{status_line}'"
+    );
+    Ok(())
+}
+
 /// Binds the strictly loopback HTTP health server (`127.0.0.1:9100` or `127.0.0.1:0` in tests).
 pub async fn bind_health_server(
     bind_addr: SocketAddr,
@@ -352,7 +418,31 @@ mod tests {
         assert!(resp2.contains("agent_dropped_logs_total 7"));
         assert!(resp2.contains("agent_rss_bytes "));
 
+        assert!(run_healthcheck_cli_with_addr(addr).await.is_ok());
+
         shutdown.cancel();
         handle.await.unwrap();
+
+        assert!(run_healthcheck_cli_with_addr(addr).await.is_err());
+
+        // Non-200 status and non-loopback target must both fail cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut conn, _)) = listener.accept().await {
+                let mut tmp = [0u8; 256];
+                let _ = conn.read(&mut tmp).await;
+                let _ = conn
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        assert!(run_healthcheck_cli_with_addr(err_addr).await.is_err());
+        let _ = srv.await;
+        assert!(
+            run_healthcheck_cli_with_addr(SocketAddr::from(([0, 0, 0, 0], 9100)))
+                .await
+                .is_err()
+        );
     }
 }

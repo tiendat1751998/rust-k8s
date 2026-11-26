@@ -10,6 +10,8 @@ pub mod sections;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_mtls;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -29,8 +31,8 @@ pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
 pub use migrator_cli::MigratorCliConfig;
 pub use mtls_obs::{
-    AgentPkiConfig, K8sSecurityConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig,
-    TerminalConfig,
+    AgentMtlsProxyHeaderMode, AgentPkiConfig, K8sSecurityConfig, LogFormat, ObservabilityConfig,
+    RdsAuthMode, RdsConfig, TerminalConfig,
 };
 pub use sections::{
     BootstrapConfig, DatabasePoolConfig, IpCidr, JwtAndTotpConfig, MasterEncryptionKey,

@@ -44,6 +44,7 @@ fn m_config(
     ca_key_pem: &str,
     require_mtls: bool,
     trusted_proxy_cidrs: &str,
+    proxy_header_mode: &str,
 ) -> Arc<AppConfig> {
     Arc::new(
         AppConfig::from_vars([
@@ -64,6 +65,7 @@ fn m_config(
             ),
             ("AGENT_CERT_TTL_DAYS", "7"),
             ("TRUSTED_PROXY_CIDRS", trusted_proxy_cidrs),
+            ("AGENT_MTLS_PROXY_HEADER_MODE", proxy_header_mode),
         ])
         .unwrap(),
     )
@@ -140,7 +142,7 @@ async fn pg16_mtls_enroll_tunnel_renew_revoke_trusted_proxy_crl_and_shell_approv
             sqlx::query("INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'admin')").bind(ws.as_uuid()).bind(admin2.as_uuid()).execute(&migrator_pool).await.unwrap();
 
             // 1) Untrusted proxy CIDRs MUST reject X-Client-Cert-Pem
-            let untrusted_cfg = m_config(&migrator_url, &app_url, &ca.cert_pem, ca.key_pem.as_str(), true, "10.250.0.0/16");
+            let untrusted_cfg = m_config(&migrator_url, &app_url, &ca.cert_pem, ca.key_pem.as_str(), true, "10.250.0.0/16", "custom_pem");
             let untrusted_state = build_state(app_pool.clone(), untrusted_cfg);
             let u_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let u_addr = u_listener.local_addr().unwrap();
@@ -151,7 +153,7 @@ async fn pg16_mtls_enroll_tunnel_renew_revoke_trusted_proxy_crl_and_shell_approv
             });
 
             // 2) Trusted proxy CIDRs = 127.0.0.1/32 for enrollment, proxy tunnel, shell approval & revoke
-            let trusted_cfg = m_config(&migrator_url, &app_url, &ca.cert_pem, ca.key_pem.as_str(), true, "127.0.0.1/32");
+            let trusted_cfg = m_config(&migrator_url, &app_url, &ca.cert_pem, ca.key_pem.as_str(), true, "127.0.0.1/32", "custom_pem");
             let state = build_state(app_pool.clone(), trusted_cfg);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -219,9 +221,9 @@ async fn pg16_mtls_enroll_tunnel_renew_revoke_trusted_proxy_crl_and_shell_approv
             bad_ws_req.headers_mut().insert("authorization", format!("Bearer {legacy_tok}").parse().unwrap());
             assert!(connect_async(bad_ws_req).await.is_err());
 
-            // Connect /agents/tunnel via trusted proxy X-Amzn-Mtls-Clientcert + send host_shell_enabled=true HB
+            // Connect /agents/tunnel via trusted proxy X-Client-Cert-Pem (base64 PEM) + send host_shell_enabled=true HB
             let mut ws_req = format!("ws://{addr}/api/v1/agents/tunnel").into_client_request().unwrap();
-            ws_req.headers_mut().insert("x-amzn-mtls-clientcert", B64.encode(enrolled.cert_pem.as_bytes()).parse().unwrap());
+            ws_req.headers_mut().insert("x-client-cert-pem", B64.encode(enrolled.cert_pem.as_bytes()).parse().unwrap());
             let (mut tunnel_ws, _) = connect_async(ws_req).await.unwrap();
             let hb_wire = TunnelFrame::encode_heartbeat(&TunnelHeartbeat {
                 agent_version: "0.2.0".into(), os_arch: "x86_64".into(), host_shell_enabled: true,

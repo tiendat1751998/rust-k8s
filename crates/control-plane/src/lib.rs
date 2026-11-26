@@ -37,7 +37,9 @@ use uuid::Uuid;
 
 pub use auth::JwtKeys;
 pub use aws::AwsCredentialProvider;
-pub use config::{AppConfig, HaMode, MasterEncryptionKey, MigratorCliConfig};
+pub use config::{
+    AgentMtlsProxyHeaderMode, AppConfig, HaMode, MasterEncryptionKey, MigratorCliConfig,
+};
 pub use crypto::EnvelopeCipher;
 pub use db::AuditChainKey;
 pub use ephemeral::{EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore};

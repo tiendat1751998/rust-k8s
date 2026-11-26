@@ -15,6 +15,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::parsers::{parse_bool_default, parse_optional_trimmed, parse_range, trim_to_secret};
 
+/// Allowed proxy-forwarded mTLS client certificate header mode (`Off` fail-closed default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentMtlsProxyHeaderMode {
+    #[default]
+    Off,
+    AmznLeaf,
+    AmznPassthrough,
+    CustomPem,
+}
+
 /// Server-side ECDSA P-256 CA, optional direct mTLS listener, and mTLS enforcement config.
 #[derive(Clone)]
 pub struct AgentPkiConfig {
@@ -25,6 +35,7 @@ pub struct AgentPkiConfig {
     pub mtls_bind_addr: Option<SocketAddr>,
     pub mtls_server_cert_pem: Option<String>,
     pub mtls_server_key_pem: Option<SecretString>,
+    pub proxy_header_mode: AgentMtlsProxyHeaderMode,
 }
 
 impl AgentPkiConfig {
@@ -55,6 +66,7 @@ impl fmt::Debug for AgentPkiConfig {
                 "mtls_server_key_pem",
                 &self.mtls_server_key_pem.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("proxy_header_mode", &self.proxy_header_mode)
             .finish()
     }
 }
@@ -138,6 +150,19 @@ pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Resu
         "AGENT_MTLS_SERVER_KEY_PEM",
         "AGENT_MTLS_SERVER_KEY_PATH",
     )?;
+    let proxy_header_mode = match parse_optional_trimmed(map.remove("AGENT_MTLS_PROXY_HEADER_MODE"))
+    {
+        None => AgentMtlsProxyHeaderMode::Off,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "off" => AgentMtlsProxyHeaderMode::Off,
+            "amzn_leaf" => AgentMtlsProxyHeaderMode::AmznLeaf,
+            "amzn_passthrough" => AgentMtlsProxyHeaderMode::AmznPassthrough,
+            "custom_pem" => AgentMtlsProxyHeaderMode::CustomPem,
+            other => bail!(
+                "AGENT_MTLS_PROXY_HEADER_MODE must be 'off', 'amzn_leaf', 'amzn_passthrough', or 'custom_pem' (got '{other}')"
+            ),
+        },
+    };
 
     if ca_key_pem.is_some() && ca_cert_pem.is_none() {
         bail!("AGENT_CA_CERT_PEM or AGENT_CA_CERT_PATH is required when AGENT_CA_KEY is set");
@@ -191,6 +216,7 @@ pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Resu
         mtls_bind_addr,
         mtls_server_cert_pem,
         mtls_server_key_pem,
+        proxy_header_mode,
     })
 }
 

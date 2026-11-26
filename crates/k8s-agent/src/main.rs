@@ -18,6 +18,10 @@ use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client_with_mtls};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        return k8s_agent::health::run_healthcheck_cli().await;
+    }
+
     let config = Arc::new(AgentConfig::from_env().context("loading k8s-agent configuration")?);
     let filter = EnvFilter::try_new(&config.log_filter)
         .with_context(|| format!("invalid RUST_LOG filter '{}'", config.log_filter))?;

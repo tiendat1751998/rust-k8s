@@ -28,6 +28,11 @@ pub use parsers::{detect_hostname, parse_auxv_page_size, parse_workspace_from_to
 pub use security::DEFAULT_MTLS_CERT_DIR;
 pub(crate) use security::{read_private_key_0600, read_regular_cert_pem};
 
+/// Parses only `AGENT_HEALTH_BIND` from env for `--healthcheck` without requiring tunnel URL or tokens.
+pub fn parse_healthcheck_bind_from_env() -> anyhow::Result<SocketAddr> {
+    parsers::parse_loopback_bind(std::env::var("AGENT_HEALTH_BIND").ok())
+}
+
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub const DEFAULT_LOG_FILTER: &str = "info,k8s_agent=info";
 pub const DEFAULT_LOG_PATHS: [&str; 2] = ["/var/log/syslog", "/var/log/messages"];

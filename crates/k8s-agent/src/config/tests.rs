@@ -344,3 +344,22 @@ fn externalized_overrides_and_numeric_bounds_are_enforced() {
         );
     }
 }
+
+#[test]
+fn parse_healthcheck_bind_defaults_without_tunnel_url_or_tokens() {
+    let addr = parse_healthcheck_bind_from_env().unwrap();
+    assert_eq!(addr.to_string(), "127.0.0.1:9100");
+    assert_eq!(
+        parsers::parse_loopback_bind(Some("  ".into()))
+            .unwrap()
+            .to_string(),
+        "127.0.0.1:9100"
+    );
+    assert_eq!(
+        parsers::parse_loopback_bind(Some("[::1]:9191".into()))
+            .unwrap()
+            .to_string(),
+        "[::1]:9191"
+    );
+    assert!(parsers::parse_loopback_bind(Some("0.0.0.0:9100".into())).is_err());
+}

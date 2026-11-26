@@ -1,0 +1,35 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "k8sagents-agent.fullname" . }}
+  labels:
+    {{- include "k8sagents-agent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "k8sagents-agent.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.controlPlanePort }}
+      {{- if .Values.networkPolicy.controlPlaneCidrs }}
+      to:
+        {{- range .Values.networkPolicy.controlPlaneCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 443
+{{- end }}

@@ -1,4 +1,4 @@
-FROM node:24-alpine AS ui-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS ui-builder
 WORKDIR /app/frontend-vue
 
 COPY frontend-vue/package.json frontend-vue/package-lock.json ./
@@ -10,25 +10,33 @@ RUN npm run build
 FROM rust:1.100-bookworm AS rust-builder
 WORKDIR /app
 
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/ssl/rds \
+    && curl -fsSL --proto '=https' --tlsv1.2 \
+       -o /etc/ssl/rds/global-bundle.pem \
+       https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+    && test -s /etc/ssl/rds/global-bundle.pem \
+    && grep -q "BEGIN CERTIFICATE" /etc/ssl/rds/global-bundle.pem \
+    && chmod 0644 /etc/ssl/rds/global-bundle.pem
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=ui-builder /app/frontend-vue/dist ./frontend-vue/dist
 
-RUN cargo build --locked --release --bin control-plane
+RUN cargo build --locked --release --bin control-plane \
+    && chmod 0755 /app/target/release/control-plane
 
-FROM debian:bookworm-slim AS runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 --system k8sagents \
-    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin k8sagents
-
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 COPY --from=rust-builder /app/target/release/control-plane /usr/local/bin/control-plane
+COPY --from=rust-builder /etc/ssl/rds/global-bundle.pem /etc/ssl/rds/global-bundle.pem
 
-USER 10001:10001
-EXPOSE 8080
+USER 65532:65532
+EXPOSE 8080 8081 8443
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["curl", "-fsS", "--output", "/dev/null", "http://127.0.0.1:8080/healthz"]
+    CMD ["/usr/local/bin/control-plane", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/control-plane"]

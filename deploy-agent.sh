@@ -183,11 +183,67 @@ if [[ "$cfg_cp_url" == ws://* && ! "$cfg_cp_url" =~ $ws_loopback_regex ]]; then
   exit 1
 fi
 
-cfg_auth_tok="$(read_secret_env_var AGENT_AUTH_TOKEN)"
-token_regex='^k8sa_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[^[:space:]<>]+$'
-if [[ ! "$cfg_auth_tok" =~ $token_regex ]]; then
-  echo "ERROR: AGENT_AUTH_TOKEN in /etc/k8s-agent/secrets.env must match k8sa_<workspace_uuid>_<secret>" >&2
+for var_name in \
+  AGENT_CA_CERT_PATH \
+  AGENT_MTLS_CERT_DIR \
+  AGENT_ALLOWED_VOLUME_ROOTS \
+  AGENT_ALLOWED_LOCAL_NFS_ROOTS \
+  AGENT_ALLOWED_SYSTEMD_UNITS; do
+  var_val="$(read_secret_env_var "$var_name")"
+  if [[ "$var_val" == *"<"* || "$var_val" == *">"* ]]; then
+    echo "ERROR: $var_name in /etc/k8s-agent/secrets.env contains placeholder characters (< or >)" >&2
+    exit 1
+  fi
+done
+
+cfg_mtls_dir="$(read_secret_env_var AGENT_MTLS_CERT_DIR)"
+cfg_mtls_dir="${cfg_mtls_dir:-/var/lib/k8s-agent/certs}"
+if $SUDO test -L "$cfg_mtls_dir"; then
+  echo "ERROR: AGENT_MTLS_CERT_DIR '$cfg_mtls_dir' must not be a symlink" >&2
   exit 1
+elif ! $SUDO test -d "$cfg_mtls_dir"; then
+  if [[ "$cfg_mtls_dir" == /var/lib/k8s-agent/* ]] && ! $SUDO test -d /var/lib/k8s-agent; then
+    $SUDO install -d -o root -g root -m 0700 /var/lib/k8s-agent
+  fi
+  $SUDO install -d -o root -g root -m 0700 "$cfg_mtls_dir"
+fi
+
+cfg_auth_tok="$(read_secret_env_var AGENT_AUTH_TOKEN)"
+cfg_enroll_tok="$(read_secret_env_var AGENT_ENROLL_TOKEN)"
+token_regex='^k8sa_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[^[:space:]<>]+$'
+enroll_regex='^k8se_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_[0-9a-fA-F]{64}$'
+auth_ok=0
+enroll_ok=0
+if [[ -n "$cfg_auth_tok" ]]; then
+  if [[ ! "$cfg_auth_tok" =~ $token_regex ]]; then
+    echo "ERROR: AGENT_AUTH_TOKEN in /etc/k8s-agent/secrets.env must match k8sa_<workspace_uuid>_<secret>" >&2
+    exit 1
+  fi
+  auth_ok=1
+fi
+if [[ -n "$cfg_enroll_tok" ]]; then
+  if [[ ! "$cfg_enroll_tok" =~ $enroll_regex ]]; then
+    echo "ERROR: AGENT_ENROLL_TOKEN in /etc/k8s-agent/secrets.env must match k8se_<workspace_uuid>_<64_hex_secret>" >&2
+    exit 1
+  fi
+  enroll_ok=1
+fi
+if [[ "$auth_ok" -eq 0 && "$enroll_ok" -eq 0 ]]; then
+  client_crt="${cfg_mtls_dir}/client.crt"
+  client_key="${cfg_mtls_dir}/client.key"
+  if ! $SUDO test -f "$client_crt" || $SUDO test -L "$client_crt"; then
+    echo "ERROR: require AGENT_AUTH_TOKEN, AGENT_ENROLL_TOKEN, or regular non-symlink ${client_crt}" >&2
+    exit 1
+  fi
+  if ! $SUDO test -f "$client_key" || $SUDO test -L "$client_key"; then
+    echo "ERROR: require AGENT_AUTH_TOKEN, AGENT_ENROLL_TOKEN, or regular non-symlink ${client_key}" >&2
+    exit 1
+  fi
+  key_mode="$($SUDO stat -c '%a' "$client_key")"
+  if [[ "$key_mode" != "600" ]]; then
+    echo "ERROR: persisted client key ${client_key} must have mode 0600 (got ${key_mode})" >&2
+    exit 1
+  fi
 fi
 
 cfg_health_bind="$(read_secret_env_var AGENT_HEALTH_BIND)"

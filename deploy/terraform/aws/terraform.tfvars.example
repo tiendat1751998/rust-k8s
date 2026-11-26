@@ -1,0 +1,28 @@
+aws_region  = "us-east-1"
+name_prefix = "k8sagents-prod"
+environment = "prod"
+vpc_cidr    = "10.20.0.0/16"
+
+eks_oidc_provider_arn = "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/<OIDC_ID>"
+eks_oidc_issuer_url   = "https://oidc.eks.us-east-1.amazonaws.com/id/<OIDC_ID>"
+
+eks_allowed_security_group_ids = [
+  "sg-<EKS_NODES_SG_ID>",
+]
+
+k8s_namespace         = "k8sagents"
+control_plane_sa_name = "k8sagents-control-plane"
+migrator_sa_name      = "k8sagents-control-plane-migrator"
+agent_sa_name         = "k8sagents-agent"
+
+acm_domain_name = "console.k8sagents.example.com"
+waf_rate_limit  = 2000
+
+# Optional ALB mTLS Trust Store (requires S3 bucket/key holding agent CA PEM)
+enable_alb_mtls_trust_store   = false
+mtls_trust_store_ca_s3_bucket = ""
+mtls_trust_store_ca_s3_key    = ""
+
+# Optional RDS Proxy (set secret ARNs created out-of-band when enabled)
+enable_rds_proxy      = false
+rds_proxy_secret_arns = []

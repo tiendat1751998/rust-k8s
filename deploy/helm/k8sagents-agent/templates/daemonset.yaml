@@ -1,0 +1,165 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "k8sagents-agent.fullname" . }}
+  labels:
+    {{- include "k8sagents-agent.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "k8sagents-agent.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "k8sagents-agent.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "k8sagents-agent.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      hostNetwork: {{ .Values.hostNetwork }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: k8s-agent
+          image: {{ include "k8sagents-agent.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: CONTROL_PLANE_URL
+              value: {{ .Values.config.controlPlaneUrl | quote }}
+            - name: AGENT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.secretName }}
+                  key: AGENT_AUTH_TOKEN
+                  optional: true
+            - name: AGENT_ENROLL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.secretName }}
+                  key: AGENT_ENROLL_TOKEN
+                  optional: true
+            - name: AGENT_HEALTH_BIND
+              value: {{ .Values.config.healthBind | quote }}
+            - name: AGENT_ENABLE_HOST_SHELL
+              value: "false"
+            - name: AGENT_MTLS_CERT_DIR
+              value: {{ .Values.config.mtlsCertDir | quote }}
+            {{- if .Values.secrets.agentCaSecretName }}
+            - name: AGENT_CA_CERT_PATH
+              value: "/etc/k8s-agent/pki/ca.crt"
+            {{- end }}
+            - name: AGENT_HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AGENT_PROC_ROOT
+              value: {{ .Values.config.procRoot | quote }}
+            - name: AGENT_ROOT_MOUNT
+              value: {{ .Values.config.rootMount | quote }}
+            - name: AGENT_OS_RELEASE_PATH
+              value: {{ .Values.config.osReleasePath | quote }}
+            - name: AGENT_DOCKER_SOCK
+              value: {{ .Values.config.dockerSock | quote }}
+            {{- if .Values.config.logPaths }}
+            - name: AGENT_LOG_PATHS
+              value: {{ .Values.config.logPaths | quote }}
+            {{- end }}
+            - name: AGENT_METRICS_INTERVAL_SECS
+              value: {{ .Values.config.metricsIntervalSecs | quote }}
+            - name: AGENT_HEARTBEAT_INTERVAL_SECS
+              value: {{ .Values.config.heartbeatIntervalSecs | quote }}
+            - name: AGENT_SERVER_SILENCE_TIMEOUT_SECS
+              value: {{ .Values.config.serverSilenceTimeoutSecs | quote }}
+            - name: AGENT_CONNECT_TIMEOUT_SECS
+              value: {{ .Values.config.connectTimeoutSecs | quote }}
+            - name: AGENT_MAX_BACKOFF_SECS
+              value: {{ .Values.config.maxBackoffSecs | quote }}
+            {{- if .Values.config.awsRegion }}
+            - name: AWS_REGION
+              value: {{ .Values.config.awsRegion | quote }}
+            {{- end }}
+            - name: AWS_EC2_METADATA_DISABLED
+              value: {{ .Values.config.awsEc2MetadataDisabled | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.config.rustLog | quote }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: 9100
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: 9100
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: certs
+              mountPath: {{ .Values.config.mtlsCertDir | quote }}
+            - name: host-proc
+              mountPath: {{ .Values.config.procRoot | quote }}
+              readOnly: true
+            {{- if .Values.dockerSocket.enabled }}
+            - name: docker-sock
+              mountPath: {{ .Values.config.dockerSock | quote }}
+            {{- end }}
+            {{- if .Values.secrets.agentCaSecretName }}
+            - name: agent-ca
+              mountPath: /etc/k8s-agent/pki
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: certs
+          {{- if eq .Values.persistence.type "hostPath" }}
+          hostPath:
+            path: {{ .Values.persistence.hostPath | quote }}
+            type: DirectoryOrCreate
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: host-proc
+          hostPath:
+            path: /proc
+            type: Directory
+        {{- if .Values.dockerSocket.enabled }}
+        - name: docker-sock
+          hostPath:
+            path: {{ .Values.dockerSocket.path | quote }}
+            type: Socket
+        {{- end }}
+        {{- if .Values.secrets.agentCaSecretName }}
+        - name: agent-ca
+          secret:
+            secretName: {{ .Values.secrets.agentCaSecretName }}
+            defaultMode: 0444
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

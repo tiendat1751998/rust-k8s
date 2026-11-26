@@ -1,0 +1,59 @@
+# cargo-deny v2 supply-chain policy for k8sagents-rust
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl",
+]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is used strictly for public-key OIDC RS256 JWKS signature verification (crates/control-plane/src/auth/oidc_jwks.rs); private-key RSA decryption (Marvin timing vector) is never used." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+  "BSL-1.0",
+  "CC0-1.0",
+  "OpenSSL",
+  "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+  { crate = "openssl", reason = "Pure-Rust rustls + ring stack is mandatory; no OpenSSL C bindings." },
+  { crate = "openssl-sys", reason = "Pure-Rust rustls + ring stack is mandatory; no OpenSSL C bindings." },
+  { crate = "aws-lc-sys", reason = "Avoid CMake/aws-lc-sys native build chain; ring is the workspace TLS provider." },
+  { crate = "aws-lc-rs", reason = "Avoid aws-lc-rs; ring is the workspace TLS provider." },
+  { crate = "aws-sdk-s3", reason = "Use minimal in-house SigV4 client (common::s3_sigv4) to avoid bloat and C deps." },
+  { crate = "aws-sdk-kms", reason = "Use minimal in-house SigV4 KMS JSON-RPC client (crates/control-plane/src/aws/kms.rs)." },
+  { crate = "aws-sdk-sts", reason = "Use minimal in-house SigV4 STS client (crates/control-plane/src/aws/sts.rs)." },
+  { crate = "aws-config", reason = "Use minimal in-house AWS credential chain without aws-sdk runtime bloat." },
+  { crate = "libz-sys", reason = "Use pure-Rust flate2 rust_backend / miniz_oxide; no C zlib." },
+  { crate = "miniz-sys", reason = "Use pure-Rust miniz_oxide; no C miniz." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

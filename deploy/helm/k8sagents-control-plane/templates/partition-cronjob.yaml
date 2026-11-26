@@ -1,0 +1,49 @@
+{{- if .Values.partitionCronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8sagents-control-plane.fullname" . }}-partitions
+  labels:
+    {{- include "k8sagents-control-plane.labels" . | nindent 4 }}
+    app.kubernetes.io/role: migrator
+spec:
+  schedule: {{ .Values.partitionCronJob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.partitionCronJob.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.partitionCronJob.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.partitionCronJob.backoffLimit }}
+      template:
+        metadata:
+          labels:
+            {{- include "k8sagents-control-plane.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/role: migrator
+        spec:
+          serviceAccountName: {{ include "k8sagents-control-plane.migratorServiceAccountName" . }}
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: partition-maintenance
+              image: {{ include "k8sagents-control-plane.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["--migrate-only"]
+              securityContext:
+                {{- toYaml .Values.containerSecurityContext | nindent 16 }}
+              env:
+                {{- include "k8sagents-control-plane.migratorEnv" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.partitionCronJob.resources | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+{{- end }}

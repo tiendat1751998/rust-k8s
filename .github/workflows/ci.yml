@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-verify:
+    name: Rust fmt, clippy, PG16 tests & line limits
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: k8sagents_test
+        options: >-
+          --health-cmd="pg_isready -U postgres -d k8sagents_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Provision least-privilege PostgreSQL 16 roles
+        env:
+          PGHOST: 127.0.0.1
+          PGPASSWORD: ci_postgres_password
+          POSTGRES_USER: postgres
+          POSTGRES_DB: k8sagents_test
+          MIGRATOR_PASSWORD: ci_migrator_password
+          APP_USER_PASSWORD: ci_app_user_password
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          bash ./deploy/postgres/init-roles.sh
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (production targets without test-support)
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Clippy (all targets and features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Workspace tests against live PG16
+        env:
+          MIGRATOR_DATABASE_URL: postgres://k8sagents_migrator:ci_migrator_password@127.0.0.1:5432/k8sagents_test
+          DATABASE_URL: postgres://app_user:ci_app_user_password@127.0.0.1:5432/k8sagents_test
+        run: cargo test --workspace --all-targets --all-features -- --test-threads=1
+      - name: Enforce < 500 lines per source file
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          exts = {".rs", ".vue", ".ts", ".css"}
+          skip = {"target", "node_modules", "dist", ".git"}
+          bad = []
+          for p in pathlib.Path(".").rglob("*"):
+              if p.is_file() and p.suffix in exts and not (skip & set(p.parts)):
+                  n = len(p.read_text(encoding="utf-8").splitlines())
+                  if n >= 500:
+                      bad.append((str(p), n))
+          if bad:
+              for path, n in bad:
+                  print(f"ERROR: {path} has {n} lines (>= 500)", file=sys.stderr)
+              sys.exit(1)
+          print("All .rs/.vue/.ts/.css files are strictly < 500 lines.")
+          PY
+
+  supply-chain:
+    name: Cargo audit, cargo-deny & npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: Install cargo-audit & cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Run cargo-audit
+        run: cargo audit --ignore RUSTSEC-2023-0071
+      - name: Run cargo-deny
+        run: cargo deny check
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend-vue/package-lock.json
+      - name: Run npm audit
+        run: |
+          npm --prefix frontend-vue ci
+          npm --prefix frontend-vue audit --audit-level=high
+
+  frontend-verify:
+    name: Frontend type-check, unit tests & build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend-vue/package-lock.json
+      - run: npm --prefix frontend-vue ci
+      - run: npm --prefix frontend-vue run type-check
+      - run: npx --prefix frontend-vue vitest run
+      - run: npm --prefix frontend-vue run build
+
+  iac-verify:
+    name: Helm, Terraform, ShellCheck & Hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+      - name: Helm lint & template
+        run: |
+          helm lint deploy/helm/k8sagents-control-plane
+          helm lint deploy/helm/k8sagents-control-plane --values deploy/helm/k8sagents-control-plane/values-prod.yaml
+          helm lint deploy/helm/k8sagents-agent
+          helm template cp deploy/helm/k8sagents-control-plane --values deploy/helm/k8sagents-control-plane/values-prod.yaml > /dev/null
+          helm template agent deploy/helm/k8sagents-agent > /dev/null
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Terraform fmt & validate
+        run: |
+          terraform -chdir=deploy/terraform/aws fmt -check -recursive
+          terraform -chdir=deploy/terraform/aws init -backend=false
+          terraform -chdir=deploy/terraform/aws validate
+      - name: ShellCheck
+        run: shellcheck deploy-agent.sh deploy/postgres/init-roles.sh
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+      - name: Hadolint agent Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: deploy/docker/Dockerfile.agent

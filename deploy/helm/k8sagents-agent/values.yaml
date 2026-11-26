@@ -1,0 +1,100 @@
+image:
+  repository: "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/k8sagents-agent"
+  tag: "0.1.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations:
+    # S3 Write-Only IRSA role ARN (PutObject + AbortMultipartUpload + ListBucketMultipartUploads only)
+    eks.amazonaws.com/role-arn: "arn:aws:iam::<AWS_ACCOUNT_ID>:role/k8sagents-prod-agent"
+
+# Hardened defaults for distroless:nonroot. If mounting host /var/run/docker.sock (root:docker)
+# or a root-owned hostPath /var/lib/k8s-agent/certs, set supplementalGroups (docker GID) or
+# adjust hostPath ownership/UID as required by the node OS.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Host network is disabled by default for Pod Security & NetworkPolicy isolation.
+# NOTE: Because k8s-agent binds strictly to 127.0.0.1:9100 and distroless has no shell/curl,
+# set hostNetwork=true if kubelet must probe host loopback 127.0.0.1:9100/healthz, or disable
+# probes when running in strictly Restricted PSS namespaces.
+hostNetwork: false
+
+probes:
+  enabled: true
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+secrets:
+  secretName: "k8sagents-agent-credentials"
+  agentCaSecretName: ""
+
+persistence:
+  type: "hostPath" # "hostPath" (recommended for enrolled client.crt/client.key persistence) or "emptyDir"
+  hostPath: "/var/lib/k8s-agent/certs"
+
+dockerSocket:
+  enabled: false
+  path: "/var/run/docker.sock"
+
+config:
+  controlPlaneUrl: "wss://console.k8sagents.example.com/api/v1/agents/tunnel"
+  healthBind: "127.0.0.1:9100"
+  mtlsCertDir: "/var/lib/k8s-agent/certs"
+  procRoot: "/host/proc"
+  rootMount: "/"
+  osReleasePath: "/etc/os-release"
+  dockerSock: "/var/run/docker.sock"
+  logPaths: ""
+  metricsIntervalSecs: "15"
+  heartbeatIntervalSecs: "15"
+  serverSilenceTimeoutSecs: "45"
+  connectTimeoutSecs: "10"
+  maxBackoffSecs: "30"
+  awsRegion: "us-east-1"
+  awsEc2MetadataDisabled: "true"
+  rustLog: "info,k8s_agent=info"
+
+networkPolicy:
+  enabled: true
+  controlPlanePort: 443
+  controlPlaneCidrs: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,14 +1,11 @@
 //! Workspace settings handlers (`GET/PUT /api/v1/settings`) with masked secret responses & `FOR UPDATE` preservation.
 
-use core::fmt;
-
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use common::{ErrorCode, WorkspaceId};
-use secrecy::SecretString;
-use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::Row;
 
 use crate::AppState;
@@ -17,8 +14,12 @@ use crate::alerts::channel_validation::{
     validate_webhook_secret_str, validate_webhook_url_str,
 };
 use crate::alerts::rule_validation::map_json_rejection;
+use crate::approvals::{
+    ACTION_SETTINGS_SECURITY_DOWNGRADE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx,
+};
 use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::channel_test::{non_empty_str, resolve_masked_secret};
 use crate::backups::validate_x25519_public_key;
 use crate::config::{RetentionConfig, SloConfig};
@@ -27,117 +28,11 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
+pub use super::settings_dto::{
+    RetentionPolicySummary, UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto,
+};
+
 const MAX_WORKSPACE_NAME_LEN: usize = 120;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RetentionPolicySummary {
-    pub raw_metrics_days: u16,
-    pub metrics_1m_days: u16,
-    pub audit_events_days: u16,
-}
-
-impl RetentionPolicySummary {
-    pub fn from_config(retention: &RetentionConfig) -> Self {
-        Self {
-            raw_metrics_days: u16::try_from(retention.raw_metrics_days).unwrap_or(u16::MAX),
-            metrics_1m_days: u16::try_from(retention.metrics_1m_days).unwrap_or(u16::MAX),
-            audit_events_days: u16::try_from(retention.audit_events_days).unwrap_or(u16::MAX),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WorkspaceSettingsDto {
-    pub workspace_id: WorkspaceId,
-    pub name: String,
-    pub x25519_public_key: Option<String>,
-    pub webhook_url: Option<String>,
-    pub webhook_secret_masked: Option<String>,
-    pub telegram_bot_token_masked: Option<String>,
-    pub telegram_chat_id: Option<String>,
-    #[serde(default)]
-    pub require_mfa: bool,
-    pub retention: RetentionPolicySummary,
-    pub slo_target_pct: f64,
-    pub slo_window_days: i64,
-}
-
-fn deserialize_double_option_str<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
-}
-
-fn deserialize_double_option_secret<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<SecretString>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<SecretString>::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateWorkspaceSettingsRequest {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option_str")]
-    pub x25519_public_key: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option_str")]
-    pub webhook_url: Option<Option<String>>,
-    #[serde(
-        default,
-        alias = "webhook_secret_masked",
-        deserialize_with = "deserialize_double_option_secret"
-    )]
-    pub webhook_secret: Option<Option<SecretString>>,
-    #[serde(
-        default,
-        alias = "telegram_bot_token_masked",
-        deserialize_with = "deserialize_double_option_secret"
-    )]
-    pub telegram_bot_token: Option<Option<SecretString>>,
-    #[serde(default, deserialize_with = "deserialize_double_option_str")]
-    pub telegram_chat_id: Option<Option<String>>,
-    #[serde(default)]
-    pub require_mfa: Option<bool>,
-    #[serde(default)]
-    pub slo_target_pct: Option<f64>,
-    #[serde(default)]
-    pub slo_window_days: Option<i64>,
-}
-
-impl fmt::Debug for UpdateWorkspaceSettingsRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpdateWorkspaceSettingsRequest")
-            .field("name", &self.name)
-            .field("x25519_public_key", &self.x25519_public_key)
-            .field("webhook_url", &self.webhook_url)
-            .field(
-                "webhook_secret",
-                &self
-                    .webhook_secret
-                    .as_ref()
-                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
-            )
-            .field(
-                "telegram_bot_token",
-                &self
-                    .telegram_bot_token
-                    .as_ref()
-                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
-            )
-            .field("telegram_chat_id", &self.telegram_chat_id)
-            .field("require_mfa", &self.require_mfa)
-            .field("slo_target_pct", &self.slo_target_pct)
-            .field("slo_window_days", &self.slo_window_days)
-            .finish()
-    }
-}
 
 /// Resolves effective `(slo_target_pct, slo_window_days)` from `workspaces.settings` JSONB with [`SloConfig`] defaults.
 pub(crate) fn extract_effective_slo(
@@ -165,6 +60,18 @@ pub fn mask_workspace_settings(
     retention: &RetentionConfig,
     slo: &SloConfig,
 ) -> WorkspaceSettingsDto {
+    mask_workspace_settings_with_defaults(workspace_id, name, settings, retention, slo, false)
+}
+
+/// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`] with workspace-default flags.
+pub fn mask_workspace_settings_with_defaults(
+    workspace_id: WorkspaceId,
+    name: &str,
+    settings: &serde_json::Value,
+    retention: &RetentionConfig,
+    slo: &SloConfig,
+    require_four_eyes_default: bool,
+) -> WorkspaceSettingsDto {
     let webhook_secret_masked =
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
@@ -173,6 +80,10 @@ pub fn mask_workspace_settings(
         .get("require_mfa")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let require_four_eyes = settings
+        .get("require_four_eyes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(require_four_eyes_default);
     let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
@@ -183,6 +94,7 @@ pub fn mask_workspace_settings(
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
         require_mfa,
+        require_four_eyes,
         retention: RetentionPolicySummary::from_config(retention),
         slo_target_pct,
         slo_window_days,
@@ -255,6 +167,12 @@ pub fn merge_settings_json(
     if let Some(require_mfa) = req.require_mfa {
         map.insert("require_mfa".to_owned(), serde_json::json!(require_mfa));
     }
+    if let Some(require_four_eyes) = req.require_four_eyes {
+        map.insert(
+            "require_four_eyes".to_owned(),
+            serde_json::json!(require_four_eyes),
+        );
+    }
 
     if let Some(target_pct) = req.slo_target_pct {
         if !target_pct.is_finite() || target_pct <= 0.0 || target_pct > 100.0 {
@@ -311,24 +229,26 @@ pub async fn get_settings(
     let settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(
+        mask_workspace_settings_with_defaults(
             ws.workspace_id,
             &name,
             &settings.0,
             &state.config.retention,
             &state.config.slo,
+            state.config.require_four_eyes_default,
         ),
     ))
 }
 
 /// `PUT /api/v1/settings` (`admin`).
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn update_settings(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    headers: HeaderMap,
     payload: Result<Json<UpdateWorkspaceSettingsRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
@@ -348,6 +268,23 @@ pub async fn update_settings(
     let cur_name: String = row.try_get("name")?;
     let cur_settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
     let prev_updated_at: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
+
+    let (init_mfa, init_four_eyes) =
+        security_flags(&cur_settings.0, state.config.require_four_eyes_default);
+    let init_downgrade = (init_four_eyes && req.require_four_eyes == Some(false))
+        || (init_mfa && req.require_mfa == Some(false));
+    let ws_target = ws.workspace_id.to_string();
+    if init_downgrade {
+        StepUpVerified::peek_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_SETTINGS_SECURITY_DOWNGRADE, &ws_target)),
+        )
+        .await?;
+    }
+
     let next_name = match req.name.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -371,8 +308,72 @@ pub async fn update_settings(
     crate::crypto::encrypt_settings_secrets(&state.crypto, ws.workspace_id, &mut next_settings)
         .await?;
 
+    // Strict total lock order: (1) workspaces FOR UPDATE -> (2) change_requests -> (3) audit_chain_state.
     let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let updated = sqlx::query(
+    let Some(locked_row) =
+        sqlx::query("SELECT settings, updated_at FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx2)
+            .await?
+    else {
+        tx2.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
+    };
+    let locked_updated_at: chrono::DateTime<chrono::Utc> = locked_row.try_get("updated_at")?;
+    if locked_updated_at != prev_updated_at {
+        tx2.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "workspace settings were concurrently modified; reload and retry",
+        ));
+    }
+    let locked_settings: sqlx::types::Json<serde_json::Value> = locked_row.try_get("settings")?;
+    let (cur_mfa, cur_four_eyes) =
+        security_flags(&locked_settings.0, state.config.require_four_eyes_default);
+    let is_downgrade = (cur_four_eyes && req.require_four_eyes == Some(false))
+        || (cur_mfa && req.require_mfa == Some(false));
+
+    let four_eyes_audit = if is_downgrade {
+        if cur_four_eyes {
+            let next_four_eyes = req.require_four_eyes.unwrap_or(cur_four_eyes);
+            let next_mfa = req.require_mfa.unwrap_or(cur_mfa);
+            let payload_sha256 = canonical_payload_sha256(&serde_json::json!({
+                "require_four_eyes": next_four_eyes,
+                "require_mfa": next_mfa,
+            }));
+            consume_four_eyes_defer_audit_in_tx(
+                &mut tx2,
+                &state,
+                ws.workspace_id,
+                auth.user_id,
+                req_id.as_uuid(),
+                ip_addr,
+                &headers,
+                ACTION_SETTINGS_SECURITY_DOWNGRADE,
+                &ws_target,
+                &payload_sha256,
+                true,
+            )
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if is_downgrade {
+        StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_SETTINGS_SECURITY_DOWNGRADE, &ws_target)),
+        )
+        .await?;
+    }
+
+    sqlx::query(
         "UPDATE workspaces SET name = $2, settings = $3, updated_at = now() \
          WHERE id = $1 AND updated_at = $4",
     )
@@ -382,26 +383,26 @@ pub async fn update_settings(
     .bind(prev_updated_at)
     .execute(&mut *tx2)
     .await?;
-    if updated.rows_affected() == 0 {
-        tx2.rollback().await?;
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            "workspace settings were concurrently modified; reload and retry",
-        ));
-    }
 
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx2, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx2,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: is_downgrade,
             action: "settings.updated",
             target_type: "workspace",
-            target_id: &ws.workspace_id.to_string(),
+            target_id: &ws_target,
             metadata: serde_json::json!({
                 "name_updated": req.name.is_some(),
+                "security_downgrade": is_downgrade,
                 "has_x25519_public_key": next_settings.get("x25519_public_key").is_some(),
                 "has_webhook_url": next_settings.get("webhook_url").is_some(),
                 "has_webhook_secret": next_settings.get("webhook_secret").is_some(),
@@ -416,12 +417,25 @@ pub async fn update_settings(
 
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings(
+        mask_workspace_settings_with_defaults(
             ws.workspace_id,
             &next_name,
             &next_settings,
             &state.config.retention,
             &state.config.slo,
+            state.config.require_four_eyes_default,
         ),
     ))
+}
+
+fn security_flags(settings: &serde_json::Value, four_eyes_default: bool) -> (bool, bool) {
+    let mfa = settings
+        .get("require_mfa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let four_eyes = settings
+        .get("require_four_eyes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(four_eyes_default);
+    (mfa, four_eyes)
 }

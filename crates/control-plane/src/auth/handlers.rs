@@ -136,6 +136,7 @@ pub async fn login(
             .unwrap_or(900);
         record_failed_auth_audit(
             &state.pool,
+            state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
             explicit_ws,
@@ -155,6 +156,7 @@ pub async fn login(
         let _dummy_ok: bool = verify_password_or_dummy(pw, None).await?;
         record_failed_auth_audit(
             &state.pool,
+            state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
             explicit_ws,
@@ -195,6 +197,7 @@ pub async fn login(
                 .unwrap_or(900);
             record_failed_auth_audit(
                 &state.pool,
+                state.audit_chain_key.as_bytes(),
                 user_id,
                 cur_superadmin,
                 explicit_ws,
@@ -223,6 +226,7 @@ pub async fn login(
     if !verified {
         record_failed_auth_audit(
             &state.pool,
+            state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
             explicit_ws,
@@ -363,6 +367,7 @@ pub async fn login_mfa(
             Err(err) => {
                 record_failed_auth_audit(
                     &state.pool,
+                    state.audit_chain_key.as_bytes(),
                     claims.sub,
                     is_superadmin,
                     Some(workspace_id),
@@ -381,6 +386,7 @@ pub async fn login_mfa(
             tx.rollback().await?;
             record_failed_auth_audit(
                 &state.pool,
+                state.audit_chain_key.as_bytes(),
                 claims.sub,
                 is_superadmin,
                 Some(workspace_id),
@@ -401,6 +407,7 @@ pub async fn login_mfa(
         if !consume_recovery_code(&mut codes, raw_code)? {
             record_failed_auth_audit(
                 &state.pool,
+                state.audit_chain_key.as_bytes(),
                 claims.sub,
                 is_superadmin,
                 Some(workspace_id),
@@ -424,6 +431,7 @@ pub async fn login_mfa(
 
         record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id,
                 actor_user_id: Some(claims.sub),

@@ -293,6 +293,7 @@ async fn enforce_user_login_eligible(
             .unwrap_or(900);
         record_failed_auth_audit(
             &state.pool,
+            state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
             provider.auto_provision_workspace_id,

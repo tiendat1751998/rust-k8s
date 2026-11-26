@@ -50,6 +50,14 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
     let internal_mesh_shared_secret = map
         .remove("INTERNAL_MESH_SHARED_SECRET")
         .and_then(trim_to_secret);
+    let metrics_scrape_token = map.remove("METRICS_SCRAPE_TOKEN").and_then(trim_to_secret);
+    let metrics_public_allow = parse_bool_default(map, "METRICS_PUBLIC_ALLOW", false)?;
+    let require_four_eyes_default =
+        parse_bool_default(map, "APP_REQUIRE_FOUR_EYES_DEFAULT", false)?;
+    let (audit_siem_s3_uri, audit_siem_endpoint_url) =
+        parse_audit_siem(map, aws.region.as_deref())?;
+    let audit_siem_flush_interval = parse_secs(map, "AUDIT_SIEM_FLUSH_INTERVAL_SECS", 10, 3_600)?;
+    let audit_chain_hmac_key = parse_optional_hex_key(map.remove("AUDIT_CHAIN_HMAC_KEY"))?;
 
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
@@ -84,9 +92,70 @@ pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<App
         s3_auditor_secret_access_key: secret,
         s3_auditor_endpoint_url: endpoint,
         s3_auditor_region: region,
+        require_four_eyes_default,
+        metrics_scrape_token,
+        metrics_public_allow,
+        audit_siem_s3_uri,
+        audit_siem_endpoint_url,
+        audit_siem_flush_interval,
+        audit_chain_hmac_key,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
     })
+}
+
+fn parse_audit_siem(
+    map: &mut HashMap<String, String>,
+    aws_region: Option<&str>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let s3_uri = parse_optional_trimmed(map.remove("AUDIT_SIEM_S3_URI"));
+    if let Some(ref uri) = s3_uri {
+        common::parse_s3_uri_parts(uri, false)
+            .map_err(|msg| anyhow::anyhow!("AUDIT_SIEM_S3_URI invalid: {msg}"))?;
+        ensure!(
+            aws_region.is_some_and(|r| !r.trim().is_empty()),
+            "AWS_REGION (or AWS_DEFAULT_REGION) is required when AUDIT_SIEM_S3_URI is configured"
+        );
+    }
+    let endpoint = parse_optional_trimmed(map.remove("AUDIT_SIEM_ENDPOINT_URL"));
+    if let Some(ref ep) = endpoint {
+        let parsed = url::Url::parse(ep).context("AUDIT_SIEM_ENDPOINT_URL must be a valid URL")?;
+        #[cfg(any(test, feature = "test-support"))]
+        let scheme_ok = matches!(parsed.scheme(), "https" | "http");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let scheme_ok = parsed.scheme() == "https";
+        ensure!(
+            scheme_ok && parsed.has_host(),
+            "AUDIT_SIEM_ENDPOINT_URL must use https:// with a valid host"
+        );
+        ensure!(
+            parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "AUDIT_SIEM_ENDPOINT_URL must not contain userinfo, query, or fragment"
+        );
+    }
+    Ok((
+        s3_uri.map(|u| u.trim_end_matches('/').to_owned()),
+        endpoint.map(|e| e.trim_end_matches('/').to_owned()),
+    ))
+}
+
+fn parse_optional_hex_key(
+    raw: Option<String>,
+) -> anyhow::Result<Option<super::sections::MasterEncryptionKey>> {
+    let Some(mut val) = raw else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        val.zeroize();
+        return Ok(None);
+    }
+    let parsed = super::sections::MasterEncryptionKey::parse_hex(&val)
+        .map_err(|_| anyhow::anyhow!("AUDIT_CHAIN_HMAC_KEY must be 64 hex characters (32 bytes)"));
+    val.zeroize();
+    parsed.map(Some)
 }
 
 fn parse_range<T: FromStr + PartialOrd + Display + Copy>(

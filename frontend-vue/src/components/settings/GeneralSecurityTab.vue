@@ -8,6 +8,7 @@ import {
   type WorkspaceSettingsDto,
 } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
+import { useAppStore } from '@/stores/appStore';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
+const app = useAppStore();
 const wsNameId = `set-wsname-${useId()}`;
 const pubKeyId = `set-pubkey-${useId()}`;
 const sloTargetId = `set-slotgt-${useId()}`;
@@ -35,6 +37,8 @@ const wsName = ref('');
 const x25519PublicKey = ref('');
 const sloTargetPct = ref('99.9');
 const sloWindowDays = ref('30');
+const requireMfa = ref(false);
+const requireFourEyes = ref(false);
 const savingWs = ref(false);
 const wsError = ref<string | null>(null);
 const wsNotice = ref<string | null>(null);
@@ -56,6 +60,8 @@ watch(
     x25519PublicKey.value = s.x25519_public_key ?? '';
     sloTargetPct.value = String(s.slo_target_pct ?? 99.9);
     sloWindowDays.value = String(s.slo_window_days ?? 30);
+    requireMfa.value = Boolean(s.require_mfa);
+    requireFourEyes.value = Boolean(s.require_four_eyes);
   },
   { immediate: true },
 );
@@ -136,7 +142,27 @@ async function saveGeneralSettings(): Promise<void> {
     if (parsedSloWindow.value !== null && !sloWindowError.value) {
       payload.slo_window_days = parsedSloWindow.value;
     }
-    const res = await updateWorkspaceSettings(payload);
+    const wasMfa = Boolean(props.settings?.require_mfa);
+    const wasFourEyes = Boolean(props.settings?.require_four_eyes);
+    if (props.settings?.require_mfa !== undefined || requireMfa.value !== wasMfa) {
+      payload.require_mfa = requireMfa.value;
+    }
+    if (props.settings?.require_four_eyes !== undefined || requireFourEyes.value !== wasFourEyes) {
+      payload.require_four_eyes = requireFourEyes.value;
+    }
+    let stepUpToken: string | undefined;
+    if ((wasFourEyes && !requireFourEyes.value) || (wasMfa && !requireMfa.value)) {
+      const wsId = props.settings?.workspace_id ?? auth.workspaceId;
+      const token = await app.requestStepUp({
+        actionSummary: 'Downgrade Workspace Security Policy',
+        resourceId: wsId,
+        action: 'settings.security_downgrade',
+        targetId: wsId,
+      });
+      if (!token) return;
+      stepUpToken = token;
+    }
+    const res = await updateWorkspaceSettings(payload, stepUpToken);
     emit('updated', res.data);
     wsNotice.value = 'Workspace defaults updated.';
   } catch (err) {
@@ -256,6 +282,17 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div class="guard-checks">
+          <label class="guard-check">
+            <input v-model="requireMfa" type="checkbox" data-testid="require-mfa-checkbox" />
+            <span>Require Workspace MFA (TOTP) for all members</span>
+          </label>
+          <label class="guard-check">
+            <input v-model="requireFourEyes" type="checkbox" data-testid="require-four-eyes-checkbox" />
+            <span>Require 4-Eyes Dual-Admin Approval on high-risk actions</span>
+          </label>
+        </div>
+
         <div class="form-actions">
           <button
             type="submit"
@@ -322,6 +359,8 @@ onUnmounted(() => {
 .setting-form { display: flex; flex-direction: column; gap: 12px; }
 .setting-row { display: flex; flex-direction: column; gap: 5px; }
 .slo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.guard-checks { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-body-sm); }
+.guard-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .copy-row { display: flex; align-items: center; gap: 8px; }
 .readonly-box { display: flex; align-items: center; overflow-x: auto; }
 .retention-pills { display: flex; gap: 6px; flex-wrap: wrap; }

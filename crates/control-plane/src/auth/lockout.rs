@@ -86,6 +86,7 @@ pub(crate) async fn reset_failed_login_attempts(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_failed_auth_audit(
     pool: &PgPool,
+    audit_chain_key: &[u8; 32],
     user_id: UserId,
     is_superadmin: bool,
     explicit_ws: Option<WorkspaceId>,
@@ -101,6 +102,7 @@ pub(crate) async fn record_failed_auth_audit(
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
     record_audit_event(
         &mut tx,
+        audit_chain_key,
         AuditEventInsert {
             workspace_id,
             actor_user_id: Some(user_id),

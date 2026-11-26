@@ -217,7 +217,17 @@ async fn pg16_live_http_trigger_verify_and_presigned_restore_over_tunnel() {
                 .ephemeral_tokens
                 .insert_async(
                     "sup-e2e",
-                    EphemeralTokenPayload::step_up(admin_id, ws, sid),
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin_id,
+                        ws,
+                        sid,
+                        Some(
+                            control_plane::auth::step_up_handlers::step_up_binding_sha256(
+                                control_plane::approvals::ACTION_BACKUP_RESTORE,
+                                run_id,
+                            ),
+                        ),
+                    ),
                     Duration::from_secs(30),
                 )
                 .await

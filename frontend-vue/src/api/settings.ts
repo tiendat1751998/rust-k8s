@@ -1,4 +1,4 @@
-import { apiClient, type ApiEnvelope } from '@/api/client';
+import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
 import type { WorkspaceRole } from '@/stores/authStore';
 
 export type ChannelKind = 'webhook' | 'telegram';
@@ -17,6 +17,8 @@ export interface WorkspaceSettingsDto {
   webhook_secret_masked: string | null;
   telegram_bot_token_masked: string | null;
   telegram_chat_id: string | null;
+  require_mfa?: boolean;
+  require_four_eyes?: boolean;
   slo_target_pct?: number;
   slo_window_days?: number;
   retention: RetentionPolicySummary;
@@ -29,6 +31,8 @@ export interface UpdateWorkspaceSettingsRequest {
   webhook_secret?: string | null;
   telegram_bot_token?: string | null;
   telegram_chat_id?: string | null;
+  require_mfa?: boolean;
+  require_four_eyes?: boolean;
   slo_target_pct?: number;
   slo_window_days?: number;
 }
@@ -78,6 +82,21 @@ export interface AddWorkspaceMemberRequest {
   email?: string;
   user_id?: string;
   role: WorkspaceRole;
+}
+
+export interface InviteWorkspaceMemberRequest {
+  email: string;
+  role: WorkspaceRole;
+  expires_in_secs?: number;
+}
+
+export interface InviteWorkspaceMemberResponse {
+  invited: boolean;
+  invitation_id: string;
+  workspace_id: string;
+  role: WorkspaceRole;
+  expires_at: string;
+  token: string;
 }
 
 export interface ApiKeySummaryDto {
@@ -144,10 +163,16 @@ export async function getWorkspaceSettings(signal?: AbortSignal): Promise<ApiEnv
 
 export async function updateWorkspaceSettings(
   payload: UpdateWorkspaceSettingsRequest,
+  stepUpToken?: string,
 ): Promise<ApiEnvelope<WorkspaceSettingsDto>> {
+  const isDowngrade = payload.require_four_eyes === false || payload.require_mfa === false;
   return apiClient.request<WorkspaceSettingsDto>('/api/v1/settings', {
     method: 'PUT',
     body: JSON.stringify(payload),
+    stepUpToken,
+    ...(isDowngrade
+      ? { stepUpAction: 'settings.security_downgrade', stepUpTargetId: requireWorkspaceId() }
+      : {}),
   });
 }
 
@@ -188,20 +213,49 @@ export async function listWorkspaceMembers(
 
 export async function addWorkspaceMember(
   payload: AddWorkspaceMemberRequest,
+  stepUpToken?: string,
 ): Promise<ApiEnvelope<WorkspaceMemberDto>> {
+  const targetId = payload.user_id?.trim() || payload.email?.trim().toLowerCase();
   return apiClient.request<WorkspaceMemberDto>('/api/v1/workspaces/members', {
     method: 'POST',
     body: JSON.stringify(payload),
+    stepUpToken,
+    ...(payload.role === 'admin' && targetId
+      ? { stepUpAction: 'member.add_admin', stepUpTargetId: targetId }
+      : {}),
+  });
+}
+
+export async function inviteWorkspaceMember(
+  payload: InviteWorkspaceMemberRequest,
+  stepUpToken?: string,
+): Promise<ApiEnvelope<InviteWorkspaceMemberResponse>> {
+  const normalizedEmail = payload.email.trim().toLowerCase();
+  return apiClient.request<InviteWorkspaceMemberResponse>('/api/v1/members/invite', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    stepUpToken,
+    ...(payload.role === 'admin' && normalizedEmail
+      ? { stepUpAction: 'member.invite_admin', stepUpTargetId: normalizedEmail }
+      : {}),
   });
 }
 
 export async function updateWorkspaceMemberRole(
   userId: string,
   role: WorkspaceRole,
+  stepUpToken?: string,
 ): Promise<ApiEnvelope<WorkspaceMemberDto>> {
   return apiClient.request<WorkspaceMemberDto>(
     `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
-    { method: 'PATCH', body: JSON.stringify({ role }) },
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+      stepUpToken,
+      ...(role === 'admin'
+        ? { stepUpAction: 'member.promote_admin', stepUpTargetId: userId }
+        : {}),
+    },
   );
 }
 

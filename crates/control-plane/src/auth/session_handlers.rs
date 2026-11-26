@@ -1,23 +1,25 @@
 //! Session creation helper, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/me` handlers.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
 use serde::Serialize;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::jwt::sign_access_token_with_config;
-use crate::auth::profile::{AuthUserProfile, load_user_profile, resolve_user_workspace};
+use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
-    AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceRole, generate_opaque_token,
+    AuthUser, OptionalApiKeyWorkspaceScope, WorkspaceContext, WorkspaceRole, generate_opaque_token,
     parse_optional_workspace_header, sha256_hex,
 };
 use crate::auth::refresh::{
     REMEMBER_SESSION_LABEL, build_refresh_cookie, clear_refresh_cookie, extract_refresh_cookie,
 };
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
@@ -117,12 +119,71 @@ pub async fn logout(
         .await?;
     }
 
-    let mut resp = ok_json(&req_id, serde_json::json!({ "logged_out": true })).into_response();
+    let terminated_streams = state.active_ws.cancel_user_all(auth.user_id);
+
+    let mut resp = ok_json(
+        &req_id,
+        serde_json::json!({
+            "logged_out": true,
+            "terminated_streams": terminated_streams,
+        }),
+    )
+    .into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
         clear_refresh_cookie(state.config.security.cookie_secure),
     );
     Ok(resp)
+}
+
+/// `DELETE /api/v1/sessions/terminals/{stream_id}` (`admin`) — Immediately kills a live Logs/PTY/Exec stream.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, stream_id = %stream_id))]
+pub async fn terminate_ws_stream(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(stream_id): Path<Uuid>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Admin)?;
+    let Some(target_user_id) = state.active_ws.cancel_stream(ws.workspace_id, stream_id) else {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "active WebSocket terminal stream not found in workspace",
+        ));
+    };
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action: "ws_stream.terminated",
+            target_type: "ws_stream",
+            target_id: &stream_id.to_string(),
+            metadata: json!({
+                "target_user_id": target_user_id,
+                "terminated_by": auth.user_id,
+            }),
+            ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(ok_json(
+        &req_id,
+        json!({
+            "terminated": true,
+            "stream_id": stream_id,
+            "user_id": target_user_id,
+        }),
+    ))
 }
 
 /// `GET /api/v1/auth/me` — Returns current profile, active `workspace_id`, `role`, and workspaces.

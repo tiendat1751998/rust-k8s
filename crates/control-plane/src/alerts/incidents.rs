@@ -310,6 +310,7 @@ pub async fn ack_incident(
     let dto = map_incident_row(&updated)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -381,6 +382,7 @@ pub async fn resolve_incident(
     let dto = map_incident_row(&updated)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),

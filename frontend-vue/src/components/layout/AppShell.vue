@@ -29,8 +29,10 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   }
 }
 
-async function handleStepUpConfirm(code: string): Promise<void> {
-  await app.submitStepUpCode(code, (totpCode) => apiClient.verifyStepUp(totpCode));
+async function handleStepUpConfirm(code: string, action?: string, targetId?: string): Promise<void> {
+  await app.submitStepUpCode(code, (totpCode, act, tid) =>
+    apiClient.stepUp(totpCode, action ?? act, targetId ?? tid),
+  );
 }
 
 onMounted(() => {
@@ -67,6 +69,8 @@ onUnmounted(() => {
       :open="Boolean(app.stepUpPrompt)"
       :action-summary="app.stepUpPrompt?.actionSummary ?? ''"
       :resource-id="app.stepUpPrompt?.resourceId"
+      :action="app.stepUpPrompt?.action"
+      :target-id="app.stepUpPrompt?.targetId"
       :submitting="Boolean(app.stepUpPrompt?.submitting)"
       :error="app.stepUpPrompt?.error ?? null"
       @confirm="handleStepUpConfirm"

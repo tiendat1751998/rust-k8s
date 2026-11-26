@@ -16,15 +16,24 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
+#[cfg(any(test, feature = "test-support"))]
+use crate::auth::consume_ws_ticket;
 use crate::auth::rbac::parse_optional_workspace_header;
-use crate::auth::{WsScope, consume_ws_ticket};
+use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
 use crate::inventory::{AgentStreamHandle, StreamChunk};
+#[cfg(any(test, feature = "test-support"))]
+use crate::terminal_relay::OptionalWorkspaceContext;
+use crate::terminal_relay::{
+    WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
+};
+use crate::workloads::rbac_scope::check_docker_node_scope;
 
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 const WS_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const WS_BATCH_MAX_LINES: usize = 200;
-const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
+const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TAIL_LINES: u16 = 50;
 const MAX_TAIL_LINES: u16 = 1000;
@@ -86,10 +95,11 @@ fn resolve_ws_workspace(
 }
 
 /// `GET /api/v1/logs/stream` — Single-use `WsScope::Logs` ticket auth and `100 ms` / `<= 200`-line WS micro-batching.
-#[tracing::instrument(skip(state, headers, ws))]
 pub async fn logs_stream_ws(
     State(state): State<AppState>,
     headers: HeaderMap,
+    #[cfg(any(test, feature = "test-support"))]
+    OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     query_res: Result<Query<LogsStreamParams>, QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
@@ -103,21 +113,36 @@ pub async fn logs_stream_ws(
         ));
     }
 
-    let ticket = params
-        .ticket
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::Unauthorized,
-                "missing single-use WebSocket ticket",
-            )
-        })?;
+    let ticket = extract_ws_protocol_ticket(&headers, params.ticket.as_deref())?;
 
     let workspace_id = resolve_ws_workspace(&headers, params.workspace_id.as_deref())?;
-    let (_auth_user, _step_up) =
-        consume_ws_ticket(&state, ticket, WsScope::Logs, workspace_id).await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let (auth_user, role, ticket_target) = if state.tunnel_hub.in_memory_store().is_some() {
+        let (auth_user, _step_up, target_id) =
+            consume_ws_ticket(&state, ticket, WsScope::Logs, workspace_id).await?;
+        let role = ext_ws
+            .filter(|ctx| ctx.workspace_id == workspace_id)
+            .map_or(WorkspaceRole::Viewer, |ctx| ctx.role);
+        (auth_user, role, target_id)
+    } else {
+        let (auth_user, role, _step_up, target_id) =
+            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
+                .await?;
+        (auth_user, role, target_id)
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let (auth_user, role, ticket_target) = {
+        let (auth_user, role, _step_up, target_id) =
+            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
+                .await?;
+        (auth_user, role, target_id)
+    };
+    if !role.satisfies(WorkspaceRole::Viewer) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "viewer workspace role is required for log streaming",
+        ));
+    }
 
     let node_raw = params
         .node_id
@@ -126,6 +151,15 @@ pub async fn logs_stream_ws(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "node_id is required"))?;
     let node_id: NodeId = node_raw.parse()?;
+    if let Some(ref bound_target) = ticket_target
+        && bound_target.trim() != node_id.to_string()
+    {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "WebSocket logs ticket is bound to a different node",
+        ));
+    }
+    check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
 
     let tail_lines = params.tail_lines.unwrap_or(DEFAULT_TAIL_LINES);
     if tail_lines > MAX_TAIL_LINES {
@@ -152,10 +186,18 @@ pub async fn logs_stream_ws(
         .await?;
 
     let shutdown = state.shutdown.child_token();
+    let (_stream_id, ws_guard) =
+        state
+            .active_ws
+            .register(workspace_id, auth_user.user_id, shutdown.clone());
     Ok(ws
-        .max_message_size(WS_MAX_FRAME_BYTES)
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| run_logs_ws(socket, stream_handle, shutdown)))
+        .protocols([WS_SUBPROTOCOL_V1])
+        .on_upgrade(move |socket| async move {
+            let _guard = ws_guard;
+            run_logs_ws(socket, stream_handle, shutdown).await;
+        }))
 }
 
 async fn run_logs_ws(

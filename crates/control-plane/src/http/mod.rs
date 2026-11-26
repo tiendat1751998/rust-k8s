@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use axum::extract::Extension;
-use axum::routing::get;
+use axum::extract::{DefaultBodyLimit, Extension};
+use axum::routing::{delete, get};
 use axum::{Json, Router, middleware as axum_mw};
 use common::{ApiEnvelope, EnvelopeMeta};
 use serde::Serialize;
@@ -18,6 +18,7 @@ use crate::http::probes::HttpMetrics;
 
 pub mod middleware;
 pub mod probes;
+pub mod server;
 
 /// Wraps a payload inside the canonical `{ "data": ..., "meta": { "request_id": ... } }` envelope.
 pub fn ok_json<T: Serialize>(request_id: &RequestId, data: T) -> Json<ApiEnvelope<T>> {
@@ -52,7 +53,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::backups::router())
         .merge(crate::workloads::rest_router())
         .merge(crate::alerts::router())
-        .merge(crate::automation::router());
+        .merge(crate::automation::router())
+        .merge(crate::approvals::router())
+        .route(
+            "/api/v1/sessions/terminals/{stream_id}",
+            delete(crate::auth::session_handlers::terminate_ws_stream),
+        );
     let long_ops_routes = apply_rest_timeout_with(
         crate::backups::long_ops_router().merge(crate::automation::long_ops_router()),
         state.config.timings.http_long_ops_timeout,
@@ -92,6 +98,7 @@ fn build_router_inner(
         .merge(stream_routes)
         .fallback(crate::spa::spa_fallback)
         .with_state(state)
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(Extension(metrics.clone()))
         .layer(cors);
 

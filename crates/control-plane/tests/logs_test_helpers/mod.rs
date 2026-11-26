@@ -93,10 +93,12 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> (AppState, Arc<TunnelHub>) {
         config: cfg.clone(),
         crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
         jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub.clone(),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
@@ -168,6 +170,21 @@ pub async fn get_json(app: &Router, uri: String) -> (StatusCode, Value) {
 
 pub async fn assert_ws_rejected(url: String, expected: u16) {
     match connect_async(url).await.unwrap_err() {
+        WsError::Http(resp) => assert_eq!(resp.status().as_u16(), expected),
+        other => panic!("expected HTTP {expected}, got {other:?}"),
+    }
+}
+
+pub async fn assert_ws_rejected_with_ticket(url: String, ticket: &str, expected: u16) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("k8sagents-v1, k8sagents-ticket.{ticket}")
+            .parse()
+            .unwrap(),
+    );
+    match connect_async(req).await.unwrap_err() {
         WsError::Http(resp) => assert_eq!(resp.status().as_u16(), expected),
         other => panic!("expected HTTP {expected}, got {other:?}"),
     }

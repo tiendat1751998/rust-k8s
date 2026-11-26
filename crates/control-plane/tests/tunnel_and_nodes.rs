@@ -48,6 +48,7 @@ fn test_config() -> Arc<AppConfig> {
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
         ),
         ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
     ])
     .unwrap();
     Arc::new(cfg)
@@ -70,10 +71,12 @@ fn make_in_memory_state(
         config: cfg.clone(),
         crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
         jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub.clone(),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
@@ -231,6 +234,10 @@ async fn live_ws_agent_connects_multiplexes_rpc_and_streams_and_reports_agents()
         .oneshot(
             Request::builder()
                 .uri("/metrics")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-metrics-scrape-token-32bytes!",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )

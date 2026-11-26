@@ -229,8 +229,20 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
 
             let now = Utc::now();
             let (c1, c2) = tokio::join!(
-                claim_due_policies_for_workspace(&app_pool, ws, now, 10),
-                claim_due_policies_for_workspace(&app_pool, ws, now, 10),
+                claim_due_policies_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                ),
+                claim_due_policies_for_workspace(
+                    &app_pool,
+                    state.audit_chain_key.as_bytes(),
+                    ws,
+                    now,
+                    10,
+                ),
             );
             let total_claimed = c1.unwrap().len() + c2.unwrap().len();
             assert_eq!(
@@ -321,6 +333,7 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
             // 4. Verify run_new creates trigger_kind = 'verify' + succeeded
             let verify_res = execute_verify_run(
                 &app_pool,
+                *state.audit_chain_key.as_bytes(),
                 ws,
                 Some(admin_id),
                 None,
@@ -335,11 +348,20 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
             assert_eq!(verify_res.run.status, BackupRunStatus::Succeeded);
 
             // 5. Admin + Step-Up /restore records step_up=true audit_event & never logs priv key
+            let restore_bind = control_plane::auth::step_up_handlers::step_up_binding_sha256(
+                control_plane::approvals::ACTION_BACKUP_RESTORE,
+                &run_new.to_string(),
+            );
             state
                 .ephemeral_tokens
                 .insert_async(
                     "sup-pg-restore",
-                    EphemeralTokenPayload::step_up(admin_id, ws, sid),
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin_id,
+                        ws,
+                        sid,
+                        Some(restore_bind),
+                    ),
                     Duration::from_secs(30),
                 )
                 .await

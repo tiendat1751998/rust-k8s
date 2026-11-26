@@ -177,11 +177,17 @@ async function loadInventory(): Promise<void> {
 
 async function runStepUp(
   actionSummary: string,
+  action: string,
   resourceId: string,
   op: (token: string) => Promise<void>,
 ): Promise<void> {
   errorMessage.value = null;
-  const stepUpToken = await app.requestStepUp({ actionSummary, resourceId });
+  const stepUpToken = await app.requestStepUp({
+    actionSummary,
+    resourceId,
+    action,
+    targetId: resourceId,
+  });
   if (!stepUpToken) return;
   try {
     await op(stepUpToken);
@@ -193,28 +199,28 @@ async function runStepUp(
 const handleOpenPty = (host: HostSummaryDto): Promise<void> =>
   !host.host_shell_enabled || !auth.isAdmin
     ? Promise.resolve()
-    : runStepUp(`Open Host PTY (${host.hostname})`, host.id, async (token) => {
-        ptyTicket.value = await apiClient.getWsTicket('pty', token);
+    : runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
+        ptyTicket.value = await apiClient.getWsTicket('pty', host.id, token);
         ptyHost.value = host;
         detailHost.value = null;
       });
 
 const handleDrainHost = (host: HostSummaryDto): Promise<void> =>
-  runStepUp(`Drain Node (${host.hostname})`, host.id, async (token) => {
+  runStepUp(`Drain Node (${host.hostname})`, 'host.drain', host.id, async (token) => {
     const res = await drainHost(host.id, token);
     actionNotice.value = `Drained ${res.data.hostname} (evicted ${res.data.evicted_pods} pods).`;
     await loadInventory();
   });
 
 const handleDeleteHost = (host: HostSummaryDto): Promise<void> =>
-  runStepUp(`Delete Host (${host.hostname})`, host.id, async (token) => {
+  runStepUp(`Delete Host (${host.hostname})`, 'host.delete', host.id, async (token) => {
     await deleteHost(host.id, token);
     actionNotice.value = `Deleted host ${host.hostname}.`;
     await loadInventory();
   });
 
 const handleDeleteCluster = (cluster: ClusterSummaryDto): Promise<void> =>
-  runStepUp(`Delete Cluster (${cluster.name})`, cluster.id, async (token) => {
+  runStepUp(`Delete Cluster (${cluster.name})`, 'cluster.delete', cluster.id, async (token) => {
     await deleteCluster(cluster.id, token);
     actionNotice.value = `Removed cluster ${cluster.name}.`;
     await loadInventory();

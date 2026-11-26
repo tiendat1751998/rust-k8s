@@ -101,11 +101,16 @@ pub async fn request_context_middleware(
     response
 }
 
-/// Attaches the security headers across every HTTP response, optionally disabling HSTS.
+/// Attaches security headers across every HTTP response, optionally disabling HSTS (`ws:` allowed only when `!hsts`).
 pub fn apply_security_headers_with<S>(router: Router<S>, hsts_enabled: bool) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    let csp = if hsts_enabled {
+        "default-src 'self'; connect-src 'self' wss:; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    } else {
+        "default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    };
     let secured = router
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -120,10 +125,14 @@ where
             HeaderValue::from_static("strict-origin-when-cross-origin"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
-            header::CONTENT_SECURITY_POLICY,
+            HeaderName::from_static("permissions-policy"),
             HeaderValue::from_static(
-                "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
             ),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
         ));
     if hsts_enabled {
         secured.layer(SetResponseHeaderLayer::overriding(
@@ -135,7 +144,7 @@ where
     }
 }
 
-/// Attaches all 5 mandatory security headers including HSTS (test-support convenience wrapper).
+/// Attaches all mandatory security headers including HSTS (test-support convenience wrapper).
 #[cfg(any(test, feature = "test-support"))]
 pub fn apply_security_headers<S>(router: Router<S>) -> Router<S>
 where
@@ -163,6 +172,7 @@ pub fn build_cors_layer(origins: &[HeaderValue]) -> CorsLayer {
             header::ACCEPT,
             HeaderName::from_static("x-workspace-id"),
             HeaderName::from_static("x-step-up-token"),
+            HeaderName::from_static("x-approval-request-id"),
             X_REQUEST_ID,
         ])
         .expose_headers([X_REQUEST_ID])

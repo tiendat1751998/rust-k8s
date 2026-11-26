@@ -69,14 +69,18 @@ export function useTerminalWs(defaultTimeoutSecs: number, idleResetOnActivity: b
     }
   }
 
-  function connect(wsUrl: string): void {
+  function connect(wsUrl: string, ticket?: string): void {
     disconnect();
     output.value = '';
     error.value = null;
     exitCode.value = null;
     status.value = 'connecting';
 
-    const ws = new WebSocket(wsUrl);
+    const trimmedTicket = ticket?.trim();
+    const protocols = trimmedTicket
+      ? ['k8sagents-v1', `k8sagents-ticket.${trimmedTicket}`]
+      : ['k8sagents-v1'];
+    const ws = new WebSocket(wsUrl, protocols);
     socket = ws;
 
     ws.onopen = () => {

@@ -82,6 +82,7 @@ pub async fn execute_playbook_command(
             let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
             record_audit_event(
                 &mut tx,
+                state.audit_chain_key.as_bytes(),
                 AuditEventInsert {
                     workspace_id,
                     actor_user_id,
@@ -124,6 +125,7 @@ pub async fn execute_playbook_command(
             if let Ok(mut tx) = begin_workspace_tx(&state.pool, workspace_id).await {
                 let audit_res = record_audit_event(
                     &mut tx,
+                    state.audit_chain_key.as_bytes(),
                     AuditEventInsert {
                         workspace_id,
                         actor_user_id,
@@ -163,6 +165,7 @@ pub(crate) async fn record_skipped_unapproved(
     let mut tx = begin_workspace_tx(&state.pool, pb.workspace_id).await?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: pb.workspace_id,
             actor_user_id: None,
@@ -197,6 +200,7 @@ pub(crate) async fn record_invalid_command_audit(
     if let Ok(mut tx) = begin_workspace_tx(&state.pool, workspace_id).await {
         let audit_res = record_audit_event(
             &mut tx,
+            state.audit_chain_key.as_bytes(),
             AuditEventInsert {
                 workspace_id,
                 actor_user_id: None,

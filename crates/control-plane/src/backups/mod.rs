@@ -86,6 +86,7 @@ pub enum BackupRunStatus {
     Running,
     Succeeded,
     Failed,
+    Archived,
 }
 
 impl BackupRunStatus {
@@ -95,6 +96,7 @@ impl BackupRunStatus {
             Self::Running => "running",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::Archived => "archived",
         }
     }
 }
@@ -114,6 +116,7 @@ impl FromStr for BackupRunStatus {
             "running" => Ok(Self::Running),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
+            "archived" => Ok(Self::Archived),
             other => Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!("invalid backup run status '{other}'"),

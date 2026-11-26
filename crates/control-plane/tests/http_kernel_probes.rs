@@ -49,6 +49,7 @@ fn test_config() -> Arc<AppConfig> {
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
         ),
         ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
     ])
     .unwrap();
     Arc::new(cfg)
@@ -67,10 +68,12 @@ fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
         config: cfg.clone(),
         crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
         jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
+        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
         readiness: readiness_rx,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::new()),
         ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
+        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
@@ -148,8 +151,12 @@ fn assert_security_headers(h: &HeaderMap) {
         "max-age=31536000; includeSubDomains"
     );
     assert_eq!(
+        h.get("permissions-policy").unwrap(),
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    assert_eq!(
         h.get("content-security-policy").unwrap(),
-        "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+        "default-src 'self'; connect-src 'self' wss:; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
 }
 
@@ -207,17 +214,28 @@ async fn healthz_and_readyz_probe_state_transitions_and_stale_detection() {
     assert_eq!(body["checks"]["postgres"], "error");
     assert_eq!(body["stale"], false);
 
-    // /metrics Prometheus exposition
-    let res = send_get(&app, "/metrics").await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert!(
-        res.headers()
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("text/plain")
+    // /metrics Prometheus exposition (fail-closed without Bearer token, 200 with Bearer token)
+    assert_eq!(
+        send_get(&app, "/metrics").await.status(),
+        StatusCode::UNAUTHORIZED
     );
+    let metrics_req = Request::builder()
+        .uri("/metrics")
+        .header(
+            header::AUTHORIZATION,
+            "Bearer test-metrics-scrape-token-32bytes!",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(metrics_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ct = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/plain"));
     let text = read_body_text(res).await;
     assert!(text.contains("control_plane_up 1"));
     assert!(text.contains("control_plane_http_requests_total"));

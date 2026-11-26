@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alerts;
+pub mod approvals;
 pub mod auth;
 pub mod automation;
 pub mod aws;
@@ -19,6 +20,7 @@ pub mod spa;
 pub mod telemetry;
 pub mod terminal_relay;
 pub mod workloads;
+pub mod ws_registry;
 
 use core::fmt;
 use std::sync::Arc;
@@ -33,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 pub use auth::JwtKeys;
 pub use config::{AppConfig, MasterEncryptionKey};
 pub use crypto::EnvelopeCipher;
+pub use db::AuditChainKey;
 pub use ephemeral::{EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore};
 pub use error::AppError;
 pub use http::build_router;
@@ -41,6 +44,7 @@ pub use http::build_router_with;
 pub use http::probes::{ReadinessChecks, ReadinessSnapshot};
 pub use inventory::TunnelHub;
 pub use telemetry::TelemetryIngestBuffer;
+pub use ws_registry::{ActiveWsGuard, ActiveWsRegistry};
 
 const EVENT_BUS_CAPACITY: usize = 256;
 
@@ -125,10 +129,12 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub crypto: Arc<EnvelopeCipher>,
     pub jwt_keys: Arc<JwtKeys>,
+    pub audit_chain_key: Arc<AuditChainKey>,
     pub readiness: watch::Receiver<ReadinessSnapshot>,
     pub tunnel_liveness: Arc<AtomicBool>,
     pub tunnel_hub: Arc<TunnelHub>,
     pub ephemeral_tokens: Arc<EphemeralTokenStore>,
+    pub active_ws: Arc<ActiveWsRegistry>,
     pub event_tx: broadcast::Sender<SystemEvent>,
     pub telemetry_ingest: TelemetryIngestBuffer,
     pub shutdown: CancellationToken,
@@ -144,18 +150,22 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let crypto = Arc::new(EnvelopeCipher::from_config(&config)?);
         let jwt_keys = Arc::new(JwtKeys::from_config(&config)?);
+        let audit_chain_key = Arc::new(AuditChainKey::derive_from_config(&config));
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
         let tunnel_hub = Arc::new(TunnelHub::with_timing(config.heartbeat_timing()));
         let ephemeral_tokens = Arc::new(EphemeralTokenStore::with_pool(pool.clone()));
+        let active_ws = Arc::new(ActiveWsRegistry::new());
         Ok(Self {
             pool,
             config,
             crypto,
             jwt_keys,
+            audit_chain_key,
             readiness,
             tunnel_liveness,
             tunnel_hub,
             ephemeral_tokens,
+            active_ws,
             event_tx,
             telemetry_ingest: TelemetryIngestBuffer::new(),
             shutdown,

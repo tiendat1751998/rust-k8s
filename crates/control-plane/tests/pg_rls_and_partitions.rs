@@ -187,8 +187,10 @@ async fn app_user_cannot_update_delete_truncate_or_access_child_audit_partitions
             let mut tx = begin_workspace_tx(&app_pool, ws)
                 .await
                 .map_err(|e| format!("begin tx: {e}"))?;
+            let test_chain_key = [0x42_u8; 32];
             record_audit_event(
                 &mut tx,
+                &test_chain_key,
                 AuditEventInsert {
                     workspace_id: ws,
                     actor_user_id: Some(uid),

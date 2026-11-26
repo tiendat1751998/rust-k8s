@@ -79,7 +79,15 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
     let mut claimed_all = Vec::new();
     for raw_ws in ws_ids {
         let ws_id = WorkspaceId::from(raw_ws);
-        match claim_due_policies_for_workspace(&state.pool, ws_id, now, 16).await {
+        match claim_due_policies_for_workspace(
+            &state.pool,
+            state.audit_chain_key.as_bytes(),
+            ws_id,
+            now,
+            16,
+        )
+        .await
+        {
             Ok(mut batch) => claimed_all.append(&mut batch),
             Err(err) => {
                 tracing::warn!(workspace_id = %ws_id, error = ?err, "claiming due backup policies failed");
@@ -153,9 +161,10 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
 }
 
 /// Atomically claims due policies for `workspace_id` using `FOR UPDATE SKIP LOCKED` and commits before RPC.
-#[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id))]
+#[tracing::instrument(skip(pool, audit_chain_key), fields(workspace_id = %workspace_id))]
 pub async fn claim_due_policies_for_workspace(
     pool: &PgPool,
+    audit_chain_key: &[u8; 32],
     workspace_id: WorkspaceId,
     now: DateTime<Utc>,
     limit: i64,
@@ -214,6 +223,7 @@ pub async fn claim_due_policies_for_workspace(
 
         record_audit_event(
             &mut tx,
+            audit_chain_key,
             AuditEventInsert {
                 workspace_id,
                 actor_user_id: None,
@@ -319,12 +329,25 @@ pub async fn prune_policy_retention(
         }
     }
 
-    let res =
-        sqlx::query("DELETE FROM backup_runs WHERE workspace_id = $1 AND id = ANY($2::uuid[])")
+    let res = match dest_kind {
+        BackupDestKind::S3Worm => {
+            sqlx::query(
+                "UPDATE backup_runs SET status = 'archived' \
+                 WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status = 'succeeded'",
+            )
             .bind(workspace_id.as_uuid())
             .bind(&expired_ids)
             .execute(&mut *tx)
-            .await?;
+            .await?
+        }
+        BackupDestKind::LocalNfs => {
+            sqlx::query("DELETE FROM backup_runs WHERE workspace_id = $1 AND id = ANY($2::uuid[])")
+                .bind(workspace_id.as_uuid())
+                .bind(&expired_ids)
+                .execute(&mut *tx)
+                .await?
+        }
+    };
     tx.commit().await?;
 
     if dest_kind == BackupDestKind::LocalNfs && !expired_paths.is_empty() {

@@ -54,6 +54,7 @@ pub async fn verify_run(
     let auditor = build_s3_auditor_from_config(&state)?;
     let resp = execute_verify_run(
         &state.pool,
+        *state.audit_chain_key.as_bytes(),
         ws.workspace_id,
         Some(auth.user_id),
         req_id.as_uuid(),
@@ -99,8 +100,10 @@ pub(crate) fn build_s3_auditor_from_config(
 }
 
 /// Inserts a `trigger_kind = 'verify'` run row, validates via Read-Only S3 Auditor / NFS, and updates status.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_verify_run(
     pool: &PgPool,
+    audit_chain_key: [u8; 32],
     workspace_id: WorkspaceId,
     actor_user_id: Option<UserId>,
     request_id: Option<Uuid>,
@@ -209,6 +212,7 @@ pub async fn execute_verify_run(
                 let dto = row_to_run_dto(&row)?;
                 record_audit_event(
                     &mut tx2,
+                    &audit_chain_key,
                     AuditEventInsert {
                         workspace_id,
                         actor_user_id,
@@ -247,6 +251,7 @@ pub async fn execute_verify_run(
                 .await?;
                 record_audit_event(
                     &mut tx2,
+                    &audit_chain_key,
                     AuditEventInsert {
                         workspace_id,
                         actor_user_id,

@@ -1,5 +1,6 @@
 //! Control-plane Docker & Swarm adapter (`DockerWorkloadsAdapter`) dispatching over `TunnelHub`.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use common::{
@@ -81,8 +82,9 @@ impl DockerWorkloadsAdapter {
         workspace_id: WorkspaceId,
         node_id: Option<NodeId>,
         all: bool,
+        allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<DockerContainersListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id);
+        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -191,8 +193,9 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         node_id: Option<NodeId>,
+        allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<SwarmServicesListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id);
+        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -312,8 +315,9 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         node_id: Option<NodeId>,
+        allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Result<SwarmNodesListResponse, AppError> {
-        let targets = self.resolve_list_targets(workspace_id, node_id);
+        let targets = self.resolve_list_targets(workspace_id, node_id, allowed_nodes);
         let mut docker_available = false;
         let mut swarm_active = false;
         let mut items = Vec::new();
@@ -393,13 +397,15 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         explicit: Option<NodeId>,
+        allowed_nodes: Option<&HashSet<NodeId>>,
     ) -> Vec<(NodeId, String)> {
         let connected = self
             .state
             .tunnel_hub
             .connected_agents_for_workspace(workspace_id);
+        let is_allowed = |nid: NodeId| allowed_nodes.is_none_or(|set| set.contains(&nid));
         match explicit {
-            Some(nid) => {
+            Some(nid) if is_allowed(nid) => {
                 let host = connected
                     .into_iter()
                     .find(|a| a.node_id == nid)
@@ -407,8 +413,10 @@ impl DockerWorkloadsAdapter {
                     .unwrap_or_default();
                 vec![(nid, host)]
             }
+            Some(_) => Vec::new(),
             None => connected
                 .into_iter()
+                .filter(|a| is_allowed(a.node_id))
                 .map(|a| (a.node_id, a.hostname))
                 .collect(),
         }

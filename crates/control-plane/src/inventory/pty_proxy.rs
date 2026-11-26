@@ -21,6 +21,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::approvals::{ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled};
 #[cfg(any(test, feature = "test-support"))]
 use crate::auth::WorkspaceContext;
 use crate::auth::profile::ClientIp;
@@ -32,7 +33,10 @@ use crate::http::middleware::RequestId;
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
-use crate::terminal_relay::{RelayOutcome, RelayTimeoutMode, relay_ws_to_agent_stream};
+use crate::terminal_relay::{
+    RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
+    relay_ws_to_agent_stream, verify_ws_ticket_target,
+};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 
@@ -226,31 +230,42 @@ async fn host_pty_ws_with_timeout(
         #[cfg(any(test, feature = "test-support"))]
         audit_backend,
     } = target;
+    let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, auth_user, role, step_up_verified) = {
+    let (workspace_id, auth_user, role, step_up_verified, ticket_target) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-        let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role(
+        let (auth_user, role, step_up_verified, ticket_target) = authenticate_ws_ticket_and_role(
             &state,
-            query.ticket.as_deref(),
+            Some(ticket),
             WsScope::Pty,
             workspace_id,
             ext_ws,
         )
         .await?;
-        (workspace_id, auth_user, role, step_up_verified)
+        (
+            workspace_id,
+            auth_user,
+            role,
+            step_up_verified,
+            ticket_target,
+        )
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, auth_user, role, step_up_verified) = {
+    let (workspace_id, auth_user, role, step_up_verified, ticket_target) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role_pg(
-            &state,
-            query.ticket.as_deref(),
-            WsScope::Pty,
+        let (auth_user, role, step_up_verified, ticket_target) =
+            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Pty, workspace_id)
+                .await?;
+        (
             workspace_id,
+            auth_user,
+            role,
+            step_up_verified,
+            ticket_target,
         )
-        .await?;
-        (workspace_id, auth_user, role, step_up_verified)
     };
+    let expected_target = node_id.to_string();
+    verify_ws_ticket_target(ticket_target.as_deref(), &[&expected_target])?;
 
     // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true.
     let host_shell_enabled = lookup_node_host_shell(&state, workspace_id, node_id).await?;
@@ -277,10 +292,27 @@ async fn host_pty_ws_with_timeout(
         ));
     }
 
+    // Gate 4: 4-Eyes peer approval when enabled on the workspace.
+    let pty_payload_sha256 = canonical_payload_sha256(&serde_json::json!({ "node_id": node_id }));
+    consume_four_eyes_if_enabled(
+        &state,
+        workspace_id,
+        auth_user.user_id,
+        meta.request_id,
+        meta.ip_addr,
+        &headers,
+        ACTION_HOST_PTY,
+        &node_id.to_string(),
+        &pty_payload_sha256,
+        true,
+    )
+    .await?;
+
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
-        .max_message_size(256 * 1024)
-        .max_frame_size(256 * 1024);
+        .max_message_size(128 * 1024)
+        .max_frame_size(64 * 1024)
+        .protocols([WS_SUBPROTOCOL_V1]);
 
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
@@ -295,8 +327,13 @@ async fn host_pty_ws_with_timeout(
 
     let user_id = auth_user.user_id;
     let target_id = node_id.to_string();
+    let cancel = state.shutdown.child_token();
+    let (_stream_id, ws_guard) = state
+        .active_ws
+        .register(workspace_id, user_id, cancel.clone());
 
     Ok(ws.on_upgrade(move |mut socket| async move {
+        let _ws_guard = ws_guard;
         if let Err(err) = record_audit_entry(
             &state,
             #[cfg(any(test, feature = "test-support"))]
@@ -319,7 +356,7 @@ async fn host_pty_ws_with_timeout(
             socket,
             stream,
             RelayTimeoutMode::HardCap(max_duration),
-            state.shutdown.child_token(),
+            cancel,
         )
         .await;
 
@@ -436,7 +473,7 @@ async fn record_audit_entry<'a>(
     }
 
     let mut tx = begin_workspace_tx(&state.pool, event.workspace_id).await?;
-    record_audit_event(&mut tx, event).await?;
+    record_audit_event(&mut tx, state.audit_chain_key.as_bytes(), event).await?;
     tx.commit().await?;
     Ok(())
 }

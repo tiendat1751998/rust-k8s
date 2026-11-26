@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use common::{DomainError, ErrorCode, NodeId, PageCursor, PolicyId, WorkspaceId, clamp_limit};
@@ -10,8 +10,11 @@ use serde_json::json;
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::AppState;
+use crate::approvals::{
+    ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+};
 use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::dispatch::dispatch_backup_policy;
 use crate::backups::{BackupTriggerKind, dest_kind_as_str, driver_as_str, next_cron_after};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -188,6 +191,7 @@ pub async fn create_policy(
     let dto = row_to_policy_dto(&row)?;
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -294,6 +298,7 @@ pub async fn update_policy(
 
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -312,39 +317,125 @@ pub async fn update_policy(
     Ok(ok_json(&req_id, updated))
 }
 
-/// `DELETE /api/v1/backups/policies/{id}` (`admin`).
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
+/// `DELETE /api/v1/backups/policies/{id}` (`admin` + `StepUpVerified` + optional 4-Eyes).
+#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, policy_id = %policy_id))]
 pub async fn delete_policy(
     State(state): State<AppState>,
     req_id: RequestId,
     auth: AuthUser,
     ws: WorkspaceContext,
     ClientIp(ip_addr): ClientIp,
+    headers: HeaderMap,
     Path(policy_id): Path<PolicyId>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
+    let policy_target = policy_id.to_string();
+    StepUpVerified::peek_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some((ACTION_BACKUP_POLICY_DELETE, &policy_target)),
+    )
+    .await?;
+
+    // Total lock order: (1) backup_policies/backup_runs -> (2) change_requests -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let res = sqlx::query("DELETE FROM backup_policies WHERE id = $1 AND workspace_id = $2")
-        .bind(policy_id.as_uuid())
-        .bind(ws.workspace_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-    if res.rows_affected() == 0 {
+    let locked_policy: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM backup_policies WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    )
+    .bind(policy_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked_policy.is_none() {
+        tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::NotFound,
             "backup policy not found",
         ));
     }
+
+    let has_runs: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM backup_runs WHERE policy_id = $1 AND workspace_id = $2)",
+    )
+    .bind(policy_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_runs {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "cannot delete backup policy that has existing backup runs",
+        ));
+    }
+
+    let payload_sha256 = canonical_payload_sha256(&json!({ "policy_id": policy_id }));
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
+        &mut tx,
+        &state,
+        ws.workspace_id,
+        auth.user_id,
+        req_id.as_uuid(),
+        ip_addr,
+        &headers,
+        ACTION_BACKUP_POLICY_DELETE,
+        &policy_target,
+        &payload_sha256,
+        true,
+    )
+    .await?;
+
+    let del_res = sqlx::query("DELETE FROM backup_policies WHERE id = $1 AND workspace_id = $2")
+        .bind(policy_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .execute(&mut *tx)
+        .await;
+    let res = match del_res {
+        Ok(r) => r,
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23503") => {
+            tx.rollback().await?;
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "cannot delete backup policy referenced by existing backup runs",
+            ));
+        }
+        Err(err) => return Err(AppError::from(err)),
+    };
+    if res.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "backup policy not found",
+        ));
+    }
+
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some((ACTION_BACKUP_POLICY_DELETE, &policy_target)),
+    )
+    .await?;
+
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
+        state.audit_chain_key.as_bytes(),
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: true,
             action: "backup_policy.deleted",
             target_type: "backup_policy",
-            target_id: &policy_id.to_string(),
+            target_id: &policy_target,
             metadata: json!({}),
             ip_addr,
         },

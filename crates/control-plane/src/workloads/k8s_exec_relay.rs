@@ -1,6 +1,6 @@
 //! WebSocket bidirectional relay between browser WS and Kubernetes `v4.channel.k8s.io` Exec WS.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use base64::Engine as _;
@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Bytes as TungBytes;
 use tokio_tungstenite::tungstenite::protocol::Message as TungMsg;
 use tokio_util::sync::CancellationToken;
 
+use crate::terminal_relay::RelayOutcome;
 use crate::workloads::k8s_client::PinnedStream;
 
 pub(crate) async fn relay_k8s_exec_ws(
@@ -20,7 +21,9 @@ pub(crate) async fn relay_k8s_exec_ws(
     mut k8s_ws: WebSocketStream<PinnedStream>,
     idle_timeout: Duration,
     shutdown: CancellationToken,
-) {
+) -> RelayOutcome {
+    let started = Instant::now();
+    let mut exit_code = 0_i32;
     let mut redactor_out = InStreamRedactor::new();
     let mut redactor_err = InStreamRedactor::new();
     let timer = tokio::time::sleep(idle_timeout);
@@ -52,6 +55,7 @@ pub(crate) async fn relay_k8s_exec_ws(
                             }
                             3 => {
                                 let code = parse_k8s_exec_exit_code(body);
+                                exit_code = code;
                                 Some(TerminalStreamFrame::Exit { code })
                             }
                             _ => None,
@@ -127,6 +131,10 @@ pub(crate) async fn relay_k8s_exec_ws(
     }
     if let Err(err) = k8s_ws.close(None).await {
         tracing::trace!(error = %err, "k8s exec upstream ws close skipped");
+    }
+    RelayOutcome {
+        duration_secs: started.elapsed().as_secs(),
+        exit_code,
     }
 }
 

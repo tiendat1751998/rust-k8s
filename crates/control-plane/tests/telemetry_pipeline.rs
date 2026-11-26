@@ -20,32 +20,33 @@ use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
 };
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::tokens::generate_agent_token;
 use control_plane::inventory::{
-    HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
+    InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind, tokens::generate_agent_token,
 };
-use control_plane::telemetry::ingest::{
-    QueuedMetricSample, TelemetryIngestBuffer, flush_workspace_samples,
+use control_plane::telemetry::{
+    ingest::{QueuedMetricSample, flush_workspace_samples},
+    queries::{
+        MetricsRange, NodeMetricsSummary, OverviewMetricsResponse, TelemetryTier,
+        aggregate_overview_metrics, query_node_window_at,
+    },
+    rollup::{rollup_and_maintain_once, rollup_workspace_window},
 };
-use control_plane::telemetry::queries::{
-    MetricsRange, NodeMetricsSummary, OverviewMetricsResponse, TelemetryTier,
-    aggregate_overview_metrics, query_node_window_at,
+use control_plane::{AppState, build_router, build_router_with};
+use k8s_agent::{
+    config::AgentConfig,
+    health::AgentTelemetryState,
+    telemetry_proc::{ProcCollector, parse_df_posix_output},
+    tunnel_client::{AgentDispatcher, TunnelClientConfig, connect_once},
 };
-use control_plane::telemetry::rollup::{rollup_and_maintain_once, rollup_workspace_window};
-use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router, build_router_with};
-use k8s_agent::config::AgentConfig;
-use k8s_agent::health::AgentTelemetryState;
-use k8s_agent::telemetry_proc::{ProcCollector, parse_df_posix_output};
-use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, connect_once};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, make_in_memory_state, run_with_lifo_cleanup,
+    setup_ws_and_user, teardown_lifo,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -65,33 +66,6 @@ fn test_config() -> Arc<AppConfig> {
         ("APP_CORS_ORIGINS", "https://console.example.com"),
     ];
     Arc::new(AppConfig::from_vars(vars).unwrap())
-}
-
-fn make_in_memory_state(store: Arc<InMemoryNodeStore>) -> (AppState, Arc<TunnelHub>) {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
-    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _rx) = broadcast::channel(32);
-    let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
-    let cfg = test_config();
-    let state = AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: hub.clone(),
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-    };
-    (state, hub)
 }
 
 fn mk_sample(
@@ -173,11 +147,16 @@ async fn get_json_authed(app: &Router, uri: &str, jwt: &str, ws: &str) -> (Statu
 }
 
 fn write_proc_fixtures(dir: &std::path::Path, cpu: &str, mem: &str, net: &str, load: &str) {
-    std::fs::create_dir_all(dir.join("net")).unwrap();
-    std::fs::write(dir.join("stat"), format!("{cpu}\nintr 0\n")).unwrap();
-    std::fs::write(dir.join("meminfo"), mem).unwrap();
-    std::fs::write(dir.join("net").join("dev"), net).unwrap();
-    std::fs::write(dir.join("loadavg"), load).unwrap();
+    let net_dir = dir.join("net");
+    std::fs::create_dir_all(&net_dir).unwrap();
+    for (p, content) in [
+        (dir.join("stat"), format!("{cpu}\nintr 0\n")),
+        (dir.join("meminfo"), mem.to_owned()),
+        (net_dir.join("dev"), net.to_owned()),
+        (dir.join("loadavg"), load.to_owned()),
+    ] {
+        std::fs::write(p, content).unwrap();
+    }
 }
 
 #[test]
@@ -318,7 +297,7 @@ async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_ove
         metadata: json!({}),
     });
 
-    let (state, hub) = make_in_memory_state(store);
+    let (state, hub) = make_in_memory_state(store, test_config()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let srv_shutdown = state.shutdown.child_token();

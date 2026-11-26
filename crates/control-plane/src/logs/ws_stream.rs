@@ -21,6 +21,7 @@ use crate::auth::consume_ws_ticket;
 use crate::auth::rbac::parse_optional_workspace_header;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
+use crate::http::ws_keepalive::{WsKeepalive, WsKeepaliveAction};
 use crate::inventory::{AgentStreamHandle, StreamChunk};
 #[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::OptionalWorkspaceContext;
@@ -243,11 +244,32 @@ async fn run_logs_ws(
     let mut seq: u64 = 0;
     let mut flush_tick = tokio::time::interval(WS_BATCH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
+            action = keepalive.next_action() => {
+                match action {
+                    WsKeepaliveAction::TimedOut => {
+                        tracing::debug!("logs WS pong timeout exceeded; dropping dead socket");
+                        break;
+                    }
+                    WsKeepaliveAction::SendPing => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_write.send(WsKeepalive::ping_message()),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
             incoming = ws_read.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(p))) => {
@@ -259,7 +281,10 @@ async fn run_logs_ws(
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        keepalive.record_pong();
+                    }
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }

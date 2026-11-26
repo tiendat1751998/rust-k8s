@@ -30,7 +30,7 @@ pub use queries::{
 };
 pub use rollup::{
     rollup_and_maintain_once, rollup_cycle_once, rollup_workspace_window, spawn_rollup_worker,
-    spawn_rollup_worker_with_auth_gc, truncate_to_minute,
+    spawn_rollup_worker_with_auth_gc, spawn_rollup_worker_with_leader, truncate_to_minute,
 };
 
 /// Timeout-protected Group 5 REST routes for `/api/v1/metrics/*`.
@@ -53,16 +53,22 @@ pub fn spawn_workers(state: &AppState, migrator_pool: Option<PgPool>) -> Vec<Joi
     ) {
         handles.push(ingest_handle);
     }
-    handles.push(spawn_rollup_worker_with_auth_gc(
+    handles.push(spawn_rollup_worker_only(state, migrator_pool));
+    handles
+}
+
+/// Spawns only the PG advisory-lock-gated rollup + partition + UNLOGGED GC worker.
+pub fn spawn_rollup_worker_only(state: &AppState, migrator_pool: Option<PgPool>) -> JoinHandle<()> {
+    spawn_rollup_worker_with_leader(
         state.pool.clone(),
         migrator_pool,
         state.config.timings.metrics_rollup_interval,
         state.config.timings.partition_maintenance_interval,
         state.config.retention,
         state.config.auth_rate_limit.window,
+        std::sync::Arc::clone(&state.advisory_leader),
         state.shutdown.child_token(),
-    ));
-    handles
+    )
 }
 
 /// Test-friendly variant allowing a custom cancellation token for isolated worker lifecycle checks.

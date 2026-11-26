@@ -68,6 +68,9 @@ use crate::auth::WorkspaceContext;
 use crate::auth::rbac::parse_workspace_header;
 use crate::auth::{AuthUser, WorkspaceRole, WsScope, consume_ws_ticket};
 use crate::error::AppError;
+use crate::http::ws_keepalive::{
+    WS_PING_INTERVAL, WS_PING_SEND_TIMEOUT, WS_PONG_TIMEOUT, WsKeepalive, WsKeepaliveAction,
+};
 use crate::inventory::{AgentStreamHandle, StreamChunk};
 
 #[derive(Debug, Clone, Copy)]
@@ -246,10 +249,29 @@ async fn resolve_member_role_pg(
 
 /// Bridges a browser WebSocket and an [`AgentStreamHandle`] under a strict hard or idle timeout.
 pub async fn relay_ws_to_agent_stream(
+    ws: WebSocket,
+    stream: AgentStreamHandle,
+    mode: RelayTimeoutMode,
+    shutdown: CancellationToken,
+) -> RelayOutcome {
+    relay_ws_to_agent_stream_with_keepalive(
+        ws,
+        stream,
+        mode,
+        shutdown,
+        WS_PING_INTERVAL,
+        WS_PONG_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
     mut ws: WebSocket,
     mut stream: AgentStreamHandle,
     mode: RelayTimeoutMode,
     shutdown: CancellationToken,
+    ping_interval: Duration,
+    pong_timeout: Duration,
 ) -> RelayOutcome {
     let started = Instant::now();
     let mut exit_code = 0_i32;
@@ -259,12 +281,29 @@ pub async fn relay_ws_to_agent_stream(
     };
     let timer = tokio::time::sleep(initial_dur);
     tokio::pin!(timer);
+    let mut keepalive = WsKeepalive::with_durations(ping_interval, pong_timeout);
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             () = &mut timer => break,
+            action = keepalive.next_action() => {
+                match action {
+                    WsKeepaliveAction::TimedOut => {
+                        tracing::debug!("terminal/exec WS pong timeout exceeded; dropping dead socket");
+                        break;
+                    }
+                    WsKeepaliveAction::SendPing => {
+                        if !matches!(
+                            tokio::time::timeout(WS_PING_SEND_TIMEOUT, ws.send(WsKeepalive::ping_message())).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
             chunk = stream.recv() => {
                 match chunk {
                     Some(StreamChunk::Data(bytes)) => {
@@ -320,7 +359,9 @@ pub async fn relay_ws_to_agent_stream(
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        keepalive.record_pong();
+                    }
                     Some(Ok(Message::Binary(_))) => {}
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }

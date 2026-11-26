@@ -19,6 +19,7 @@ use crate::http::probes::HttpMetrics;
 pub mod middleware;
 pub mod probes;
 pub mod server;
+pub mod ws_keepalive;
 
 /// Wraps a payload inside the canonical `{ "data": ..., "meta": { "request_id": ... } }` envelope.
 pub fn ok_json<T: Serialize>(request_id: &RequestId, data: T) -> Json<ApiEnvelope<T>> {

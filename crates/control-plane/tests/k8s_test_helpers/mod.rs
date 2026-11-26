@@ -79,6 +79,9 @@ pub fn make_in_memory_state(store: Arc<InMemoryNodeStore>) -> AppState {
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: CancellationToken::new(),
+        replica_id: uuid::Uuid::new_v4(),
+        draining: Arc::new(AtomicBool::new(false)),
+        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
     }
 }
 

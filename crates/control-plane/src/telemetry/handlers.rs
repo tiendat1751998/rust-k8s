@@ -61,6 +61,15 @@ pub async fn get_overview(
     .await?;
     tx.commit().await?;
 
+    let live_map = if rows.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        state
+            .tunnel_hub
+            .telemetry_map_for_workspace(ws.workspace_id)
+            .await?
+    };
+
     let mut nodes = Vec::with_capacity(rows.len());
     for row in rows {
         let node_id = NodeId::from_uuid(row.try_get("id")?);
@@ -81,10 +90,7 @@ pub async fn get_overview(
         let tunnel_rtt_ms = if is_offline {
             None
         } else {
-            state
-                .tunnel_hub
-                .session_telemetry(ws.workspace_id, node_id)
-                .and_then(|t| t.rtt_ms)
+            live_map.get(&node_id).and_then(|t| t.rtt_ms)
         };
 
         nodes.push(NodeMetricsSummary {

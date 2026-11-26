@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Bytes as TungBytes;
 use tokio_tungstenite::tungstenite::protocol::Message as TungMsg;
 use tokio_util::sync::CancellationToken;
 
+use crate::http::ws_keepalive::{WS_PING_SEND_TIMEOUT, WsKeepalive, WsKeepaliveAction};
 use crate::terminal_relay::RelayOutcome;
 use crate::workloads::k8s_client::PinnedStream;
 
@@ -28,12 +29,33 @@ pub(crate) async fn relay_k8s_exec_ws(
     let mut redactor_err = InStreamRedactor::new();
     let timer = tokio::time::sleep(idle_timeout);
     tokio::pin!(timer);
+    let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             () = &mut timer => break,
+            action = keepalive.next_action() => {
+                match action {
+                    WsKeepaliveAction::TimedOut => {
+                        tracing::debug!("k8s exec WS pong timeout exceeded; dropping dead socket");
+                        break;
+                    }
+                    WsKeepaliveAction::SendPing => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_PING_SEND_TIMEOUT,
+                                client_ws.send(WsKeepalive::ping_message()),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
             up_msg = k8s_ws.next() => {
                 match up_msg {
                     Some(Ok(TungMsg::Binary(bytes))) if !bytes.is_empty() => {
@@ -118,6 +140,9 @@ pub(crate) async fn relay_k8s_exec_ws(
                         if client_ws.send(AxumWsMsg::Pong(p)).await.is_err() {
                             break;
                         }
+                    }
+                    Some(Ok(AxumWsMsg::Pong(_))) => {
+                        keepalive.record_pong();
                     }
                     Some(Ok(AxumWsMsg::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}

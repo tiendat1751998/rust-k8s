@@ -1,5 +1,6 @@
 //! `60s` idempotent rollup (`node_metrics_raw -> node_metrics_1m`) and `DROP TABLE` partition lifecycle.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
@@ -13,6 +14,9 @@ use crate::config::RetentionConfig;
 use crate::db::{
     begin_workspace_tx, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
     prune_expired_partitions,
+};
+use crate::ha::advisory_leader::{
+    AdvisoryLeaderElection, LOCK_PARTITIONS, LOCK_ROLLUP, LOCK_UNLOGGED_GC,
 };
 
 const ROLLUP_INITIAL_LOOKBACK_MINUTES: i64 = 120;
@@ -244,6 +248,30 @@ pub fn spawn_rollup_worker_with_auth_gc(
     auth_rate_limit_window: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_rollup_worker_with_leader(
+        app_pool,
+        migrator_pool,
+        interval_duration,
+        partition_maintenance_interval,
+        retention,
+        auth_rate_limit_window,
+        AdvisoryLeaderElection::single_node(),
+        shutdown,
+    )
+}
+
+/// Spawns rollup, partition retention, and `UNLOGGED` auth GC gated by PG advisory leadership.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_rollup_worker_with_leader(
+    app_pool: PgPool,
+    migrator_pool: Option<PgPool>,
+    interval_duration: Duration,
+    partition_maintenance_interval: Duration,
+    retention: RetentionConfig,
+    auth_rate_limit_window: Duration,
+    leader: Arc<AdvisoryLeaderElection>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval_duration);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -264,30 +292,43 @@ pub fn spawn_rollup_worker_with_auth_gc(
                         cycle_started,
                         partition_maintenance_interval,
                     );
-                    if maint_due {
+                    let run_unlogged_gc = maint_due && leader.is_leader(LOCK_UNLOGGED_GC);
+                    let run_part_maint =
+                        maint_due && migrator_pool.is_some() && leader.is_leader(LOCK_PARTITIONS);
+                    let run_rollup = leader.is_leader(LOCK_ROLLUP);
+                    if run_unlogged_gc || run_part_maint {
                         last_partition_maint = Some(cycle_started);
                     }
-                    let run_part_maint = maint_due && migrator_pool.is_some();
+                    if !run_unlogged_gc && !run_part_maint && !run_rollup {
+                        continue;
+                    }
                     let lookback = lookback_minutes_for_cycle(first_cycle);
                     let app_pool_cycle = app_pool.clone();
                     let mig_pool_cycle = migrator_pool.clone();
                     let fut = async move {
-                        if maint_due {
+                        if run_unlogged_gc {
                             maintain_auth_ephemeral_isolated(
                                 &app_pool_cycle,
                                 auth_rate_limit_window,
                             )
                             .await;
                         }
-                        rollup_cycle_once(
-                            &app_pool_cycle,
-                            mig_pool_cycle.as_ref(),
-                            Utc::now(),
-                            lookback,
-                            run_part_maint,
-                            &retention,
-                        )
-                        .await
+                        if run_part_maint && let Some(mig_pool) = mig_pool_cycle.as_ref() {
+                            maintain_partitions_isolated(mig_pool, Utc::now(), &retention).await;
+                        }
+                        if run_rollup {
+                            rollup_cycle_once(
+                                &app_pool_cycle,
+                                None,
+                                Utc::now(),
+                                lookback,
+                                false,
+                                &retention,
+                            )
+                            .await
+                        } else {
+                            Ok(0)
+                        }
                     };
                     tokio::select! {
                         biased;

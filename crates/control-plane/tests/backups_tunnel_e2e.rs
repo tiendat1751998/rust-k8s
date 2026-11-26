@@ -101,6 +101,9 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
         event_tx,
         telemetry_ingest: TelemetryIngestBuffer::new(),
         shutdown: shutdown.clone(),
+        replica_id: uuid::Uuid::new_v4(),
+        draining: Arc::new(AtomicBool::new(false)),
+        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cp_addr = listener.local_addr().unwrap();

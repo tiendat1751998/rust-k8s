@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod db;
 pub mod ephemeral;
 pub mod error;
+pub mod ha;
 pub mod http;
 pub mod inventory;
 pub mod logs;
@@ -31,13 +32,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub use auth::JwtKeys;
-pub use config::{AppConfig, MasterEncryptionKey};
+pub use config::{AppConfig, HaMode, MasterEncryptionKey};
 pub use crypto::EnvelopeCipher;
 pub use db::AuditChainKey;
 pub use ephemeral::{EphemeralTokenKind, EphemeralTokenPayload, EphemeralTokenStore};
 pub use error::AppError;
+pub use ha::advisory_leader::AdvisoryLeaderElection;
+pub use ha::mesh::MeshClient;
 pub use http::build_router;
 #[cfg(any(test, feature = "test-support"))]
 pub use http::build_router_with;
@@ -138,6 +142,9 @@ pub struct AppState {
     pub event_tx: broadcast::Sender<SystemEvent>,
     pub telemetry_ingest: TelemetryIngestBuffer,
     pub shutdown: CancellationToken,
+    pub replica_id: Uuid,
+    pub draining: Arc<AtomicBool>,
+    pub advisory_leader: Arc<AdvisoryLeaderElection>,
 }
 
 impl AppState {
@@ -148,11 +155,29 @@ impl AppState {
         tunnel_liveness: Arc<AtomicBool>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
         let crypto = Arc::new(EnvelopeCipher::from_config(&config)?);
         let jwt_keys = Arc::new(JwtKeys::from_config(&config)?);
         let audit_chain_key = Arc::new(AuditChainKey::derive_from_config(&config));
         let (event_tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
         let tunnel_hub = Arc::new(TunnelHub::with_timing(config.heartbeat_timing()));
+        let replica_id = Uuid::new_v4();
+        let draining = Arc::new(AtomicBool::new(false));
+        let advisory_leader = if config.ha.is_cluster() {
+            let mesh = Arc::new(MeshClient::new(
+                config.ha.internal_mesh_shared_secret.clone(),
+            )?);
+            let advertise_url = config
+                .ha
+                .replica_advertise_url
+                .clone()
+                .context("REPLICA_ADVERTISE_URL is required when HA_MODE=cluster")?;
+            tunnel_hub.enable_cluster_mesh(pool.clone(), replica_id, advertise_url, mesh);
+            AdvisoryLeaderElection::cluster()
+        } else {
+            AdvisoryLeaderElection::single_node()
+        };
         let ephemeral_tokens = Arc::new(EphemeralTokenStore::with_pool(pool.clone()));
         let active_ws = Arc::new(ActiveWsRegistry::new());
         Ok(Self {
@@ -169,6 +194,9 @@ impl AppState {
             event_tx,
             telemetry_ingest: TelemetryIngestBuffer::new(),
             shutdown,
+            replica_id,
+            draining,
+            advisory_leader,
         })
     }
 }

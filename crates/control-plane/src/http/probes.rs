@@ -126,9 +126,14 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     let mut snapshot = state.readiness.borrow().clone();
     let age = Utc::now() - snapshot.checked_at;
     let stale = age > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
-    let ready = snapshot.checks.postgres == "ok" && !stale;
+    let draining = state.draining.load(Ordering::Acquire);
+    let tunnel_ok = state.tunnel_liveness.load(Ordering::Acquire);
+    let ready = !draining && tunnel_ok && snapshot.checks.postgres == "ok" && !stale;
 
     snapshot.stale = stale;
+    if !tunnel_ok {
+        snapshot.checks.tunnel_hub = "not_ready";
+    }
     snapshot.status = if ready { "ready" } else { "not_ready" };
 
     let status_code = if ready {
@@ -169,7 +174,8 @@ pub async fn metrics(
         > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
     let postgres_up = u8::from(snapshot.checks.postgres == "ok");
     let tunnel_up = u8::from(state.tunnel_liveness.load(Ordering::Relaxed));
-    let ready = u8::from(postgres_up == 1 && !stale);
+    let draining = state.draining.load(Ordering::Acquire);
+    let ready = u8::from(!draining && tunnel_up == 1 && postgres_up == 1 && !stale);
     let requests_total = metrics.requests_total();
     let errors_5xx_total = metrics.errors_5xx_total();
     let uptime_secs = metrics.uptime_seconds();
@@ -370,6 +376,9 @@ mod readiness_threshold_tests {
             event_tx,
             telemetry_ingest: TelemetryIngestBuffer::new(),
             shutdown: CancellationToken::new(),
+            replica_id: uuid::Uuid::new_v4(),
+            draining: Arc::new(AtomicBool::new(false)),
+            advisory_leader: crate::AdvisoryLeaderElection::single_node(),
         };
         let resp = readyz(State(state)).await.into_response();
         assert_eq!(resp.status(), StatusCode::OK);

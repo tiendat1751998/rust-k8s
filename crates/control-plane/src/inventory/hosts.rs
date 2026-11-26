@@ -16,6 +16,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
+use crate::inventory::node_state::LiveNodeTelemetry;
 use crate::inventory::{NodeStatus, RuntimeKind};
 
 #[derive(Debug, Deserialize)]
@@ -85,7 +86,8 @@ pub async fn list_connected_agents(
     ws.require(WorkspaceRole::Viewer)?;
     let agents = state
         .tunnel_hub
-        .connected_agents_for_workspace(ws.workspace_id);
+        .connected_agents_in_workspace(ws.workspace_id)
+        .await?;
     Ok(ok_json(&req_id, agents))
 }
 
@@ -162,10 +164,17 @@ pub async fn list_hosts(
     let rows = qb.build().fetch_all(&mut *tx).await?;
     tx.commit().await?;
 
+    let live_map = state
+        .tunnel_hub
+        .telemetry_map_for_workspace(ws.workspace_id)
+        .await?;
+
     let has_more = rows.len() > usize::from(limit);
     let mut items = Vec::with_capacity(rows.len().min(usize::from(limit)));
     for row in rows.into_iter().take(usize::from(limit)) {
-        items.push(map_host_row(&row, &state, ws.workspace_id)?);
+        let node_id = NodeId::from_uuid(row.try_get("id")?);
+        let live = live_map.get(&node_id).copied();
+        items.push(map_host_row(&row, live)?);
     }
 
     let next_cursor = if has_more {
@@ -215,7 +224,11 @@ pub async fn get_host(
     let Some(row) = row else {
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     };
-    let host = map_host_row(&row, &state, ws.workspace_id)?;
+    let live = state
+        .tunnel_hub
+        .session_telemetry_in_workspace(ws.workspace_id, node_id)
+        .await?;
+    let host = map_host_row(&row, live)?;
     Ok(ok_json(&req_id, host))
 }
 
@@ -293,8 +306,7 @@ pub async fn delete_host(
 
 fn map_host_row(
     row: &sqlx::postgres::PgRow,
-    state: &AppState,
-    workspace_id: WorkspaceId,
+    live: Option<LiveNodeTelemetry>,
 ) -> Result<HostSummaryDto, AppError> {
     let node_id = NodeId::from_uuid(row.try_get("id")?);
     let cluster_id = row
@@ -304,7 +316,6 @@ fn map_host_row(
     let status = row.try_get::<String, _>("status")?.parse()?;
     let metadata: sqlx::types::Json<serde_json::Value> = row.try_get("metadata")?;
 
-    let live = state.tunnel_hub.session_telemetry(workspace_id, node_id);
     Ok(HostSummaryDto {
         id: node_id,
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),

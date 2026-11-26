@@ -2,6 +2,7 @@
 
 pub mod auth_ext;
 pub mod aws;
+pub mod ha;
 mod parsers;
 pub mod sections;
 
@@ -23,6 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub use auth_ext::{JwtKeyConfig, OidcProviderConfig};
 pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
+pub use ha::{HaConfig, HaMode};
 pub use sections::{
     BootstrapConfig, DatabasePoolConfig, IpCidr, JwtAndTotpConfig, MasterEncryptionKey,
     RetentionConfig, SloConfig, TimingsConfig, TransportSecurityConfig,
@@ -51,7 +53,7 @@ pub struct AppConfig {
     pub security: TransportSecurityConfig,
     pub trusted_proxy_cidrs: Vec<IpCidr>,
     pub oidc_providers: Vec<OidcProviderConfig>,
-    pub internal_mesh_shared_secret: Option<SecretString>,
+    pub ha: HaConfig,
     pub public_control_plane_url: Option<String>,
     pub telegram_api_base_url: String,
     pub jwt_and_totp: JwtAndTotpConfig,
@@ -103,6 +105,11 @@ impl AppConfig {
     /// Loads and validates configuration synchronously from the process environment.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_vars(std::env::vars())
+    }
+
+    /// Parses only `CONTROL_PLANE_ADDR` from env for `--healthcheck` without requiring DB/JWT secrets.
+    pub fn parse_healthcheck_addr_from_env() -> anyhow::Result<SocketAddr> {
+        parse_bind_addr(std::env::var("CONTROL_PLANE_ADDR").ok())
     }
 
     /// Loads and validates configuration from an arbitrary `(key, value)` iterator.
@@ -221,13 +228,7 @@ impl fmt::Debug for AppConfig {
             .field("security", &self.security)
             .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
             .field("oidc_providers", &self.oidc_providers)
-            .field(
-                "internal_mesh_shared_secret",
-                &self
-                    .internal_mesh_shared_secret
-                    .as_ref()
-                    .map(|_| "[REDACTED]"),
-            )
+            .field("ha", &self.ha)
             .field("public_control_plane_url", &self.public_control_plane_url)
             .field("telegram_api_base_url", &self.telegram_api_base_url)
             .field("jwt_and_totp", &self.jwt_and_totp)

@@ -402,14 +402,17 @@ pub async fn resolve_incident(
     .await?;
     tx.commit().await?;
 
-    if state.event_tx.receiver_count() > 0
-        && let Err(err) = state.event_tx.send(SystemEvent::IncidentResolved {
+    crate::ha::event_bus::publish_system_event(
+        &state.pool,
+        &state.event_tx,
+        state.replica_id,
+        state.config.ha.is_cluster(),
+        SystemEvent::IncidentResolved {
             workspace_id: ws.workspace_id,
             incident_id: dto.id,
-        })
-    {
-        tracing::trace!(error = %err, "incident resolved broadcast skipped");
-    }
+        },
+    )
+    .await;
 
     Ok(ok_json(&req_id, dto))
 }

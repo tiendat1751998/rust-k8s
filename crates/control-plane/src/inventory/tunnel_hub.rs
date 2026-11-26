@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use common::{
@@ -17,10 +17,9 @@ use uuid::Uuid;
 use crate::error::AppError;
 #[cfg(any(test, feature = "test-support"))]
 use crate::inventory::node_state::InMemoryNodeStore;
-use crate::inventory::node_state::{
-    ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, TunnelPushEvent,
-};
+use crate::inventory::node_state::{HeartbeatTiming, LiveNodeTelemetry, TunnelPushEvent};
 use crate::inventory::tokens::AuthenticatedNode;
+use crate::inventory::tunnel_cluster::ClusterMeshContext;
 use crate::inventory::tunnel_stream::{
     ActiveSession, AgentStreamHandle, ReservedSession, SessionSlotGuard,
 };
@@ -34,13 +33,14 @@ const PUSH_BUS_CAPACITY: usize = 256;
 
 /// Central hub managing connected edge agent tunnels, RPC dispatch, and multiplexed streams.
 pub struct TunnelHub {
-    sessions: RwLock<HashMap<NodeId, Arc<ActiveSession>>>,
+    pub(super) sessions: RwLock<HashMap<NodeId, Arc<ActiveSession>>>,
     timing: HeartbeatTiming,
     #[cfg(any(test, feature = "test-support"))]
     in_memory_store: Option<Arc<InMemoryNodeStore>>,
     push_tx: broadcast::Sender<TunnelPushEvent>,
     rpc_requests_total: AtomicU64,
     rpc_timeouts_total: AtomicU64,
+    pub(super) cluster: OnceLock<ClusterMeshContext>,
 }
 
 impl TunnelHub {
@@ -59,6 +59,7 @@ impl TunnelHub {
             push_tx,
             rpc_requests_total: AtomicU64::new(0),
             rpc_timeouts_total: AtomicU64::new(0),
+            cluster: OnceLock::new(),
         }
     }
 
@@ -151,7 +152,7 @@ impl TunnelHub {
         })
     }
 
-    fn get_workspace_session(
+    pub(super) fn get_workspace_session(
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
@@ -177,7 +178,7 @@ impl TunnelHub {
         self.dispatch_rpc_on_session(&session, cmd, timeout).await
     }
 
-    /// Workspace-isolated [`TunnelHub::dispatch_rpc`] verifying the live tunnel belongs to `workspace_id`.
+    /// Workspace-isolated [`TunnelHub::dispatch_rpc`] with cluster `:8081` mesh forwarding on local miss.
     pub async fn dispatch_rpc_in_workspace(
         &self,
         workspace_id: WorkspaceId,
@@ -185,11 +186,20 @@ impl TunnelHub {
         cmd: AgentCommand,
         timeout: Duration,
     ) -> Result<AgentResponse, AppError> {
-        let session = self.get_workspace_session(workspace_id, node_id)?;
-        self.dispatch_rpc_on_session(&session, cmd, timeout).await
+        match self.get_workspace_session(workspace_id, node_id) {
+            Ok(session) => self.dispatch_rpc_on_session(&session, cmd, timeout).await,
+            Err(err)
+                if err.status() == axum::http::StatusCode::BAD_GATEWAY
+                    && self.cluster.get().is_some() =>
+            {
+                self.cluster_dispatch_rpc(workspace_id, node_id, cmd, timeout)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    async fn dispatch_rpc_on_session(
+    pub(super) async fn dispatch_rpc_on_session(
         &self,
         session: &ActiveSession,
         cmd: AgentCommand,
@@ -250,18 +260,27 @@ impl TunnelHub {
         self.open_stream_on_session(&session, cmd).await
     }
 
-    /// Workspace-isolated [`TunnelHub::open_stream`] verifying `node_id` belongs to `workspace_id`.
+    /// Workspace-isolated [`TunnelHub::open_stream`] verifying `node_id` belongs to `workspace_id`,
+    /// forwarding over the `:8081` replica mesh in cluster mode if attached on another replica.
     pub async fn open_stream_in_workspace(
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
         cmd: AgentCommand,
     ) -> Result<AgentStreamHandle, AppError> {
-        let session = self.get_workspace_session(workspace_id, node_id)?;
-        self.open_stream_on_session(&session, cmd).await
+        match self.get_workspace_session(workspace_id, node_id) {
+            Ok(session) => self.open_stream_on_session(&session, cmd).await,
+            Err(err)
+                if err.status() == axum::http::StatusCode::BAD_GATEWAY
+                    && self.cluster.get().is_some() =>
+            {
+                self.cluster_open_stream(workspace_id, node_id, cmd).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    async fn open_stream_on_session(
+    pub(super) async fn open_stream_on_session(
         &self,
         session: &ActiveSession,
         cmd: AgentCommand,
@@ -362,7 +381,7 @@ impl TunnelHub {
             s.close_notify.cancel();
             true
         } else {
-            false
+            self.cluster_disconnect_node(node_id).await
         }
     }
 
@@ -400,45 +419,6 @@ impl TunnelHub {
             docker_available: tel.docker_available,
             swarm_active: tel.swarm_active,
         })
-    }
-
-    pub fn connected_agents_for_workspace(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Vec<ConnectedAgentDto> {
-        let sessions: Vec<Arc<ActiveSession>> = {
-            let guard = self
-                .sessions
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .values()
-                .filter(|s| s.workspace_id == workspace_id)
-                .cloned()
-                .collect()
-        };
-
-        let mut list = Vec::with_capacity(sessions.len());
-        for s in sessions {
-            let tel = s.telemetry_snapshot();
-            list.push(ConnectedAgentDto {
-                node_id: s.node_id,
-                hostname: s.hostname.clone(),
-                runtime_kind: s.runtime_kind,
-                status: tel.status,
-                rtt_ms: tel.rtt_ms,
-                dropped_logs_total: tel.dropped_logs_total,
-                host_shell_enabled: tel.host_shell_enabled,
-                docker_available: tel.docker_available,
-                swarm_active: tel.swarm_active,
-                agent_version: tel.agent_version,
-                os_arch: tel.os_arch,
-                connected_at: s.connected_at,
-                last_heartbeat_at: tel.last_heartbeat_at,
-            });
-        }
-        list.sort_by(|a, b| a.hostname.cmp(&b.hostname).then(a.node_id.cmp(&b.node_id)));
-        list
     }
 
     pub fn connected_count(&self) -> usize {

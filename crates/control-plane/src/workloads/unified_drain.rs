@@ -25,7 +25,7 @@ use crate::workloads::docker::{DockerWorkloadsAdapter, ExecContainerWsQuery, exe
 use crate::workloads::k8s::OptionalK8sOverride;
 use crate::workloads::k8s::{DrainOutcomeDto, drain_k8s_node};
 use crate::workloads::k8s_streams::{K8sExecWsQuery, exec_k8s_ws};
-use crate::workloads::rbac_scope::check_docker_node_scope;
+use crate::workloads::rbac_scope::{check_docker_node_scope, load_member_rbac_scope};
 use crate::workloads::unified::{
     RequestAuditCtx, UnifiedExecWsQuery, audit_if_pg, require_k8s_client,
 };
@@ -40,14 +40,23 @@ pub async fn drain_host(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
+    let target_binding = node_id.to_string();
+    StepUpVerified::peek_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         ctx.auth.user_id,
         ctx.ws.workspace_id,
-        Some((ACTION_HOST_DRAIN, &node_id.to_string())),
+        Some((ACTION_HOST_DRAIN, &target_binding)),
     )
     .await?;
+
+    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    if scope.allowed_namespaces.is_some() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "namespace-scoped members cannot drain cluster nodes",
+        ));
+    }
 
     #[cfg(any(test, feature = "test-support"))]
     let (runtime_kind, hostname, cluster_id) = if let Some(mem) = state.tunnel_hub.in_memory_store()
@@ -74,6 +83,15 @@ pub async fn drain_host(
             "host drain is only supported for kubernetes and docker_swarm hosts",
         ));
     }
+
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_HOST_DRAIN, &target_binding)),
+    )
+    .await?;
     let drain_payload = canonical_payload_sha256(&json!({ "node_id": node_id }));
     consume_four_eyes_if_enabled(
         &state,

@@ -338,7 +338,6 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
 
             let (state, app, _rtx) = build_pg_state(app_pool.clone());
             let jwt1 = create_test_session_jwt(&app_pool, &state, admin1_id, ws, false).await?;
-            let jwt2 = create_test_session_jwt(&app_pool, &state, admin2_id, ws, false).await?;
             let ws_s = ws.to_string();
 
             // 1. Settings masking & FOR UPDATE secret preservation
@@ -395,23 +394,20 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             let dec_sec = decrypt_json_secret(&state.crypto, ws, "ws_settings.webhook_secret", stored_raw).await.unwrap();
             assert_eq!(dec_sec.as_str(), "whsec_live_pg16_secret_9999");
 
-            // 2. Members add, concurrent LAST ADMIN 409 race, & session revocation
-            for (body_json, expected_role) in [
-                (json!({ "email": e2, "role": "admin" }), "admin"),
-                (json!({ "user_id": op_id, "role": "operator" }), "operator"),
-            ] {
-                let (st_add, add_res) = authed_req(
-                    &app,
-                    Method::POST,
-                    "/api/v1/workspaces/members",
-                    &jwt1,
-                    &ws_s,
-                    Some(body_json),
-                )
-                .await;
-                assert_eq!(st_add, StatusCode::CREATED);
-                assert_eq!(add_res["data"]["role"], expected_role);
+            // 2. Members anti-force-join (403 uninvited), invite->accept, StepUp admin promote, LAST ADMIN 409, session revocation
+            assert_eq!(authed_req(&app, Method::POST, "/api/v1/workspaces/members", &jwt1, &ws_s, Some(json!({ "user_id": op_id, "role": "operator" }))).await.0, StatusCode::FORBIDDEN);
+            for (u_id, em) in [(admin2_id, &e2), (op_id, &e3)] {
+                let (st_i, inv) = authed_req(&app, Method::POST, "/api/v1/members/invite", &jwt1, &ws_s, Some(json!({ "email": em, "role": "operator" }))).await;
+                assert_eq!(st_i, StatusCode::ACCEPTED);
+                let u_jwt = create_test_session_jwt(&app_pool, &state, u_id, ws, false).await?;
+                let tok = inv["data"]["token"].as_str().unwrap();
+                assert_eq!(authed_req(&app, Method::POST, "/api/v1/invitations/accept", &u_jwt, &ws_s, Some(json!({ "token": tok }))).await.0, StatusCode::OK);
             }
+            let bind_prom = control_plane::auth::step_up_handlers::step_up_binding_sha256("member.promote_admin", &admin2_id.to_string());
+            state.ephemeral_tokens.insert_async("su-prom-a2", control_plane::EphemeralTokenPayload::step_up_with_binding(admin1_id, ws, Uuid::new_v4(), Some(bind_prom)), std::time::Duration::from_secs(30)).await.unwrap();
+            let prom_req = Request::builder().method(Method::PATCH).uri(format!("/api/v1/workspaces/members/{admin2_id}")).header(header::AUTHORIZATION, format!("Bearer {jwt1}")).header("x-workspace-id", &ws_s).header("x-step-up-token", "su-prom-a2").header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({ "role": "admin" }).to_string())).unwrap();
+            assert_eq!(app.clone().oneshot(prom_req).await.unwrap().status(), StatusCode::OK);
+            let jwt2 = create_test_session_jwt(&app_pool, &state, admin2_id, ws, false).await?;
 
             // Active session for op_id before removal
             let op_sid = Uuid::new_v4();
@@ -468,7 +464,7 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             assert_eq!(st_aud2, StatusCode::OK);
             assert_ne!(p1_rows[0]["id"], aud_p2["data"][0]["id"]);
             let (st_su, aud_su) = authed_req(&app, Method::GET, "/api/v1/audit?step_up=true", survivor_jwt, &ws_s, None).await;
-            assert_eq!((st_su, aud_su["data"].as_array().unwrap().len()), (StatusCode::OK, 0));
+            assert_eq!((st_su, aud_su["data"].as_array().unwrap().len()), (StatusCode::OK, 1));
 
             // app_user cannot DELETE or UPDATE audit_events; reads require begin_workspace_tx (FORCE RLS)
             for mut_sql in [

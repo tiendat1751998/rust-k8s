@@ -314,7 +314,7 @@ pub async fn verify_csp_csrf_metrics_and_ws_protocol(
     // 6. WS ?ticket= query rejection vs Sec-WebSocket-Protocol acceptance
     let ws_id = WorkspaceId::new_v4();
     let uid = UserId::new_v4();
-    let t_logs = issue_ws_ticket(state, uid, false, ws_id, None, WsScope::Logs, false)
+    let t_logs = issue_ws_ticket(state, uid, false, ws_id, None, WsScope::Logs, false, None)
         .await
         .unwrap();
     assert!(matches!(

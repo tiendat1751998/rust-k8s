@@ -144,7 +144,12 @@ fn validate_refresh_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), Ap
                         "Origin validation failed: missing Host allowlist match",
                     )
                 })?;
-            let host_origin = format!("{}://{host_hdr}", req_origin.0);
+            let expected_scheme = if state.config.security.hsts_enabled {
+                "https"
+            } else {
+                req_origin.0.as_str()
+            };
+            let host_origin = format!("{expected_scheme}://{host_hdr}");
             let Some(host_parts) = origin_parts(&host_origin) else {
                 return Err(AppError::new(
                     ErrorCode::Forbidden,
@@ -339,4 +344,72 @@ pub async fn refresh(
         ok_json(&req_id, serde_json::json!({ "access_token": access_token })).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(resp)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::http::probes::ReadinessSnapshot;
+
+    #[tokio::test]
+    async fn validate_refresh_csrf_requires_https_when_hsts_enabled() {
+        let mut cfg = AppConfig::from_vars([
+            (
+                "DATABASE_URL",
+                "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
+            ),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+            ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+            (
+                "MASTER_ENCRYPTION_KEY",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+            ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ])
+        .unwrap();
+        cfg.security.cors_origins.clear();
+        cfg.security.hsts_enabled = true;
+        cfg.public_control_plane_url = None;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+            .unwrap();
+        let state = AppState::try_new(
+            pool,
+            Arc::new(cfg),
+            watch::channel(ReadinessSnapshot::initial()).1,
+            Arc::new(AtomicBool::new(true)),
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+        let mut http_hdrs = HeaderMap::new();
+        http_hdrs.insert(
+            header::HOST,
+            HeaderValue::from_static("console.example.com"),
+        );
+        http_hdrs.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://console.example.com"),
+        );
+        assert!(validate_refresh_csrf(&state, &http_hdrs).is_err());
+
+        let mut https_hdrs = HeaderMap::new();
+        https_hdrs.insert(
+            header::HOST,
+            HeaderValue::from_static("console.example.com"),
+        );
+        https_hdrs.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://console.example.com"),
+        );
+        assert!(validate_refresh_csrf(&state, &https_hdrs).is_ok());
+    }
 }

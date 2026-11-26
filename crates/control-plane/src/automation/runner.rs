@@ -402,6 +402,13 @@ async fn disable_broken_cron_playbook(
         error = %err_msg,
         "disabling malformed cron playbook"
     );
+    sqlx::query(
+        "UPDATE automation_playbooks SET enabled = false WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(playbook_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .execute(&mut **tx)
+    .await?;
     record_audit_event(
         tx,
         audit_chain_key,
@@ -422,13 +429,6 @@ async fn disable_broken_cron_playbook(
             ip_addr: None,
         },
     )
-    .await?;
-    sqlx::query(
-        "UPDATE automation_playbooks SET enabled = false WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(playbook_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .execute(&mut **tx)
     .await?;
     Ok(())
 }

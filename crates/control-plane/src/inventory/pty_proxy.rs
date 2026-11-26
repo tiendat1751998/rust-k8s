@@ -35,7 +35,7 @@ use crate::terminal_relay::{
 };
 use crate::terminal_relay::{
     RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
-    relay_ws_to_agent_stream,
+    relay_ws_to_agent_stream, verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -232,9 +232,9 @@ async fn host_pty_ws_with_timeout(
     } = target;
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, auth_user, role, step_up_verified) = {
+    let (workspace_id, auth_user, role, step_up_verified, ticket_target) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-        let (auth_user, role, step_up_verified) = authenticate_ws_ticket_and_role(
+        let (auth_user, role, step_up_verified, ticket_target) = authenticate_ws_ticket_and_role(
             &state,
             Some(ticket),
             WsScope::Pty,
@@ -242,16 +242,30 @@ async fn host_pty_ws_with_timeout(
             ext_ws,
         )
         .await?;
-        (workspace_id, auth_user, role, step_up_verified)
+        (
+            workspace_id,
+            auth_user,
+            role,
+            step_up_verified,
+            ticket_target,
+        )
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, auth_user, role, step_up_verified) = {
+    let (workspace_id, auth_user, role, step_up_verified, ticket_target) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let (auth_user, role, step_up_verified) =
+        let (auth_user, role, step_up_verified, ticket_target) =
             authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Pty, workspace_id)
                 .await?;
-        (workspace_id, auth_user, role, step_up_verified)
+        (
+            workspace_id,
+            auth_user,
+            role,
+            step_up_verified,
+            ticket_target,
+        )
     };
+    let expected_target = node_id.to_string();
+    verify_ws_ticket_target(ticket_target.as_deref(), &[&expected_target])?;
 
     // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true.
     let host_shell_enabled = lookup_node_host_shell(&state, workspace_id, node_id).await?;

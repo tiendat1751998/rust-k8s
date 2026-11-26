@@ -232,12 +232,13 @@ pub async fn delete_host(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
+    let node_target = node_id.to_string();
+    StepUpVerified::peek_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         auth.user_id,
         ws.workspace_id,
-        Some(("host.delete", &node_id.to_string())),
+        Some(("host.delete", &node_target)),
     )
     .await?;
 
@@ -254,6 +255,15 @@ pub async fn delete_host(
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     };
+
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some(("host.delete", &node_target)),
+    )
+    .await?;
 
     record_audit_event(
         &mut tx,

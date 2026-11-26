@@ -11,7 +11,7 @@ use sqlx::{Postgres, QueryBuilder};
 use crate::AppState;
 use crate::alerts::rule_validation::map_json_rejection;
 use crate::approvals::{
-    ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256, consume_four_eyes_in_tx,
+    ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
@@ -384,7 +384,7 @@ pub async fn trigger_playbook(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let sql = format!(
-        "SELECT {PLAYBOOK_COLUMNS} FROM automation_playbooks WHERE id = $1 AND workspace_id = $2"
+        "SELECT {PLAYBOOK_COLUMNS} FROM automation_playbooks WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
     );
     let Some(row) = sqlx::query(&sql)
         .bind(playbook_id.as_uuid())
@@ -406,9 +406,24 @@ pub async fn trigger_playbook(
             "automation playbook must be enabled and pre_approved before triggering",
         ));
     }
+    let updated = sqlx::query(
+        "UPDATE automation_playbooks SET last_triggered_at = now() \
+         WHERE id = $1 AND workspace_id = $2 AND enabled = true AND pre_approved = true",
+    )
+    .bind(playbook_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "automation playbook must be enabled and pre_approved before triggering",
+        ));
+    }
     let payload_sha256 =
         canonical_payload_sha256(&serde_json::json!({ "playbook_id": playbook_id }));
-    consume_four_eyes_in_tx(
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
         &mut tx,
         &state,
         ws.workspace_id,
@@ -422,13 +437,11 @@ pub async fn trigger_playbook(
         false,
     )
     .await?;
-    sqlx::query(
-        "UPDATE automation_playbooks SET last_triggered_at = now() WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(playbook_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     tx.commit().await?;
 
     let state_bg = state.clone();

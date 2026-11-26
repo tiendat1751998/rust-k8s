@@ -26,7 +26,9 @@ use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::terminal_relay::{
     OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
 };
-use crate::terminal_relay::{WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket};
+use crate::terminal_relay::{
+    WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, verify_ws_ticket_target,
+};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 use crate::workloads::docker::DEFAULT_EXEC_IDLE_TIMEOUT;
@@ -125,7 +127,7 @@ async fn exec_k8s_ws_with_timeout(
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (auth_user, role, step_up)) = {
+    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
         let res = authenticate_ws_ticket_and_role(
             &state,
@@ -138,7 +140,7 @@ async fn exec_k8s_ws_with_timeout(
         (workspace_id, res)
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (auth_user, role, step_up)) = {
+    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
         let res =
             authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
@@ -159,18 +161,24 @@ async fn exec_k8s_ws_with_timeout(
         ));
     }
 
-    let ws = ws_res
-        .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
-        .max_message_size(128 * 1024)
-        .max_frame_size(64 * 1024)
-        .protocols([WS_SUBPROTOCOL_V1]);
-
     let target = parse_k8s_target(
         &raw_id,
         query.namespace.as_deref(),
         Some("pod"),
         K8sResourceKind::Pod,
     )?;
+    let full_target_id = format!("pod:{}:{}", target.namespace, target.name);
+    let short_target_id = format!("{}:{}", target.namespace, target.name);
+    verify_ws_ticket_target(
+        ticket_target.as_deref(),
+        &[&full_target_id, &short_target_id],
+    )?;
+
+    let ws = ws_res
+        .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
+        .max_message_size(128 * 1024)
+        .max_frame_size(64 * 1024)
+        .protocols([WS_SUBPROTOCOL_V1]);
     let container = query
         .container
         .as_deref()
@@ -188,7 +196,8 @@ async fn exec_k8s_ws_with_timeout(
 
     let scope = load_member_rbac_scope(&state, workspace_id, &auth_user).await?;
     scope.check_namespace(&target.namespace)?;
-    check_k8s_cluster_scope(&state, workspace_id, &scope, query.cluster_id).await?;
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(&state, workspace_id, &scope, query.cluster_id).await?;
     check_kube_system_four_eyes(
         &state,
         workspace_id,
@@ -196,6 +205,7 @@ async fn exec_k8s_ws_with_timeout(
         meta.request_id,
         meta.ip_addr,
         &headers,
+        resolved_cluster_id,
         "pod",
         &target.namespace,
         &target.name,

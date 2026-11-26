@@ -310,11 +310,15 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
     );
 
+    let b_d1 = control_plane::auth::step_up_handlers::step_up_binding_sha256(
+        "host.drain",
+        &k8s_node.to_string(),
+    );
     state
         .ephemeral_tokens
         .insert(
             "su-drain-1",
-            EphemeralTokenPayload::step_up(uid, ws, Uuid::new_v4()),
+            EphemeralTokenPayload::step_up_with_binding(uid, ws, Uuid::new_v4(), Some(b_d1)),
             Duration::from_secs(30),
         )
         .unwrap();
@@ -338,11 +342,15 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         &["default/web-pod-1"]
     );
 
+    let b_d2 = control_plane::auth::step_up_handlers::step_up_binding_sha256(
+        "host.drain",
+        &bare_node.to_string(),
+    );
     state
         .ephemeral_tokens
         .insert(
             "su-drain-2",
-            EphemeralTokenPayload::step_up(uid, ws, Uuid::new_v4()),
+            EphemeralTokenPayload::step_up_with_binding(uid, ws, Uuid::new_v4(), Some(b_d2)),
             Duration::from_secs(30),
         )
         .unwrap();
@@ -402,10 +410,19 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     .await
     .unwrap();
 
-    // WS Pod Exec: ws-ticket (step_up=true + Sec-WebSocket-Protocol) single-use + stdin/stdout relay + close
-    let ticket = issue_ws_ticket(&state, uid, false, ws, None, WsScope::Exec, true)
-        .await
-        .unwrap();
+    // WS Pod Exec: ws-ticket (step_up=true + target_id + Sec-WebSocket-Protocol) single-use + stdin/stdout relay + close
+    let ticket = issue_ws_ticket(
+        &state,
+        uid,
+        false,
+        ws,
+        None,
+        WsScope::Exec,
+        true,
+        Some("pod:default:web-pod-1"),
+    )
+    .await
+    .unwrap();
     let mut exec_req =
         format!("ws://{srv_addr}/api/v1/workloads/k8s/default:web-pod-1/exec?workspace_id={ws}")
             .into_client_request()

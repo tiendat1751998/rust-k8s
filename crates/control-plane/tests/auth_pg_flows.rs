@@ -377,10 +377,11 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/step-up", &jwt, &ws_a_s, Some(json!({ "totp_code": code_cur }))).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        let (st, su_body) = authed_json(&app, Method::POST, "/api/v1/auth/step-up", &jwt, &ws_a_s, Some(json!({ "totp_code": totp.generate(((now_step + 1) * 30) as u64) }))).await;
+        let target_node = Uuid::new_v4().to_string();
+        let (st, su_body) = authed_json(&app, Method::POST, "/api/v1/auth/step-up", &jwt, &ws_a_s, Some(json!({ "totp_code": totp.generate(((now_step + 1) * 30) as u64), "action": "host.pty", "target_id": target_node }))).await;
         assert_eq!(st, StatusCode::OK);
         let su_tok = su_body["data"]["step_up_token"].as_str().unwrap().to_owned();
-        let (st, _, ws_body) = req_json(&app, Method::POST, "/api/v1/auth/ws-ticket", vec![("authorization", &format!("Bearer {jwt}")), ("x-workspace-id", &ws_a_s), ("x-step-up-token", &su_tok)], Some(json!({ "scope": "pty" }))).await;
+        let (st, _, ws_body) = req_json(&app, Method::POST, "/api/v1/auth/ws-ticket", vec![("authorization", &format!("Bearer {jwt}")), ("x-workspace-id", &ws_a_s), ("x-step-up-token", &su_tok)], Some(json!({ "scope": "pty", "target_id": target_node }))).await;
         assert_eq!(st, StatusCode::OK);
         assert!(ws_body["data"]["ticket"].as_str().is_some());
 

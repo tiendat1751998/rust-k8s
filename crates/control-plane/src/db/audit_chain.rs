@@ -5,7 +5,7 @@ use core::ops::Deref;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{UserId, WorkspaceId};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::Sha256;
@@ -153,8 +153,8 @@ pub async fn verify_workspace_audit_chain(
         "SELECT chain_seq, prev_hash, entry_hash, actor_user_id, request_id, step_up, \
                 action, target_type, target_id, metadata, host(ip_addr) AS ip_str, occurred_at \
          FROM audit_events \
-         WHERE workspace_id = $1 \
-         ORDER BY chain_seq ASC NULLS FIRST, occurred_at ASC",
+         WHERE workspace_id = $1 AND chain_seq IS NOT NULL \
+         ORDER BY chain_seq ASC",
     )
     .bind(workspace_id.as_uuid())
     .fetch_all(&mut **tx)
@@ -170,12 +170,65 @@ pub async fn verify_workspace_audit_chain(
             reason: None,
         });
     }
+    let Some(first_row) = rows.first() else {
+        return Ok(broken_report(
+            workspace_id,
+            0,
+            state_last_seq,
+            state_last_seq,
+            "audit_chain_state diverges from tail audit event",
+        ));
+    };
 
-    let mut expected_prev = AUDIT_CHAIN_GENESIS_HASH.to_vec();
+    let first_seq = first_row
+        .try_get::<Option<i64>, _>("chain_seq")?
+        .unwrap_or(0);
+    if first_seq < 1 {
+        return Ok(broken_report(
+            workspace_id,
+            0,
+            state_last_seq,
+            first_seq,
+            "invalid starting audit chain_seq",
+        ));
+    }
+    let Some(first_prev) = first_row.try_get::<Option<Vec<u8>>, _>("prev_hash")? else {
+        return Ok(broken_report(
+            workspace_id,
+            0,
+            state_last_seq,
+            first_seq,
+            "missing prev_hash on audit event",
+        ));
+    };
+    let mut expected_prev = if first_seq == 1 {
+        if !bool::from(first_prev.as_slice().ct_eq(AUDIT_CHAIN_GENESIS_HASH)) {
+            return Ok(broken_report(
+                workspace_id,
+                0,
+                state_last_seq,
+                1,
+                "prev_hash mismatch against genesis hash",
+            ));
+        }
+        AUDIT_CHAIN_GENESIS_HASH.to_vec()
+    } else {
+        // Older monthly partitions may have been pruned; anchor on the retained partition head.
+        if first_prev.len() != 32 {
+            return Ok(broken_report(
+                workspace_id,
+                0,
+                state_last_seq,
+                first_seq,
+                "invalid prev_hash length on retained partition head",
+            ));
+        }
+        first_prev
+    };
+
+    let mut last_verified_seq = 0_i64;
     let mut checked = 0_i64;
-    for (idx, row) in rows.iter().enumerate() {
-        let expected_seq = i64::try_from(idx + 1)
-            .map_err(|_| AppError::new(ErrorCode::InternalError, "audit chain index overflow"))?;
+    for (expected_seq, row) in (first_seq..).zip(rows.iter()) {
         let chain_seq: Option<i64> = row.try_get("chain_seq")?;
         let prev_hash: Option<Vec<u8>> = row.try_get("prev_hash")?;
         let entry_hash: Option<Vec<u8>> = row.try_get("entry_hash")?;
@@ -254,17 +307,18 @@ pub async fn verify_workspace_audit_chain(
             ));
         }
         expected_prev = expected_hash.to_vec();
-        checked = expected_seq;
+        last_verified_seq = expected_seq;
+        checked += 1;
     }
 
-    if checked != state_last_seq
+    if last_verified_seq != state_last_seq
         || !bool::from(expected_prev.as_slice().ct_eq(state_last_hash.as_slice()))
     {
         return Ok(broken_report(
             workspace_id,
             checked,
             state_last_seq,
-            state_last_seq.max(checked),
+            state_last_seq.max(last_verified_seq),
             "audit_chain_state diverges from tail audit event",
         ));
     }

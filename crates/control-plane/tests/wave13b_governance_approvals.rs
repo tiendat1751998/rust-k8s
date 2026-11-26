@@ -181,13 +181,14 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
             assert_eq!(api_json(&app, Method::POST, &format!("/api/v1/hosts/{node_id}/drain"), &jwt_free, &ws_s, &[("x-step-up-token", &su_drain_rep), ("x-approval-request-id", &valid_drain_app)], None).await.0, StatusCode::CONFLICT);
 
             // Host PTY 4-Eyes check (missing -> 403; approved -> 502 agent offline after consuming)
-            let t_pty1 = issue_ws_ticket(&state, admin1, false, ws, None, WsScope::Pty, true).await.unwrap();
+            let pty_target = node_id.to_string();
+            let t_pty1 = issue_ws_ticket(&state, admin1, false, ws, None, WsScope::Pty, true, Some(&pty_target)).await.unwrap();
             let pty_srv = spawn_router_server(app.clone(), state.shutdown.child_token()).await;
             let mut req_no_app = format!("ws://{pty_srv}/api/v1/hosts/{node_id}/pty?workspace_id={ws}").into_client_request().unwrap();
             req_no_app.headers_mut().insert("sec-websocket-protocol", format!("k8sagents-v1, k8sagents-ticket.{t_pty1}").parse().unwrap());
             assert!(matches!(connect_async(req_no_app).await.unwrap_err(), WsError::Http(r) if r.status() == StatusCode::FORBIDDEN));
 
-            let t_pty2 = issue_ws_ticket(&state, admin1, false, ws, None, WsScope::Pty, true).await.unwrap();
+            let t_pty2 = issue_ws_ticket(&state, admin1, false, ws, None, WsScope::Pty, true, Some(&pty_target)).await.unwrap();
             let mut req_with_app = format!("ws://{pty_srv}/api/v1/hosts/{node_id}/pty?workspace_id={ws}").into_client_request().unwrap();
             req_with_app.headers_mut().insert("sec-websocket-protocol", format!("k8sagents-v1, k8sagents-ticket.{t_pty2}").parse().unwrap());
             req_with_app.headers_mut().insert("x-approval-request-id", req_pty_id.parse().unwrap());
@@ -230,17 +231,18 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
             assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/default:web/scale", &jwt_scoped, &ws_s, &[], Some(json!({ "replicas": 2, "cluster_id": cid_a }))).await.0, StatusCode::FORBIDDEN);
             assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/app-ns:web/scale", &jwt_scoped, &ws_s, &[], Some(json!({ "replicas": 2, "cluster_id": cid_b }))).await.0, StatusCode::FORBIDDEN);
             assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/app-ns:web/scale", &jwt_scoped, &ws_s, &[], Some(json!({ "replicas": 2, "cluster_id": cid_a }))).await.0, StatusCode::OK);
-            assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/kube-system:coredns/scale", &jwt_free, &ws_s, &[], Some(json!({ "replicas": 2 }))).await.0, StatusCode::FORBIDDEN);
-            let ks_app = create_and_approve(&app, &jwt1, &jwt2, &ws_s, ACTION_K8S_KUBE_SYSTEM_MUTATE, "deployment:kube-system:coredns", json!({ "action": "scale", "replicas": 2 })).await;
-            assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/kube-system:coredns/scale", &jwt_free, &ws_s, &[("x-approval-request-id", &ks_app)], Some(json!({ "replicas": 2 }))).await.0, StatusCode::OK);
+            assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/kube-system:coredns/scale", &jwt_free, &ws_s, &[], Some(json!({ "replicas": 2, "cluster_id": cid_a }))).await.0, StatusCode::FORBIDDEN);
+            let ks_target = format!("{cid_a}:deployment:kube-system:coredns");
+            let ks_app = create_and_approve(&app, &jwt1, &jwt2, &ws_s, ACTION_K8S_KUBE_SYSTEM_MUTATE, &ks_target, json!({ "action": "scale", "replicas": 2, "cluster_id": cid_a })).await;
+            assert_eq!(api_json(&app, Method::POST, "/api/v1/workloads/k8s/kube-system:coredns/scale", &jwt_free, &ws_s, &[("x-approval-request-id", &ks_app)], Some(json!({ "replicas": 2, "cluster_id": cid_a }))).await.0, StatusCode::OK);
 
             // Exec WS Step-Up enforcement + exec.opened / exec.closed audit rows
-            let t_ex_nosu = issue_ws_ticket(&state, op_scoped, false, ws, None, WsScope::Exec, false).await.unwrap();
+            let t_ex_nosu = issue_ws_ticket(&state, op_scoped, false, ws, None, WsScope::Exec, false, Some("pod:app-ns:web-0")).await.unwrap();
             let mut r_ex_nosu = format!("ws://{pty_srv}/api/v1/workloads/k8s/app-ns:web-0/exec?workspace_id={ws}&cluster_id={cid_a}").into_client_request().unwrap();
             r_ex_nosu.headers_mut().insert("sec-websocket-protocol", format!("k8sagents-v1, k8sagents-ticket.{t_ex_nosu}").parse().unwrap());
             assert!(matches!(connect_async(r_ex_nosu).await.unwrap_err(), WsError::Http(r) if r.status() == StatusCode::FORBIDDEN));
 
-            let t_ex_ok = issue_ws_ticket(&state, op_scoped, false, ws, None, WsScope::Exec, true).await.unwrap();
+            let t_ex_ok = issue_ws_ticket(&state, op_scoped, false, ws, None, WsScope::Exec, true, Some("pod:app-ns:web-0")).await.unwrap();
             let mut r_ex_ok = format!("ws://{pty_srv}/api/v1/workloads/k8s/app-ns:web-0/exec?workspace_id={ws}&cluster_id={cid_a}").into_client_request().unwrap();
             r_ex_ok.headers_mut().insert("sec-websocket-protocol", format!("k8sagents-v1, k8sagents-ticket.{t_ex_ok}").parse().unwrap());
             let (mut ex_ws, _) = connect_async(r_ex_ok).await.unwrap();

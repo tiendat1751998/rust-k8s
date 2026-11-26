@@ -63,7 +63,93 @@ pub fn step_up_binding_sha256(action: &str, target_id: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn extract_step_up_token(headers: &HeaderMap) -> Result<&str, AppError> {
+    headers
+        .get(&X_STEP_UP_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::StepUpRequired,
+                "fresh 30s TOTP verification required for this operation",
+            )
+        })
+}
+
+fn verify_step_up_payload(
+    payload: &EphemeralTokenPayload,
+    user_id: common::UserId,
+    workspace_id: common::WorkspaceId,
+    expected_binding: Option<(&str, &str)>,
+) -> Result<StepUpVerified, AppError> {
+    if payload.user_id != user_id || payload.workspace_id != workspace_id {
+        return Err(AppError::new(
+            ErrorCode::StepUpRequired,
+            "step-up token does not match current user or workspace",
+        ));
+    }
+
+    let bound_hex = payload
+        .metadata
+        .get("binding_sha256")
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_str());
+
+    match (expected_binding, bound_hex) {
+        (Some((action, target_id)), Some(actual_hex)) => {
+            let expected_hex = step_up_binding_sha256(action, target_id);
+            if !bool::from(actual_hex.as_bytes().ct_eq(expected_hex.as_bytes())) {
+                return Err(AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token is bound to a different action or target",
+                ));
+            }
+        }
+        (Some(_), None) => {
+            // Fail closed: action-bound endpoints refuse unbound step-up proofs.
+            return Err(AppError::new(
+                ErrorCode::StepUpRequired,
+                "action-bound step-up verification required for this operation",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(AppError::new(
+                ErrorCode::StepUpRequired,
+                "action-bound step-up token cannot be used on an unbound operation",
+            ));
+        }
+        (None, None) => {}
+    }
+
+    Ok(StepUpVerified {
+        user_id,
+        workspace_id,
+    })
+}
+
 impl StepUpVerified {
+    /// Non-destructively validates `X-Step-Up-Token` before DB precondition/uniqueness checks.
+    pub async fn peek_for_action_from_headers(
+        store: &EphemeralTokenStore,
+        headers: &HeaderMap,
+        user_id: common::UserId,
+        workspace_id: common::WorkspaceId,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        let raw_token = extract_step_up_token(headers)?;
+        let payload = store
+            .peek_async(raw_token, EphemeralTokenKind::StepUp)
+            .await
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StepUpRequired,
+                    "step-up token missing, expired, or already used",
+                )
+            })?;
+        verify_step_up_payload(&payload, user_id, workspace_id, expected_binding)
+    }
+
     /// Atomically consumes `X-Step-Up-Token` and enforces exact SHA-256 `(action, target_id)` match when bound.
     pub async fn consume_for_action_from_headers(
         store: &EphemeralTokenStore,
@@ -72,18 +158,7 @@ impl StepUpVerified {
         workspace_id: common::WorkspaceId,
         expected_binding: Option<(&str, &str)>,
     ) -> Result<Self, AppError> {
-        let raw_token = headers
-            .get(&X_STEP_UP_TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::StepUpRequired,
-                    "fresh 30s TOTP verification required for this operation",
-                )
-            })?;
-
+        let raw_token = extract_step_up_token(headers)?;
         let payload = store
             .consume_async(raw_token, EphemeralTokenKind::StepUp)
             .await
@@ -93,38 +168,7 @@ impl StepUpVerified {
                     "step-up token missing, expired, or already used",
                 )
             })?;
-
-        if payload.user_id != user_id || payload.workspace_id != workspace_id {
-            return Err(AppError::new(
-                ErrorCode::StepUpRequired,
-                "step-up token does not match current user or workspace",
-            ));
-        }
-
-        if let Some(bound_hex) = payload
-            .metadata
-            .get("binding_sha256")
-            .and_then(|v| v.as_str())
-        {
-            let Some((action, target_id)) = expected_binding else {
-                return Err(AppError::new(
-                    ErrorCode::StepUpRequired,
-                    "action-bound step-up token cannot be used on an unbound operation",
-                ));
-            };
-            let expected_hex = step_up_binding_sha256(action, target_id);
-            if !bool::from(bound_hex.as_bytes().ct_eq(expected_hex.as_bytes())) {
-                return Err(AppError::new(
-                    ErrorCode::StepUpRequired,
-                    "step-up token is bound to a different action or target",
-                ));
-            }
-        }
-
-        Ok(Self {
-            user_id,
-            workspace_id,
-        })
+        verify_step_up_payload(&payload, user_id, workspace_id, expected_binding)
     }
 }
 
@@ -308,46 +352,64 @@ pub async fn ws_ticket(
     headers: HeaderMap,
     Json(payload): Json<WsTicketRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let step_up_verified = match payload.scope {
+    let (step_up_verified, target_id) = match payload.scope {
         WsScope::Logs => {
             ws.require(WorkspaceRole::Viewer)?;
-            false
+            let target_id = payload
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            (false, target_id)
         }
         WsScope::Exec => {
             ws.require(WorkspaceRole::Operator)?;
-            let binding = payload
+            let tid = payload
                 .target_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|tid| ("workload.exec", tid));
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "target_id is required for exec WebSocket tickets",
+                    )
+                })?
+                .to_owned();
             let _verified = StepUpVerified::consume_for_action_from_headers(
                 &state.ephemeral_tokens,
                 &headers,
                 auth.user_id,
                 ws.workspace_id,
-                binding,
+                Some(("workload.exec", &tid)),
             )
             .await?;
-            true
+            (true, Some(tid))
         }
         WsScope::Pty => {
             ws.require(WorkspaceRole::Admin)?;
-            let binding = payload
+            let tid = payload
                 .target_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|tid| ("host.pty", tid));
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "target_id is required for pty WebSocket tickets",
+                    )
+                })?
+                .to_owned();
             let _verified = StepUpVerified::consume_for_action_from_headers(
                 &state.ephemeral_tokens,
                 &headers,
                 auth.user_id,
                 ws.workspace_id,
-                binding,
+                Some(("host.pty", &tid)),
             )
             .await?;
-            true
+            (true, Some(tid))
         }
     };
 
@@ -359,6 +421,7 @@ pub async fn ws_ticket(
         auth.session_id,
         payload.scope,
         step_up_verified,
+        target_id.as_deref(),
     )
     .await?;
 

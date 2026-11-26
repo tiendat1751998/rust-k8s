@@ -1,16 +1,23 @@
 //! Background S3 Object Lock NDJSON SIEM exporter gated on `AUDIT_SIEM_S3_URI`.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{
-    ErrorCode, SigV4Credentials, SigV4Request, SigV4Scope, WorkspaceId, build_s3_object_url,
-    parse_s3_uri_parts, sha256_hex, sign_sigv4_headers,
+    ErrorCode, InStreamRedactor, SigV4Credentials, SigV4Request, SigV4Scope, ValidatedUrl,
+    WorkspaceId, build_s3_object_url, parse_s3_uri_parts, sha256_hex, sign_sigv4_headers,
 };
-use reqwest::{Client, Url};
+#[cfg(not(any(test, feature = "test-support")))]
+use common::{is_ssrf_blocked_ip, validate_https_url_and_port};
+#[cfg(any(test, feature = "test-support"))]
+use common::{
+    is_ssrf_blocked_ip_allowing_loopback_for_test, validate_url_allowing_http_loopback_for_test,
+};
+use reqwest::{Client, ClientBuilder, Url};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -111,14 +118,12 @@ impl AuditSiemExporter {
                 )
             })?
             .to_owned();
+        if let Some(ref ep) = state.config.audit_siem_endpoint_url {
+            validate_siem_url(ep)?;
+        }
         let creds_provider = AwsCredentialProvider::new(state.config.aws.clone())
             .map_err(|e| AppError::new(ErrorCode::InternalError, e.to_string()))?;
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(SIEM_PUT_TIMEOUT)
-            .timeout(SIEM_PUT_TIMEOUT)
+        let http = siem_client_builder()
             .build()
             .map_err(|e| AppError::new(ErrorCode::InternalError, format!("SIEM HTTP init: {e}")))?;
 
@@ -151,8 +156,18 @@ impl AuditSiemExporter {
         let mut exported_total = 0_usize;
         for raw_ws in ws_ids {
             let ws_id = WorkspaceId::from_uuid(raw_ws);
-            let after_seq = *watermarks.get(&ws_id).unwrap_or(&0);
             let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+            let db_watermark: i64 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT siem_last_seq FROM audit_chain_state WHERE workspace_id = $1), 0)",
+            )
+            .bind(ws_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            let after_seq = watermarks
+                .get(&ws_id)
+                .copied()
+                .unwrap_or(0)
+                .max(db_watermark);
             let rows = sqlx::query(
                 "SELECT id, chain_seq, prev_hash, entry_hash, actor_user_id, request_id, step_up, \
                         action, target_type, target_id, metadata, host(ip_addr) AS ip_str, occurred_at \
@@ -169,6 +184,7 @@ impl AuditSiemExporter {
             tx.commit().await?;
 
             if rows.is_empty() {
+                watermarks.insert(ws_id, after_seq);
                 continue;
             }
 
@@ -179,22 +195,25 @@ impl AuditSiemExporter {
                 let chain_seq: i64 = row.try_get("chain_seq")?;
                 first_seq = first_seq.min(chain_seq);
                 last_seq = last_seq.max(chain_seq);
-                let prev_hash: Vec<u8> = row.try_get("prev_hash")?;
-                let entry_hash: Vec<u8> = row.try_get("entry_hash")?;
+                let prev_hash: Option<Vec<u8>> = row.try_get("prev_hash")?;
+                let entry_hash: Option<Vec<u8>> = row.try_get("entry_hash")?;
                 let meta: sqlx::types::Json<serde_json::Value> = row.try_get("metadata")?;
+                let action_raw: String = row.try_get("action")?;
+                let target_type_raw: String = row.try_get("target_type")?;
+                let target_id_raw: String = row.try_get("target_id")?;
                 let line = SiemAuditLine {
                     id: row.try_get("id")?,
                     workspace_id: ws_id,
                     chain_seq,
-                    prev_hash_hex: hex::encode(prev_hash),
-                    entry_hash_hex: hex::encode(entry_hash),
+                    prev_hash_hex: prev_hash.map(hex::encode).unwrap_or_default(),
+                    entry_hash_hex: entry_hash.map(hex::encode).unwrap_or_default(),
                     actor_user_id: row.try_get("actor_user_id")?,
                     request_id: row.try_get("request_id")?,
                     step_up: row.try_get("step_up")?,
-                    action: row.try_get("action")?,
-                    target_type: row.try_get("target_type")?,
-                    target_id: row.try_get("target_id")?,
-                    metadata: meta.0,
+                    action: InStreamRedactor::redact_str(&action_raw),
+                    target_type: InStreamRedactor::redact_str(&target_type_raw),
+                    target_id: InStreamRedactor::redact_str(&target_id_raw),
+                    metadata: redact_json_value(meta.0),
                     ip_addr: row.try_get("ip_str")?,
                     occurred_at: row.try_get("occurred_at")?,
                 };
@@ -221,10 +240,61 @@ impl AuditSiemExporter {
                 .map_err(|e| AppError::new(ErrorCode::InternalError, e.to_string()))?;
             self.put_worm_ndjson(&creds, &key, ndjson.as_bytes())
                 .await?;
+
+            let mut wtx = begin_workspace_tx(&state.pool, ws_id).await?;
+            sqlx::query(
+                "UPDATE audit_chain_state \
+                 SET siem_last_seq = GREATEST(siem_last_seq, $2) \
+                 WHERE workspace_id = $1",
+            )
+            .bind(ws_id.as_uuid())
+            .bind(last_seq)
+            .execute(&mut *wtx)
+            .await?;
+            wtx.commit().await?;
+
             watermarks.insert(ws_id, last_seq);
             exported_total += rows.len();
         }
         Ok(exported_total)
+    }
+
+    async fn resolve_pinned_client(&self, validated: &ValidatedUrl) -> Result<Client, AppError> {
+        if validated.ip.is_some() {
+            return Ok(self.http.clone());
+        }
+        let raw_addrs = tokio::net::lookup_host((validated.host.as_str(), validated.port))
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    format!("SIEM S3 DNS lookup failed: {err}"),
+                )
+            })?;
+        let mut pinned: Vec<SocketAddr> = Vec::new();
+        for addr in raw_addrs {
+            #[cfg(any(test, feature = "test-support"))]
+            let blocked = is_ssrf_blocked_ip_allowing_loopback_for_test(addr.ip(), &[]);
+            #[cfg(not(any(test, feature = "test-support")))]
+            let blocked = is_ssrf_blocked_ip(addr.ip(), &[]);
+            if blocked {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "SIEM S3 DNS resolution hit an SSRF-blocked IP address",
+                ));
+            }
+            pinned.push(addr);
+        }
+        if pinned.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::AgentUnreachable,
+                "SIEM S3 DNS lookup returned zero addresses",
+            ));
+        }
+        siem_client_builder()
+            .resolve_to_addrs(&validated.host, &pinned)
+            .build()
+            .map_err(|e| AppError::new(ErrorCode::InternalError, format!("SIEM HTTP init: {e}")))
     }
 
     async fn put_worm_ndjson(
@@ -240,8 +310,9 @@ impl AuditSiemExporter {
             key,
         )
         .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
-        let url = Url::parse(&url_str)
-            .map_err(|e| AppError::new(ErrorCode::InvalidInput, format!("invalid S3 URL: {e}")))?;
+        let validated = validate_siem_url(&url_str)?;
+        let http = self.resolve_pinned_client(&validated).await?;
+        let url: Url = validated.url;
         let host = match url.port() {
             Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
             None => url.host_str().unwrap_or_default().to_owned(),
@@ -279,8 +350,7 @@ impl AuditSiemExporter {
         )
         .map_err(|e| AppError::new(ErrorCode::InternalError, format!("SIEM SigV4 sign: {e}")))?;
 
-        let mut req = self
-            .http
+        let mut req = http
             .put(url)
             .header("authorization", signed.authorization)
             .header("x-amz-date", signed.amz_date)
@@ -303,5 +373,37 @@ impl AuditSiemExporter {
             ));
         }
         Ok(())
+    }
+}
+
+fn siem_client_builder() -> ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(SIEM_PUT_TIMEOUT)
+        .timeout(SIEM_PUT_TIMEOUT)
+}
+
+fn validate_siem_url(raw: &str) -> Result<ValidatedUrl, AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    let res = validate_url_allowing_http_loopback_for_test(raw, None, &[]);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let res = validate_https_url_and_port(raw, None);
+    res.map_err(|err| AppError::new(ErrorCode::InvalidInput, err.to_string()))
+}
+
+fn redact_json_value(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => serde_json::Value::String(InStreamRedactor::redact_str(&s)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(redact_json_value).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v)))
+                .collect(),
+        ),
+        other => other,
     }
 }

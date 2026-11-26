@@ -1,5 +1,6 @@
 //! Workspace member namespace/cluster RBAC scoping, `kube-system` 4-Eyes, and Exec audit helpers.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use axum::extract::FromRequestParts;
@@ -183,7 +184,79 @@ pub async fn check_docker_node_scope(
     Ok(())
 }
 
-/// Enforces `kube-system` 4-Eyes approval when workspace 4-Eyes is enabled.
+/// Resolves optional allowed `NodeId` filter for Docker/Swarm reads and checks any explicit `node_id`.
+pub async fn resolve_allowed_docker_read_nodes(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    auth: &AuthUser,
+    explicit_node_id: Option<NodeId>,
+) -> Result<Option<HashSet<NodeId>>, AppError> {
+    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
+    if let Some(nid) = explicit_node_id {
+        check_docker_node_scope(state, workspace_id, auth, nid).await?;
+    }
+    load_allowed_node_ids(state, workspace_id, &scope).await
+}
+
+/// Resolves and authorizes a single Docker/Swarm target node against `allowed_cluster_ids`.
+pub async fn resolve_scoped_single_docker_node(
+    adapter: &crate::workloads::docker::DockerWorkloadsAdapter,
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    auth: &AuthUser,
+    explicit_node_id: Option<NodeId>,
+) -> Result<NodeId, AppError> {
+    if let Some(nid) = explicit_node_id {
+        check_docker_node_scope(state, workspace_id, auth, nid).await?;
+        return adapter.resolve_single_target(workspace_id, Some(nid));
+    }
+    let scope = load_member_rbac_scope(state, workspace_id, auth).await?;
+    let nid = adapter.resolve_single_target(workspace_id, None)?;
+    if scope.allowed_cluster_ids.is_some() {
+        check_docker_node_scope(state, workspace_id, auth, nid).await?;
+    }
+    Ok(nid)
+}
+
+/// Loads `NodeId` allowlist matching `scope.allowed_cluster_ids` (`None` when member is cluster-unrestricted).
+pub async fn load_allowed_node_ids(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    scope: &MemberRbacScope,
+) -> Result<Option<HashSet<NodeId>>, AppError> {
+    let Some(ref allowed) = scope.allowed_cluster_ids else {
+        return Ok(None);
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(mem) = state.tunnel_hub.in_memory_store() {
+        let allowed_nodes = state
+            .tunnel_hub
+            .connected_agents_for_workspace(workspace_id)
+            .into_iter()
+            .filter(|a| {
+                mem.get(a.node_id)
+                    .and_then(|n| n.cluster_id)
+                    .is_some_and(|cid| allowed.contains(&cid.as_uuid()))
+            })
+            .map(|a| a.node_id)
+            .collect();
+        return Ok(Some(allowed_nodes));
+    }
+
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    let node_uuids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE workspace_id = $1 AND cluster_id = ANY($2)")
+            .bind(workspace_id.as_uuid())
+            .bind(allowed.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(Some(
+        node_uuids.into_iter().map(NodeId::from_uuid).collect(),
+    ))
+}
+
+/// Enforces `kube-system` 4-Eyes approval when workspace 4-Eyes is enabled, binding `cluster_id`.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_kube_system_four_eyes(
     state: &AppState,
@@ -192,6 +265,7 @@ pub async fn check_kube_system_four_eyes(
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
+    cluster_id: Option<ClusterId>,
     kind: &str,
     namespace: &str,
     name: &str,
@@ -201,8 +275,18 @@ pub async fn check_kube_system_four_eyes(
     if !namespace.eq_ignore_ascii_case("kube-system") {
         return Ok(());
     }
-    let target_id = format!("{kind}:{namespace}:{name}");
-    let payload_sha256 = canonical_payload_sha256(&payload);
+    let cid = cluster_id.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
+    let target_id = format!("{cid}:{kind}:{namespace}:{name}");
+    let mut payload_obj = match payload {
+        Value::Object(map) => map,
+        other => {
+            let mut m = serde_json::Map::new();
+            m.insert("value".to_owned(), other);
+            m
+        }
+    };
+    payload_obj.insert("cluster_id".to_owned(), serde_json::json!(cid));
+    let payload_sha256 = canonical_payload_sha256(&Value::Object(payload_obj));
     consume_four_eyes_if_enabled(
         state,
         workspace_id,

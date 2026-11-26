@@ -287,9 +287,17 @@ async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nul
             assert_eq!(linked, Some(cluster_id.as_uuid()), "timeout must NOT unlink nodes.cluster_id");
 
             let jwt = create_test_session_jwt(&app_pool, &state, uid, ws, false).await?;
+            let b_cdel = control_plane::auth::step_up_handlers::step_up_binding_sha256(
+                "cluster.delete",
+                &cluster_id.to_string(),
+            );
             state
                 .ephemeral_tokens
-                .insert_async("su-pg-del", EphemeralTokenPayload::step_up(uid, ws, Uuid::nil()), Duration::from_secs(30))
+                .insert_async(
+                    "su-pg-del",
+                    EphemeralTokenPayload::step_up_with_binding(uid, ws, Uuid::nil(), Some(b_cdel)),
+                    Duration::from_secs(30),
+                )
                 .await
                 .unwrap();
             let resp = tower::ServiceExt::oneshot(

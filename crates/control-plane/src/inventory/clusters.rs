@@ -370,12 +370,13 @@ pub async fn delete_cluster(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
     let cluster_id: ClusterId = raw_id.parse()?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
+    let cluster_target = cluster_id.to_string();
+    StepUpVerified::peek_for_action_from_headers(
         &state.ephemeral_tokens,
         &headers,
         auth.user_id,
         ws.workspace_id,
-        Some(("cluster.delete", &cluster_id.to_string())),
+        Some(("cluster.delete", &cluster_target)),
     )
     .await?;
 
@@ -391,6 +392,15 @@ pub async fn delete_cluster(
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "cluster not found"));
     };
+
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some(("cluster.delete", &cluster_target)),
+    )
+    .await?;
 
     record_audit_event(
         &mut tx,

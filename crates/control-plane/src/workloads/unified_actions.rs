@@ -38,7 +38,8 @@ async fn authorize_k8s_mutation(
 ) -> Result<(), AppError> {
     let scope = load_member_rbac_scope(state, ctx.ws.workspace_id, &ctx.auth).await?;
     scope.check_namespace(namespace)?;
-    check_k8s_cluster_scope(state, ctx.ws.workspace_id, &scope, cluster_id).await?;
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(state, ctx.ws.workspace_id, &scope, cluster_id).await?;
     check_kube_system_four_eyes(
         state,
         ctx.ws.workspace_id,
@@ -46,6 +47,7 @@ async fn authorize_k8s_mutation(
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
+        resolved_cluster_id,
         kind,
         namespace,
         name,

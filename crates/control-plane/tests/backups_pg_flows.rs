@@ -348,11 +348,20 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
             assert_eq!(verify_res.run.status, BackupRunStatus::Succeeded);
 
             // 5. Admin + Step-Up /restore records step_up=true audit_event & never logs priv key
+            let restore_bind = control_plane::auth::step_up_handlers::step_up_binding_sha256(
+                control_plane::approvals::ACTION_BACKUP_RESTORE,
+                &run_new.to_string(),
+            );
             state
                 .ephemeral_tokens
                 .insert_async(
                     "sup-pg-restore",
-                    EphemeralTokenPayload::step_up(admin_id, ws, sid),
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin_id,
+                        ws,
+                        sid,
+                        Some(restore_bind),
+                    ),
                     Duration::from_secs(30),
                 )
                 .await

@@ -410,8 +410,9 @@ pub async fn mk_ticket(
     ws: WorkspaceId,
     scope: WsScope,
     step_up: bool,
+    target_id: Option<&str>,
 ) -> String {
-    issue_ws_ticket(s, uid, false, ws, None, scope, step_up)
+    issue_ws_ticket(s, uid, false, ws, None, scope, step_up, target_id)
         .await
         .unwrap()
 }
@@ -433,7 +434,7 @@ pub async fn verify_docker_exec_idle_and_rbac_gates(ws: WorkspaceId, admin_id: U
         format!("/api/v1/workloads/docker/containers/c1/exec?workspace_id={ws}&node_id={node_e}");
     let exec_opt = || Some(exec_stream_router_with_timeout(Duration::from_millis(250)));
 
-    let vt = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true).await;
+    let vt = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true, Some("c1")).await;
     let (v_st, _) = get_json_with_ticket(
         layered_app(
             state2.clone(),
@@ -448,7 +449,7 @@ pub async fn verify_docker_exec_idle_and_rbac_gates(ws: WorkspaceId, admin_id: U
     .await;
     assert_eq!(v_st, StatusCode::FORBIDDEN);
 
-    let no_su = mk_ticket(&state2, admin_id, ws, WsScope::Exec, false).await;
+    let no_su = mk_ticket(&state2, admin_id, ws, WsScope::Exec, false, Some("c1")).await;
     let (su_st, su_j) = get_json_with_ticket(
         layered_app(
             state2.clone(),
@@ -474,7 +475,7 @@ pub async fn verify_docker_exec_idle_and_rbac_gates(ws: WorkspaceId, admin_id: U
         exec_opt(),
     );
     let exec_srv = spawn_server(op_exec, state2.shutdown.child_token()).await;
-    let et = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true).await;
+    let et = mk_ticket(&state2, admin_id, ws, WsScope::Exec, true, Some("c1")).await;
     let mut exec_ws = connect_ws_with_ticket(format!("ws://{exec_srv}{exec_url}"), &et).await;
     await_ws_close(&mut exec_ws).await;
     tokio::time::timeout(Duration::from_secs(2), async {

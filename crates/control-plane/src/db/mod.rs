@@ -24,7 +24,7 @@ pub use partitions::{
 
 use crate::config::DatabasePoolConfig;
 
-/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0007_*.sql`.
+/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0008_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Immutable audit row payload inserted via [`record_audit_event`] inside an active RLS transaction.
@@ -127,6 +127,26 @@ pub async fn begin_workspace_tx(
     workspace_id: WorkspaceId,
 ) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+        .bind(workspace_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Begins a `REPEATABLE READ` PostgreSQL transaction scoped locally (`is_local = true`) to `workspace_id`.
+///
+/// `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` runs BEFORE `set_config` because PostgreSQL
+/// forbids changing isolation level after any query executes in a transaction.
+#[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id))]
+pub async fn begin_workspace_repeatable_read_tx(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
         .bind(workspace_id.to_string())
         .execute(&mut *tx)
@@ -243,6 +263,7 @@ mod tests {
                 (5, "audit and rls"),
                 (6, "aws ha and zero trust"),
                 (7, "change requests approval check"),
+                (8, "siem watermark and worm guard"),
             ]
         );
     }

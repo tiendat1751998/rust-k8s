@@ -6,6 +6,7 @@ pub mod audit_verify;
 pub mod channel_test;
 pub mod dispatch;
 pub mod invitations;
+pub mod invitations_dto;
 pub mod member_dto;
 pub mod members;
 pub mod playbook_validation;
@@ -13,6 +14,7 @@ pub mod playbooks;
 pub mod runner;
 mod runner_filters;
 pub mod settings;
+pub mod settings_dto;
 
 use axum::Router;
 use axum::routing::{get, patch, post};

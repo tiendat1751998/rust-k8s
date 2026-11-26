@@ -16,7 +16,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::approvals::{ACTION_BACKUP_RESTORE, canonical_payload_sha256, consume_four_eyes_in_tx};
+use crate::approvals::{
+    ACTION_BACKUP_RESTORE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::dispatch::{BACKUP_RPC_TIMEOUT, mark_run_failed};
@@ -72,16 +74,8 @@ pub async fn restore_run(
     Path(source_run_id): Path<BackupRunId>,
     Json(req): Json<RestoreRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    // Enforce Workspace Admin RBAC before Step-Up consumption so non-admins receive 403 FORBIDDEN.
+    // Enforce Workspace Admin RBAC and validate inputs + peek Step-Up BEFORE TX/consumption so bad target preserves Step-Up.
     ws.require(WorkspaceRole::Admin)?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &headers,
-        auth.user_id,
-        ws.workspace_id,
-        Some((ACTION_BACKUP_RESTORE, &source_run_id.to_string())),
-    )
-    .await?;
 
     // Decode & validate X25519 private key strictly in zeroizing memory; never log or store it.
     let priv_bytes =
@@ -97,27 +91,18 @@ pub async fn restore_run(
         .map(SecretRefName::parse)
         .transpose()?;
 
+    let restore_target = source_run_id.to_string();
+    StepUpVerified::peek_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some((ACTION_BACKUP_RESTORE, &restore_target)),
+    )
+    .await?;
+
+    // Total lock order: (1) backup_runs/backup_policies -> (2) change_requests -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    if !req.dry_run {
-        let payload_sha256 = canonical_payload_sha256(&json!({
-            "dry_run": false,
-            "secret_ref": req.secret_ref,
-        }));
-        consume_four_eyes_in_tx(
-            &mut tx,
-            &state,
-            ws.workspace_id,
-            auth.user_id,
-            req_id.as_uuid(),
-            ip_addr,
-            &headers,
-            ACTION_BACKUP_RESTORE,
-            &source_run_id.to_string(),
-            &payload_sha256,
-            true,
-        )
-        .await?;
-    }
     let source_sql =
         format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
     let source_row = sqlx::query(&source_sql)
@@ -133,6 +118,7 @@ pub async fn restore_run(
         BackupTriggerKind::Cron | BackupTriggerKind::Manual
     ) || source_run.status != BackupRunStatus::Succeeded
     {
+        tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Conflict,
             "only succeeded snapshot runs (cron or manual) can be restored",
@@ -210,6 +196,43 @@ pub async fn restore_run(
     .execute(&mut *tx)
     .await?;
 
+    let four_eyes_audit = if !req.dry_run {
+        let payload_sha256 = canonical_payload_sha256(&json!({
+            "dry_run": false,
+            "secret_ref": req.secret_ref,
+        }));
+        consume_four_eyes_defer_audit_in_tx(
+            &mut tx,
+            &state,
+            ws.workspace_id,
+            auth.user_id,
+            req_id.as_uuid(),
+            ip_addr,
+            &headers,
+            ACTION_BACKUP_RESTORE,
+            &restore_target,
+            &payload_sha256,
+            true,
+        )
+        .await?
+    } else {
+        None
+    };
+
+    let _step_up = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &headers,
+        auth.user_id,
+        ws.workspace_id,
+        Some((ACTION_BACKUP_RESTORE, &restore_target)),
+    )
+    .await?;
+
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),

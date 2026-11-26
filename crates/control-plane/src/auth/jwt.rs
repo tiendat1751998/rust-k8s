@@ -77,6 +77,8 @@ struct WsTicketMetadata {
     scope: WsScope,
     step_up_verified: bool,
     is_superadmin: bool,
+    #[serde(default)]
+    target_id: Option<String>,
 }
 
 fn sign_jwt(keys: &JwtKeys, claims: &JwtClaims) -> Result<String, AppError> {
@@ -360,8 +362,9 @@ pub fn verify_mfa_challenge_token(keys: &JwtKeys, token: &str) -> Result<JwtClai
     verify_mfa_challenge_token_with_issuer(keys, JWT_ISSUER, token)
 }
 
-/// Issues a single-use `30s` WebSocket ticket bound to `(user_id, workspace_id, scope, step_up)`.
-#[tracing::instrument(skip(state), fields(user_id = %user_id, workspace_id = %workspace_id, ?scope, step_up_verified))]
+/// Issues a single-use `30s` WebSocket ticket bound to `(user_id, workspace_id, scope, step_up, target_id)`.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip(state, target_id), fields(user_id = %user_id, workspace_id = %workspace_id, ?scope, step_up_verified))]
 pub async fn issue_ws_ticket(
     state: &AppState,
     user_id: UserId,
@@ -370,12 +373,25 @@ pub async fn issue_ws_ticket(
     session_id: Option<Uuid>,
     scope: WsScope,
     step_up_verified: bool,
+    target_id: Option<&str>,
 ) -> Result<String, AppError> {
+    let normalized_target = target_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if matches!(scope, WsScope::Exec | WsScope::Pty) && normalized_target.is_none() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "target_id is required when issuing exec or pty WebSocket ticket",
+        ));
+    }
+
     let ticket = generate_opaque_token("wst_");
     let metadata = serde_json::to_value(WsTicketMetadata {
         scope,
         step_up_verified,
         is_superadmin,
+        target_id: normalized_target,
     })
     .map_err(|err| {
         tracing::error!(error = %err, "failed to serialize ws-ticket metadata");
@@ -402,7 +418,7 @@ pub async fn consume_ws_ticket(
     ticket: &str,
     expected_scope: WsScope,
     workspace_id: WorkspaceId,
-) -> Result<(AuthUser, bool), AppError> {
+) -> Result<(AuthUser, bool, Option<String>), AppError> {
     let payload = state
         .ephemeral_tokens
         .consume_async(ticket, EphemeralTokenKind::WsTicket)
@@ -439,5 +455,5 @@ pub async fn consume_ws_ticket(
         is_superadmin: meta.is_superadmin,
         session_id: (payload.session_id != Uuid::nil()).then_some(payload.session_id),
     };
-    Ok((auth_user, meta.step_up_verified))
+    Ok((auth_user, meta.step_up_verified, meta.target_id))
 }

@@ -20,6 +20,9 @@ pub const ACTION_BACKUP_RESTORE: &str = "backup.restore";
 pub const ACTION_HOST_DRAIN: &str = "host.drain";
 pub const ACTION_BACKUP_POLICY_DELETE: &str = "backup_policy.delete";
 pub const ACTION_MEMBER_PROMOTE_ADMIN: &str = "member.promote_admin";
+pub const ACTION_MEMBER_INVITE_ADMIN: &str = "member.invite_admin";
+pub const ACTION_MEMBER_ADD_ADMIN: &str = "member.add_admin";
+pub const ACTION_SETTINGS_SECURITY_DOWNGRADE: &str = "settings.security_downgrade";
 pub const ACTION_PLAYBOOK_TRIGGER: &str = "automation.playbook.trigger";
 pub const ACTION_K8S_KUBE_SYSTEM_MUTATE: &str = "k8s.kube_system.mutate";
 

@@ -16,7 +16,8 @@ use crate::error::AppError;
 
 pub use super::dto::{
     ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN, ACTION_HOST_PTY,
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_INVITE_ADMIN,
+    ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER, ACTION_SETTINGS_SECURITY_DOWNGRADE,
     ApprovalActionStatus, ChangeRequestDto, CreateApprovalRequest, RejectApprovalRequest,
     X_APPROVAL_REQUEST_ID_HEADER, canonical_payload_sha256,
 };
@@ -24,6 +25,53 @@ pub(crate) use super::dto::{
     compute_expiry, decode_or_compute_payload_sha256, map_change_request_row, map_domain_err,
     validate_action_and_target,
 };
+
+/// Deferred `approval.consumed` audit payload so callers lock/mutate domain rows BEFORE `audit_chain_state`.
+#[derive(Debug, Clone)]
+pub struct ConsumedApprovalAudit {
+    pub workspace_id: WorkspaceId,
+    pub actor_user_id: UserId,
+    pub request_id: Option<Uuid>,
+    pub ip_addr: Option<IpAddr>,
+    pub approval_id: Uuid,
+    pub action_kind: String,
+    pub target_id: String,
+    pub requested_by: UserId,
+    pub approved_by: UserId,
+    pub step_up_used: bool,
+}
+
+impl ConsumedApprovalAudit {
+    /// Writes `approval.consumed` into caller's open transaction AFTER all domain writes.
+    pub async fn record(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        chain_key: &[u8; 32],
+    ) -> Result<(), AppError> {
+        record_audit_event(
+            tx,
+            chain_key,
+            AuditEventInsert {
+                workspace_id: self.workspace_id,
+                actor_user_id: Some(self.actor_user_id),
+                request_id: self.request_id,
+                step_up: self.step_up_used,
+                action: "approval.consumed",
+                target_type: "change_request",
+                target_id: &self.approval_id.to_string(),
+                metadata: json!({
+                    "action_kind": self.action_kind,
+                    "target_id": self.target_id,
+                    "requested_by": self.requested_by,
+                    "approved_by": self.approved_by,
+                }),
+                ip_addr: self.ip_addr,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
 
 /// Checks whether 4-Eyes approval is enabled for `workspace_id` (`workspaces.settings.require_four_eyes` fallback to `AppConfig`).
 pub async fn is_four_eyes_enabled(
@@ -65,7 +113,7 @@ pub async fn consume_four_eyes_if_enabled(
     }
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let consumed = consume_four_eyes_in_tx(
+    let consumed = consume_four_eyes_defer_audit_in_tx(
         &mut tx,
         state,
         workspace_id,
@@ -79,13 +127,20 @@ pub async fn consume_four_eyes_if_enabled(
         step_up_used,
     )
     .await?;
+    let approval_id = consumed.as_ref().map(|a| a.approval_id);
+    if let Some(audit) = consumed {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     tx.commit().await?;
-    Ok(consumed)
+    Ok(approval_id)
 }
 
-/// Checks workspace 4-Eyes toggle and atomically consumes `X-Approval-Request-Id` inside caller's active RLS TX.
+/// Checks workspace 4-Eyes toggle and atomically consumes `X-Approval-Request-Id` inside caller's TX,
+/// returning a deferred [`ConsumedApprovalAudit`] that MUST be recorded AFTER all domain mutations.
 #[allow(clippy::too_many_arguments)]
-pub async fn consume_four_eyes_in_tx(
+pub async fn consume_four_eyes_defer_audit_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -97,7 +152,7 @@ pub async fn consume_four_eyes_in_tx(
     expected_target_id: &str,
     expected_payload_sha256: &[u8; 32],
     step_up_used: bool,
-) -> Result<Option<Uuid>, AppError> {
+) -> Result<Option<ConsumedApprovalAudit>, AppError> {
     #[cfg(any(test, feature = "test-support"))]
     let enabled = if state.tunnel_hub.in_memory_store().is_some() {
         state.config.require_four_eyes_default
@@ -144,9 +199,8 @@ pub async fn consume_four_eyes_in_tx(
         )
     })?;
 
-    consume_approval_tx(
+    let audit = consume_approval_defer_audit_tx(
         tx,
-        state.audit_chain_key.as_bytes(),
         workspace_id,
         actor_user_id,
         request_id,
@@ -158,14 +212,13 @@ pub async fn consume_four_eyes_in_tx(
         step_up_used,
     )
     .await?;
-    Ok(Some(approval_id))
+    Ok(Some(audit))
 }
 
-/// Consumes an approved 4-eyes `change_requests` row inside an already-open RLS transaction.
+/// Consumes an approved 4-eyes `change_requests` row inside an already-open RLS transaction without touching `audit_chain_state`.
 #[allow(clippy::too_many_arguments)]
-pub async fn consume_approval_tx(
+pub async fn consume_approval_defer_audit_tx(
     tx: &mut Transaction<'_, Postgres>,
-    chain_key: &[u8; 32],
     workspace_id: WorkspaceId,
     actor_user_id: UserId,
     request_id: Option<Uuid>,
@@ -175,7 +228,7 @@ pub async fn consume_approval_tx(
     expected_target_id: &str,
     expected_payload_sha256: &[u8; 32],
     step_up_used: bool,
-) -> Result<(), AppError> {
+) -> Result<ConsumedApprovalAudit, AppError> {
     let row = sqlx::query(
         "SELECT action_kind, target_id, payload_sha256, requested_by, approved_by, status, expires_at \
          FROM change_requests WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
@@ -269,26 +322,16 @@ pub async fn consume_approval_tx(
         ));
     }
 
-    record_audit_event(
-        tx,
-        chain_key,
-        AuditEventInsert {
-            workspace_id,
-            actor_user_id: Some(actor_user_id),
-            request_id,
-            step_up: step_up_used,
-            action: "approval.consumed",
-            target_type: "change_request",
-            target_id: &approval_id.to_string(),
-            metadata: json!({
-                "action_kind": action_kind,
-                "target_id": target_id,
-                "requested_by": requested_by,
-                "approved_by": approver,
-            }),
-            ip_addr,
-        },
-    )
-    .await?;
-    Ok(())
+    Ok(ConsumedApprovalAudit {
+        workspace_id,
+        actor_user_id,
+        request_id,
+        ip_addr,
+        approval_id,
+        action_kind,
+        target_id,
+        requested_by,
+        approved_by: approver,
+        step_up_used,
+    })
 }

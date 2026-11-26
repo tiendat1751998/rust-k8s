@@ -115,24 +115,47 @@ pub fn resolve_ws_workspace_id(
     resolve_ws_workspace_id_strict(query_ws, headers)
 }
 
-/// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership.
-#[cfg(not(any(test, feature = "test-support")))]
+/// Verifies a consumed WebSocket ticket `target_id` matches one of the allowed exact endpoint targets.
+pub fn verify_ws_ticket_target(
+    ticket_target: Option<&str>,
+    allowed_targets: &[&str],
+) -> Result<(), AppError> {
+    let Some(actual) = ticket_target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "WebSocket ticket is missing target_id binding",
+        ));
+    };
+    if allowed_targets
+        .iter()
+        .any(|allowed| actual == allowed.trim())
+    {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorCode::Forbidden,
+            "WebSocket ticket is bound to a different target",
+        ))
+    }
+}
+
+/// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership and user status.
 pub async fn authenticate_ws_ticket_and_role_pg(
     state: &AppState,
     ticket: Option<&str>,
     scope: WsScope,
     workspace_id: WorkspaceId,
-) -> Result<(AuthUser, WorkspaceRole, bool), AppError> {
+) -> Result<(AuthUser, WorkspaceRole, bool, Option<String>), AppError> {
     let raw_ticket = ticket
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
 
-    let (auth_user, step_up_verified) =
+    let (auth_user, step_up_verified, target_id) =
         consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
 
     let role = resolve_member_role_pg(state, &auth_user, workspace_id).await?;
-    Ok((auth_user, role, step_up_verified))
+    Ok((auth_user, role, step_up_verified, target_id))
 }
 
 /// Consumes a single-use scoped WS ticket and resolves the caller's `WorkspaceRole`.
@@ -143,17 +166,17 @@ pub async fn authenticate_ws_ticket_and_role(
     scope: WsScope,
     workspace_id: WorkspaceId,
     ext_ws: Option<WorkspaceContext>,
-) -> Result<(AuthUser, WorkspaceRole, bool), AppError> {
+) -> Result<(AuthUser, WorkspaceRole, bool, Option<String>), AppError> {
     let raw_ticket = ticket
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
 
-    let (auth_user, step_up_verified) =
+    let (auth_user, step_up_verified, target_id) =
         consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
 
     let role = resolve_member_role(state, &auth_user, workspace_id, ext_ws).await?;
-    Ok((auth_user, role, step_up_verified))
+    Ok((auth_user, role, step_up_verified, target_id))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -185,7 +208,10 @@ async fn resolve_member_role_pg(
     workspace_id: WorkspaceId,
 ) -> Result<WorkspaceRole, AppError> {
     let member_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+        "SELECT wm.role \
+         FROM workspace_members wm \
+         JOIN users u ON u.id = wm.user_id \
+         WHERE wm.workspace_id = $1 AND wm.user_id = $2 AND u.is_active = true",
     )
     .bind(workspace_id.as_uuid())
     .bind(auth_user.user_id.as_uuid())
@@ -195,12 +221,15 @@ async fn resolve_member_role_pg(
     match member_role {
         Some(raw) => Ok(WorkspaceRole::from_db_str(&raw)?),
         None if auth_user.is_superadmin => {
-            let ws_exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
-                    .bind(workspace_id.as_uuid())
-                    .fetch_one(&state.pool)
-                    .await?;
-            if !ws_exists {
+            let active_superadmin_ws: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = true AND is_superadmin = true) \
+                 AND EXISTS(SELECT 1 FROM workspaces WHERE id = $2)",
+            )
+            .bind(auth_user.user_id.as_uuid())
+            .bind(workspace_id.as_uuid())
+            .fetch_one(&state.pool)
+            .await?;
+            if !active_superadmin_ws {
                 return Err(AppError::new(
                     ErrorCode::Forbidden,
                     "workspace access denied",

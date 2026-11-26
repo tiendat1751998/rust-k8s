@@ -27,6 +27,7 @@ use crate::terminal_relay::{
 };
 use crate::terminal_relay::{
     RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, relay_ws_to_agent_stream,
+    verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -113,7 +114,7 @@ async fn exec_container_ws_with_timeout(
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (auth_user, role, step_up)) = {
+    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
         let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
         let res = authenticate_ws_ticket_and_role(
             &state,
@@ -126,13 +127,14 @@ async fn exec_container_ws_with_timeout(
         (workspace_id, res)
     };
     #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (auth_user, role, step_up)) = {
+    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
         let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
         let res =
             authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
                 .await?;
         (workspace_id, res)
     };
+    verify_ws_ticket_target(ticket_target.as_deref(), &[container_id.trim()])?;
 
     if !role.satisfies(WorkspaceRole::Operator) {
         return Err(AppError::new(

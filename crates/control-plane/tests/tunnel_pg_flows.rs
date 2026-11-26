@@ -327,7 +327,7 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let (st, err_su) = authed(&app, Method::DELETE, &format!("/api/v1/hosts/{node_id}"), &jwt_a, &ws_a_s, vec![], None).await;
             assert_eq!((st, err_su["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED")));
 
-            let (st, su) = authed(&app, Method::POST, "/api/v1/auth/step-up", &jwt_a, &ws_a_s, vec![], Some(json!({ "totp_code": totp.generate((now_step * 30) as u64) }))).await;
+            let (st, su) = authed(&app, Method::POST, "/api/v1/auth/step-up", &jwt_a, &ws_a_s, vec![], Some(json!({ "totp_code": totp.generate((now_step * 30) as u64), "action": "host.delete", "target_id": node_id.to_string() }))).await;
             assert_eq!(st, StatusCode::OK);
             let su_tok = su["data"]["step_up_token"].as_str().unwrap();
 

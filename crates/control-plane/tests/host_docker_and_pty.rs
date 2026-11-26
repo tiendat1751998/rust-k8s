@@ -194,7 +194,9 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     wait_agent_online(&state.tunnel_hub, ws, node_on).await;
 
     // Gate 1: host_shell_enabled == false -> 403 HOST_SHELL_DISABLED
-    let t1 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true).await;
+    let node_off_s = node_off.to_string();
+    let node_on_s = node_on.to_string();
+    let t1 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true, Some(&node_off_s)).await;
     let (st1, j1) = get_json_with_ticket(
         layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None),
         &format!("/api/v1/hosts/{node_off}/pty?workspace_id={ws}"),
@@ -210,13 +212,13 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     let (st_op, _) = post_json(
         layered_app(state.clone(), op_id, ws, WorkspaceRole::Operator, None),
         "/api/v1/auth/ws-ticket",
-        Some(json!({ "scope": "pty" })),
+        Some(json!({ "scope": "pty", "target_id": &node_on_s })),
         None,
     )
     .await;
     assert_eq!(st_op, StatusCode::FORBIDDEN);
 
-    let t2 = mk_ticket(&state, op_id, ws, WsScope::Pty, true).await;
+    let t2 = mk_ticket(&state, op_id, ws, WsScope::Pty, true, Some(&node_on_s)).await;
     let (st2, j2) = get_json_with_ticket(
         layered_app(state.clone(), op_id, ws, WorkspaceRole::Operator, None),
         &format!("/api/v1/hosts/{node_on}/pty?workspace_id={ws}"),
@@ -232,7 +234,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     let (st3a, j3a) = post_json(
         layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None),
         "/api/v1/auth/ws-ticket",
-        Some(json!({ "scope": "pty" })),
+        Some(json!({ "scope": "pty", "target_id": &node_on_s })),
         None,
     )
     .await;
@@ -241,7 +243,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
         (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
     );
 
-    let t3 = mk_ticket(&state, admin_id, ws, WsScope::Pty, false).await;
+    let t3 = mk_ticket(&state, admin_id, ws, WsScope::Pty, false, Some(&node_on_s)).await;
     let (st3b, j3b) = get_json_with_ticket(
         layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None),
         &format!("/api/v1/hosts/{node_on}/pty?workspace_id={ws}"),
@@ -254,7 +256,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     );
 
     // Query-param ?ticket= must be strictly rejected with 401
-    let t_q = mk_ticket(&state, admin_id, ws, WsScope::Pty, true).await;
+    let t_q = mk_ticket(&state, admin_id, ws, WsScope::Pty, true, Some(&node_on_s)).await;
     let (st_q, _) = get_json(
         layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None),
         &format!("/api/v1/hosts/{node_on}/pty?ticket={t_q}&workspace_id={ws}"),
@@ -265,7 +267,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     // Gate 4a: fail-closed production PostgreSQL audit — unreachable PG aborts WS immediately without relay
     let fail_app = layered_app(state.clone(), admin_id, ws, WorkspaceRole::Admin, None);
     let fail_addr = spawn_server(fail_app, state.shutdown.child_token()).await;
-    let fail_t = mk_ticket(&state, admin_id, ws, WsScope::Pty, true).await;
+    let fail_t = mk_ticket(&state, admin_id, ws, WsScope::Pty, true, Some(&node_on_s)).await;
     let mut fail_ws = connect_ws_with_ticket(
         format!("ws://{fail_addr}/api/v1/hosts/{node_on}/pty?workspace_id={ws}"),
         &fail_t,
@@ -285,7 +287,16 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
         .ephemeral_tokens
         .insert(
             "sup-valid-admin",
-            EphemeralTokenPayload::step_up(admin_id, ws, Uuid::new_v4()),
+            EphemeralTokenPayload::step_up_with_binding(
+                admin_id,
+                ws,
+                Uuid::new_v4(),
+                Some(
+                    control_plane::auth::step_up_handlers::step_up_binding_sha256(
+                        "host.pty", &node_on_s,
+                    ),
+                ),
+            ),
             Duration::from_secs(30),
         )
         .unwrap();
@@ -302,7 +313,7 @@ async fn triple_gate_pty_matrix_enforces_shell_flag_admin_step_up_and_audit() {
     let (st_t, t_body) = post_json(
         app_admin.clone(),
         "/api/v1/auth/ws-ticket",
-        Some(json!({ "scope": "pty" })),
+        Some(json!({ "scope": "pty", "target_id": &node_on_s })),
         Some("sup-valid-admin"),
     )
     .await;
@@ -419,8 +430,9 @@ async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
         WorkspaceRole::Admin,
         pty_router(Duration::from_millis(250)),
     );
+    let node_s = node_id.to_string();
     let pty_srv = spawn_server(short_pty, state.shutdown.child_token()).await;
-    let t1 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true).await;
+    let t1 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true, Some(&node_s)).await;
     let mut ws1 = connect_ws_with_ticket(
         format!("ws://{pty_srv}/api/v1/hosts/{node_id}/pty?workspace_id={ws}"),
         &t1,
@@ -439,7 +451,7 @@ async fn pty_max_duration_exec_idle_timeout_and_ws_close_reap_children() {
         pty_router(Duration::from_secs(60)),
     );
     let long_srv = spawn_server(long_pty, state.shutdown.child_token()).await;
-    let t2 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true).await;
+    let t2 = mk_ticket(&state, admin_id, ws, WsScope::Pty, true, Some(&node_s)).await;
     let mut ws2 = connect_ws_with_ticket(
         format!("ws://{long_srv}/api/v1/hosts/{node_id}/pty?workspace_id={ws}"),
         &t2,

@@ -1,6 +1,5 @@
 //! Non-enumerating workspace invitations (`POST /api/v1/members/invite`, `POST /api/v1/invitations/accept`).
 
-use core::fmt;
 use std::net::IpAddr;
 
 use axum::Json;
@@ -10,10 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
-use rand::RngCore;
-use rand::rngs::OsRng;
-use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use secrecy::ExposeSecret;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
@@ -21,129 +17,37 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::alerts::rule_validation::map_json_rejection;
+use crate::approvals::{
+    ACTION_MEMBER_INVITE_ADMIN, ConsumedApprovalAudit, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
-    AuthUser, WorkspaceContext, WorkspaceRole, parse_optional_workspace_header,
+    AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, parse_optional_workspace_header,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
-const INVITE_TOKEN_PREFIX: &str = "k8si_";
-const INVITE_SECRET_HEX_LEN: usize = 64;
+pub use super::invitations_dto::{
+    AcceptInvitationRequest, AcceptInvitationResponse, InviteMemberRequest, InviteMemberResponse,
+};
+use super::invitations_dto::{generate_invite_token, normalize_invite_email, parse_invite_token};
+
 const DEFAULT_INVITE_TTL_SECS: i64 = 7 * 86_400;
 const MIN_INVITE_TTL_SECS: i64 = 60;
 const MAX_INVITE_TTL_SECS: i64 = 30 * 86_400;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InviteMemberRequest {
-    pub email: String,
-    pub role: WorkspaceRole,
-    #[serde(default)]
-    pub expires_in_secs: Option<i64>,
-}
-
-/// Uniform `202 Accepted` response returned without querying `users` or leaking cross-tenant PII.
-#[derive(Clone, Serialize)]
-pub struct InviteMemberResponse {
-    pub invited: bool,
-    pub invitation_id: Uuid,
-    pub workspace_id: WorkspaceId,
-    pub role: WorkspaceRole,
-    pub expires_at: DateTime<Utc>,
-    pub token: String,
-}
-
-impl fmt::Debug for InviteMemberResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InviteMemberResponse")
-            .field("invited", &self.invited)
-            .field("invitation_id", &self.invitation_id)
-            .field("workspace_id", &self.workspace_id)
-            .field("role", &self.role)
-            .field("expires_at", &self.expires_at)
-            .field("token", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AcceptInvitationRequest {
-    pub token: SecretString,
-}
-
-impl fmt::Debug for AcceptInvitationRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AcceptInvitationRequest")
-            .field("token", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct AcceptInvitationResponse {
-    pub accepted: bool,
-    pub workspace_id: WorkspaceId,
-    pub user_id: UserId,
-    pub role: WorkspaceRole,
-}
-
-fn generate_invite_token(workspace_id: WorkspaceId) -> String {
-    let mut secret_bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut secret_bytes);
-    format!(
-        "{INVITE_TOKEN_PREFIX}{}_{}",
-        workspace_id.as_uuid(),
-        hex::encode(secret_bytes)
-    )
-}
-
-fn parse_invite_token(raw: &str) -> Option<(WorkspaceId, [u8; 32])> {
-    let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix(INVITE_TOKEN_PREFIX)?;
-    let (ws_str, hex_secret) = rest.split_once('_')?;
-    if ws_str.len() != 36 || hex_secret.len() != INVITE_SECRET_HEX_LEN {
-        return None;
-    }
-    if !hex_secret
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let workspace_id = ws_str.parse::<WorkspaceId>().ok()?;
-    let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
-    Some((workspace_id, digest))
-}
-
-fn normalize_invite_email(raw: &str) -> Result<String, AppError> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    if normalized.is_empty()
-        || normalized.len() > 254
-        || !normalized.contains('@')
-        || normalized
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "invite email must be a valid email address",
-        ));
-    }
-    Ok(normalized)
-}
-
 /// `POST /api/v1/members/invite` (`admin`) — Always returns `202 Accepted` without probing `users` or leaking PII.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn invite_member(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
+    headers: HeaderMap,
     payload: Result<Json<InviteMemberRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
@@ -156,12 +60,24 @@ pub async fn invite_member(
             "expires_in_secs must be between 60 and 2592000",
         ));
     }
+    let is_admin_invite = req.role == WorkspaceRole::Admin;
+    if is_admin_invite {
+        StepUpVerified::peek_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_MEMBER_INVITE_ADMIN, &email)),
+        )
+        .await?;
+    }
     let expires_at = Utc::now() + ChronoDuration::seconds(ttl);
 
     let raw_token = generate_invite_token(ws.workspace_id);
     let token_hash: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
     let email_sha256 = hex::encode(Sha256::digest(email.as_bytes()));
 
+    // Total lock order: (1) workspace_invitations -> (2) change_requests -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let invitation_id: Uuid = sqlx::query_scalar(
         "INSERT INTO workspace_invitations (workspace_id, email, role, token_hash, invited_by, expires_at) \
@@ -176,6 +92,40 @@ pub async fn invite_member(
     .fetch_one(&mut *tx)
     .await?;
 
+    let four_eyes_audit = if is_admin_invite {
+        let payload_sha256 = canonical_payload_sha256(&json!({ "email": &email, "role": "admin" }));
+        let audit = consume_four_eyes_defer_audit_in_tx(
+            &mut tx,
+            &state,
+            ws.workspace_id,
+            auth.user_id,
+            req_id.as_uuid(),
+            ip_addr,
+            &headers,
+            ACTION_MEMBER_INVITE_ADMIN,
+            &email,
+            &payload_sha256,
+            true,
+        )
+        .await?;
+        StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_MEMBER_INVITE_ADMIN, &email)),
+        )
+        .await?;
+        audit
+    } else {
+        None
+    };
+
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
@@ -183,7 +133,7 @@ pub async fn invite_member(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: is_admin_invite,
             action: "workspace_member.invited",
             target_type: "workspace_invitation",
             target_id: &invitation_id.to_string(),
@@ -224,6 +174,12 @@ pub async fn accept_invitation(
     headers: HeaderMap,
     payload: Result<Json<AcceptInvitationRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
+    if auth.session_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "API keys cannot accept workspace invitations",
+        ));
+    }
     let req = map_json_rejection(payload)?;
     let Some((ws_id, token_hash)) = parse_invite_token(req.token.expose_secret()) else {
         return Err(AppError::new(
@@ -345,25 +301,14 @@ pub async fn accept_invitation(
     ))
 }
 
-/// Blocks cross-tenant email probing & forced-join on direct `add_member` without leaking existence or PII.
+/// Blocks uninvited `add_member` calls by non-superadmins so unaffiliated users cannot be force-joined.
 pub(crate) async fn ensure_direct_member_add_allowed(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: WorkspaceId,
     is_superadmin: bool,
-    target_user_id: UserId,
     target_email: &str,
 ) -> Result<(), AppError> {
     if is_superadmin {
-        return Ok(());
-    }
-    let in_other_workspace: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM workspace_members WHERE user_id = $1 AND workspace_id <> $2)",
-    )
-    .bind(target_user_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .fetch_one(&mut **tx)
-    .await?;
-    if !in_other_workspace {
         return Ok(());
     }
     let has_accepted_invite: bool = sqlx::query_scalar(
@@ -389,32 +334,21 @@ pub(crate) fn uninvited_cross_tenant_err() -> AppError {
     )
 }
 
+/// Consumes 4-Eyes (if enabled) and Step-Up AFTER domain mutations, returning deferred audit for final emit.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn enforce_admin_promotion_guards(
+pub(crate) async fn consume_admin_role_guards_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
     ws: WorkspaceContext,
     actor_user_id: UserId,
-    target_id: UserId,
+    action_kind: &str,
+    target_id: &str,
+    payload_sha256: &[u8; 32],
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
-) -> Result<(), AppError> {
-    use crate::approvals::{
-        ACTION_MEMBER_PROMOTE_ADMIN, canonical_payload_sha256, consume_four_eyes_in_tx,
-    };
-    use crate::auth::rbac::StepUpVerified;
-    StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        headers,
-        actor_user_id,
-        ws.workspace_id,
-        Some((ACTION_MEMBER_PROMOTE_ADMIN, &target_id.to_string())),
-    )
-    .await?;
-    let payload_sha256 =
-        canonical_payload_sha256(&json!({ "role": "admin", "user_id": target_id }));
-    consume_four_eyes_in_tx(
+) -> Result<Option<ConsumedApprovalAudit>, AppError> {
+    let audit = consume_four_eyes_defer_audit_in_tx(
         tx,
         state,
         ws.workspace_id,
@@ -422,11 +356,19 @@ pub(crate) async fn enforce_admin_promotion_guards(
         request_id,
         ip_addr,
         headers,
-        ACTION_MEMBER_PROMOTE_ADMIN,
-        &target_id.to_string(),
-        &payload_sha256,
+        action_kind,
+        target_id,
+        payload_sha256,
         true,
     )
     .await?;
-    Ok(())
+    StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        headers,
+        actor_user_id,
+        ws.workspace_id,
+        Some((action_kind, target_id)),
+    )
+    .await?;
+    Ok(audit)
 }

@@ -237,7 +237,8 @@ pub async fn delete_host(
         &headers,
         auth.user_id,
         ws.workspace_id,
-    )?;
+    )
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let deleted_hostname: Option<String> = sqlx::query_scalar(

@@ -9,13 +9,15 @@ use anyhow::{Context, bail, ensure};
 use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroize;
 
+use super::auth_ext::{parse_jwt_key_config, parse_oidc_providers, parse_trusted_proxy_cidrs};
+use super::aws::{parse_aws_env_config, parse_crypto_config};
 use super::sections::{
     BootstrapConfig, DatabasePoolConfig, JwtAndTotpConfig, RetentionConfig, SloConfig,
     TimingsConfig, TransportSecurityConfig,
 };
 use super::{
-    AppConfig, DEFAULT_LOG_FILTER, parse_bind_addr, parse_cors_origins, parse_jwt_secret,
-    parse_master_key, parse_optional_pg_url, parse_pg_url, parse_private_webhook_cidrs,
+    AppConfig, DEFAULT_LOG_FILTER, parse_bind_addr, parse_cors_origins, parse_optional_jwt_secret,
+    parse_optional_pg_url, parse_pg_url, parse_private_webhook_cidrs,
     parse_public_control_plane_url, parse_s3_auditor, parse_telegram_api_base_url,
 };
 use crate::auth::RateLimitConfig;
@@ -24,19 +26,34 @@ const MIN_BOOTSTRAP_PASSWORD_LEN: usize = 12;
 
 pub(super) fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let (id, secret, endpoint, region) = parse_s3_auditor(map)?;
+    let jwt_secret = parse_optional_jwt_secret(map.remove("JWT_SECRET"))?;
+    let jwt_keys = parse_jwt_key_config(map, jwt_secret.as_ref())?;
+    let crypto = parse_crypto_config(map)?;
+    let aws = parse_aws_env_config(map)?;
+    let trusted_proxy_cidrs = parse_trusted_proxy_cidrs(map.remove("TRUSTED_PROXY_CIDRS"))?;
+    let oidc_providers = parse_oidc_providers(map.remove("OIDC_PROVIDERS_JSON"))?;
+    let internal_mesh_shared_secret = map
+        .remove("INTERNAL_MESH_SHARED_SECRET")
+        .and_then(trim_to_secret);
+
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
         database_url: parse_pg_url(map.remove("DATABASE_URL"), "DATABASE_URL")?,
         migrator_database_url: parse_optional_pg_url(map.remove("MIGRATOR_DATABASE_URL"))?,
         control_plane_addr: parse_bind_addr(map.remove("CONTROL_PLANE_ADDR"))?,
-        jwt_secret: parse_jwt_secret(map.remove("JWT_SECRET"))?,
-        master_encryption_key: parse_master_key(map.remove("MASTER_ENCRYPTION_KEY"))?,
+        jwt_secret,
+        jwt_keys,
+        crypto,
+        aws,
         db_pool: parse_db_pool(map)?,
         security: TransportSecurityConfig {
             cookie_secure: parse_bool_default(map, "APP_COOKIE_SECURE", true)?,
             hsts_enabled: parse_bool_default(map, "APP_HSTS_ENABLED", true)?,
             cors_origins: parse_cors_origins(map.remove("APP_CORS_ORIGINS"))?,
         },
+        trusted_proxy_cidrs,
+        oidc_providers,
+        internal_mesh_shared_secret,
         public_control_plane_url: parse_public_control_plane_url(
             map.remove("PUBLIC_CONTROL_PLANE_URL"),
         )?,

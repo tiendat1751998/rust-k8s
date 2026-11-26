@@ -5,9 +5,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{ErrorCode, UserId, WorkspaceId};
+use common::{ErrorCode, IpCidr, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use sqlx::types::ipnet::IpNet;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -21,9 +22,10 @@ use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
 const DEFAULT_API_KEY_TTL_DAYS: i64 = 90;
-const MAX_API_KEY_TTL_DAYS: i64 = 3650;
+const MAX_API_KEY_TTL_DAYS: i64 = 365;
 const MAX_API_KEY_LIST: i64 = 100;
 const MAX_LABEL_LEN: usize = 128;
+const MAX_ALLOWED_CIDRS: usize = 32;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,10 @@ pub struct CreateApiKeyRequest {
     pub label: String,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub max_role: Option<WorkspaceRole>,
+    #[serde(default)]
+    pub allowed_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,6 +46,11 @@ pub struct ApiKeySummary {
     pub user_id: UserId,
     pub workspace_id: WorkspaceId,
     pub key_preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_role: Option<WorkspaceRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
+    pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -51,6 +62,10 @@ pub struct CreatedApiKeyResponse {
     pub label: String,
     pub api_key: String,
     pub workspace_id: WorkspaceId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_role: Option<WorkspaceRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -78,7 +93,8 @@ pub async fn list_api_keys(
     ws.require(WorkspaceRole::Admin)?;
 
     let rows = sqlx::query(
-        "SELECT id, user_id, workspace_id, token_hash, label, expires_at, revoked_at, created_at \
+        "SELECT id, user_id, workspace_id, token_hash, label, max_role, allowed_cidrs, \
+                last_used_at, expires_at, revoked_at, created_at \
          FROM auth_sessions \
          WHERE workspace_id = $1 AND token_kind = 'api_key' \
          ORDER BY created_at DESC \
@@ -93,6 +109,13 @@ pub async fn list_api_keys(
     for row in rows {
         let token_hash: String = row.try_get("token_hash")?;
         let suffix = token_hash.get(..6).unwrap_or("000000");
+        let max_role = row
+            .try_get::<Option<String>, _>("max_role")?
+            .map(|r| WorkspaceRole::from_db_str(&r))
+            .transpose()?;
+        let allowed_cidrs = row
+            .try_get::<Option<Vec<IpNet>>, _>("allowed_cidrs")?
+            .map(|nets| nets.into_iter().map(|n| n.to_string()).collect());
         items.push(ApiKeySummary {
             id: row.try_get("id")?,
             label: row
@@ -101,6 +124,9 @@ pub async fn list_api_keys(
             user_id: UserId::from_uuid(row.try_get("user_id")?),
             workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
             key_preview: format!("k8s_••••{suffix}"),
+            max_role,
+            allowed_cidrs,
+            last_used_at: row.try_get("last_used_at")?,
             expires_at: row.try_get("expires_at")?,
             revoked_at: row.try_get("revoked_at")?,
             created_at: row.try_get("created_at")?,
@@ -130,6 +156,32 @@ pub async fn create_api_key(
         ));
     }
 
+    let (allowed_nets, allowed_strs): (Option<Vec<IpNet>>, Option<Vec<String>>) =
+        match payload.allowed_cidrs {
+            None => (None, None),
+            Some(list) if list.is_empty() => (None, None),
+            Some(list) => {
+                if list.len() > MAX_ALLOWED_CIDRS {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!("allowed_cidrs accepts at most {MAX_ALLOWED_CIDRS} entries"),
+                    ));
+                }
+                let mut nets = Vec::with_capacity(list.len());
+                let mut strs = Vec::with_capacity(list.len());
+                for raw in list {
+                    let parsed = IpCidr::parse(&raw)
+                        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
+                    let net = IpNet::new(parsed.addr, parsed.prefix_len).map_err(|err| {
+                        AppError::new(ErrorCode::InvalidInput, format!("invalid CIDR: {err}"))
+                    })?;
+                    strs.push(net.to_string());
+                    nets.push(net);
+                }
+                (Some(nets), Some(strs))
+            }
+        };
+
     let now = Utc::now();
     let max_expiry = now + ChronoDuration::days(MAX_API_KEY_TTL_DAYS);
     let expires_at = payload
@@ -138,19 +190,22 @@ pub async fn create_api_key(
     if expires_at <= now || expires_at > max_expiry {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            "API key expires_at must be in the future and at most 3650 days out",
+            format!(
+                "API key expires_at must be in the future and at most {MAX_API_KEY_TTL_DAYS} days out"
+            ),
         ));
     }
 
     let raw_key = generate_opaque_token("k8s_");
     let token_hash = sha256_hex(&raw_key);
     let key_id = Uuid::new_v4();
+    let max_role_str = payload.max_role.map(WorkspaceRole::as_str);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO auth_sessions \
-         (id, user_id, workspace_id, token_kind, token_hash, label, expires_at) \
-         VALUES ($1, $2, $3, 'api_key', $4, $5, $6) \
+         (id, user_id, workspace_id, token_kind, token_hash, label, max_role, allowed_cidrs, expires_at) \
+         VALUES ($1, $2, $3, 'api_key', $4, $5, $6, $7, $8) \
          RETURNING created_at",
     )
     .bind(key_id)
@@ -158,6 +213,8 @@ pub async fn create_api_key(
     .bind(ws.workspace_id.as_uuid())
     .bind(&token_hash)
     .bind(label)
+    .bind(max_role_str)
+    .bind(allowed_nets.as_deref())
     .bind(expires_at)
     .fetch_one(&mut *tx)
     .await?;
@@ -172,7 +229,12 @@ pub async fn create_api_key(
             action: "auth.api_key.created",
             target_type: "api_key",
             target_id: &key_id.to_string(),
-            metadata: serde_json::json!({ "label": label, "expires_at": expires_at }),
+            metadata: serde_json::json!({
+                "label": label,
+                "max_role": max_role_str,
+                "allowed_cidrs": allowed_strs,
+                "expires_at": expires_at,
+            }),
             ip_addr,
         },
     )
@@ -188,6 +250,8 @@ pub async fn create_api_key(
                 label: label.to_owned(),
                 api_key: raw_key,
                 workspace_id: ws.workspace_id,
+                max_role: payload.max_role,
+                allowed_cidrs: allowed_strs,
                 expires_at,
                 created_at,
             },

@@ -55,6 +55,8 @@ pub struct WorkspaceSettingsDto {
     pub webhook_secret_masked: Option<String>,
     pub telegram_bot_token_masked: Option<String>,
     pub telegram_chat_id: Option<String>,
+    #[serde(default)]
+    pub require_mfa: bool,
     pub retention: RetentionPolicySummary,
     pub slo_target_pct: f64,
     pub slo_window_days: i64,
@@ -102,6 +104,8 @@ pub struct UpdateWorkspaceSettingsRequest {
     #[serde(default, deserialize_with = "deserialize_double_option_str")]
     pub telegram_chat_id: Option<Option<String>>,
     #[serde(default)]
+    pub require_mfa: Option<bool>,
+    #[serde(default)]
     pub slo_target_pct: Option<f64>,
     #[serde(default)]
     pub slo_window_days: Option<i64>,
@@ -128,6 +132,7 @@ impl fmt::Debug for UpdateWorkspaceSettingsRequest {
                     .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
             )
             .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("require_mfa", &self.require_mfa)
             .field("slo_target_pct", &self.slo_target_pct)
             .field("slo_window_days", &self.slo_window_days)
             .finish()
@@ -164,6 +169,10 @@ pub fn mask_workspace_settings(
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
         non_empty_str(settings.get("telegram_bot_token")).map(|s| mask_channel_secret(&s));
+    let require_mfa = settings
+        .get("require_mfa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
@@ -173,6 +182,7 @@ pub fn mask_workspace_settings(
         webhook_secret_masked,
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
+        require_mfa,
         retention: RetentionPolicySummary::from_config(retention),
         slo_target_pct,
         slo_window_days,
@@ -241,6 +251,10 @@ pub fn merge_settings_json(
     set_opt_json(&mut map, "webhook_secret", next_secret);
     set_opt_json(&mut map, "telegram_chat_id", next_chat);
     set_opt_json(&mut map, "telegram_bot_token", next_tok);
+
+    if let Some(require_mfa) = req.require_mfa {
+        map.insert("require_mfa".to_owned(), serde_json::json!(require_mfa));
+    }
 
     if let Some(target_pct) = req.slo_target_pct {
         if !target_pct.is_finite() || target_pct <= 0.0 || target_pct > 100.0 {
@@ -321,7 +335,7 @@ pub async fn update_settings(
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let Some(row) = sqlx::query("SELECT name, settings FROM workspaces WHERE id = $1 FOR UPDATE")
+    let Some(row) = sqlx::query("SELECT name, settings FROM workspaces WHERE id = $1")
         .bind(ws.workspace_id.as_uuid())
         .fetch_optional(&mut *tx)
         .await?
@@ -329,6 +343,7 @@ pub async fn update_settings(
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
     };
+    tx.commit().await?;
 
     let cur_name: String = row.try_get("name")?;
     let cur_settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
@@ -339,7 +354,6 @@ pub async fn update_settings(
                 || trimmed.chars().count() > MAX_WORKSPACE_NAME_LEN
                 || trimmed.chars().any(char::is_control)
             {
-                tx.rollback().await?;
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "workspace name must be 1..=120 non-control characters",
@@ -349,23 +363,23 @@ pub async fn update_settings(
         }
         None => cur_name,
     };
-    let next_settings = match merge_settings_json(&cur_settings.0, &req) {
-        Ok(s) => s,
-        Err(err) => {
-            tx.rollback().await?;
-            return Err(err);
-        }
-    };
+    let plain_settings =
+        crate::crypto::decrypt_settings_secrets(&state.crypto, ws.workspace_id, &cur_settings.0)
+            .await?;
+    let mut next_settings = merge_settings_json(&plain_settings, &req)?;
+    crate::crypto::encrypt_settings_secrets(&state.crypto, ws.workspace_id, &mut next_settings)
+        .await?;
 
+    let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     sqlx::query("UPDATE workspaces SET name = $2, settings = $3, updated_at = now() WHERE id = $1")
         .bind(ws.workspace_id.as_uuid())
         .bind(&next_name)
         .bind(sqlx::types::Json(&next_settings))
-        .execute(&mut *tx)
+        .execute(&mut *tx2)
         .await?;
 
     record_audit_event(
-        &mut tx,
+        &mut tx2,
         AuditEventInsert {
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
@@ -386,7 +400,7 @@ pub async fn update_settings(
         },
     )
     .await?;
-    tx.commit().await?;
+    tx2.commit().await?;
 
     Ok(ok_json(
         &req_id,

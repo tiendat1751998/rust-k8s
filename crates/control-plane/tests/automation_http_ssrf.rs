@@ -55,7 +55,9 @@ fn make_lazy_state() -> AppState {
     let (event_tx, _rx) = broadcast::channel(16);
     AppState {
         pool,
-        config: cfg,
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::with_timing(HeartbeatTiming::default())),
@@ -225,7 +227,7 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
     let ok_req = TestChannelRequest {
         channel: ChannelKind::Webhook,
         webhook_url: None,
-        webhook_secret: Some("****1234".into()),
+        webhook_secret: Some("[CONFIGURED]".into()),
         telegram_bot_token: None,
         telegram_chat_id: None,
     };

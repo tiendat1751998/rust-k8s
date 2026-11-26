@@ -89,7 +89,9 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
     let shutdown = CancellationToken::new();
     let state = AppState {
         pool,
-        config: cfg,
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::clone(&hub),

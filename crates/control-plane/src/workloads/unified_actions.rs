@@ -256,7 +256,8 @@ pub async fn drain_host(
         &headers,
         ctx.auth.user_id,
         ctx.ws.workspace_id,
-    )?;
+    )
+    .await?;
 
     #[cfg(any(test, feature = "test-support"))]
     let (runtime_kind, hostname, cluster_id) = if let Some(mem) = state.tunnel_hub.in_memory_store()

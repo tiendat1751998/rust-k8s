@@ -78,7 +78,8 @@ pub async fn restore_run(
         &headers,
         auth.user_id,
         ws.workspace_id,
-    )?;
+    )
+    .await?;
 
     // Decode & validate X25519 private key strictly in zeroizing memory; never log or store it.
     let priv_bytes =

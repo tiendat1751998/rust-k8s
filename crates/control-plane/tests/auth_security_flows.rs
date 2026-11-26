@@ -21,8 +21,8 @@ use control_plane::auth::totp::{
     generate_totp_enrollment, verify_totp_code_with_step,
 };
 use control_plane::auth::{
-    AuthRateLimiter, AuthRuntime, AuthUser, RateLimitConfig, StepUpVerified, WorkspaceRole,
-    WsScope, consume_ws_ticket, router_with_runtime,
+    AuthRateLimiter, AuthRuntime, AuthUser, JwtKeys, RateLimitConfig, StepUpVerified,
+    WorkspaceRole, WsScope, consume_ws_ticket, router_with_runtime,
 };
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
@@ -65,9 +65,12 @@ fn make_lazy_state() -> AppState {
         .unwrap();
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let (event_tx, _rx) = broadcast::channel(16);
+    let cfg = test_config();
     AppState {
         pool,
-        config: test_config(),
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::new()),
@@ -136,23 +139,24 @@ async fn argon2id_semaphore_and_dummy_verify_enforce_bounds() {
 #[tokio::test]
 async fn jwt_rejects_alg_none_wrong_alg_expired_nbf_and_mfa_challenge_bearer() {
     let app = build_router(make_lazy_state());
+    let keys = JwtKeys::from_secret(TEST_JWT_SECRET).unwrap();
     let uid = UserId::new_v4();
     let sid = Some(Uuid::new_v4());
 
-    let token = sign_access_token(TEST_JWT_SECRET, uid, false, sid).unwrap();
-    let claims = verify_access_token(TEST_JWT_SECRET, &token).unwrap();
+    let token = sign_access_token(&keys, uid, false, sid).unwrap();
+    let claims = verify_access_token(&keys, &token).unwrap();
     assert_eq!((claims.sub, claims.sid), (uid, sid));
 
     let future = Utc::now().timestamp() + ACCESS_TOKEN_TTL_SECS + 5;
     assert_eq!(
-        verify_access_token_at(TEST_JWT_SECRET, &token, future)
+        verify_access_token_at(&keys, &token, future)
             .unwrap_err()
             .code(),
         ErrorCode::TokenExpired
     );
     let early = Utc::now().timestamp() - 10;
     assert_eq!(
-        verify_access_token_at(TEST_JWT_SECRET, &token, early)
+        verify_access_token_at(&keys, &token, early)
             .unwrap_err()
             .code(),
         ErrorCode::Unauthorized
@@ -175,8 +179,8 @@ async fn jwt_rejects_alg_none_wrong_alg_expired_nbf_and_mfa_challenge_bearer() {
     }
 
     // mfa_challenge_token MUST NOT pass Bearer auth
-    let mfa_chal = sign_mfa_challenge_token(TEST_JWT_SECRET, uid, false).unwrap();
-    assert!(verify_access_token(TEST_JWT_SECRET, &mfa_chal).is_err());
+    let mfa_chal = sign_mfa_challenge_token(&keys, uid, false).unwrap();
+    assert!(verify_access_token(&keys, &mfa_chal).is_err());
     let (st, _, _) = req_json(
         &app,
         Method::GET,
@@ -225,86 +229,76 @@ fn totp_aes_gcm_aad_tamper_and_recovery_codes_work() {
 
 #[tokio::test]
 async fn step_up_ws_ticket_and_rate_limiter_work_without_pg() {
+    async fn put_su(s: &AppState, k: &str, u: UserId, w: WorkspaceId, sid: Uuid) {
+        s.ephemeral_tokens
+            .insert_async(
+                k,
+                EphemeralTokenPayload::step_up(u, w, sid),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+    }
     let state = make_lazy_state();
     let (uid, other_uid) = (UserId::new_v4(), UserId::new_v4());
     let (ws1, ws2) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let sid = Uuid::new_v4();
 
     // StepUpVerified single-use, replay, cross-kind WsTicket, and wrong-user rejection
-    state
-        .ephemeral_tokens
-        .insert(
-            "su-1",
-            EphemeralTokenPayload::step_up(uid, ws1, sid),
-            Duration::from_secs(30),
-        )
-        .unwrap();
+    put_su(&state, "su-1", uid, ws1, sid).await;
     let mut headers = HeaderMap::new();
     headers.insert("x-step-up-token", HeaderValue::from_static("su-1"));
     assert!(
-        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1).is_ok()
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1)
+            .await
+            .is_ok()
     );
     assert_eq!(
         StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1)
+            .await
             .unwrap_err()
             .code(),
         ErrorCode::StepUpRequired
     );
 
-    let t_pty = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Pty, true).unwrap();
+    let t_pty = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Pty, true)
+        .await
+        .unwrap();
     headers.insert("x-step-up-token", HeaderValue::from_str(&t_pty).unwrap());
-    assert_eq!(
-        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1)
-            .unwrap_err()
-            .code(),
-        ErrorCode::StepUpRequired
-    );
+    let su_pty =
+        StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, uid, ws1).await;
+    assert_eq!(su_pty.unwrap_err().code(), ErrorCode::StepUpRequired);
     let (pty_user, pty_step) = consume_ws_ticket(&state, &t_pty, WsScope::Pty, ws1)
         .await
         .unwrap();
-    assert_eq!(pty_user.user_id, uid);
-    assert!(pty_step);
+    assert_eq!((pty_user.user_id, pty_step), (uid, true));
 
-    state
-        .ephemeral_tokens
-        .insert(
-            "su-2",
-            EphemeralTokenPayload::step_up(uid, ws1, sid),
-            Duration::from_secs(30),
-        )
-        .unwrap();
+    put_su(&state, "su-2", uid, ws1, sid).await;
     headers.insert("x-step-up-token", HeaderValue::from_static("su-2"));
-    assert_eq!(
+    let su_other =
         StepUpVerified::consume_from_headers(&state.ephemeral_tokens, &headers, other_uid, ws1)
-            .unwrap_err()
-            .code(),
-        ErrorCode::StepUpRequired
-    );
+            .await;
+    assert_eq!(su_other.unwrap_err().code(), ErrorCode::StepUpRequired);
 
     // ws-ticket single-use + scope/workspace mismatch + cross-kind
-    let t_logs = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false).unwrap();
+    let t_logs = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false)
+        .await
+        .unwrap();
     let (auth_user, step_up) = consume_ws_ticket(&state, &t_logs, WsScope::Logs, ws1)
         .await
         .unwrap();
-    assert_eq!(auth_user.user_id, uid);
-    assert!(!step_up);
-    assert_eq!(
-        consume_ws_ticket(&state, &t_logs, WsScope::Logs, ws1)
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::Unauthorized
-    );
+    assert_eq!((auth_user.user_id, step_up), (uid, false));
+    let replay_logs = consume_ws_ticket(&state, &t_logs, WsScope::Logs, ws1).await;
+    assert_eq!(replay_logs.unwrap_err().code(), ErrorCode::Unauthorized);
 
-    let t_exec = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Exec, false).unwrap();
-    assert_eq!(
-        consume_ws_ticket(&state, &t_exec, WsScope::Pty, ws1)
-            .await
-            .unwrap_err()
-            .code(),
-        ErrorCode::Forbidden
-    );
-    let t_ws = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false).unwrap();
+    let t_exec = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Exec, false)
+        .await
+        .unwrap();
+    let mismatch_scope = consume_ws_ticket(&state, &t_exec, WsScope::Pty, ws1).await;
+    assert_eq!(mismatch_scope.unwrap_err().code(), ErrorCode::Forbidden);
+    let t_ws = issue_ws_ticket(&state, uid, false, ws1, Some(sid), WsScope::Logs, false)
+        .await
+        .unwrap();
     assert_eq!(
         consume_ws_ticket(&state, &t_ws, WsScope::Logs, ws2)
             .await
@@ -314,15 +308,17 @@ async fn step_up_ws_ticket_and_rate_limiter_work_without_pg() {
     );
     state
         .ephemeral_tokens
-        .insert(
+        .insert_async(
             "su-kind",
             EphemeralTokenPayload::step_up(uid, ws1, sid),
             Duration::from_secs(30),
         )
+        .await
         .unwrap();
     let kind_check = state
         .ephemeral_tokens
-        .consume("su-kind", EphemeralTokenKind::WsTicket);
+        .consume_async("su-kind", EphemeralTokenKind::WsTicket)
+        .await;
     assert!(kind_check.is_none());
 
     // Rate-limiter 429 RATE_LIMITED + Retry-After on POST /api/v1/auth/login

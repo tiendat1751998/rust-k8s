@@ -14,7 +14,6 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
-use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
@@ -38,7 +37,9 @@ use k8s_agent::config::AgentConfig;
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::telemetry_proc::{ProcCollector, parse_df_posix_output};
 use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, connect_once};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{
+    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -74,9 +75,12 @@ fn make_in_memory_state(store: Arc<InMemoryNodeStore>) -> (AppState, Arc<TunnelH
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let (event_tx, _rx) = broadcast::channel(32);
     let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
+    let cfg = test_config();
     let state = AppState {
         pool,
-        config: test_config(),
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub.clone(),
@@ -463,9 +467,9 @@ async fn pg16_unnest_ingest_idempotent_rollup_overview_nulls_and_range_tiers() {
             assert_eq!(r1m.try_get::<i32, _>("sample_count").unwrap(), 2);
 
             let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let state = AppState::new(app_pool.clone(), test_config(), readiness, Arc::new(AtomicBool::new(true)), CancellationToken::new());
+            let state = AppState::try_new(app_pool.clone(), test_config(), readiness, Arc::new(AtomicBool::new(true)), CancellationToken::new()).unwrap();
             let app = build_router(state.clone());
-            let jwt = sign_access_token(state.config.jwt_secret(), user_id, false, None).unwrap();
+            let jwt = create_test_session_jwt(&app_pool, &state, user_id, ws, false).await?;
 
             let (ov_st, ov_json) = get_json_authed(&app, "/api/v1/metrics/overview", &jwt, &ws.to_string()).await;
             assert_eq!((ov_st, ov_json["data"]["total_nodes"].as_i64(), ov_json["data"]["online_nodes"].as_i64()), (StatusCode::OK, Some(2), Some(1)));

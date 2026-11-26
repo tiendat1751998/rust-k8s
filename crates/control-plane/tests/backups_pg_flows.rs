@@ -21,18 +21,14 @@ use control_plane::backups::{BackupRunStatus, BackupTriggerKind};
 use control_plane::config::AppConfig;
 use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::HeartbeatTiming;
-use control_plane::telemetry::TelemetryIngestBuffer;
-use control_plane::{
-    AppState, EphemeralTokenPayload, EphemeralTokenStore, TunnelHub, build_router,
-};
+use control_plane::{AppState, EphemeralTokenPayload, build_router};
 use k8s_agent::backup::{BackupRequest, BackupRuntimeConfig, execute_run_backup};
 use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sqlx::Row;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -109,25 +105,33 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
 
             let cfg = pg_app_config(&app_url);
             let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let (event_tx, _rx) = broadcast::channel(16);
-            let state = AppState {
-                pool: app_pool.clone(),
-                config: cfg.clone(),
+            let state = AppState::try_new(
+                app_pool.clone(),
+                cfg.clone(),
                 readiness,
-                tunnel_liveness: Arc::new(AtomicBool::new(true)),
-                tunnel_hub: Arc::new(TunnelHub::with_timing(HeartbeatTiming::default())),
-                ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-                event_tx,
-                telemetry_ingest: TelemetryIngestBuffer::new(),
-                shutdown: CancellationToken::new(),
-            };
+                Arc::new(AtomicBool::new(true)),
+                CancellationToken::new(),
+            )
+            .unwrap();
             let app = build_router(state.clone());
 
+            let sid = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO auth_sessions (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
+                 VALUES ($1, $2, $3, 'refresh', $4, now() + interval '1 hour')",
+            )
+            .bind(sid)
+            .bind(admin_id.as_uuid())
+            .bind(ws.as_uuid())
+            .bind(format!("pg-bk-sess-{sid}"))
+            .execute(&app_pool)
+            .await
+            .map_err(|e| format!("insert session: {e}"))?;
             let jwt = control_plane::auth::jwt::sign_access_token(
-                cfg.jwt_secret(),
+                &state.jwt_keys,
                 admin_id,
                 false,
-                None,
+                Some(sid),
             )
             .map_err(|e| format!("sign jwt: {e:?}"))?;
 
@@ -333,11 +337,12 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
             // 5. Admin + Step-Up /restore records step_up=true audit_event & never logs priv key
             state
                 .ephemeral_tokens
-                .insert(
+                .insert_async(
                     "sup-pg-restore",
-                    EphemeralTokenPayload::step_up(admin_id, ws, Uuid::new_v4()),
+                    EphemeralTokenPayload::step_up(admin_id, ws, sid),
                     Duration::from_secs(30),
                 )
+                .await
                 .unwrap();
             let restore_resp = app
                 .clone()

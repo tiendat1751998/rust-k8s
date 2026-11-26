@@ -127,7 +127,10 @@ pub(crate) fn resolve_masked_secret(
                         format!("masked {field_name} placeholder has no matching stored secret"),
                     ));
                 };
-                if trimmed == "[REDACTED]" || trimmed == mask_channel_secret(stored) {
+                if trimmed == "[CONFIGURED]"
+                    || trimmed == "[REDACTED]"
+                    || trimmed == mask_channel_secret(stored)
+                {
                     return Ok(Some(stored.to_owned()));
                 }
                 return Err(AppError::new(
@@ -161,9 +164,12 @@ pub async fn test_channel(
             .await?;
     tx.commit().await?;
 
-    let stored = stored_opt
+    let stored_raw = stored_opt
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "workspace not found"))?
         .0;
+    let stored =
+        crate::crypto::decrypt_settings_secrets(&state.crypto, ws.workspace_id, &stored_raw)
+            .await?;
     let notifier = NotifierClient::from_config(&state.config);
     let outcome = execute_channel_test(&notifier, ws.workspace_id, &stored, &req).await;
 

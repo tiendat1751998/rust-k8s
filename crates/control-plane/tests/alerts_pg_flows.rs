@@ -15,7 +15,6 @@ use axum::routing::post;
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::alerts::{NotifierClient, evaluate_workspace_alerts_at};
-use control_plane::auth::jwt::sign_access_token;
 use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
     begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
@@ -23,7 +22,9 @@ use control_plane::db::{
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::telemetry::ingest::{QueuedMetricSample, flush_workspace_samples};
 use control_plane::{AppState, SystemEvent, build_router};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{
+    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -156,9 +157,9 @@ async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
             tx.commit().await.unwrap();
 
             let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
-            let state = AppState::new(app_pool.clone(), test_config(), readiness, Arc::new(AtomicBool::new(true)), CancellationToken::new());
+            let state = AppState::try_new(app_pool.clone(), test_config(), readiness, Arc::new(AtomicBool::new(true)), CancellationToken::new()).unwrap();
             let app = build_router(state.clone());
-            let jwt = sign_access_token(state.config.jwt_secret(), user_id, false, None).unwrap();
+            let jwt = create_test_session_jwt(&app_pool, &state, user_id, ws, false).await?;
             let ws_s = ws.to_string();
 
             // Empty SLO must report measured_samples: 0, actual_pct: null and reflect updated workspace SLO

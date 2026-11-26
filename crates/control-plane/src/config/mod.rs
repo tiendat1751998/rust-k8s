@@ -1,5 +1,7 @@
 //! Fail-fast environment configuration centralizing all `std::env` reads and secret redaction.
 
+pub mod auth_ext;
+pub mod aws;
 mod parsers;
 pub mod sections;
 
@@ -16,6 +18,8 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 use zeroize::Zeroize;
 
+pub use auth_ext::{JwtKeyConfig, OidcProviderConfig};
+pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use sections::{
     BootstrapConfig, DatabasePoolConfig, IpCidr, JwtAndTotpConfig, MasterEncryptionKey,
     RetentionConfig, SloConfig, TimingsConfig, TransportSecurityConfig,
@@ -36,10 +40,15 @@ pub struct AppConfig {
     pub database_url: SecretString,
     pub migrator_database_url: Option<SecretString>,
     pub control_plane_addr: SocketAddr,
-    pub jwt_secret: SecretString,
-    pub master_encryption_key: MasterEncryptionKey,
+    pub jwt_secret: Option<SecretString>,
+    pub jwt_keys: JwtKeyConfig,
+    pub crypto: CryptoConfig,
+    pub aws: AwsEnvConfig,
     pub db_pool: DatabasePoolConfig,
     pub security: TransportSecurityConfig,
+    pub trusted_proxy_cidrs: Vec<IpCidr>,
+    pub oidc_providers: Vec<OidcProviderConfig>,
+    pub internal_mesh_shared_secret: Option<SecretString>,
     pub public_control_plane_url: Option<String>,
     pub telegram_api_base_url: String,
     pub jwt_and_totp: JwtAndTotpConfig,
@@ -58,7 +67,30 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Loads and validates configuration from the process environment.
+    /// Loads and validates configuration from process env, applying optional AWS Secrets Manager overlay.
+    pub async fn load_from_env() -> anyhow::Result<Self> {
+        let mut map: HashMap<String, String> = std::env::vars().collect();
+        let overlay_res = async {
+            let aws_peek = aws::peek_aws_env_config(&map)?;
+            if let Some(ref secret_id) = aws_peek.secrets_manager_secret_id {
+                crate::aws::secrets_manager::load_boot_secret_overlay(
+                    &aws_peek, secret_id, &mut map,
+                )
+                .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = overlay_res {
+            for mut leftover in map.into_values() {
+                leftover.zeroize();
+            }
+            return Err(err);
+        }
+        Self::from_vars(map)
+    }
+
+    /// Loads and validates configuration synchronously from the process environment.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_vars(std::env::vars())
     }
@@ -91,12 +123,15 @@ impl AppConfig {
             .map(ExposeSecret::expose_secret)
     }
 
-    pub fn jwt_secret(&self) -> &str {
-        self.jwt_secret.expose_secret()
+    pub fn jwt_secret(&self) -> Option<&str> {
+        self.jwt_secret.as_ref().map(ExposeSecret::expose_secret)
     }
 
-    pub const fn master_encryption_key(&self) -> &[u8; MASTER_KEY_BYTES] {
-        self.master_encryption_key.as_bytes()
+    pub fn master_encryption_key(&self) -> Option<&[u8; MASTER_KEY_BYTES]> {
+        self.crypto
+            .master_encryption_key
+            .as_ref()
+            .map(MasterEncryptionKey::as_bytes)
     }
 
     pub fn cors_origins(&self) -> &[HeaderValue] {
@@ -122,10 +157,24 @@ impl fmt::Debug for AppConfig {
                 &self.migrator_database_url.as_ref().map(|_| "[REDACTED]"),
             )
             .field("control_plane_addr", &self.control_plane_addr)
-            .field("jwt_secret", &"[REDACTED]")
-            .field("master_encryption_key", &self.master_encryption_key)
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("jwt_keys", &self.jwt_keys)
+            .field("crypto", &self.crypto)
+            .field("aws", &self.aws)
             .field("db_pool", &self.db_pool)
             .field("security", &self.security)
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("oidc_providers", &self.oidc_providers)
+            .field(
+                "internal_mesh_shared_secret",
+                &self
+                    .internal_mesh_shared_secret
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
             .field("public_control_plane_url", &self.public_control_plane_url)
             .field("telegram_api_base_url", &self.telegram_api_base_url)
             .field("jwt_and_totp", &self.jwt_and_totp)
@@ -187,20 +236,21 @@ pub(super) fn parse_bind_addr(raw: Option<String>) -> anyhow::Result<SocketAddr>
     }
 }
 
-pub(super) fn parse_jwt_secret(raw: Option<String>) -> anyhow::Result<SecretString> {
-    let mut val = raw.context("JWT_SECRET is required")?;
+pub(super) fn parse_optional_jwt_secret(
+    raw: Option<String>,
+) -> anyhow::Result<Option<SecretString>> {
+    let Some(mut val) = raw else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        val.zeroize();
+        return Ok(None);
+    }
     if val.trim().len() < MIN_JWT_SECRET_BYTES {
         val.zeroize();
         bail!("JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} bytes");
     }
-    parsers::trim_to_secret(val).context("JWT_SECRET is required")
-}
-
-pub(super) fn parse_master_key(raw: Option<String>) -> anyhow::Result<MasterEncryptionKey> {
-    let mut val = raw.context("MASTER_ENCRYPTION_KEY is required")?;
-    let res = MasterEncryptionKey::parse_hex(&val);
-    val.zeroize();
-    res
+    Ok(parsers::trim_to_secret(val))
 }
 
 pub(super) fn parse_cors_origins(raw: Option<String>) -> anyhow::Result<Vec<HeaderValue>> {
@@ -277,7 +327,10 @@ pub(super) fn parse_private_webhook_cidrs(raw: Option<String>) -> anyhow::Result
     let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
         return Ok(Vec::new());
     };
-    trimmed.split(',').map(IpCidr::parse).collect()
+    trimmed
+        .split(',')
+        .map(|part| IpCidr::parse(part).map_err(anyhow::Error::msg))
+        .collect()
 }
 
 pub(super) type S3AuditorFields = (

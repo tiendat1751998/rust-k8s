@@ -40,8 +40,9 @@ pub fn paginated_json<T: Serialize>(
 
 /// Builds the base HTTP router with configured auth rate limits, timeouts, CORS, and security headers.
 pub fn build_router(state: AppState) -> Router {
-    let auth_runtime = Arc::new(AuthRuntime::with_rate_limiter(AuthRateLimiter::new(
+    let auth_runtime = Arc::new(AuthRuntime::with_rate_limiter(AuthRateLimiter::with_pool(
         state.config.auth_rate_limit,
+        state.pool.clone(),
     )));
     let rest_routes = Router::new()
         .nest("/api/v1/auth", build_auth_router(auth_runtime))

@@ -71,7 +71,9 @@ fn make_lazy_state() -> AppState {
     let (event_tx, _rx) = broadcast::channel(16);
     AppState {
         pool,
-        config: cfg,
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: Arc::new(TunnelHub::with_timing(HeartbeatTiming::default())),

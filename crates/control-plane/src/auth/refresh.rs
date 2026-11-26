@@ -234,7 +234,7 @@ pub async fn refresh(
     tx.commit().await?;
 
     let access_token = sign_access_token_with_config(
-        state.config.jwt_secret(),
+        &state.jwt_keys,
         &state.config.jwt_and_totp,
         user_id,
         is_superadmin,

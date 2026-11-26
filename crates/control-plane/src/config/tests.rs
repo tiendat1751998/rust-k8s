@@ -242,3 +242,98 @@ fn rejects_query_fragment_and_userinfo_in_base_urls() {
         }
     }
 }
+
+#[test]
+fn parses_kms_keyring_trusted_proxies_eddsa_pem_and_oidc_configs() {
+    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+
+    // 1. CRYPTO_BACKEND=kms requires KMS_KEY_ID and succeeds with AWS_REGION
+    let kms_missing = with_override("CRYPTO_BACKEND", "kms");
+    assert!(AppConfig::from_vars(kms_missing).is_err());
+
+    let mut kms_ok = with_override("CRYPTO_BACKEND", "kms");
+    kms_ok.push(("KMS_KEY_ID", "alias/k8sagents-prod"));
+    kms_ok.push(("AWS_REGION", "ap-southeast-1"));
+    let kms_cfg = AppConfig::from_vars(kms_ok).unwrap();
+    assert_eq!(kms_cfg.crypto.backend, CryptoBackend::Kms);
+    assert_eq!(
+        kms_cfg.crypto.kms_key_id.as_deref(),
+        Some("alias/k8sagents-prod")
+    );
+
+    // 2. ENCRYPTION_KEYRING_JSON + ENCRYPTION_ACTIVE_KEY_VERSION
+    let mut ring_vars = valid_env();
+    let k2 = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+    let ring_json = format!(r#"{{"2": "{k2}"}}"#);
+    ring_vars.push(("ENCRYPTION_KEYRING_JSON", &ring_json));
+    ring_vars.push(("ENCRYPTION_ACTIVE_KEY_VERSION", "2"));
+    let ring_cfg = AppConfig::from_vars(ring_vars).unwrap();
+    assert_eq!(ring_cfg.crypto.active_key_version, 2);
+    assert!(ring_cfg.crypto.local_key_for_version(1).is_some());
+    assert!(ring_cfg.crypto.local_key_for_version(2).is_some());
+
+    let mut bad_active = valid_env();
+    bad_active.push(("ENCRYPTION_ACTIVE_KEY_VERSION", "99"));
+    assert!(AppConfig::from_vars(bad_active).is_err());
+
+    // 3. TRUSTED_PROXY_CIDRS IPv4 + IPv6
+    let mut proxy_vars = valid_env();
+    proxy_vars.push(("TRUSTED_PROXY_CIDRS", "10.0.0.0/8, fd00::/8"));
+    let proxy_cfg = AppConfig::from_vars(proxy_vars).unwrap();
+    assert_eq!(proxy_cfg.trusted_proxy_cidrs.len(), 2);
+    assert!(AppConfig::from_vars(with_override("TRUSTED_PROXY_CIDRS", "not-a-cidr")).is_err());
+
+    // 4. JWT_SIGNING_KEY_PEM without JWT_SECRET + JWT_VERIFYING_KEYS_JSON + Debug redaction
+    let sk = SigningKey::from_bytes(&[0x19u8; 32]);
+    let old_vk = SigningKey::from_bytes(&[0x2Au8; 32]).verifying_key();
+    let pem = sk.to_pkcs8_pem(Default::default()).unwrap();
+    let old_spki = old_vk.to_public_key_pem(Default::default()).unwrap();
+    let vk_json = serde_json::json!({ "old-k1": old_spki }).to_string();
+
+    let mut ed_vars: Vec<(&str, &str)> = valid_env()
+        .into_iter()
+        .filter(|(k, _)| *k != "JWT_SECRET")
+        .collect();
+    ed_vars.push(("JWT_SIGNING_KEY_PEM", pem.as_str()));
+    ed_vars.push(("JWT_SIGNING_KID", "active-k2"));
+    ed_vars.push(("JWT_VERIFYING_KEYS_JSON", &vk_json));
+    let ed_cfg = AppConfig::from_vars(ed_vars).unwrap();
+    assert!(ed_cfg.jwt_secret().is_none());
+    assert_eq!(ed_cfg.jwt_keys.signing_kid.as_deref(), Some("active-k2"));
+    assert!(ed_cfg.jwt_keys.verifying_keys_pem.contains_key("old-k1"));
+    assert!(!format!("{ed_cfg:?}").contains("BEGIN PRIVATE KEY"));
+
+    // 5. OIDC_PROVIDERS_JSON validation & client_secret redaction
+    let oidc_json = serde_json::json!([{
+        "slug": "okta-prod",
+        "display_name": "Okta SSO",
+        "issuer_url": "https://sso.example.com/oauth2/default/",
+        "client_id": "client-123",
+        "client_secret": "super-secret-oidc-val",
+        "scopes": ["profile", "email"]
+    }])
+    .to_string();
+    let mut oidc_vars = valid_env();
+    oidc_vars.push(("OIDC_PROVIDERS_JSON", &oidc_json));
+    let oidc_cfg = AppConfig::from_vars(oidc_vars).unwrap();
+    assert_eq!(oidc_cfg.oidc_providers.len(), 1);
+    assert_eq!(
+        oidc_cfg.oidc_providers[0].issuer_url,
+        "https://sso.example.com/oauth2/default"
+    );
+    assert_eq!(
+        oidc_cfg.oidc_providers[0].scopes,
+        vec!["openid", "profile", "email"]
+    );
+    assert!(!format!("{oidc_cfg:?}").contains("super-secret-oidc-val"));
+
+    let dup_oidc = serde_json::json!([
+        {"slug": "idp", "display_name": "A", "issuer_url": "https://a.example.com", "client_id": "1", "client_secret": "s1"},
+        {"slug": "idp", "display_name": "B", "issuer_url": "https://b.example.com", "client_id": "2", "client_secret": "s2"}
+    ])
+    .to_string();
+    let mut dup_vars = valid_env();
+    dup_vars.push(("OIDC_PROVIDERS_JSON", &dup_oidc));
+    assert!(AppConfig::from_vars(dup_vars).is_err());
+}

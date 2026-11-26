@@ -2,8 +2,10 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use common::{NodeId, UserId, WorkspaceId};
+use control_plane::AppState;
+use control_plane::auth::jwt::sign_access_token;
 use control_plane::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use futures_util::FutureExt;
 use serde_json::json;
@@ -208,4 +210,31 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
         .bind(&user_uuids)
         .execute(&pool)
         .await;
+}
+
+#[allow(dead_code)]
+pub async fn create_test_session_jwt(
+    pool: &PgPool,
+    state: &AppState,
+    user_id: UserId,
+    workspace_id: WorkspaceId,
+    is_superadmin: bool,
+) -> Result<String, String> {
+    let sid = Uuid::new_v4();
+    let expires_at = Utc::now() + ChronoDuration::hours(1);
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
+         VALUES ($1, $2, $3, 'refresh', $4, $5)",
+    )
+    .bind(sid)
+    .bind(user_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .bind(format!("test-sess-hash-{sid}"))
+    .bind(expires_at)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("insert test session: {e}"))?;
+
+    sign_access_token(&state.jwt_keys, user_id, is_superadmin, Some(sid))
+        .map_err(|e| format!("sign test jwt: {e:?}"))
 }

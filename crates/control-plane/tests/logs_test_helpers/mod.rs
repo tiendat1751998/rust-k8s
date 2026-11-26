@@ -90,7 +90,9 @@ pub fn make_state(store: Arc<InMemoryNodeStore>) -> (AppState, Arc<TunnelHub>) {
     let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
     let state = AppState {
         pool,
-        config: cfg,
+        config: cfg.clone(),
+        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
+        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
         readiness,
         tunnel_liveness: Arc::new(AtomicBool::new(true)),
         tunnel_hub: hub.clone(),

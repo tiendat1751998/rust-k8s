@@ -15,7 +15,7 @@ use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::inventory::InMemoryNodeStore;
 use control_plane::inventory::clusters::{
     ClusterKind, ClusterStatus, ClusterSummary, decrypt_kubeconfig, encrypt_kubeconfig,
-    probe_kubernetes_clusters_once, status_for_probe_error,
+    encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once, status_for_probe_error,
 };
 use control_plane::workloads::k8s_client::{
     K8S_CONNECT_TIMEOUT, K8sClient, K8sEndpointPolicy, is_ssrf_blocked_ip, resolve_and_pin,
@@ -23,7 +23,9 @@ use control_plane::workloads::k8s_client::{
 };
 use control_plane::{EphemeralTokenPayload, build_router};
 use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{
+    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+};
 use serde_json::json;
 use sqlx::Row;
 use tokio::net::TcpListener;
@@ -227,24 +229,28 @@ async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nul
                 Some((uid, &format!("k8s-{suffix}@ex.test"))),
             )
             .await?;
-            let state = control_plane::AppState::new(
+            let state = control_plane::AppState::try_new(
                 app_pool.clone(),
                 test_config(),
                 tokio::sync::watch::channel(control_plane::http::probes::ReadinessSnapshot::initial()).1,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 CancellationToken::new(),
-            );
+            )
+            .unwrap();
             let app = build_router(state.clone());
 
             let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
-            let enc = encrypt_kubeconfig(state.config.master_encryption_key(), ws, cluster_id, b"token").unwrap();
+            let enc = encrypt_kubeconfig_with_cipher(&state.crypto, ws, cluster_id, b"token")
+                .await
+                .unwrap();
             sqlx::query(
-                "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, status) \
-                 VALUES ($1, $2, 'lan-c1', 'kubernetes', 'https://192.0.2.1:6443', $3, 'healthy')",
+                "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, status) \
+                 VALUES ($1, $2, 'lan-c1', 'kubernetes', 'https://192.0.2.1:6443', $3, $4, 'healthy')",
             )
             .bind(cluster_id.as_uuid())
             .bind(ws.as_uuid())
-            .bind(enc)
+            .bind(enc.ciphertext)
+            .bind(enc.key_version)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -261,7 +267,7 @@ async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nul
             .unwrap();
             tx.commit().await.unwrap();
 
-            let _ = probe_kubernetes_clusters_once(&app_pool, state.config.master_encryption_key(), None)
+            let _ = probe_kubernetes_clusters_once(&app_pool, &state.crypto, None)
                 .await
                 .unwrap();
             let mut tx2 = begin_workspace_tx(&app_pool, ws).await.unwrap();
@@ -280,10 +286,11 @@ async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nul
             assert!(crow.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("checked_at").unwrap().is_some());
             assert_eq!(linked, Some(cluster_id.as_uuid()), "timeout must NOT unlink nodes.cluster_id");
 
-            let jwt = control_plane::auth::jwt::sign_access_token(state.config.jwt_secret(), uid, false, None).unwrap();
+            let jwt = create_test_session_jwt(&app_pool, &state, uid, ws, false).await?;
             state
                 .ephemeral_tokens
-                .insert("su-pg-del", EphemeralTokenPayload::step_up(uid, ws, Uuid::nil()), Duration::from_secs(30))
+                .insert_async("su-pg-del", EphemeralTokenPayload::step_up(uid, ws, Uuid::nil()), Duration::from_secs(30))
+                .await
                 .unwrap();
             let resp = tower::ServiceExt::oneshot(
                 app,

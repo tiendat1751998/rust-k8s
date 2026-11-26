@@ -72,6 +72,8 @@ hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 x25519-dalek = { version = "2.0", features = ["zeroize", "static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem", "zeroize"] }
+rsa = { version = "0.9", features = ["sha2"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 zstd = "0.13"

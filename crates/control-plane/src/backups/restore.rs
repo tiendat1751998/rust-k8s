@@ -212,6 +212,7 @@ pub async fn restore_run(
         dry_run: req.dry_run,
         x25519_private_key: wire_private_key,
         presigned_get_url,
+        expected_sha256_manifest: None,
     };
 
     let state_bg = state.clone();

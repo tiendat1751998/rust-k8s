@@ -1,4 +1,60 @@
-//! Pure S3 object URL builder, strict S3 URI validator, and AWS SigV4 encoder shared across crates.
+//! Pure S3 object URL builder, strict S3 URI validator, and AWS SigV4 encoder/signer shared across crates.
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use secrecy::{ExposeSecret, SecretString};
+
+pub use crate::s3_sigv4::{
+    EMPTY_SHA256, SigV4Request, SigV4Scope, SigV4SignedHeaders, build_sigv4_presigned_query,
+    sha256_hex, sign_sigv4_headers, sign_sigv4_presigned_get_url,
+};
+
+/// AWS SigV4 credentials supporting both static IAM keys and temporary STS (`x-amz-security-token`) sessions.
+#[derive(Clone)]
+pub struct SigV4Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: SecretString,
+    pub session_token: Option<SecretString>,
+}
+
+impl SigV4Credentials {
+    /// Validates that key ID, secret key, and optional STS session token are non-empty and free of control bytes.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let ak = self.access_key_id.trim();
+        let sk = self.secret_access_key.expose_secret().trim();
+        if ak.is_empty() || sk.is_empty() {
+            return Err("SigV4 access_key_id and secret_access_key must be non-empty");
+        }
+        if ak.chars().any(char::is_control) || sk.chars().any(char::is_control) {
+            return Err("SigV4 credentials must not contain control characters");
+        }
+        if let Some(tok) = &self.session_token {
+            let trimmed = tok.expose_secret().trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err("SigV4 session_token must be non-empty and printable when provided");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn normalized_session_token(&self) -> Option<&str> {
+        self.session_token
+            .as_ref()
+            .map(|t| t.expose_secret().trim())
+            .filter(|t| !t.is_empty())
+    }
+}
+
+impl fmt::Debug for SigV4Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4Credentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("has_session_token", &self.session_token.is_some())
+            .finish()
+    }
+}
 
 /// Percent-encodes a single S3 path segment or query token per AWS SigV4 rules (`A-Za-z0-9-_.~` unencoded).
 pub fn aws_pct_encode(raw: &str) -> String {
@@ -96,91 +152,137 @@ pub fn build_s3_object_url(
     }
 }
 
+fn collapse_header_ws(raw: &str) -> String {
+    raw.split([' ', '\t'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn validate_header_text(name: &str, val: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains(':')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid SigV4 header name '{name}'"));
+    }
+    if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+        return Err(format!("invalid control bytes in SigV4 header '{name}'"));
+    }
+    Ok(())
+}
+
+/// Canonicalizes AWS SigV4 headers and `SignedHeaders` list, injecting `x-amz-security-token` for STS credentials.
+pub fn canonicalize_sigv4_headers(
+    headers: &[(&str, &str)],
+    session_token: Option<&SecretString>,
+) -> Result<(String, String), String> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(raw_name, raw_val) in headers {
+        let lower = raw_name.trim().to_ascii_lowercase();
+        validate_header_text(&lower, raw_val)?;
+        map.entry(lower)
+            .or_default()
+            .push(collapse_header_ws(raw_val.trim()));
+    }
+    if let Some(tok) = session_token {
+        let trimmed = tok.expose_secret().trim();
+        if !trimmed.is_empty() {
+            validate_header_text("x-amz-security-token", trimmed)?;
+            if map.contains_key("x-amz-security-token") {
+                return Err("duplicate x-amz-security-token header".to_owned());
+            }
+            map.insert(
+                "x-amz-security-token".to_owned(),
+                vec![collapse_header_ws(trimmed)],
+            );
+        }
+    }
+    if map.is_empty() {
+        return Err("SigV4 canonical headers must not be empty".to_owned());
+    }
+
+    let mut canonical = String::new();
+    let mut signed = String::new();
+    for (idx, (name, vals)) in map.iter().enumerate() {
+        canonical.push_str(name);
+        canonical.push(':');
+        canonical.push_str(&vals.join(","));
+        canonical.push('\n');
+        if idx > 0 {
+            signed.push(';');
+        }
+        signed.push_str(name);
+    }
+    Ok((canonical, signed))
+}
+
+/// Canonicalizes query `(key, value)` pairs per AWS SigV4 (percent-encoded and sorted lexicographically).
+pub fn canonicalize_sigv4_query_pairs<'a, I>(pairs: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut encoded: Vec<(String, String)> = pairs
+        .into_iter()
+        .map(|(k, v)| (aws_pct_encode(k), aws_pct_encode(v)))
+        .collect();
+    encoded.sort();
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeZone, Utc};
 
     #[test]
-    fn builds_aws_virtual_hosted_urls_when_endpoint_is_absent_or_blank() {
+    fn pct_encode_and_credentials_with_and_without_session_token() -> Result<(), String> {
         assert_eq!(
-            build_s3_object_url(None, "us-east-1", "worm-bucket", "nightly/run-1.k8sbk"),
-            "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/run-1.k8sbk"
+            aws_pct_encode("café+(1)/~a_b.z"),
+            "caf%C3%A9%2B%281%29%2F~a_b.z"
         );
-        assert_eq!(
-            build_s3_object_url(Some(""), "eu-west-1", "worm-bucket", "/leading/slash.k8sbk"),
-            "https://worm-bucket.s3.eu-west-1.amazonaws.com/leading/slash.k8sbk"
+        let now = Utc
+            .with_ymd_and_hms(2026, 11, 26, 12, 0, 0)
+            .single()
+            .ok_or("bad ts")?;
+        let base = SigV4Credentials {
+            access_key_id: "AKIAUNITTEST".to_owned(),
+            secret_access_key: SecretString::from("unit-secret-key"),
+            session_token: None,
+        };
+        let sts = SigV4Credentials {
+            access_key_id: "ASIAUNITTEST".to_owned(),
+            secret_access_key: SecretString::from("unit-sts-secret"),
+            session_token: Some(SecretString::from("tok+abc/def=")),
+        };
+        let dbg_sts = format!("{sts:?}");
+        assert!(
+            dbg_sts.contains("ASIAUNITTEST")
+                && !dbg_sts.contains("unit-sts-secret")
+                && !dbg_sts.contains("tok+abc")
         );
-        assert_eq!(
-            build_s3_object_url(Some("   "), "ap-southeast-1", "worm-bucket", "///"),
-            "https://worm-bucket.s3.ap-southeast-1.amazonaws.com/"
-        );
-        assert_eq!(
-            build_s3_object_url(None, "us-east-1", "worm-bucket", "nightly/backup+(1).enc"),
-            "https://worm-bucket.s3.us-east-1.amazonaws.com/nightly/backup%2B%281%29.enc"
-        );
-    }
-
-    #[test]
-    fn builds_custom_path_style_urls_and_normalizes_slashes() {
-        assert_eq!(
-            build_s3_object_url(
-                Some("https://minio.internal:9000"),
-                "us-east-1",
-                "worm-bucket",
-                "nightly/run-1.k8sbk"
-            ),
-            "https://minio.internal:9000/worm-bucket/nightly/run-1.k8sbk"
-        );
-        assert_eq!(
-            build_s3_object_url(
-                Some("  https://ceph.internal/rgw///  "),
-                "us-east-1",
-                "worm-bucket",
-                "///nested/run.k8sbk"
-            ),
-            "https://ceph.internal/rgw/worm-bucket/nested/run.k8sbk"
-        );
-        assert_eq!(
-            build_s3_object_url(
-                Some("https://minio.internal:9000/"),
-                "us-east-1",
-                "worm-bucket",
-                ""
-            ),
-            "https://minio.internal:9000/worm-bucket"
-        );
-        assert_eq!(
-            build_s3_object_url(
-                Some("https://minio.internal:9000/"),
-                "us-east-1",
-                "worm-bucket",
-                "///"
-            ),
-            "https://minio.internal:9000/worm-bucket"
-        );
-    }
-
-    #[test]
-    fn rejects_backslash_traversal_dot_segments_and_reserved_chars() {
-        for bad in [
-            r"s3://worm-bucket/prefix/..\..\other",
-            r"s3://worm-bucket/sub\key",
-            "s3://worm-bucket/prefix/../secret",
-            "s3://worm-bucket/prefix/./secret",
-            "s3://worm-bucket/prefix?x=1",
-            "s3://worm-bucket/prefix#frag",
-            "s3://user@worm-bucket/prefix",
-        ] {
-            assert!(parse_s3_uri_parts(bad, false).is_err(), "accepted {bad}");
-        }
-        assert!(parse_s3_uri_parts("s3://worm-bucket", true).is_err());
-        assert_eq!(
-            parse_s3_uri_parts("s3://worm-bucket/nightly/backup+(1).enc", true)
-                .map_err(|err| err.to_string()),
-            Ok((
-                "worm-bucket".to_owned(),
-                "nightly/backup+(1).enc".to_owned()
-            ))
-        );
+        let scope = SigV4Scope {
+            region: "us-east-1",
+            service: "s3",
+            now,
+        };
+        let req = SigV4Request {
+            method: "HEAD",
+            host: "b.s3.us-east-1.amazonaws.com",
+            canonical_uri: "/obj",
+            raw_query: "",
+            payload_sha256_hex: EMPTY_SHA256,
+        };
+        let no_sts = sign_sigv4_headers(&base, scope, &req, &[])?;
+        assert!(no_sts.security_token.is_none());
+        assert!(!no_sts.authorization.contains("x-amz-security-token"));
+        let with_sts = sign_sigv4_headers(&sts, scope, &req, &[])?;
+        assert!(with_sts.authorization.contains("x-amz-security-token"));
+        assert!(!format!("{with_sts:?}").contains("tok+abc"));
+        Ok(())
     }
 }

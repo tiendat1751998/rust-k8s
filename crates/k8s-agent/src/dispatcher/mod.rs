@@ -425,6 +425,7 @@ impl CommandHandler for AgentDispatcher {
                 dry_run,
                 x25519_private_key,
                 presigned_get_url,
+                expected_sha256_manifest: _,
             } => {
                 execute_restore_cmd(
                     &self.backup_cfg,

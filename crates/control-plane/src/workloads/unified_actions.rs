@@ -35,7 +35,7 @@ async fn authorize_k8s_mutation(
     namespace: &str,
     name: &str,
     payload: serde_json::Value,
-) -> Result<(), AppError> {
+) -> Result<Option<ClusterId>, AppError> {
     let scope = load_member_rbac_scope(state, ctx.ws.workspace_id, &ctx.auth).await?;
     scope.check_namespace(namespace)?;
     let resolved_cluster_id =
@@ -54,7 +54,8 @@ async fn authorize_k8s_mutation(
         payload,
         false,
     )
-    .await
+    .await?;
+    Ok(resolved_cluster_id)
 }
 
 /// `POST /api/v1/workloads/{runtime}/{id}/scale` (`operator+`, `0..=500` replicas).
@@ -86,7 +87,7 @@ pub async fn scale_unified_workload(
                     "only Kubernetes Deployments support scaling",
                 ));
             }
-            authorize_k8s_mutation(
+            let resolved_cluster_id = authorize_k8s_mutation(
                 &state,
                 &ctx,
                 body.cluster_id,
@@ -99,7 +100,7 @@ pub async fn scale_unified_workload(
             let client = require_k8s_client(
                 &state,
                 ctx.ws.workspace_id,
-                body.cluster_id,
+                resolved_cluster_id,
                 #[cfg(any(test, feature = "test-support"))]
                 ctx.k8s_ov.as_ref(),
             )
@@ -157,7 +158,7 @@ pub async fn restart_unified_workload(
                     "only Kubernetes Deployments support rolling restart",
                 ));
             }
-            authorize_k8s_mutation(
+            let resolved_cluster_id = authorize_k8s_mutation(
                 &state,
                 &ctx,
                 query.cluster_id,
@@ -170,7 +171,7 @@ pub async fn restart_unified_workload(
             let client = require_k8s_client(
                 &state,
                 ctx.ws.workspace_id,
-                query.cluster_id,
+                resolved_cluster_id,
                 #[cfg(any(test, feature = "test-support"))]
                 ctx.k8s_ov.as_ref(),
             )
@@ -232,7 +233,7 @@ pub async fn rollback_k8s_workload(
             "only Kubernetes Deployments support rollback",
         ));
     }
-    authorize_k8s_mutation(
+    let resolved_cluster_id = authorize_k8s_mutation(
         &state,
         &ctx,
         req.cluster_id,
@@ -245,7 +246,7 @@ pub async fn rollback_k8s_workload(
     let client = require_k8s_client(
         &state,
         ctx.ws.workspace_id,
-        req.cluster_id,
+        resolved_cluster_id,
         #[cfg(any(test, feature = "test-support"))]
         ctx.k8s_ov.as_ref(),
     )
@@ -274,7 +275,7 @@ pub async fn apply_k8s_workload(
     ctx.ws.require(WorkspaceRole::Operator)?;
     let default_ns = body.namespace.as_deref().unwrap_or("default");
     let validated = validate_k8s_apply_manifest(&body.manifest, default_ns)?;
-    authorize_k8s_mutation(
+    let resolved_cluster_id = authorize_k8s_mutation(
         &state,
         &ctx,
         body.cluster_id,
@@ -287,7 +288,7 @@ pub async fn apply_k8s_workload(
     let client = require_k8s_client(
         &state,
         ctx.ws.workspace_id,
-        body.cluster_id,
+        resolved_cluster_id,
         #[cfg(any(test, feature = "test-support"))]
         ctx.k8s_ov.as_ref(),
     )

@@ -164,9 +164,13 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
             let totp1 = TOTP::new(Algorithm::SHA1, 6, 1, 30, sec1, None, String::new()).unwrap();
             let totp2 = TOTP::new(Algorithm::SHA1, 6, 1, 30, sec2, None, String::new()).unwrap();
 
-            // 1. Scoped RBAC reads across unified K8s, Docker/Swarm reads, and drain_host
+            // 1. Scoped RBAC reads across unified K8s, Docker/Swarm reads, logs query/histogram, and drain_host
+            let plain_app = build_router(state.clone());
+            let unknown_cid = ClusterId::new_v4();
             assert_eq!(api_json(&app, Method::GET, "/api/v1/workloads?namespace=default", &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN);
             assert_eq!(api_json(&app, Method::GET, &format!("/api/v1/workloads?cluster_id={cid_b}"), &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(api_json(&plain_app, Method::GET, &format!("/api/v1/workloads?cluster_id={unknown_cid}"), &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(api_json(&plain_app, Method::GET, &format!("/api/v1/workloads?cluster_id={unknown_cid}"), &jwt1, &ws_s, &[], None).await.0, StatusCode::NOT_FOUND);
             let (st_wl, b_wl) = api_json(&app, Method::GET, &format!("/api/v1/workloads?cluster_id={cid_a}"), &jwt_op, &ws_s, &[], None).await;
             assert_eq!(st_wl, StatusCode::OK);
             assert!(b_wl["data"]["items"].as_array().unwrap().is_empty());
@@ -179,9 +183,13 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
                 format!("/api/v1/workloads/swarm/services?node_id={node_b}"),
                 format!("/api/v1/workloads/swarm/services/s1?node_id={node_b}"),
                 format!("/api/v1/workloads/swarm/nodes?node_id={node_b}"),
+                format!("/api/v1/logs/query?node_id={node_b}"),
+                format!("/api/v1/logs/histogram?node_id={node_b}"),
             ] {
                 assert_eq!(api_json(&app, Method::GET, &uri, &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN, "expected 403 for {uri}");
             }
+            assert_ne!(api_json(&app, Method::GET, &format!("/api/v1/logs/query?node_id={node_a}"), &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN);
+            assert_ne!(api_json(&app, Method::GET, &format!("/api/v1/logs/histogram?node_id={node_a}"), &jwt_op, &ws_s, &[], None).await.0, StatusCode::FORBIDDEN);
 
             let su_drain = issue_step_up_http(&migrator_pool, op_scoped, &app, &jwt_op, &ws_s, &totp1, Some((ACTION_HOST_DRAIN, &node_a.to_string()))).await;
             assert_eq!(api_json(&app, Method::POST, &format!("/api/v1/hosts/{node_a}/drain"), &jwt_op, &ws_s, &[("x-step-up-token", &su_drain)], None).await.0, StatusCode::FORBIDDEN);

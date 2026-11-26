@@ -71,6 +71,8 @@ pub async fn query_logs(
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log query params"))?;
     let node_id = parse_required_node_id(params.node_id.as_deref())?;
     let limit = clamp_limit(params.limit)?;
+    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+        .await?;
     let cmd = AgentCommand::QueryLogs {
         source: normalize_opt(params.source),
         query: normalize_opt(params.q),
@@ -122,6 +124,8 @@ pub async fn log_histogram(
             "window_secs and bucket_secs must produce 1..=240 buckets",
         ));
     }
+    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+        .await?;
 
     let cmd = AgentCommand::QueryLogHistogram {
         source: normalize_opt(params.source),

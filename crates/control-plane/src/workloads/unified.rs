@@ -2,23 +2,22 @@
 
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
-use common::{ClusterId, DomainError, ErrorCode, PageCursor, WorkspaceId, clamp_limit};
+use common::{ClusterId, ErrorCode, WorkspaceId, clamp_limit};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
-use crate::http::{ok_json, paginated_json};
+use crate::http::ok_json;
 
 use crate::workloads::docker::DockerWorkloadsAdapter;
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
 use crate::workloads::k8s::{
-    K8sResourceKind, WorkloadDetail, WorkloadSummary, WorkloadsListResponse, inspect_k8s_workload,
-    list_k8s_workloads, mask_env_pairs, parse_k8s_target,
+    K8sResourceKind, WorkloadDetail, WorkloadSummary, inspect_k8s_workload, list_k8s_workloads,
+    mask_env_pairs, parse_k8s_target,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::workloads::k8s::{K8sTestOverride, OptionalK8sOverride, resolve_workspace_k8s_client};
@@ -35,6 +34,7 @@ pub use crate::workloads::unified_dto::{
     ApplyManifestRequest, RollbackWorkloadRequest, ScaleWorkloadRequest, UnifiedExecWsQuery,
     UnifiedWorkloadsQuery, WorkloadTargetQuery,
 };
+use crate::workloads::unified_dto::{paginate_unified_workloads, parse_runtime_filter};
 
 pub(crate) async fn require_k8s_client(
     state: &AppState,
@@ -106,8 +106,15 @@ pub async fn list_unified_workloads(
     ws.require(WorkspaceRole::Viewer)?;
     let (scope, runtime_norm) = prepare_list_scope(&state, ws.workspace_id, &auth, &query).await?;
     let k8s_client = if runtime_norm.0 {
-        resolve_workspace_k8s_client(&state, ws.workspace_id, query.cluster_id, k8s_ov.as_ref())
-            .await?
+        let resolved_cluster_id =
+            check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_workspace_k8s_client(
+            &state,
+            ws.workspace_id,
+            resolved_cluster_id,
+            k8s_ov.as_ref(),
+        )
+        .await?
     } else {
         None
     };
@@ -137,7 +144,9 @@ pub async fn list_unified_workloads(
     ws.require(WorkspaceRole::Viewer)?;
     let (scope, runtime_norm) = prepare_list_scope(&state, ws.workspace_id, &auth, &query).await?;
     let k8s_client = if runtime_norm.0 {
-        resolve_workspace_k8s_client_pg(&state, ws.workspace_id, query.cluster_id).await?
+        let resolved_cluster_id =
+            check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+        resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id).await?
     } else {
         None
     };
@@ -169,25 +178,8 @@ async fn prepare_list_scope(
     {
         scope.check_namespace(ns)?;
     }
+    scope.check_explicit_cluster(query.cluster_id)?;
     Ok((scope, parse_runtime_filter(query.runtime.as_deref())?))
-}
-
-fn parse_runtime_filter(runtime: Option<&str>) -> Result<(bool, bool, bool), AppError> {
-    let norm = runtime
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("all")
-        .to_ascii_lowercase();
-    match norm.as_str() {
-        "all" => Ok((true, true, true)),
-        "k8s" => Ok((true, false, false)),
-        "docker" => Ok((false, true, false)),
-        "swarm" => Ok((false, false, true)),
-        other => Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("unsupported runtime '{other}'"),
-        )),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -201,9 +193,6 @@ async fn list_unified_workloads_with_client(
     query: UnifiedWorkloadsQuery,
     (want_k8s, want_docker, want_swarm): (bool, bool, bool),
 ) -> Result<impl IntoResponse, AppError> {
-    if want_k8s && (query.cluster_id.is_some() || k8s_client.is_some()) {
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
-    }
     let limit = clamp_limit(query.limit)?;
     let k8s_configured = k8s_client.is_some();
 
@@ -302,42 +291,13 @@ async fn list_unified_workloads_with_client(
         }
     }
 
-    items.sort_by(|a, b| a.id.cmp(&b.id));
-    if let Some(raw_cursor) = query.cursor.as_deref() {
-        let cur = PageCursor::decode(raw_cursor)?;
-        let sort_key = cur.sort_key.ok_or_else(|| {
-            DomainError::InvalidCursor("workloads cursor missing sort_key".to_owned())
-        })?;
-        items.retain(|w| w.id.as_str() > sort_key.as_str());
-    }
-    let has_more = items.len() > usize::from(limit);
-    items.truncate(usize::from(limit));
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|w| {
-                PageCursor {
-                    ts: None,
-                    sort_key: Some(w.id.clone()),
-                    id: Uuid::nil(),
-                }
-                .encode()
-            })
-            .transpose()?
-    } else {
-        None
-    };
-
-    Ok(paginated_json(
+    paginate_unified_workloads(
         &req_id,
-        WorkloadsListResponse {
-            k8s_configured,
-            items,
-        },
-        next_cursor,
-        has_more,
+        k8s_configured,
+        items,
+        query.cursor.as_deref(),
         limit,
-    ))
+    )
 }
 
 /// `GET /api/v1/workloads/{runtime}/{id}` (`viewer+`) — Inspects workload with Secret/env masking.
@@ -355,8 +315,17 @@ pub async fn inspect_unified_workload(
     ws.require(WorkspaceRole::Viewer)?;
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     let k8s_client = if runtime.trim().eq_ignore_ascii_case("k8s") {
-        check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
-        Some(require_k8s_client(&state, ws.workspace_id, query.cluster_id, k8s_ov.as_ref()).await?)
+        let resolved_cluster_id =
+            check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
+        Some(
+            require_k8s_client(
+                &state,
+                ws.workspace_id,
+                resolved_cluster_id,
+                k8s_ov.as_ref(),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -377,8 +346,9 @@ pub async fn inspect_unified_workload(
     ws.require(WorkspaceRole::Viewer)?;
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     let k8s_client = if runtime.trim().eq_ignore_ascii_case("k8s") {
-        check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
-        Some(require_k8s_client(&state, ws.workspace_id, query.cluster_id).await?)
+        let resolved_cluster_id =
+            check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
+        Some(require_k8s_client(&state, ws.workspace_id, resolved_cluster_id).await?)
     } else {
         None
     };
@@ -391,7 +361,7 @@ async fn check_k8s_inspect_scope(
     scope: &MemberRbacScope,
     id: &str,
     query: &WorkloadTargetQuery,
-) -> Result<(), AppError> {
+) -> Result<Option<ClusterId>, AppError> {
     let target = parse_k8s_target(
         id,
         query.namespace.as_deref(),
@@ -399,8 +369,7 @@ async fn check_k8s_inspect_scope(
         K8sResourceKind::Deployment,
     )?;
     scope.check_namespace(&target.namespace)?;
-    check_k8s_cluster_scope(state, workspace_id, scope, query.cluster_id).await?;
-    Ok(())
+    check_k8s_cluster_scope(state, workspace_id, scope, query.cluster_id).await
 }
 
 #[allow(clippy::too_many_arguments)]

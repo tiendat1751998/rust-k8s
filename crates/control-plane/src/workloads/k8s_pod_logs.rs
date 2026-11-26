@@ -102,11 +102,12 @@ pub async fn pod_logs_sse(
         parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     scope.check_namespace(&ns)?;
-    check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
     let client = resolve_workspace_k8s_client(
         &state,
         ws.workspace_id,
-        query.cluster_id,
+        resolved_cluster_id,
         test_override.as_ref(),
     )
     .await?
@@ -143,8 +144,9 @@ pub async fn pod_logs_sse(
         parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
     scope.check_namespace(&ns)?;
-    check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
-    let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, query.cluster_id)
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
+    let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id)
         .await?
         .ok_or_else(|| {
             AppError::new(

@@ -216,10 +216,10 @@ async fn exec_k8s_ws_with_timeout(
 
     #[cfg(any(test, feature = "test-support"))]
     let client =
-        resolve_workspace_k8s_client(&state, workspace_id, query.cluster_id, k8s_ov.as_ref())
+        resolve_workspace_k8s_client(&state, workspace_id, resolved_cluster_id, k8s_ov.as_ref())
             .await?;
     #[cfg(not(any(test, feature = "test-support")))]
-    let client = resolve_workspace_k8s_client_pg(&state, workspace_id, query.cluster_id).await?;
+    let client = resolve_workspace_k8s_client_pg(&state, workspace_id, resolved_cluster_id).await?;
     let client = client.ok_or_else(|| {
         AppError::new(
             ErrorCode::NotFound,

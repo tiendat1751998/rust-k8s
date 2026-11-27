@@ -1,19 +1,19 @@
 # Coding Standards (Rust 2024, SQLx, PostgreSQL 16 & Vue 3)
 
-> Practical, beginner-friendly Rust 2024 standards for `k8sagents-rust` covering **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 backend domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`), **14 PostgreSQL 16 tables** (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **9 frontend routes** (`/login` + **8 sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`), and single-subject cohesion modularity (zero multi-struct grab-bags at any line count; single cohesive modules up to ~`1,500` prod lines welcome; emergency ceilings `<= 1,600` prod `.rs`/`.ts`, `<= 1,200` `.vue`/`.css`, `<= 2,400` tests).
+> Practical Rust 2024 standards for `k8sagents-rust` covering **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**; pure-Rust zero-C `deny.toml`), **8 core backend domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, **`24` PostgreSQL 16 tables across migrations `0001..0008`** (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust [`7` logged + `3` `UNLOGGED`]), **9 frontend routes** (`/login` + **8 sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`), and single-subject cohesion modularity (zero multi-struct grab-bags at any line count; single cohesive modules up to ~`1,500` prod lines welcome; emergency ceilings `<= 1,600` prod `.rs`/`.ts`, `<= 1,200` `.vue`/`.css`, `<= 2,400` tests).
 
-## 1. The `ponytail` Simplicity Ladder
+## 1. The `ponytail` Simplicity Ladder & Zero-C Supply Chain (`deny.toml`)
 
 Before writing new abstractions, stop at the highest rung that works:
 
 1. **Does this need to exist?** Skip speculative factories, generic wrappers, or unused config knobs.
-2. **Already in the repo?** Reuse `crates/common` DTOs, ID newtypes, or existing module helpers first.
+2. **Already in the repo?** Reuse `crates/common` DTOs, ID newtypes, `common::{s3,pki,ssrf}`, or existing module helpers first.
 3. **Stdlib covers it?** Use `std::path::Path`, iterators, and slices before pulling in new crates.
-4. **Native platform feature covers it?** Use PostgreSQL constraints/partitions/`SKIP LOCKED` and native HTML/CSS (`tokens.css`) before custom app code.
-5. **Already-installed crate solves it?** Never add a crate to `Cargo.toml` if `tokio`, `axum`, `sqlx`, `memchr`, `zstd`, or `serde` already covers it.
+4. **Native platform feature covers it?** Use PostgreSQL constraints/partitions/`SKIP LOCKED`/advisory locks/`LISTEN/NOTIFY` and native HTML/CSS (`tokens.css`) before custom app code.
+5. **Already-installed pure-Rust crate solves it?** Never add C-linked crates (`openssl*`, `aws-lc-*`, `aws-sdk-*`, `aws-config`, `libz-sys`, `miniz-sys` banned by `deny.toml`) or duplicate deps if `tokio`, `axum`, `sqlx`, `rustls`, `p256`/`rcgen`, `ed25519-dalek`, `memchr`, `flate2` (`rust_backend`), `zstd`, or `serde` already covers it.
 6. **Concrete over clever**: Prefer plain `struct`s, `enum`s, and free functions over single-implementation traits, `macro_rules!` magic, lifetime gymnastics, or `Pin<Box<dyn Future>>`.
 
-Mark intentional shortcuts with a bounded `// ponytail: <limit and upgrade trigger>` comment.
+**CRITICAL BOUNDARY (`LES-008`)**: `ponytail` governs **readable concrete Rust syntax only** — it NEVER justifies bypassing HA state locality (`node_tunnel_routes`, `:8081` mesh), atomic crash recovery, bounded backpressure (`mpsc::channel(cap)`), PostgreSQL 16 RLS (`app_user` `NOBYPASSRLS`), or **3-Class Real-Boundary Testing**. Mark intentional syntax shortcuts with a bounded `// ponytail: <limit and upgrade trigger>` comment.
 
 ## 2. Rust 2024 Ownership & Borrowing Rules
 
@@ -57,10 +57,10 @@ impl From<DomainError> for AppError {
 
 ## 5. SQLx & PostgreSQL 16 Transaction Rules
 
-- **Parameterized queries only**: Use `sqlx::query` / `sqlx::query_as` with bound `$1, $2` parameters. Zero `format!` SQL concatenation.
-- **RLS context inside transactions**: Scope workspace queries inside explicit transactions (`let mut tx = pool.begin().await?;`) calling `SELECT set_config('app.workspace_id', $1, true)` (`is_local = true`) before querying tables 5–14, then `tx.commit().await?;`.
-- **Short transactions only**: NEVER hold an open PostgreSQL transaction across HTTP requests, WebSocket frames, `kube-rs` calls, or `bollard` agent RPCs.
-- **Queue claiming**: Use `FOR UPDATE SKIP LOCKED` to claim due `backup_policies` or `automation_playbooks` rows without blocking peer workers.
+- **Parameterized queries only**: Use `sqlx::query` / `sqlx::query_as` with bound `$1, $2` parameters. Zero `format!` SQL concatenation. Migrations (`0001..0008`) run via `sqlx::migrate!` / `--migrate-only` (`MigratorCliConfig`) as `k8sagents_migrator`.
+- **RLS context inside transactions**: Scope workspace queries inside explicit transactions (`let mut tx = pool.begin().await?;`) calling `SELECT set_config('app.workspace_id', $1, true)` (`is_local = true`) before querying any of the **15 workspace-scoped RLS tables** (`10` Phase-1 tables + `5` Stage-1 tables: `workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`), then `tx.commit().await?;`.
+- **Short transactions only**: NEVER hold an open PostgreSQL transaction across HTTP requests, WebSocket frames, AWS SigV4 calls, `kube-rs` calls, or `bollard` agent RPCs.
+- **Queue claiming**: Use `FOR UPDATE SKIP LOCKED` to claim due `backup_policies` or `automation_playbooks` rows without blocking peer workers (coordinated by PG advisory leader election in `HA_MODE=cluster`).
 
 ```rust
 let mut tx = pool.begin().await?;
@@ -77,9 +77,9 @@ tx.commit().await?;
 
 ## 6. Security, Secrets & Anti-Theater Rules
 
-- **Secret redaction & Config Discipline (`LES-007`)**: Parse all environment variables solely inside `config/` (`AppConfig` / `AgentConfig`) with fail-fast startup validation and zero silent `DEFAULT_WORKSPACE_ID` tenant fallbacks (`400 INVALID_INPUT` when `X-Workspace-Id` is missing). Wrap secrets in `secrecy::SecretString` or custom `Debug` redaction; list sensitive args in `#[tracing::instrument(skip(self, pool, secret, token))]`. Pass log streams through `InStreamRedactor`, and gate all test-only TLS/SSRF/loopback relaxations behind `#[cfg(any(test, feature = "test-support"))]`.
-- **Backup & shell isolation**: Reference target DB credentials exclusively via Agent-Local Secret Refs (`env:...`); keep `AGENT_ENABLE_HOST_SHELL=false` by default and gate Host PTY + Backup Restore behind TOTP step-up verification.
-- **Zero mock/fake theater**: Never fabricate `100%` metrics, synthetic nodes, or fake healthy statuses. Offline or unmeasured hosts/clusters explicitly display `--` and preserve real `checked_at` timestamps.
+- **Secret redaction & Config Discipline (`LES-007`)**: Parse all environment variables solely inside `config/` (`AppConfig` / `MigratorCliConfig` / `AgentConfig`) with fail-fast startup validation, zero silent `DEFAULT_WORKSPACE_ID` tenant fallbacks (`400 INVALID_INPUT` when `X-Workspace-Id` is missing), fail-closed defaults (`AGENT_MTLS_PROXY_HEADER_MODE=off`, `METRICS_PUBLIC_ALLOW=false` requiring `METRICS_SCRAPE_TOKEN`, empty root jails), and strict 6-key `ALLOWED_SECRET_OVERLAY_KEYS` for AWS Secrets Manager overlays. Wrap secrets in `secrecy::SecretString` or custom `Debug` redaction; list sensitive args in `#[tracing::instrument(skip(self, pool, secret, token))]`. Pass log streams through `InStreamRedactor`, and gate all test-only TLS/SSRF/loopback relaxations behind `#[cfg(any(test, feature = "test-support"))]`.
+- **Backup & shell isolation**: Reference target DB credentials exclusively via Agent-Local Secret Refs (`env:...`); keep `AGENT_ENABLE_HOST_SHELL=false` and `nodes.host_shell_approved=false` by default, and gate Host PTY + Backup Restore behind TOTP step-up (+ optional 4-Eyes `X-Approval-Request-Id`).
+- **Zero mock/fake theater (`LES-002`, `LES-008`)**: Never fabricate `100%` metrics, synthetic nodes, or fake healthy statuses (`--` for offline/unmeasured), and never write internal mocks (`MockRepo`/`mockall`/`#[automock]`), `mpsc::unbounded_channel()`, silent `DATABASE_URL` test skips, or `fs.readFileSync` source-regex tests (`epistemic-guard v3.1.0` `antiToyEditGate`).
 
 ## 7. Vue 3 SFC (`frontend-vue`) & Cohesion-Based File Size Rules
 
@@ -87,7 +87,7 @@ tx.commit().await?;
 - **9 Canonical Routes**: `/login` + 8 sidebar screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 - **Calm Operational UI**: Use `tokens.css` variables exclusively (`:root` + `[data-theme="light"]`), `6px` status dots + neutral text for healthy states, `<Teleport to="body">` for modals/drawers, and synced `768px / 767.98px` responsive breakpoints.
 
-## 8. Pre-Merge Verification Gate & Phase Boundary
+## 8. Pre-Merge Verification Gate & Stage Boundary
 
 Every Rust change must pass locally before `reviewer` sign-off (production `--release` binaries compile separately **without** `test-support`):
 
@@ -95,4 +95,4 @@ Every Rust change must pass locally before `reviewer` sign-off (production `--re
 cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features
 ```
 
-Phase 1 (`PostgreSQL` + `Volume/Directory` encrypted backups) plus `ADR-009` hardening are complete on `HEAD`. Phase 2.1 (`T017`–`T022`: `MySQL/MariaDB`, `MongoDB`, and `Valkey` RDB snapshot drivers, `docker:<container>/...` exec, async `202` jobs, `pre_restore`/rollback, GFS retention, and failure alerts) is the active `PENDING` Wave 6 backlog; Phases 2.2–2.5 (`Helm v3` UI/API, async LLM RCA, GitOps/Telegram callbacks, S3 `.zst` cold logs, K8s-over-Tunnel relay) remain future roadmap epics.
+**Stage 1 (`Waves 1.1–1.5`: Multi-AZ HA `:8081` mesh, `EdDSA`/OIDC SSO/4-Eyes, mTLS PKI/CRL `:8443`, pure-Rust KMS/SM/STS/RDS IAM, `--migrate-only`/`--healthcheck`, `deny.toml` zero-C policy, AWS Terraform + EKS Helm) is merged on `main` with Wave 1.6 integrated verification next -> Stage 2 (`Enterprise UI/UX v2 Overhaul`) next -> Stage 3 (`M1–M6` starting at migration `0009`, superseding prior `Phase 2.1–2.5` including `MySQL`/`MongoDB`/`Valkey` async backups `M1`, Docker/K8s/Helm `M2–M3`, `50 GB` logs/S3 cold archive `M4`, DevSecOps `M5`, DB HA/RCA `M6`) queued.**

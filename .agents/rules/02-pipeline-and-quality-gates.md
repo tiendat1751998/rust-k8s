@@ -10,7 +10,7 @@
   - **Tier 0 (Q&A / Discovery / Architecture / Planning)**: Direct answer or read-only specialists (`research`, `architect`, `planner`).
   - **Tier 1 (Rust Backend / Agent / Database / Infra / Docs)**:
     - `architect` Mini-ADR (when structural/concurrent/DB/auth/HA) -> `rust-backend-coder` / `database-engineer` / `devops` / `technical-writer` (`Workspace: "branch"`, `Model: "pro"`, `[SYSTEM_MODEL]`) -> `reviewer` (+ `security-engineer` for auth/crypto/tunnel/RBAC/backups/IaC, `performance-engineer` for hot-path/SLA) -> Merge + Post-merge check.
-    - *Fast-Track*: Pure documentation, config, or `< 50`-line file splits use `[FAST_TRACK_TRIVIAL]` (`coder -> reviewer`) directly.
+    - *Fast-Track*: Pure `< 50`-line docs, renames, or file splits use `[FAST_TRACK_TRIVIAL]` (`coder -> reviewer`) directly.
   - **Tier 2 (Frontend / Full-Stack UI)**:
     - `frontend-coder` / `rust-backend-coder` (`Workspace: "branch"`, `Model: "pro"`, `[SYSTEM_MODEL]`) -> `reviewer` -> `qa-test-engineer` (5-Gate live `chrome-devtools-mcp`) -> Merge.
 

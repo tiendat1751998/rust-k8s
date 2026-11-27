@@ -24,7 +24,7 @@
   - Main thread plans, dispatches, reviews diffs, and merges — never writes app source directly when orchestrating.
   - Implementation (`Workspace: "branch"`, `Model: "pro"`): `rust-backend-coder` (Rust only), `frontend-coder`, `database-engineer`, `devops`, `technical-writer`.
   - Verification & Governance (Read-Only): `reviewer`, `qa-test-engineer`, `security-engineer`, `performance-engineer`, `architect`, `governor`.
-  - Fast-Track: Pure docs, config, or `< 50` line file splits use `[FAST_TRACK_TRIVIAL]` (`coder -> reviewer`) without unnecessary ceremony.
+  - Fast-Track: Pure `< 50`-line docs, renames, or file splits use `[FAST_TRACK_TRIVIAL]` (`coder -> reviewer`) without unnecessary ceremony.
 - **Protected `main`/`master`**: Work strictly on `feat/<name>` or `fix/<name>` branches. After merge, immediately delete feature branches and run `git worktree prune`.
 
 ## 3. Hard Rust, Architecture & Quality Invariants

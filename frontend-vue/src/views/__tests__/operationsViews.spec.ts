@@ -10,6 +10,7 @@ const TEST_WORKSPACE_ID = 'ffffffff-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
 import OverviewView from '@/views/OverviewView.vue';
+import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import HostsView from '@/views/HostsView.vue';
 import WorkloadsView from '@/views/WorkloadsView.vue';
 import LogsView from '@/views/LogsView.vue';
@@ -109,7 +110,7 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await router.isReady();
 
     const nodes = [makeOverviewNode('node-off', 'edge-offline-02', false), makeOverviewNode('node-on', 'edge-online-01', true, 'kubernetes')];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes('/api/v1/metrics/overview')) {
         return jsonRes({
@@ -124,12 +125,25 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
         });
       }
       if (url.includes('/api/v1/workloads')) return jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'req-w' } });
-      if (url.endsWith('/metrics')) return new Response('control_plane_tunnel_agents_connected 1\ncontrol_plane_tunnel_hub_up 1\n');
+      if (url.endsWith('/readyz')) return jsonRes({ status: 'ready', checks: { postgres: 'ok', tunnel_hub: 'ok' }, stale: false });
       return jsonRes({ data: [], meta: { request_id: 'req-x' } });
     });
 
     const wrapper = mount(OverviewView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
+
+    const calledPaths = fetchSpy.mock.calls.map(([input]) => String(input).split('?')[0]);
+    expect(calledPaths).not.toContain('/metrics');
+    expect(calledPaths).toContain('/readyz');
+
+    const trends = wrapper.findComponent(SaturationTrendsCanvas);
+    expect(trends.props('tunnelHealthy')).toBe(true);
+    expect(trends.props('connectedAgents')).toBe(1);
+    expect(trends.text()).toContain('Healthy');
+
+    const searchInput = wrapper.find('input[type="search"]');
+    expect(searchInput.attributes('id')).toBeTruthy();
+    expect(searchInput.attributes('name')).toBe('filter-search');
 
     const rows = wrapper.findAll('table.operational-table tbody tr');
     expect(rows).toHaveLength(2);

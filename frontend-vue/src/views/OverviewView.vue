@@ -4,7 +4,7 @@ import {
   fetchNodeMetricsSeries,
   fetchOpenIncidentsCount,
   fetchOverviewMetrics,
-  fetchPrometheusMetricsSnapshot,
+  fetchReadinessSnapshot,
   type ControlPlaneMetricsSnapshot,
   type NodeMetricPoint,
   type NodeMetricsSummary,
@@ -151,7 +151,7 @@ async function syncOverview(isManual = false): Promise<void> {
       fetchOverviewMetrics(signal),
       listWorkloads({ limit: 100 }, signal).catch(() => null),
       fetchOpenIncidentsCount(signal).catch(() => 0),
-      fetchPrometheusMetricsSnapshot(signal),
+      fetchReadinessSnapshot(signal),
     ]);
     overview.value = ovRes.data;
     if (wlRes?.data?.items) workloads.value = wlRes.data.items;

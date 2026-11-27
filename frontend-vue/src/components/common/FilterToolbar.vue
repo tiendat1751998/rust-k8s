@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue';
+import { onUnmounted, ref, useId, watch } from 'vue';
 import BaseIcon from './BaseIcon.vue';
 
 const props = withDefaults(
@@ -24,6 +24,7 @@ const emit = defineEmits<{
   'update:viewMode': [mode: 'table' | 'cards'];
 }>();
 
+const searchInputId = useId();
 const localSearch = ref(props.search);
 let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -56,6 +57,8 @@ onUnmounted(() => {
       <div class="search-field">
         <BaseIcon name="search" :size="14" class="search-icon" />
         <input
+          :id="searchInputId"
+          name="filter-search"
           :value="localSearch"
           type="search"
           class="input input-sm search-input"

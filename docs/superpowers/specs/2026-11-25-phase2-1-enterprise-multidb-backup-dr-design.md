@@ -1,29 +1,32 @@
-# Phase 2.1 Design Spec: Enterprise Multi-DB Streaming Backup & Disaster Recovery
+# Stage 3 `M1` *(formerly Phase 2.1)* Design Spec: Enterprise Multi-DB Streaming Backup & Disaster Recovery
 
-- **Status**: `APPROVED FOR PHASE 2.1 PLANNING`
-- **Date**: `2026-11-25`
-- **Target Worktree / Branch**: `docs/phase2-1-spec-and-tasks` -> merges into `main`
-- **Scope Preserved**: **3 Rust crates (`2` binaries)**, **8 backend domain modules**, **14 PostgreSQL 16 core tables**, **9 `/api/v1/*` route groups**, **9 frontend routes** (`/login` + **8 operational sidebar screens**).
+- **Status**: `QUEUED FOR STAGE 3 M1 (MIGRATION 0009+; SUPERSEDES PHASE 2.1 AFTER STAGE 1 & STAGE 2)`
+- **Date**: `2026-11-25` *(Re-aligned `2026-11-27` with Stage 1 + `ADR-010`)*
+- **Target Worktree / Branch**: `feat/stage3-m1-multidb-backup-dr` -> merges into `main`
+- **Scope Preserved**: **3 Rust crates (`2` binaries, zero-C `deny.toml`)**, **8 core + 5 Stage-1 backend modules**, **`24` PostgreSQL 16 tables (`0001..0008` LIVE on `HEAD`; `0009` preserves table count)**, **9 `/api/v1/*` route groups**, **9 frontend routes** (`/login` + **8 operational sidebar screens**).
 
 ---
 
-## 1. Executive Context & 5-Phase Production Master Roadmap
+## 1. Executive Context & Locked 3-Stage Master Roadmap (`Stage 1 DONE -> Stage 2 -> Stage 3 M1–M6`)
 
-`k8sagents-rust` Phase 1 delivers bare-metal, Docker/Swarm, and direct-LAN Kubernetes orchestration plus encrypted `postgres` and `volume_dir` backups. Phase 2 extends the platform into an enterprise multi-database backup, observability, and DevSecOps control plane across five sequential phases so no operational requirement is dropped:
+`k8sagents-rust` Stage 1 (`Waves 1.1–1.6` + `ADR-010`, migrations `0001..0008`, `24` PostgreSQL 16 tables) delivers bare-metal, Docker/Swarm, direct-LAN/EKS Kubernetes orchestration, Multi-AZ HA `:8081` mesh, Zero-Trust mTLS/OIDC/4-Eyes/KMS, 3-Tier Config Hierarchy, and encrypted `postgres` and `volume_dir` backups (`0006` `'archived'`, `0008` `ON DELETE RESTRICT`). After Stage 2 (`Enterprise UI/UX v2 Overhaul`), Stage 3 extends the platform across `M1–M6` (superseding prior `Phase 2.1–2.5`) so no operational requirement is dropped:
 
-| Phase | Scope & Deliverables | Status |
+| Stage / Milestone | Scope & Deliverables | Status |
 | :--- | :--- | :--- |
-| **Phase 2.1** | **Enterprise Multi-DB Streaming Backup & DR**: `postgres`, `mysql`, `mongodb`, `valkey`, `volume_dir`; Host CLI + `docker:<container>/...` `bollard` Exec; Async `202` + Lease Heartbeat + `FrameKind::BackupProgress`; 3-Layer Safe Rollback + Cross-Node/Clone Restore; Preflight `statvfs` Disk Guard + GFS Retention; Replica-Safe Lag Check; Auto-Verify + Failure Incident Alerting; `bwlimit_kbps` Throttling. | **Active Design (This Spec)** |
-| **Phase 2.2** | **Enterprise Log Engine**: Multi-path glob discovery, giant-file (`50 GB+`) `O(log N)` binary-search timestamp seek + SIMD `memchr`, `.gz`/`.zst` rotated reader, and S3 `.zst` cold archive (`> 200` nodes). | Roadmap |
-| **Phase 2.3** | **Live Edge Rollout & DB HA Console**: Production static `musl` rollout (`10.10.10.133`), DB replication topology discovery, lag monitoring, and Step-Up failover console. | Roadmap |
-| **Phase 2.4** | **DevSecOps Posture**: TLS certificate expiry scanner, host listening-port & config drift audit, and zero-downtime `AGENT_AUTH_TOKEN` rotation. | Roadmap |
-| **Phase 2.5** | **Hybrid Relay, Helm & AI RCA**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API (`/workloads?tab=helm`), async LLM Incident RCA assistant, and GitOps auto-PR + interactive Telegram Step-Up callback approvals. | Roadmap |
+| **Stage 1** | Multi-AZ HA (`:8081` mesh, advisory leader, drain, WS/tunnel fencing), Zero-Trust (`EdDSA`, OIDC, 4-Eyes, mTLS PKI/CRL `:8443` + atomic edge commit, HMAC audit + S3 SIEM, Envelope v2/KMS/SM, 3-Tier Config), `0001..0008` (`24` tables), AWS Terraform + EKS Helm, CI/CD. | **Complete (`be0cc1f`)** |
+| **Stage 2** | **Enterprise UI/UX v2 Overhaul**: Self-hosted `Inter`/`JetBrains Mono`, `lucide-vue-next`, `uplot`, persistent `@xterm/xterm` bottom dock, WCAG 2.2 AA 4-tier `tokens.css`, single workspace switcher, Notification Center, `Ctrl+K`, Onboarding, Master-Detail Alerts, 2-col Settings, SSO login, 5-Gate E2E. | **Next (Pending)** |
+| **Stage 3 `M1` (`T017–T022`)** | **Enterprise Multi-DB Streaming Backup & DR**: `postgres`, `mysql`, `mongodb`, `valkey`, `volume_dir`; Host CLI + `docker:<container>/...` `bollard` Exec; Async `202` + Lease Heartbeat + `FrameKind::BackupProgress`; 3-Layer Safe Rollback + Cross-Node/Clone Restore; Preflight `statvfs` Disk Guard + GFS Retention; Replica-Safe Lag Check; Auto-Verify + Failure Incident Alerting; `bwlimit_kbps` Throttling (migration `0009`). | **Queued (This Spec)** |
+| **Stage 3 `M2`** | **Docker Compose/Stacks & Registry Manager**: Compose stack orchestration, volumes, networks & private registry management. | Roadmap |
+| **Stage 3 `M3`** | **K8s/EKS YAML, Helm v3, Topology & NAT Relay**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API (`/workloads?tab=helm`), service topology & RBAC inspector (supersedes `Phase 2.5`). | Roadmap |
+| **Stage 3 `M4`** | **Enterprise Log Engine & OTel Traces UI**: Multi-path glob discovery, giant-file (`50 GB+`) `O(log N)` binary-search timestamp seek + SIMD `memchr`, `.gz`/`.zst` rotated reader, S3 `.zst` cold archive (`> 200` nodes), and OTel traces UI (supersedes `Phase 2.2`). | Roadmap |
+| **Stage 3 `M5`** | **DevSecOps Posture**: TLS certificate expiry radar, host listening-port & config drift audit, and zero-downtime `AGENT_AUTH_TOKEN` + API key rotation (supersedes `Phase 2.4`). | Roadmap |
+| **Stage 3 `M6`** | **DB Replication HA & Incident RCA**: DB replication topology, lag monitoring, Step-Up failover console, async LLM Incident RCA + interactive Telegram/GitOps approvals (supersedes `Phase 2.3` + `2.5`). | Roadmap |
 
 ---
 
-## 2. PostgreSQL 16 Migration `0006_phase2_1_enterprise_backups.sql`
+## 2. PostgreSQL 16 Migration `0009_stage3_m1_enterprise_backups.sql`
 
-Preserves the exact **14 PostgreSQL 16 core tables** (no table count expansion) while extending `backup_policies` (table 11) and `backup_runs` (table 12) under existing `app.workspace_id` `FORCE ROW LEVEL SECURITY`:
+Preserves the exact **`24` PostgreSQL 16 tables** (`0001..0008`, including `0006` `'archived'` on `backup_runs.status` and `0008` `ON DELETE RESTRICT` WORM FK on `backup_runs.policy_id`) while extending `backup_policies` and `backup_runs` under `app.workspace_id` `FORCE ROW LEVEL SECURITY`:
 
 ```sql
 -- 1. Extend backup_policies (driver, timeout, bandwidth cap, auto-verify, GFS & driver options)
@@ -72,7 +75,7 @@ CREATE INDEX idx_backup_runs_source ON backup_runs (workspace_id, source_run_id)
 
 ## 3. Wire Protocol Extensions (`crates/common`)
 
-Because `crates/common/src/tunnel/command.rs` (`472` LOC) approaches the `< 500` LOC ceiling, new backup structs reside in `crates/common/src/tunnel/backup_contracts.rs` and re-export through `command.rs` and `tunnel/mod.rs` while preserving backward compatibility (`#[serde(default)]`) and `MAX_TUNNEL_FRAME_BYTES = 1_048_576`:
+To keep `crates/common/src/tunnel.rs` (`946` lines) focused strictly on tunnel framing/dispatch well below the `1,600` prod-line ceiling (`LES-009`), Stage 3 `M1` backup contracts reside cleanly in `crates/common/src/backup_contracts.rs` and re-export through `tunnel.rs` and `lib.rs` while preserving backward compatibility (`#[serde(default)]`) and `MAX_TUNNEL_FRAME_BYTES = 1_048_576`:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,8 +120,8 @@ pub struct BackupDriverOptions {
 }
 ```
 
-- Extend `AgentCommand::RunBackup` and `AgentCommand::RunRestore` (in both `AgentCommandDef` in `command.rs` and `WireRunRestore` in `tunnel/mod.rs`) with `#[serde(default)] bwlimit_kbps: Option<u32>`, `#[serde(default)] timeout_secs: Option<u32>`, and `#[serde(default)] driver_options: BackupDriverOptions`.
-- Extend `BackupManifestInfo` (`dto.rs`) with `#[serde(default)] run_metadata: serde_json::Value`.
+- Extend `AgentCommand::RunBackup` and `AgentCommand::RunRestore` (in both `AgentCommand` and `WireRunRestore` in `crates/common/src/tunnel.rs`) with `#[serde(default)] bwlimit_kbps: Option<u32>`, `#[serde(default)] timeout_secs: Option<u32>`, and `#[serde(default)] driver_options: BackupDriverOptions`.
+- Extend `BackupManifestInfo` (`crates/common/src/tunnel.rs:94`) with `#[serde(default)] run_metadata: serde_json::Value`.
 - `AgentCommand::validate()` rejects `bwlimit_kbps` outside `256..=10_485_760` and `timeout_secs` outside `60..=14_400`.
 
 ---
@@ -126,7 +129,7 @@ pub struct BackupDriverOptions {
 ## 4. Unified Host CLI + `bollard` Docker Exec & Zero-`cmdline`-Leak Drivers (`crates/k8s-agent/src/backup/`)
 
 ### 4.1 Target Syntax, Validation & Dual Execution Transport
-Every database driver supports both **Host CLI** and **Docker Container (`bollard` Exec over `/var/run/docker.sock`)** via shared parser/validation (`control-plane/src/backups/validation.rs` and `k8s-agent/src/backup/exec_transport.rs`), rejecting `..`, `\0`, shell metacharacters, or arbitrary shell strings:
+Every database driver supports both **Host CLI** and **Docker Container (`bollard` Exec over `/var/run/docker.sock`)** via shared parser/validation (`control-plane/src/backups/policies.rs` and `k8s-agent/src/backup/exec_transport.rs`), rejecting `..`, `\0`, shell metacharacters, or arbitrary shell strings:
 
 | Driver | Host Target Syntax & Rules | Container Target Syntax (`bollard` Exec) | Secret Env / Isolation |
 | :--- | :--- | :--- | :--- |
@@ -136,7 +139,7 @@ Every database driver supports both **Host CLI** and **Docker Container (`bollar
 | `valkey` | `[systemd:<unit>:]<abs_rdb_path>` (leading `/`) | `docker:<container>:<container_rdb_path>` (leading `/`) | `REDISCLI_AUTH` child env / `exec` env |
 | `volume_dir` | `<abs_dir>` (leading `/`, no `..`) | — *(Host dir / bind mount)* | None (`tar_guard` containment) |
 
-- **Windows Build & Test Portability**: In `crates/k8s-agent/Cargo.toml`, add `rustix = { version = "1.1", features = ["fs"] }` (`Cargo.lock` resolves `1.1.6`) strictly under `[target.'cfg(unix)'.dependencies]`, alongside existing `bollard`. Gate `bollard` and Unix `statvfs`/ownership syscalls behind `#[cfg(unix)]` in `exec_transport.rs`, `storage_guard.rs`, and `valkey_driver.rs` so `cargo test --workspace --all-targets --all-features` builds and runs cleanly on `x86_64-pc-windows-gnu`. In both agent path checks and `control-plane` `backups/validation.rs`, enforce leading `/` under `#[cfg(unix)]` while accepting `Path::is_absolute()` under `#[cfg(windows)]` so Windows `temp_dir` integration tests (`backups_pg_flows.rs`, `backups_pg_tunnel_e2e.rs`) pass without `400 INVALID_INPUT`.
+- **Windows Build & Test Portability**: In `crates/k8s-agent/Cargo.toml`, add `rustix = { version = "1.1", features = ["fs"] }` (`Cargo.lock:2560` resolves `1.1.6`) strictly under `[target.'cfg(unix)'.dependencies]`, alongside existing `bollard`. Gate `bollard` and Unix `statvfs`/ownership syscalls behind `#[cfg(unix)]` in `exec_transport.rs`, `storage_guard.rs`, and `valkey_driver.rs` so `cargo test --workspace --all-targets --all-features` builds and runs cleanly on `x86_64-pc-windows-gnu`. In both agent path checks and `control-plane` `backups/policies.rs`, enforce leading `/` under `#[cfg(unix)]` while accepting `Path::is_absolute()` under `#[cfg(windows)]` so Windows `temp_dir` integration tests (`backups_pg_flows.rs`, `backups_pg_tunnel_e2e.rs`) pass without `400 INVALID_INPUT`.
 - **Zero-`cmdline`-Leak Invariant**: Passwords and URIs NEVER appear in `argv`, `/proc/<pid>/cmdline`, or Docker `create_exec` `cmd` arrays. For `mongodb`, `mongodump`/`mongorestore` receives an ephemeral `0600` YAML config (`uri: ...`) written locally (or uploaded into the container via `bollard::Docker::upload_to_container` and removed via cleanup guard on finish/abort), whereas `mongosh` replica-lag checks (since `mongosh` has no `--config` YAML flag) pass `MONGODB_URI` in child/exec env and execute `mongosh --nodb --quiet` reading JS from `stdin` (`db = connect(process.env.MONGODB_URI); ...`).
 - **`bollard` Exec Multiplexer**: `docker:<container>/...` spawns `create_exec` (`AttachStdout: true`, `AttachStderr: true`, `AttachStdin: true` for restore) and demuxes Docker's 8-byte multiplexed frames (`StdOut` -> `tx_plain` `64 KB` chunks; `StdErr` -> `InStreamRedactor` -> `FrameKind::BackupProgress` `log_line`).
 
@@ -190,10 +193,10 @@ sequenceDiagram
 ```
 
 1. **Async `202 Accepted`, Lease Heartbeat & Pre-Signed TTL**:
-   - `POST /api/v1/backups/policies/{id}/trigger` (`operator+`) commits the initial `backup_runs` row (`status = 'queued'`, `phase = 'queued'`), spawns a `CancellationToken`-tracked background task in `dispatch.rs`, and returns **`202 Accepted`** `ApiEnvelope<BackupRunDto>`.
+   - `POST /api/v1/backups/policies/{id}/trigger` (`operator+`) commits the initial `backup_runs` row (`status = 'queued'`, `phase = 'queued'`), spawns a `CancellationToken`-tracked background task in `runs.rs`, and returns **`202 Accepted`** `ApiEnvelope<BackupRunDto>`.
    - `POST /api/v1/backups/runs/{id}/restore` (`admin` + `StepUpVerified`) and `POST /api/v1/backups/runs/{id}/rollback` (`admin` + `StepUpVerified`) both return **`202 Accepted`** `ApiEnvelope<RestoreRunResponse>` (`{ "run": BackupRunDto, "dry_run": bool, "message": Option<String>, "detail": Option<Value> }` with `run.status = "queued"`, `run.phase = "queued"`). `RestoreRequest` preserves `secret_ref: Option<String>` alongside `target_node_id: Option<NodeId>`, `target_path_or_db_override: Option<String>`, and `create_pre_restore_snapshot: Option<bool>`.
-   - `inventory/tunnel_session.rs` routes inbound `FrameKind::BackupProgress = 8` frames directly to `backups/progress.rs` (preserving the `< 500` LOC ceiling on `inventory/tunnel_hub.rs`). `progress.rs` coalesces PostgreSQL 16 updates (`<= 1/sec` or immediately on `phase` change), advances `phase`/`progress_bytes`/`throughput_bps`/`run_metadata.log_tail` (capped at `<= 50` scrubbed lines), and extends **`backup_policies.locked_until = now() + policy.timeout_secs`**.
-   - `restore.rs` sets S3 pre-signed `GET` URL TTL to `policy.timeout_secs.clamp(300, 3600)` and updates `crates/control-plane/src/backups/s3_sigv4.rs:90` from `expires_secs.clamp(1, 300)` to `expires_secs.clamp(1, 3600)`.
+   - `inventory/tunnel_session.rs` (`L467`) routes inbound `FrameKind::BackupProgress = 8` frames directly to `backups/progress.rs` (keeping `inventory/tunnel_hub.rs` cohesive at `922` lines). `progress.rs` coalesces PostgreSQL 16 updates (`<= 1/sec` or immediately on `phase` change), advances `phase`/`progress_bytes`/`throughput_bps`/`run_metadata.log_tail` (capped at `<= 50` scrubbed lines), and extends **`backup_policies.locked_until = now() + policy.timeout_secs`**.
+   - `restore.rs` sets S3 pre-signed `GET` URL TTL to `policy.timeout_secs.clamp(300, 3600)` and widens `crates/control-plane/src/backups/s3_auditor.rs` (`MAX_BACKUP_PRESIGN_SECS = 3600` at `:416`; `presign` at `:481`) from `expires_secs.clamp(1, 300)` to `expires_secs.clamp(1, 3600)` so multi-GiB restores remain valid.
 
 ```json
 // POST /api/v1/backups/policies/{id}/trigger -> 202 Accepted (ApiEnvelope<BackupRunDto>)
@@ -241,7 +244,7 @@ sequenceDiagram
    - **Auto-Verify**: When `policy.auto_verify = true`, successful `cron`/`manual` dumps immediately invoke `execute_verify_run` (`trigger_kind = 'verify'`) and stamp `verified_at = now()` on the source `backup_runs` row.
    - **Storage Summary (`GET /api/v1/backups/storage/summary`, `viewer+` in `storage_summary.rs`)**: Aggregates per-`dest_kind` (`s3_worm`, `local_nfs`) `bytes_compressed`, `total_snapshots`, `verified_count`, `failed_24h`, and `last_verified_at`.
    - **GFS Retention (`gfs_retention.rs`)**: Evaluates `retention_policy` (`daily`, `weekly`, `monthly` UTC calendar buckets) keeping the newest snapshot per active bucket, falling back to `retention_count` when unset, while ALWAYS preserving `>= 1` `succeeded` snapshot and ignoring S3 Object Lock `403`.
-   - **Failure Alerting (`backup_alerts.rs` + `lib.rs:279`)**: Update `IncidentEventPayload.rule_id` in `crates/control-plane/src/lib.rs:279` to `Option<RuleId>` (backup failure incidents have `rule_id = NULL`). Failed `cron`/`manual` runs upsert a deduplicated `critical` `Incident` (`fingerprint = "backup_policy_failed:<policy_id>"`) and dispatch SSRF-pinned Webhook/Telegram notifications using `workspaces.settings` + `NotifierClient::dispatch_pending` strictly outside the DB transaction. The next `succeeded` run auto-resolves that incident (`status = 'resolved'`, `resolved_at = now()`).
+   - **Failure Alerting (`backup_alerts.rs` + `lib.rs:109`)**: Update `IncidentEventPayload.rule_id` in `crates/control-plane/src/lib.rs:109` to `Option<RuleId>` (backup failure incidents have `rule_id = NULL`). Failed `cron`/`manual` runs upsert a deduplicated `critical` `Incident` (`fingerprint = "backup_policy_failed:<policy_id>"`) and dispatch SSRF-pinned Webhook/Telegram notifications using `workspaces.settings` + `NotifierClient::dispatch_pending` strictly outside the DB transaction. The next `succeeded` run auto-resolves that incident (`status = 'resolved'`, `resolved_at = now()`).
 
 ```json
 // GET /api/v1/backups/storage/summary -> 200 OK (ApiEnvelope<BackupStorageSummaryDto>)
@@ -272,15 +275,15 @@ sequenceDiagram
 
 ---
 
-## 6. Target File Layout (`< 500` LOC/file), Frontend `/backups` & Verification Strategy
+## 6. Target File Layout (Cohesion-First `<= 1,600L` Prod / `<= 1,200L` UI / `<= 2,400L` Tests), Frontend `/backups` & Verification Strategy
 
-- **Rust Backend (`crates/`, strict `< 500` LOC/file)**:
-  - `crates/common/src/tunnel/{mod,command,backup_contracts,dto}.rs` — `BackupDriver` (5 variants), `BackupDriverOptions`, `BackupJobPhase`, `FrameKind::BackupProgress = 8`, `BackupProgressFrame`, `bwlimit_kbps` validation, `WireRunRestore`.
-  - `crates/control-plane/migrations/0006_phase2_1_enterprise_backups.sql` — Schema extensions & partial indexes on `backup_policies` / `backup_runs`.
-  - `crates/control-plane/src/lib.rs` (`:279` `IncidentEventPayload.rule_id: Option<RuleId>`) & `crates/control-plane/src/inventory/tunnel_session.rs` (`FrameKind::BackupProgress` forwarding without exceeding `tunnel_hub.rs` LOC cap).
-  - `crates/control-plane/src/backups/{mod,policies,validation,dispatch,progress,scheduler,gfs_retention,verify,restore,rollback,s3_sigv4,storage_summary,backup_alerts}.rs` — Async `202` orchestration (`ApiEnvelope<BackupRunDto>` / `ApiEnvelope<RestoreRunResponse>`), `s3_sigv4.rs:90` TTL `clamp(1, 3600)`, coalesced heartbeat + lease renewal, GFS pruner, 3-layer DR + `pre_restore` rollback, storage aggregation, incident dedup/auto-resolve (`workspaces.settings` + `NotifierClient::dispatch_pending`).
+- **Rust Backend (`crates/`, 1 cohesive subject/file; emergency runaway ceilings `<= 1,600` prod `.rs` / `<= 2,400` test lines per `LES-009`)**:
+  - `crates/common/src/{lib,tunnel,backup_contracts}.rs` — `BackupDriver` (5 variants), `BackupDriverOptions`, `BackupJobPhase`, `FrameKind::BackupProgress = 8`, `BackupProgressFrame`, `bwlimit_kbps` validation, `WireRunRestore`.
+  - `crates/control-plane/migrations/0009_stage3_m1_enterprise_backups.sql` — Schema extensions & partial indexes on `backup_policies` / `backup_runs` preserving all `24` PG16 tables (`0001..0008`), `'archived'` status (`0006`), and `ON DELETE RESTRICT` (`0008`).
+  - `crates/control-plane/src/lib.rs` (`:109` `IncidentEventPayload.rule_id: Option<RuleId>`) & `crates/control-plane/src/inventory/tunnel_session.rs:467` (`FrameKind::BackupProgress` forwarding).
+  - `crates/control-plane/src/backups/{mod,net_guard,policies,runs,progress,scheduler,gfs_retention,verify,restore,rollback,s3_auditor,storage_summary,backup_alerts}.rs` — Async `202` orchestration (`ApiEnvelope<BackupRunDto>` / `ApiEnvelope<RestoreRunResponse>`), `s3_auditor.rs` TTL `clamp(1, 3600)`, coalesced heartbeat + lease renewal, GFS pruner, 3-layer DR + `pre_restore` rollback, storage aggregation, incident dedup/auto-resolve (`workspaces.settings` + `NotifierClient::dispatch_pending`).
   - `crates/k8s-agent/Cargo.toml` (`[target.'cfg(unix)'.dependencies] rustix = { version = "1.1", features = ["fs"] }`) & `crates/k8s-agent/src/backup/{mod,exec_transport,storage_guard,pg_driver,mysql_driver,mongo_driver,valkey_driver}.rs` — `#[cfg(unix)]`-gated Host CLI + `bollard` Docker Exec transport, `rustix::fs::statvfs` preflight, token-bucket `bwlimit_kbps` throttling, zero-`cmdline` secret isolation (`upload_to_container` / `mongosh --nodb --quiet` via `MONGODB_URI`), pure-Rust CRC-64/Jones RDB + AOF swap rollback.
-- **Vue 3 `/backups` Console (`frontend-vue/src/`)** (`<= 450` LOC/SFC):
+- **Vue 3 `/backups` Console (`frontend-vue/src/`)** (Cohesion-First: `<= 1,200` LOC per `.vue`/`.css`, `<= 1,600` LOC per `.ts`, `<= 2,400` LOC per test):
   - `api/backups.ts` (`202` async trigger/restore/rollback types, 5 drivers, `BackupStorageSummaryDto`).
   - `components/backups/BackupPolicyDrawer.vue` (5 drivers, `docker:<container>/...` helper, `bwlimit_kbps`, `timeout_secs`, `auto_verify`, GFS retention, `driver_options`).
   - `components/backups/SnapshotsTab.vue` & `components/backups/BackupJobLogDrawer.vue` & `views/BackupsView.vue` (live `phase` badge, `progress_bytes`, `throughput_bps`, `verified_at` badge, scrubbed `log_tail` drawer, Step-Up `Rollback` CTA).
@@ -288,5 +291,5 @@ sequenceDiagram
   - `components/backups/StorageTab.vue` (live `GET /api/v1/backups/storage/summary` metrics).
 - **Verification Strategy**:
   1. **Unit & Wire Contract Tests**: `cargo test -p common -p k8s-agent --all-targets --all-features` covering CRC-64/Jones RDB vectors (`valid`, `bad_magic`, `corrupt_crc`), pure-Rust MySQL SQL validator, zero-`cmdline` secret isolation (`PGPASSWORD`, `MYSQL_PWD`, `0600` Mongo YAML drop cleanup, `REDISCLI_AUTH`), token-bucket `bwlimit_kbps`, `storage_guard` `statvfs` thresholds, `docker:<container>/...` validation, and GFS bucket retention.
-  2. **PG16 Integration Tests**: `cargo test -p control-plane --all-targets --all-features` verifying migration `0006`, `app_user` RLS isolation, `202` async trigger + `BackupProgressFrame` `locked_until` lease renewal, `pre_restore` + `/rollback`, `auto_verify` -> `verified_at`, `storage/summary` aggregation, and `backup_policy_failed:<policy_id>` incident dedup + auto-resolve.
+  2. **PG16 Integration Tests**: `cargo test -p control-plane --all-targets --all-features` verifying migration `0009` (`24` tables preserved), `app_user` RLS isolation, `202` async trigger + `BackupProgressFrame` `locked_until` lease renewal, `pre_restore` + `/rollback`, `auto_verify` -> `verified_at`, `storage/summary` aggregation, and `backup_policy_failed:<policy_id>` incident dedup + auto-resolve.
   3. **Workspace Gate & Frontend E2E**: `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` (plus `--release` builds compiled without `test-support`), Vitest (`frontend-vue`), and live 5-Gate E2E verification (`1440x900`, `768x1024`, `375x812`, Dark & Light, `F5` persistence).

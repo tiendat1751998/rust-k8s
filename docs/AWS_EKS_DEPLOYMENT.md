@@ -73,7 +73,7 @@ aws ecr create-repository --repository-name k8sagents-agent --image-tag-mutabili
      "MIGRATOR_DATABASE_URL": "postgres://k8sagents_migrator@<RDS_ENDPOINT>:5432/k8sagents?sslmode=verify-full"
    }'
    ```
-   When `RDS_AUTH_MODE=iam`, `control-plane` signs `900s` `rds-db:connect` tokens every `10m` via IRSA (`--migrate-only` jobs do the same using `migrator` IRSA). Note that `--migrate-only` (`MigratorCliConfig`, `crates/control-plane/src/config/migrator_cli.rs:57-76`) reads `MIGRATOR_DATABASE_URL` strictly from pod environment / the `k8sagents-control-plane-migrator` K8s Secret (populated externally or via External Secrets Operator from `k8sagents/migrator`) — NOT via `SECRETS_MANAGER_SECRET_ID` overlay. Also populate `k8sagents-control-plane-runtime` (placeholder/fallback or `METRICS_SCRAPE_TOKEN` if not in SM) via K8s Secret or ESO.
+   When `RDS_AUTH_MODE=iam`, `control-plane` signs `900s` `rds-db:connect` tokens every `10m` via IRSA (`--migrate-only` jobs do the same using `migrator` IRSA). Note that `--migrate-only` (`MigratorCliConfig` `:18-27` and `parse_migrator_cli` `:59-78` in `crates/control-plane/src/config/migrator_cli.rs`) reads `MIGRATOR_DATABASE_URL` strictly from pod environment / the `k8sagents-control-plane-migrator` K8s Secret (populated externally or via External Secrets Operator from `k8sagents/migrator`) — NOT via `SECRETS_MANAGER_SECRET_ID` overlay. Also populate `k8sagents-control-plane-runtime` (placeholder/fallback or `METRICS_SCRAPE_TOKEN` if not in SM) via K8s Secret or ESO.
 
 ---
 
@@ -98,7 +98,7 @@ kubectl -n k8sagents create secret tls k8sagents-agent-mtls-server --cert=server
 Review `values-prod.yaml` (set ECR repo/tag/digest, `serviceAccount.roleArn`, `migratorServiceAccount.roleArn`, `config.kmsKeyId`, `config.publicControlPlaneUrl`, `ingress.certificateArn`, `ingress.wafv2AclArn`, `networkPolicy.ingressFromCidrs`, `networkPolicy.postgresCidrs`, `config.trustedProxyCidrs`, `config.terminalRecordingsS3Uri`, and `config.auditSiemS3Uri`):
 - **Pre-Install / Pre-Upgrade Hook Sequence**: `ServiceAccount` + `-migrator` `NetworkPolicy` run at `hook-weight: "-10"` before `migration-job` (`--migrate-only`, `hook-weight: "-5"`), applying `0001..0008` (`24` PG16 tables) and upcoming partitions cleanly before pods start.
 - **Partition CronJob**: Runs `control-plane --migrate-only` daily at `15 2 * * *` to pre-create future partitions and `DROP TABLE` expired ones.
-- **Cluster Mesh & Drain**: `HA_MODE=cluster` enables headless Service `:8081`, `REPLICA_ADVERTISE_URL=http://$(POD_IP):8081`, `NetworkPolicy` pod-to-pod `:8081`, `DRAIN_READY_GRACE_SECS=25`, and `DRAIN_TUNNEL_STAGGER_SECS=5` alongside ALB `idle_timeout.timeout_seconds=300` and `deregistration_delay=30s`.
+- **Cluster Mesh, WS Fencing & Drain**: `HA_MODE=cluster` enables headless Service `:8081`, `REPLICA_ADVERTISE_URL=http://$(POD_IP):8081`, `NetworkPolicy` pod-to-pod `:8081`, `POST /internal/ws/terminate` fan-out across active and draining peers (`503` fail-closed if unreachable), `15s` WS DB fencing + `30s` agent tunnel CRL fencing, `DRAIN_READY_GRACE_SECS=25`, and `DRAIN_TUNNEL_STAGGER_SECS=5` alongside ALB `idle_timeout.timeout_seconds=300` and `deregistration_delay=30s`.
 - **UI ALB vs Agent mTLS**: Keep `ingress.mtls.enabled=false` on the UI ALB (`AGENT_MTLS_PROXY_HEADER_MODE=off` fail-closed default) so browsers are unaffected; agents terminate mTLS directly on `:8443` NLB (`agentMtls.directListener.enabled=true`). (If terminating mTLS at a dedicated agent-only ALB, set `agentMtls.proxyHeaderMode=amzn_leaf` + `trustedProxyCidrs`.)
 
 ```bash
@@ -117,7 +117,7 @@ helm upgrade --install k8sagents-control-plane ./deploy/helm/k8sagents-control-p
    kubectl -n k8sagents create secret generic k8sagents-agent-credentials \
      --from-literal=AGENT_ENROLL_TOKEN="$ENROLL_TOK"
    ```
-2. Install the Restricted PSS DaemonSet (`65532:65532`, `exec` `k8s-agent --healthcheck` probes, `agent-ca-public` mounting only `items: [ca.crt]`, `networkPolicy.controlPlaneCidrs` fail-closed). Because `:8443` (`WebPkiClientVerifier`) always requires a client certificate at the TLS handshake, initial `k8se_` enrollment (`POST /api/v1/agents/enroll`) MUST bootstrap over `:443` (`CONTROL_PLANE_URL=wss://console.k8sagents.example.com/api/v1/agents/tunnel`, with `persistence.type=hostPath` on pre-chowned `65532:65532` `0700` `/var/lib/k8s-agent/certs`) before switching `CONTROL_PLANE_URL` to `:8443` (`agent-mtls.k8sagents.example.com:8443`):
+2. Install the Restricted PSS DaemonSet (`65532:65532`, `exec` `k8s-agent --healthcheck` probes, `agent-ca-public` mounting only `items: [ca.crt]`, `networkPolicy.controlPlaneCidrs` fail-closed). Because `:8443` (`WebPkiClientVerifier`) always requires a client certificate at the TLS handshake, initial `k8se_` enrollment (`POST /api/v1/agents/enroll`) MUST bootstrap over `:443` (`CONTROL_PLANE_URL=wss://console.k8sagents.example.com/api/v1/agents/tunnel`, with non-symlink `persistence.type=hostPath` on pre-chowned `65532:65532` `0700` `/var/lib/k8s-agent/certs` so atomic `staging/` and `backup/` commit directories persist safely) before switching `CONTROL_PLANE_URL` to `:8443` (`agent-mtls.k8sagents.example.com:8443`):
    ```bash
    # Step A: Initial k8se_ bootstrap via :443 ALB to write client.crt + client.key
    helm upgrade --install k8sagents-agent ./deploy/helm/k8sagents-agent \
@@ -132,15 +132,15 @@ helm upgrade --install k8sagents-control-plane ./deploy/helm/k8sagents-control-p
      --namespace k8sagents \
      --set config.controlPlaneUrl="wss://agent-mtls.k8sagents.example.com:8443/api/v1/agents/tunnel"
    ```
-   Enrolled agents automatically renew leaf certs at **50% TTL** (`POST /api/v1/agents/renew`), and revoked nodes (`POST /api/v1/hosts/{id}/revoke-cert` with Step-Up `host.revoke_cert`) are rejected via PG `node_certificates` CRL and fenced over `:8081`.
+   Enrolled agents commit bundles atomically (`staging/READY -> backup/READY -> staging/COMMITTING`), renew leaf certs at `AGENT_MTLS_RENEW_RATIO_PCT=50`% TTL (`POST /api/v1/agents/renew`), and respect `AGENT_{EXEC_IDLE_TIMEOUT_SECS,PTY_MAX_DURATION_SECS,S3_PART_SIZE_BYTES}`; revoked nodes (`POST /api/v1/hosts/{id}/revoke-cert` with Step-Up `host.revoke_cert`) are rejected via PG `node_certificates` CRL and fenced over `:8081` + `30s` DB fencing.
 
 ---
 
 ## 5. OIDC SSO, 4-Eyes, PTY S3 Recording, SIEM & Observability
 
-- **OIDC SSO**: Set `PUBLIC_CONTROL_PLANE_URL` and `OIDC_PROVIDERS_JSON` (`slug`, `display_name`, `issuer_url`, `client_id`, `client_secret`, optional `auto_provision_workspace_id`, `allow_email_linking: false`). Register redirect URI `<PUBLIC_CONTROL_PLANE_URL>/api/v1/auth/oidc/<slug>/callback`.
+- **OIDC SSO & Pre-Workspace Lockout**: Set `PUBLIC_CONTROL_PLANE_URL` and `OIDC_PROVIDERS_JSON` (`slug`, `display_name`, `issuer_url`, `client_id`, `client_secret`, optional `auto_provision_workspace_id`, `allow_email_linking: false`). Register redirect URI `<PUBLIC_CONTROL_PLANE_URL>/api/v1/auth/oidc/<slug>/callback`. Tier-2 `AUTH_LOCKOUT_THRESHOLD=5` / `AUTH_LOCKOUT_DURATION_SECS=900` (`config/auth.rs`) and `AUTH_OIDC_*` / `TERMINAL_MAX_DURATION_SECS=1800` (`config/ops.rs`) govern cluster-wide bounds while 12 Tier-3 settings in `workspaces.settings` require Step-Up (`settings.security_downgrade`) + 4-Eyes on security downgrades.
 - **4-Eyes Governance**: Set `APP_REQUIRE_FOUR_EYES_DEFAULT=true` (`values-prod.yaml`). Operators submit requests (`POST /api/v1/approvals`), a distinct reviewer approves (`POST /api/v1/approvals/{id}/approve`), and execution passes `X-Approval-Request-Id`.
-- **PTY S3 Recordings & Audit SIEM**: Set `config.terminalRecordingsS3Uri=s3://<PTY_BUCKET>/recordings` (`asciinema v2` `.cast.gz.enc`) and `config.auditSiemS3Uri=s3://<SIEM_BUCKET>/siem` (`AUDIT_CHAIN_HMAC_KEY` optional; `audit_chain_state.siem_last_seq` persists watermarks). Both enforce KMS + S3 Object Lock `COMPLIANCE`.
+- **PTY S3 Recordings & Audit SIEM**: Set `config.terminalRecordingsS3Uri=s3://<PTY_BUCKET>/recordings` (`asciinema v2` `.cast.gz.enc`) and `config.auditSiemS3Uri=s3://<SIEM_BUCKET>/siem` (`AUDIT_CHAIN_HMAC_KEY` optional; `audit_chain_state.siem_last_seq` persists watermarks; `automation/audit_siem.rs` enforces S3 Object Lock `COMPLIANCE` retention using each workspace's resolved Tier-3 `audit_retention_days`). Both enforce KMS + S3 Object Lock `COMPLIANCE`.
 - **Telemetry & Logs**: `LOG_FORMAT=json` feeds CloudWatch Log Metric Alarms; `serviceMonitor.enabled=true` scrapes `/metrics` using `METRICS_SCRAPE_TOKEN` Bearer auth; `OTEL_EXPORTER_OTLP_ENDPOINT` exports OTLP/HTTP JSON traces (`ALLOW_PRIVATE_OTEL_CIDRS` for in-cluster collectors).
 
 ---

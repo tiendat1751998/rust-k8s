@@ -21,9 +21,9 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
   - `InStreamRedactor`: `crates/common/src/redactor/mod.rs`
   - `backup_policies`, `backup_runs` base DDL: `crates/control-plane/migrations/0004_alerts_backups_automation.sql:41-81`
   - RLS & `app_user` grants: `crates/control-plane/migrations/0005_audit_and_rls.sql:86-137`
-- **Target Files (`< 500` LOC each)**:
+- **Target Files (Cohesive modules; `<= 1,000` prod / `<= 1,500` test LOC)**:
   - `crates/control-plane/migrations/0006_phase2_1_enterprise_backups.sql` — Forward `ALTER TABLE` migration extending `backup_policies` and `backup_runs` while keeping the exact 14-table count and RLS policies intact.
-  - `crates/common/src/tunnel/backup_contracts.rs` *(new, keeps `command.rs` currently at 472 LOC `< 500`)* — `BackupDriver` (5 variants), `BackupJobPhase`, `BackupDriverOptions`, `RetentionPolicySpec`, `BackupProgressFrame`.
+  - `crates/common/src/tunnel/backup_contracts.rs` *(new — clean domain contract boundary separating `BackupDriver`/options/progress from command dispatch in `command.rs`)* — `BackupDriver` (5 variants), `BackupJobPhase`, `BackupDriverOptions`, `RetentionPolicySpec`, `BackupProgressFrame`.
   - `crates/common/src/tunnel/command.rs` — Re-export `BackupDriver`/`BackupDriverOptions`/`RetentionPolicySpec`, extend `AgentCommand::{RunBackup, RunRestore}` with `bwlimit_kbps`, `timeout_secs`, `driver_options` + `validate()`.
   - `crates/common/src/tunnel/mod.rs` — Add `FrameKind::BackupProgress = 8` (`from_u8`, encode/decode helpers) and extend `WireRunRestore` (`bwlimit_kbps`, `timeout_secs`, `driver_options`).
   - `crates/common/src/tunnel/dto.rs` — Add `#[serde(default)] run_metadata: serde_json::Value` to `BackupManifestInfo`.
@@ -68,7 +68,7 @@ Extend the shared wire contracts in `crates/common` and the PostgreSQL 16 schema
 - Adding new PostgreSQL tables (breaking the locked **14 PostgreSQL 16 core tables** invariant).
 - Putting `FrameKind::BackupProgress` payloads on the wire without running `InStreamRedactor` on `log_line`.
 - Accepting unvalidated arbitrary shell flags inside `BackupDriverOptions` or omitting `#[serde(deny_unknown_fields)]`.
-- Bloating `crates/common/src/tunnel/command.rs` past `500` lines instead of splitting `backup_contracts.rs`.
+- Mixing backup contract schemas with command dispatch into a `> 1,000`-line God-file in `crates/common/src/tunnel/command.rs` instead of keeping a clean `backup_contracts.rs` responsibility boundary.
 
 ## 5. (e) Verification Gate (Definition of Done)
 

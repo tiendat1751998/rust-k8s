@@ -6,9 +6,12 @@
 - Always query **`rust-analyzer-mcp`** (hover, definitions, references, diagnostics) and **`codegraph`** (`codegraph_explore` with `projectPath: "d:\\project\\k8sagents-rust"`) **BEFORE** plain text grep/find or reading files blindly.
 - Inspect complete symbol definitions, callers/callees, and `Cargo.toml` / `Cargo.lock` crate versions before editing. Cite `file:line` evidence for every change.
 
-## 2. File Modularity & Size Ceilings
-- Absolute hard ceiling: **`< 500 lines/file`** across `.rs`, `.vue`, `.ts`, and `.css` (enforced in CI by `.github/workflows/ci.yml`).
-- **Vue 3 Co-location**: `.vue` single-file components keep `<template>`, `<script setup>`, and `<style scoped>` together **`<= 450` lines**. Never create empty pass-through wrapper components or detach component-private CSS into global folders.
+## 2. Cohesion-Based Modularity & Anti-God-File Ceiling
+- **Cohesion Over Arbitrary Line-Golfing (`LES-009`)**: Split modules strictly by responsibility boundary (transport vs domain state machine vs persistence — **never** artificial `foo_part2` line-golf splits), keeping deep modules cohesive (`~300–750` lines natural target).
+- **Hard Anti-God-File Ceilings** (enforced by `epistemic-guard v3.1.0` `maxFileLinesGate` and `.github/workflows/ci.yml`):
+  - **Production `.rs` / `.ts`** (excluding inline `#[cfg(test)]`): **`<= 1,000` lines**.
+  - **Vue 3 Co-location (`.vue` / `.css`)**: `.vue` single-file components keep `<template>`, `<script setup>`, and `<style scoped>` co-located **`<= 800` lines** (`.css` **`<= 800` lines**). Never create empty pass-through wrapper components or detach component-private CSS into global folders.
+  - **Test suites** (`tests/**`, `*.spec.ts`, total `.rs` including inline `#[cfg(test)]`): **`<= 1,500` lines**.
 
 ## 3. Canonical 3-Crate Rust 2024 Workspace & Pure-Rust Supply Chain
 1. **`crates/common`**:

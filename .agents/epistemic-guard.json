@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schemaVersion": "3.0.0",
+  "schemaVersion": "3.1.0",
   "enabled": true,
   "orchestratorSourceGuard": {
     "enabled": true,
@@ -81,7 +81,7 @@
       ".jsx",
       ".vue"
     ],
-    "testFileRegex": "(\\.spec\\.|\\.test\\.|/__tests__/|/tests?/)",
+    "testFileRegex": "(\\.spec\\.|\\.test\\.|_test\\.rs$|/__tests__/|/tests?/)",
     "bannedPatterns": [
       {
         "id": "SILENT_DB_TEST_SKIP",
@@ -123,5 +123,12 @@
         "message": "Unbounded channels (mpsc::unbounded_channel) are forbidden (LES-001). Use bounded mpsc::channel(cap) with explicit backpressure/try_send handling."
       }
     ]
+  },
+  "maxFileLinesGate": {
+    "enabled": true,
+    "testFileRegex": "(\\.spec\\.|\\.test\\.|_test\\.rs$|/__tests__/|/tests?/)",
+    "maxProdLines": 1000,
+    "maxUiLines": 800,
+    "maxTestLines": 1500
   }
 }

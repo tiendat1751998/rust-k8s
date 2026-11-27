@@ -65,23 +65,60 @@ jobs:
           MIGRATOR_DATABASE_URL: postgres://k8sagents_migrator:ci_migrator_password@127.0.0.1:5432/k8sagents_test
           DATABASE_URL: postgres://app_user:ci_app_user_password@127.0.0.1:5432/k8sagents_test
         run: cargo test --workspace --all-targets --all-features -- --test-threads=1
-      - name: Enforce < 500 lines per source file
+      - name: Enforce Anti-God-File line ceilings
         run: |
           python3 - <<'PY'
-          import pathlib, sys
-          exts = {".rs", ".vue", ".ts", ".css"}
+          import pathlib, re, sys
+
+          exts = {".rs", ".vue", ".ts", ".tsx", ".css"}
           skip = {"target", "node_modules", "dist", ".git"}
+          cfg_test_re = re.compile(
+              r"(?m)^[ \t]*#\[cfg\(test\)\][ \t]*(?:\r?\n[ \t]*)*(?:pub(?:\([^)]*\))?[ \t]+)?mod\b"
+          )
+          root = pathlib.Path(".")
           bad = []
-          for p in pathlib.Path(".").rglob("*"):
-              if p.is_file() and p.suffix in exts and not (skip & set(p.parts)):
-                  n = len(p.read_text(encoding="utf-8").splitlines())
-                  if n >= 500:
-                      bad.append((str(p), n))
+          checked = 0
+
+          for p in sorted(root.rglob("*")):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(root)
+              if p.suffix not in exts or (skip & set(rel.parts)):
+                  continue
+              checked += 1
+              try:
+                  raw_text = p.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError) as exc:
+                  bad.append((rel.as_posix(), f"read-error({exc})", "utf-8", "encoding"))
+                  continue
+
+              total = len(raw_text.splitlines())
+              if "tests" in rel.parts or "__tests__" in rel.parts or p.name.endswith((".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", "_test.rs")):
+                  if total > 1500:
+                      bad.append((rel.as_posix(), total, 1500, "test"))
+              elif p.suffix in {".vue", ".css"}:
+                  if total > 800:
+                      bad.append((rel.as_posix(), total, 800, "vue/css"))
+              elif p.suffix == ".rs":
+                  m = cfg_test_re.search(raw_text)
+                  prod_lines = len(raw_text[:m.start()].splitlines()) if m else total
+                  if prod_lines > 1000:
+                      bad.append((rel.as_posix(), prod_lines, 1000, "rust-prod"))
+                  if total > 1500:
+                      bad.append((rel.as_posix(), total, 1500, "rust-total"))
+              elif p.suffix in {".ts", ".tsx"}:
+                  if total > 1000:
+                      bad.append((rel.as_posix(), total, 1000, "ts/tsx"))
+
           if bad:
-              for path, n in bad:
-                  print(f"ERROR: {path} has {n} lines (>= 500)", file=sys.stderr)
+              for path, actual, ceiling, category in bad:
+                  print(
+                      f"ERROR: {path} [category={category}] actual={actual} ceiling={ceiling}",
+                      file=sys.stderr,
+                  )
               sys.exit(1)
-          print("All .rs/.vue/.ts/.css files are strictly < 500 lines.")
+
+          print(f"All {checked} source files passed Anti-God-File line ceilings.")
           PY
 
   supply-chain:

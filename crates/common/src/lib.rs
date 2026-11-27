@@ -7,7 +7,6 @@ pub mod ids;
 pub mod pki;
 pub mod redactor;
 pub mod s3;
-mod s3_sigv4;
 pub mod ssrf;
 pub mod tunnel;
 

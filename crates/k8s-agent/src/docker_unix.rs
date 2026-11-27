@@ -1,7 +1,9 @@
-//! Unix-only `bollard` Docker socket container & exec runtime adapter.
+//! `bollard` Docker container & exec runtime adapter (Unix socket in production; loopback HTTP under tests).
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bollard::Docker;
 use bollard::container::{ListContainersOptions, LogOutput, RestartContainerOptions};
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
+#[cfg(unix)]
 use bollard::models::LocalNodeState;
 use chrono::{DateTime, Utc};
 use common::{
@@ -21,13 +24,19 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::dispatcher::StreamRegistry;
-use crate::docker_ops::{DockerOps, DockerRuntimeFlags, scrub_docker_env};
+#[cfg(unix)]
+use crate::docker_ops::DockerOps;
+use crate::docker_ops::{DockerRuntimeFlags, scrub_docker_env};
 use crate::pty_session::{send_stream_close, send_terminal_bytes, send_terminal_exit};
 
 pub(super) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
-const EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-pub(super) async fn connect_unix(sock_path: &Path) -> DockerOps {
+#[cfg(unix)]
+pub(super) async fn connect_unix(
+    sock_path: &Path,
+    exec_idle_timeout: Duration,
+    custom_exec_idle_timeout: bool,
+) -> DockerOps {
     if !sock_path.exists() {
         return DockerOps::unavailable();
     }
@@ -71,6 +80,8 @@ pub(super) async fn connect_unix(sock_path: &Path) -> DockerOps {
             DockerOps {
                 client: Some(docker),
                 sock_path: sock_path.to_path_buf(),
+                exec_idle_timeout,
+                custom_exec_idle_timeout,
                 flags,
             }
         }
@@ -219,6 +230,7 @@ pub(super) async fn exec_container(
     docker: Docker,
     stream_id: u64,
     opts: crate::docker_ops::ExecContainerOpts<'_>,
+    exec_idle_timeout: Duration,
     outbound: mpsc::Sender<TunnelFrame>,
     streams: &StreamRegistry,
 ) -> AgentResponse {
@@ -292,7 +304,7 @@ pub(super) async fn exec_container(
 
     tokio::spawn(async move {
         let mut redactor = InStreamRedactor::new();
-        let mut idle = tokio::time::interval(EXEC_IDLE_TIMEOUT);
+        let mut idle = tokio::time::interval(exec_idle_timeout.max(Duration::from_millis(1)));
         idle.reset();
         loop {
             tokio::select! {

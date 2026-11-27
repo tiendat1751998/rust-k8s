@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = ["common/test-support"]
+test-support = ["common/test-support", "dep:bollard"]
 
 [[test]]
 name = "aws_creds_and_sigv4"
@@ -55,6 +55,12 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 notify = { workspace = true }
+
+[target.'cfg(not(unix))'.dependencies]
+bollard = { workspace = true, optional = true }
+
+[target.'cfg(not(unix))'.dev-dependencies]
+bollard = { workspace = true }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }

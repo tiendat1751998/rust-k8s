@@ -1,20 +1,24 @@
-//! Cross-platform graceful Docker & Docker Swarm adapter (`Option<bollard::Docker>` on Unix).
+//! Cross-platform graceful Docker & Docker Swarm adapter (`Option<bollard::Docker>`).
 
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::{AgentResponse, ErrorCode, InStreamRedactor, TunnelFrame};
 use tokio::sync::mpsc;
 
 use crate::dispatcher::StreamRegistry;
 
+/// Default Docker container exec idle timeout (`600s` / 10 minutes), matching control-plane WS idle limit.
+pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[cfg(unix)]
 #[path = "docker_swarm_unix.rs"]
 mod swarm_unix;
-#[cfg(unix)]
+#[cfg(any(unix, test, feature = "test-support"))]
 #[path = "docker_unix.rs"]
 mod unix;
 
@@ -52,10 +56,12 @@ impl DockerRuntimeFlags {
 /// Optional Docker / Swarm runtime handle degrading cleanly when the configured Docker socket is absent.
 #[derive(Clone)]
 pub struct DockerOps {
-    #[cfg(unix)]
+    #[cfg(any(unix, test, feature = "test-support"))]
     client: Option<bollard::Docker>,
     #[cfg(unix)]
     sock_path: PathBuf,
+    exec_idle_timeout: Duration,
+    custom_exec_idle_timeout: bool,
     flags: Arc<DockerRuntimeFlags>,
 }
 
@@ -73,24 +79,75 @@ impl DockerOps {
     /// Returns a bare-metal `None` adapter (`docker_available: false`, `swarm_active: false`).
     pub fn unavailable() -> Self {
         Self {
-            #[cfg(unix)]
+            #[cfg(any(unix, test, feature = "test-support"))]
             client: None,
             #[cfg(unix)]
             sock_path: PathBuf::new(),
+            exec_idle_timeout: DEFAULT_EXEC_IDLE_TIMEOUT,
+            custom_exec_idle_timeout: false,
             flags: Arc::new(DockerRuntimeFlags::default()),
         }
     }
 
-    /// Probes the configured Unix Docker socket gracefully without panicking or failing startup on bare metal.
+    /// Probes the configured Unix Docker socket gracefully with the default 600s exec idle timeout.
     pub async fn connect(sock_path: &Path) -> Self {
+        Self::connect_internal(sock_path, DEFAULT_EXEC_IDLE_TIMEOUT, false).await
+    }
+
+    /// Probes the configured Unix Docker socket gracefully using `exec_idle_timeout` from `AgentConfig`.
+    pub async fn connect_with_exec_idle_timeout(
+        sock_path: &Path,
+        exec_idle_timeout: Duration,
+    ) -> Self {
+        Self::connect_internal(sock_path, exec_idle_timeout, true).await
+    }
+
+    async fn connect_internal(
+        sock_path: &Path,
+        exec_idle_timeout: Duration,
+        custom_exec_idle_timeout: bool,
+    ) -> Self {
         #[cfg(unix)]
         {
-            unix::connect_unix(sock_path).await
+            unix::connect_unix(sock_path, exec_idle_timeout, custom_exec_idle_timeout).await
         }
         #[cfg(not(unix))]
         {
-            let _ = sock_path;
+            let _ = (sock_path, exec_idle_timeout, custom_exec_idle_timeout);
             Self::unavailable()
+        }
+    }
+
+    /// Connects directly to an HTTP Docker API endpoint for cross-platform real-`bollard` integration tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connect_http_for_tests(
+        http_url: &str,
+        exec_idle_timeout: Duration,
+    ) -> anyhow::Result<DockerOps> {
+        use anyhow::{Context, ensure};
+        let parsed = url::Url::parse(http_url).context("invalid Docker test HTTP URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "tcp") && parsed.host_str().is_some(),
+            "Docker test URL must use http:// or tcp:// with an explicit host"
+        );
+        let addr = http_url.trim_end_matches('/');
+        let docker = bollard::Docker::connect_with_http(addr, 30, bollard::API_DEFAULT_VERSION)
+            .context("connecting bollard over HTTP for test")?;
+        let flags = Arc::new(DockerRuntimeFlags::default());
+        flags.set(true, false);
+        Ok(Self {
+            client: Some(docker),
+            #[cfg(unix)]
+            sock_path: PathBuf::new(),
+            exec_idle_timeout,
+            custom_exec_idle_timeout: true,
+            flags,
+        })
+    }
+
+    pub(crate) fn apply_config_exec_idle_timeout(&mut self, exec_idle_timeout: Duration) {
+        if !self.custom_exec_idle_timeout {
+            self.exec_idle_timeout = exec_idle_timeout;
         }
     }
 
@@ -107,7 +164,7 @@ impl DockerOps {
     }
 
     pub async fn list_containers(&self, all: bool) -> AgentResponse {
-        #[cfg(unix)]
+        #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
             return unix::list_containers(docker, &self.flags, all).await;
         }
@@ -121,7 +178,7 @@ impl DockerOps {
     }
 
     pub async fn inspect_container(&self, container_id: &str) -> AgentResponse {
-        #[cfg(unix)]
+        #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
             return unix::inspect_container(docker, container_id).await;
         }
@@ -130,7 +187,7 @@ impl DockerOps {
     }
 
     pub async fn restart_container(&self, container_id: &str) -> AgentResponse {
-        #[cfg(unix)]
+        #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
             return unix::restart_container(docker, container_id).await;
         }
@@ -205,9 +262,17 @@ impl DockerOps {
         outbound: mpsc::Sender<TunnelFrame>,
         streams: &StreamRegistry,
     ) -> AgentResponse {
-        #[cfg(unix)]
+        #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
-            return unix::exec_container(docker.clone(), stream_id, opts, outbound, streams).await;
+            return unix::exec_container(
+                docker.clone(),
+                stream_id,
+                opts,
+                self.exec_idle_timeout,
+                outbound,
+                streams,
+            )
+            .await;
         }
         let _unused = (stream_id, opts, outbound, streams);
         runtime_unavailable()

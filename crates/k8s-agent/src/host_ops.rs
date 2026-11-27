@@ -1,7 +1,5 @@
 //! Allowlisted zero-SSH host operations: `InspectHost`, `ReadJournal`, `SystemdOp`, disk, and process scans.
 
-mod systemd_policy;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,6 +16,110 @@ use tokio::process::Command;
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CMD_BYTES: usize = 512 * 1024;
 const MAX_ENTRIES: usize = 200;
+
+const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
+    ".service",
+    ".socket",
+    ".timer",
+    ".mount",
+    ".automount",
+    ".path",
+    ".target",
+    ".slice",
+    ".scope",
+    ".swap",
+    ".device",
+];
+
+const PERMANENT_DENYLIST: &[&str] = &[
+    "k8s-agent",
+    "sshd",
+    "ssh",
+    "openssh",
+    "openssh-server",
+    "dbus",
+    "reboot",
+    "poweroff",
+    "shutdown",
+    "halt",
+];
+
+fn strip_systemd_type(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains('/') || lower.contains('\\') || lower.contains("..") {
+        return None;
+    }
+    let without_type = SYSTEMD_UNIT_SUFFIXES
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .unwrap_or(lower.as_str())
+        .trim();
+    if without_type.is_empty() {
+        return None;
+    }
+    Some(without_type.to_owned())
+}
+
+fn normalize_unit_stem(raw: &str) -> Option<String> {
+    let without_type = strip_systemd_type(raw)?;
+    let stem = without_type
+        .split('@')
+        .next()
+        .unwrap_or(&without_type)
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some(stem.to_owned())
+}
+
+/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`, `dbus`, reboot/power units,
+/// and `systemd-*`) across all unit types and template instances, plus optional allowlist.
+pub fn validate_systemd_unit_policy(
+    unit: &ValidatedUnitName,
+    allowed_units: &[String],
+) -> Result<(), (ErrorCode, String)> {
+    let Some(unit_without_type) = strip_systemd_type(unit.as_str()) else {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("invalid systemd unit name `{}`", unit.as_str()),
+        ));
+    };
+    let Some(denylist_stem) = normalize_unit_stem(unit.as_str()) else {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("invalid systemd unit name `{}`", unit.as_str()),
+        ));
+    };
+    if PERMANENT_DENYLIST.contains(&denylist_stem.as_str()) || denylist_stem.starts_with("systemd-")
+    {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "systemd operations on `{}` are permanently forbidden",
+                unit.as_str()
+            ),
+        ));
+    }
+    if !allowed_units.is_empty()
+        && !allowed_units.iter().any(|allowed| {
+            let Some(allowed_norm) = strip_systemd_type(allowed) else {
+                return false;
+            };
+            allowed_norm == unit_without_type
+                || (allowed_norm.ends_with('@') && unit_without_type.starts_with(&allowed_norm))
+        })
+    {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "systemd unit `{}` is not listed in AGENT_ALLOWED_SYSTEMD_UNITS",
+                unit.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Builds bounded non-shell arguments for `journalctl`.
 pub fn build_journalctl_args(unit: &ValidatedUnitName, lines: u16) -> Vec<String> {
@@ -196,8 +298,6 @@ pub async fn inspect_host(
         },
     }
 }
-
-pub use systemd_policy::validate_systemd_unit_policy;
 
 pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse {
     read_journal_with_allowlist(unit, lines, &[]).await
@@ -440,4 +540,93 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> 
 }
 
 #[cfg(test)]
-mod tests;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn inspect_and_process_list_use_configured_proc_os_release_and_page_size() {
+        let dir = std::env::temp_dir().join(format!("host-ops-cfg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sys/kernel")).unwrap();
+        std::fs::create_dir_all(dir.join("421")).unwrap();
+        let os_release = dir.join("custom-os-release");
+        std::fs::write(&os_release, "PRETTY_NAME=\"Custom Linux 9.4\"\n").unwrap();
+        std::fs::write(dir.join("sys/kernel/osrelease"), "6.8.12-custom\n").unwrap();
+        std::fs::write(dir.join("uptime"), "987.65 1200.00\n").unwrap();
+        std::fs::write(
+            dir.join("421/stat"),
+            "421 (worker-proc) S 1 421 421 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 10 1024 10 0",
+        )
+        .unwrap();
+
+        let resp = inspect_host(
+            "node-x".into(),
+            dir.clone(),
+            os_release,
+            Instant::now(),
+            false,
+            false,
+            false,
+        )
+        .await;
+        match resp {
+            AgentResponse::HostInspect(info) => {
+                assert_eq!(info.os_name, "Custom Linux 9.4");
+                assert_eq!(info.kernel_version, "6.8.12-custom");
+                assert_eq!(info.uptime_secs, 987);
+            }
+            other => panic!("unexpected inspect_host response: {other:?}"),
+        }
+
+        let procs = list_host_processes(dir.clone(), 16384, 10).await;
+        match procs {
+            AgentResponse::ProcessesList { processes } => {
+                assert_eq!(processes.len(), 1);
+                assert_eq!(processes[0].pid, 421);
+                assert_eq!(processes[0].rss_bytes, 10 * 16384);
+            }
+            other => panic!("unexpected list_host_processes response: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn systemd_stem_normalization_rejects_empty_traversal_and_strips_types_and_instances() {
+        for bad in [
+            "",
+            "   ",
+            "nginx/evil.service",
+            "nginx\\evil.service",
+            "../sshd.service",
+            ".service",
+            "@0.service",
+        ] {
+            assert_eq!(
+                normalize_unit_stem(bad),
+                None,
+                "expected invalid rejection for `{bad}`"
+            );
+        }
+
+        assert_eq!(
+            normalize_unit_stem("SSHD@0.SOCKET").as_deref(),
+            Some("sshd")
+        );
+        assert_eq!(
+            normalize_unit_stem("OpenSSH-Server@prod.Device").as_deref(),
+            Some("openssh-server")
+        );
+        assert_eq!(
+            strip_systemd_type("Worker@1.Service").as_deref(),
+            Some("worker@1")
+        );
+
+        let worker1 = ValidatedUnitName::parse("worker@1.service").unwrap();
+        let worker2 = ValidatedUnitName::parse("worker@2.service").unwrap();
+        assert!(validate_systemd_unit_policy(&worker1, &["worker@1.service".to_owned()]).is_ok());
+        assert!(validate_systemd_unit_policy(&worker2, &["worker@1.service".to_owned()]).is_err());
+        assert!(validate_systemd_unit_policy(&worker2, &["worker@.service".to_owned()]).is_ok());
+    }
+}

@@ -28,7 +28,11 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let telemetry = Arc::new(AgentTelemetryState::new());
-    let docker = DockerOps::connect(&config.docker_sock_path).await;
+    let docker = DockerOps::connect_with_exec_idle_timeout(
+        &config.docker_sock_path,
+        config.exec_idle_timeout,
+    )
+    .await;
     telemetry.set_docker_status(docker.is_available(), docker.is_swarm_active());
     let shutdown = CancellationToken::new();
 

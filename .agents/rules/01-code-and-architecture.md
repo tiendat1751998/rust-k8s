@@ -58,13 +58,6 @@
 - **`test-support` Feature Isolation**: Gate ALL insecure test helpers, SSRF/TLS relaxations, and synthetic test hooks behind `#[cfg(any(test, feature = "test-support"))]` so production `--release` binaries compile cleanly with zero test bypasses.
 - **Dynamic Runtime Probing (`k8s-agent`)**: Detect Linux page size dynamically from `/proc/self/auxv` (`AT_PAGESZ = 6`, optional `AGENT_OS_PAGE_SIZE`), and resolve hostname dynamically (`AGENT_HOSTNAME` -> `HOSTNAME` -> `COMPUTERNAME` -> `/proc/sys/kernel/hostname` -> `/etc/hostname`).
 
-## 8. Principal 5-Axis `[SYSTEM_MODEL]` & 3-Class Real-Boundary Testing (`LES-008`)
-1. **`Topology` & HA State Locality**: Model single-node vs Multi-AZ (`HA_MODE=cluster`, PG16 advisory locks, `:8081` HMAC mesh, `UNLOGGED` route/token tables); never hold cluster-wide mutable truth in process-local RAM.
-2. **`Failure` & Crash Atomicity**: Define SQLx transaction boundaries, idempotency keys, lease renewals, and fail-closed defaults; never hold DB transactions across HTTP/WS/agent RPCs.
-3. **Concurrency, Backpressure & Timeouts**: Bound every channel (`mpsc::channel(cap)` + `try_send`), offload `> 100µs` sync/crypto/IO to `spawn_blocking`, never hold `std::sync::MutexGuard` across `.await`, and wire `CancellationToken` drain.
-4. **Blast-Radius & Tenancy/RLS**: Require explicit `X-Workspace-Id` (`400 INVALID_INPUT`), `app_user` (`NOBYPASSRLS`) + `FORCE ROW LEVEL SECURITY`, Write-Only S3 IAM, and `env:` local secret refs.
-5. **`Real-Boundary Test` (3 Classes)**: (a) Class 1: Pure domain/crypto/protocol unit invariants; (b) Class 2: Real PG16 integration (`app_user` `NOBYPASSRLS` + LIFO cleanup — zero `MockRepo`/`automock` or silent `DATABASE_URL` skips); (c) Class 3: Real HTTP/WS/loopback agent boundary & live 5-Gate E2E (`antiToyEditGate`).
-
 ## 8. Principal 5-Axis `[SYSTEM_MODEL]` & 3-Class Real-Boundary Testing (`LES-008`, `DEC-012`)
 - **5 Mandatory `[SYSTEM_MODEL]` Axes** (locked via `architect` Mini-ADR for DB/concurrency/tunnel/HA/auth changes and verified on coder dispatch by `systemModelDispatchGate`):
   1. **Topology & HA State Locality**: Single-replica vs `HA_MODE=cluster` (`:8081` HMAC mesh, PG16 advisory leader, `LISTEN/NOTIFY`, `UNLOGGED` coordination tables) — never hide cluster-wide state in process-local RAM.

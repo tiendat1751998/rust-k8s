@@ -9,6 +9,185 @@ export interface RetentionPolicySummary {
   audit_events_days: number;
 }
 
+export type Tier3NumericKey =
+  | 'step_up_ttl_secs'
+  | 'ws_ticket_ttl_secs'
+  | 'mfa_challenge_ttl_secs'
+  | 'mfa_enroll_ttl_secs'
+  | 'enroll_token_ttl_secs'
+  | 'approval_ttl_secs'
+  | 'invite_ttl_secs'
+  | 'api_key_default_ttl_days'
+  | 'playbook_default_cooldown_secs'
+  | 'terminal_idle_timeout_secs'
+  | 'terminal_max_duration_secs'
+  | 'audit_retention_days';
+
+export type Tier3Category = 'security' | 'operations';
+export type Tier3DowngradeRule = 'increase' | 'decrease' | 'none';
+
+export interface Tier3FieldSpec {
+  key: Tier3NumericKey;
+  category: Tier3Category;
+  label: string;
+  unit: 'secs' | 'days';
+  min: number;
+  max: number;
+  defaultValue: number;
+  downgradeOn: Tier3DowngradeRule;
+  hint: string;
+}
+
+export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
+  {
+    key: 'step_up_ttl_secs',
+    category: 'security',
+    label: 'Step-Up TOTP TTL (secs)',
+    unit: 'secs',
+    min: 15,
+    max: 900,
+    defaultValue: 30,
+    downgradeOn: 'increase',
+    hint: 'Range 15–900s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'ws_ticket_ttl_secs',
+    category: 'security',
+    label: 'WebSocket Ticket TTL (secs)',
+    unit: 'secs',
+    min: 10,
+    max: 300,
+    defaultValue: 30,
+    downgradeOn: 'increase',
+    hint: 'Range 10–300s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'mfa_challenge_ttl_secs',
+    category: 'security',
+    label: 'MFA Login Challenge TTL (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 900,
+    defaultValue: 300,
+    downgradeOn: 'increase',
+    hint: 'Range 60–900s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'mfa_enroll_ttl_secs',
+    category: 'security',
+    label: 'MFA Enrollment TTL (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 3600,
+    defaultValue: 600,
+    downgradeOn: 'increase',
+    hint: 'Range 60–3600s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'enroll_token_ttl_secs',
+    category: 'security',
+    label: 'Agent Enroll Token TTL (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 86400,
+    defaultValue: 900,
+    downgradeOn: 'increase',
+    hint: 'Range 60–86400s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'invite_ttl_secs',
+    category: 'security',
+    label: 'Workspace Invite TTL (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 2592000,
+    defaultValue: 604800,
+    downgradeOn: 'increase',
+    hint: 'Range 60–2592000s. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'api_key_default_ttl_days',
+    category: 'security',
+    label: 'Default API Key TTL (days)',
+    unit: 'days',
+    min: 1,
+    max: 3650,
+    defaultValue: 90,
+    downgradeOn: 'increase',
+    hint: 'Range 1–3650 days. Increasing relaxes security (requires Step-Up).',
+  },
+  {
+    key: 'audit_retention_days',
+    category: 'security',
+    label: 'Audit Retention Window (days)',
+    unit: 'days',
+    min: 1,
+    max: 3650,
+    defaultValue: 365,
+    downgradeOn: 'decrease',
+    hint: 'Range 1–3650 days. Decreasing relaxes audit retention (requires Step-Up).',
+  },
+  {
+    key: 'approval_ttl_secs',
+    category: 'operations',
+    label: '4-Eyes Approval Request TTL (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 86400,
+    defaultValue: 900,
+    downgradeOn: 'none',
+    hint: 'Range 60–86400s. Operational policy (no Step-Up required).',
+  },
+  {
+    key: 'playbook_default_cooldown_secs',
+    category: 'operations',
+    label: 'Playbook Default Cooldown (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 86400,
+    defaultValue: 300,
+    downgradeOn: 'none',
+    hint: 'Range 60–86400s. Operational policy (no Step-Up required).',
+  },
+  {
+    key: 'terminal_idle_timeout_secs',
+    category: 'operations',
+    label: 'Terminal Idle Timeout (secs)',
+    unit: 'secs',
+    min: 30,
+    max: 86400,
+    defaultValue: 600,
+    downgradeOn: 'increase',
+    hint: 'Range 30–86400s. Increasing relaxes session lock (requires Step-Up).',
+  },
+  {
+    key: 'terminal_max_duration_secs',
+    category: 'operations',
+    label: 'Terminal Max Duration (secs)',
+    unit: 'secs',
+    min: 60,
+    max: 86400,
+    defaultValue: 1800,
+    downgradeOn: 'increase',
+    hint: 'Range 60–86400s and >= idle timeout. Increasing requires Step-Up.',
+  },
+] as const;
+
+export const TIER3_SETTINGS_DEFAULTS: Record<Tier3NumericKey, number> = {
+  step_up_ttl_secs: 30,
+  ws_ticket_ttl_secs: 30,
+  mfa_challenge_ttl_secs: 300,
+  mfa_enroll_ttl_secs: 600,
+  enroll_token_ttl_secs: 900,
+  approval_ttl_secs: 900,
+  invite_ttl_secs: 604800,
+  api_key_default_ttl_days: 90,
+  playbook_default_cooldown_secs: 300,
+  terminal_idle_timeout_secs: 600,
+  terminal_max_duration_secs: 1800,
+  audit_retention_days: 365,
+};
+
 export interface WorkspaceSettingsDto {
   workspace_id: string;
   name: string;
@@ -21,6 +200,18 @@ export interface WorkspaceSettingsDto {
   require_four_eyes?: boolean;
   slo_target_pct?: number;
   slo_window_days?: number;
+  step_up_ttl_secs?: number;
+  ws_ticket_ttl_secs?: number;
+  mfa_challenge_ttl_secs?: number;
+  mfa_enroll_ttl_secs?: number;
+  enroll_token_ttl_secs?: number;
+  approval_ttl_secs?: number;
+  invite_ttl_secs?: number;
+  api_key_default_ttl_days?: number;
+  playbook_default_cooldown_secs?: number;
+  terminal_idle_timeout_secs?: number;
+  terminal_max_duration_secs?: number;
+  audit_retention_days?: number;
   retention: RetentionPolicySummary;
 }
 
@@ -35,6 +226,18 @@ export interface UpdateWorkspaceSettingsRequest {
   require_four_eyes?: boolean;
   slo_target_pct?: number;
   slo_window_days?: number;
+  step_up_ttl_secs?: number;
+  ws_ticket_ttl_secs?: number;
+  mfa_challenge_ttl_secs?: number;
+  mfa_enroll_ttl_secs?: number;
+  enroll_token_ttl_secs?: number;
+  approval_ttl_secs?: number;
+  invite_ttl_secs?: number;
+  api_key_default_ttl_days?: number;
+  playbook_default_cooldown_secs?: number;
+  terminal_idle_timeout_secs?: number;
+  terminal_max_duration_secs?: number;
+  audit_retention_days?: number;
 }
 
 export interface TestChannelRequest {
@@ -157,6 +360,24 @@ export interface ListAuditFilter {
   q?: string;
 }
 
+export function parseTier3Integer(raw: string): number | null {
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+export function validateTier3FieldValue(spec: Tier3FieldSpec, raw: string): string | null {
+  const val = parseTier3Integer(raw);
+  if (val === null) {
+    return `${spec.label} is required (${spec.min}–${spec.max}).`;
+  }
+  if (!Number.isInteger(val) || val < spec.min || val > spec.max) {
+    return `${spec.label} must be an integer between ${spec.min} and ${spec.max}.`;
+  }
+  return null;
+}
+
 export async function getWorkspaceSettings(signal?: AbortSignal): Promise<ApiEnvelope<WorkspaceSettingsDto>> {
   return apiClient.request<WorkspaceSettingsDto>('/api/v1/settings', { method: 'GET', signal });
 }
@@ -164,15 +385,17 @@ export async function getWorkspaceSettings(signal?: AbortSignal): Promise<ApiEnv
 export async function updateWorkspaceSettings(
   payload: UpdateWorkspaceSettingsRequest,
   stepUpToken?: string,
+  approvalRequestId?: string,
+  signal?: AbortSignal,
 ): Promise<ApiEnvelope<WorkspaceSettingsDto>> {
-  const isDowngrade = payload.require_four_eyes === false || payload.require_mfa === false;
   return apiClient.request<WorkspaceSettingsDto>('/api/v1/settings', {
     method: 'PUT',
     body: JSON.stringify(payload),
+    signal,
     stepUpToken,
-    ...(isDowngrade
-      ? { stepUpAction: 'settings.security_downgrade', stepUpTargetId: requireWorkspaceId() }
-      : {}),
+    approvalRequestId,
+    stepUpAction: 'settings.security_downgrade',
+    stepUpTargetId: requireWorkspaceId(),
   });
 }
 

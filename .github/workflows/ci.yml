@@ -72,7 +72,9 @@ jobs:
 
           exts = {".rs", ".vue", ".ts", ".tsx", ".css"}
           skip = {"target", "node_modules", "dist", ".git"}
-          cfg_test_re = re.compile(r"^\s*#\[cfg\(test\)\]")
+          cfg_test_re = re.compile(
+              r"(?m)^[ \t]*#\[cfg\(test\)\][ \t]*(?:\r?\n[ \t]*)*(?:pub(?:\([^)]*\))?[ \t]+)?mod\b"
+          )
           root = pathlib.Path(".")
           bad = []
           checked = 0
@@ -85,20 +87,21 @@ jobs:
                   continue
               checked += 1
               try:
-                  lines = p.read_text(encoding="utf-8").splitlines()
+                  raw_text = p.read_text(encoding="utf-8")
               except (UnicodeDecodeError, OSError) as exc:
                   bad.append((rel.as_posix(), f"read-error({exc})", "utf-8", "encoding"))
                   continue
 
-              total = len(lines)
-              if "tests" in rel.parts or "__tests__" in rel.parts or p.name.endswith((".spec.ts", ".test.ts", "_test.rs")):
+              total = len(raw_text.splitlines())
+              if "tests" in rel.parts or "__tests__" in rel.parts or p.name.endswith((".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", "_test.rs")):
                   if total > 1500:
                       bad.append((rel.as_posix(), total, 1500, "test"))
               elif p.suffix in {".vue", ".css"}:
                   if total > 800:
                       bad.append((rel.as_posix(), total, 800, "vue/css"))
               elif p.suffix == ".rs":
-                  prod_lines = next((i for i, line in enumerate(lines) if cfg_test_re.match(line)), total)
+                  m = cfg_test_re.search(raw_text)
+                  prod_lines = len(raw_text[:m.start()].splitlines()) if m else total
                   if prod_lines > 1000:
                       bad.append((rel.as_posix(), prod_lines, 1000, "rust-prod"))
                   if total > 1500:

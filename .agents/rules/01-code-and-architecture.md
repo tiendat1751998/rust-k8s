@@ -27,20 +27,20 @@
 4. **Pure-Rust Zero-C Supply-Chain Invariant (`deny.toml`)**:
    - Strictly forbid adding C-linked TLS/AWS/compression crates (`openssl`, `openssl-sys`, `aws-lc-sys`, `aws-lc-rs`, `aws-sdk-*`, `aws-config`, `libz-sys`, `miniz-sys`). Use `rustls + ring`, `p256`/`rcgen`/`x509-parser`, `ed25519-dalek`, `flate2` (`rust_backend`), and in-house SigV4 clients.
 
-## 4. `ponytail`, Readable Rust 2024 & Zero Production Panics (`LES-001`)
-- **Readable Rust (`ponytail`)**: Write clear, boring Rust readable by developers new to Rust. Prefer concrete structs/enums and plain functions over single-implementation traits, `macro_rules!`/proc-macro magic, complex lifetime gymnastics, or `Pin<Box<dyn Future>>`.
+## 4. `ponytail` Scope, Readable Rust 2024 & Anti-Toy Invariants (`LES-001`, `LES-008`)
+- **Readable Rust (`ponytail` Syntax-Only Scope)**: Write clear, boring Rust readable by developers new to Rust. Prefer concrete structs/enums and plain functions over single-implementation traits, `macro_rules!`/proc-macro magic, complex lifetime gymnastics, or `Pin<Box<dyn Future>>`. **CRITICAL BOUNDARY**: `ponytail` applies strictly to syntax and code simplicity — it **NEVER** justifies bypassing HA state locality, atomic crash recovery, bounded backpressure, PostgreSQL 16 RLS (`app_user` `NOBYPASSRLS`), or 3-Class Real-Boundary Testing with local toy shortcuts.
 - **Error Handling**:
   - `crates/common` & domain errors: `#[derive(Debug, thiserror::Error)]`.
   - Binaries & startup: `anyhow::Context` with `?` propagation.
   - Axum HTTP handlers: map domain errors to `AppError` implementing `IntoResponse` (log details via `tracing::error!`, return sanitized client JSON — never raw SQL/file paths).
-- **Strictly Forbidden in Production Code**:
+- **Strictly Forbidden in Production & Test Code (`antiToyEditGate`)**:
   - `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `let _ = fallible()`.
   - `unsafe` blocks without explicit necessity and a `// SAFETY:` invariant proof.
-  - Mock/fake/seed-theater code (`Math.random()`, fake `100%` metrics on empty telemetry, synthetic hosts). Offline nodes report real offline status and render `--`.
+  - Mock/fake/seed-theater code (`Math.random()`, fake `100%` metrics on empty telemetry, synthetic hosts), internal repo/trait mocks (`MockRepo`, `mockall`, `#[automock]`), silent `DATABASE_URL` early-return test skips, and static `fs.readFileSync` source-regex test theater (`LES-002`, `LES-008`). Offline nodes report real offline status and render `--`.
 - **Tokio & Concurrency Safety**:
   - Offload sync file I/O, compression, crypto, or CPU work `> 100µs` to `tokio::task::spawn_blocking`.
   - NEVER hold `std::sync::MutexGuard` or `RwLock` guards across `.await`.
-  - Bound all ingestion/request channels (`mpsc::channel(cap)` — never `unbounded_channel`), enforce timeouts on every DB/network call, and listen to `CancellationToken` on every background task.
+  - Bound all ingestion/request channels (`mpsc::channel(cap)` — `mpsc::unbounded_channel()` is blocked by `antiToyEditGate`), enforce timeouts on every DB/network call, and listen to `CancellationToken` on every background task.
 
 ## 5. PostgreSQL 16 ACID, RLS & Secret Hygiene (`LES-004`)
 - **SQLx Only**: Parameterized `sqlx::query` / `sqlx::query_as` only — zero string-concatenated SQL. Enforce `workspaces` + `workspace_id` `FORCE ROW LEVEL SECURITY` across workspace-scoped tables (`app_user` `NOBYPASSRLS`). Never perform HTTP/RPC calls inside open DB transactions.
@@ -57,3 +57,11 @@
 - **Zero Silent Tenant Fallbacks**: NEVER fall back to `DEFAULT_WORKSPACE_ID` (`00000000-0000-0000-0000-000000000001`) at runtime. Tenant routes/WS reject missing or blank `X-Workspace-Id` with `400 INVALID_INPUT`. Auth endpoints resolve membership strictly from PostgreSQL (`workspace_members`).
 - **`test-support` Feature Isolation**: Gate ALL insecure test helpers, SSRF/TLS relaxations, and synthetic test hooks behind `#[cfg(any(test, feature = "test-support"))]` so production `--release` binaries compile cleanly with zero test bypasses.
 - **Dynamic Runtime Probing (`k8s-agent`)**: Detect Linux page size dynamically from `/proc/self/auxv` (`AT_PAGESZ = 6`, optional `AGENT_OS_PAGE_SIZE`), and resolve hostname dynamically (`AGENT_HOSTNAME` -> `HOSTNAME` -> `COMPUTERNAME` -> `/proc/sys/kernel/hostname` -> `/etc/hostname`).
+
+## 8. Principal 5-Axis `[SYSTEM_MODEL]` & 3-Class Real-Boundary Testing (`LES-008`, `DEC-012`)
+- **5 Mandatory `[SYSTEM_MODEL]` Axes** (locked via `architect` Mini-ADR for DB/concurrency/tunnel/HA/auth changes and verified on coder dispatch by `systemModelDispatchGate`):
+  1. **Topology & HA State Locality**: Single-replica vs `HA_MODE=cluster` (`:8081` HMAC mesh, PG16 advisory leader, `LISTEN/NOTIFY`, `UNLOGGED` coordination tables) — never hide cluster-wide state in process-local RAM.
+  2. **Crash & Partial-Failure Atomicity**: Authoritative PG16 truth, explicit short `sqlx` transactions, idempotent retries/leases, fail-closed defaults, zero HTTP/RPC inside open DB transactions.
+  3. **Concurrency, Backpressure & Timeouts**: Bounded `mpsc::channel(cap)` (`try_send` drop accounting — never `unbounded_channel`), `spawn_blocking` for `> 100µs` CPU/crypto/sync IO, zero `std::sync::MutexGuard` across `.await`, explicit timeouts & `CancellationToken` drain.
+  4. **Blast-Radius & Tenancy/RLS**: Strict `X-Workspace-Id` (`400 INVALID_INPUT`), `app_user` (`NOBYPASSRLS`) + `FORCE ROW LEVEL SECURITY`, Write-Only S3 IAM + `env:` secret refs.
+  5. **Real-Boundary 3-Class Testing**: Class 1 (pure domain/wire/crypto invariants), Class 2 (real PG16 `app_user` `NOBYPASSRLS` + LIFO cleanup — zero silent `DATABASE_URL` early-return skips or `MockRepo`/`automock`), Class 3 (real Axum/agent loopback wire boundary + live 5-Gate E2E).

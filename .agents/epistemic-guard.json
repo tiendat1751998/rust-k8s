@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schemaVersion": "2.0.0",
+  "schemaVersion": "3.0.0",
   "enabled": true,
   "orchestratorSourceGuard": {
     "enabled": true,
@@ -29,6 +29,9 @@
       ".sql",
       ".vue",
       ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
       ".css",
       ".sh"
     ],
@@ -38,6 +41,77 @@
       "package.json",
       "dockerfile",
       "justfile"
+    ]
+  },
+  "systemModelDispatchGate": {
+    "enabled": true,
+    "guardedAgentTypes": [
+      "rust-backend-coder",
+      "backend-coder",
+      "frontend-coder",
+      "database-engineer",
+      "devops"
+    ],
+    "fastTrackMarker": "[FAST_TRACK_TRIVIAL]",
+    "requiredMarkers": [
+      "[SYSTEM_MODEL]",
+      "Topology",
+      "Failure",
+      "Concurrency",
+      "Real-Boundary"
+    ]
+  },
+  "antiToyEditGate": {
+    "enabled": true,
+    "guardedExtensions": [
+      ".rs",
+      ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
+      ".vue"
+    ],
+    "testFileRegex": "(\\.spec\\.|\\.test\\.|/__tests__/|/tests?/)",
+    "bannedPatterns": [
+      {
+        "id": "SILENT_DB_TEST_SKIP",
+        "appliesToExtensions": [
+          ".rs",
+          ".ts",
+          ".tsx",
+          ".js"
+        ],
+        "regex": "(env::var\\([^)]*DATABASE_URL[^)]*\\)\\.is_err\\(\\)\\s*\\{\\s*return\\s*(?:;|\\}|Ok\\(\\s*\\(\\s*\\)\\s*\\))|let\\s+Ok\\([^)]*\\)\\s*=\\s*(?:std::)?env::var\\([^)]*DATABASE_URL[^)]*\\)\\s+else\\s*\\{\\s*return\\s*(?:;|\\}|Ok\\(\\s*\\(\\s*\\)\\s*\\))|if\\s*\\(\\s*!process\\.env\\.DATABASE_URL\\s*\\)\\s*\\{?\\s*return(?:\\s+(?:undefined|null))?\\s*(?:;|\\r?\\n|\\}|$))",
+        "message": "Silent early-return skips on missing DATABASE_URL are forbidden. Use real PG16 integration execution (app_user NOBYPASSRLS) or pg_test_helpers::live_db_urls()."
+      },
+      {
+        "id": "STATIC_SOURCE_REGEX_THEATER",
+        "appliesToExtensions": [
+          ".ts",
+          ".tsx",
+          ".js",
+          ".jsx"
+        ],
+        "onlyTestFiles": true,
+        "regex": "readFileSync\\([^)]*\\.(vue|tsx|jsx|css|rs|go|py|sql)['\"\\)]",
+        "message": "Static fs.readFileSync source-regex theater in test files is forbidden (LES-002). Mount real Vue components/composables or run live E2E verification."
+      },
+      {
+        "id": "RUST_AUTOMOCK_INTERNAL_THEATER",
+        "appliesToExtensions": [
+          ".rs"
+        ],
+        "regex": "(#\\[cfg_attr\\([^\\]]*automock|#\\[\\s*(mockall::)?automock\\s*\\]|\\buse\\s+mockall\\b)",
+        "message": "Internal trait mocking via mockall/automock is forbidden (LES-008). Test against concrete domain structs and real PG16 / local loopback boundaries."
+      },
+      {
+        "id": "RUST_UNBOUNDED_CHANNEL",
+        "appliesToExtensions": [
+          ".rs"
+        ],
+        "regex": "(\\bunbounded_channel\\s*(?:::|\\()|\\bmpsc::unbounded_channel\\s*\\()",
+        "message": "Unbounded channels (mpsc::unbounded_channel) are forbidden (LES-001). Use bounded mpsc::channel(cap) with explicit backpressure/try_send handling."
+      }
     ]
   }
 }

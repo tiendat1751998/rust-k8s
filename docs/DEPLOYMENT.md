@@ -1,6 +1,7 @@
 # `k8sagents-rust` Deployment & Operations Runbook
 
-> Production deployment guide for `control-plane` (`:8080`), PostgreSQL 16, static `musl` `k8s-agent` edge nodes, one-way `X25519 + AES-256-GCM` backup encryption, and S3 Write-Only WORM storage.
+> Bare-metal, `systemd`, and Docker Compose production guide for `control-plane` (`:8080`), PostgreSQL 16, static `musl` `k8s-agent`, one-way `X25519 + AES-256-GCM` backups, and S3 WORM storage.
+> **AWS EKS / Multi-AZ HA Deployment**: For Terraform (`deploy/terraform/aws/`), EKS Helm charts, KMS/Secrets Manager, RDS IAM, and `:8443` mTLS, see [`docs/AWS_EKS_DEPLOYMENT.md`](AWS_EKS_DEPLOYMENT.md).
 
 ## 1. Architecture & Network Topology
 
@@ -9,57 +10,56 @@
 ```mermaid
 flowchart LR
     UI["Browser / Vue 3 UI (:8080 or dev :3000)"] -->|HTTPS / WSS| CP["control-plane (:8080, Axum + rust-embed)"]
-    CP -->|sqlx + RLS| PG["PostgreSQL 16 (:5432, 14 Tables)"]
-    CP -->|kube-rs direct LAN| K8S["Kubernetes API (:6443)"]
-    AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound Keep-Alive WSS/TLS (/api/v1/agents/tunnel)"| CP
-    AG -->|loopback probe| HL["127.0.0.1:9100 (/healthz, /metrics)"]
+    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 24 Tables)"]
+    CP -->|kube-rs direct LAN| K8S["Kubernetes API (:6443 / EKS STS)"]
+    AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound WSS/TLS / mTLS"| CP
+    AG -->|loopback probe| HL["127.0.0.1:9100 (/healthz, --healthcheck)"]
     AG -->|bollard| DK["/var/run/docker.sock (Docker & Swarm)"]
     AG -->|"X25519 + AES-256-GCM stream"| S3["S3 Write-Only + Object Lock (WORM)"]
 ```
 
-- **No Automated CI/CD**: Editing local Rust or Vue code does **not** deploy to hosts. Always compile and roll out explicitly.
-- **Zero `test-support` in Release Binaries**: Production builds (`cargo build --release --bin control-plane` and `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) omit the Cargo `test-support` feature, stripping all test routers, in-memory stores, and insecure HTTP overrides (`S3` / `Telegram` / `K8s`).
-- **Resource Budgets (`k8s-agent`)**: `#[tokio::main(flavor = "current_thread")]`, `< 20 MiB` RSS, `< 0.5%` idle CPU, `4 MiB` byte-ring + `mpsc::channel(512)` bounded log scanner.
+- **No Automated Deploy to Hosts**: Editing local Rust or Vue code does **not** deploy to bare-metal hosts. Build and roll out explicitly.
+- **Zero `test-support` in Release Binaries**: Production builds (`cargo build --release --bin control-plane` and `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) omit `test-support`, stripping all test hooks and insecure HTTP overrides.
+- **Pure-Rust Supply Chain (`deny.toml`)**: Zero OpenSSL/aws-lc/C-zlib dependencies (`rustls + ring`, `p256`/`rcgen`/`x509-parser`, `ed25519-dalek`, `flate2` `rust_backend`, in-house SigV4 AWS clients).
+- **Distroless Containers & `--healthcheck`**: [`Dockerfile`](../Dockerfile) (`cc-debian12:nonroot`, includes `/etc/ssl/rds/global-bundle.pem`, `EXPOSE 8080 8081 8443`) and [`deploy/docker/Dockerfile.agent`](../deploy/docker/Dockerfile.agent) (`static-debian12:nonroot`) run as `65532:65532` and probe health via `--healthcheck`.
 
 ---
 
 ## 2. Prerequisites
 
-- **Control-Plane Host**: Linux (`x86_64` or `aarch64`), PostgreSQL 16 reachable over TLS/LAN, TLS termination (reverse proxy or direct TLS certs).
+- **Control-Plane Host**: Linux (`x86_64` or `aarch64`), PostgreSQL 16 reachable over TLS/LAN, TLS termination (reverse proxy or direct TLS).
 - **Build Workstation**:
-  - Rust toolchain (`2024` edition) + `x86_64-unknown-linux-musl` target:
+  - Rust toolchain (`1.100.0`, `2024` edition) + `x86_64-unknown-linux-musl` target:
     ```bash
     rustup target add x86_64-unknown-linux-musl
     cargo install --locked cargo-zigbuild
     ```
-    *(Alternative: `cargo install --locked cross` with Docker/Podman.)*
-  - Node.js 20+ & `npm` (for building the Vue 3 UI embedded via `rust-embed` into `crates/control-plane`).
-  - `openssl` (for `X25519` keypair and secret generation).
-- **Edge Nodes**: Linux with `systemd`, optional Docker daemon (`/var/run/docker.sock`), outbound HTTPS/WSS connectivity to `control-plane :8080`.
+  - Node.js 24+ & `npm` (for building the Vue 3 UI embedded via `rust-embed` into `crates/control-plane`).
+  - `openssl` (for `X25519` keypair, Agent CA, and secret generation).
+- **Edge Nodes**: Linux with `systemd`, optional Docker daemon (`/var/run/docker.sock`), outbound HTTPS/WSS connectivity to `control-plane :8080` (or direct mTLS `:8443`).
 
 ---
 
-## 3. Step 1 — PostgreSQL 16 Least-Privilege Roles & `sqlx::migrate!`
+## 3. Step 1 — PostgreSQL 16 Least-Privilege Roles & `--migrate-only`
 
-1. Provision a dedicated DDL owner role (`k8sagents_migrator`) separate from the non-bypass-RLS runtime pool role (`app_user`):
+1. Provision a dedicated DDL owner role (`k8sagents_migrator`) separate from the non-bypass-RLS runtime pool role (`app_user`) — automated in Compose by `deploy/postgres/init-roles.sh` + `deploy/postgres/docker-entrypoint-tls.sh` (`ssl=on`):
    ```sql
    CREATE USER k8sagents_migrator WITH PASSWORD '<CHANGE_ME_MIGRATOR_PASSWORD>';
    CREATE DATABASE k8sagents OWNER k8sagents_migrator;
-
    CREATE USER app_user WITH PASSWORD '<CHANGE_ME_APP_USER_PASSWORD>'
      NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    ```
-2. Run schema migrations as `k8sagents_migrator` via `MIGRATOR_DATABASE_URL` (creating all **14 PostgreSQL 16 core tables** — 4 global identity + 10 workspace-scoped RLS / partitioned tables — plus `app_user` grants and append-only enforcement `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;`):
+2. Run migrations `0001..0008` (**24 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`]) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
    ```bash
    export MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
-   cargo install --locked sqlx-cli --no-default-features --features postgres
-   sqlx migrate run --database-url "$MIGRATOR_DATABASE_URL" --source crates/control-plane/migrations
+   ./target/release/control-plane --migrate-only
    ```
-3. Export the runtime `DATABASE_URL` using **`app_user`** (never `k8sagents_migrator`) so `control-plane` strictly obeys `FORCE ROW LEVEL SECURITY` and append-only `audit_events`:
+   *(You can also run `sqlx migrate run --database-url "$MIGRATOR_DATABASE_URL" --source crates/control-plane/migrations` directly; `--migrate-only` additionally creates/prunes upcoming daily & monthly partitions.)*
+3. Export runtime `DATABASE_URL` using **`app_user`** (never `k8sagents_migrator`) so `FORCE ROW LEVEL SECURITY` and append-only `audit_events` cannot be bypassed:
    ```bash
    export DATABASE_URL="postgres://app_user:<CHANGE_ME_APP_USER_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
    ```
-   *(If `MIGRATOR_DATABASE_URL` is also supplied in `control-plane.env`, `control-plane` applies embedded `sqlx::migrate!` and pre-creates upcoming daily/monthly partitions automatically on boot using `MIGRATOR_DATABASE_URL` while keeping the runtime request pool strictly on `app_user` `DATABASE_URL`. Leave `MIGRATOR_DATABASE_URL` unset if migrations are run strictly out-of-band.)*
+   *(If `MIGRATOR_DATABASE_URL` is omitted from runtime `control-plane.env`, `control-plane` skips startup DDL and relies on `--migrate-only`.)*
 
 ---
 
@@ -67,118 +67,26 @@ flowchart LR
 
 ### 4.1 Generate the `X25519` Encryption Keypair
 
-Backups use one-way **`X25519 + AES-256-GCM`** streaming envelope encryption. The **public key** (`32`-byte `64`-char hex or base64 — **never** a `-----BEGIN ...-----` PEM block) is configured per workspace in `/settings` (`PUT /api/v1/settings`) and per backup policy (`POST /api/v1/backups/policies`). There is **no** `BACKUP_X25519_PUBLIC_KEY_PATH` environment variable. Store the private recovery key **strictly offline** (hardware vault / air-gapped storage).
+Backups use one-way **`X25519 + AES-256-GCM`** streaming envelope encryption. Configure ONLY the raw 32-byte (`64`-hex or base64) **public key** per workspace in `/settings` (`PUT /api/v1/settings`) and per backup policy (`POST /api/v1/backups/policies`). Keep the private recovery key strictly offline.
 
 ```bash
 # Run on a trusted offline admin workstation
 openssl genpkey -algorithm X25519 -out backup-recovery.private.pem
 chmod 0400 backup-recovery.private.pem
-
-# Extract raw 32-byte (64-hex-char) public key for /settings and backup_policies
-openssl pkey -in backup-recovery.private.pem -pubout -outform DER \
-  | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
-```
-
-When executing a Step-Up disaster recovery restore (`POST /api/v1/backups/runs/{id}/restore`), supply the transient raw 32-byte hex/base64 private key from the offline workstation:
-
-```bash
-# Run ONLY on the trusted offline admin workstation during disaster recovery
-openssl pkey -in backup-recovery.private.pem -outform DER \
-  | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
+# Extract raw 32-byte (64-hex) public key for /settings & backup_policies
+openssl pkey -in backup-recovery.private.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
+# Extract raw 32-byte private key ONLY during Step-Up restore (POST /api/v1/backups/runs/{id}/restore)
+openssl pkey -in backup-recovery.private.pem -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; echo
 ```
 
 > [!CAUTION]
-> NEVER copy `backup-recovery.private.pem` (or its raw 32-byte private key) onto `control-plane` or any managed edge node. Compromising a live node must never allow decrypting historical backups.
+> NEVER copy `backup-recovery.private.pem` (or its raw 32-byte private key) onto `control-plane` or any managed edge node.
 
 ### 4.2 S3 Write-Only IAM Policy & Object Lock (WORM)
 
-Create an S3 bucket with **Object Lock enabled at creation time** and default retention (`COMPLIANCE` or `GOVERNANCE`):
-
-```bash
-aws s3api create-bucket \
-  --bucket "<BACKUP_BUCKET_NAME>" \
-  --region "<AWS_REGION>" \
-  --object-lock-enabled-for-bucket
-
-aws s3api put-object-lock-configuration \
-  --bucket "<BACKUP_BUCKET_NAME>" \
-  --object-lock-configuration '{
-    "ObjectLockEnabled": "Enabled",
-    "Rule": { "DefaultRetention": { "Mode": "COMPLIANCE", "Days": 30 } }
-  }'
-```
-
-Attach a strictly **Write-Only IAM policy** to the **edge-node** backup writer credential (`Allow`: `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucketMultipartUploads`; explicit `Deny`: `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:PutObjectRetention`):
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "WriteOnlyBackupObjects",
-      "Effect": "Allow",
-      "Action": [
-        "s3:PutObject",
-        "s3:AbortMultipartUpload"
-      ],
-      "Resource": "arn:aws:s3:::<BACKUP_BUCKET_NAME>/*"
-    },
-    {
-      "Sid": "ListInFlightMultipartUploads",
-      "Effect": "Allow",
-      "Action": [
-        "s3:ListBucketMultipartUploads"
-      ],
-      "Resource": "arn:aws:s3:::<BACKUP_BUCKET_NAME>"
-    },
-    {
-      "Sid": "DenyReadDeleteAndRetentionOverride",
-      "Effect": "Deny",
-      "Action": [
-        "s3:GetObject",
-        "s3:DeleteObject",
-        "s3:DeleteObjectVersion",
-        "s3:PutObjectRetention"
-      ],
-      "Resource": [
-        "arn:aws:s3:::<BACKUP_BUCKET_NAME>",
-        "arn:aws:s3:::<BACKUP_BUCKET_NAME>/*"
-      ]
-    }
-  ]
-}
-```
-
-For backup verification (`POST /api/v1/backups/runs/{id}/verify`) and pre-signed restore URLs (`POST /api/v1/backups/runs/{id}/restore`), provision a **separate read-only S3 auditor credential** configured ONLY on `control-plane` (never placed on managed edge nodes) with `s3:HeadObject` / `s3:GetObject` and explicit `Deny` on `s3:Delete*` / `s3:Put*`:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "ReadOnlyBackupVerify",
-      "Effect": "Allow",
-      "Action": [
-        "s3:HeadObject",
-        "s3:GetObject"
-      ],
-      "Resource": "arn:aws:s3:::<BACKUP_BUCKET_NAME>/*"
-    },
-    {
-      "Sid": "DenyAllMutations",
-      "Effect": "Deny",
-      "Action": [
-        "s3:Delete*",
-        "s3:Put*"
-      ],
-      "Resource": [
-        "arn:aws:s3:::<BACKUP_BUCKET_NAME>",
-        "arn:aws:s3:::<BACKUP_BUCKET_NAME>/*"
-      ]
-    }
-  ]
-}
-```
+Create an S3 bucket with Object Lock (`COMPLIANCE`, e.g. 30 days) and split IAM credentials:
+- **Edge Writer IAM (`k8s-agent`)**: `Allow` `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucketMultipartUploads`; explicit `Deny` `s3:GetObject`, `s3:DeleteObject*`, `s3:PutObjectRetention`.
+- **Control-Plane Read-Only Auditor IAM (`S3_AUDITOR_*`)**: `Allow` `s3:HeadObject`, `s3:GetObject`; explicit `Deny` `s3:Delete*`, `s3:Put*`.
 
 ---
 
@@ -186,278 +94,95 @@ For backup verification (`POST /api/v1/backups/runs/{id}/verify`) and pre-signed
 
 ### 5.1 Build Embedded UI + Release Binary (Zero `test-support`)
 
-Build the Vue 3 production bundle first so `rust-embed` embeds fresh assets (`crates/control-plane/build.rs` fails `--release` builds if `frontend-vue/dist/index.html` is missing). Compile **without** `test-support`:
-
 ```bash
 cd frontend-vue && npm ci && npm run build && cd ..
-cargo build --release --bin control-plane
+cargo build --locked --release --bin control-plane
 ```
 
-*(Local UI development only: run `npm run dev` on `:3000`, which proxies `/api` and `/ws` to `:8080`.)*
+*(Local UI dev only: `npm --prefix frontend-vue run dev` on `:3000` with `APP_COOKIE_SECURE=false`, `APP_HSTS_ENABLED=false`, `APP_CORS_ORIGINS=http://localhost:3000`.)*
 
 ### 5.2 Configure Control-Plane Environment & `systemd`
 
-Create `/etc/k8s-control/control-plane.env` (`chmod 0600`):
+Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]).
 
-```bash
-sudo install -d -m 0750 /etc/k8s-control
-sudo tee /etc/k8s-control/control-plane.env > /dev/null <<'EOF'
-CONTROL_PLANE_ADDR=0.0.0.0:8080
-PUBLIC_CONTROL_PLANE_URL=https://<CONTROL_PLANE_HOST>:8080
-
-# Runtime pool MUST use least-privilege app_user (NOBYPASSRLS)
-DATABASE_URL=postgres://app_user:<CHANGE_ME_APP_USER_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require
-# Optional DDL migrator role for automatic startup migrations & upcoming partition pre-creation
-MIGRATOR_DATABASE_URL=postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require
-
-JWT_SECRET=<GENERATE_WITH_openssl_rand_-hex_32>
-MASTER_ENCRYPTION_KEY=<GENERATE_64_HEX_CHARS_WITH_openssl_rand_-hex_32>
-
-# Production transport security defaults (omit APP_CORS_ORIGINS for strict same-origin)
-APP_COOKIE_SECURE=true
-APP_HSTS_ENABLED=true
-# APP_CORS_ORIGINS=https://console.example.com
-
-# Optional first-admin bootstrap (executed only when `users` table has 0 rows)
-# BOOTSTRAP_ADMIN_EMAIL=admin@example.com
-# BOOTSTRAP_ADMIN_PASSWORD=<CHANGE_ME_MIN_12_CHAR_PASSWORD>
-# BOOTSTRAP_ADMIN_NAME=Platform Administrator
-
-# Optional read-only S3 auditor credentials (for /verify and pre-signed /restore)
-# S3_AUDITOR_REGION IS MANDATORY whenever S3_AUDITOR_ACCESS_KEY_ID & SECRET_ACCESS_KEY are set!
-S3_AUDITOR_ACCESS_KEY_ID=<READ_ONLY_S3_AUDITOR_ACCESS_KEY>
-S3_AUDITOR_SECRET_ACCESS_KEY=<READ_ONLY_S3_AUDITOR_SECRET_KEY>
-S3_AUDITOR_REGION=<S3_REGION_EG_us-east-1>
-# Optional S3-compatible HTTPS endpoint (userinfo/query/fragment rejected; https:// enforced in S3AuditorClient unless test-support enabled)
-# S3_AUDITOR_ENDPOINT_URL=https://s3.example.com
-
-RUST_LOG=info,control_plane=info
-EOF
-sudo chmod 0600 /etc/k8s-control/control-plane.env
-```
-
-> [!IMPORTANT]
-> - **Fail-Fast S3 Auditor Validation**: Setting `S3_AUDITOR_ACCESS_KEY_ID` and `S3_AUDITOR_SECRET_ACCESS_KEY` **without** `S3_AUDITOR_REGION` (or setting only one key) causes `AppConfig::from_env()` to reject startup immediately.
-> - **Same-Origin Production Default**: Leaving `APP_CORS_ORIGINS` empty restricts browsers to same-origin requests behind your TLS reverse proxy (`rust-embed` UI served on the same origin as `/api/v1/*`). Never set `APP_CORS_ORIGINS=*`.
-> - **Local Plain-HTTP Dev Only**: When developing locally over `http://127.0.0.1:8080` with Vite on `http://localhost:3000`, explicitly override `APP_COOKIE_SECURE=false`, `APP_HSTS_ENABLED=false`, and `APP_CORS_ORIGINS=http://localhost:3000` (never use `false` behind public production traffic).
-> - **`MASTER_ENCRYPTION_KEY` & `PUBLIC_CONTROL_PLANE_URL`**: `MASTER_ENCRYPTION_KEY` is a 32-byte (`64`-hex-char) AES-256-GCM key wrapping `users.totp_secret_enc` and `clusters.kubeconfig_enc`. `PUBLIC_CONTROL_PLANE_URL` ensures `POST /api/v1/agents/tokens` generates accurate `wss://.../api/v1/agents/tunnel` enrollment snippets behind reverse proxies.
-
-Install the hardened `systemd` unit `/etc/systemd/system/k8s-control-plane.service` (matching `deploy/systemd/k8s-control-plane.service`):
-
-```ini
-[Unit]
-Description=k8sagents-rust Control Plane
-After=network-online.target postgresql.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-EnvironmentFile=/etc/k8s-control/control-plane.env
-ExecStart=/usr/local/bin/control-plane
-Restart=always
-RestartSec=5
-# Concurrent 64 MiB Argon2id KDF lanes on >=4-core hosts need > 256 MiB headroom.
-MemoryMax=512M
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=yes
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-LockPersonality=true
-MemoryDenyWriteExecute=true
-SystemCallArchitectures=native
-# If verifying/pruning local_nfs artifacts on this host, add a drop-in via `sudo systemctl edit k8s-control-plane`:
-#   ReadWritePaths=/srv/backups
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and verify:
+Install `/etc/systemd/system/k8s-control-plane.service` matching [`deploy/systemd/k8s-control-plane.service`](../deploy/systemd/k8s-control-plane.service) (`MemoryMax=512M`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`):
 
 ```bash
 sudo install -m 0755 target/release/control-plane /usr/local/bin/control-plane
+sudo install -m 0644 deploy/systemd/k8s-control-plane.service /etc/systemd/system/k8s-control-plane.service
 sudo systemctl daemon-reload && sudo systemctl enable --now k8s-control-plane
-curl -fsS http://127.0.0.1:8080/healthz
+/usr/local/bin/control-plane --healthcheck
 curl -fsS http://127.0.0.1:8080/readyz
-curl -fsS http://127.0.0.1:8080/metrics | head -n 10
+curl -fsS -H "Authorization: Bearer $METRICS_SCRAPE_TOKEN" http://127.0.0.1:8080/metrics | head -n 10
 ```
+
+*(Note: `/metrics` fails closed with `401` unless `Authorization: Bearer $METRICS_SCRAPE_TOKEN` matches or `METRICS_PUBLIC_ALLOW=true` is explicitly set.)*
 
 ---
 
 ## 6. Step 4 — Cross-Compile Static `musl` `k8s-agent` & Roll Out
 
-### 6.1 Compile Zero-Dependency Static Binary (Zero `test-support`)
+ALWAYS deploy bare-metal / VM agents using [`./deploy-agent.sh`](../deploy-agent.sh) (compiles static `x86_64-unknown-linux-musl` without `test-support`, verifies SHA-256 + `0700` staging + `127.0.0.1:9100` listen + `< 20 MiB` RSS):
 
 ```bash
-cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent
-# Or via cross:
-# cross build --release --target x86_64-unknown-linux-musl --bin k8s-agent
-
-file target/x86_64-unknown-linux-musl/release/k8s-agent
-ldd target/x86_64-unknown-linux-musl/release/k8s-agent || true
-# Expected: "statically linked" / "not a dynamic executable"
-```
-
-### 6.2 Canonical Phase 1 Agent Rollout (`./deploy-agent.sh`)
-
-ALWAYS deploy remote or local agents using the canonical Phase 1 rollout script `./deploy-agent.sh` (never invent manual ad-hoc `scp`/`ssh` loops):
-
-```bash
-# Deploy to one or more remote Linux nodes
-./deploy-agent.sh <user>@<node-1-ip> <user>@<node-2-ip>
-
-# Or install/upgrade locally on the current Linux host
-./deploy-agent.sh
+./deploy-agent.sh --build-only             # Cross-compile + verify static linkage & SHA-256
+./deploy-agent.sh <user>@<node-1-ip> ...   # Roll out to remote Linux hosts
+./deploy-agent.sh                          # Install/upgrade locally on current Linux host
 ```
 
 ---
 
-## 7. Step 5 — Per-Node Enrollment Token, Secret Refs (`chmod 0600`) & `systemd`
+## 7. Step 5 — Agent Auth, mTLS PKI, Root Jails & `systemd`
 
-### 7.1 Authenticate, Capture `$WORKSPACE_ID`, & Issue Per-Node Enrollment Token
+### 7.1 Authenticate, Mint Token & Provision `/etc/k8s-agent/secrets.env` (`chmod 0600`)
 
-Tenant routes (`POST /api/v1/agents/tokens`, `/api/v1/hosts*`, `/api/v1/backups*`, etc.) enforce strict workspace isolation with **zero silent default fallback** — omitting or sending a blank `X-Workspace-Id` fails fast with `400 INVALID_INPUT`.
-
-First authenticate as a workspace `admin` via `POST /api/v1/auth/login` (and `POST /api/v1/auth/login/mfa` if `MFA_REQUIRED` is returned), or inspect an active session via `GET /api/v1/auth/me`, capture `access_token` and `user.workspace_id` into `$WORKSPACE_ID`, and mint the single-use `k8sa_<workspace_uuid>_<secret>` enrollment token:
-
-```bash
-# 1. Authenticate (omit X-Workspace-Id to resolve primary DB membership, or pass explicit workspace UUID)
-LOGIN_JSON=$(curl -fsS -X POST "https://<CONTROL_PLANE_HOST>:8080/api/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"email":"admin@example.com","password":"<ADMIN_PASSWORD>"}')
-
-# If MFA_REQUIRED (401), complete Step-2 TOTP via:
-# LOGIN_JSON=$(curl -fsS -X POST "https://<CONTROL_PLANE_HOST>:8080/api/v1/auth/login/mfa" \
-#   -H "Content-Type: application/json" \
-#   -d '{"mfa_challenge_token":"<CHALLENGE_TOKEN>","code":"<6_DIGIT_TOTP>"}')
-
-ACCESS_JWT=$(printf '%s' "$LOGIN_JSON" | jq -r '.data.access_token')
-WORKSPACE_ID=$(printf '%s' "$LOGIN_JSON" | jq -r '.data.user.workspace_id')
-# Or verify active session workspace_id via:
-# WORKSPACE_ID=$(curl -fsS "https://<CONTROL_PLANE_HOST>:8080/api/v1/auth/me" \
-#   -H "Authorization: Bearer $ACCESS_JWT" | jq -r '.data.workspace_id')
-
-# 2. Mint single-use enrollment token (returns token `k8sa_<workspace_uuid>_<secret>` + ready enroll_snippet)
-ENROLL_JSON=$(curl -fsS -X POST "https://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tokens" \
-  -H "Authorization: Bearer $ACCESS_JWT" \
-  -H "X-Workspace-Id: $WORKSPACE_ID" \
-  -H "Content-Type: application/json" \
-  -d '{"hostname":"edge-node-01.lan","runtime_kind":"bare_metal","cluster_id":null}')
-
-printf '%s\n' "$ENROLL_JSON" | jq -r '.data.enroll_snippet'
-```
-
-*(Acceptable `runtime_kind` values: `"bare_metal"`, `"docker"`, `"docker_swarm"`, or `"kubernetes"`.)*
-
-### 7.2 Configure `/etc/k8s-agent/secrets.env` (`chmod 0600`)
-
-Sensitive backup DSNs, Write-Only S3 credentials, and the node's `AGENT_AUTH_TOKEN` stay exclusively on the edge host. Control-plane backup policies reference DSNs by name (`env:PG_BACKUP_DSN`) without ever storing target DB credentials in PostgreSQL.
+Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and configure `secrets.env` with any of the three auth modes accepted by `deploy-agent.sh`:
+- **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens`,
+- **mTLS enrollment token (`k8se_...`, 15m single-use)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic 50% TTL renewal (`POST /api/v1/agents/renew`), **or**
+- **Persisted regular non-symlink `client.crt` + `client.key`** (`root:root` `0:0`, mode `0600`/`0400`) inside `AGENT_MTLS_CERT_DIR`.
 
 ```bash
-sudo install -d -m 0750 /etc/k8s-agent
+sudo install -d -m 0750 /etc/k8s-agent /var/lib/k8s-agent/certs
 sudo tee /etc/k8s-agent/secrets.env > /dev/null <<'EOF'
-# wss:// is mandatory for non-loopback hosts (ws:// is restricted to localhost / 127.0.0.1 / ::1)
 CONTROL_PLANE_URL=wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel
-# Format: k8sa_<workspace_uuid>_<64_hex_secret> (workspace_id parsed strictly from token)
-AGENT_AUTH_TOKEN=<PER_NODE_TOKEN_FROM_POST_API_V1_AGENTS_TOKENS>
+AGENT_AUTH_TOKEN=k8sa_<WORKSPACE_UUID>_<TOKEN_SECRET>
+# Or bootstrap mTLS via single-use enroll token (omit both tokens once client.crt + client.key exist):
+# AGENT_ENROLL_TOKEN=k8se_<WORKSPACE_UUID>_<64_HEX_TOKEN>
+AGENT_MTLS_CERT_DIR=/var/lib/k8s-agent/certs
+# AGENT_CA_CERT_PATH=/etc/k8s-agent/pki/ca.crt
 AGENT_HEALTH_BIND=127.0.0.1:9100
 AGENT_ENABLE_HOST_SHELL=false
-
-# Host identification, Docker socket, and bounded log sources (`<path>` or `<source>=<path>` aliases)
-AGENT_HOSTNAME=<EDGE_HOSTNAME>
-AGENT_DOCKER_SOCK=/var/run/docker.sock
-AGENT_LOG_PATHS=syslog=/var/log/syslog,messages=/var/log/messages
 AGENT_SECRETS_ENV_PATH=/etc/k8s-agent/secrets.env
-
-# Agent-local backup secret ref (`env:PG_BACKUP_DSN`)
+# Fail-closed root jails: leave empty to reject volume_dir/local_nfs operations
+AGENT_ALLOWED_VOLUME_ROOTS=/var/lib/postgresql,/srv/data
+AGENT_ALLOWED_LOCAL_NFS_ROOTS=/srv/backups
+# Optional systemd allowlist (permanent denylist blocks k8s-agent, ssh*, dbus, reboot/halt, systemd-*)
+# AGENT_ALLOWED_SYSTEMD_UNITS=postgresql.service,docker.service
 PG_BACKUP_DSN=postgres://backup_reader:<CHANGE_ME>@127.0.0.1:5432/prod_db
-
-# Write-Only S3 IAM credentials; AWS_REGION is MANDATORY whenever AWS_ACCESS_KEY_ID & SECRET_ACCESS_KEY are set!
 AWS_ACCESS_KEY_ID=<WRITE_ONLY_S3_ACCESS_KEY>
 AWS_SECRET_ACCESS_KEY=<WRITE_ONLY_S3_SECRET_KEY>
 AWS_REGION=<S3_REGION_EG_us-east-1>
-# Optional S3-compatible HTTPS endpoint (userinfo/query/fragment rejected; https:// enforced when signing S3 requests unless test-support enabled)
-# AWS_ENDPOINT_URL=https://s3.example.com
-
 RUST_LOG=info,k8s_agent=info
 EOF
 sudo chmod 0600 /etc/k8s-agent/secrets.env
 ```
 
-> [!IMPORTANT]
-> - Keep `AGENT_ENABLE_HOST_SHELL=false` unless Host PTY is explicitly authorized for that node (TOTP verification is enforced when enabled).
-> - `k8s-agent` refuses backup/restore runs if `/etc/k8s-agent/secrets.env` is a symlink or has group/world permissions (`(mode & 0o077) != 0`).
-> - If `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are configured without `AWS_REGION`, `AgentConfig::from_env()` fails fast at startup.
-> - Linux OS page size is detected dynamically from `/proc/self/auxv` (`AT_PAGESZ = 6`) for accurate `/proc/<pid>/stat` RSS reporting on `4 KiB`, `16 KiB`, and `64 KiB` kernels (optional override via `AGENT_OS_PAGE_SIZE`).
-
-### 7.3 Hardened `systemd` Service (`/etc/systemd/system/k8s-agent.service`)
-
-Matches `deploy/systemd/k8s-agent.service` (installed automatically by `./deploy-agent.sh`):
-
-```ini
-[Unit]
-Description=k8sagents-rust Edge Agent
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-Environment=AGENT_ENABLE_HOST_SHELL=false
-EnvironmentFile=/etc/k8s-agent/secrets.env
-ExecStart=/usr/local/bin/k8s-agent
-Restart=always
-RestartSec=5
-# Idle RSS stays < 20 MiB; allow burst headroom for child pg_dump/pg_restore + zstd + 5 MiB S3 buffer.
-MemoryHigh=64M
-MemoryMax=512M
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=yes
-ProtectKernelModules=true
-ProtectKernelLogs=true
-LockPersonality=true
-ReadOnlyPaths=/proc
-ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/run/dbus/system_bus_socket
-# Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
-#   sudo systemctl edit k8s-agent
-# setting e.g. ReadWritePaths=/srv/backups ... and/or ProtectHome=read-only (or false).
-
-[Install]
-WantedBy=multi-user.target
-```
+Install [`deploy/systemd/k8s-agent.service`](../deploy/systemd/k8s-agent.service) (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `MemoryHigh=64M`, `MemoryMax=512M`, `StateDirectory=k8s-agent`, `StateDirectoryMode=0700` for `/var/lib/k8s-agent`; add `sudo systemctl edit k8s-agent` drop-in for `ReadWritePaths` if enabling `local_nfs` or `volume_dir` restores).
 
 ---
 
 ## 8. Post-Deploy Verification & 3 AM Troubleshooting
 
-1. **Verify Zero Public Inbound Ports on Edge Host**:
+1. **Zero Public Inbound Agent Ports & Health**:
    ```bash
-   ss -tulpn | grep k8s-agent
-   # Expected: ONLY 127.0.0.1:9100 (LISTEN), zero 0.0.0.0 / [::] sockets
-   curl -fsS http://127.0.0.1:9100/healthz
-   curl -fsS http://127.0.0.1:9100/metrics | head -n 10
-   ```
-2. **Verify RSS & Idle CPU Budget (`< 20 MiB` RSS, `< 0.5%` CPU)**:
-   ```bash
+   ss -tulpn | grep k8s-agent      # Expect ONLY 127.0.0.1:9100
+   /usr/local/bin/k8s-agent --healthcheck
    ps -C k8s-agent -o pid,rss,pcpu,comm
    ```
-3. **Inspect Live Tunnel & Service Logs**:
-   ```bash
-   sudo systemctl status k8s-agent --no-pager
-   sudo journalctl -u k8s-agent -n 100 --no-pager
-   sudo journalctl -u k8s-control-plane -n 100 --no-pager
-   ```
-4. **Common 3 AM Failures**:
-   - **Startup fails with `S3_AUDITOR_REGION is required` / `AWS_REGION is required`**: Both `control-plane` (`S3_AUDITOR_*`) and `k8s-agent` (`AWS_*`) fail fast when S3 access/secret keys are set without a non-empty region (or when only one key of the pair is provided). Add the matching `*_REGION` and restart the service.
-   - **HTTP `400 INVALID_INPUT: missing required X-Workspace-Id header`**: Tenant API/WS endpoints do not fall back to a default workspace. Obtain `user.workspace_id` from `POST /api/v1/auth/login` or `GET /api/v1/auth/me` and pass `-H "X-Workspace-Id: $WORKSPACE_ID"`.
-   - **Agent refuses startup with `CONTROL_PLANE_URL must use wss:// for non-loopback hosts`**: `ws://` is permitted only for `localhost`, `127.0.0.1`, or `[::1]`. Terminate TLS in front of `control-plane` and set `wss://`.
-   - **Release build fails (`frontend-vue/dist/index.html is missing`)**: Run `cd frontend-vue && npm ci && npm run build && cd ..` before `cargo build --release --bin control-plane`.
-   - **Tunnel `401 Unauthorized`**: `AGENT_AUTH_TOKEN` in `/etc/k8s-agent/secrets.env` does not match the SHA-256 `nodes.agent_token_hash` issued by `POST /api/v1/agents/tokens` (or lacks the `k8sa_<workspace_uuid>_<secret>` format). Mint a fresh per-node token, update `secrets.env`, and run `sudo systemctl restart k8s-agent`.
-   - **Backup `env:PG_BACKUP_DSN` missing or `secrets.env` permission error**: Ensure `PG_BACKUP_DSN` exists in `/etc/k8s-agent/secrets.env`, confirm it is a regular file (not a symlink) with `chmod 0600`, restart `k8s-agent`, and never paste raw DSNs into the control-plane UI.
-   - **Docker metrics/containers unavailable**: Confirm `AGENT_DOCKER_SOCK` (default `/var/run/docker.sock`) exists and service permissions allow socket access.
+2. **Common 3 AM Failures**:
+   - **`S3_AUDITOR_REGION is required` / `AWS_REGION is required`**: Both `control-plane` and `k8s-agent` fail fast if S3 keys are set without a region.
+   - **`volume_dir` / `local_nfs` backup returns `403 Forbidden`**: `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS` are **fail-closed** when empty; explicitly list non-system host roots and check `systemd` `ReadWritePaths`.
+   - **`systemd` unit action rejected**: `k8s-agent`, `ssh*`, `dbus`, `reboot`/`poweroff`/`shutdown`/`halt`, and `systemd-*` are permanently blocked; other units must match `AGENT_ALLOWED_SYSTEMD_UNITS` when set.
+   - **`AGENT_MTLS_PROXY_HEADER_MODE` / mTLS `401`**: Proxy cert headers default to `off` (fail-closed) and require `TRUSTED_PROXY_CIDRS` + `AGENT_CA_CERT_*`; check whether the host's cert was revoked via `POST /api/v1/hosts/{id}/revoke-cert`.
+   - **`400 INVALID_INPUT: missing required X-Workspace-Id header`**: Pass `-H "X-Workspace-Id: $WORKSPACE_ID"` on every tenant route.
+   - **`/metrics` returns `401 Unauthorized`**: Pass `Authorization: Bearer $METRICS_SCRAPE_TOKEN` (unless `METRICS_PUBLIC_ALLOW=true`).

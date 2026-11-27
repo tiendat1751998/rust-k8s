@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{
-    sign_access_token_with_config, sign_mfa_challenge_token_with_issuer,
-    sign_mfa_enroll_token_with_issuer,
+    sign_access_token_with_config, sign_mfa_challenge_token_with_ttl,
+    sign_mfa_enroll_token_with_ttl,
 };
 use crate::auth::oidc_http::{
     build_callback_url, build_oidc_state_cookie, clear_oidc_state_cookie,
@@ -34,14 +34,13 @@ use crate::auth::oidc_jwks::{JwkSet, verify_oidc_id_token};
 use crate::auth::profile::{ClientIp, load_user_profile};
 use crate::auth::rbac::{generate_opaque_token, sha256_hex};
 use crate::auth::refresh::build_refresh_cookie;
+use crate::automation::load_effective_workspace_policy;
 use crate::config::OidcProviderConfig;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::{EphemeralTokenKind, EphemeralTokenPayload};
-
-const OIDC_STATE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Serialize)]
 struct PublicOidcProvider {
@@ -96,7 +95,7 @@ pub async fn oidc_start(
     runtime.rate_limiter.check_login_ip(ip_key).await?;
 
     let redirect_uri = build_callback_url(&state, &headers, &provider.slug)?;
-    let discovery = fetch_discovery(provider).await?;
+    let discovery = fetch_discovery(provider, state.config.auth.oidc_http_timeout).await?;
     let mut auth_url = validate_oidc_url(&discovery.authorization_endpoint, "authorization")?;
 
     let mut verifier_raw = [0u8; 32];
@@ -106,6 +105,8 @@ pub async fn oidc_start(
     let state_token = generate_opaque_token("oidcs_");
     let nonce = generate_opaque_token("oidcn_");
     let scope_str = provider.scopes.join(" ");
+
+    let state_ttl = Duration::from_secs(state.config.auth.oidc_state_ttl_secs);
 
     state
         .ephemeral_tokens
@@ -117,7 +118,7 @@ pub async fn oidc_start(
                 &nonce,
                 &redirect_uri,
             ),
-            OIDC_STATE_TTL,
+            state_ttl,
         )
         .await?;
 
@@ -134,7 +135,7 @@ pub async fn oidc_start(
 
     let state_cookie = build_oidc_state_cookie(
         &state_token,
-        OIDC_STATE_TTL.as_secs(),
+        state_ttl.as_secs(),
         state.config.security.cookie_secure,
     )?;
     let mut resp = Redirect::to(auth_url.as_str()).into_response();
@@ -256,13 +257,15 @@ async fn oidc_callback_inner(
         .and_then(|v| v.as_str())
         .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "invalid OIDC state nonce"))?;
 
-    let discovery = fetch_discovery(provider).await?;
+    let http_timeout = state.config.auth.oidc_http_timeout;
+    let discovery = fetch_discovery(provider, http_timeout).await?;
     let tok_resp = post_token_exchange(
         &discovery.token_endpoint,
         auth_code,
         &redirect_uri,
         provider,
         code_verifier,
+        http_timeout,
     )
     .await?;
     let id_token = tok_resp
@@ -277,7 +280,7 @@ async fn oidc_callback_inner(
             )
         })?;
 
-    let jwks: JwkSet = fetch_oidc_json(&discovery.jwks_uri, "JWKS").await?;
+    let jwks: JwkSet = fetch_oidc_json(&discovery.jwks_uri, "JWKS", http_timeout).await?;
     let verified = verify_oidc_id_token(
         id_token,
         provider,
@@ -290,11 +293,15 @@ async fn oidc_callback_inner(
         resolve_or_provision_oidc_identity(state, req_id, ip_addr, provider, &verified).await?;
 
     if resolved.totp_enabled {
-        let challenge = sign_mfa_challenge_token_with_issuer(
+        let policy =
+            load_effective_workspace_policy(&state.pool, &state.config, resolved.workspace_id)
+                .await?;
+        let challenge = sign_mfa_challenge_token_with_ttl(
             &state.jwt_keys,
             &state.config.jwt_and_totp.jwt_issuer,
             resolved.user_id,
             false,
+            policy.mfa_challenge_ttl_secs,
         )?;
         return Err(
             AppError::new(ErrorCode::MfaRequired, "TOTP verification required")
@@ -303,10 +310,14 @@ async fn oidc_callback_inner(
     }
 
     if resolved.require_mfa {
-        let mfa_token = sign_mfa_enroll_token_with_issuer(
+        let policy =
+            load_effective_workspace_policy(&state.pool, &state.config, resolved.workspace_id)
+                .await?;
+        let mfa_token = sign_mfa_enroll_token_with_ttl(
             &state.jwt_keys,
             &state.config.jwt_and_totp.jwt_issuer,
             resolved.user_id,
+            policy.mfa_enroll_ttl_secs,
         )?;
         return Ok(ok_json(
             req_id,

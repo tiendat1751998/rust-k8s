@@ -84,6 +84,23 @@ async fn persist_offline(
     mark_node_status_pg(&state.pool, ws, node_id, "offline").await
 }
 
+async fn check_node_exists_pg(
+    pool: &sqlx::PgPool,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+) -> Result<bool, AppError> {
+    let mut tx = crate::db::begin_workspace_tx(pool, workspace_id).await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND workspace_id = $2)",
+    )
+    .bind(node_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(exists)
+}
+
 /// `GET /api/v1/agents/tunnel` — Constant-time / mTLS+CRL node auth, `409 TUNNEL_ALREADY_ACTIVE` guard, and WS multiplexer.
 #[tracing::instrument(skip(state, peer, headers, ws))]
 pub async fn agent_tunnel_ws(
@@ -252,6 +269,9 @@ async fn run_tunnel_session(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watchdog_interval = tokio::time::interval_at(now_tokio + check_every, check_every);
     watchdog_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut db_fencing_interval =
+        tokio::time::interval_at(now_tokio + Duration::from_secs(30), Duration::from_secs(30));
+    db_fencing_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let session_epoch = now_tokio;
     let mut last_activity = session_epoch;
@@ -271,6 +291,40 @@ async fn run_tunnel_session(
                     tracing::debug!(node_id = %node_id, error = %err, "close ctrl skipped");
                 }
                 break;
+            }
+            _ = db_fencing_interval.tick() => {
+                let node_exists = match check_node_exists_pg(&state.pool, workspace_id, node_id).await {
+                    Ok(exists) => exists,
+                    Err(err) => {
+                        tracing::warn!(%node_id, error = ?err, "transient DB error checking node existence during tunnel fencing");
+                        true
+                    }
+                };
+                if !node_exists {
+                    tracing::warn!(%workspace_id, %node_id, "closing tunnel: node no longer exists in workspace");
+                    if let Err(err) = ctrl_tx.try_send(WsControlItem::Close(Some(CloseFrame {
+                        code: close_code::POLICY,
+                        reason: "node removed from workspace".into(),
+                    }))) {
+                        tracing::debug!(%node_id, error = ?err, "close ctrl skipped on node removal");
+                    }
+                    break;
+                }
+                if let Some(ref serial) = mtls_serial
+                    && matches!(
+                        is_agent_cert_active_pg(&state.pool, workspace_id, node_id, serial).await,
+                        Ok(false)
+                    )
+                {
+                    tracing::warn!(%workspace_id, %node_id, "closing tunnel: agent certificate revoked or expired");
+                    if let Err(err) = ctrl_tx.try_send(WsControlItem::Close(Some(CloseFrame {
+                        code: close_code::POLICY,
+                        reason: "client certificate revoked".into(),
+                    }))) {
+                        tracing::debug!(%node_id, error = ?err, "close ctrl skipped on cert revocation");
+                    }
+                    break;
+                }
             }
             _ = ping_interval.tick() => {
                 let elapsed_us = session_epoch.elapsed().as_micros() as u64;

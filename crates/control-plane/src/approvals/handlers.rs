@@ -13,18 +13,19 @@ use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::alerts::rule_validation::map_json_rejection;
+use crate::alerts::rules::map_json_rejection;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::automation::load_effective_workspace_policy;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 
+use super::dto::validate_action_and_target_with_default;
 use super::service::{
     ApprovalActionStatus, ChangeRequestDto, CreateApprovalRequest, RejectApprovalRequest,
     compute_expiry, decode_or_compute_payload_sha256, map_change_request_row, map_domain_err,
-    validate_action_and_target,
 };
 
 const APPROVAL_COLUMNS: &str = "id, workspace_id, action_kind, target_id, payload_sha256, \
@@ -52,11 +53,14 @@ pub async fn create_approval(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
-    let (action_kind, target_id, reason, ttl_secs) = validate_action_and_target(
+    let policy =
+        load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;
+    let (action_kind, target_id, reason, ttl_secs) = validate_action_and_target_with_default(
         &req.action_kind,
         &req.target_id,
         req.reason.as_deref(),
         req.ttl_secs,
+        policy.approval_ttl_secs,
     )?;
     let payload_sha256 = decode_or_compute_payload_sha256(&req)?;
     let expires_at = compute_expiry(ttl_secs);

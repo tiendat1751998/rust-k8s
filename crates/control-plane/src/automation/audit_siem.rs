@@ -26,13 +26,13 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::automation::load_effective_workspace_policy_in_tx;
 use crate::aws::AwsCredentialProvider;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 
 const SIEM_EXPORT_BATCH_LIMIT: i64 = 500;
 const SIEM_PUT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_RETENTION_DAYS: i64 = 365;
 
 #[derive(Serialize)]
 struct SiemAuditLine {
@@ -101,7 +101,6 @@ pub struct AuditSiemExporter {
     prefix: String,
     region: String,
     endpoint_url: Option<String>,
-    retention_days: i64,
     creds_provider: AwsCredentialProvider,
     http: Client,
 }
@@ -133,17 +132,11 @@ impl AuditSiemExporter {
             .build()
             .map_err(|e| AppError::new(ErrorCode::InternalError, format!("SIEM HTTP init: {e}")))?;
 
-        let retention_days = state
-            .config
-            .retention
-            .audit_events_days
-            .max(DEFAULT_RETENTION_DAYS);
         Ok(Self {
             bucket,
             prefix,
             region,
             endpoint_url: state.config.audit_siem_endpoint_url.clone(),
-            retention_days,
             creds_provider,
             http,
         })
@@ -163,6 +156,9 @@ impl AuditSiemExporter {
         for raw_ws in ws_ids {
             let ws_id = WorkspaceId::from_uuid(raw_ws);
             let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+            let policy =
+                load_effective_workspace_policy_in_tx(&mut tx, &state.config, ws_id).await?;
+            let retain_days = policy.audit_retention_days;
             let db_watermark: i64 = sqlx::query_scalar(
                 "SELECT COALESCE((SELECT siem_last_seq FROM audit_chain_state WHERE workspace_id = $1), 0)",
             )
@@ -244,7 +240,7 @@ impl AuditSiemExporter {
                 .resolve_credentials()
                 .await
                 .map_err(|e| AppError::new(ErrorCode::InternalError, e.to_string()))?;
-            self.put_worm_ndjson(&creds, &key, ndjson.as_bytes())
+            self.put_worm_ndjson(&creds, &key, ndjson.as_bytes(), retain_days)
                 .await?;
 
             let mut wtx = begin_workspace_tx(&state.pool, ws_id).await?;
@@ -308,6 +304,7 @@ impl AuditSiemExporter {
         creds: &SigV4Credentials,
         key: &str,
         body: &[u8],
+        retain_days: i64,
     ) -> Result<(), AppError> {
         let url_str = build_s3_object_url(
             self.endpoint_url.as_deref(),
@@ -325,9 +322,7 @@ impl AuditSiemExporter {
         };
 
         let now = Utc::now();
-        let retain_until = (now + ChronoDuration::days(self.retention_days))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let retain_until = format_object_lock_retain_until(now, retain_days);
         let payload_sha256_hex = sha256_hex(body);
         let checksum_b64 = BASE64_STANDARD.encode(Sha256::digest(body));
 
@@ -411,5 +406,38 @@ fn redact_json_value(val: serde_json::Value) -> serde_json::Value {
                 .collect(),
         ),
         other => other,
+    }
+}
+
+/// Formats S3 Object Lock `x-amz-object-lock-retain-until-date` without clamping `< 365` days up to `365`.
+pub fn format_object_lock_retain_until(now: DateTime<Utc>, retain_days: i64) -> String {
+    (now + ChronoDuration::days(retain_days.max(1)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn object_lock_retain_until_honors_short_retention_without_365_clamp() {
+        let fixed_now = Utc
+            .with_ymd_and_hms(2026, 6, 1, 12, 0, 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+        assert_eq!(
+            format_object_lock_retain_until(fixed_now, 30),
+            "2026-07-01T12:00:00Z"
+        );
+        assert_eq!(
+            format_object_lock_retain_until(fixed_now, 90),
+            "2026-08-30T12:00:00Z"
+        );
+        assert_eq!(
+            format_object_lock_retain_until(fixed_now, 0),
+            "2026-06-02T12:00:00Z"
+        );
     }
 }

@@ -23,7 +23,6 @@ pub use super::dto::{
 };
 pub(crate) use super::dto::{
     compute_expiry, decode_or_compute_payload_sha256, map_change_request_row, map_domain_err,
-    validate_action_and_target,
 };
 
 /// Deferred `approval.consumed` audit payload so callers lock/mutate domain rows BEFORE `audit_chain_state`.

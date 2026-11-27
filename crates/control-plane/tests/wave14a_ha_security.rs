@@ -21,9 +21,9 @@ use control_plane::ha::advisory_leader::{
 use control_plane::ha::drain::execute_graceful_drain;
 use control_plane::ha::mesh::{
     HDR_INTERNAL_GENERATION, HDR_INTERNAL_NONCE, HDR_INTERNAL_SIG, HDR_INTERNAL_TS,
-    HDR_INTERNAL_WORKSPACE_ID, MeshClient, MeshVerifier,
+    HDR_INTERNAL_WORKSPACE_ID, MeshClient, MeshServerState, MeshVerifier, bind_mesh_listener,
+    serve_mesh,
 };
-use control_plane::ha::mesh_server::{MeshServerState, bind_mesh_listener, serve_mesh};
 use control_plane::ha::try_claim_event_xact_lock;
 use control_plane::{AlertSeverity, IncidentEventPayload, SystemEvent, build_router};
 use k8s_agent::config::AgentConfig;
@@ -145,6 +145,10 @@ async fn wave14a_security_mesh_8081_hardening_skew_overflow_and_limits() {
         .unwrap();
     let state = MeshServerState {
         tunnel_hub: hub,
+        active_ws: Arc::new(control_plane::ActiveWsRegistry::new()),
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused")
+            .unwrap(),
         verifier: MeshVerifier::new(Some(secret)),
         shutdown: shutdown.clone(),
     };

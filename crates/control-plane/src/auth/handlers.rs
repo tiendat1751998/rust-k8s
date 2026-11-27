@@ -17,7 +17,7 @@ use sqlx::Row;
 use crate::AppState;
 use crate::auth::AuthRuntime;
 use crate::auth::jwt::{
-    sign_mfa_challenge_token_with_issuer, sign_mfa_enroll_token_with_issuer,
+    sign_mfa_challenge_token_with_ttl, sign_mfa_enroll_token_with_ttl,
     verify_mfa_challenge_token_with_issuer,
 };
 use crate::auth::lockout::{
@@ -31,6 +31,7 @@ use crate::auth::totp::{
     HashedRecoveryCode, consume_recovery_code, consume_totp_step_atomic, decrypt_totp_with_cipher,
     verify_totp_code_with_step,
 };
+use crate::automation::load_effective_workspace_policy;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -99,7 +100,6 @@ pub async fn login(
         ));
     }
     let normalized_email = email_trimmed.to_ascii_lowercase();
-    let explicit_ws = parse_optional_workspace_header(&headers)?;
 
     let row = sqlx::query(
         "SELECT id, is_superadmin, is_active, failed_login_count, locked_until \
@@ -130,16 +130,17 @@ pub async fn login(
     runtime.rate_limiter.check_login_email_user(user_id).await?;
 
     let now = Utc::now();
+    let max_lockout_secs = state.config.auth.lockout_duration_secs.max(1);
     if locked_until.is_some_and(|until| until > now) {
         let retry_secs = locked_until
-            .map(|until| (until - now).num_seconds().clamp(1, 900) as u64)
-            .unwrap_or(900);
+            .map(|until| (until - now).num_seconds().clamp(1, max_lockout_secs) as u64)
+            .unwrap_or(max_lockout_secs as u64);
         record_failed_auth_audit(
             &state.pool,
             state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
-            explicit_ws,
+            None,
             req_id.as_uuid(),
             ip_addr,
             "auth.login.failed",
@@ -159,7 +160,7 @@ pub async fn login(
             state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
-            explicit_ws,
+            None,
             req_id.as_uuid(),
             ip_addr,
             "auth.login.failed",
@@ -172,7 +173,14 @@ pub async fn login(
         ));
     }
 
-    let Some(slot) = reserve_login_attempt(&state.pool, user_id).await? else {
+    let Some(slot) = reserve_login_attempt(
+        &state.pool,
+        user_id,
+        state.config.auth.lockout_threshold,
+        state.config.auth.lockout_duration_secs,
+    )
+    .await?
+    else {
         let cur = sqlx::query(
             "SELECT is_active, is_superadmin, failed_login_count, locked_until \
              FROM users WHERE id = $1",
@@ -193,14 +201,18 @@ pub async fn login(
                 ));
             }
             let retry_secs = cur_locked
-                .map(|until| (until - Utc::now()).num_seconds().clamp(1, 900) as u64)
-                .unwrap_or(900);
+                .map(|until| {
+                    (until - Utc::now())
+                        .num_seconds()
+                        .clamp(1, max_lockout_secs) as u64
+                })
+                .unwrap_or(max_lockout_secs as u64);
             record_failed_auth_audit(
                 &state.pool,
                 state.audit_chain_key.as_bytes(),
                 user_id,
                 cur_superadmin,
-                explicit_ws,
+                None,
                 req_id.as_uuid(),
                 ip_addr,
                 "auth.login.failed",
@@ -229,7 +241,7 @@ pub async fn login(
             state.audit_chain_key.as_bytes(),
             user_id,
             is_superadmin,
-            explicit_ws,
+            None,
             req_id.as_uuid(),
             ip_addr,
             "auth.login.failed",
@@ -247,15 +259,18 @@ pub async fn login(
     }
 
     reset_failed_login_attempts(&state.pool, user_id).await?;
+    let explicit_ws = parse_optional_workspace_header(&headers)?;
     let (workspace_id, role) =
         resolve_user_workspace(&state.pool, user_id, is_superadmin, explicit_ws).await?;
+    let policy = load_effective_workspace_policy(&state.pool, &state.config, workspace_id).await?;
 
     if totp_enabled {
-        let challenge = sign_mfa_challenge_token_with_issuer(
+        let challenge = sign_mfa_challenge_token_with_ttl(
             &state.jwt_keys,
             &state.config.jwt_and_totp.jwt_issuer,
             user_id,
             payload.remember_session,
+            policy.mfa_challenge_ttl_secs,
         )?;
         return Err(
             AppError::new(ErrorCode::MfaRequired, "TOTP verification required")
@@ -263,17 +278,12 @@ pub async fn login(
         );
     }
 
-    let require_mfa: bool = sqlx::query_scalar(
-        "SELECT COALESCE((settings->>'require_mfa')::boolean, false) FROM workspaces WHERE id = $1",
-    )
-    .bind(workspace_id.as_uuid())
-    .fetch_one(&state.pool)
-    .await?;
-    if require_mfa {
-        let mfa_token = sign_mfa_enroll_token_with_issuer(
+    if policy.require_mfa {
+        let mfa_token = sign_mfa_enroll_token_with_ttl(
             &state.jwt_keys,
             &state.config.jwt_and_totp.jwt_issuer,
             user_id,
+            policy.mfa_enroll_ttl_secs,
         )?;
         return Ok(ok_json(
             &req_id,

@@ -1,7 +1,6 @@
 //! Pure-Rust AWS SDK-free clients (`creds`, `kms`, `secrets_manager`, `sts`, `rds_iam`).
 
 pub mod creds;
-mod creds_parse;
 pub mod kms;
 pub mod rds_iam;
 pub mod secrets_manager;

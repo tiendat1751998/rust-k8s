@@ -4,8 +4,6 @@ pub mod audit_chain;
 pub mod partitions;
 
 use std::net::IpAddr;
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -215,14 +213,7 @@ pub async fn run_migrations_with_rds(
 
 #[cfg(any(test, feature = "test-support"))]
 fn default_test_pool_config() -> DatabasePoolConfig {
-    DatabasePoolConfig {
-        min_connections: 5,
-        max_connections: 25,
-        acquire_timeout: Duration::from_secs(3),
-        idle_timeout: Duration::from_secs(600),
-        max_lifetime: Duration::from_secs(1800),
-        migrator_max_connections: 2,
-    }
+    DatabasePoolConfig::with_default_timeouts(5, 25)
 }
 
 /// Integration-test pool builder using default pool bounds.

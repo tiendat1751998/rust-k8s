@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::automation::load_effective_workspace_policy_in_tx;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -30,8 +31,6 @@ use crate::inventory::mtls_auth::{
     record_pki_audit, require_ca_signer,
 };
 use crate::inventory::tokens::validate_hostname;
-
-const ENROLL_TOKEN_TTL_MINS: i64 = 15;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,7 +94,6 @@ pub async fn issue_enroll_token(
         hex::encode(raw_secret)
     );
     let token_hash = Sha256::digest(raw_token.as_bytes()).to_vec();
-    let expires_at = Utc::now() + chrono::Duration::minutes(ENROLL_TOKEN_TTL_MINS);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let _step_up = StepUpVerified::consume_for_action_from_headers(
@@ -106,6 +104,9 @@ pub async fn issue_enroll_token(
         Some(("host.enroll_token", &target_binding)),
     )
     .await?;
+    let policy =
+        load_effective_workspace_policy_in_tx(&mut tx, &state.config, ws.workspace_id).await?;
+    let expires_at = Utc::now() + chrono::Duration::seconds(policy.enroll_token_ttl_secs);
 
     sqlx::query(
         "INSERT INTO enroll_tokens (token_hash, workspace_id, node_name, created_by, expires_at) \
@@ -423,6 +424,26 @@ pub async fn revoke_host_cert(
             "failed fencing revoked node tunnel on peer replica after retries"
         );
     }
+
+    let mesh_secret = state
+        .config
+        .ha
+        .internal_mesh_shared_secret
+        .as_ref()
+        .map(secrecy::ExposeSecret::expose_secret)
+        .map(str::as_bytes);
+    crate::ha::event_bus::publish_system_event(
+        &state.pool,
+        &state.event_tx,
+        state.replica_id,
+        mesh_secret,
+        state.config.ha.is_cluster(),
+        crate::SystemEvent::AgentCertRevoked {
+            workspace_id: ws.workspace_id,
+            node_id,
+        },
+    )
+    .await;
 
     Ok(ok_json(
         &req_id,

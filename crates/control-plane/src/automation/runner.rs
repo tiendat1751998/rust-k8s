@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{PlaybookId, WorkspaceId};
+use common::{IncidentId, NodeId, PlaybookId, RuleId, WorkspaceId};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use tokio::sync::{Semaphore, broadcast};
@@ -15,13 +15,15 @@ use uuid::Uuid;
 use crate::automation::dispatch::{
     execute_playbook_command, record_invalid_command_audit, record_skipped_unapproved,
 };
-use crate::automation::playbook_validation::{
-    PLAYBOOK_COLUMNS, PlaybookDto, PlaybookTriggerKind, extract_cooldown_secs, row_to_playbook_dto,
+use crate::automation::load_effective_workspace_policy;
+use crate::automation::playbooks::{
+    PLAYBOOK_COLUMNS, PlaybookDto, PlaybookTriggerKind, extract_cooldown_secs_with_default,
+    row_to_playbook_dto,
 };
 use crate::backups::{BackupTriggerKind, next_cron_after};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
-use crate::{AppState, SystemEvent};
+use crate::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent};
 
 const PLAYBOOK_CLAIM_LEASE_SECS: i64 = 60;
 
@@ -57,7 +59,10 @@ pub fn spawn_runner_worker(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "automation runner lagged on SystemEvent broadcast");
+                        tracing::warn!(skipped, "automation runner lagged on SystemEvent broadcast; reconciling missed events against PG16");
+                        if let Err(err) = reconcile_missed_automation_events(&state).await {
+                            tracing::warn!(error = ?err, "automation lagged event reconciliation failed");
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -74,25 +79,26 @@ pub fn spawn_runner_worker(
 /// Evaluates `IncidentFired` / `NodeOffline` against `automation_playbooks` with `pre_approved` & cooldown gates.
 #[tracing::instrument(skip(state), fields(event = ?event))]
 pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Result<usize, AppError> {
-    let (workspace_id, trigger_kind, dedup_entity) = match event {
-        SystemEvent::IncidentFired(p) => (
+    let Some((workspace_id, trigger_kind, dedup_entity)) = (match event {
+        SystemEvent::IncidentFired(p) => Some((
             p.workspace_id,
             PlaybookTriggerKind::Incident,
             p.incident_id.to_string(),
-        ),
+        )),
         SystemEvent::NodeOffline {
             workspace_id,
             node_id,
-        } => (
+        } => Some((
             *workspace_id,
             PlaybookTriggerKind::NodeOffline,
             node_id.to_string(),
-        ),
-        SystemEvent::IncidentResolved { .. }
-        | SystemEvent::NodeOnline { .. }
-        | SystemEvent::HostShellRevoked { .. } => return Ok(0),
+        )),
+        _ => None,
+    }) else {
+        return Ok(0);
     };
 
+    let policy = load_effective_workspace_policy(&state.pool, &state.config, workspace_id).await?;
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let sql = format!(
         "SELECT {PLAYBOOK_COLUMNS} FROM automation_playbooks \
@@ -124,11 +130,12 @@ pub async fn handle_system_event(state: &AppState, event: &SystemEvent) -> Resul
             record_skipped_unapproved(state, &pb, trigger_kind.as_str(), &dedup_key).await?;
             continue;
         }
-        if !super::runner_filters::claim_event_cooldown_slot(
+        if !claim_event_cooldown_slot(
             &state.pool,
             workspace_id,
             pb.id,
             &dedup_key,
+            policy.playbook_default_cooldown_secs,
         )
         .await?
         {
@@ -170,9 +177,10 @@ pub async fn cron_cycle_once(state: &AppState, now: DateTime<Utc>) -> Result<usi
     let mut claimed_all = Vec::new();
     for raw_ws in ws_ids {
         let ws_id = WorkspaceId::from(raw_ws);
-        match claim_due_playbooks_for_workspace(
+        match claim_due_playbooks_for_workspace_with_config(
             &state.pool,
             state.audit_chain_key.as_bytes(),
+            &state.config,
             ws_id,
             now,
             16,
@@ -247,9 +255,57 @@ pub async fn claim_due_playbooks_for_workspace(
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<ClaimedCronPlaybook>, AppError> {
+    claim_due_playbooks_for_workspace_internal(
+        pool,
+        audit_chain_key,
+        None,
+        workspace_id,
+        now,
+        limit,
+    )
+    .await
+}
+
+/// Atomically claims due `cron` playbooks using Tier-3 + Tier-2 resolved workspace cooldown defaults.
+#[tracing::instrument(skip(pool, audit_chain_key, config), fields(workspace_id = %workspace_id))]
+pub async fn claim_due_playbooks_for_workspace_with_config(
+    pool: &PgPool,
+    audit_chain_key: &[u8; 32],
+    config: &crate::AppConfig,
+    workspace_id: WorkspaceId,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<ClaimedCronPlaybook>, AppError> {
+    claim_due_playbooks_for_workspace_internal(
+        pool,
+        audit_chain_key,
+        Some(config),
+        workspace_id,
+        now,
+        limit,
+    )
+    .await
+}
+
+async fn claim_due_playbooks_for_workspace_internal(
+    pool: &PgPool,
+    audit_chain_key: &[u8; 32],
+    config: Option<&crate::AppConfig>,
+    workspace_id: WorkspaceId,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<ClaimedCronPlaybook>, AppError> {
     let batch_limit = limit.clamp(1, 100);
     let lease_until = now + ChronoDuration::seconds(PLAYBOOK_CLAIM_LEASE_SECS);
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    let default_cooldown = match config {
+        Some(cfg) => {
+            crate::automation::load_effective_workspace_policy_in_tx(&mut tx, cfg, workspace_id)
+                .await?
+                .playbook_default_cooldown_secs
+        }
+        None => crate::automation::playbooks::DEFAULT_COOLDOWN_SECS,
+    };
 
     let select_sql = format!(
         "SELECT {PLAYBOOK_COLUMNS} FROM automation_playbooks \
@@ -318,20 +374,21 @@ pub async fn claim_due_playbooks_for_workspace(
                 continue;
             }
         };
-        let cooldown = match extract_cooldown_secs(&pb.trigger_filter) {
-            Ok(secs) => secs,
-            Err(err) => {
-                disable_broken_cron_playbook(
-                    &mut tx,
-                    audit_chain_key,
-                    workspace_id,
-                    pb.id,
-                    err.message(),
-                )
-                .await?;
-                continue;
-            }
-        };
+        let cooldown =
+            match extract_cooldown_secs_with_default(&pb.trigger_filter, default_cooldown) {
+                Ok(secs) => secs,
+                Err(err) => {
+                    disable_broken_cron_playbook(
+                        &mut tx,
+                        audit_chain_key,
+                        workspace_id,
+                        pb.id,
+                        err.message(),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
 
         if !pb.pre_approved {
             sqlx::query(
@@ -469,12 +526,159 @@ async fn release_playbook_lock(
     Ok(())
 }
 
-pub(crate) use super::runner_filters::trigger_filter_matches;
-
 fn parse_row_for_runner(row: &sqlx::postgres::PgRow) -> Result<PlaybookDto, (PlaybookId, String)> {
     let pb_id = row
         .try_get::<Uuid, _>("id")
         .map(PlaybookId::from_uuid)
         .unwrap_or_else(|_| PlaybookId::new_v4());
     row_to_playbook_dto(row).map_err(|err| (pb_id, err.message().to_owned()))
+}
+
+pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemEvent) -> bool {
+    let Some(obj) = filter.as_object() else {
+        return true;
+    };
+    match event {
+        SystemEvent::IncidentFired(p) => {
+            if let Some(sev) = obj.get("severity").and_then(|v| v.as_str())
+                && sev != p.severity.as_str()
+            {
+                return false;
+            }
+            if let Some(nid) = obj.get("node_id").and_then(|v| v.as_str())
+                && p.node_id.is_none_or(|ev_nid| ev_nid.to_string() != nid)
+            {
+                return false;
+            }
+            if let Some(rid) = obj.get("rule_id").and_then(|v| v.as_str())
+                && p.rule_id.to_string() != rid
+            {
+                return false;
+            }
+            true
+        }
+        SystemEvent::NodeOffline { node_id, .. } => {
+            if let Some(nid) = obj.get("node_id").and_then(|v| v.as_str())
+                && node_id.to_string() != nid
+            {
+                return false;
+            }
+            !obj.get("severity").is_some_and(|v| !v.is_null())
+                && !obj.get("rule_id").is_some_and(|v| !v.is_null())
+        }
+        _ => false,
+    }
+}
+
+/// Reconciles open incidents & recent offline nodes against PG16 after `RecvError::Lagged`,
+/// deduplicated through `claim_event_cooldown_slot` so active cooldowns prevent duplicate runs.
+async fn reconcile_missed_automation_events(state: &AppState) -> Result<usize, AppError> {
+    let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
+        .fetch_all(&state.pool)
+        .await?;
+
+    let mut events = Vec::new();
+    for raw_ws in ws_ids {
+        let workspace_id = WorkspaceId::from_uuid(raw_ws);
+        let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+        let has_event_playbooks: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM automation_playbooks \
+                WHERE workspace_id = $1 \
+                  AND enabled = true \
+                  AND pre_approved = true \
+                  AND trigger_kind IN ('incident', 'node_offline') \
+            )",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_event_playbooks {
+            tx.commit().await?;
+            continue;
+        }
+
+        let inc_rows = sqlx::query(
+            "SELECT id, rule_id, node_id, severity, fingerprint \
+             FROM incidents \
+             WHERE workspace_id = $1 AND status = 'open' AND rule_id IS NOT NULL \
+             ORDER BY opened_at DESC LIMIT 50",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in inc_rows {
+            let sev_str: String = row.try_get("severity")?;
+            let Ok(severity) = sev_str.parse::<AlertSeverity>() else {
+                continue;
+            };
+            events.push(SystemEvent::IncidentFired(IncidentEventPayload {
+                workspace_id,
+                incident_id: IncidentId::from_uuid(row.try_get::<Uuid, _>("id")?),
+                rule_id: RuleId::from_uuid(row.try_get::<Uuid, _>("rule_id")?),
+                node_id: row
+                    .try_get::<Option<Uuid>, _>("node_id")?
+                    .map(NodeId::from_uuid),
+                severity,
+                fingerprint: row.try_get("fingerprint")?,
+            }));
+        }
+
+        let offline_nodes: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM nodes \
+             WHERE workspace_id = $1 \
+               AND status = 'offline' \
+               AND updated_at >= now() - interval '15 minutes' \
+             ORDER BY updated_at DESC LIMIT 50",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
+        for nid in offline_nodes {
+            events.push(SystemEvent::NodeOffline {
+                workspace_id,
+                node_id: NodeId::from_uuid(nid),
+            });
+        }
+        tx.commit().await?;
+    }
+
+    let mut triggered = 0_usize;
+    for ev in events {
+        triggered += handle_system_event(state, &ev).await?;
+    }
+    Ok(triggered)
+}
+
+/// Acquires the `(workspace_id, event_dedup_hash)` transaction advisory lock and updates `last_triggered_at`.
+pub(super) async fn claim_event_cooldown_slot(
+    pool: &PgPool,
+    workspace_id: WorkspaceId,
+    playbook_id: PlaybookId,
+    dedup_key: &str,
+    default_cooldown_secs: i32,
+) -> Result<bool, AppError> {
+    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    if !crate::ha::try_claim_event_xact_lock(&mut tx, workspace_id, dedup_key).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE automation_playbooks \
+         SET last_triggered_at = now() \
+         WHERE id = $1 \
+           AND workspace_id = $2 \
+           AND enabled = true \
+           AND pre_approved = true \
+           AND (last_triggered_at IS NULL \
+                OR last_triggered_at <= now() - (GREATEST(COALESCE((trigger_filter->>'cooldown_secs')::int, $3), 60) * interval '1 second')) \
+         RETURNING id",
+    )
+    .bind(playbook_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .bind(default_cooldown_secs.clamp(60, 86_400))
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claimed.is_some())
 }

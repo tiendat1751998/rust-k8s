@@ -112,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
         probe_handle,
         spawn_rollup_worker_only(&state, migrator_pool.clone()),
         control_plane::inventory::spawn_cluster_probe_worker(&state),
-        control_plane::inventory::shell_approval::spawn_host_shell_revocation_listener(
+        control_plane::inventory::shell_approval::spawn_ws_revocation_listener(
             state.clone(),
             worker_shutdown.child_token(),
         ),
@@ -271,17 +271,9 @@ async fn run_migrator_boot_with_url(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn test_db_cfg() -> DatabasePoolConfig {
-        DatabasePoolConfig {
-            min_connections: 1,
-            max_connections: 5,
-            acquire_timeout: Duration::from_secs(3),
-            idle_timeout: Duration::from_secs(600),
-            max_lifetime: Duration::from_secs(1800),
-            migrator_max_connections: 2,
-        }
+        DatabasePoolConfig::with_default_timeouts(1, 5)
     }
 
     fn test_retention() -> RetentionConfig {

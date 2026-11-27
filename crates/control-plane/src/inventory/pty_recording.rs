@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
 
 const MAX_CAST_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -232,13 +233,14 @@ async fn upload_recording_bytes(
         .resolve_credentials()
         .await
         .map_err(|err| AppError::new(ErrorCode::InternalError, err.to_string()))?;
+    let policy = load_effective_workspace_policy_for_state(state, workspace_id).await?;
 
     let url = validated.url;
     let host = match url.port() {
         Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
         None => url.host_str().unwrap_or_default().to_owned(),
     };
-    let retain_days = state.config.retention.audit_events_days.max(1);
+    let retain_days = policy.audit_retention_days.max(1);
     let retain_until = (now + ChronoDuration::days(retain_days))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();

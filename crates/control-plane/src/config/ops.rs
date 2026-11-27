@@ -1,0 +1,896 @@
+//! Operational runtime configurations: PKI/mTLS, Terminal S3 recording, RDS, K8s security,
+//! observability, retention, SLO, timings, bootstrap, S3 SIEM/auditor, and Tier-2 workspace defaults.
+
+use core::fmt;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+use common::pki::validate_ca_bundle;
+use common::ssrf::IpCidr;
+use secrecy::{ExposeSecret, SecretString};
+use url::Url;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::{
+    ensure_clean_base_url, parse_bool_default, parse_non_empty_default, parse_optional_trimmed,
+    parse_range, parse_secs, trim_to_secret,
+};
+
+const MIN_BOOTSTRAP_PASSWORD_LEN: usize = 12;
+
+/// First-admin bootstrap configuration (when `users` table is empty).
+#[derive(Clone)]
+pub struct BootstrapConfig {
+    pub admin_email: Option<String>,
+    pub admin_password: Option<SecretString>,
+    pub admin_name: String,
+    pub workspace_slug: String,
+    pub workspace_name: String,
+}
+
+impl fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("admin_email", &self.admin_email)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("admin_name", &self.admin_name)
+            .field("workspace_slug", &self.workspace_slug)
+            .field("workspace_name", &self.workspace_name)
+            .finish()
+    }
+}
+
+/// Retention and upcoming partition lookahead windows in days/months.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionConfig {
+    pub raw_metrics_days: i64,
+    pub metrics_1m_days: i64,
+    pub audit_events_days: i64,
+    pub raw_upcoming_days: u64,
+    pub monthly_upcoming_months: u32,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl RetentionConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            raw_metrics_days: 7,
+            metrics_1m_days: 90,
+            audit_events_days: 365,
+            raw_upcoming_days: 3,
+            monthly_upcoming_months: 2,
+        }
+    }
+}
+
+/// Default workspace SLO availability target and rolling window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SloConfig {
+    pub default_target_pct: f64,
+    pub window_days: i64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SloConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            default_target_pct: 99.9,
+            window_days: 30,
+        }
+    }
+}
+
+/// HTTP request timeouts, worker cadences, and tunnel heartbeat thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimingsConfig {
+    pub http_request_timeout: Duration,
+    pub http_long_ops_timeout: Duration,
+    pub readiness_probe_interval: Duration,
+    pub heartbeat_ping_interval: Duration,
+    pub heartbeat_degraded_after: Duration,
+    pub heartbeat_offline_after: Duration,
+    pub metrics_rollup_interval: Duration,
+    pub partition_maintenance_interval: Duration,
+    pub alert_evaluation_interval: Duration,
+    pub backup_scheduler_interval: Duration,
+    pub automation_runner_interval: Duration,
+}
+
+/// Non-auth Tier-2 defaults backing per-workspace Tier-3 policy resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceDefaultsConfig {
+    pub enroll_token_ttl_secs: i64,
+    pub approval_default_ttl_secs: i64,
+    pub invite_default_ttl_secs: i64,
+    pub playbook_default_cooldown_secs: i32,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl WorkspaceDefaultsConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            enroll_token_ttl_secs: 900,
+            approval_default_ttl_secs: 900,
+            invite_default_ttl_secs: 604_800,
+            playbook_default_cooldown_secs: 300,
+        }
+    }
+}
+
+/// Allowed proxy-forwarded mTLS client certificate header mode (`Off` fail-closed default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentMtlsProxyHeaderMode {
+    #[default]
+    Off,
+    AmznLeaf,
+    AmznPassthrough,
+    CustomPem,
+}
+
+/// Server-side ECDSA P-256 CA, optional direct mTLS listener, and mTLS enforcement config.
+#[derive(Clone)]
+pub struct AgentPkiConfig {
+    pub ca_cert_pem: Option<String>,
+    pub ca_key_pem: Option<SecretString>,
+    pub require_mtls: bool,
+    pub cert_ttl_days: u32,
+    pub mtls_bind_addr: Option<SocketAddr>,
+    pub mtls_server_cert_pem: Option<String>,
+    pub mtls_server_key_pem: Option<SecretString>,
+    pub proxy_header_mode: AgentMtlsProxyHeaderMode,
+}
+
+impl AgentPkiConfig {
+    pub fn ca_key_pem(&self) -> Option<&str> {
+        self.ca_key_pem.as_ref().map(ExposeSecret::expose_secret)
+    }
+}
+
+impl fmt::Debug for AgentPkiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentPkiConfig")
+            .field(
+                "ca_cert_pem_len",
+                &self.ca_cert_pem.as_ref().map(String::len),
+            )
+            .field(
+                "ca_key_pem",
+                &self.ca_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("require_mtls", &self.require_mtls)
+            .field("cert_ttl_days", &self.cert_ttl_days)
+            .field("mtls_bind_addr", &self.mtls_bind_addr)
+            .field(
+                "mtls_server_cert_pem_len",
+                &self.mtls_server_cert_pem.as_ref().map(String::len),
+            )
+            .field(
+                "mtls_server_key_pem",
+                &self.mtls_server_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy_header_mode", &self.proxy_header_mode)
+            .finish()
+    }
+}
+
+/// Interactive Host PTY / Exec idle/max durations and optional encrypted S3 recording target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalConfig {
+    pub idle_timeout: Duration,
+    pub max_duration: Duration,
+    pub recordings_s3_uri: Option<String>,
+    pub recordings_endpoint_url: Option<String>,
+    pub recordings_region: Option<String>,
+}
+
+/// PostgreSQL / AWS RDS authentication mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdsAuthMode {
+    Password,
+    Iam,
+}
+
+/// AWS RDS TLS CA bundle verification and IAM auth configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdsConfig {
+    pub ca_bundle_path: Option<String>,
+    pub auth_mode: RdsAuthMode,
+}
+
+/// Kubernetes API SSRF private CIDR allowlist and TLS verification override policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct K8sSecurityConfig {
+    pub allow_private_cidrs: Vec<IpCidr>,
+    pub allow_insecure_tls: bool,
+}
+
+/// Process log formatting mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Logging format and optional OTLP/HTTP trace export configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservabilityConfig {
+    pub log_format: LogFormat,
+    pub otlp_endpoint: Option<String>,
+    pub allow_private_cidrs: Vec<IpCidr>,
+    pub allow_insecure_http: bool,
+}
+
+pub(super) type S3AuditorFields = (
+    Option<SecretString>,
+    Option<SecretString>,
+    Option<String>,
+    Option<String>,
+);
+
+pub(super) fn parse_bootstrap(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<BootstrapConfig> {
+    let admin_email =
+        parse_optional_trimmed(map.remove("BOOTSTRAP_ADMIN_EMAIL")).map(|s| s.to_ascii_lowercase());
+    let admin_password = map.remove("BOOTSTRAP_ADMIN_PASSWORD").and_then(|mut raw| {
+        if raw.trim().is_empty() {
+            raw.zeroize();
+            None
+        } else {
+            Some(SecretString::from(raw))
+        }
+    });
+    match (&admin_email, &admin_password) {
+        (None, None) => {}
+        (Some(email), Some(pw)) => {
+            ensure!(
+                email.contains('@') && email.len() <= 254,
+                "invalid BOOTSTRAP_ADMIN_EMAIL"
+            );
+            ensure!(
+                pw.expose_secret().len() >= MIN_BOOTSTRAP_PASSWORD_LEN,
+                "BOOTSTRAP_ADMIN_PASSWORD must be at least {MIN_BOOTSTRAP_PASSWORD_LEN} characters"
+            );
+        }
+        _ => {
+            bail!("BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD must both be set or omitted")
+        }
+    }
+    let workspace_slug = parse_non_empty_default(map, "BOOTSTRAP_WORKSPACE_SLUG", "default");
+    ensure!(
+        workspace_slug.len() <= 64
+            && workspace_slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "BOOTSTRAP_WORKSPACE_SLUG must be 1..=64 ASCII alphanumeric, '-', or '_' characters"
+    );
+    Ok(BootstrapConfig {
+        admin_email,
+        admin_password,
+        admin_name: parse_non_empty_default(map, "BOOTSTRAP_ADMIN_NAME", "Platform Administrator"),
+        workspace_slug,
+        workspace_name: parse_non_empty_default(
+            map,
+            "BOOTSTRAP_WORKSPACE_NAME",
+            "Default Workspace",
+        ),
+    })
+}
+
+pub(super) fn parse_retention(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<RetentionConfig> {
+    Ok(RetentionConfig {
+        raw_metrics_days: parse_range(map, "METRICS_RAW_RETENTION_DAYS", 7_i64, 1, 3_650)?,
+        metrics_1m_days: parse_range(map, "METRICS_1M_RETENTION_DAYS", 90_i64, 1, 3_650)?,
+        audit_events_days: parse_range(map, "AUDIT_RETENTION_DAYS", 365_i64, 1, 3_650)?,
+        raw_upcoming_days: parse_range(map, "PARTITION_RAW_UPCOMING_DAYS", 3_u64, 1, 90)?,
+        monthly_upcoming_months: parse_range(
+            map,
+            "PARTITION_MONTHLY_UPCOMING_MONTHS",
+            2_u32,
+            1,
+            24,
+        )?,
+    })
+}
+
+pub(super) fn parse_slo(map: &mut HashMap<String, String>) -> anyhow::Result<SloConfig> {
+    let default_target_pct = match parse_optional_trimmed(map.remove("SLO_DEFAULT_TARGET_PCT")) {
+        Some(raw) => {
+            let val: f64 = raw
+                .parse()
+                .context("SLO_DEFAULT_TARGET_PCT must be a finite number")?;
+            ensure!(
+                val.is_finite() && val > 0.0 && val <= 100.0,
+                "SLO_DEFAULT_TARGET_PCT out of range"
+            );
+            val
+        }
+        None => 99.9,
+    };
+    Ok(SloConfig {
+        default_target_pct,
+        window_days: parse_range(map, "SLO_WINDOW_DAYS", 30_i64, 1, 365)?,
+    })
+}
+
+pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result<TimingsConfig> {
+    let ping = parse_secs(map, "HEARTBEAT_PING_INTERVAL_SECS", 15, 3_600)?;
+    let degraded = parse_secs(map, "HEARTBEAT_DEGRADED_AFTER_SECS", 30, 86_400)?;
+    let offline = parse_secs(map, "HEARTBEAT_OFFLINE_AFTER_SECS", 45, 86_400)?;
+    ensure!(
+        degraded > ping,
+        "HEARTBEAT_DEGRADED_AFTER_SECS must be > HEARTBEAT_PING_INTERVAL_SECS"
+    );
+    ensure!(
+        offline > degraded,
+        "HEARTBEAT_OFFLINE_AFTER_SECS must be > HEARTBEAT_DEGRADED_AFTER_SECS"
+    );
+    Ok(TimingsConfig {
+        http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
+        http_long_ops_timeout: parse_secs(map, "HTTP_LONG_OPS_TIMEOUT_SECS", 300, 86_400)?,
+        readiness_probe_interval: parse_secs(map, "READINESS_PROBE_INTERVAL_SECS", 10, 3_600)?,
+        heartbeat_ping_interval: ping,
+        heartbeat_degraded_after: degraded,
+        heartbeat_offline_after: offline,
+        metrics_rollup_interval: parse_secs(map, "METRICS_ROLLUP_INTERVAL_SECS", 60, 86_400)?,
+        partition_maintenance_interval: parse_secs(
+            map,
+            "PARTITION_MAINTENANCE_INTERVAL_SECS",
+            3_600,
+            604_800,
+        )?,
+        alert_evaluation_interval: parse_secs(map, "ALERT_EVALUATION_INTERVAL_SECS", 15, 3_600)?,
+        backup_scheduler_interval: parse_secs(map, "BACKUP_SCHEDULER_INTERVAL_SECS", 30, 86_400)?,
+        automation_runner_interval: parse_secs(map, "AUTOMATION_RUNNER_INTERVAL_SECS", 15, 3_600)?,
+    })
+}
+
+pub(super) fn parse_workspace_defaults(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<WorkspaceDefaultsConfig> {
+    Ok(WorkspaceDefaultsConfig {
+        enroll_token_ttl_secs: parse_range(map, "ENROLL_TOKEN_TTL_SECS", 900_i64, 60, 86_400)?,
+        approval_default_ttl_secs: parse_range(
+            map,
+            "APPROVAL_DEFAULT_TTL_SECS",
+            900_i64,
+            60,
+            86_400,
+        )?,
+        invite_default_ttl_secs: parse_range(
+            map,
+            "INVITE_DEFAULT_TTL_SECS",
+            604_800_i64,
+            60,
+            2_592_000,
+        )?,
+        playbook_default_cooldown_secs: parse_range(
+            map,
+            "PLAYBOOK_DEFAULT_COOLDOWN_SECS",
+            300_i32,
+            60,
+            86_400,
+        )?,
+    })
+}
+
+pub(super) fn parse_s3_auditor(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<S3AuditorFields> {
+    let id = map
+        .remove("S3_AUDITOR_ACCESS_KEY_ID")
+        .and_then(trim_to_secret);
+    let secret = map
+        .remove("S3_AUDITOR_SECRET_ACCESS_KEY")
+        .and_then(trim_to_secret);
+    let endpoint = parse_optional_trimmed(map.remove("S3_AUDITOR_ENDPOINT_URL"));
+    if let Some(ref ep) = endpoint {
+        let parsed = Url::parse(ep).context("S3_AUDITOR_ENDPOINT_URL must be a valid URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+            "S3_AUDITOR_ENDPOINT_URL must use http(s):// with a valid host"
+        );
+        ensure_clean_base_url(&parsed, ep, "S3_AUDITOR_ENDPOINT_URL")?;
+    }
+    let region = parse_optional_trimmed(map.remove("S3_AUDITOR_REGION"));
+    match (id, secret) {
+        (None, None) => Ok((None, None, endpoint, region)),
+        (Some(k), Some(s)) => {
+            let reg = region.context(
+                "S3_AUDITOR_REGION is required when S3_AUDITOR_ACCESS_KEY_ID and S3_AUDITOR_SECRET_ACCESS_KEY are set",
+            )?;
+            Ok((Some(k), Some(s), endpoint, Some(reg)))
+        }
+        _ => bail!(
+            "S3_AUDITOR_ACCESS_KEY_ID and S3_AUDITOR_SECRET_ACCESS_KEY must both be set or both omitted"
+        ),
+    }
+}
+
+pub(super) fn parse_audit_siem(
+    map: &mut HashMap<String, String>,
+    aws_region: Option<&str>,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let s3_uri = parse_optional_trimmed(map.remove("AUDIT_SIEM_S3_URI"));
+    if let Some(ref uri) = s3_uri {
+        common::parse_s3_uri_parts(uri, false)
+            .map_err(|msg| anyhow::anyhow!("AUDIT_SIEM_S3_URI invalid: {msg}"))?;
+        ensure!(
+            aws_region.is_some_and(|r| !r.trim().is_empty()),
+            "AWS_REGION (or AWS_DEFAULT_REGION) is required when AUDIT_SIEM_S3_URI is configured"
+        );
+    }
+    let endpoint = parse_optional_trimmed(map.remove("AUDIT_SIEM_ENDPOINT_URL"));
+    if let Some(ref ep) = endpoint {
+        let parsed = Url::parse(ep).context("AUDIT_SIEM_ENDPOINT_URL must be a valid URL")?;
+        #[cfg(any(test, feature = "test-support"))]
+        let scheme_ok = matches!(parsed.scheme(), "https" | "http");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let scheme_ok = parsed.scheme() == "https";
+        ensure!(
+            scheme_ok && parsed.has_host(),
+            "AUDIT_SIEM_ENDPOINT_URL must use https:// with a valid host"
+        );
+        ensure_clean_base_url(&parsed, ep, "AUDIT_SIEM_ENDPOINT_URL")?;
+    }
+    Ok((
+        s3_uri.map(|u| u.trim_end_matches('/').to_owned()),
+        endpoint.map(|e| e.trim_end_matches('/').to_owned()),
+    ))
+}
+
+pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Result<AgentPkiConfig> {
+    let ca_cert_pem = load_pem_or_path(
+        map.remove("AGENT_CA_CERT_PEM"),
+        map.remove("AGENT_CA_CERT_PATH"),
+        "AGENT_CA_CERT_PEM",
+        "AGENT_CA_CERT_PATH",
+    )?;
+    let ca_key_pem = load_secret_pem_or_path(
+        map.remove("AGENT_CA_KEY_PEM"),
+        map.remove("AGENT_CA_KEY_PATH"),
+        "AGENT_CA_KEY_PEM",
+        "AGENT_CA_KEY_PATH",
+    )?;
+    let require_mtls = parse_bool_default(map, "AGENT_REQUIRE_MTLS", false)?;
+    let cert_ttl_days = parse_range(map, "AGENT_CERT_TTL_DAYS", 7_u32, 1, 30)?;
+    let mtls_bind_addr = parse_optional_trimmed(map.remove("AGENT_MTLS_BIND_ADDR"))
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .with_context(|| format!("AGENT_MTLS_BIND_ADDR '{raw}' is invalid SocketAddr"))
+        })
+        .transpose()?;
+    let mtls_server_cert_pem = load_pem_or_path(
+        map.remove("AGENT_MTLS_SERVER_CERT_PEM"),
+        map.remove("AGENT_MTLS_SERVER_CERT_PATH"),
+        "AGENT_MTLS_SERVER_CERT_PEM",
+        "AGENT_MTLS_SERVER_CERT_PATH",
+    )?;
+    let mtls_server_key_pem = load_secret_pem_or_path(
+        map.remove("AGENT_MTLS_SERVER_KEY_PEM"),
+        map.remove("AGENT_MTLS_SERVER_KEY_PATH"),
+        "AGENT_MTLS_SERVER_KEY_PEM",
+        "AGENT_MTLS_SERVER_KEY_PATH",
+    )?;
+    let proxy_header_mode = match parse_optional_trimmed(map.remove("AGENT_MTLS_PROXY_HEADER_MODE"))
+    {
+        None => AgentMtlsProxyHeaderMode::Off,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "off" => AgentMtlsProxyHeaderMode::Off,
+            "amzn_leaf" => AgentMtlsProxyHeaderMode::AmznLeaf,
+            "amzn_passthrough" => AgentMtlsProxyHeaderMode::AmznPassthrough,
+            "custom_pem" => AgentMtlsProxyHeaderMode::CustomPem,
+            other => bail!(
+                "AGENT_MTLS_PROXY_HEADER_MODE must be 'off', 'amzn_leaf', 'amzn_passthrough', or 'custom_pem' (got '{other}')"
+            ),
+        },
+    };
+
+    if ca_key_pem.is_some() && ca_cert_pem.is_none() {
+        bail!("AGENT_CA_CERT_PEM or AGENT_CA_CERT_PATH is required when AGENT_CA_KEY is set");
+    }
+    if require_mtls && (ca_cert_pem.is_none() || ca_key_pem.is_none()) {
+        bail!(
+            "AGENT_REQUIRE_MTLS=true requires valid AGENT_CA_CERT_(PEM|PATH) and AGENT_CA_KEY_(PEM|PATH)"
+        );
+    }
+    if let Some(ref cert_pem) = ca_cert_pem {
+        validate_ca_bundle(
+            cert_pem,
+            ca_key_pem.as_ref().map(ExposeSecret::expose_secret),
+        )
+        .context("validating AGENT_CA certificate/key bundle")?;
+    }
+
+    let any_mtls_srv =
+        mtls_bind_addr.is_some() || mtls_server_cert_pem.is_some() || mtls_server_key_pem.is_some();
+    if any_mtls_srv {
+        ensure!(
+            mtls_bind_addr.is_some()
+                && mtls_server_cert_pem.is_some()
+                && mtls_server_key_pem.is_some(),
+            "AGENT_MTLS_BIND_ADDR, AGENT_MTLS_SERVER_CERT_PATH, and AGENT_MTLS_SERVER_KEY_PATH must all be set together"
+        );
+        let ca_pem = ca_cert_pem.as_deref().context(
+            "AGENT_CA_CERT_PEM or AGENT_CA_CERT_PATH is required when AGENT_MTLS_BIND_ADDR is configured",
+        )?;
+        #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
+        if let (Some(srv_cert), Some(srv_key)) = (
+            mtls_server_cert_pem.as_deref(),
+            mtls_server_key_pem.as_ref(),
+        ) {
+            crate::http::server::build_rustls_mtls_acceptor(
+                srv_cert,
+                srv_key.expose_secret(),
+                ca_pem,
+            )
+            .context("validating AGENT_MTLS server cert/key against agent CA")?;
+        }
+        #[cfg(all(target_os = "windows", target_env = "gnu"))]
+        let _ca_pem_unused = ca_pem;
+    }
+
+    Ok(AgentPkiConfig {
+        ca_cert_pem,
+        ca_key_pem,
+        require_mtls,
+        cert_ttl_days,
+        mtls_bind_addr,
+        mtls_server_cert_pem,
+        mtls_server_key_pem,
+        proxy_header_mode,
+    })
+}
+
+pub(super) fn parse_terminal_config(
+    map: &mut HashMap<String, String>,
+    aws_region: Option<&str>,
+) -> anyhow::Result<TerminalConfig> {
+    let idle_secs = parse_range(map, "TERMINAL_IDLE_TIMEOUT_SECS", 600_u64, 30, 86_400)?;
+    let max_dur_secs = parse_range(map, "TERMINAL_MAX_DURATION_SECS", 1_800_u64, 60, 86_400)?;
+    ensure!(
+        max_dur_secs >= idle_secs,
+        "TERMINAL_MAX_DURATION_SECS ({max_dur_secs}) must be >= TERMINAL_IDLE_TIMEOUT_SECS ({idle_secs})"
+    );
+    let recordings_s3_uri = parse_optional_trimmed(map.remove("TERMINAL_RECORDINGS_S3_URI"));
+    if let Some(ref uri) = recordings_s3_uri {
+        common::parse_s3_uri_parts(uri, false)
+            .map_err(|msg| anyhow::anyhow!("TERMINAL_RECORDINGS_S3_URI invalid: {msg}"))?;
+    }
+
+    let recordings_endpoint_url =
+        parse_optional_trimmed(map.remove("TERMINAL_RECORDINGS_ENDPOINT_URL"));
+    if let Some(ref ep) = recordings_endpoint_url {
+        let parsed =
+            Url::parse(ep).context("TERMINAL_RECORDINGS_ENDPOINT_URL must be a valid URL")?;
+        #[cfg(any(test, feature = "test-support"))]
+        let scheme_ok = matches!(parsed.scheme(), "https" | "http");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let scheme_ok = parsed.scheme() == "https";
+        ensure!(
+            scheme_ok && parsed.has_host(),
+            "TERMINAL_RECORDINGS_ENDPOINT_URL must use https:// with a valid host"
+        );
+        ensure_clean_base_url(&parsed, ep, "TERMINAL_RECORDINGS_ENDPOINT_URL")?;
+    }
+
+    let recordings_region = parse_optional_trimmed(map.remove("TERMINAL_RECORDINGS_REGION"))
+        .or_else(|| {
+            aws_region
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    if recordings_s3_uri.is_some() {
+        ensure!(
+            recordings_region.is_some(),
+            "TERMINAL_RECORDINGS_REGION or AWS_REGION is required when TERMINAL_RECORDINGS_S3_URI is configured"
+        );
+    }
+
+    Ok(TerminalConfig {
+        idle_timeout: Duration::from_secs(idle_secs),
+        max_duration: Duration::from_secs(max_dur_secs),
+        recordings_s3_uri: recordings_s3_uri.map(|u| u.trim_end_matches('/').to_owned()),
+        recordings_endpoint_url: recordings_endpoint_url
+            .map(|e| e.trim_end_matches('/').to_owned()),
+        recordings_region,
+    })
+}
+
+pub(super) fn parse_rds_config(
+    map: &mut HashMap<String, String>,
+    aws_region: Option<&str>,
+) -> anyhow::Result<RdsConfig> {
+    let ca_bundle_path = parse_optional_trimmed(map.remove("RDS_CA_BUNDLE_PATH"));
+    if let Some(ref path) = ca_bundle_path {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading RDS_CA_BUNDLE_PATH '{path}'"))?;
+        ensure!(
+            !bytes.is_empty(),
+            "RDS_CA_BUNDLE_PATH '{path}' must not be empty"
+        );
+    }
+    let auth_mode = match parse_optional_trimmed(map.remove("RDS_AUTH_MODE")) {
+        None => RdsAuthMode::Password,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "password" => RdsAuthMode::Password,
+            "iam" => RdsAuthMode::Iam,
+            other => bail!("RDS_AUTH_MODE must be 'password' or 'iam' (got '{other}')"),
+        },
+    };
+    if auth_mode == RdsAuthMode::Iam {
+        ensure!(
+            aws_region.is_some_and(|r| !r.trim().is_empty()),
+            "AWS_REGION (or AWS_DEFAULT_REGION) is required when RDS_AUTH_MODE=iam"
+        );
+    }
+    Ok(RdsConfig {
+        ca_bundle_path,
+        auth_mode,
+    })
+}
+
+pub(super) fn parse_k8s_security(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<K8sSecurityConfig> {
+    let allow_private_cidrs = match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_K8S_CIDRS")) {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(|part| IpCidr::parse(part).map_err(anyhow::Error::msg))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    };
+    let allow_insecure_tls = parse_bool_default(map, "ALLOW_INSECURE_K8S_TLS", false)?;
+    Ok(K8sSecurityConfig {
+        allow_private_cidrs,
+        allow_insecure_tls,
+    })
+}
+
+pub(super) fn parse_log_format(map: &mut HashMap<String, String>) -> anyhow::Result<LogFormat> {
+    match parse_optional_trimmed(map.remove("LOG_FORMAT")) {
+        None => Ok(LogFormat::Text),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "text" => Ok(LogFormat::Text),
+            "json" => Ok(LogFormat::Json),
+            other => bail!("LOG_FORMAT must be 'text' or 'json' (got '{other}')"),
+        },
+    }
+}
+
+pub(super) fn parse_observability(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<ObservabilityConfig> {
+    let log_format = parse_log_format(map)?;
+    let allow_private_cidrs = match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_OTEL_CIDRS")) {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(|part| IpCidr::parse(part).map_err(anyhow::Error::msg))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    };
+    let allow_insecure_http = parse_bool_default(map, "OTEL_ALLOW_INSECURE_HTTP", false)?;
+    let otlp_endpoint = parse_optional_trimmed(map.remove("OTEL_EXPORTER_OTLP_ENDPOINT"));
+    if let Some(ref raw_ep) = otlp_endpoint {
+        if allow_insecure_http {
+            common::ssrf::validate_http_or_https_url_with_allowed_private(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+                true,
+            )
+            .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
+        } else {
+            #[cfg(not(any(test, feature = "test-support")))]
+            common::ssrf::validate_https_url_with_allowed_private(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+            )
+            .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
+            #[cfg(any(test, feature = "test-support"))]
+            common::ssrf::validate_url_allowing_http_loopback_for_test(
+                raw_ep,
+                None,
+                &allow_private_cidrs,
+            )
+            .map_err(|err| anyhow::anyhow!("OTEL_EXPORTER_OTLP_ENDPOINT rejected: {err}"))?;
+        }
+    }
+    Ok(ObservabilityConfig {
+        log_format,
+        otlp_endpoint: otlp_endpoint.map(|s| s.trim_end_matches('/').to_owned()),
+        allow_private_cidrs,
+        allow_insecure_http,
+    })
+}
+
+fn load_pem_or_path(
+    raw_pem: Option<String>,
+    raw_path: Option<String>,
+    pem_key: &str,
+    path_key: &str,
+) -> anyhow::Result<Option<String>> {
+    match (
+        parse_optional_trimmed(raw_pem),
+        parse_optional_trimmed(raw_path),
+    ) {
+        (Some(_), Some(_)) => bail!("cannot specify both {pem_key} and {path_key}"),
+        (Some(pem), None) => Ok(Some(pem)),
+        (None, Some(path)) => {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {path_key} '{path}'"))?;
+            let trimmed = content.trim();
+            ensure!(!trimmed.is_empty(), "{path_key} '{path}' is empty");
+            Ok(Some(trimmed.to_owned()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn load_secret_pem_or_path(
+    raw_pem: Option<String>,
+    raw_path: Option<String>,
+    pem_key: &str,
+    path_key: &str,
+) -> anyhow::Result<Option<SecretString>> {
+    let pem_opt = raw_pem.and_then(trim_to_secret);
+    let path_opt = parse_optional_trimmed(raw_path);
+    match (pem_opt, path_opt) {
+        (Some(_), Some(_)) => bail!("cannot specify both {pem_key} and {path_key}"),
+        (Some(secret), None) => Ok(Some(secret)),
+        (None, Some(path)) => {
+            let mut content = Zeroizing::new(
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {path_key} '{path}'"))?,
+            );
+            let taken = core::mem::take(&mut *content);
+            let secret =
+                trim_to_secret(taken).with_context(|| format!("{path_key} '{path}' is empty"))?;
+            content.zeroize();
+            Ok(Some(secret))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn base_vars() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "DATABASE_URL",
+                "postgres://app_user:super-secret-db-pass@127.0.0.1:5432/k8sagents",
+            ),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+            ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
+            (
+                "MASTER_ENCRYPTION_KEY",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+        ]
+    }
+
+    #[test]
+    fn parses_proxy_header_modes_and_enforces_trusted_proxy_cidrs() {
+        for raw in [None, Some(""), Some("   "), Some("off"), Some(" OFF ")] {
+            let mut vars = base_vars();
+            if let Some(val) = raw {
+                vars.push(("AGENT_MTLS_PROXY_HEADER_MODE", val));
+            }
+            let cfg = AppConfig::from_vars(vars).unwrap();
+            assert_eq!(
+                cfg.agent_pki.proxy_header_mode,
+                AgentMtlsProxyHeaderMode::Off
+            );
+        }
+
+        for (raw, expected) in [
+            ("amzn_leaf", AgentMtlsProxyHeaderMode::AmznLeaf),
+            ("  Amzn_Leaf ", AgentMtlsProxyHeaderMode::AmznLeaf),
+            (
+                "amzn_passthrough",
+                AgentMtlsProxyHeaderMode::AmznPassthrough,
+            ),
+            (
+                "AMZN_PASSTHROUGH",
+                AgentMtlsProxyHeaderMode::AmznPassthrough,
+            ),
+            ("custom_pem", AgentMtlsProxyHeaderMode::CustomPem),
+            (" Custom_Pem\t", AgentMtlsProxyHeaderMode::CustomPem),
+        ] {
+            let mut vars = base_vars();
+            vars.push(("AGENT_MTLS_PROXY_HEADER_MODE", raw));
+            vars.push(("TRUSTED_PROXY_CIDRS", "10.0.0.0/8"));
+            let cfg = AppConfig::from_vars(vars).unwrap();
+            assert_eq!(cfg.agent_pki.proxy_header_mode, expected);
+            assert!(format!("{cfg:?}").contains("proxy_header_mode"));
+        }
+
+        for active in ["amzn_leaf", "amzn_passthrough", "custom_pem"] {
+            let mut missing_cidrs = base_vars();
+            missing_cidrs.push(("AGENT_MTLS_PROXY_HEADER_MODE", active));
+            let err = AppConfig::from_vars(missing_cidrs).unwrap_err().to_string();
+            assert!(
+                err.contains("TRUSTED_PROXY_CIDRS"),
+                "expected TRUSTED_PROXY_CIDRS error for {active}, got: {err}"
+            );
+
+            let mut blank_cidrs = base_vars();
+            blank_cidrs.push(("AGENT_MTLS_PROXY_HEADER_MODE", active));
+            blank_cidrs.push(("TRUSTED_PROXY_CIDRS", "   "));
+            assert!(AppConfig::from_vars(blank_cidrs).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_proxy_header_mode_and_requires_trusted_proxy_cidrs() {
+        let mut bad = base_vars();
+        bad.push(("AGENT_MTLS_PROXY_HEADER_MODE", "invalid_mode"));
+        assert!(
+            AppConfig::from_vars(bad).is_err(),
+            "invalid AGENT_MTLS_PROXY_HEADER_MODE must fail fast"
+        );
+
+        let mut missing_cidrs = base_vars();
+        missing_cidrs.push(("AGENT_MTLS_PROXY_HEADER_MODE", "amzn_leaf"));
+        let err = AppConfig::from_vars(missing_cidrs).unwrap_err().to_string();
+        assert!(
+            err.contains("TRUSTED_PROXY_CIDRS"),
+            "expected TRUSTED_PROXY_CIDRS error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn terminal_and_workspace_defaults_validate_bounds_and_cross_constraints() {
+        let mut map = HashMap::new();
+        let def = parse_workspace_defaults(&mut map).unwrap();
+        assert_eq!(def, WorkspaceDefaultsConfig::for_test());
+
+        let term_def = parse_terminal_config(&mut HashMap::new(), None).unwrap();
+        assert_eq!(term_def.idle_timeout, Duration::from_secs(600));
+        assert_eq!(term_def.max_duration, Duration::from_secs(1_800));
+
+        // Idle timeout widened up to 86_400 when max_duration >= idle_timeout.
+        let mut widened = HashMap::from([
+            ("TERMINAL_IDLE_TIMEOUT_SECS".to_owned(), "7200".to_owned()),
+            ("TERMINAL_MAX_DURATION_SECS".to_owned(), "14400".to_owned()),
+        ]);
+        let term_wide = parse_terminal_config(&mut widened, None).unwrap();
+        assert_eq!(term_wide.idle_timeout, Duration::from_secs(7200));
+        assert_eq!(term_wide.max_duration, Duration::from_secs(14400));
+
+        // Cross-check fails when max_duration < idle_timeout.
+        let mut bad_cross = HashMap::from([
+            ("TERMINAL_IDLE_TIMEOUT_SECS".to_owned(), "1800".to_owned()),
+            ("TERMINAL_MAX_DURATION_SECS".to_owned(), "900".to_owned()),
+        ]);
+        assert!(parse_terminal_config(&mut bad_cross, None).is_err());
+
+        for (k, v) in [
+            ("ENROLL_TOKEN_TTL_SECS", "59"),
+            ("ENROLL_TOKEN_TTL_SECS", "86401"),
+            ("APPROVAL_DEFAULT_TTL_SECS", "59"),
+            ("APPROVAL_DEFAULT_TTL_SECS", "86401"),
+            ("INVITE_DEFAULT_TTL_SECS", "59"),
+            ("INVITE_DEFAULT_TTL_SECS", "2592001"),
+            ("PLAYBOOK_DEFAULT_COOLDOWN_SECS", "59"),
+            ("PLAYBOOK_DEFAULT_COOLDOWN_SECS", "86401"),
+        ] {
+            let mut m = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(parse_workspace_defaults(&mut m).is_err(), "{k}={v}");
+        }
+    }
+}

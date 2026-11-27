@@ -17,11 +17,11 @@ use crate::config::AppConfig;
 #[cfg(any(test, feature = "test-support"))]
 use crate::config::{DEFAULT_TELEGRAM_API_BASE_URL, IpCidr};
 
-pub use super::ssrf::{
+pub use super::channels::{
     DEFAULT_NOTIFIER_TIMEOUT, MAX_NOTIFIER_RESPONSE_BYTES, NotifierConfig, NotifierError,
     is_disallowed_ip,
 };
-use super::ssrf::{strip_ipv6_brackets, validate_url_syntax};
+use super::channels::{strip_ipv6_brackets, validate_url_syntax};
 
 type HmacSha256 = Hmac<Sha256>;
 

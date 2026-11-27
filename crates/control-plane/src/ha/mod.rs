@@ -2,8 +2,6 @@ pub mod advisory_leader;
 pub mod drain;
 pub mod event_bus;
 pub mod mesh;
-pub mod mesh_client;
-pub mod mesh_server;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const REPLICA_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const STALE_REPLICA_CLEANUP_SECS: i64 = 60;
+pub const STALE_REPLICA_CLEANUP_SECS: i64 = 60;
 
 /// Parameters for registering a live agent tunnel route in `node_tunnel_routes`.
 #[derive(Debug, Clone)]
@@ -52,6 +50,62 @@ pub struct NodeRouteTarget {
     pub internal_url: String,
     pub generation: i64,
     pub workspace_id: WorkspaceId,
+}
+
+/// Active non-draining cluster peer replica descriptor from `control_plane_replicas`.
+#[derive(Debug, Clone)]
+pub struct ActivePeerReplica {
+    pub replica_id: Uuid,
+    pub internal_url: String,
+}
+
+/// Lists active non-draining peer replicas excluding `self_replica_id`.
+pub async fn list_active_non_draining_peers(
+    pool: &PgPool,
+    self_replica_id: Uuid,
+) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
+    list_peers_filtered(pool, self_replica_id, STALE_REPLICA_CLEANUP_SECS, true).await
+}
+
+/// Lists all active peer replicas (including draining replicas during drain grace) excluding `self_replica_id`.
+pub async fn list_active_peers(
+    pool: &PgPool,
+    self_replica_id: Uuid,
+    ttl_secs: i64,
+) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
+    list_peers_filtered(pool, self_replica_id, ttl_secs, false).await
+}
+
+async fn list_peers_filtered(
+    pool: &PgPool,
+    self_replica_id: Uuid,
+    ttl_secs: i64,
+    exclude_draining: bool,
+) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"
+        SELECT replica_id, internal_url
+        FROM control_plane_replicas
+        WHERE replica_id <> $1
+          AND ($3::bool = false OR draining = false)
+          AND heartbeat_at >= now() - ($2 * interval '1 second')
+        ORDER BY replica_id ASC
+        "#,
+    )
+    .bind(self_replica_id)
+    .bind(ttl_secs)
+    .bind(exclude_draining)
+    .fetch_all(pool)
+    .await?;
+
+    let mut peers = Vec::with_capacity(rows.len());
+    for row in rows {
+        peers.push(ActivePeerReplica {
+            replica_id: row.try_get::<Uuid, _>("replica_id")?,
+            internal_url: row.try_get::<String, _>("internal_url")?,
+        });
+    }
+    Ok(peers)
 }
 
 /// Inserts or refreshes this replica's row in `control_plane_replicas`.

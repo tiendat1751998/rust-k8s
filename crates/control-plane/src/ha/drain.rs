@@ -8,8 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 
 use super::event_bus;
-use super::mesh::MeshVerifier;
-use super::mesh_server::{MeshServerState, bind_mesh_listener, serve_mesh};
+use super::mesh::{MeshServerState, MeshVerifier, bind_mesh_listener, serve_mesh};
 
 const HTTP_SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
 const INGEST_FLUSH_BOUND: Duration = Duration::from_secs(10);
@@ -101,6 +100,8 @@ pub async fn start_cluster_ha(
 
     let mesh_state = MeshServerState {
         tunnel_hub: std::sync::Arc::clone(&state.tunnel_hub),
+        active_ws: std::sync::Arc::clone(&state.active_ws),
+        pool: state.pool.clone(),
         verifier: MeshVerifier::new(state.config.ha.internal_mesh_shared_secret.clone()),
         shutdown: mesh_shutdown.child_token(),
     };

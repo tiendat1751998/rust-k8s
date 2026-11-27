@@ -1,13 +1,11 @@
 //! Alerts domain module: threshold rules, continuous hysteresis evaluator, incidents, SLOs, and SSRF-safe notifiers.
 
-pub mod channel_validation;
+pub mod channels;
 pub mod evaluator;
 pub mod incidents;
 pub mod notifiers;
-pub mod rule_validation;
 pub mod rules;
 pub mod slo;
-pub mod ssrf;
 
 use core::fmt;
 use core::str::FromStr;

@@ -186,18 +186,28 @@ pub async fn logs_stream_ws(
         .open_stream_in_workspace(workspace_id, node_id, cmd)
         .await?;
 
+    let session_id = auth_user.ws_session_id();
     let shutdown = state.shutdown.child_token();
-    let (_stream_id, ws_guard) =
-        state
-            .active_ws
-            .register(workspace_id, auth_user.user_id, shutdown.clone());
+    let (_stream_id, ws_guard) = state.active_ws.register_with_session(
+        workspace_id,
+        auth_user.user_id,
+        session_id,
+        shutdown.clone(),
+    );
     Ok(ws
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
         .protocols([WS_SUBPROTOCOL_V1])
         .on_upgrade(move |socket| async move {
             let _guard = ws_guard;
-            run_logs_ws(socket, stream_handle, shutdown).await;
+            let fencing = crate::ws_registry::WsFencingTarget {
+                pool: state.pool.clone(),
+                workspace_id,
+                user_id: auth_user.user_id,
+                session_id,
+                host_pty_node_id: None,
+            };
+            run_logs_ws(socket, stream_handle, shutdown, Some(fencing)).await;
         }))
 }
 
@@ -205,6 +215,7 @@ async fn run_logs_ws(
     socket: WebSocket,
     mut stream_handle: AgentStreamHandle,
     shutdown: CancellationToken,
+    fencing: Option<crate::ws_registry::WsFencingTarget>,
 ) {
     let (mut ws_write, mut ws_read) = socket.split();
     let (sub_tx, mut sub_rx) = mpsc::channel::<LogBatchItem>(SUBSCRIBER_CHANNEL_CAPACITY);
@@ -244,12 +255,35 @@ async fn run_logs_ws(
     let mut seq: u64 = 0;
     let mut flush_tick = tokio::time::interval(WS_BATCH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fencing_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(15),
+    );
+    fencing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut keepalive = WsKeepalive::new();
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
+            _ = fencing_tick.tick(), if fencing.is_some() => {
+                if let Some(ref target) = fencing {
+                    match crate::ws_registry::check_ws_session_active(target).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::info!(
+                                workspace_id = %target.workspace_id,
+                                user_id = %target.user_id,
+                                "terminating logs WS: PG16 session or membership revoked"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "transient DB error checking logs WS fencing");
+                        }
+                    }
+                }
+            }
             action = keepalive.next_action() => {
                 match action {
                     WsKeepaliveAction::TimedOut => {

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::config::aws::{AwsEnvConfig, validate_role_arn};
 
-use super::creds_parse::{
+use super::creds::{
     parse_sts_or_container_creds, read_bounded_error_body, read_bounded_payload,
     validate_role_session_name,
 };

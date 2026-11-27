@@ -14,7 +14,6 @@ use crate::AppState;
 use crate::config::OidcProviderConfig;
 use crate::error::AppError;
 
-const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OIDC_JSON_BYTES: usize = 256 * 1024;
 const OIDC_STATE_COOKIE_NAME: &str = "k8sagents_oidc_state";
 
@@ -33,9 +32,10 @@ pub(super) struct OidcTokenResponse {
 
 pub(super) async fn fetch_discovery(
     provider: &OidcProviderConfig,
+    timeout: Duration,
 ) -> Result<OidcDiscovery, AppError> {
     let url = format!("{}/.well-known/openid-configuration", provider.issuer_url);
-    let doc: OidcDiscovery = fetch_oidc_json(&url, "discovery").await?;
+    let doc: OidcDiscovery = fetch_oidc_json(&url, "discovery", timeout).await?;
     if doc.issuer.trim().trim_end_matches('/') != provider.issuer_url {
         return Err(AppError::new(
             ErrorCode::Unauthorized,
@@ -81,7 +81,11 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-async fn build_pinned_oidc_client(raw_url: &str, label: &str) -> Result<(Client, Url), AppError> {
+async fn build_pinned_oidc_client(
+    raw_url: &str,
+    label: &str,
+    timeout: Duration,
+) -> Result<(Client, Url), AppError> {
     let url = validate_oidc_url(raw_url, label)?;
     let host_raw = url
         .host_str()
@@ -96,7 +100,7 @@ async fn build_pinned_oidc_client(raw_url: &str, label: &str) -> Result<(Client,
         vec![SocketAddr::new(ip, port)]
     } else {
         let resolved: Vec<SocketAddr> =
-            tokio::time::timeout(OIDC_HTTP_TIMEOUT, tokio::net::lookup_host((host, port)))
+            tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
                 .await
                 .map_err(|_| AppError::new(ErrorCode::UpstreamTimeout, "OIDC DNS timeout"))?
                 .map_err(|_| AppError::new(ErrorCode::Unauthorized, "OIDC DNS lookup failed"))?
@@ -116,8 +120,8 @@ async fn build_pinned_oidc_client(raw_url: &str, label: &str) -> Result<(Client,
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
-        .connect_timeout(OIDC_HTTP_TIMEOUT)
-        .timeout(OIDC_HTTP_TIMEOUT);
+        .connect_timeout(timeout)
+        .timeout(timeout);
     if host.parse::<IpAddr>().is_err() {
         builder = builder.resolve_to_addrs(host, &addrs);
     }
@@ -144,8 +148,9 @@ fn check_oidc_ip(ip: IpAddr) -> Result<(), AppError> {
 pub(super) async fn fetch_oidc_json<T: for<'de> Deserialize<'de>>(
     raw_url: &str,
     label: &str,
+    timeout: Duration,
 ) -> Result<T, AppError> {
-    let (client, url) = build_pinned_oidc_client(raw_url, label).await?;
+    let (client, url) = build_pinned_oidc_client(raw_url, label, timeout).await?;
     let resp = client.get(url).send().await.map_err(|_| {
         AppError::new(
             ErrorCode::UpstreamTimeout,
@@ -161,8 +166,9 @@ pub(super) async fn post_token_exchange(
     redirect_uri: &str,
     provider: &OidcProviderConfig,
     code_verifier: &str,
+    timeout: Duration,
 ) -> Result<OidcTokenResponse, AppError> {
-    let (client, url) = build_pinned_oidc_client(token_endpoint, "token").await?;
+    let (client, url) = build_pinned_oidc_client(token_endpoint, "token", timeout).await?;
     let resp = client
         .post(url)
         .form(&[

@@ -69,6 +69,7 @@ fn lazy_authed_alerts_router(role: WorkspaceRole) -> Router {
             user_id: UserId::new_v4(),
             is_superadmin: false,
             session_id: None,
+            token_session_id: None,
         }));
     build_router_with(state, rest, Router::new())
 }
@@ -427,6 +428,7 @@ async fn tenant_endpoints_reject_missing_and_blank_workspace_header_with_400() {
         user_id: UserId::new_v4(),
         is_superadmin: false,
         session_id: None,
+        token_session_id: None,
     }));
     let app = build_router_with(state, rest, Router::new());
 

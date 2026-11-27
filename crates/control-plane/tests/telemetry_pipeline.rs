@@ -365,6 +365,7 @@ async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_ove
                 user_id: UserId::new_v4(),
                 is_superadmin: false,
                 session_id: None,
+                token_session_id: None,
             })),
         Router::new(),
     );

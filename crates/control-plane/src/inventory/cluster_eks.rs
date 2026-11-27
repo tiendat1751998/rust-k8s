@@ -15,15 +15,15 @@ use crate::aws::AwsCredentialProvider;
 use crate::config::aws::validate_role_arn;
 use crate::config::{AwsEnvConfig, K8sSecurityConfig};
 use crate::error::AppError;
-use crate::inventory::cluster_crypto::{
+use crate::inventory::clusters::{
     ClusterKind, CreateClusterRequest, probe_kubernetes_clusters_once_with_config,
 };
-use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy, KubeconfigCredentials};
+use crate::workloads::k8s_client::{
+    K8sClient, K8sEndpointPolicy, KubeconfigCredentials, validate_api_endpoint_with_cidrs,
+    validate_api_endpoint_with_default_port,
+};
 use crate::workloads::k8s_pool::{
     EksStsAuthConfig, EndpointHashKey, K8sClientPool, compute_cluster_endpoint_hash,
-};
-use crate::workloads::k8s_ssrf::{
-    validate_api_endpoint_with_cidrs, validate_api_endpoint_with_default_port,
 };
 
 /// Authentication mode stored in `clusters.auth_mode`.

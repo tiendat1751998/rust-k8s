@@ -11,8 +11,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use common::{NodeId, WorkspaceId};
 use control_plane::config::AppConfig;
 use control_plane::ha::drain::DrainHandles;
-use control_plane::ha::mesh::MeshVerifier;
-use control_plane::ha::mesh_server::{MeshServerState, serve_mesh};
+use control_plane::ha::mesh::{MeshServerState, MeshVerifier, serve_mesh};
 use control_plane::ha::{event_bus, register_replica, spawn_replica_heartbeat_worker};
 use control_plane::http::probes::{
     ReadinessSnapshot, probe_once, spawn_readiness_probe_with_interval,
@@ -234,6 +233,8 @@ impl HaReplicaNode {
 
         let mesh_state = MeshServerState {
             tunnel_hub: Arc::clone(&state.tunnel_hub),
+            active_ws: Arc::clone(&state.active_ws),
+            pool: state.pool.clone(),
             verifier: MeshVerifier::new(cfg.ha.internal_mesh_shared_secret.clone()),
             shutdown: mesh_shutdown.child_token(),
         };

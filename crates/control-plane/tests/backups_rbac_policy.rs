@@ -111,6 +111,7 @@ fn authed_backup_router(
             user_id,
             is_superadmin: false,
             session_id: Some(Uuid::new_v4()),
+            token_session_id: None,
         }));
     build_router_with(state, routes, Router::new())
 }

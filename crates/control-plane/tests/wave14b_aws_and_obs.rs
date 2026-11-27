@@ -135,6 +135,7 @@ async fn backups_sts_security_token_presign_3600_and_system_path_denylist() {
             user_id: uid,
             is_superadmin: false,
             session_id: None,
+            token_session_id: None,
         }));
     let router = build_router_with(state.clone(), bkp_app, Router::new());
     for forbidden_path in ["/etc/cron.d", "\\etc\\k8s-agent", "/usr/bin"] {

@@ -1,7 +1,8 @@
-//! Trusted proxy CIDRs, EdDSA JWT key rings, and OIDC provider configuration parsers.
+//! Authentication, lockout, JWT key ring, OIDC provider, and auth rate-limit configuration.
 
 use core::fmt;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use common::{IpCidr, WorkspaceId};
@@ -14,9 +15,56 @@ use url::Host;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::parsers;
+use super::{
+    parse_non_empty_default, parse_optional_trimmed, parse_range, parse_secs, trim_to_secret,
+};
+use crate::auth::RateLimitConfig;
 
 const MAX_KID_LEN: usize = 128;
+const MIN_JWT_SECRET_BYTES: usize = 32;
+
+/// Pre-workspace auth guardrails and Tier-2 workspace auth policy defaults (`AUTH_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthConfig {
+    pub lockout_threshold: i32,
+    pub lockout_duration_secs: i64,
+    pub oidc_state_ttl_secs: u64,
+    pub oidc_http_timeout: Duration,
+    pub api_key_max_ttl_days: i64,
+    pub step_up_ttl_secs: u64,
+    pub ws_ticket_ttl_secs: u64,
+    pub mfa_challenge_ttl_secs: i64,
+    pub mfa_enroll_ttl_secs: i64,
+    pub api_key_default_ttl_days: i64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl AuthConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            lockout_threshold: 5,
+            lockout_duration_secs: 900,
+            oidc_state_ttl_secs: 600,
+            oidc_http_timeout: Duration::from_secs(8),
+            api_key_max_ttl_days: 365,
+            step_up_ttl_secs: 30,
+            ws_ticket_ttl_secs: 30,
+            mfa_challenge_ttl_secs: 300,
+            mfa_enroll_ttl_secs: 600,
+            api_key_default_ttl_days: 90,
+        }
+    }
+}
+
+/// JWT signing/verification and TOTP issuer configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtAndTotpConfig {
+    pub jwt_issuer: String,
+    pub totp_issuer: String,
+    pub access_ttl_secs: i64,
+    pub refresh_ttl_secs: i64,
+    pub refresh_remember_ttl_secs: i64,
+}
 
 /// Asymmetric `EdDSA` signing/verification key configuration parsed from environment.
 #[derive(Clone, Default)]
@@ -68,8 +116,99 @@ impl fmt::Debug for OidcProviderConfig {
     }
 }
 
+pub(super) fn parse_auth_config(map: &mut HashMap<String, String>) -> anyhow::Result<AuthConfig> {
+    let lockout_threshold = parse_range(map, "AUTH_LOCKOUT_THRESHOLD", 5_i32, 1, 100)?;
+    let lockout_duration_secs =
+        parse_range(map, "AUTH_LOCKOUT_DURATION_SECS", 900_i64, 60, 86_400)?;
+    let oidc_state_ttl_secs = parse_range(map, "AUTH_OIDC_STATE_TTL_SECS", 600_u64, 60, 3_600)?;
+    let oidc_http_timeout = Duration::from_secs(parse_range(
+        map,
+        "AUTH_OIDC_HTTP_TIMEOUT_SECS",
+        8_u64,
+        2,
+        60,
+    )?);
+    let api_key_max_ttl_days = parse_range(map, "AUTH_API_KEY_MAX_TTL_DAYS", 365_i64, 1, 3_650)?;
+    let step_up_ttl_secs = parse_range(map, "AUTH_STEP_UP_TTL_SECS", 30_u64, 15, 900)?;
+    let ws_ticket_ttl_secs = parse_range(map, "AUTH_WS_TICKET_TTL_SECS", 30_u64, 10, 300)?;
+    let mfa_challenge_ttl_secs = parse_range(map, "AUTH_MFA_CHALLENGE_TTL_SECS", 300_i64, 60, 900)?;
+    let mfa_enroll_ttl_secs = parse_range(map, "AUTH_MFA_ENROLL_TTL_SECS", 600_i64, 60, 3_600)?;
+    let api_key_default_ttl_days =
+        parse_range(map, "AUTH_API_KEY_DEFAULT_TTL_DAYS", 90_i64, 1, 3_650)?;
+    ensure!(
+        api_key_default_ttl_days <= api_key_max_ttl_days,
+        "AUTH_API_KEY_DEFAULT_TTL_DAYS ({api_key_default_ttl_days}) must be <= AUTH_API_KEY_MAX_TTL_DAYS ({api_key_max_ttl_days})"
+    );
+    Ok(AuthConfig {
+        lockout_threshold,
+        lockout_duration_secs,
+        oidc_state_ttl_secs,
+        oidc_http_timeout,
+        api_key_max_ttl_days,
+        step_up_ttl_secs,
+        ws_ticket_ttl_secs,
+        mfa_challenge_ttl_secs,
+        mfa_enroll_ttl_secs,
+        api_key_default_ttl_days,
+    })
+}
+
+pub(super) fn parse_jwt_totp(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<JwtAndTotpConfig> {
+    let access_ttl_secs = parse_range(map, "JWT_ACCESS_TTL_SECS", 900_i64, 60, 86_400)?;
+    let refresh_ttl_secs = parse_range(map, "JWT_REFRESH_TTL_SECS", 86_400_i64, 60, 31_536_000)?;
+    let refresh_remember_ttl_secs = parse_range(
+        map,
+        "JWT_REFRESH_REMEMBER_TTL_SECS",
+        2_592_000_i64,
+        60,
+        63_072_000,
+    )?;
+    ensure!(
+        refresh_remember_ttl_secs >= refresh_ttl_secs,
+        "JWT_REFRESH_REMEMBER_TTL_SECS must be >= JWT_REFRESH_TTL_SECS"
+    );
+    Ok(JwtAndTotpConfig {
+        jwt_issuer: parse_non_empty_default(map, "JWT_ISSUER", "k8sagents-control-plane"),
+        totp_issuer: parse_non_empty_default(map, "TOTP_ISSUER", "k8sagents-rust"),
+        access_ttl_secs,
+        refresh_ttl_secs,
+        refresh_remember_ttl_secs,
+    })
+}
+
+pub(super) fn parse_rate_limit(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<RateLimitConfig> {
+    Ok(RateLimitConfig {
+        login_ip_max: parse_range(map, "AUTH_RATE_LIMIT_LOGIN_IP_MAX", 20_u32, 1, 10_000)?,
+        login_email_max: parse_range(map, "AUTH_RATE_LIMIT_LOGIN_EMAIL_MAX", 10_u32, 1, 10_000)?,
+        mfa_max: parse_range(map, "AUTH_RATE_LIMIT_MFA_MAX", 6_u32, 1, 1_000)?,
+        step_up_max: parse_range(map, "AUTH_RATE_LIMIT_STEP_UP_MAX", 6_u32, 1, 1_000)?,
+        window: parse_secs(map, "AUTH_RATE_LIMIT_WINDOW_SECS", 60, 86_400)?,
+    })
+}
+
+pub(super) fn parse_optional_jwt_secret(
+    raw: Option<String>,
+) -> anyhow::Result<Option<SecretString>> {
+    let Some(mut val) = raw else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        val.zeroize();
+        return Ok(None);
+    }
+    if val.trim().len() < MIN_JWT_SECRET_BYTES {
+        val.zeroize();
+        bail!("JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} bytes");
+    }
+    Ok(trim_to_secret(val))
+}
+
 pub(super) fn parse_trusted_proxy_cidrs(raw: Option<String>) -> anyhow::Result<Vec<IpCidr>> {
-    let Some(trimmed) = parsers::parse_optional_trimmed(raw) else {
+    let Some(trimmed) = parse_optional_trimmed(raw) else {
         return Ok(Vec::new());
     };
     trimmed
@@ -125,7 +264,7 @@ pub(super) fn parse_jwt_key_config(
         "JWT_SIGNING_KEY_PEM or JWT_SECRET (>= 32 bytes) is required"
     );
 
-    let signing_kid = parsers::parse_optional_trimmed(map.remove("JWT_SIGNING_KID"));
+    let signing_kid = parse_optional_trimmed(map.remove("JWT_SIGNING_KID"));
     if let Some(ref kid) = signing_kid {
         validate_kid(kid, "JWT_SIGNING_KID")?;
     }
@@ -288,4 +427,92 @@ fn validate_oidc_issuer_url(url: &Url, raw: &str) -> anyhow::Result<()> {
         }
     }
     bail!("OIDC issuer_url must use https:// with a valid host")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn map_from(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn auth_config_parses_tier2_defaults_and_enforces_bounds() {
+        let defaults = parse_auth_config(&mut HashMap::new()).unwrap();
+        assert_eq!(defaults, AuthConfig::for_test());
+
+        let custom = parse_auth_config(&mut map_from(&[
+            ("AUTH_LOCKOUT_THRESHOLD", "10"),
+            ("AUTH_LOCKOUT_DURATION_SECS", "1200"),
+            ("AUTH_OIDC_STATE_TTL_SECS", "900"),
+            ("AUTH_OIDC_HTTP_TIMEOUT_SECS", "15"),
+            ("AUTH_API_KEY_MAX_TTL_DAYS", "730"),
+            ("AUTH_STEP_UP_TTL_SECS", "60"),
+            ("AUTH_WS_TICKET_TTL_SECS", "45"),
+            ("AUTH_MFA_CHALLENGE_TTL_SECS", "180"),
+            ("AUTH_MFA_ENROLL_TTL_SECS", "900"),
+            ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "180"),
+        ]))
+        .unwrap();
+        assert_eq!(custom.lockout_threshold, 10);
+        assert_eq!(custom.lockout_duration_secs, 1200);
+        assert_eq!(custom.oidc_state_ttl_secs, 900);
+        assert_eq!(custom.oidc_http_timeout, Duration::from_secs(15));
+        assert_eq!(custom.api_key_max_ttl_days, 730);
+        assert_eq!(custom.step_up_ttl_secs, 60);
+        assert_eq!(custom.ws_ticket_ttl_secs, 45);
+        assert_eq!(custom.mfa_challenge_ttl_secs, 180);
+        assert_eq!(custom.mfa_enroll_ttl_secs, 900);
+        assert_eq!(custom.api_key_default_ttl_days, 180);
+
+        for (k, v) in [
+            ("AUTH_LOCKOUT_THRESHOLD", "0"),
+            ("AUTH_LOCKOUT_THRESHOLD", "101"),
+            ("AUTH_LOCKOUT_DURATION_SECS", "59"),
+            ("AUTH_LOCKOUT_DURATION_SECS", "86401"),
+            ("AUTH_OIDC_STATE_TTL_SECS", "59"),
+            ("AUTH_OIDC_STATE_TTL_SECS", "3601"),
+            ("AUTH_OIDC_HTTP_TIMEOUT_SECS", "1"),
+            ("AUTH_OIDC_HTTP_TIMEOUT_SECS", "61"),
+            ("AUTH_API_KEY_MAX_TTL_DAYS", "0"),
+            ("AUTH_API_KEY_MAX_TTL_DAYS", "3651"),
+            ("AUTH_STEP_UP_TTL_SECS", "14"),
+            ("AUTH_STEP_UP_TTL_SECS", "901"),
+            ("AUTH_WS_TICKET_TTL_SECS", "9"),
+            ("AUTH_WS_TICKET_TTL_SECS", "301"),
+            ("AUTH_MFA_CHALLENGE_TTL_SECS", "59"),
+            ("AUTH_MFA_CHALLENGE_TTL_SECS", "901"),
+            ("AUTH_MFA_ENROLL_TTL_SECS", "59"),
+            ("AUTH_MFA_ENROLL_TTL_SECS", "3601"),
+            ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "0"),
+            ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "366"),
+        ] {
+            assert!(
+                parse_auth_config(&mut map_from(&[(k, v)])).is_err(),
+                "{k}={v} must fail fast"
+            );
+        }
+
+        // Cross-field invariant: default_ttl <= max_ttl
+        assert!(
+            parse_auth_config(&mut map_from(&[
+                ("AUTH_API_KEY_MAX_TTL_DAYS", "30"),
+                ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "31"),
+            ]))
+            .is_err()
+        );
+        assert!(parse_auth_config(&mut map_from(&[("AUTH_API_KEY_MAX_TTL_DAYS", "30"),])).is_err());
+        assert!(
+            parse_auth_config(&mut map_from(&[
+                ("AUTH_API_KEY_MAX_TTL_DAYS", "30"),
+                ("AUTH_API_KEY_DEFAULT_TTL_DAYS", "30"),
+            ]))
+            .is_ok()
+        );
+    }
 }

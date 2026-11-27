@@ -57,7 +57,8 @@
       "[SYSTEM_MODEL]",
       "Topology",
       "Failure",
-      "Real-Boundary Test"
+      "Concurrency",
+      "Real-Boundary"
     ]
   },
   "antiToyEditGate": {
@@ -80,7 +81,7 @@
           ".tsx",
           ".js"
         ],
-        "regex": "(env::var\\([^)]*DATABASE_URL[^)]*\\)\\.is_err\\(\\)\\s*\\{\\s*return\\b|let\\s+Ok\\([^)]*\\)\\s*=\\s*(?:std::)?env::var\\([^)]*DATABASE_URL[^)]*\\)\\s+else\\s*\\{\\s*return\\s*(?:;|\\}|Ok\\(\\(\\)\\))|if\\s*\\(\\s*!process\\.env\\.DATABASE_URL\\s*\\)\\s*\\{?\\s*return\\b)",
+        "regex": "(env::var\\([^)]*DATABASE_URL[^)]*\\)\\.is_err\\(\\)\\s*\\{\\s*return\\s*(?:;|\\}|Ok\\(\\s*\\(\\s*\\)\\s*\\))|let\\s+Ok\\([^)]*\\)\\s*=\\s*(?:std::)?env::var\\([^)]*DATABASE_URL[^)]*\\)\\s+else\\s*\\{\\s*return\\s*(?:;|\\}|Ok\\(\\s*\\(\\s*\\)\\s*\\))|if\\s*\\(\\s*!process\\.env\\.DATABASE_URL\\s*\\)\\s*\\{?\\s*return(?:\\s+(?:undefined|null))?\\s*(?:;|\\r?\\n|\\}|$))",
         "message": "Silent early-return skips on missing DATABASE_URL are forbidden. Use real PG16 integration execution (app_user NOBYPASSRLS) or pg_test_helpers::live_db_urls()."
       },
       {
@@ -92,7 +93,7 @@
           ".jsx"
         ],
         "onlyTestFiles": true,
-        "regex": "readFileSync\\([^)]*\\.(vue|tsx|jsx|rs|go|py|sql)['\"\\)]",
+        "regex": "readFileSync\\([^)]*\\.(vue|tsx|jsx|css|rs|go|py|sql)['\"\\)]",
         "message": "Static fs.readFileSync source-regex theater in test files is forbidden (LES-002). Mount real Vue components/composables or run live E2E verification."
       },
       {
@@ -100,7 +101,7 @@
         "appliesToExtensions": [
           ".rs"
         ],
-        "regex": "(#\\[cfg_attr\\([^)]*automock|#\\[\\s*(mockall::)?automock\\s*\\]|use\\s+mockall\\b)",
+        "regex": "(#\\[cfg_attr\\([^\\]]*automock|#\\[\\s*(mockall::)?automock\\s*\\]|\\buse\\s+mockall\\b)",
         "message": "Internal trait mocking via mockall/automock is forbidden (LES-008). Test against concrete domain structs and real PG16 / local loopback boundaries."
       },
       {

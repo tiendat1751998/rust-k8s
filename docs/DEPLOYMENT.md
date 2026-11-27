@@ -103,7 +103,7 @@ cargo build --locked --release --bin control-plane
 
 ### 5.2 Configure Control-Plane Environment & `systemd`
 
-Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` or `CRYPTO_BACKEND=kms`, `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, `METRICS_SCRAPE_TOKEN` or `METRICS_PUBLIC_ALLOW=false`).
+Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]).
 
 Install `/etc/systemd/system/k8s-control-plane.service` matching [`deploy/systemd/k8s-control-plane.service`](../deploy/systemd/k8s-control-plane.service) (`MemoryMax=512M`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`):
 
@@ -136,16 +136,17 @@ ALWAYS deploy bare-metal / VM agents using [`./deploy-agent.sh`](../deploy-agent
 
 ### 7.1 Authenticate, Mint Token & Provision `/etc/k8s-agent/secrets.env` (`chmod 0600`)
 
-Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and mint either:
-- **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens` (required by `deploy-agent.sh` pre-flight check in `deploy-agent.sh:186-191`), **or**
-- **mTLS enrollment token (`k8se_...`, 15m single-use)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic 50% TTL renewal (`POST /api/v1/agents/renew`):
+Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and configure `secrets.env` with any of the three auth modes accepted by `deploy-agent.sh`:
+- **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens`,
+- **mTLS enrollment token (`k8se_...`, 15m single-use)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic 50% TTL renewal (`POST /api/v1/agents/renew`), **or**
+- **Persisted regular non-symlink `client.crt` + `client.key`** (`root:root` `0:0`, mode `0600`/`0400`) inside `AGENT_MTLS_CERT_DIR`.
 
 ```bash
 sudo install -d -m 0750 /etc/k8s-agent /var/lib/k8s-agent/certs
 sudo tee /etc/k8s-agent/secrets.env > /dev/null <<'EOF'
 CONTROL_PLANE_URL=wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel
 AGENT_AUTH_TOKEN=k8sa_<WORKSPACE_UUID>_<TOKEN_SECRET>
-# For mTLS-enrolled hosts (containers / manual systemd):
+# Or bootstrap mTLS via single-use enroll token (omit both tokens once client.crt + client.key exist):
 # AGENT_ENROLL_TOKEN=k8se_<WORKSPACE_UUID>_<64_HEX_TOKEN>
 AGENT_MTLS_CERT_DIR=/var/lib/k8s-agent/certs
 # AGENT_CA_CERT_PATH=/etc/k8s-agent/pki/ca.crt
@@ -166,7 +167,7 @@ EOF
 sudo chmod 0600 /etc/k8s-agent/secrets.env
 ```
 
-Install [`deploy/systemd/k8s-agent.service`](../deploy/systemd/k8s-agent.service) (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `MemoryHigh=64M`, `MemoryMax=512M`; add `sudo systemctl edit k8s-agent` drop-in for `ReadWritePaths` if enabling `local_nfs`, `volume_dir`, or mTLS cert persistence under `/var/lib/k8s-agent/certs`).
+Install [`deploy/systemd/k8s-agent.service`](../deploy/systemd/k8s-agent.service) (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `MemoryHigh=64M`, `MemoryMax=512M`, `StateDirectory=k8s-agent`, `StateDirectoryMode=0700` for `/var/lib/k8s-agent`; add `sudo systemctl edit k8s-agent` drop-in for `ReadWritePaths` if enabling `local_nfs` or `volume_dir` restores).
 
 ---
 

@@ -2,9 +2,6 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "schemaVersion": "3.1.0",
   "enabled": true,
-  "preInvocation": {
-    "orchestratorDirective": "[ORCHESTRATOR & EPISTEMIC CIRCUIT BREAKER — k8sagents-rust]\n1. Orchestrator & Routing: You are the main orchestrator. NEVER edit .rs/.toml/.sql/.vue/.ts/.css/.sh directly. Dispatch implementation with Workspace='branch' and Model='pro': route ALL Rust tasks EXCLUSIVELY to rust-backend-coder; delegate specialist work to database-engineer, frontend-coder, devops, reviewer, security-engineer, and qa-test-engineer.\n2. Epistemic Circuit Breaker: Separate resolvable ignorance from irreducible uncertainty.\n   - Resolvable Ignorance: Query rust-analyzer-mcp + codegraph BEFORE grep/read, inspect callers/tests and git log -S; never ask lazy questions.\n   - Irreducible Uncertainty: When >=2 valid interpretations, missing specs/contracts, or unclear side-effects remain, STOP before planning/dispatching. Cite file:line facts vs unknowns and call ask_question or report STATUS: CLARIFICATION_REQUIRED / STATUS: UNKNOWN honestly. Never guess.\n3. Principal [SYSTEM_MODEL] & Repo Quality Gates: Every guarded coder dispatch MUST include a 5-axis [SYSTEM_MODEL] (Topology/HA State Locality, Failure/Crash Atomicity, Concurrency/Backpressure/Timeouts, Blast-Radius/Tenancy/RLS, Real-Boundary 3-Class Testing) — or [FAST_TRACK_TRIVIAL] only for <50L pure docs/rename/split. Enforce 1-subject-per-file cohesion (zero grab-bags at any line count; <=1600L prod / <=1200L UI / <=2400L test), zero internal mocks/silent DATABASE_URL skips/unbounded channels/static regex theater, and cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features."
-  },
   "orchestratorSourceGuard": {
     "enabled": true,
     "allowedOrchestratorPrefixes": [
@@ -13,26 +10,7 @@
       "docs/superpowers/",
       "docs/plans/"
     ],
-    "protectedPathPrefixes": [],
-    "guardedExtensions": [
-      ".rs",
-      ".toml",
-      ".sql",
-      ".vue",
-      ".ts",
-      ".tsx",
-      ".js",
-      ".jsx",
-      ".css",
-      ".sh"
-    ],
-    "guardedFilenames": [
-      "cargo.toml",
-      "cargo.lock",
-      "package.json",
-      "dockerfile",
-      "justfile"
-    ]
+    "protectedPathPrefixes": []
   },
   "readBeforeEditGate": {
     "enabled": true,

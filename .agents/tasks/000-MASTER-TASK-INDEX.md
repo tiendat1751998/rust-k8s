@@ -50,7 +50,7 @@ flowchart TD
   T015 --> T016
 ```
 
-## 3. Complete Target File Tree (`< 500` LOC/file; `.vue <= 450` LOC)
+## 3. Complete Target File Tree (Cohesive `~300–750` LOC; `<= 1,000` prod, `<= 800` `.vue`/`.css`, `<= 1,500` tests)
 
 ```text
 k8sagents-rust/
@@ -119,7 +119,7 @@ k8sagents-rust/
 
 1. **Lifecycle**: `PENDING` -> `IN_PROGRESS` (on branch `feat/T0XX-...`) -> `COMPLETED` (move task file to [`.agents/tasks/done/`](./done/.gitkeep) and delete merged branch + `git worktree prune`).
 2. **Routing**: Rust tasks route exclusively to `rust-backend-coder`; PostgreSQL DDL to `database-engineer`/`rust-backend-coder`; UI to `frontend-coder`; packaging to `devops`; E2E to `qa-test-engineer`.
-3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` with zero panics, zero mock theater, and `< 500` LOC/file (`<= 450` `.vue`). Production `--release` binaries MUST compile without `test-support`.
+3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` with zero panics, zero mock theater, and cohesion-based Anti-God-File ceilings (`<= 1,000` prod `.rs`/`.ts` excl. inline tests, `<= 800` `.vue`/`.css`, `<= 1,500` tests; no `foo_part2` splits). Production `--release` binaries MUST compile without `test-support`.
 
 ### Task Catalog (`001`–`016` — All `16/16` Completed & Archived in `done/`)
 
@@ -150,7 +150,7 @@ k8sagents-rust/
 | **Wave 6B** (`PENDING`) | [T018](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md) | 1 (`rust-backend-coder`) | `exec_transport` (Host + `#[cfg(unix)]` `bollard` Docker) + `#[cfg(unix)]` `rustix::fs::statvfs` disk guard (`temp_dir` / `dest_uri`) + throttling + `pg_driver`/`volume_tar` atomic swap (`T018`). |
 | **Wave 6C** (`PENDING`) | [T019](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md) | 1 (`rust-backend-coder`, depends on `T018`) | `mysql`/`mongodb`/`valkey` CRC-64/Jones & AOF stop-swap auto-rollback drivers layered on `T018` (`#[cfg(unix)]` `bollard` upload/exec + `MONGODB_URI` stdin JS for `mongosh`, zero `backup/mod.rs` parallel conflict). |
 | **Wave 6D** (`PENDING`) | [T020](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md) | 1 (`rust-backend-coder`) | `202 Accepted` async jobs, `BackupProgress` + `scheduler.rs` unified `timeout_secs` lease, Cross-Node/Clone/`pre_restore`/`/rollback`, `s3_sigv4` `clamp(1, 3600)`, `auto_verify`, GFS retention, `/storage/summary`, failure incident alerts (`rule_id: None`) + `NotifierClient::dispatch_pending` + auto-resolve. |
-| **Wave 6E** (`PENDING`) | [T021](./021-phase2-1-vue3-enterprise-backups-console.md) | 1 (`frontend-coder`) | `/backups` 5-driver policy drawer + Phase-1 copy update, `2000ms` live progress + `BackupJobLogDrawer`, 3-layer `RestoreBackupModal` (`mode: 'restore' | 'rollback'`) + `rollbackBackupRun()`, `StorageTab` summary (`<= 450` LOC/SFC). |
+| **Wave 6E** (`PENDING`) | [T021](./021-phase2-1-vue3-enterprise-backups-console.md) | 1 (`frontend-coder`) | `/backups` 5-driver policy drawer + Phase-1 copy update, `2000ms` live progress + `BackupJobLogDrawer`, 3-layer `RestoreBackupModal` (`mode: 'restore' | 'rollback'`) + `rollbackBackupRun()`, `StorageTab` summary (cohesive SFCs `<= 800` LOC). |
 | **Wave 6F** (`PENDING`) | [T022](./022-phase2-1-live-pg16-and-5gate-e2e.md) | 1 (`rust-backend-coder` + `qa-test-engineer`) | Live `10.10.10.133:5432/k8sagents` migration `0006`, 5-driver/CRC-64/Valkey-rollback integration suites, and 5-Gate `chrome-devtools-mcp` E2E (`1440x900`, `768x1024`, `375x812` Dark/Light). |
 
 ### Phase 2.1 Dependency DAG

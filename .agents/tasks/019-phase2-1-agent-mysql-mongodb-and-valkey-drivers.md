@@ -20,7 +20,7 @@ Implement the three new Phase 2.1 streaming backup and safe-restore drivers insi
   - From `T017`: `BackupDriver::{Mysql, Mongodb, Valkey}`, `BackupDriverOptions`, `BackupJobPhase`, `BackupProgressFrame`
   - From `T018` (disjoint files; wire into `backup/mod.rs` after `T018` lands): `exec_transport::{ExecSpec, spawn_streaming_exec}`, `storage_guard::{check_disk_headroom, BwLimitedReader, BackupProgressEmitter}`
   - Existing helpers: `crates/k8s-agent/src/backup/crypto_stream.rs`, `secrets::resolve_agent_secret`, `host_ops::ValidatedUnitName` (`crates/common/src/tunnel/command.rs:24`)
-- **Target Files (`< 500` LOC each)**:
+- **Target Files (Cohesive modules; `<= 1,000` prod / `<= 1,500` test LOC)**:
   - `crates/k8s-agent/src/backup/mysql_driver.rs` *(new)* — `mariadb-dump`/`mysqldump` & `mariadb`/`mysql` driver (`Host` + `docker:<container>/<db>`).
   - `crates/k8s-agent/src/backup/mongo_driver.rs` *(new)* — `mongodump`/`mongorestore --archive` driver (`Host` + `docker:<container>/<db>`) with `0600` ephemeral `--config` guard.
   - `crates/k8s-agent/src/backup/valkey_driver.rs` *(new)* — `valkey-cli`/`redis-cli --rdb -` driver, pure-Rust `REDIS` magic + `0xFF` + **CRC-64/Jones** (`0xad93d23594c935a9`) verifier, and AOF-aware stop-then-swap with auto-rollback.

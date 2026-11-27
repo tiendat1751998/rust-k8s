@@ -1,6 +1,6 @@
 # Coding Standards (Rust 2024, SQLx, PostgreSQL 16 & Vue 3)
 
-> Practical, beginner-friendly Rust 2024 standards for `k8sagents-rust` covering **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 backend domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`), **14 PostgreSQL 16 tables** (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **9 frontend routes** (`/login` + **8 sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`), and strict `< 500 lines/file`.
+> Practical, beginner-friendly Rust 2024 standards for `k8sagents-rust` covering **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 backend domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`), **14 PostgreSQL 16 tables** (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **9 frontend routes** (`/login` + **8 sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`), and cohesion-based Anti-God-File modularity (`<= 1,000` prod `.rs`/`.ts`, `<= 800` `.vue`/`.css`, `<= 1,500` tests).
 
 ## 1. The `ponytail` Simplicity Ladder
 
@@ -81,9 +81,9 @@ tx.commit().await?;
 - **Backup & shell isolation**: Reference target DB credentials exclusively via Agent-Local Secret Refs (`env:...`); keep `AGENT_ENABLE_HOST_SHELL=false` by default and gate Host PTY + Backup Restore behind TOTP step-up verification.
 - **Zero mock/fake theater**: Never fabricate `100%` metrics, synthetic nodes, or fake healthy statuses. Offline or unmeasured hosts/clusters explicitly display `--` and preserve real `checked_at` timestamps.
 
-## 7. Vue 3 SFC (`frontend-vue`) & File Size Rules
+## 7. Vue 3 SFC (`frontend-vue`) & Cohesion-Based File Size Rules
 
-- **Hard Size Ceiling**: Every `.rs`, `.ts`, and `.css` file MUST stay **`< 500` lines**. Every `.vue` Single-File Component (`<template>`, `<script setup>`, `<style scoped>`) MUST stay **`<= 450` lines**.
+- **Cohesion-Based Modularity & Anti-God-File Ceiling (`LES-009`)**: Split modules strictly by responsibility boundary (transport vs domain vs persistence; never artificial `foo_part2` splits), keeping deep modules cohesive (`~300–750` lines natural target). Hard Anti-God-File ceilings: **`<= 1,000`** lines for production `.rs`/`.ts` (excl. inline `#[cfg(test)]`), **`<= 800`** lines for `.vue` SFCs (`<template>`, `<script setup>`, `<style scoped>` co-located) and `.css`, and **`<= 1,500`** lines for test suites (`tests/**`, `*.spec.ts`, total `.rs` with inline tests).
 - **9 Canonical Routes**: `/login` + 8 sidebar screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 - **Calm Operational UI**: Use `tokens.css` variables exclusively (`:root` + `[data-theme="light"]`), `6px` status dots + neutral text for healthy states, `<Teleport to="body">` for modals/drawers, and synced `768px / 767.98px` responsive breakpoints.
 

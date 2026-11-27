@@ -19,10 +19,10 @@ Upgrade `crates/control-plane` (`backups` module + `TunnelHub` progress routing)
 
 - **Consumes (Verified Existing Code & `T017`)**:
   - `crates/control-plane/src/backups/{mod.rs,dto.rs,policies.rs,dispatch.rs,restore.rs,scheduler.rs,verify.rs,runs.rs,validation.rs,s3_auditor.rs}`
-  - `crates/control-plane/src/inventory/tunnel_session.rs:328-381` (`match frame.kind` `FrameKind::*` arm) and `tunnel_hub.rs` (`497` LOC — delegate progress handling out to `backups/progress.rs` without bloating `tunnel_hub.rs >= 500` LOC)
+  - `crates/control-plane/src/inventory/tunnel_session.rs:328-381` (`match frame.kind` `FrameKind::*` arm) and `tunnel_hub.rs` (delegate backup progress persistence to `backups/progress.rs` so tunnel transport stays decoupled from backup domain logic)
   - `crates/control-plane/src/alerts/{incidents.rs,notifiers.rs,evaluator.rs}` (`idx_incidents_open_fp`, `NotifierClient`, `build_incident_notifications`, `SystemEvent::IncidentFired`)
   - From `T017`: migration `0006` columns, `BackupDriver` (5 variants), `BackupJobPhase`, `BackupProgressFrame`, `FrameKind::BackupProgress`, `BackupDriverOptions`, `RetentionPolicySpec`
-- **Target Files (`< 500` LOC each)**:
+- **Target Files (Cohesive modules; `<= 1,000` prod / `<= 1,500` test LOC)**:
   - `crates/control-plane/src/backups/{mod.rs,dto.rs,validation.rs,policies.rs,runs.rs}` — Support 5 drivers, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`, `docker:<container>/<target>` (`validation.rs` enforces leading `/` under `#[cfg(unix)]` and `Path::is_absolute()` under `#[cfg(windows)]` so Windows `temp_dir` integration tests pass), async `202 Accepted` routes + `/rollback` + `/storage/summary`.
   - `crates/control-plane/src/backups/dispatch.rs` — Non-blocking `202 Accepted` dispatch (`ApiEnvelope<BackupRunDto>`, `status = "queued"`, `phase = "queued"`) spawning background runner (`timeout_secs`), dedicated `dispatch_ad_hoc_backup` helper for `pre_restore`, `auto_verify` hook (`verified_at = now()`), and failure-alert hook.
   - `crates/control-plane/src/backups/progress.rs` *(new)* — Inbound `FrameKind::BackupProgress` handler renewing `backup_policies.locked_until` (`now() + make_interval(secs => policy.timeout_secs)`) and updating `backup_runs.{phase, progress_bytes, throughput_bps, run_metadata}` inside short RLS TXs.

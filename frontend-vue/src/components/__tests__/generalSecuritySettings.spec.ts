@@ -477,4 +477,115 @@ describe('ADR-010 Tier-3 Workspace Settings (GeneralSecurityTab)', () => {
 
     wrapper.unmount();
   });
+
+  it('triggers StepUpTotpModal when toggling require_mfa or require_four_eyes off (with X-Approval-Request-Id), marks invalid X25519 key aria-invalid, and cancels fallback 403 step-up on unmount', async () => {
+    useAuthStore().setSession('jwt-adm', adminUser);
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/settings?tab=general');
+    await router.isReady();
+
+    let currentSettings = makeFullSettings({
+      require_mfa: true,
+      require_four_eyes: true,
+    });
+    const stepUpBodies: Record<string, unknown>[] = [];
+    const putHeaders: { stepUp: string | null; approvalId: string | null }[] = [];
+    const putBodies: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/auth/step-up') && method === 'POST') {
+        stepUpBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonRes({
+          data: { step_up_token: `sup-bool-${stepUpBodies.length}` },
+          meta: { request_id: 'r-su' },
+        });
+      }
+      if (url.includes('/api/v1/settings')) {
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (body.name === 'Force Fallback 403') {
+            return jsonRes(
+              {
+                error: {
+                  code: 'STEP_UP_REQUIRED',
+                  message: 'Step-Up verification required by policy',
+                  request_id: 'r-403-su',
+                  details: { action: 'settings.security_downgrade', resource_id: TEST_WORKSPACE_ID },
+                },
+              },
+              403,
+            );
+          }
+          putHeaders.push({
+            stepUp: headers.get('X-Step-Up-Token'),
+            approvalId: headers.get('X-Approval-Request-Id'),
+          });
+          putBodies.push(body);
+          currentSettings = { ...currentSettings, ...body };
+        }
+        return jsonRes({ data: currentSettings, meta: { request_id: 'r-set' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [router] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Invalid X25519 key input sets aria-invalid="true" and links aria-describedby
+    const pubKeyInput = wrapper.find<HTMLInputElement>('input[autocomplete="off"]');
+    expect(pubKeyInput.attributes('aria-invalid')).toBe('false');
+    await pubKeyInput.setValue('not-a-valid-32-byte-key');
+    await nextTick();
+    expect(pubKeyInput.attributes('aria-invalid')).toBe('true');
+    const pubKeyErrId = pubKeyInput.attributes('aria-describedby');
+    expect(pubKeyErrId).toBeTruthy();
+    expect(wrapper.find(`#${pubKeyErrId}`).text()).toContain('32');
+    await pubKeyInput.setValue('');
+
+    // 1. Toggle require_mfa: true -> false (with optional X-Approval-Request-Id while require_four_eyes is still true)
+    await wrapper.find('[data-testid="require-mfa-checkbox"]').setValue(false);
+    await wrapper.find('[data-testid="approval-request-id-input"]').setValue(APPROVAL_UUID);
+    await wrapper.find('form.setting-form').trigger('submit');
+    await submitStepUpOtp('135790');
+
+    expect(stepUpBodies[0]).toEqual({
+      totp_code: '135790',
+      action: 'settings.security_downgrade',
+      target_id: TEST_WORKSPACE_ID,
+    });
+    expect(putHeaders[0]).toEqual({ stepUp: 'sup-bool-1', approvalId: APPROVAL_UUID });
+    expect(putBodies[0]).toMatchObject({ require_mfa: false });
+
+    // 2. Toggle require_four_eyes: true -> false (with X-Approval-Request-Id)
+    await wrapper.find('[data-testid="require-four-eyes-checkbox"]').setValue(false);
+    await wrapper.find('[data-testid="approval-request-id-input"]').setValue(APPROVAL_UUID);
+    await wrapper.find('form.setting-form').trigger('submit');
+    await submitStepUpOtp('246801');
+
+    expect(stepUpBodies[1]).toEqual({
+      totp_code: '246801',
+      action: 'settings.security_downgrade',
+      target_id: TEST_WORKSPACE_ID,
+    });
+    expect(putHeaders[1]).toEqual({ stepUp: 'sup-bool-2', approvalId: APPROVAL_UUID });
+    expect(putBodies[1]).toMatchObject({ require_four_eyes: false });
+
+    // 3. Unmounting mid-403 STEP_UP_REQUIRED fallback retry cleanly cancels StepUpTotpModal
+    await wrapper.find('input[maxlength="120"]').setValue('Force Fallback 403');
+    await wrapper.find('form.setting-form').trigger('submit');
+    await flushPromises();
+    await nextTick();
+    expect(document.body.querySelector('#step-up-totp-code')).not.toBeNull();
+
+    wrapper.unmount();
+    await flushPromises();
+    await nextTick();
+    expect(document.body.querySelector('#step-up-totp-code')).toBeNull();
+  });
 });

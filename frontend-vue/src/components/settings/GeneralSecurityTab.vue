@@ -35,6 +35,7 @@ const app = useAppStore();
 const uid = useId();
 const wsNameId = `set-wsname-${uid}`;
 const pubKeyId = `set-pubkey-${uid}`;
+const pubKeyErrId = `set-pubkey-err-${uid}`;
 const sloTargetId = `set-slotgt-${uid}`;
 const sloWindowId = `set-slowin-${uid}`;
 const sloTargetErrId = `set-slotgt-err-${uid}`;
@@ -53,12 +54,22 @@ const tier3Ids = Object.fromEntries(
   ]),
 ) as Record<Tier3NumericKey, { inputId: string; errId: string }>;
 
-const securityPolicySpecs: readonly Tier3FieldSpec[] = TIER3_SETTINGS_SPECS.filter(
-  (s) => s.category === 'security',
-);
-const operationsPolicySpecs: readonly Tier3FieldSpec[] = TIER3_SETTINGS_SPECS.filter(
-  (s) => s.category === 'operations',
-);
+const tier3Fieldsets: readonly {
+  id: string;
+  legend: string;
+  specs: readonly Tier3FieldSpec[];
+}[] = [
+  {
+    id: 'security',
+    legend: 'Security & Session TTLs',
+    specs: TIER3_SETTINGS_SPECS.filter((s) => s.category === 'security'),
+  },
+  {
+    id: 'operations',
+    legend: 'Operations & Terminal Policies',
+    specs: TIER3_SETTINGS_SPECS.filter((s) => s.category === 'operations'),
+  },
+];
 
 const wsName = ref('');
 const x25519PublicKey = ref('');
@@ -257,10 +268,10 @@ async function saveGeneralSettings(): Promise<void> {
     }
 
     let stepUpToken: string | undefined;
-    if (isSecurityDowngrade.value) {
-      const wsId = props.settings.workspace_id ?? auth.workspaceId;
-      awaitingStepUp = true;
-      try {
+    awaitingStepUp = true;
+    try {
+      if (isSecurityDowngrade.value) {
+        const wsId = props.settings.workspace_id ?? auth.workspaceId;
         const token = await app.requestStepUp({
           actionSummary: 'Downgrade Workspace Security Policy',
           resourceId: wsId,
@@ -269,26 +280,26 @@ async function saveGeneralSettings(): Promise<void> {
         });
         if (!token) return;
         stepUpToken = token;
-      } finally {
-        awaitingStepUp = false;
       }
-    }
 
-    saveController?.abort();
-    saveController = new AbortController();
-    const approvalId =
-      props.settings.require_four_eyes && approvalRequestId.value.trim()
-        ? approvalRequestId.value.trim()
-        : undefined;
-    const res = await updateWorkspaceSettings(
-      payload,
-      stepUpToken,
-      approvalId,
-      saveController.signal,
-    );
-    approvalRequestId.value = '';
-    emit('updated', res.data);
-    wsNotice.value = 'Workspace defaults updated.';
+      saveController?.abort();
+      saveController = new AbortController();
+      const approvalId =
+        props.settings.require_four_eyes && approvalRequestId.value.trim()
+          ? approvalRequestId.value.trim()
+          : undefined;
+      const res = await updateWorkspaceSettings(
+        payload,
+        stepUpToken,
+        approvalId,
+        saveController.signal,
+      );
+      approvalRequestId.value = '';
+      emit('updated', res.data);
+      wsNotice.value = 'Workspace defaults updated.';
+    } finally {
+      awaitingStepUp = false;
+    }
   } catch (err) {
     if (isAbortError(err)) return;
     wsError.value = err instanceof Error ? err.message : 'Failed to save workspace settings.';
@@ -368,9 +379,18 @@ onUnmounted(() => {
 
         <div class="setting-row">
           <label :for="pubKeyId" class="field-label">Workspace X25519 Backup Public Key (32-byte hex or base64)</label>
-          <input :id="pubKeyId" v-model="x25519PublicKey" :name="pubKeyId" type="text" class="input font-mono" autocomplete="off" />
+          <input
+            :id="pubKeyId"
+            v-model="x25519PublicKey"
+            :name="pubKeyId"
+            type="text"
+            class="input font-mono"
+            autocomplete="off"
+            :aria-invalid="Boolean(keyError)"
+            :aria-describedby="keyError ? pubKeyErrId : undefined"
+          />
           <span class="helper-copy">Only the public key is stored here; the X25519 private key stays strictly offline.</span>
-          <span v-if="keyError" class="field-err" role="alert">{{ keyError }}</span>
+          <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
         </div>
 
         <div class="slo-grid">
@@ -438,42 +458,10 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <fieldset class="setting-fieldset">
-          <legend class="fieldset-legend">Security &amp; Session TTLs</legend>
+        <fieldset v-for="group in tier3Fieldsets" :key="group.id" class="setting-fieldset">
+          <legend class="fieldset-legend">{{ group.legend }}</legend>
           <div class="policy-grid">
-            <div v-for="spec in securityPolicySpecs" :key="spec.key" class="setting-row">
-              <label :for="tier3Ids[spec.key].inputId" class="field-label">{{ spec.label }}</label>
-              <input
-                :id="tier3Ids[spec.key].inputId"
-                v-model="tier3Values[spec.key]"
-                :name="tier3Ids[spec.key].inputId"
-                type="number"
-                step="1"
-                :min="spec.min"
-                :max="spec.max"
-                required
-                class="input font-mono"
-                :data-testid="`setting-${spec.key}`"
-                :aria-invalid="Boolean(tier3Errors[spec.key])"
-                :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
-              />
-              <span class="helper-copy">{{ spec.hint }}</span>
-              <span
-                v-if="tier3Errors[spec.key]"
-                :id="tier3Ids[spec.key].errId"
-                class="field-err"
-                role="alert"
-              >
-                {{ tier3Errors[spec.key] }}
-              </span>
-            </div>
-          </div>
-        </fieldset>
-
-        <fieldset class="setting-fieldset">
-          <legend class="fieldset-legend">Operations &amp; Terminal Policies</legend>
-          <div class="policy-grid">
-            <div v-for="spec in operationsPolicySpecs" :key="spec.key" class="setting-row">
+            <div v-for="spec in group.specs" :key="spec.key" class="setting-row">
               <label :for="tier3Ids[spec.key].inputId" class="field-label">{{ spec.label }}</label>
               <input
                 :id="tier3Ids[spec.key].inputId"

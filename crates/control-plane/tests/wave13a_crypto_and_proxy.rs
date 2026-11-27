@@ -208,15 +208,18 @@ async fn unknown_email_sharding_prevents_bucket_eviction_dos_and_pg_rate_limit_r
             Ok(())
         },
         || async move {
-            let _ = sqlx::query(
-                "DELETE FROM auth_rate_limits WHERE bucket_key = ANY($1) OR bucket_key LIKE 'email_bucket:%'",
-            )
-            .bind(vec![
-                format!("user_email:{real_uid}"),
-                format!("user_email:{uid}"),
-            ])
-            .execute(&cleanup_pool)
-            .await;
+            let mut owned_keys: Vec<String> = (0..64_usize)
+                .map(|i| unknown_email_bucket_key(&format!("spray-{i}@attacker.test")))
+                .collect();
+            owned_keys.push(format!("user_email:{real_uid}"));
+            owned_keys.push(format!("user_email:{uid}"));
+            owned_keys.sort();
+            owned_keys.dedup();
+            sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = ANY($1)")
+                .bind(&owned_keys)
+                .execute(&cleanup_pool)
+                .await
+                .unwrap();
         },
     )
     .await;

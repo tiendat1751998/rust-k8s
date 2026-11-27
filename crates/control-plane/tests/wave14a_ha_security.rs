@@ -33,15 +33,16 @@ use control_plane::ws_registry::{WsFencingTarget, check_ws_session_active};
 use control_plane::{
     AlertSeverity, EphemeralTokenPayload, IncidentEventPayload, SystemEvent, build_router,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::tunnel_client::{
     CommandHandler, SessionEndReason, TunnelClientConfig, connect_once,
 };
 use pg_test_helpers::{
-    create_test_node, create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup,
-    setup_user_and_member, setup_ws_and_user, teardown_lifo,
+    create_test_node, create_test_session_jwt, live_db_urls, live_pg_pools,
+    live_pg_pools_with_partitions, run_with_lifo_cleanup, setup_user_and_member, setup_ws_and_user,
+    teardown_lifo,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -262,6 +263,8 @@ async fn wave14a_cross_replica_run_restore_preserves_secrets_and_300s_timeout() 
     let ws = WorkspaceId::new_v4();
     let admin_id = UserId::new_v4();
     let email = format!("restore-ha-{suffix}@example.test");
+    let owned_replicas = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
+    let owned_replicas_cleanup = Arc::clone(&owned_replicas);
 
     run_with_lifo_cleanup(
         || async {
@@ -272,12 +275,10 @@ async fn wave14a_cross_replica_run_restore_preserves_secrets_and_300s_timeout() 
                 Some((admin_id, &email)),
             )
             .await?;
-            sqlx::query("DELETE FROM control_plane_replicas")
-                .execute(&migrator_pool)
-                .await
-                .unwrap();
             let mut rep_a = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep_a.state.replica_id);
             let mut rep_b = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep_b.state.replica_id);
             let jwt =
                 create_test_session_jwt(&migrator_pool, &rep_b.state, admin_id, ws, false).await?;
 
@@ -347,7 +348,20 @@ async fn wave14a_cross_replica_run_restore_preserves_secrets_and_300s_timeout() 
             rep_b.shutdown_quietly().await;
             Ok(())
         },
-        || async { teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin_id]).await },
+        || async {
+            let rep_ids = owned_replicas_cleanup.lock().unwrap().clone();
+            let rep_del_res = if rep_ids.is_empty() {
+                Ok(())
+            } else {
+                sqlx::query("DELETE FROM control_plane_replicas WHERE replica_id = ANY($1)")
+                    .bind(&rep_ids)
+                    .execute(&migrator_pool)
+                    .await
+                    .map(|_| ())
+            };
+            teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin_id]).await;
+            rep_del_res.unwrap();
+        },
     )
     .await;
 }
@@ -532,6 +546,8 @@ async fn wave14a_mesh_ws_terminate_authz_fail_closed_cross_pod_revocation_and_la
     let viewer_id = UserId::new_v4();
     let outsider_id = UserId::new_v4();
     let lag_mem_id = UserId::new_v4();
+    let owned_replicas = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
+    let owned_replicas_cleanup = Arc::clone(&owned_replicas);
 
     run_with_lifo_cleanup(
         || async {
@@ -574,12 +590,10 @@ async fn wave14a_mesh_ws_terminate_authz_fail_closed_cross_pod_revocation_and_la
             )
             .await?;
 
-            sqlx::query("DELETE FROM control_plane_replicas")
-                .execute(&migrator_pool)
-                .await
-                .unwrap();
             let mut rep_a = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep_a.state.replica_id);
             let mut rep_b = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep_b.state.replica_id);
             tokio::time::sleep(Duration::from_millis(150)).await;
 
             let router_a = build_router(rep_a.state.clone());
@@ -670,6 +684,7 @@ async fn wave14a_mesh_ws_terminate_authz_fail_closed_cross_pod_revocation_and_la
             let dead_addr = dead_listener.local_addr().unwrap();
             drop(dead_listener);
             let dead_rep_id = Uuid::new_v4();
+            owned_replicas.lock().unwrap().push(dead_rep_id);
             sqlx::query(
                 "INSERT INTO control_plane_replicas (replica_id, internal_url, draining, heartbeat_at) \
                  VALUES ($1, $2, false, now())",
@@ -1038,15 +1053,23 @@ async fn wave14a_mesh_ws_terminate_authz_fail_closed_cross_pod_revocation_and_la
             Ok(())
         },
         || async {
-            let _ = sqlx::query("DELETE FROM control_plane_replicas")
-                .execute(&migrator_pool)
-                .await;
+            let rep_ids = owned_replicas_cleanup.lock().unwrap().clone();
+            let rep_del_res = if rep_ids.is_empty() {
+                Ok(())
+            } else {
+                sqlx::query("DELETE FROM control_plane_replicas WHERE replica_id = ANY($1)")
+                    .bind(&rep_ids)
+                    .execute(&migrator_pool)
+                    .await
+                    .map(|_| ())
+            };
             teardown_lifo(
                 migrator_pool.clone(),
                 vec![ws, ws_other],
                 vec![admin_id, op_id, viewer_id, outsider_id, lag_mem_id],
             )
-            .await
+            .await;
+            rep_del_res.unwrap();
         },
     )
     .await;
@@ -1060,6 +1083,8 @@ async fn wave14a_db_fencing_15s_ws_and_30s_tunnel_loops_plus_direct_fencing_chec
     let ws = WorkspaceId::new_v4();
     let admin_id = UserId::new_v4();
     let member_id = UserId::new_v4();
+    let owned_replicas = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
+    let owned_replicas_cleanup = Arc::clone(&owned_replicas);
 
     run_with_lifo_cleanup(
         || async {
@@ -1145,6 +1170,7 @@ async fn wave14a_db_fencing_15s_ws_and_30s_tunnel_loops_plus_direct_fencing_chec
 
             // 2) Concurrent live 15s Logs WS loop + 30s Tunnel loop DB fencing (no broadcast events)
             let mut rep = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep.state.replica_id);
             let (node_ws, tok_ws) =
                 create_test_node(&app_pool, ws, "ha-live-ws", RuntimeKind::Docker, false).await?;
             let (node_tun, tok_tun) =
@@ -1277,11 +1303,330 @@ async fn wave14a_db_fencing_15s_ws_and_30s_tunnel_loops_plus_direct_fencing_chec
             Ok(())
         },
         || async {
-            let _ = sqlx::query("DELETE FROM control_plane_replicas")
-                .execute(&migrator_pool)
-                .await;
-            teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin_id, member_id]).await
+            let rep_ids = owned_replicas_cleanup.lock().unwrap().clone();
+            let rep_del_res = if rep_ids.is_empty() {
+                Ok(())
+            } else {
+                sqlx::query("DELETE FROM control_plane_replicas WHERE replica_id = ANY($1)")
+                    .bind(&rep_ids)
+                    .execute(&migrator_pool)
+                    .await
+                    .map(|_| ())
+            };
+            teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin_id, member_id]).await;
+            rep_del_res.unwrap();
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn wave14a_deactivated_non_superadmin_member_terminates_ws_via_fencing_and_lag_reconcile() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+    let suffix = Uuid::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let direct_uid = UserId::new_v4();
+    let lag_uid = UserId::new_v4();
+    let fence_uid = UserId::new_v4();
+    let stay_uid = UserId::new_v4();
+    let owned_replicas = Arc::new(StdMutex::new(Vec::<Uuid>::new()));
+    let owned_replicas_cleanup = Arc::clone(&owned_replicas);
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("ha-deact-{suffix}"),
+                Some((direct_uid, &format!("ha-ddir-{suffix}@example.test"))),
+            )
+            .await?;
+            for (uid, tag) in [
+                (lag_uid, "lag"),
+                (fence_uid, "fnc"),
+                (stay_uid, "sty"),
+            ] {
+                setup_user_and_member(
+                    &migrator_pool,
+                    ws,
+                    uid,
+                    &format!("ha-d{tag}-{suffix}@example.test"),
+                    "operator",
+                )
+                .await?;
+            }
+
+            // 1) Direct check_ws_session_active must fail immediately when non-superadmin user is deactivated
+            let sid_direct = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO auth_sessions (id, user_id, workspace_id, token_kind, token_hash, expires_at) \
+                 VALUES ($1, $2, $3, 'refresh', $4, now() + interval '1 hour')",
+            )
+            .bind(sid_direct)
+            .bind(direct_uid.as_uuid())
+            .bind(ws.as_uuid())
+            .bind(format!("ha-ddir-ses-{sid_direct}"))
+            .execute(&app_pool)
+            .await
+            .unwrap();
+
+            let target_with_sid = WsFencingTarget {
+                pool: app_pool.clone(),
+                workspace_id: ws,
+                user_id: direct_uid,
+                session_id: Some(sid_direct),
+                host_pty_node_id: None,
+            };
+            let target_no_sid = WsFencingTarget {
+                session_id: None,
+                ..target_with_sid.clone()
+            };
+            assert!(check_ws_session_active(&target_with_sid).await.unwrap());
+            assert!(check_ws_session_active(&target_no_sid).await.unwrap());
+
+            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+                .bind(direct_uid.as_uuid())
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+
+            assert!(
+                !check_ws_session_active(&target_with_sid).await.unwrap(),
+                "deactivated non-superadmin member with active session must fail check_ws_session_active"
+            );
+            assert!(
+                !check_ws_session_active(&target_no_sid).await.unwrap(),
+                "deactivated non-superadmin member without session must fail check_ws_session_active"
+            );
+
+            // 2) Live Logs WS termination via both RecvError::Lagged reconciliation and 15s DB fencing
+            let mut rep = HaReplicaNode::spawn(app_pool.clone(), &app_url).await;
+            owned_replicas.lock().unwrap().push(rep.state.replica_id);
+
+            let (node_ws, tok_ws) =
+                create_test_node(&app_pool, ws, "ha-deact-ws", RuntimeKind::Docker, false).await?;
+            let (agent_cancel, agent_handle) = spawn_capture_agent(
+                rep.ext_addr,
+                &tok_ws,
+                "ha-deact-ws",
+                Arc::new(CaptureRestoreHandler {
+                    captured: StdMutex::new(None),
+                }),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !rep.state.tunnel_hub.is_connected_in_workspace(ws, node_ws) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("agent must connect to replica");
+
+            let router = build_router(rep.state.clone());
+            let open_logs_ws = |uid: UserId| {
+                let router_c = router.clone();
+                let pool_c = app_pool.clone();
+                let state_c = rep.state.clone();
+                let ext_addr = rep.ext_addr;
+                async move {
+                    let jwt = create_test_session_jwt(&pool_c, &state_c, uid, ws, false)
+                        .await
+                        .unwrap();
+                    let (st, body) = authed_router_json(
+                        &router_c,
+                        Method::POST,
+                        "/api/v1/auth/ws-ticket",
+                        &jwt,
+                        ws,
+                        Some(json!({ "scope": "logs", "target_id": node_ws.to_string() })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "ws-ticket body={body}");
+                    let ticket = body["data"]["ticket"].as_str().unwrap();
+                    let mut req = format!(
+                        "ws://{ext_addr}/api/v1/logs/stream?workspace_id={ws}&node_id={node_ws}"
+                    )
+                    .into_client_request()
+                    .unwrap();
+                    req.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        format!("k8sagents-v1, k8sagents-ticket.{ticket}")
+                            .parse()
+                            .unwrap(),
+                    );
+                    let (ws_cli, _) = connect_async(req).await.unwrap();
+                    ws_cli
+                }
+            };
+
+            let mut ws_lag = open_logs_ws(lag_uid).await;
+            let mut ws_fence = open_logs_ws(fence_uid).await;
+            let mut ws_stay = open_logs_ws(stay_uid).await;
+
+            let tok_lag_sessionless = CancellationToken::new();
+            let (_s_lag, _g_lag) = rep.state.active_ws.register_with_session(
+                ws,
+                lag_uid,
+                None,
+                tok_lag_sessionless.clone(),
+            );
+
+            // Deactivate lag_uid ONLY in PG16 (zero SystemEvent published) and overflow broadcast -> RecvError::Lagged
+            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+                .bind(lag_uid.as_uuid())
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+            let dummy_ws = WorkspaceId::new_v4();
+            for _ in 0..1100 {
+                let _ = rep.state.event_tx.send(SystemEvent::IncidentResolved {
+                    workspace_id: dummy_ws,
+                    incident_id: IncidentId::new_v4(),
+                });
+            }
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tok_lag_sessionless.cancelled().await;
+                while let Some(msg_res) = ws_lag.next().await {
+                    if matches!(
+                        msg_res,
+                        Ok(tokio_tungstenite::tungstenite::protocol::Message::Close(_)) | Err(_)
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("RecvError::Lagged must terminate deactivated non-superadmin WS stream");
+
+            if let Ok(Some(msg_res)) =
+                tokio::time::timeout(Duration::from_millis(250), ws_stay.next()).await
+            {
+                assert!(
+                    !matches!(
+                        msg_res,
+                        Ok(tokio_tungstenite::tungstenite::protocol::Message::Close(_)) | Err(_)
+                    ),
+                    "active non-superadmin WS stream must remain open after RecvError::Lagged"
+                );
+            }
+
+            // Deactivate fence_uid ONLY in PG16 (zero SystemEvent published) -> 15s fencing tick closes ws_fence
+            let fence_start = std::time::Instant::now();
+            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+                .bind(fence_uid.as_uuid())
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(22), async {
+                while let Some(msg_res) = ws_fence.next().await {
+                    if matches!(
+                        msg_res,
+                        Ok(tokio_tungstenite::tungstenite::protocol::Message::Close(_)) | Err(_)
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("15s DB fencing must terminate deactivated non-superadmin Logs WS stream");
+            let fence_elapsed = fence_start.elapsed();
+            assert!(
+                fence_elapsed >= Duration::from_secs(12),
+                "Logs WS closed too early ({fence_elapsed:?})"
+            );
+
+            if let Ok(Some(msg_res)) =
+                tokio::time::timeout(Duration::from_millis(250), ws_stay.next()).await
+            {
+                assert!(
+                    !matches!(
+                        msg_res,
+                        Ok(tokio_tungstenite::tungstenite::protocol::Message::Close(_)) | Err(_)
+                    ),
+                    "active non-superadmin WS stream must remain open after peer deactivation"
+                );
+            }
+
+            let _ = ws_stay.close(None).await;
+            agent_cancel.cancel();
+            let _ = agent_handle.await;
+            rep.shutdown_quietly().await;
+            Ok(())
+        },
+        || async {
+            let rep_ids = owned_replicas_cleanup.lock().unwrap().clone();
+            let rep_del_res = if rep_ids.is_empty() {
+                Ok(())
+            } else {
+                sqlx::query("DELETE FROM control_plane_replicas WHERE replica_id = ANY($1)")
+                    .bind(&rep_ids)
+                    .execute(&migrator_pool)
+                    .await
+                    .map(|_| ())
+            };
+            teardown_lifo(
+                migrator_pool.clone(),
+                vec![ws],
+                vec![direct_uid, lag_uid, fence_uid, stay_uid],
+            )
+            .await;
+            rep_del_res.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wave14a_teardown_lifo_collects_errors_without_aborting_remaining_cleanup() {
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let suffix = Uuid::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let uid = UserId::new_v4();
+    let nid = NodeId::new_v4();
+
+    setup_ws_and_user(
+        &migrator_pool,
+        ws,
+        &format!("ha-td-{suffix}"),
+        Some((uid, &format!("ha-td-{suffix}@example.test"))),
+    )
+    .await
+    .unwrap();
+    pg_test_helpers::seed_tenant_rows(&app_pool, ws, uid, nid, suffix, "td")
+        .await
+        .unwrap();
+
+    // `app_user` lacks DELETE on `audit_events` & `audit_chain_state`; `teardown_lifo` must still
+    // clean remaining RLS tables (like `nodes`) via SAVEPOINT and then panic with collected errors.
+    let err = std::panic::AssertUnwindSafe(teardown_lifo(app_pool.clone(), vec![ws], vec![uid]))
+        .catch_unwind()
+        .await
+        .expect_err("teardown_lifo with app_pool must panic when audit_events DELETE is denied");
+
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("teardown_lifo failed:") && msg.contains("audit_events"),
+        "expected teardown_lifo panic with audit_events error, got: {msg}"
+    );
+
+    let mut tx_chk = begin_workspace_tx(&migrator_pool, ws).await.unwrap();
+    let remaining_nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE id = $1")
+        .bind(nid.as_uuid())
+        .fetch_one(&mut *tx_chk)
+        .await
+        .unwrap();
+    tx_chk.commit().await.unwrap();
+    assert_eq!(
+        remaining_nodes, 0,
+        "SAVEPOINT must isolate DELETE failures so remaining tables still clean up"
+    );
+
+    teardown_lifo(migrator_pool, vec![ws], vec![uid]).await;
 }

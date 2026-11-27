@@ -438,7 +438,13 @@ pub async fn check_ws_session_active(target: &WsFencingTarget) -> Result<bool, s
     let member_or_superadmin: bool = sqlx::query_scalar(
         "SELECT ( \
             EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = true AND is_superadmin = true) \
-            OR EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id = $2 AND user_id = $1) \
+            OR EXISTS( \
+                SELECT 1 FROM workspace_members \
+                JOIN users u ON u.id = workspace_members.user_id \
+                WHERE workspace_members.workspace_id = $2 \
+                  AND workspace_members.user_id = $1 \
+                  AND u.is_active = true \
+            ) \
          )",
     )
     .bind(target.user_id.as_uuid())

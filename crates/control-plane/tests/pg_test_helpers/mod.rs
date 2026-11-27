@@ -317,32 +317,71 @@ pub async fn seed_tenant_rows(
 }
 
 pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<UserId>) {
+    let mut errs: Vec<String> = Vec::new();
+
     // Tables enforcing FORCE ROW LEVEL SECURITY must be deleted inside local `app.workspace_id`.
     for ws_id in &ws_ids {
-        if let Ok(mut tx) = begin_workspace_tx(&pool, *ws_id).await {
-            for table in [
-                "node_certificates",
-                "enroll_tokens",
-                "change_requests",
-                "workspace_invitations",
-                "audit_events",
-                "audit_chain_state",
-                "node_metrics_1m",
-                "node_metrics_raw",
-                "automation_playbooks",
-                "backup_runs",
-                "backup_policies",
-                "incidents",
-                "alert_rules",
-                "nodes",
-                "clusters",
-            ] {
-                let _ = sqlx::query(&format!("DELETE FROM {table} WHERE workspace_id = $1"))
-                    .bind(ws_id.as_uuid())
-                    .execute(&mut *tx)
-                    .await;
+        match begin_workspace_tx(&pool, *ws_id).await {
+            Ok(mut tx) => {
+                for table in [
+                    "node_certificates",
+                    "enroll_tokens",
+                    "change_requests",
+                    "workspace_invitations",
+                    "audit_events",
+                    "audit_chain_state",
+                    "node_metrics_1m",
+                    "node_metrics_raw",
+                    "automation_playbooks",
+                    "backup_runs",
+                    "backup_policies",
+                    "incidents",
+                    "alert_rules",
+                    "nodes",
+                    "clusters",
+                ] {
+                    if let Err(err) = sqlx::query("SAVEPOINT teardown_tbl")
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        errs.push(format!("savepoint {table} (ws {ws_id}): {err}"));
+                        break;
+                    }
+                    match sqlx::query(&format!("DELETE FROM {table} WHERE workspace_id = $1"))
+                        .bind(ws_id.as_uuid())
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Err(err) = sqlx::query("RELEASE SAVEPOINT teardown_tbl")
+                                .execute(&mut *tx)
+                                .await
+                            {
+                                errs.push(format!("release savepoint {table} (ws {ws_id}): {err}"));
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            errs.push(format!("DELETE FROM {table} (ws {ws_id}): {err}"));
+                            if let Err(rb_err) = sqlx::query("ROLLBACK TO SAVEPOINT teardown_tbl")
+                                .execute(&mut *tx)
+                                .await
+                            {
+                                errs.push(format!(
+                                    "rollback savepoint {table} (ws {ws_id}): {rb_err}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = tx.commit().await {
+                    errs.push(format!("tx.commit (ws {ws_id}): {err}"));
+                }
             }
-            let _ = tx.commit().await;
+            Err(err) => {
+                errs.push(format!("begin_workspace_tx (ws {ws_id}): {err}"));
+            }
         }
     }
 
@@ -351,19 +390,25 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
     let ws_strs: Vec<String> = ws_uuids.iter().map(Uuid::to_string).collect();
     let user_strs: Vec<String> = user_uuids.iter().map(Uuid::to_string).collect();
 
-    let _ = sqlx::query("DELETE FROM node_tunnel_routes WHERE workspace_id = ANY($1)")
+    if let Err(err) = sqlx::query("DELETE FROM node_tunnel_routes WHERE workspace_id = ANY($1)")
         .bind(&ws_uuids)
         .execute(&pool)
-        .await;
-    let _ = sqlx::query(
+        .await
+    {
+        errs.push(format!("DELETE FROM node_tunnel_routes: {err}"));
+    }
+    if let Err(err) = sqlx::query(
         "DELETE FROM ephemeral_tokens \
          WHERE (payload->>'workspace_id') = ANY($1) OR (payload->>'user_id') = ANY($2)",
     )
     .bind(&ws_strs)
     .bind(&user_strs)
     .execute(&pool)
-    .await;
-    let _ = sqlx::query(
+    .await
+    {
+        errs.push(format!("DELETE FROM ephemeral_tokens: {err}"));
+    }
+    if let Err(err) = sqlx::query(
         "DELETE FROM auth_rate_limits \
          WHERE split_part(bucket_key, ':', 2) = ANY($1) \
             OR split_part(bucket_key, ':', 3) = ANY($1) \
@@ -371,32 +416,52 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
     )
     .bind(&user_strs)
     .execute(&pool)
-    .await;
-    let _ = sqlx::query("DELETE FROM user_identities WHERE user_id = ANY($1)")
+    .await
+    {
+        errs.push(format!("DELETE FROM auth_rate_limits: {err}"));
+    }
+    if let Err(err) = sqlx::query("DELETE FROM user_identities WHERE user_id = ANY($1)")
         .bind(&user_uuids)
         .execute(&pool)
-        .await;
-    let _ =
+        .await
+    {
+        errs.push(format!("DELETE FROM user_identities: {err}"));
+    }
+    if let Err(err) =
         sqlx::query("DELETE FROM auth_sessions WHERE workspace_id = ANY($1) OR user_id = ANY($2)")
             .bind(&ws_uuids)
             .bind(&user_uuids)
             .execute(&pool)
-            .await;
-    let _ = sqlx::query(
+            .await
+    {
+        errs.push(format!("DELETE FROM auth_sessions: {err}"));
+    }
+    if let Err(err) = sqlx::query(
         "DELETE FROM workspace_members WHERE workspace_id = ANY($1) OR user_id = ANY($2)",
     )
     .bind(&ws_uuids)
     .bind(&user_uuids)
     .execute(&pool)
-    .await;
-    let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
+    .await
+    {
+        errs.push(format!("DELETE FROM workspace_members: {err}"));
+    }
+    if let Err(err) = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
         .bind(&ws_uuids)
         .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .await
+    {
+        errs.push(format!("DELETE FROM workspaces: {err}"));
+    }
+    if let Err(err) = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
         .bind(&user_uuids)
         .execute(&pool)
-        .await;
+        .await
+    {
+        errs.push(format!("DELETE FROM users: {err}"));
+    }
+
+    assert!(errs.is_empty(), "teardown_lifo failed: {}", errs.join("; "));
 }
 
 pub async fn create_test_session_jwt(

@@ -303,7 +303,10 @@ async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError>
         .collect();
 
         let member_rows = sqlx::query(
-            "SELECT workspace_id, user_id FROM workspace_members WHERE user_id = ANY($1)",
+            "SELECT wm.workspace_id, wm.user_id \
+             FROM workspace_members wm \
+             JOIN users u ON u.id = wm.user_id \
+             WHERE wm.user_id = ANY($1) AND u.is_active = true",
         )
         .bind(&user_id_list)
         .fetch_all(&state.pool)

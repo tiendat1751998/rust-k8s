@@ -1,38 +1,271 @@
 //! Workspace settings handlers (`GET/PUT /api/v1/settings`) with masked secret responses & `FOR UPDATE` preservation.
 
+use core::fmt;
+
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use common::{ErrorCode, WorkspaceId};
-use sqlx::Row;
+use secrecy::SecretString;
+use serde::{Deserialize, Deserializer, Serialize};
+use sqlx::{PgConnection, PgPool, Row};
 
-use crate::AppState;
-use crate::alerts::channel_validation::{
+use crate::alerts::channels::{
     mask_channel_secret, validate_telegram_bot_token_str, validate_telegram_chat_id_str,
     validate_webhook_secret_str, validate_webhook_url_str,
 };
-use crate::alerts::rule_validation::map_json_rejection;
+use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_SETTINGS_SECURITY_DOWNGRADE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
-use crate::automation::channel_test::{non_empty_str, resolve_masked_secret};
+use crate::automation::dispatch::{non_empty_str, resolve_masked_secret};
 use crate::backups::validate_x25519_public_key;
-use crate::config::{RetentionConfig, SloConfig};
+use crate::config::{AuthConfig, RetentionConfig, SloConfig, WorkspaceDefaultsConfig};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
-
-pub use super::settings_dto::{
-    RetentionPolicySummary, UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto,
-};
+use crate::{AppConfig, AppState};
 
 const MAX_WORKSPACE_NAME_LEN: usize = 120;
+
+pub const MIN_STEP_UP_TTL_SECS: u64 = 15;
+pub const MAX_STEP_UP_TTL_SECS: u64 = 900;
+pub const MIN_WS_TICKET_TTL_SECS: u64 = 10;
+pub const MAX_WS_TICKET_TTL_SECS: u64 = 300;
+pub const MIN_MFA_CHALLENGE_TTL_SECS: i64 = 60;
+pub const MAX_MFA_CHALLENGE_TTL_SECS: i64 = 900;
+pub const MIN_MFA_ENROLL_TTL_SECS: i64 = 60;
+pub const MAX_MFA_ENROLL_TTL_SECS: i64 = 3_600;
+pub const MIN_ENROLL_TOKEN_TTL_SECS: i64 = 60;
+pub const MAX_ENROLL_TOKEN_TTL_SECS: i64 = 86_400;
+pub const MIN_APPROVAL_TTL_SECS: i64 = 60;
+pub const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
+pub const MIN_INVITE_TTL_SECS: i64 = 60;
+pub const MAX_INVITE_TTL_SECS: i64 = 2_592_000;
+pub const MIN_PLAYBOOK_COOLDOWN_SECS: i32 = 60;
+pub const MAX_PLAYBOOK_COOLDOWN_SECS: i32 = 86_400;
+pub const MIN_TERMINAL_IDLE_TIMEOUT_SECS: u64 = 30;
+pub const MIN_TERMINAL_MAX_DURATION_SECS: u64 = 60;
+pub const MAX_TERMINAL_SECS: u64 = 86_400;
+pub const MIN_AUDIT_RETENTION_DAYS: i64 = 1;
+pub const MAX_AUDIT_RETENTION_DAYS: i64 = 3_650;
+
+/// Effective workspace security/operational policy resolved from Tier-3 `workspaces.settings` + Tier-2 `AppConfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveWorkspacePolicy {
+    pub require_mfa: bool,
+    pub require_four_eyes: bool,
+    pub step_up_ttl_secs: u64,
+    pub ws_ticket_ttl_secs: u64,
+    pub mfa_challenge_ttl_secs: i64,
+    pub mfa_enroll_ttl_secs: i64,
+    pub enroll_token_ttl_secs: i64,
+    pub approval_ttl_secs: i64,
+    pub invite_ttl_secs: i64,
+    pub api_key_default_ttl_days: i64,
+    pub playbook_default_cooldown_secs: i32,
+    pub terminal_idle_timeout_secs: u64,
+    pub terminal_max_duration_secs: u64,
+    pub audit_retention_days: i64,
+}
+
+impl EffectiveWorkspacePolicy {
+    /// Resolves effective policy by layering Tier-3 `workspaces.settings` overrides onto Tier-2 [`AppConfig`].
+    pub fn resolve(settings: &serde_json::Value, config: &AppConfig) -> Self {
+        Self::resolve_parts(
+            settings,
+            &config.auth,
+            &config.workspace_defaults,
+            &config.retention,
+            config.terminal.idle_timeout.as_secs(),
+            config.terminal.max_duration.as_secs(),
+            config.require_four_eyes_default,
+        )
+    }
+
+    fn resolve_parts(
+        settings: &serde_json::Value,
+        auth: &AuthConfig,
+        defaults: &WorkspaceDefaultsConfig,
+        retention: &RetentionConfig,
+        default_terminal_idle_secs: u64,
+        default_terminal_max_secs: u64,
+        require_four_eyes_default: bool,
+    ) -> Self {
+        let (require_mfa, require_four_eyes) = security_flags(settings, require_four_eyes_default);
+        let step_up_ttl_secs = json_u64_in_range(
+            settings,
+            "step_up_ttl_secs",
+            MIN_STEP_UP_TTL_SECS,
+            MAX_STEP_UP_TTL_SECS,
+        )
+        .unwrap_or(auth.step_up_ttl_secs);
+        let ws_ticket_ttl_secs = json_u64_in_range(
+            settings,
+            "ws_ticket_ttl_secs",
+            MIN_WS_TICKET_TTL_SECS,
+            MAX_WS_TICKET_TTL_SECS,
+        )
+        .unwrap_or(auth.ws_ticket_ttl_secs);
+        let mfa_challenge_ttl_secs = json_i64_in_range(
+            settings,
+            "mfa_challenge_ttl_secs",
+            MIN_MFA_CHALLENGE_TTL_SECS,
+            MAX_MFA_CHALLENGE_TTL_SECS,
+        )
+        .unwrap_or(auth.mfa_challenge_ttl_secs);
+        let mfa_enroll_ttl_secs = json_i64_in_range(
+            settings,
+            "mfa_enroll_ttl_secs",
+            MIN_MFA_ENROLL_TTL_SECS,
+            MAX_MFA_ENROLL_TTL_SECS,
+        )
+        .unwrap_or(auth.mfa_enroll_ttl_secs);
+        let enroll_token_ttl_secs = json_i64_in_range(
+            settings,
+            "enroll_token_ttl_secs",
+            MIN_ENROLL_TOKEN_TTL_SECS,
+            MAX_ENROLL_TOKEN_TTL_SECS,
+        )
+        .unwrap_or(defaults.enroll_token_ttl_secs);
+        let approval_ttl_secs = json_i64_in_range(
+            settings,
+            "approval_ttl_secs",
+            MIN_APPROVAL_TTL_SECS,
+            MAX_APPROVAL_TTL_SECS,
+        )
+        .unwrap_or(defaults.approval_default_ttl_secs);
+        let invite_ttl_secs = json_i64_in_range(
+            settings,
+            "invite_ttl_secs",
+            MIN_INVITE_TTL_SECS,
+            MAX_INVITE_TTL_SECS,
+        )
+        .unwrap_or(defaults.invite_default_ttl_secs);
+        let api_key_max = auth.api_key_max_ttl_days.max(1);
+        let api_key_default_ttl_days =
+            json_i64_in_range(settings, "api_key_default_ttl_days", 1, api_key_max)
+                .unwrap_or_else(|| auth.api_key_default_ttl_days.clamp(1, api_key_max));
+        let playbook_default_cooldown_secs = json_i64_in_range(
+            settings,
+            "playbook_default_cooldown_secs",
+            i64::from(MIN_PLAYBOOK_COOLDOWN_SECS),
+            i64::from(MAX_PLAYBOOK_COOLDOWN_SECS),
+        )
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(defaults.playbook_default_cooldown_secs);
+        let terminal_idle_timeout_secs = json_u64_in_range(
+            settings,
+            "terminal_idle_timeout_secs",
+            MIN_TERMINAL_IDLE_TIMEOUT_SECS,
+            MAX_TERMINAL_SECS,
+        )
+        .unwrap_or_else(|| {
+            default_terminal_idle_secs.clamp(MIN_TERMINAL_IDLE_TIMEOUT_SECS, MAX_TERMINAL_SECS)
+        });
+        let raw_max_duration = json_u64_in_range(
+            settings,
+            "terminal_max_duration_secs",
+            MIN_TERMINAL_MAX_DURATION_SECS,
+            MAX_TERMINAL_SECS,
+        )
+        .unwrap_or_else(|| {
+            default_terminal_max_secs.clamp(MIN_TERMINAL_MAX_DURATION_SECS, MAX_TERMINAL_SECS)
+        });
+        let terminal_max_duration_secs = raw_max_duration.max(terminal_idle_timeout_secs);
+        let audit_retention_days = json_i64_in_range(
+            settings,
+            "audit_retention_days",
+            MIN_AUDIT_RETENTION_DAYS,
+            MAX_AUDIT_RETENTION_DAYS,
+        )
+        .unwrap_or_else(|| {
+            retention
+                .audit_events_days
+                .clamp(MIN_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS)
+        });
+
+        Self {
+            require_mfa,
+            require_four_eyes,
+            step_up_ttl_secs,
+            ws_ticket_ttl_secs,
+            mfa_challenge_ttl_secs,
+            mfa_enroll_ttl_secs,
+            enroll_token_ttl_secs,
+            approval_ttl_secs,
+            invite_ttl_secs,
+            api_key_default_ttl_days,
+            playbook_default_cooldown_secs,
+            terminal_idle_timeout_secs,
+            terminal_max_duration_secs,
+            audit_retention_days,
+        }
+    }
+}
+
+/// Loads effective workspace policy from `workspaces.settings` inside an RLS-scoped transaction,
+/// falling back cleanly when legacy in-memory node store test fixtures are used.
+pub async fn load_effective_workspace_policy_for_state(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+) -> Result<EffectiveWorkspacePolicy, AppError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if state.tunnel_hub.in_memory_store().is_some() {
+        return Ok(EffectiveWorkspacePolicy::resolve(
+            &serde_json::Value::Null,
+            &state.config,
+        ));
+    }
+    load_effective_workspace_policy(&state.pool, &state.config, workspace_id).await
+}
+
+/// Loads effective workspace policy from `workspaces.settings` inside an RLS-scoped transaction.
+pub async fn load_effective_workspace_policy(
+    pool: &PgPool,
+    config: &AppConfig,
+    workspace_id: WorkspaceId,
+) -> Result<EffectiveWorkspacePolicy, AppError> {
+    let mut tx = begin_workspace_tx(pool, workspace_id).await?;
+    let policy = load_effective_workspace_policy_in_tx(&mut tx, config, workspace_id).await?;
+    tx.commit().await?;
+    Ok(policy)
+}
+
+/// Loads effective workspace policy inside an active PostgreSQL transaction.
+pub async fn load_effective_workspace_policy_in_tx(
+    tx: &mut PgConnection,
+    config: &AppConfig,
+    workspace_id: WorkspaceId,
+) -> Result<EffectiveWorkspacePolicy, AppError> {
+    let settings: sqlx::types::Json<serde_json::Value> =
+        sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
+            .bind(workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "workspace not found"))?;
+    Ok(EffectiveWorkspacePolicy::resolve(&settings.0, config))
+}
+
+fn json_u64_in_range(settings: &serde_json::Value, key: &str, min: u64, max: u64) -> Option<u64> {
+    settings
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .filter(|v| (min..=max).contains(v))
+}
+
+fn json_i64_in_range(settings: &serde_json::Value, key: &str, min: i64, max: i64) -> Option<i64> {
+    settings
+        .get(key)
+        .and_then(|v| v.as_i64())
+        .filter(|v| (min..=max).contains(v))
+}
 
 /// Resolves effective `(slo_target_pct, slo_window_days)` from `workspaces.settings` JSONB with [`SloConfig`] defaults.
 pub(crate) fn extract_effective_slo(
@@ -53,6 +286,7 @@ pub(crate) fn extract_effective_slo(
 }
 
 /// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`], masking all secrets.
+#[cfg(any(test, feature = "test-support"))]
 pub fn mask_workspace_settings(
     workspace_id: WorkspaceId,
     name: &str,
@@ -64,6 +298,7 @@ pub fn mask_workspace_settings(
 }
 
 /// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`] with workspace-default flags.
+#[cfg(any(test, feature = "test-support"))]
 pub fn mask_workspace_settings_with_defaults(
     workspace_id: WorkspaceId,
     name: &str,
@@ -72,18 +307,31 @@ pub fn mask_workspace_settings_with_defaults(
     slo: &SloConfig,
     require_four_eyes_default: bool,
 ) -> WorkspaceSettingsDto {
+    let policy = EffectiveWorkspacePolicy::resolve_parts(
+        settings,
+        &AuthConfig::for_test(),
+        &WorkspaceDefaultsConfig::for_test(),
+        retention,
+        600,
+        1_800,
+        require_four_eyes_default,
+    );
+    mask_workspace_settings_with_policy(workspace_id, name, settings, retention, slo, &policy)
+}
+
+/// Converts raw `workspaces.settings` JSONB into [`WorkspaceSettingsDto`] using an effective [`EffectiveWorkspacePolicy`].
+pub fn mask_workspace_settings_with_policy(
+    workspace_id: WorkspaceId,
+    name: &str,
+    settings: &serde_json::Value,
+    retention: &RetentionConfig,
+    slo: &SloConfig,
+    policy: &EffectiveWorkspacePolicy,
+) -> WorkspaceSettingsDto {
     let webhook_secret_masked =
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
         non_empty_str(settings.get("telegram_bot_token")).map(|s| mask_channel_secret(&s));
-    let require_mfa = settings
-        .get("require_mfa")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let require_four_eyes = settings
-        .get("require_four_eyes")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(require_four_eyes_default);
     let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
@@ -93,18 +341,57 @@ pub fn mask_workspace_settings_with_defaults(
         webhook_secret_masked,
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
-        require_mfa,
-        require_four_eyes,
+        require_mfa: policy.require_mfa,
+        require_four_eyes: policy.require_four_eyes,
         retention: RetentionPolicySummary::from_config(retention),
         slo_target_pct,
         slo_window_days,
+        step_up_ttl_secs: policy.step_up_ttl_secs,
+        ws_ticket_ttl_secs: policy.ws_ticket_ttl_secs,
+        mfa_challenge_ttl_secs: policy.mfa_challenge_ttl_secs,
+        mfa_enroll_ttl_secs: policy.mfa_enroll_ttl_secs,
+        enroll_token_ttl_secs: policy.enroll_token_ttl_secs,
+        approval_ttl_secs: policy.approval_ttl_secs,
+        invite_ttl_secs: policy.invite_ttl_secs,
+        api_key_default_ttl_days: policy.api_key_default_ttl_days,
+        playbook_default_cooldown_secs: policy.playbook_default_cooldown_secs,
+        terminal_idle_timeout_secs: policy.terminal_idle_timeout_secs,
+        terminal_max_duration_secs: policy.terminal_max_duration_secs,
+        audit_retention_days: policy.audit_retention_days,
     }
 }
 
-/// Validates and merges incoming settings updates with existing `workspaces.settings` JSONB.
+/// Validates and merges incoming settings updates with default Tier-2 limits.
+#[cfg(any(test, feature = "test-support"))]
 pub fn merge_settings_json(
     existing: &serde_json::Value,
     req: &UpdateWorkspaceSettingsRequest,
+) -> Result<serde_json::Value, AppError> {
+    let auth = AuthConfig::for_test();
+    merge_settings_json_with_bounds(existing, req, auth.api_key_max_ttl_days, 600, 1_800)
+}
+
+/// Validates and merges incoming settings updates with Tier-2 bounds from [`AppConfig`].
+pub fn merge_settings_json_with_config(
+    existing: &serde_json::Value,
+    req: &UpdateWorkspaceSettingsRequest,
+    config: &AppConfig,
+) -> Result<serde_json::Value, AppError> {
+    merge_settings_json_with_bounds(
+        existing,
+        req,
+        config.auth.api_key_max_ttl_days,
+        config.terminal.idle_timeout.as_secs(),
+        config.terminal.max_duration.as_secs(),
+    )
+}
+
+fn merge_settings_json_with_bounds(
+    existing: &serde_json::Value,
+    req: &UpdateWorkspaceSettingsRequest,
+    api_key_max_ttl_days: i64,
+    default_terminal_idle_secs: u64,
+    default_terminal_max_secs: u64,
 ) -> Result<serde_json::Value, AppError> {
     let mut map = existing.as_object().cloned().unwrap_or_default();
     let prev_url = non_empty_str(map.get("webhook_url"));
@@ -193,7 +480,176 @@ pub fn merge_settings_json(
         map.insert("slo_window_days".to_owned(), serde_json::json!(window_days));
     }
 
+    validate_insert_u64(
+        &mut map,
+        "step_up_ttl_secs",
+        req.step_up_ttl_secs,
+        MIN_STEP_UP_TTL_SECS,
+        MAX_STEP_UP_TTL_SECS,
+    )?;
+    validate_insert_u64(
+        &mut map,
+        "ws_ticket_ttl_secs",
+        req.ws_ticket_ttl_secs,
+        MIN_WS_TICKET_TTL_SECS,
+        MAX_WS_TICKET_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "mfa_challenge_ttl_secs",
+        req.mfa_challenge_ttl_secs,
+        MIN_MFA_CHALLENGE_TTL_SECS,
+        MAX_MFA_CHALLENGE_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "mfa_enroll_ttl_secs",
+        req.mfa_enroll_ttl_secs,
+        MIN_MFA_ENROLL_TTL_SECS,
+        MAX_MFA_ENROLL_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "enroll_token_ttl_secs",
+        req.enroll_token_ttl_secs,
+        MIN_ENROLL_TOKEN_TTL_SECS,
+        MAX_ENROLL_TOKEN_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "approval_ttl_secs",
+        req.approval_ttl_secs,
+        MIN_APPROVAL_TTL_SECS,
+        MAX_APPROVAL_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "invite_ttl_secs",
+        req.invite_ttl_secs,
+        MIN_INVITE_TTL_SECS,
+        MAX_INVITE_TTL_SECS,
+    )?;
+    validate_insert_i64(
+        &mut map,
+        "api_key_default_ttl_days",
+        req.api_key_default_ttl_days,
+        1,
+        api_key_max_ttl_days.max(1),
+    )?;
+    validate_insert_i32(
+        &mut map,
+        "playbook_default_cooldown_secs",
+        req.playbook_default_cooldown_secs,
+        MIN_PLAYBOOK_COOLDOWN_SECS,
+        MAX_PLAYBOOK_COOLDOWN_SECS,
+    )?;
+    validate_insert_u64(
+        &mut map,
+        "terminal_idle_timeout_secs",
+        req.terminal_idle_timeout_secs,
+        MIN_TERMINAL_IDLE_TIMEOUT_SECS,
+        MAX_TERMINAL_SECS,
+    )?;
+    validate_insert_u64(
+        &mut map,
+        "terminal_max_duration_secs",
+        req.terminal_max_duration_secs,
+        MIN_TERMINAL_MAX_DURATION_SECS,
+        MAX_TERMINAL_SECS,
+    )?;
+    if req.terminal_idle_timeout_secs.is_some() || req.terminal_max_duration_secs.is_some() {
+        let preview = serde_json::Value::Object(map.clone());
+        let next_idle = json_u64_in_range(
+            &preview,
+            "terminal_idle_timeout_secs",
+            MIN_TERMINAL_IDLE_TIMEOUT_SECS,
+            MAX_TERMINAL_SECS,
+        )
+        .unwrap_or_else(|| {
+            default_terminal_idle_secs.clamp(MIN_TERMINAL_IDLE_TIMEOUT_SECS, MAX_TERMINAL_SECS)
+        });
+        let next_max = json_u64_in_range(
+            &preview,
+            "terminal_max_duration_secs",
+            MIN_TERMINAL_MAX_DURATION_SECS,
+            MAX_TERMINAL_SECS,
+        )
+        .unwrap_or_else(|| {
+            default_terminal_max_secs.clamp(MIN_TERMINAL_MAX_DURATION_SECS, MAX_TERMINAL_SECS)
+        });
+        if next_max < next_idle {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "terminal_max_duration_secs must be >= terminal_idle_timeout_secs",
+            ));
+        }
+    }
+    validate_insert_i64(
+        &mut map,
+        "audit_retention_days",
+        req.audit_retention_days,
+        MIN_AUDIT_RETENTION_DAYS,
+        MAX_AUDIT_RETENTION_DAYS,
+    )?;
+
     Ok(serde_json::Value::Object(map))
+}
+
+fn validate_insert_u64(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: Option<u64>,
+    min: u64,
+    max: u64,
+) -> Result<(), AppError> {
+    if let Some(v) = val {
+        if !(min..=max).contains(&v) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{key} must be between {min} and {max}"),
+            ));
+        }
+        map.insert(key.to_owned(), serde_json::json!(v));
+    }
+    Ok(())
+}
+
+fn validate_insert_i64(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: Option<i64>,
+    min: i64,
+    max: i64,
+) -> Result<(), AppError> {
+    if let Some(v) = val {
+        if !(min..=max).contains(&v) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{key} must be between {min} and {max}"),
+            ));
+        }
+        map.insert(key.to_owned(), serde_json::json!(v));
+    }
+    Ok(())
+}
+
+fn validate_insert_i32(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: Option<i32>,
+    min: i32,
+    max: i32,
+) -> Result<(), AppError> {
+    if let Some(v) = val {
+        if !(min..=max).contains(&v) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("{key} must be between {min} and {max}"),
+            ));
+        }
+        map.insert(key.to_owned(), serde_json::json!(v));
+    }
+    Ok(())
 }
 
 fn set_opt_json(
@@ -227,15 +683,16 @@ pub async fn get_settings(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "workspace not found"))?;
     let name: String = row.try_get("name")?;
     let settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
+    let policy = EffectiveWorkspacePolicy::resolve(&settings.0, &state.config);
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings_with_defaults(
+        mask_workspace_settings_with_policy(
             ws.workspace_id,
             &name,
             &settings.0,
             &state.config.retention,
             &state.config.slo,
-            state.config.require_four_eyes_default,
+            &policy,
         ),
     ))
 }
@@ -269,10 +726,8 @@ pub async fn update_settings(
     let cur_settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
     let prev_updated_at: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
 
-    let (init_mfa, init_four_eyes) =
-        security_flags(&cur_settings.0, state.config.require_four_eyes_default);
-    let init_downgrade = (init_four_eyes && req.require_four_eyes == Some(false))
-        || (init_mfa && req.require_mfa == Some(false));
+    let init_policy = EffectiveWorkspacePolicy::resolve(&cur_settings.0, &state.config);
+    let init_downgrade = request_looks_like_downgrade(&init_policy, &req);
     let ws_target = ws.workspace_id.to_string();
     if init_downgrade {
         StepUpVerified::peek_for_action_from_headers(
@@ -304,7 +759,7 @@ pub async fn update_settings(
     let plain_settings =
         crate::crypto::decrypt_settings_secrets(&state.crypto, ws.workspace_id, &cur_settings.0)
             .await?;
-    let mut next_settings = merge_settings_json(&plain_settings, &req)?;
+    let mut next_settings = merge_settings_json_with_config(&plain_settings, &req, &state.config)?;
     crate::crypto::encrypt_settings_secrets(&state.crypto, ws.workspace_id, &mut next_settings)
         .await?;
 
@@ -328,19 +783,16 @@ pub async fn update_settings(
         ));
     }
     let locked_settings: sqlx::types::Json<serde_json::Value> = locked_row.try_get("settings")?;
-    let (cur_mfa, cur_four_eyes) =
-        security_flags(&locked_settings.0, state.config.require_four_eyes_default);
-    let is_downgrade = (cur_four_eyes && req.require_four_eyes == Some(false))
-        || (cur_mfa && req.require_mfa == Some(false));
+    let cur_policy = EffectiveWorkspacePolicy::resolve(&locked_settings.0, &state.config);
+    let next_policy = EffectiveWorkspacePolicy::resolve(&next_settings, &state.config);
+    let is_downgrade = policy_is_security_downgrade(&cur_policy, &next_policy);
 
     let four_eyes_audit = if is_downgrade {
-        if cur_four_eyes {
-            let next_four_eyes = req.require_four_eyes.unwrap_or(cur_four_eyes);
-            let next_mfa = req.require_mfa.unwrap_or(cur_mfa);
-            let payload_sha256 = canonical_payload_sha256(&serde_json::json!({
-                "require_four_eyes": next_four_eyes,
-                "require_mfa": next_mfa,
-            }));
+        if cur_policy.require_four_eyes {
+            let payload_sha256 = canonical_payload_sha256(&build_security_downgrade_payload(
+                &cur_policy,
+                &next_policy,
+            ));
             consume_four_eyes_defer_audit_in_tx(
                 &mut tx2,
                 &state,
@@ -417,15 +869,177 @@ pub async fn update_settings(
 
     Ok(ok_json(
         &req_id,
-        mask_workspace_settings_with_defaults(
+        mask_workspace_settings_with_policy(
             ws.workspace_id,
             &next_name,
             &next_settings,
             &state.config.retention,
             &state.config.slo,
-            state.config.require_four_eyes_default,
+            &next_policy,
         ),
     ))
+}
+
+fn request_looks_like_downgrade(
+    cur: &EffectiveWorkspacePolicy,
+    req: &UpdateWorkspaceSettingsRequest,
+) -> bool {
+    (cur.require_four_eyes && req.require_four_eyes == Some(false))
+        || (cur.require_mfa && req.require_mfa == Some(false))
+        || req
+            .step_up_ttl_secs
+            .is_some_and(|v| v > cur.step_up_ttl_secs)
+        || req
+            .ws_ticket_ttl_secs
+            .is_some_and(|v| v > cur.ws_ticket_ttl_secs)
+        || req
+            .mfa_challenge_ttl_secs
+            .is_some_and(|v| v > cur.mfa_challenge_ttl_secs)
+        || req
+            .mfa_enroll_ttl_secs
+            .is_some_and(|v| v > cur.mfa_enroll_ttl_secs)
+        || req
+            .enroll_token_ttl_secs
+            .is_some_and(|v| v > cur.enroll_token_ttl_secs)
+        || req
+            .approval_ttl_secs
+            .is_some_and(|v| v > cur.approval_ttl_secs)
+        || req.invite_ttl_secs.is_some_and(|v| v > cur.invite_ttl_secs)
+        || req
+            .api_key_default_ttl_days
+            .is_some_and(|v| v > cur.api_key_default_ttl_days)
+        || req
+            .playbook_default_cooldown_secs
+            .is_some_and(|v| v > cur.playbook_default_cooldown_secs)
+        || req
+            .terminal_idle_timeout_secs
+            .is_some_and(|v| v > cur.terminal_idle_timeout_secs)
+        || req
+            .terminal_max_duration_secs
+            .is_some_and(|v| v > cur.terminal_max_duration_secs)
+        || req
+            .audit_retention_days
+            .is_some_and(|v| v < cur.audit_retention_days)
+}
+
+fn has_ttl_or_retention_downgrade(
+    cur: &EffectiveWorkspacePolicy,
+    next: &EffectiveWorkspacePolicy,
+) -> bool {
+    next.step_up_ttl_secs > cur.step_up_ttl_secs
+        || next.ws_ticket_ttl_secs > cur.ws_ticket_ttl_secs
+        || next.mfa_challenge_ttl_secs > cur.mfa_challenge_ttl_secs
+        || next.mfa_enroll_ttl_secs > cur.mfa_enroll_ttl_secs
+        || next.enroll_token_ttl_secs > cur.enroll_token_ttl_secs
+        || next.approval_ttl_secs > cur.approval_ttl_secs
+        || next.invite_ttl_secs > cur.invite_ttl_secs
+        || next.api_key_default_ttl_days > cur.api_key_default_ttl_days
+        || next.playbook_default_cooldown_secs > cur.playbook_default_cooldown_secs
+        || next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs
+        || next.terminal_max_duration_secs > cur.terminal_max_duration_secs
+        || next.audit_retention_days < cur.audit_retention_days
+}
+
+fn policy_is_security_downgrade(
+    cur: &EffectiveWorkspacePolicy,
+    next: &EffectiveWorkspacePolicy,
+) -> bool {
+    (cur.require_four_eyes && !next.require_four_eyes)
+        || (cur.require_mfa && !next.require_mfa)
+        || has_ttl_or_retention_downgrade(cur, next)
+}
+
+fn build_security_downgrade_payload(
+    cur: &EffectiveWorkspacePolicy,
+    next: &EffectiveWorkspacePolicy,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    let ttl_or_ret = has_ttl_or_retention_downgrade(cur, next);
+    if next.require_four_eyes != cur.require_four_eyes || !ttl_or_ret {
+        map.insert(
+            "require_four_eyes".to_owned(),
+            serde_json::json!(next.require_four_eyes),
+        );
+    }
+    if next.require_mfa != cur.require_mfa || !ttl_or_ret {
+        map.insert(
+            "require_mfa".to_owned(),
+            serde_json::json!(next.require_mfa),
+        );
+    }
+    if next.step_up_ttl_secs > cur.step_up_ttl_secs {
+        map.insert(
+            "step_up_ttl_secs".to_owned(),
+            serde_json::json!(next.step_up_ttl_secs),
+        );
+    }
+    if next.ws_ticket_ttl_secs > cur.ws_ticket_ttl_secs {
+        map.insert(
+            "ws_ticket_ttl_secs".to_owned(),
+            serde_json::json!(next.ws_ticket_ttl_secs),
+        );
+    }
+    if next.mfa_challenge_ttl_secs > cur.mfa_challenge_ttl_secs {
+        map.insert(
+            "mfa_challenge_ttl_secs".to_owned(),
+            serde_json::json!(next.mfa_challenge_ttl_secs),
+        );
+    }
+    if next.mfa_enroll_ttl_secs > cur.mfa_enroll_ttl_secs {
+        map.insert(
+            "mfa_enroll_ttl_secs".to_owned(),
+            serde_json::json!(next.mfa_enroll_ttl_secs),
+        );
+    }
+    if next.enroll_token_ttl_secs > cur.enroll_token_ttl_secs {
+        map.insert(
+            "enroll_token_ttl_secs".to_owned(),
+            serde_json::json!(next.enroll_token_ttl_secs),
+        );
+    }
+    if next.approval_ttl_secs > cur.approval_ttl_secs {
+        map.insert(
+            "approval_ttl_secs".to_owned(),
+            serde_json::json!(next.approval_ttl_secs),
+        );
+    }
+    if next.invite_ttl_secs > cur.invite_ttl_secs {
+        map.insert(
+            "invite_ttl_secs".to_owned(),
+            serde_json::json!(next.invite_ttl_secs),
+        );
+    }
+    if next.api_key_default_ttl_days > cur.api_key_default_ttl_days {
+        map.insert(
+            "api_key_default_ttl_days".to_owned(),
+            serde_json::json!(next.api_key_default_ttl_days),
+        );
+    }
+    if next.playbook_default_cooldown_secs > cur.playbook_default_cooldown_secs {
+        map.insert(
+            "playbook_default_cooldown_secs".to_owned(),
+            serde_json::json!(next.playbook_default_cooldown_secs),
+        );
+    }
+    if next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs {
+        map.insert(
+            "terminal_idle_timeout_secs".to_owned(),
+            serde_json::json!(next.terminal_idle_timeout_secs),
+        );
+    }
+    if next.terminal_max_duration_secs > cur.terminal_max_duration_secs {
+        map.insert(
+            "terminal_max_duration_secs".to_owned(),
+            serde_json::json!(next.terminal_max_duration_secs),
+        );
+    }
+    if next.audit_retention_days < cur.audit_retention_days {
+        map.insert(
+            "audit_retention_days".to_owned(),
+            serde_json::json!(next.audit_retention_days),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 fn security_flags(settings: &serde_json::Value, four_eyes_default: bool) -> (bool, bool) {
@@ -438,4 +1052,311 @@ fn security_flags(settings: &serde_json::Value, four_eyes_default: bool) -> (boo
         .and_then(|v| v.as_bool())
         .unwrap_or(four_eyes_default);
     (mfa, four_eyes)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetentionPolicySummary {
+    pub raw_metrics_days: u16,
+    pub metrics_1m_days: u16,
+    pub audit_events_days: u16,
+}
+
+impl RetentionPolicySummary {
+    pub fn from_config(retention: &RetentionConfig) -> Self {
+        Self {
+            raw_metrics_days: u16::try_from(retention.raw_metrics_days).unwrap_or(u16::MAX),
+            metrics_1m_days: u16::try_from(retention.metrics_1m_days).unwrap_or(u16::MAX),
+            audit_events_days: u16::try_from(retention.audit_events_days).unwrap_or(u16::MAX),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceSettingsDto {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub x25519_public_key: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_secret_masked: Option<String>,
+    pub telegram_bot_token_masked: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    #[serde(default)]
+    pub require_mfa: bool,
+    #[serde(default)]
+    pub require_four_eyes: bool,
+    pub retention: RetentionPolicySummary,
+    pub slo_target_pct: f64,
+    pub slo_window_days: i64,
+    #[serde(default)]
+    pub step_up_ttl_secs: u64,
+    #[serde(default)]
+    pub ws_ticket_ttl_secs: u64,
+    #[serde(default)]
+    pub mfa_challenge_ttl_secs: i64,
+    #[serde(default)]
+    pub mfa_enroll_ttl_secs: i64,
+    #[serde(default)]
+    pub enroll_token_ttl_secs: i64,
+    #[serde(default)]
+    pub approval_ttl_secs: i64,
+    #[serde(default)]
+    pub invite_ttl_secs: i64,
+    #[serde(default)]
+    pub api_key_default_ttl_days: i64,
+    #[serde(default)]
+    pub playbook_default_cooldown_secs: i32,
+    #[serde(default)]
+    pub terminal_idle_timeout_secs: u64,
+    #[serde(default)]
+    pub terminal_max_duration_secs: u64,
+    #[serde(default)]
+    pub audit_retention_days: i64,
+}
+
+fn deserialize_double_option_str<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_double_option_secret<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<SecretString>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<SecretString>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkspaceSettingsRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub x25519_public_key: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub webhook_url: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "webhook_secret_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub webhook_secret: Option<Option<SecretString>>,
+    #[serde(
+        default,
+        alias = "telegram_bot_token_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub telegram_bot_token: Option<Option<SecretString>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub telegram_chat_id: Option<Option<String>>,
+    #[serde(default)]
+    pub require_mfa: Option<bool>,
+    #[serde(default)]
+    pub require_four_eyes: Option<bool>,
+    #[serde(default)]
+    pub slo_target_pct: Option<f64>,
+    #[serde(default)]
+    pub slo_window_days: Option<i64>,
+    #[serde(default)]
+    pub step_up_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub ws_ticket_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub mfa_challenge_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub mfa_enroll_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub enroll_token_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub approval_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub invite_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub api_key_default_ttl_days: Option<i64>,
+    #[serde(default)]
+    pub playbook_default_cooldown_secs: Option<i32>,
+    #[serde(default)]
+    pub terminal_idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub terminal_max_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub audit_retention_days: Option<i64>,
+}
+
+impl fmt::Debug for UpdateWorkspaceSettingsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateWorkspaceSettingsRequest")
+            .field("name", &self.name)
+            .field("x25519_public_key", &self.x25519_public_key)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &self
+                    .webhook_secret
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
+            )
+            .field(
+                "telegram_bot_token",
+                &self
+                    .telegram_bot_token
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
+            )
+            .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("require_mfa", &self.require_mfa)
+            .field("require_four_eyes", &self.require_four_eyes)
+            .field("slo_target_pct", &self.slo_target_pct)
+            .field("slo_window_days", &self.slo_window_days)
+            .field("step_up_ttl_secs", &self.step_up_ttl_secs)
+            .field("ws_ticket_ttl_secs", &self.ws_ticket_ttl_secs)
+            .field("mfa_challenge_ttl_secs", &self.mfa_challenge_ttl_secs)
+            .field("mfa_enroll_ttl_secs", &self.mfa_enroll_ttl_secs)
+            .field("enroll_token_ttl_secs", &self.enroll_token_ttl_secs)
+            .field("approval_ttl_secs", &self.approval_ttl_secs)
+            .field("invite_ttl_secs", &self.invite_ttl_secs)
+            .field("api_key_default_ttl_days", &self.api_key_default_ttl_days)
+            .field(
+                "playbook_default_cooldown_secs",
+                &self.playbook_default_cooldown_secs,
+            )
+            .field(
+                "terminal_idle_timeout_secs",
+                &self.terminal_idle_timeout_secs,
+            )
+            .field(
+                "terminal_max_duration_secs",
+                &self.terminal_max_duration_secs,
+            )
+            .field("audit_retention_days", &self.audit_retention_days)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_policy_resolves_defaults_and_overrides_with_clamps() {
+        let mut auth = AuthConfig::for_test();
+        auth.api_key_max_ttl_days = 180;
+        let defaults = WorkspaceDefaultsConfig::for_test();
+        let retention = RetentionConfig::for_test();
+
+        let empty = EffectiveWorkspacePolicy::resolve_parts(
+            &serde_json::json!({}),
+            &auth,
+            &defaults,
+            &retention,
+            600,
+            1_800,
+            true,
+        );
+        assert!(empty.require_four_eyes);
+        assert!(!empty.require_mfa);
+        assert_eq!(empty.step_up_ttl_secs, 30);
+        assert_eq!(empty.ws_ticket_ttl_secs, 30);
+        assert_eq!(empty.mfa_challenge_ttl_secs, 300);
+        assert_eq!(empty.mfa_enroll_ttl_secs, 600);
+        assert_eq!(empty.enroll_token_ttl_secs, 900);
+        assert_eq!(empty.approval_ttl_secs, 900);
+        assert_eq!(empty.invite_ttl_secs, 604_800);
+        assert_eq!(empty.api_key_default_ttl_days, 90);
+        assert_eq!(empty.playbook_default_cooldown_secs, 300);
+        assert_eq!(empty.terminal_idle_timeout_secs, 600);
+        assert_eq!(empty.terminal_max_duration_secs, 1_800);
+        assert_eq!(empty.audit_retention_days, 365);
+
+        // Overrides apply, api_key_default_ttl_days respects max, max_duration >= idle_timeout
+        let overridden = EffectiveWorkspacePolicy::resolve_parts(
+            &serde_json::json!({
+                "require_mfa": true,
+                "step_up_ttl_secs": 45,
+                "api_key_default_ttl_days": 300,
+                "terminal_idle_timeout_secs": 900,
+                "terminal_max_duration_secs": 500,
+                "audit_retention_days": 90,
+            }),
+            &auth,
+            &defaults,
+            &retention,
+            600,
+            1_800,
+            false,
+        );
+        assert!(overridden.require_mfa);
+        assert_eq!(overridden.step_up_ttl_secs, 45);
+        assert_eq!(overridden.api_key_default_ttl_days, 90); // 300 exceeds max 180 -> falls back to clamped default
+        assert_eq!(overridden.terminal_idle_timeout_secs, 900);
+        assert_eq!(overridden.terminal_max_duration_secs, 900);
+        assert_eq!(overridden.audit_retention_days, 90);
+    }
+
+    #[test]
+    fn merge_settings_validates_bounds_and_downgrade_detection() {
+        let existing = serde_json::json!({ "terminal_idle_timeout_secs": 600 });
+        let invalid_idle = UpdateWorkspaceSettingsRequest {
+            terminal_idle_timeout_secs: Some(29),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_settings_json(&existing, &invalid_idle).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidInput)
+        );
+
+        let inverted_terminal = UpdateWorkspaceSettingsRequest {
+            terminal_max_duration_secs: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_settings_json(&existing, &inverted_terminal).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidInput)
+        );
+
+        let exceeding_key_max = UpdateWorkspaceSettingsRequest {
+            api_key_default_ttl_days: Some(366),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_settings_json(&existing, &exceeding_key_max).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidInput)
+        );
+
+        let auth = AuthConfig::for_test();
+        let defaults = WorkspaceDefaultsConfig::for_test();
+        let retention = RetentionConfig::for_test();
+        let cur = EffectiveWorkspacePolicy::resolve_parts(
+            &serde_json::json!({ "require_mfa": true, "audit_retention_days": 180 }),
+            &auth,
+            &defaults,
+            &retention,
+            600,
+            1_800,
+            true,
+        );
+        let tighten = UpdateWorkspaceSettingsRequest {
+            step_up_ttl_secs: Some(15),
+            audit_retention_days: Some(365),
+            ..Default::default()
+        };
+        assert!(!request_looks_like_downgrade(&cur, &tighten));
+
+        let relax_ttl = UpdateWorkspaceSettingsRequest {
+            step_up_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        assert!(request_looks_like_downgrade(&cur, &relax_ttl));
+
+        let lower_ret = UpdateWorkspaceSettingsRequest {
+            audit_retention_days: Some(90),
+            ..Default::default()
+        };
+        assert!(request_looks_like_downgrade(&cur, &lower_ret));
+    }
 }

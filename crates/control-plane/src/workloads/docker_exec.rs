@@ -19,8 +19,9 @@ use crate::AppState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
+use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
-use crate::inventory::pty_proxy::{DEFAULT_PTY_MAX_DURATION, PtyAuditMeta};
+use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
@@ -30,7 +31,7 @@ use crate::terminal_relay::{
 };
 use crate::terminal_relay::{
     RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
-    relay_ws_to_agent_stream_recorded, verify_ws_ticket_target,
+    relay_ws_to_agent_stream_recorded_fenced, verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -71,7 +72,7 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
                     headers,
                     ext_ws,
                     ws,
-                    idle_timeout,
+                    Some(idle_timeout),
                 )
                 .await
             },
@@ -79,7 +80,7 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
     )
 }
 
-/// `GET /api/v1/workloads/docker/containers/{id}/exec` (`operator+`, `WsScope::Exec`, `15m` idle cap).
+/// `GET /api/v1/workloads/docker/containers/{id}/exec` (`operator+`, `WsScope::Exec`).
 pub async fn exec_container_ws(
     State(state): State<AppState>,
     meta: PtyAuditMeta,
@@ -90,7 +91,6 @@ pub async fn exec_container_ws(
     OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
-    let idle_timeout = state.config.terminal.idle_timeout;
     exec_container_ws_with_timeout(
         state,
         meta,
@@ -100,7 +100,7 @@ pub async fn exec_container_ws(
         #[cfg(any(test, feature = "test-support"))]
         ext_ws,
         ws,
-        idle_timeout,
+        None,
     )
     .await
 }
@@ -114,7 +114,7 @@ async fn exec_container_ws_with_timeout(
     headers: HeaderMap,
     #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    idle_timeout: Duration,
+    idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
@@ -153,6 +153,16 @@ async fn exec_container_ws_with_timeout(
         ));
     }
 
+    let (idle_timeout, hard_cap) = match idle_override {
+        Some(override_idle) => (override_idle, state.config.terminal.max_duration),
+        None => {
+            let policy = load_effective_workspace_policy_for_state(&state, workspace_id).await?;
+            let max_dur = Duration::from_secs(policy.terminal_max_duration_secs);
+            let idle_dur = Duration::from_secs(policy.terminal_idle_timeout_secs).min(max_dur);
+            (idle_dur, max_dur)
+        }
+    };
+
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
         .max_message_size(128 * 1024)
@@ -190,12 +200,13 @@ async fn exec_container_ws_with_timeout(
         .await?;
 
     let actor_uid = auth_user.user_id;
+    let session_id = auth_user.session_id;
     let target_id = format!("docker:{node_id}:{container_id_audit}");
     let cancel = state.shutdown.child_token();
     let (session_uuid, ws_guard) =
         state
             .active_ws
-            .register(workspace_id, actor_uid, cancel.clone());
+            .register_with_session(workspace_id, actor_uid, session_id, cancel.clone());
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;
@@ -225,15 +236,22 @@ async fn exec_container_ws_with_timeout(
         let mut recorder = state.config.terminal.recordings_s3_uri.as_ref().map(|_| {
             PtyRecorder::new(cols, rows, format!("docker-exec:{node_id}:{container_id_audit}"))
         });
-        let outcome = relay_ws_to_agent_stream_recorded(
+        let outcome = relay_ws_to_agent_stream_recorded_fenced(
             socket,
             stream,
             RelayTimeoutMode::IdleAndHardCap {
                 idle: idle_timeout,
-                hard_cap: DEFAULT_PTY_MAX_DURATION,
+                hard_cap,
             },
             cancel,
             recorder.as_mut(),
+            crate::ws_registry::WsFencingTarget {
+                pool: state.pool.clone(),
+                workspace_id,
+                user_id: actor_uid,
+                session_id,
+                host_pty_node_id: None,
+            },
         )
         .await;
         let uploaded = finalize_and_upload_recording(

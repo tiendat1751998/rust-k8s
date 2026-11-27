@@ -17,6 +17,9 @@ use crate::http::ws_keepalive::{WS_PING_SEND_TIMEOUT, WsKeepalive, WsKeepaliveAc
 use crate::inventory::pty_recording::PtyRecorder;
 use crate::terminal_relay::RelayOutcome;
 use crate::workloads::k8s_client::PinnedStream;
+use crate::ws_registry::{WsFencingTarget, check_ws_session_active};
+
+const WS_DB_FENCING_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) async fn relay_k8s_exec_ws(
     mut client_ws: WebSocket,
@@ -25,6 +28,7 @@ pub(crate) async fn relay_k8s_exec_ws(
     hard_cap: Duration,
     shutdown: CancellationToken,
     mut recorder: Option<&mut PtyRecorder>,
+    fencing: Option<WsFencingTarget>,
 ) -> RelayOutcome {
     let started = Instant::now();
     let mut exit_code = 0_i32;
@@ -35,6 +39,11 @@ pub(crate) async fn relay_k8s_exec_ws(
     tokio::pin!(idle_timer);
     tokio::pin!(hard_timer);
     let mut keepalive = WsKeepalive::new();
+    let mut fencing_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_DB_FENCING_INTERVAL,
+        WS_DB_FENCING_INTERVAL,
+    );
+    fencing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -42,6 +51,24 @@ pub(crate) async fn relay_k8s_exec_ws(
             () = shutdown.cancelled() => break,
             () = &mut hard_timer => break,
             () = &mut idle_timer => break,
+            _ = fencing_tick.tick(), if fencing.is_some() => {
+                if let Some(ref target) = fencing {
+                    match check_ws_session_active(target).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::info!(
+                                workspace_id = %target.workspace_id,
+                                user_id = %target.user_id,
+                                "terminating k8s exec WS: PG16 session or membership revoked"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "transient DB error checking k8s exec WS fencing");
+                        }
+                    }
+                }
+            }
             action = keepalive.next_action() => {
                 match action {
                     WsKeepaliveAction::TimedOut => {

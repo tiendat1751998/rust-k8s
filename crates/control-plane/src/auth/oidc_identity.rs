@@ -288,9 +288,10 @@ async fn enforce_user_login_eligible(
     }
     let now = Utc::now();
     if locked_until.is_some_and(|until| until > now) {
+        let max_lockout_secs = state.config.auth.lockout_duration_secs.max(1);
         let retry_secs = locked_until
-            .map(|until| (until - now).num_seconds().clamp(1, 900) as u64)
-            .unwrap_or(900);
+            .map(|until| (until - now).num_seconds().clamp(1, max_lockout_secs) as u64)
+            .unwrap_or(max_lockout_secs as u64);
         record_failed_auth_audit(
             &state.pool,
             state.audit_chain_key.as_bytes(),

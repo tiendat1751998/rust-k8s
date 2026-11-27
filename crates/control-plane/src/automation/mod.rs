@@ -2,19 +2,12 @@
 
 pub mod audit;
 pub mod audit_siem;
-pub mod audit_verify;
-pub mod channel_test;
 pub mod dispatch;
 pub mod invitations;
-pub mod invitations_dto;
-pub mod member_dto;
 pub mod members;
-pub mod playbook_validation;
 pub mod playbooks;
 pub mod runner;
-mod runner_filters;
 pub mod settings;
-pub mod settings_dto;
 
 use axum::Router;
 use axum::routing::{get, patch, post};
@@ -24,13 +17,15 @@ use crate::AppState;
 
 pub use audit::AuditEventDto;
 pub use audit_siem::{AuditSiemExporter, spawn_audit_siem_worker};
-pub use channel_test::{ChannelKind, ChannelTestOutcome, TestChannelRequest, execute_channel_test};
-pub use dispatch::{PLAYBOOK_RPC_TIMEOUT, PlaybookExecutionDto, execute_playbook_command};
+pub use dispatch::{
+    ChannelKind, ChannelTestOutcome, PLAYBOOK_RPC_TIMEOUT, PlaybookExecutionDto,
+    TestChannelRequest, execute_channel_test, execute_playbook_command,
+};
 pub use invitations::{
     AcceptInvitationRequest, AcceptInvitationResponse, InviteMemberRequest, InviteMemberResponse,
 };
 pub use members::{AddWorkspaceMemberRequest, WorkspaceMemberDto, WorkspaceMemberUpdate};
-pub use playbook_validation::{
+pub use playbooks::{
     CreatePlaybookRequest, DEFAULT_COOLDOWN_SECS, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS,
     PlaybookCommand, PlaybookDto, PlaybookTriggerKind, UpdatePlaybookRequest,
     ValidatedPlaybookInput, validate_create_playbook_request,
@@ -40,9 +35,13 @@ pub use runner::{
     spawn_runner_worker,
 };
 pub use settings::{
-    RetentionPolicySummary, UpdateWorkspaceSettingsRequest, WorkspaceSettingsDto,
-    mask_workspace_settings, merge_settings_json,
+    EffectiveWorkspacePolicy, RetentionPolicySummary, UpdateWorkspaceSettingsRequest,
+    WorkspaceSettingsDto, load_effective_workspace_policy,
+    load_effective_workspace_policy_for_state, load_effective_workspace_policy_in_tx,
+    mask_workspace_settings_with_policy, merge_settings_json_with_config,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use settings::{mask_workspace_settings, merge_settings_json};
 
 /// Timeout-protected Group 9 REST routes (`/api/v1/automation/*`, `/api/v1/settings*`, `/api/v1/workspaces/members*`, `/api/v1/audit`).
 pub fn router() -> Router<AppState> {
@@ -63,7 +62,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/settings/channels/test",
-            post(channel_test::test_channel),
+            post(dispatch::test_channel),
         )
         .route(
             "/api/v1/workspaces/members",
@@ -79,10 +78,7 @@ pub fn router() -> Router<AppState> {
             post(invitations::accept_invitation),
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
-        .route(
-            "/api/v1/audit/verify-chain",
-            get(audit_verify::verify_audit_chain),
-        )
+        .route("/api/v1/audit/verify-chain", get(audit::verify_audit_chain))
 }
 
 /// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.

@@ -28,7 +28,7 @@ use core::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use common::{DomainError, IncidentId, NodeId, RuleId, WorkspaceId};
+use common::{DomainError, IncidentId, NodeId, RuleId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::{broadcast, watch};
@@ -54,9 +54,9 @@ pub use inventory::TunnelHub;
 pub use observability::{OtlpExporter, init_tracing, init_tracing_parts};
 pub use telemetry::TelemetryIngestBuffer;
 pub use workloads::k8s_pool::K8sClientPool;
-pub use ws_registry::{ActiveWsGuard, ActiveWsRegistry};
+pub use ws_registry::{ActiveWsEntrySnapshot, ActiveWsGuard, ActiveWsRegistry};
 
-const EVENT_BUS_CAPACITY: usize = 256;
+const EVENT_BUS_CAPACITY: usize = 1024;
 
 /// Returns the service metadata tuple used during bootstrap diagnostics.
 pub fn service_info() -> (&'static str, &'static str) {
@@ -133,6 +133,23 @@ pub enum SystemEvent {
         node_id: NodeId,
     },
     HostShellRevoked {
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    },
+    WsStreamRevoked {
+        workspace_id: WorkspaceId,
+        stream_id: Uuid,
+        actor_user_id: UserId,
+    },
+    AuthSessionRevoked {
+        user_id: UserId,
+        session_id: Option<Uuid>,
+    },
+    UserWorkspaceAccessRevoked {
+        workspace_id: WorkspaceId,
+        user_id: UserId,
+    },
+    AgentCertRevoked {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     },

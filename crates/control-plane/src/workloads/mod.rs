@@ -9,15 +9,9 @@ pub mod k8s_ops;
 pub mod k8s_pod_logs;
 pub mod k8s_pool;
 mod k8s_pss;
-pub mod k8s_redact;
-pub mod k8s_ssrf;
 pub mod k8s_streams;
-pub mod k8s_tls;
 pub mod rbac_scope;
 pub mod unified;
-pub mod unified_actions;
-pub mod unified_drain;
-pub mod unified_dto;
 pub mod yaml_subset;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -34,10 +28,10 @@ use crate::http::{middleware::RequestId, ok_json};
 
 use docker::DockerWorkloadsAdapter;
 use k8s_streams::pod_logs_sse;
-use unified::{inspect_unified_workload, list_unified_workloads};
-use unified_actions::{
-    apply_k8s_workload, drain_host, exec_unified_ws, restart_unified_workload,
-    rollback_k8s_workload, scale_unified_workload,
+use unified::{
+    apply_k8s_workload, drain_host, exec_unified_ws, inspect_unified_workload,
+    list_unified_workloads, restart_unified_workload, rollback_k8s_workload,
+    scale_unified_workload,
 };
 
 #[derive(Debug, Deserialize)]

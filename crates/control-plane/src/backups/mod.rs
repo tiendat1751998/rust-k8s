@@ -1,15 +1,11 @@
 //! Zero-Knowledge `X25519` backups domain module (`Group 8`: `/api/v1/backups/*`, scheduler, S3 auditor verify & step-up restore).
 
-pub mod dispatch;
-pub mod dto;
 pub mod net_guard;
 pub mod policies;
 pub mod restore;
 pub mod runs;
 pub mod s3_auditor;
-pub mod s3_sigv4;
 pub mod scheduler;
-pub mod validation;
 pub mod verify;
 
 use core::fmt;
@@ -25,14 +21,12 @@ use tokio::task::JoinHandle;
 use crate::AppState;
 use crate::error::AppError;
 
-pub use dispatch::dispatch_backup_policy;
 pub use policies::{
-    CreateBackupPolicyRequest, UpdateBackupPolicyRequest, validate_create_policy_request,
+    CreateBackupPolicyRequest, UpdateBackupPolicyRequest, next_cron_after, parse_x25519_key_b32,
+    validate_create_policy_request, validate_cron_expr, validate_dest_uri, validate_policy_name,
+    validate_target_path_or_db, validate_x25519_public_key,
 };
-pub use validation::{
-    next_cron_after, parse_x25519_key_b32, validate_cron_expr, validate_dest_uri,
-    validate_policy_name, validate_target_path_or_db, validate_x25519_public_key,
-};
+pub use runs::dispatch_backup_policy;
 
 /// Trigger origin persisted in `backup_runs.trigger_kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

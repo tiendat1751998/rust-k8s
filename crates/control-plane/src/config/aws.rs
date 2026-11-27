@@ -10,8 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::parsers;
-use super::sections::MasterEncryptionKey;
+use super::{MasterEncryptionKey, parse_optional_trimmed, trim_to_secret};
 
 const DEFAULT_ROLE_SESSION_NAME: &str = "k8sagents-control-plane";
 
@@ -288,9 +287,9 @@ fn parse_aws_with_reader<F>(mut read: F) -> anyhow::Result<AwsEnvConfig>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let access_key_id = parsers::parse_optional_trimmed(read("AWS_ACCESS_KEY_ID"));
-    let secret_access_key = read("AWS_SECRET_ACCESS_KEY").and_then(parsers::trim_to_secret);
-    let session_token = read("AWS_SESSION_TOKEN").and_then(parsers::trim_to_secret);
+    let access_key_id = parse_optional_trimmed(read("AWS_ACCESS_KEY_ID"));
+    let secret_access_key = read("AWS_SECRET_ACCESS_KEY").and_then(trim_to_secret);
+    let session_token = read("AWS_SESSION_TOKEN").and_then(trim_to_secret);
 
     ensure!(
         access_key_id.is_some() == secret_access_key.is_some(),
@@ -298,34 +297,32 @@ where
     );
 
     let web_identity_token_file =
-        parsers::parse_optional_trimmed(read("AWS_WEB_IDENTITY_TOKEN_FILE")).map(PathBuf::from);
-    let role_arn = parsers::parse_optional_trimmed(read("AWS_ROLE_ARN"));
+        parse_optional_trimmed(read("AWS_WEB_IDENTITY_TOKEN_FILE")).map(PathBuf::from);
+    let role_arn = parse_optional_trimmed(read("AWS_ROLE_ARN"));
     if let Some(ref arn) = role_arn {
         validate_role_arn(arn).map_err(anyhow::Error::msg)?;
     }
-    let role_session_name = parsers::parse_optional_trimmed(read("AWS_ROLE_SESSION_NAME"))
+    let role_session_name = parse_optional_trimmed(read("AWS_ROLE_SESSION_NAME"))
         .unwrap_or_else(|| DEFAULT_ROLE_SESSION_NAME.to_owned());
     let container_credentials_full_uri =
-        parsers::parse_optional_trimmed(read("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
+        parse_optional_trimmed(read("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
     if let Some(ref raw_uri) = container_credentials_full_uri {
         let parsed = Url::parse(raw_uri).context("invalid AWS_CONTAINER_CREDENTIALS_FULL_URI")?;
         validate_pod_identity_uri(&parsed).map_err(anyhow::Error::msg)?;
     }
     let container_authorization_token_file =
-        parsers::parse_optional_trimmed(read("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"))
-            .map(PathBuf::from);
+        parse_optional_trimmed(read("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")).map(PathBuf::from);
     let container_authorization_token =
-        read("AWS_CONTAINER_AUTHORIZATION_TOKEN").and_then(parsers::trim_to_secret);
+        read("AWS_CONTAINER_AUTHORIZATION_TOKEN").and_then(trim_to_secret);
     let container_credentials_relative_uri =
-        parsers::parse_optional_trimmed(read("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
+        parse_optional_trimmed(read("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
     let ec2_metadata_disabled = parse_aws_bool(
         read("AWS_EC2_METADATA_DISABLED"),
         "AWS_EC2_METADATA_DISABLED",
     )?;
-    let region = parsers::parse_optional_trimmed(read("AWS_REGION"))
-        .or_else(|| parsers::parse_optional_trimmed(read("AWS_DEFAULT_REGION")));
-    let secrets_manager_secret_id =
-        parsers::parse_optional_trimmed(read("SECRETS_MANAGER_SECRET_ID"));
+    let region = parse_optional_trimmed(read("AWS_REGION"))
+        .or_else(|| parse_optional_trimmed(read("AWS_DEFAULT_REGION")));
+    let secrets_manager_secret_id = parse_optional_trimmed(read("SECRETS_MANAGER_SECRET_ID"));
 
     Ok(AwsEnvConfig {
         access_key_id,
@@ -355,7 +352,7 @@ where
 }
 
 fn parse_aws_bool(raw: Option<String>, key: &str) -> anyhow::Result<bool> {
-    match parsers::parse_optional_trimmed(raw) {
+    match parse_optional_trimmed(raw) {
         None => Ok(false),
         Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
         Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => Ok(false),
@@ -366,7 +363,7 @@ fn parse_aws_bool(raw: Option<String>, key: &str) -> anyhow::Result<bool> {
 pub(super) fn parse_crypto_config(
     map: &mut HashMap<String, String>,
 ) -> anyhow::Result<CryptoConfig> {
-    let backend = match parsers::parse_optional_trimmed(map.remove("CRYPTO_BACKEND")) {
+    let backend = match parse_optional_trimmed(map.remove("CRYPTO_BACKEND")) {
         None => CryptoBackend::MasterKey,
         Some(raw) if raw.eq_ignore_ascii_case("master_key") => CryptoBackend::MasterKey,
         Some(raw) if raw.eq_ignore_ascii_case("kms") => CryptoBackend::Kms,
@@ -416,7 +413,7 @@ pub(super) fn parse_crypto_config(
     }
 
     let active_key_version =
-        match parsers::parse_optional_trimmed(map.remove("ENCRYPTION_ACTIVE_KEY_VERSION")) {
+        match parse_optional_trimmed(map.remove("ENCRYPTION_ACTIVE_KEY_VERSION")) {
             Some(raw) => {
                 let ver: u16 = raw
                     .parse()
@@ -427,7 +424,7 @@ pub(super) fn parse_crypto_config(
             None => 1,
         };
 
-    let kms_key_id = parsers::parse_optional_trimmed(map.remove("KMS_KEY_ID"));
+    let kms_key_id = parse_optional_trimmed(map.remove("KMS_KEY_ID"));
     if let Some(ref kid) = kms_key_id {
         ensure!(
             kid.len() <= 2048

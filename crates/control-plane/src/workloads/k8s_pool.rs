@@ -26,8 +26,10 @@ use sha2::{Digest, Sha256};
 use crate::aws::{AwsCredentialProvider, StsClient, generate_eks_token};
 use crate::config::AwsEnvConfig;
 use crate::error::AppError;
-use crate::workloads::k8s_ssrf::{K8sEndpointPolicy, KubeconfigCredentials, ValidatedEndpoint};
-use crate::workloads::k8s_tls::{NegotiatedProto, connect_pinned_stream_with_options};
+use crate::workloads::k8s_client::{
+    K8sEndpointPolicy, KubeconfigCredentials, NegotiatedProto, ValidatedEndpoint,
+    connect_pinned_stream_with_options,
+};
 
 const MAX_POOLED_CLUSTERS: usize = 64;
 const MAX_IDLE_H1_PER_CLUSTER: usize = 8;

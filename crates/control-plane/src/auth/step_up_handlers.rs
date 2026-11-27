@@ -17,7 +17,7 @@ use sqlx::Row;
 use subtle::ConstantTimeEq;
 
 use crate::auth::AuthRuntime;
-use crate::auth::jwt::{STEP_UP_TTL_SECS, WS_TICKET_TTL_SECS, WsScope, issue_ws_ticket};
+use crate::auth::jwt::{WsScope, issue_ws_ticket_with_ttl};
 use crate::auth::lockout::record_failed_auth_audit;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
@@ -26,6 +26,9 @@ use crate::auth::rbac::{
 };
 use crate::auth::totp::{
     consume_totp_step_atomic, decrypt_totp_with_cipher, verify_totp_code_with_step,
+};
+use crate::automation::{
+    load_effective_workspace_policy_for_state, load_effective_workspace_policy_in_tx,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -288,6 +291,10 @@ pub async fn step_up(
     .execute(&mut *tx)
     .await?;
 
+    let policy =
+        load_effective_workspace_policy_in_tx(&mut tx, &state.config, ws.workspace_id).await?;
+    let step_up_ttl_secs = policy.step_up_ttl_secs;
+
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
@@ -300,7 +307,7 @@ pub async fn step_up(
             target_type: "user",
             target_id: &auth.user_id.to_string(),
             metadata: serde_json::json!({
-                "ttl_secs": STEP_UP_TTL_SECS,
+                "ttl_secs": step_up_ttl_secs,
                 "action_bound": binding_sha256.is_some(),
             }),
             ip_addr,
@@ -326,7 +333,7 @@ pub async fn step_up(
                 sid,
                 binding_sha256,
             ),
-            Duration::from_secs(STEP_UP_TTL_SECS),
+            Duration::from_secs(step_up_ttl_secs),
         )
         .await?;
 
@@ -334,7 +341,7 @@ pub async fn step_up(
         &req_id,
         serde_json::json!({
             "step_up_token": token,
-            "expires_in_secs": STEP_UP_TTL_SECS,
+            "expires_in_secs": step_up_ttl_secs,
         }),
     )
     .into_response();
@@ -413,7 +420,9 @@ pub async fn ws_ticket(
         }
     };
 
-    let ticket = issue_ws_ticket(
+    let policy = load_effective_workspace_policy_for_state(&state, ws.workspace_id).await?;
+    let ws_ticket_ttl_secs = policy.ws_ticket_ttl_secs;
+    let ticket = issue_ws_ticket_with_ttl(
         &state,
         auth.user_id,
         auth.is_superadmin,
@@ -422,6 +431,7 @@ pub async fn ws_ticket(
         payload.scope,
         step_up_verified,
         target_id.as_deref(),
+        ws_ticket_ttl_secs,
     )
     .await?;
 
@@ -432,7 +442,7 @@ pub async fn ws_ticket(
             serde_json::json!({
                 "ticket": ticket,
                 "scope": payload.scope,
-                "expires_in_secs": WS_TICKET_TTL_SECS,
+                "expires_in_secs": ws_ticket_ttl_secs,
             }),
         ),
     ))

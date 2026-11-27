@@ -10,9 +10,6 @@ use uuid::Uuid;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 
-pub const LOCKOUT_THRESHOLD: i32 = 5;
-pub const LOCKOUT_DURATION_SECS: i64 = 15 * 60;
-
 /// Atomically reserved login attempt slot returned before Argon2id password verification.
 pub(crate) struct ReservedLoginAttempt {
     pub password_hash: String,
@@ -23,10 +20,12 @@ pub(crate) struct ReservedLoginAttempt {
 }
 
 /// Atomically consumes a login attempt slot BEFORE Argon2id runs, preventing concurrent bursts
-/// from executing more than [`LOCKOUT_THRESHOLD`] expensive hashes before lockout engages.
+/// from executing more than `threshold` expensive hashes before lockout engages.
 pub(crate) async fn reserve_login_attempt(
     pool: &PgPool,
     user_id: UserId,
+    threshold: i32,
+    duration_secs: i64,
 ) -> Result<Option<ReservedLoginAttempt>, AppError> {
     let row = sqlx::query(
         "UPDATE users \
@@ -37,7 +36,7 @@ pub(crate) async fn reserve_login_attempt(
              locked_until = CASE \
                WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() \
                           THEN 1 ELSE failed_login_count + 1 END) >= $2 \
-               THEN now() + interval '15 minutes' \
+               THEN now() + make_interval(secs => $3::double precision) \
                ELSE NULL \
              END, \
              updated_at = now() \
@@ -50,7 +49,8 @@ pub(crate) async fn reserve_login_attempt(
          RETURNING password_hash, totp_enabled, is_superadmin, failed_login_count, locked_until",
     )
     .bind(user_id.as_uuid())
-    .bind(LOCKOUT_THRESHOLD)
+    .bind(threshold.max(1))
+    .bind(duration_secs.max(1) as f64)
     .fetch_optional(pool)
     .await?;
 

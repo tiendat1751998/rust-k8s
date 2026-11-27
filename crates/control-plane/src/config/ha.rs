@@ -7,7 +7,7 @@ use anyhow::{Context, bail, ensure};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use super::parsers;
+use super::{parse_optional_trimmed, parse_range, trim_to_secret};
 
 const DEFAULT_INTERNAL_MESH_PORT: u16 = 8081;
 const MIN_INTERNAL_MESH_SECRET_BYTES: usize = 32;
@@ -76,7 +76,7 @@ impl fmt::Debug for HaConfig {
 }
 
 pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Result<HaConfig> {
-    let mode = match parsers::parse_optional_trimmed(map.remove("HA_MODE")) {
+    let mode = match parse_optional_trimmed(map.remove("HA_MODE")) {
         None => HaMode::Single,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "single" => HaMode::Single,
@@ -87,7 +87,7 @@ pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Resu
 
     let internal_mesh_shared_secret = map
         .remove("INTERNAL_MESH_SHARED_SECRET")
-        .and_then(parsers::trim_to_secret);
+        .and_then(trim_to_secret);
     if let Some(ref secret) = internal_mesh_shared_secret {
         ensure!(
             secret.expose_secret().len() >= MIN_INTERNAL_MESH_SECRET_BYTES,
@@ -108,7 +108,7 @@ pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Resu
     }
 
     let internal_mesh_bind_addr =
-        match parsers::parse_optional_trimmed(map.remove("INTERNAL_MESH_BIND_ADDR")) {
+        match parse_optional_trimmed(map.remove("INTERNAL_MESH_BIND_ADDR")) {
             Some(val) => val
                 .parse::<SocketAddr>()
                 .context("INTERNAL_MESH_BIND_ADDR must be host:port")?,
@@ -118,10 +118,8 @@ pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Resu
             ),
         };
 
-    let drain_ready_grace_secs =
-        parsers::parse_range(map, "DRAIN_READY_GRACE_SECS", 25_u64, 0, 45)?;
-    let drain_tunnel_stagger_secs =
-        parsers::parse_range(map, "DRAIN_TUNNEL_STAGGER_SECS", 5_u64, 0, 15)?;
+    let drain_ready_grace_secs = parse_range(map, "DRAIN_READY_GRACE_SECS", 25_u64, 0, 45)?;
+    let drain_tunnel_stagger_secs = parse_range(map, "DRAIN_TUNNEL_STAGGER_SECS", 5_u64, 0, 15)?;
     ensure!(
         drain_ready_grace_secs.saturating_add(drain_tunnel_stagger_secs) <= 50,
         "DRAIN_READY_GRACE_SECS + DRAIN_TUNNEL_STAGGER_SECS must be <= 50"
@@ -132,7 +130,7 @@ pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Resu
     #[cfg(not(any(test, feature = "test-support")))]
     let min_keepalive_secs = 61_u64;
 
-    let http_keepalive_secs = parsers::parse_range(
+    let http_keepalive_secs = parse_range(
         map,
         "HTTP_KEEPALIVE_TIMEOUT_SECS",
         75_u64,
@@ -152,7 +150,7 @@ pub(super) fn parse_ha_config(map: &mut HashMap<String, String>) -> anyhow::Resu
 }
 
 fn parse_replica_advertise_url(raw: Option<String>) -> anyhow::Result<Option<String>> {
-    let Some(val) = parsers::parse_optional_trimmed(raw) else {
+    let Some(val) = parse_optional_trimmed(raw) else {
         return Ok(None);
     };
     let parsed = Url::parse(&val).context("REPLICA_ADVERTISE_URL must be a valid URL")?;

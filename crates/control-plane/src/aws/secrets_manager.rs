@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::aws::AwsEnvConfig;
 
-use super::creds_parse::{read_bounded_error_body, read_bounded_payload};
+use super::creds::{read_bounded_error_body, read_bounded_payload};
 use super::{
     AwsClientError, AwsCredentialProvider, build_aws_http_client, host_header_from_url,
     require_non_empty_region,

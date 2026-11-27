@@ -20,8 +20,9 @@ use crate::AppState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
+use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
-use crate::inventory::pty_proxy::{DEFAULT_PTY_MAX_DURATION, PtyAuditMeta};
+use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
@@ -79,7 +80,7 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
                     ext_ws,
                     k8s_ov,
                     ws,
-                    idle_timeout,
+                    Some(idle_timeout),
                 )
                 .await
             },
@@ -87,7 +88,7 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
     )
 }
 
-/// `GET /api/v1/workloads/k8s/{id}/exec` (`operator+`, `WsScope::Exec`, `15m` idle timeout).
+/// `GET /api/v1/workloads/k8s/{id}/exec` (`operator+`, `WsScope::Exec`).
 #[allow(clippy::too_many_arguments)]
 pub async fn exec_k8s_ws(
     state: AppState,
@@ -99,7 +100,6 @@ pub async fn exec_k8s_ws(
     #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<K8sTestOverride>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
-    let idle_timeout = state.config.terminal.idle_timeout;
     exec_k8s_ws_with_timeout(
         state,
         meta,
@@ -111,7 +111,7 @@ pub async fn exec_k8s_ws(
         #[cfg(any(test, feature = "test-support"))]
         k8s_ov,
         ws,
-        idle_timeout,
+        None,
     )
     .await
 }
@@ -126,7 +126,7 @@ async fn exec_k8s_ws_with_timeout(
     #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
     #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<K8sTestOverride>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    idle_timeout: Duration,
+    idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     #[cfg(any(test, feature = "test-support"))]
@@ -176,6 +176,16 @@ async fn exec_k8s_ws_with_timeout(
         ticket_target.as_deref(),
         &[&full_target_id, &short_target_id],
     )?;
+
+    let (idle_timeout, hard_cap) = match idle_override {
+        Some(override_idle) => (override_idle, state.config.terminal.max_duration),
+        None => {
+            let policy = load_effective_workspace_policy_for_state(&state, workspace_id).await?;
+            let max_dur = Duration::from_secs(policy.terminal_max_duration_secs);
+            let idle_dur = Duration::from_secs(policy.terminal_idle_timeout_secs).min(max_dur);
+            (idle_dur, max_dur)
+        }
+    };
 
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
@@ -240,10 +250,11 @@ async fn exec_k8s_ws_with_timeout(
         .await?;
     let cancel = state.shutdown.child_token();
     let actor_uid = auth_user.user_id;
+    let session_id = auth_user.session_id;
     let (session_uuid, ws_guard) =
         state
             .active_ws
-            .register(workspace_id, actor_uid, cancel.clone());
+            .register_with_session(workspace_id, actor_uid, session_id, cancel.clone());
     let target_id = format!("pod:{}:{}", target.namespace, target.name);
 
     Ok(ws.on_upgrade(move |mut socket| async move {
@@ -280,9 +291,16 @@ async fn exec_k8s_ws_with_timeout(
             socket,
             k8s_ws,
             idle_timeout,
-            DEFAULT_PTY_MAX_DURATION,
+            hard_cap,
             cancel,
             recorder.as_mut(),
+            Some(crate::ws_registry::WsFencingTarget {
+                pool: state.pool.clone(),
+                workspace_id,
+                user_id: actor_uid,
+                session_id,
+                host_pty_node_id: None,
+            }),
         )
         .await;
         let uploaded =

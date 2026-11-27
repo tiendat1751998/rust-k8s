@@ -1,6 +1,5 @@
 //! Host inventory, outbound agent WebSocket tunnel hub, and per-node enrollment tokens.
 
-pub mod cluster_crypto;
 pub mod cluster_eks;
 pub mod clusters;
 pub mod hosts;
@@ -11,7 +10,6 @@ pub mod pty_proxy;
 pub mod pty_recording;
 pub mod shell_approval;
 pub mod tokens;
-pub mod tunnel_cluster;
 pub mod tunnel_fleet;
 pub mod tunnel_hub;
 pub mod tunnel_session;

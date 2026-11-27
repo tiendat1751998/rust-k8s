@@ -16,13 +16,12 @@ use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, WorkspaceContext, WorkspaceRole, generate_opaque_token, sha256_hex,
 };
+use crate::automation::load_effective_workspace_policy;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
-const DEFAULT_API_KEY_TTL_DAYS: i64 = 90;
-const MAX_API_KEY_TTL_DAYS: i64 = 365;
 const MAX_API_KEY_LIST: i64 = 100;
 const MAX_LABEL_LEN: usize = 128;
 const MAX_ALLOWED_CIDRS: usize = 32;
@@ -182,17 +181,19 @@ pub async fn create_api_key(
             }
         };
 
+    let policy =
+        load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;
+    let max_days = state.config.auth.api_key_max_ttl_days.max(1);
+    let default_days = policy.api_key_default_ttl_days.clamp(1, max_days);
     let now = Utc::now();
-    let max_expiry = now + ChronoDuration::days(MAX_API_KEY_TTL_DAYS);
+    let max_expiry = now + ChronoDuration::days(max_days);
     let expires_at = payload
         .expires_at
-        .unwrap_or_else(|| now + ChronoDuration::days(DEFAULT_API_KEY_TTL_DAYS));
+        .unwrap_or_else(|| now + ChronoDuration::days(default_days));
     if expires_at <= now || expires_at > max_expiry {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            format!(
-                "API key expires_at must be in the future and at most {MAX_API_KEY_TTL_DAYS} days out"
-            ),
+            format!("API key expires_at must be in the future and at most {max_days} days out"),
         ));
     }
 

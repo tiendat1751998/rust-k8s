@@ -260,13 +260,14 @@ pub async fn relay_ws_to_agent_stream(
     mode: RelayTimeoutMode,
     shutdown: CancellationToken,
 ) -> RelayOutcome {
-    relay_ws_to_agent_stream_with_keepalive(
+    relay_ws_to_agent_stream_inner(
         ws,
         stream,
         mode,
         shutdown,
         WS_PING_INTERVAL,
         WS_PONG_TIMEOUT,
+        None,
         None,
     )
     .await
@@ -280,7 +281,7 @@ pub async fn relay_ws_to_agent_stream_recorded(
     shutdown: CancellationToken,
     recorder: Option<&mut PtyRecorder>,
 ) -> RelayOutcome {
-    relay_ws_to_agent_stream_with_keepalive(
+    relay_ws_to_agent_stream_inner(
         ws,
         stream,
         mode,
@@ -288,11 +289,35 @@ pub async fn relay_ws_to_agent_stream_recorded(
         WS_PING_INTERVAL,
         WS_PONG_TIMEOUT,
         recorder,
+        None,
     )
     .await
 }
 
-pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
+/// Bridges a browser WS and [`AgentStreamHandle`] with recording and periodic 15s PG16 session fencing.
+pub(crate) async fn relay_ws_to_agent_stream_recorded_fenced(
+    ws: WebSocket,
+    stream: AgentStreamHandle,
+    mode: RelayTimeoutMode,
+    shutdown: CancellationToken,
+    recorder: Option<&mut PtyRecorder>,
+    fencing: crate::ws_registry::WsFencingTarget,
+) -> RelayOutcome {
+    relay_ws_to_agent_stream_inner(
+        ws,
+        stream,
+        mode,
+        shutdown,
+        WS_PING_INTERVAL,
+        WS_PONG_TIMEOUT,
+        recorder,
+        Some(fencing),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_ws_to_agent_stream_inner(
     mut ws: WebSocket,
     mut stream: AgentStreamHandle,
     mode: RelayTimeoutMode,
@@ -300,6 +325,7 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
     ping_interval: Duration,
     pong_timeout: Duration,
     mut recorder: Option<&mut PtyRecorder>,
+    fencing: Option<crate::ws_registry::WsFencingTarget>,
 ) -> RelayOutcome {
     let started = Instant::now();
     let mut exit_code = 0_i32;
@@ -316,6 +342,11 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
     tokio::pin!(idle_timer);
     tokio::pin!(hard_timer);
     let mut keepalive = WsKeepalive::with_durations(ping_interval, pong_timeout);
+    let mut fencing_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(15),
+    );
+    fencing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -323,6 +354,24 @@ pub(crate) async fn relay_ws_to_agent_stream_with_keepalive(
             () = shutdown.cancelled() => break,
             () = &mut hard_timer => break,
             () = &mut idle_timer => break,
+            _ = fencing_tick.tick(), if fencing.is_some() => {
+                if let Some(ref target) = fencing {
+                    match crate::ws_registry::check_ws_session_active(target).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::info!(
+                                workspace_id = %target.workspace_id,
+                                user_id = %target.user_id,
+                                "terminating terminal/exec WS: PG16 session, membership, or shell approval revoked"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "transient DB error checking terminal WS fencing");
+                        }
+                    }
+                }
+            }
             action = keepalive.next_action() => {
                 match action {
                     WsKeepaliveAction::TimedOut => {

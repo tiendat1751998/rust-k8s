@@ -23,9 +23,8 @@ use control_plane::ha::drain::execute_graceful_drain;
 use control_plane::ha::event_bus::publish_system_event;
 use control_plane::ha::mesh::{
     HDR_INTERNAL_GENERATION, HDR_INTERNAL_NONCE, HDR_INTERNAL_SIG, HDR_INTERNAL_TS,
-    HDR_INTERNAL_WORKSPACE_ID, MeshVerifier,
+    HDR_INTERNAL_WORKSPACE_ID, MeshServerState, MeshVerifier, internal_mesh_router,
 };
-use control_plane::ha::mesh_server::{MeshServerState, internal_mesh_router};
 use control_plane::{AlertSeverity, IncidentEventPayload, SystemEvent, build_router};
 use pg_test_helpers::{
     create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
@@ -219,6 +218,10 @@ async fn wave14a_mesh_8081_rejects_bad_hmac_expired_ts_and_replayed_nonces() {
     let hub = Arc::new(control_plane::TunnelHub::new());
     let app = internal_mesh_router(MeshServerState {
         tunnel_hub: hub,
+        active_ws: Arc::new(control_plane::ActiveWsRegistry::new()),
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused")
+            .unwrap(),
         verifier: MeshVerifier::new(Some(secret)),
         shutdown: CancellationToken::new(),
     });

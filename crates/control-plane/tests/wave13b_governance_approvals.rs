@@ -353,8 +353,17 @@ async fn pg16_invitations_non_enumeration_admin_promotion_and_live_ws_kill_switc
             assert!(c_rem.is_cancelled());
             drop(g3);
 
+            let admin_sid = control_plane::auth::jwt::verify_access_token_with_issuer(
+                &state.jwt_keys,
+                &state.config.jwt_and_totp.jwt_issuer,
+                &jwt_a,
+            )
+            .unwrap()
+            .sid;
             let c_log = state.shutdown.child_token();
-            let (_sid_l, g4) = state.active_ws.register(ws_a, admin_a, c_log.clone());
+            let (_sid_l, g4) = state
+                .active_ws
+                .register_with_session(ws_a, admin_a, admin_sid, c_log.clone());
             let (st_lo, lo_body) = api_json(&app, Method::POST, "/api/v1/auth/logout", &jwt_a, &ws_a_s, &[], None).await;
             assert_eq!(st_lo, StatusCode::OK);
             assert!(lo_body["data"]["terminated_streams"].as_u64().unwrap() >= 1);

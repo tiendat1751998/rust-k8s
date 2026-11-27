@@ -3,7 +3,6 @@
 pub mod api_keys;
 pub mod handlers;
 pub mod jwt;
-pub mod jwt_keys;
 pub mod lockout;
 pub mod oidc;
 pub mod oidc_http;
@@ -13,7 +12,6 @@ pub mod password;
 pub mod profile;
 pub mod rate_limit;
 pub mod rbac;
-pub mod rbac_setup;
 pub mod refresh;
 pub mod session_handlers;
 pub mod step_up_handlers;
@@ -34,13 +32,12 @@ use crate::AppState;
 use crate::config::BootstrapConfig;
 use crate::db::{AuditEventInsert, record_audit_event};
 
-pub use jwt::{WsScope, consume_ws_ticket};
-pub use jwt_keys::JwtKeys;
+pub use jwt::{JwtKeys, WsScope, consume_ws_ticket};
 pub use rate_limit::{AuthRateLimiter, RateLimitConfig, unknown_email_bucket_key};
 pub use rbac::{
-    AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, revoke_workspace_user_sessions,
+    AuthUser, StepUpVerified, TotpSetupUser, WorkspaceContext, WorkspaceRole,
+    revoke_workspace_user_sessions,
 };
-pub use rbac_setup::TotpSetupUser;
 
 const BOOTSTRAP_LOCK_KEY: i64 = 0x4b38_7341_646d_696e;
 const MIN_BOOTSTRAP_PASSWORD_LEN: usize = 12;

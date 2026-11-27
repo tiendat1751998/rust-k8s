@@ -1,15 +1,19 @@
 //! Session creation helper, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/me` handlers.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
+use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::auth::jwt::sign_access_token_with_config;
 use crate::auth::profile::{AuthUserProfile, ClientIp, load_user_profile, resolve_user_workspace};
 use crate::auth::rbac::{
@@ -21,8 +25,11 @@ use crate::auth::refresh::{
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
+use crate::ha::list_active_non_draining_peers;
+use crate::ha::mesh::{MeshClient, TerminateWsStreamMeshReq};
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::{AppState, SystemEvent};
 
 #[derive(Serialize)]
 struct LoginSuccessPayload {
@@ -107,19 +114,65 @@ pub async fn logout(
         .await?;
     }
 
-    if let Some(cookie_tok) = extract_refresh_cookie(&headers) {
+    let cookie_sid: Option<Uuid> = if let Some(cookie_tok) = extract_refresh_cookie(&headers) {
         let hash = sha256_hex(&cookie_tok);
-        sqlx::query(
+        sqlx::query_scalar(
             "UPDATE auth_sessions SET revoked_at = now() \
-             WHERE token_hash = $1 AND user_id = $2 AND revoked_at IS NULL",
+             WHERE token_hash = $1 AND user_id = $2 AND revoked_at IS NULL \
+             RETURNING id",
         )
         .bind(hash)
         .bind(auth.user_id.as_uuid())
-        .execute(&state.pool)
-        .await?;
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        None
+    };
+
+    let mut terminated_streams = state
+        .active_ws
+        .cancel_session(auth.user_id, auth.session_id);
+    if let Some(csid) = cookie_sid
+        && Some(csid) != auth.session_id
+    {
+        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(csid));
     }
 
-    let terminated_streams = state.active_ws.cancel_user_all(auth.user_id);
+    let mesh_secret = state
+        .config
+        .ha
+        .internal_mesh_shared_secret
+        .as_ref()
+        .map(|s| s.expose_secret().as_bytes());
+    let cluster_mode = state.config.ha.is_cluster();
+    crate::ha::event_bus::publish_system_event(
+        &state.pool,
+        &state.event_tx,
+        state.replica_id,
+        mesh_secret,
+        cluster_mode,
+        SystemEvent::AuthSessionRevoked {
+            user_id: auth.user_id,
+            session_id: auth.session_id,
+        },
+    )
+    .await;
+    if let Some(csid) = cookie_sid
+        && Some(csid) != auth.session_id
+    {
+        crate::ha::event_bus::publish_system_event(
+            &state.pool,
+            &state.event_tx,
+            state.replica_id,
+            mesh_secret,
+            cluster_mode,
+            SystemEvent::AuthSessionRevoked {
+                user_id: auth.user_id,
+                session_id: Some(csid),
+            },
+        )
+        .await;
+    }
 
     let mut resp = ok_json(
         &req_id,
@@ -136,6 +189,8 @@ pub async fn logout(
     Ok(resp)
 }
 
+const WS_TERMINATE_PEER_CONCURRENCY: usize = 8;
+
 /// `DELETE /api/v1/sessions/terminals/{stream_id}` (`admin`) — Immediately kills a live Logs/PTY/Exec stream.
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, stream_id = %stream_id))]
 pub async fn terminate_ws_stream(
@@ -147,7 +202,22 @@ pub async fn terminate_ws_stream(
     Path(stream_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
-    let Some(target_user_id) = state.active_ws.cancel_stream(ws.workspace_id, stream_id) else {
+    let target_user_id = if let Some(uid) =
+        state
+            .active_ws
+            .cancel_stream(ws.workspace_id, stream_id, auth.user_id, true)?
+    {
+        uid
+    } else if state.config.ha.is_cluster() {
+        terminate_ws_stream_on_peers(
+            &state,
+            ws.workspace_id,
+            stream_id,
+            auth.user_id,
+            auth.is_superadmin,
+        )
+        .await?
+    } else {
         return Err(AppError::new(
             ErrorCode::NotFound,
             "active WebSocket terminal stream not found in workspace",
@@ -176,6 +246,26 @@ pub async fn terminate_ws_stream(
     .await?;
     tx.commit().await?;
 
+    let mesh_secret = state
+        .config
+        .ha
+        .internal_mesh_shared_secret
+        .as_ref()
+        .map(|s| s.expose_secret().as_bytes());
+    crate::ha::event_bus::publish_system_event(
+        &state.pool,
+        &state.event_tx,
+        state.replica_id,
+        mesh_secret,
+        state.config.ha.is_cluster(),
+        SystemEvent::WsStreamRevoked {
+            workspace_id: ws.workspace_id,
+            stream_id,
+            actor_user_id: auth.user_id,
+        },
+    )
+    .await;
+
     Ok(ok_json(
         &req_id,
         json!({
@@ -183,6 +273,89 @@ pub async fn terminate_ws_stream(
             "stream_id": stream_id,
             "user_id": target_user_id,
         }),
+    ))
+}
+
+async fn terminate_ws_stream_on_peers(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    stream_id: Uuid,
+    actor_user_id: UserId,
+    is_superadmin: bool,
+) -> Result<UserId, AppError> {
+    let peers = list_active_non_draining_peers(&state.pool, state.replica_id).await?;
+    if peers.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "active WebSocket terminal stream not found in workspace",
+        ));
+    }
+
+    let mesh_client = MeshClient::new(state.config.ha.internal_mesh_shared_secret.clone())
+        .map_err(|err| {
+            AppError::new(ErrorCode::InternalError, format!("mesh client init: {err}"))
+        })?;
+    let sem = Arc::new(Semaphore::new(WS_TERMINATE_PEER_CONCURRENCY));
+    let req_body = TerminateWsStreamMeshReq {
+        stream_id,
+        actor_user_id,
+        is_superadmin,
+    };
+
+    let mut join_set = JoinSet::new();
+    for peer in peers {
+        let client = mesh_client.clone();
+        let sem_bg = Arc::clone(&sem);
+        let body = req_body.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_bg.acquire_owned().await else {
+                return Err(AppError::service_unavailable("peer RPC semaphore closed"));
+            };
+            client
+                .terminate_ws_stream(&peer.internal_url, workspace_id, &body)
+                .await
+        });
+    }
+
+    let mut found_owner: Option<UserId> = None;
+    let mut forbidden_err: Option<AppError> = None;
+    let mut peer_error = false;
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(resp)) if resp.terminated => {
+                found_owner = Some(resp.target_user_id.unwrap_or(actor_user_id));
+                join_set.abort_all();
+                break;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                if err.code() == ErrorCode::Forbidden && forbidden_err.is_none() {
+                    forbidden_err = Some(err);
+                } else {
+                    peer_error = true;
+                }
+            }
+            Err(_) => {
+                peer_error = true;
+            }
+        }
+    }
+
+    if let Some(owner) = found_owner {
+        return Ok(owner);
+    }
+    if let Some(err) = forbidden_err {
+        return Err(err);
+    }
+    if peer_error {
+        return Err(AppError::service_unavailable(
+            "peer control-plane replica unreachable while terminating WebSocket stream",
+        ));
+    }
+    Err(AppError::new(
+        ErrorCode::NotFound,
+        "active WebSocket terminal stream not found in workspace",
     ))
 }
 

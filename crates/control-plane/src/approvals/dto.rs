@@ -27,7 +27,6 @@ pub const ACTION_SETTINGS_SECURITY_DOWNGRADE: &str = "settings.security_downgrad
 pub const ACTION_PLAYBOOK_TRIGGER: &str = "automation.playbook.trigger";
 pub const ACTION_K8S_KUBE_SYSTEM_MUTATE: &str = "k8s.kube_system.mutate";
 
-const DEFAULT_APPROVAL_TTL_SECS: i64 = 900;
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
 
@@ -157,11 +156,12 @@ pub(crate) fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], AppError> {
     Ok(out)
 }
 
-pub(crate) fn validate_action_and_target(
+pub(crate) fn validate_action_and_target_with_default(
     action_kind: &str,
     target_id: &str,
     reason: Option<&str>,
     ttl_secs: Option<i64>,
+    default_ttl_secs: i64,
 ) -> Result<(String, String, Option<String>, i64), AppError> {
     let action = action_kind.trim().to_ascii_lowercase();
     if action.is_empty()
@@ -192,7 +192,7 @@ pub(crate) fn validate_action_and_target(
         Some(r) => Some(r.to_owned()),
         None => None,
     };
-    let ttl = ttl_secs.unwrap_or(DEFAULT_APPROVAL_TTL_SECS);
+    let ttl = ttl_secs.unwrap_or(default_ttl_secs);
     if !(MIN_APPROVAL_TTL_SECS..=MAX_APPROVAL_TTL_SECS).contains(&ttl) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,

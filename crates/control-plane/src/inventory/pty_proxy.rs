@@ -26,6 +26,7 @@ use crate::approvals::{ACTION_HOST_PTY, canonical_payload_sha256, consume_four_e
 use crate::auth::WorkspaceContext;
 use crate::auth::profile::ClientIp;
 use crate::auth::{WorkspaceRole, WsScope};
+use crate::automation::load_effective_workspace_policy_for_state;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -38,7 +39,7 @@ use crate::terminal_relay::{
 };
 use crate::terminal_relay::{
     RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
-    relay_ws_to_agent_stream_recorded, verify_ws_ticket_target,
+    relay_ws_to_agent_stream_recorded_fenced, verify_ws_ticket_target,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
@@ -115,7 +116,7 @@ struct PtyUpgradeTarget {
     headers: HeaderMap,
     #[cfg(any(test, feature = "test-support"))]
     ext_ws: Option<WorkspaceContext>,
-    max_duration: Duration,
+    max_duration_override: Option<Duration>,
     #[cfg(any(test, feature = "test-support"))]
     audit_backend: PtyAuditBackend,
 }
@@ -152,7 +153,7 @@ pub fn pty_stream_router_with_options(
                             query,
                             headers,
                             ext_ws,
-                            max_duration,
+                            max_duration_override: Some(max_duration),
                             audit_backend: backend,
                         },
                         ws,
@@ -164,7 +165,7 @@ pub fn pty_stream_router_with_options(
     )
 }
 
-/// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
+/// `GET /api/v1/hosts/{id}/pty` (`admin` + `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
 #[cfg(any(test, feature = "test-support"))]
 #[tracing::instrument(skip(state, query, headers, ws, ext_ws), fields(node_id = %node_id))]
 pub async fn host_pty_ws(
@@ -184,7 +185,7 @@ pub async fn host_pty_ws(
             query,
             headers,
             ext_ws,
-            max_duration: DEFAULT_PTY_MAX_DURATION,
+            max_duration_override: None,
             audit_backend: PtyAuditBackend::Postgres,
         },
         ws,
@@ -192,7 +193,7 @@ pub async fn host_pty_ws(
     .await
 }
 
-/// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
+/// `GET /api/v1/hosts/{id}/pty` (`admin` + `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
 #[cfg(not(any(test, feature = "test-support")))]
 #[tracing::instrument(skip(state, query, headers, ws), fields(node_id = %node_id))]
 pub async fn host_pty_ws(
@@ -210,7 +211,7 @@ pub async fn host_pty_ws(
             node_id,
             query,
             headers,
-            max_duration: DEFAULT_PTY_MAX_DURATION,
+            max_duration_override: None,
         },
         ws,
     )
@@ -229,7 +230,7 @@ async fn host_pty_ws_with_timeout(
         headers,
         #[cfg(any(test, feature = "test-support"))]
         ext_ws,
-        max_duration,
+        max_duration_override,
         #[cfg(any(test, feature = "test-support"))]
         audit_backend,
     } = target;
@@ -311,6 +312,19 @@ async fn host_pty_ws_with_timeout(
     )
     .await?;
 
+    let (idle, hard_cap) = match max_duration_override {
+        Some(override_max) => (
+            state.config.terminal.idle_timeout.min(override_max),
+            override_max,
+        ),
+        None => {
+            let policy = load_effective_workspace_policy_for_state(&state, workspace_id).await?;
+            let max_dur = Duration::from_secs(policy.terminal_max_duration_secs);
+            let idle_dur = Duration::from_secs(policy.terminal_idle_timeout_secs).min(max_dur);
+            (idle_dur, max_dur)
+        }
+    };
+
     let ws = ws_res
         .map_err(|rej| AppError::new(ErrorCode::InvalidInput, rej.body_text()))?
         .max_message_size(128 * 1024)
@@ -329,12 +343,16 @@ async fn host_pty_ws_with_timeout(
         .await?;
 
     let user_id = auth_user.user_id;
+    let session_id = auth_user.session_id;
     let target_id = node_id.to_string();
     let cancel = state.shutdown.child_token();
-    let (session_uuid, ws_guard) =
-        state
-            .active_ws
-            .register_host_pty(workspace_id, user_id, node_id, cancel.clone());
+    let (session_uuid, ws_guard) = state.active_ws.register_host_pty_with_session(
+        workspace_id,
+        user_id,
+        session_id,
+        node_id,
+        cancel.clone(),
+    );
     if !lookup_node_host_shell(&state, workspace_id, node_id).await? {
         if let Err(err) = stream.close().await {
             tracing::debug!(error = ?err, %node_id, "closed PTY stream after concurrent revocation");
@@ -371,10 +389,21 @@ async fn host_pty_ws_with_timeout(
         .recordings_s3_uri
         .as_ref()
         .map(|_| PtyRecorder::new(cols, rows, format!("host-pty:{node_id}")));
-    let idle = state.config.terminal.idle_timeout.min(max_duration);
-    let outcome = relay_ws_to_agent_stream_recorded(
-        socket, stream, RelayTimeoutMode::IdleAndHardCap { idle, hard_cap: max_duration }, cancel, recorder.as_mut(),
-    ).await;
+    let outcome = relay_ws_to_agent_stream_recorded_fenced(
+        socket,
+        stream,
+        RelayTimeoutMode::IdleAndHardCap { idle, hard_cap },
+        cancel,
+        recorder.as_mut(),
+        crate::ws_registry::WsFencingTarget {
+            pool: state.pool.clone(),
+            workspace_id,
+            user_id,
+            session_id,
+            host_pty_node_id: Some(node_id),
+        },
+    )
+    .await;
     let uploaded = finalize_and_upload_recording(&state, workspace_id, "host-pty", session_uuid, recorder).await;
     let mut close_audit = build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome);
     attach_recording_metadata(&mut close_audit.metadata, uploaded.as_ref());

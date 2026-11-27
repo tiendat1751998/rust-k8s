@@ -1,15 +1,18 @@
 //! `PATCH /api/v1/hosts/{id}/shell-approval` — Admin + bound Step-Up + optional 4-Eyes gate for Host PTY approval.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::{ErrorCode, NodeId};
+use common::{ErrorCode, NodeId, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
@@ -229,9 +232,9 @@ pub async fn update_host_shell_approval(
     ))
 }
 
-/// Spawns a replica-local listener cancelling live Host PTYs and clearing `ActiveSession`
-/// telemetry whenever `SystemEvent::HostShellRevoked` arrives (locally or via `pg_notify`).
-pub fn spawn_host_shell_revocation_listener(
+/// Spawns a replica-local listener cancelling live WS/PTY sessions and agent tunnels across
+/// all revocation `SystemEvent`s, plus full PG16 reconciliation on `RecvError::Lagged`.
+pub fn spawn_ws_revocation_listener(
     state: AppState,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
@@ -249,9 +252,34 @@ pub fn spawn_host_shell_revocation_listener(
                                 tracing::info!(workspace_id = %workspace_id, node_id = %node_id, cancelled, "cancelled live host PTY sessions after shell revocation");
                             }
                         }
+                        Ok(crate::SystemEvent::WsStreamRevoked { workspace_id, stream_id, actor_user_id }) => {
+                            if let Ok(Some(_)) = state.active_ws.cancel_stream(workspace_id, stream_id, actor_user_id, true) {
+                                tracing::info!(workspace_id = %workspace_id, %stream_id, "cancelled live WS stream after revocation event");
+                            }
+                        }
+                        Ok(crate::SystemEvent::AuthSessionRevoked { user_id, session_id }) => {
+                            let cancelled = state.active_ws.cancel_session(user_id, session_id);
+                            if cancelled > 0 {
+                                tracing::info!(%user_id, ?session_id, cancelled, "cancelled live WS streams after auth session revocation");
+                            }
+                        }
+                        Ok(crate::SystemEvent::UserWorkspaceAccessRevoked { workspace_id, user_id }) => {
+                            let cancelled = state.active_ws.cancel_user_workspace(workspace_id, user_id);
+                            if cancelled > 0 {
+                                tracing::info!(%workspace_id, %user_id, cancelled, "cancelled live WS streams after workspace access revocation");
+                            }
+                        }
+                        Ok(crate::SystemEvent::AgentCertRevoked { workspace_id, node_id }) => {
+                            if state.tunnel_hub.fence_local_node_if_generation_lte(workspace_id, node_id, i64::MAX).await {
+                                tracing::info!(%workspace_id, %node_id, "fenced local agent tunnel after cert revocation event");
+                            }
+                        }
                         Ok(_) => {}
                         Err(RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "host shell revocation listener lagged on SystemEvent broadcast");
+                            tracing::warn!(skipped, "WS revocation listener lagged on SystemEvent broadcast; reconciling active streams against PG16");
+                            if let Err(err) = reconcile_active_ws_after_lag(&state).await {
+                                tracing::warn!(error = ?err, "WS revocation lag reconciliation failed");
+                            }
                         }
                         Err(RecvError::Closed) => break,
                     }
@@ -259,4 +287,95 @@ pub fn spawn_host_shell_revocation_listener(
             }
         }
     })
+}
+
+/// Backward-compatible alias starting [`spawn_ws_revocation_listener`].
+pub fn spawn_host_shell_revocation_listener(
+    state: AppState,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    spawn_ws_revocation_listener(state, shutdown)
+}
+
+async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError> {
+    let entries = state.active_ws.active_entries_snapshot();
+    if !entries.is_empty() {
+        let mut sid_users: HashMap<Uuid, UserId> = HashMap::new();
+        let mut user_ids_set: HashSet<Uuid> = HashSet::new();
+        let mut ws_user_pairs: HashSet<(WorkspaceId, UserId)> = HashSet::new();
+        for entry in &entries {
+            if let Some(sid) = entry.session_id {
+                sid_users.insert(sid, entry.user_id);
+            }
+            user_ids_set.insert(entry.user_id.as_uuid());
+            ws_user_pairs.insert((entry.workspace_id, entry.user_id));
+        }
+
+        if !sid_users.is_empty() {
+            let sid_list: Vec<Uuid> = sid_users.keys().copied().collect();
+            let active_sids: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM auth_sessions \
+                 WHERE id = ANY($1) AND revoked_at IS NULL AND expires_at > now()",
+            )
+            .bind(&sid_list)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .collect();
+            for (sid, uid) in sid_users {
+                if !active_sids.contains(&sid) {
+                    state.active_ws.cancel_session(uid, Some(sid));
+                }
+            }
+        }
+
+        let user_id_list: Vec<Uuid> = user_ids_set.into_iter().collect();
+        let superadmins: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM users WHERE id = ANY($1) AND is_active = true AND is_superadmin = true",
+        )
+        .bind(&user_id_list)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .collect();
+
+        let member_rows = sqlx::query(
+            "SELECT workspace_id, user_id FROM workspace_members WHERE user_id = ANY($1)",
+        )
+        .bind(&user_id_list)
+        .fetch_all(&state.pool)
+        .await?;
+        let mut member_pairs: HashSet<(WorkspaceId, UserId)> = HashSet::new();
+        for row in member_rows {
+            let ws_id = WorkspaceId::from_uuid(row.try_get::<Uuid, _>("workspace_id")?);
+            let uid = UserId::from_uuid(row.try_get::<Uuid, _>("user_id")?);
+            member_pairs.insert((ws_id, uid));
+        }
+
+        for (ws_id, uid) in ws_user_pairs {
+            if !superadmins.contains(&uid.as_uuid()) && !member_pairs.contains(&(ws_id, uid)) {
+                state.active_ws.cancel_user_workspace(ws_id, uid);
+            }
+        }
+    }
+
+    for (ws_id, node_id) in state.active_ws.active_host_pty_pairs() {
+        let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+        let approved: Option<bool> = sqlx::query_scalar(
+            "SELECT host_shell_approved FROM nodes WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(node_id.as_uuid())
+        .bind(ws_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if approved != Some(true) {
+            state
+                .tunnel_hub
+                .set_host_shell_approved(ws_id, node_id, false);
+            state.active_ws.cancel_host_ptys(ws_id, node_id);
+        }
+    }
+
+    Ok(())
 }

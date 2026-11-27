@@ -18,8 +18,7 @@ use crate::auth::AuthRuntime;
 use crate::auth::lockout::record_failed_auth_audit;
 use crate::auth::password::{MAX_PASSWORD_BYTES, verify_password};
 use crate::auth::profile::{ClientIp, resolve_user_workspace};
-use crate::auth::rbac::parse_optional_workspace_header;
-use crate::auth::rbac_setup::TotpSetupUser;
+use crate::auth::rbac::{TotpSetupUser, parse_optional_workspace_header};
 use crate::auth::totp::{
     consume_totp_step_atomic, decrypt_totp_with_cipher, generate_recovery_codes,
     generate_totp_enrollment_with_cipher, verify_totp_code_with_step,

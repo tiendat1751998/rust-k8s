@@ -21,9 +21,8 @@ use control_plane::inventory::clusters::{
 use control_plane::workloads::k8s_client::{
     K8S_CONNECT_TIMEOUT, K8sClient, K8sEndpointPolicy, is_ssrf_blocked_ip,
     is_ssrf_blocked_ip_with_cidrs, resolve_and_pin, resolve_and_pin_with_cidrs,
-    validate_api_endpoint,
+    validate_api_endpoint, validate_api_endpoint_with_cidrs,
 };
-use control_plane::workloads::k8s_ssrf::validate_api_endpoint_with_cidrs;
 use control_plane::{EphemeralTokenPayload, build_router};
 use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
 use pg_test_helpers::{

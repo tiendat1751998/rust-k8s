@@ -70,6 +70,19 @@ impl AppError {
         err
     }
 
+    pub fn service_unavailable(client_message: impl Into<String>) -> Self {
+        let msg = client_message.into();
+        Self::from_inner(AppErrorInner {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: ErrorCode::AgentUnreachable,
+            client_message: msg.clone(),
+            details: None,
+            request_id: None,
+            retry_after_secs: Some(2),
+            log: ErrorLog::Warn(msg),
+        })
+    }
+
     pub const fn code(&self) -> ErrorCode {
         self.0.code
     }

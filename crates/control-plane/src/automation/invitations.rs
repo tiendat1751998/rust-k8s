@@ -1,5 +1,6 @@
 //! Non-enumerating workspace invitations (`POST /api/v1/members/invite`, `POST /api/v1/invitations/accept`).
 
+use core::fmt;
 use std::net::IpAddr;
 
 use axum::Json;
@@ -9,14 +10,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{ErrorCode, UserId, WorkspaceId};
-use secrecy::ExposeSecret;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::alerts::rule_validation::map_json_rejection;
+use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_MEMBER_INVITE_ADMIN, ConsumedApprovalAudit, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx,
@@ -25,17 +29,14 @@ use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, parse_optional_workspace_header,
 };
+use crate::automation::load_effective_workspace_policy;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 
-pub use super::invitations_dto::{
-    AcceptInvitationRequest, AcceptInvitationResponse, InviteMemberRequest, InviteMemberResponse,
-};
-use super::invitations_dto::{generate_invite_token, normalize_invite_email, parse_invite_token};
-
-const DEFAULT_INVITE_TTL_SECS: i64 = 7 * 86_400;
+const INVITE_TOKEN_PREFIX: &str = "k8si_";
+const INVITE_SECRET_HEX_LEN: usize = 64;
 const MIN_INVITE_TTL_SECS: i64 = 60;
 const MAX_INVITE_TTL_SECS: i64 = 30 * 86_400;
 
@@ -53,7 +54,9 @@ pub async fn invite_member(
     ws.require(WorkspaceRole::Admin)?;
     let req = map_json_rejection(payload)?;
     let email = normalize_invite_email(&req.email)?;
-    let ttl = req.expires_in_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+    let policy =
+        load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;
+    let ttl = req.expires_in_secs.unwrap_or(policy.invite_ttl_secs);
     if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -371,4 +374,104 @@ pub(crate) async fn consume_admin_role_guards_in_tx(
     )
     .await?;
     Ok(audit)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteMemberRequest {
+    pub email: String,
+    pub role: WorkspaceRole,
+    #[serde(default)]
+    pub expires_in_secs: Option<i64>,
+}
+
+/// Uniform `202 Accepted` response returned without querying `users` or leaking cross-tenant PII.
+#[derive(Clone, Serialize)]
+pub struct InviteMemberResponse {
+    pub invited: bool,
+    pub invitation_id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub role: WorkspaceRole,
+    pub expires_at: DateTime<Utc>,
+    pub token: String,
+}
+
+impl fmt::Debug for InviteMemberResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteMemberResponse")
+            .field("invited", &self.invited)
+            .field("invitation_id", &self.invitation_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("role", &self.role)
+            .field("expires_at", &self.expires_at)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptInvitationRequest {
+    pub token: SecretString,
+}
+
+impl fmt::Debug for AcceptInvitationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptInvitationRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AcceptInvitationResponse {
+    pub accepted: bool,
+    pub workspace_id: WorkspaceId,
+    pub user_id: UserId,
+    pub role: WorkspaceRole,
+}
+
+pub(crate) fn generate_invite_token(workspace_id: WorkspaceId) -> String {
+    let mut secret_bytes = [0_u8; 32];
+    OsRng.fill_bytes(&mut secret_bytes);
+    format!(
+        "{INVITE_TOKEN_PREFIX}{}_{}",
+        workspace_id.as_uuid(),
+        hex::encode(secret_bytes)
+    )
+}
+
+pub(crate) fn parse_invite_token(raw: &str) -> Option<(WorkspaceId, [u8; 32])> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(INVITE_TOKEN_PREFIX)?;
+    let (ws_str, hex_secret) = rest.split_once('_')?;
+    if ws_str.len() != 36 || hex_secret.len() != INVITE_SECRET_HEX_LEN {
+        return None;
+    }
+    if !hex_secret
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let workspace_id = ws_str.parse::<WorkspaceId>().ok()?;
+    let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+    Some((workspace_id, digest))
+}
+
+pub(crate) fn normalize_invite_email(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 254
+        || !normalized.contains('@')
+        || normalized
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "invite email must be a valid email address",
+        ));
+    }
+    Ok(normalized)
 }

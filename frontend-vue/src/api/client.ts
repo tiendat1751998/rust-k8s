@@ -9,7 +9,7 @@ const IDENTITY_BOOTSTRAP_PATHS = new Set([
   '/api/v1/auth/logout',
   '/api/v1/auth/me',
 ]);
-const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz', '/metrics']);
+const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz']);
 
 export type ErrorCode =
   | 'INVALID_INPUT' | 'INVALID_CURSOR' | 'UNAUTHORIZED' | 'TOKEN_EXPIRED'

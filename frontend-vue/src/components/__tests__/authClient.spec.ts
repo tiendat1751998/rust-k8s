@@ -460,6 +460,7 @@ describe('T013 Auth, API Client & Router Guards', () => {
     vi.stubGlobal('WebSocket', class { constructor(url: string) { createdWs.push(url); } } as unknown as typeof WebSocket);
 
     await expect(apiClient.request('/api/v1/hosts')).rejects.toMatchObject({ name: 'ApiError', status: 400, code: 'INVALID_INPUT' });
+    await expect(apiClient.request('/metrics')).rejects.toMatchObject({ name: 'ApiError', status: 400, code: 'INVALID_INPUT' });
     await expect(streamPodLogsSse({ namespace: 'default', pod: 'pod-1' }, () => {}, new AbortController().signal)).rejects.toBeInstanceOf(ApiError);
     expect(fetchSpy).not.toHaveBeenCalled();
 

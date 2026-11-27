@@ -83,28 +83,27 @@ export async function fetchNodeMetricsSeries(
   );
 }
 
-function parsePrometheusGauge(text: string, metricName: string): number | null {
-  const re = new RegExp(`^${metricName}\\s+([0-9.eE+-]+)$`, 'm');
-  const match = re.exec(text);
-  if (!match) return null;
-  const parsed = Number.parseFloat(match[1]);
-  return Number.isFinite(parsed) ? parsed : null;
+interface ReadyzPayload {
+  status?: unknown;
+  checks?: {
+    tunnel_hub?: unknown;
+  } | null;
 }
 
-export async function fetchPrometheusMetricsSnapshot(
+export async function fetchReadinessSnapshot(
   signal?: AbortSignal,
 ): Promise<ControlPlaneMetricsSnapshot | null> {
   try {
-    const response = await fetch('/metrics', { method: 'GET', signal });
-    if (!response.ok) return null;
-    const text = await response.text();
-    const agents = parsePrometheusGauge(text, 'control_plane_tunnel_agents_connected');
-    const hub = parsePrometheusGauge(text, 'control_plane_tunnel_hub_up');
-    const ready = parsePrometheusGauge(text, 'control_plane_ready');
+    const response = await fetch('/readyz', { method: 'GET', signal });
+    if (!response.ok && response.status !== 503) return null;
+    const body = (await response.json()) as ReadyzPayload | null;
+    if (!body || typeof body !== 'object' || typeof body.status !== 'string') {
+      return null;
+    }
     return {
-      agentsConnected: agents,
-      tunnelHubUp: hub === null ? null : hub >= 1,
-      ready: ready === null ? null : ready >= 1,
+      agentsConnected: null,
+      tunnelHubUp: body.checks?.tunnel_hub === 'ok',
+      ready: body.status === 'ready',
     };
   } catch {
     return null;

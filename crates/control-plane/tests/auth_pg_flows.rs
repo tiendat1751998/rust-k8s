@@ -9,13 +9,13 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::{UserId, WorkspaceId};
-use control_plane::auth::jwt::sign_access_token;
+use control_plane::auth::jwt::{sign_access_token, verify_access_token};
 use control_plane::auth::password::hash_password;
-use control_plane::auth::revoke_workspace_user_sessions;
+use control_plane::auth::{WsScope, consume_ws_ticket, revoke_workspace_user_sessions};
 use control_plane::config::AppConfig;
 use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::{AppState, build_router};
+use control_plane::{AppState, SystemEvent, build_router};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -324,12 +324,30 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
 
         let (st, hdrs2, body2) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
         assert_eq!(st, StatusCode::OK);
-        assert!(body2["data"]["access_token"].as_str().is_some());
+        let jwt2 = body2["data"]["access_token"].as_str().unwrap();
+        let sid2 = verify_access_token(&state.jwt_keys, jwt2).unwrap().sid;
         let cookie2 = extract_cookie_pair(&hdrs2, "k8sagents_refresh").unwrap();
         assert_ne!(cookie1, cookie2);
 
+        let c_refresh_ws = state.shutdown.child_token();
+        let (_sid_ref_ws, _g_ref_ws) = state
+            .active_ws
+            .register_with_session(ws_a, user_a, sid2, c_refresh_ws.clone());
+        let mut reuse_ev_rx = state.event_tx.subscribe();
         let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/refresh", vec![("cookie", &cookie1)], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(
+            c_refresh_ws.is_cancelled(),
+            "refresh reuse must immediately cancel active rotated session WS streams"
+        );
+        let mut saw_refresh_revoked = false;
+        while let Ok(ev) = reuse_ev_rx.try_recv() {
+            if matches!(ev, SystemEvent::AuthSessionRevoked { user_id: u, session_id: s } if u == user_a && s == sid2)
+            {
+                saw_refresh_revoked = true;
+            }
+        }
+        assert!(saw_refresh_revoked, "refresh reuse must publish AuthSessionRevoked");
         let mut tx_aud = begin_workspace_tx(&app_pool, ws_a)
             .await
             .map_err(|e| format!("audit tx: {e}"))?;
@@ -409,8 +427,44 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = authed_json(&app, Method::POST, "/api/v1/auth/totp/verify", &raw_key, &ws_a_s, Some(json!({ "code": "000000" }))).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st_wt, wt_ak) = authed_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/ws-ticket",
+            &raw_key,
+            &ws_a_s,
+            Some(json!({ "scope": "logs" })),
+        )
+        .await;
+        assert_eq!(st_wt, StatusCode::OK);
+        let ak_ticket = wt_ak["data"]["ticket"].as_str().unwrap();
+        let (ak_ws_user, _, _) = consume_ws_ticket(&state, ak_ticket, WsScope::Logs, ws_a)
+            .await
+            .unwrap();
+        let key_uuid = Uuid::parse_str(&key_id).unwrap();
+        assert_eq!(ak_ws_user.ws_session_id(), Some(key_uuid));
+        let c_ak_ws = state.shutdown.child_token();
+        let (_sid_ak_ws, _g_ak_ws) = state.active_ws.register_with_session(
+            ws_a,
+            ak_ws_user.user_id,
+            ak_ws_user.ws_session_id(),
+            c_ak_ws.clone(),
+        );
+        let mut ak_ev_rx = state.event_tx.subscribe();
         let (st, _) = authed_json(&app, Method::DELETE, &format!("/api/v1/auth/api-keys/{key_id}"), &jwt, &ws_a_s, None).await;
         assert_eq!(st, StatusCode::OK);
+        assert!(
+            c_ak_ws.is_cancelled(),
+            "revoking API key must immediately cancel WS streams opened via its ws-ticket"
+        );
+        let mut saw_ak_revoked = false;
+        while let Ok(ev) = ak_ev_rx.try_recv() {
+            if matches!(ev, SystemEvent::AuthSessionRevoked { user_id: u, session_id: Some(k) } if u == user_a && k == key_uuid)
+            {
+                saw_ak_revoked = true;
+            }
+        }
+        assert!(saw_ak_revoked, "revoke_api_key must publish AuthSessionRevoked");
         let (st, _) = authed_json(&app, Method::GET, "/api/v1/auth/me", &raw_key, &ws_a_s, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 

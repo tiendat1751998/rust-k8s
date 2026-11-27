@@ -200,7 +200,7 @@ async fn exec_container_ws_with_timeout(
         .await?;
 
     let actor_uid = auth_user.user_id;
-    let session_id = auth_user.session_id;
+    let session_id = auth_user.ws_session_id();
     let target_id = format!("docker:{node_id}:{container_id_audit}");
     let cancel = state.shutdown.child_token();
     let (session_uuid, ws_guard) =

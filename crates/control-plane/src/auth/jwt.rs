@@ -515,10 +515,12 @@ pub async fn consume_ws_ticket(
         ));
     }
 
+    let ticket_sid = (payload.session_id != Uuid::nil()).then_some(payload.session_id);
     let auth_user = AuthUser {
         user_id: payload.user_id,
         is_superadmin: meta.is_superadmin,
-        session_id: (payload.session_id != Uuid::nil()).then_some(payload.session_id),
+        session_id: ticket_sid,
+        token_session_id: ticket_sid,
     };
     Ok((auth_user, meta.step_up_verified, meta.target_id))
 }

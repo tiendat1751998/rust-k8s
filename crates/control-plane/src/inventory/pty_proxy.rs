@@ -343,7 +343,7 @@ async fn host_pty_ws_with_timeout(
         .await?;
 
     let user_id = auth_user.user_id;
-    let session_id = auth_user.session_id;
+    let session_id = auth_user.ws_session_id();
     let target_id = node_id.to_string();
     let cancel = state.shutdown.child_token();
     let (session_uuid, ws_guard) = state.active_ws.register_host_pty_with_session(

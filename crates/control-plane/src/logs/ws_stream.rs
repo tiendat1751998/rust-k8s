@@ -186,11 +186,12 @@ pub async fn logs_stream_ws(
         .open_stream_in_workspace(workspace_id, node_id, cmd)
         .await?;
 
+    let session_id = auth_user.ws_session_id();
     let shutdown = state.shutdown.child_token();
     let (_stream_id, ws_guard) = state.active_ws.register_with_session(
         workspace_id,
         auth_user.user_id,
-        auth_user.session_id,
+        session_id,
         shutdown.clone(),
     );
     Ok(ws
@@ -203,7 +204,7 @@ pub async fn logs_stream_ws(
                 pool: state.pool.clone(),
                 workspace_id,
                 user_id: auth_user.user_id,
-                session_id: auth_user.session_id,
+                session_id,
                 host_pty_node_id: None,
             };
             run_logs_ws(socket, stream_handle, shutdown, Some(fencing)).await;

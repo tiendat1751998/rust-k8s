@@ -315,6 +315,7 @@ async fn delete_host_and_issue_token_enforce_rbac_and_step_up_gates_without_pg()
                     user_id,
                     is_superadmin: false,
                     session_id: Some(Uuid::new_v4()),
+                    token_session_id: None,
                 })),
             stream_router(),
         )

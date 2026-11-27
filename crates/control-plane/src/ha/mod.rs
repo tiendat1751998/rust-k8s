@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const REPLICA_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const STALE_REPLICA_CLEANUP_SECS: i64 = 60;
+pub const STALE_REPLICA_CLEANUP_SECS: i64 = 60;
 
 /// Parameters for registering a live agent tunnel route in `node_tunnel_routes`.
 #[derive(Debug, Clone)]
@@ -64,18 +64,37 @@ pub async fn list_active_non_draining_peers(
     pool: &PgPool,
     self_replica_id: Uuid,
 ) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
+    list_peers_filtered(pool, self_replica_id, STALE_REPLICA_CLEANUP_SECS, true).await
+}
+
+/// Lists all active peer replicas (including draining replicas during drain grace) excluding `self_replica_id`.
+pub async fn list_active_peers(
+    pool: &PgPool,
+    self_replica_id: Uuid,
+    ttl_secs: i64,
+) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
+    list_peers_filtered(pool, self_replica_id, ttl_secs, false).await
+}
+
+async fn list_peers_filtered(
+    pool: &PgPool,
+    self_replica_id: Uuid,
+    ttl_secs: i64,
+    exclude_draining: bool,
+) -> Result<Vec<ActivePeerReplica>, sqlx::Error> {
     let rows = sqlx::query(
         r#"
         SELECT replica_id, internal_url
         FROM control_plane_replicas
         WHERE replica_id <> $1
-          AND draining = false
+          AND ($3::bool = false OR draining = false)
           AND heartbeat_at >= now() - ($2 * interval '1 second')
         ORDER BY replica_id ASC
         "#,
     )
     .bind(self_replica_id)
-    .bind(STALE_REPLICA_CLEANUP_SECS)
+    .bind(ttl_secs)
+    .bind(exclude_draining)
     .fetch_all(pool)
     .await?;
 

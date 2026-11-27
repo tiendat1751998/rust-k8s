@@ -356,6 +356,7 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
                 user_id: body_uid,
                 is_superadmin: false,
                 session_id: Some(Uuid::new_v4()),
+                token_session_id: None,
             })),
         Router::new(),
     );

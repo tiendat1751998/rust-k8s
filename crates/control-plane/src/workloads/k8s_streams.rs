@@ -250,7 +250,7 @@ async fn exec_k8s_ws_with_timeout(
         .await?;
     let cancel = state.shutdown.child_token();
     let actor_uid = auth_user.user_id;
-    let session_id = auth_user.session_id;
+    let session_id = auth_user.ws_session_id();
     let (session_uuid, ws_guard) =
         state
             .active_ws

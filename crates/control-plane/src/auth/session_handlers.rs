@@ -25,8 +25,8 @@ use crate::auth::refresh::{
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
-use crate::ha::list_active_non_draining_peers;
 use crate::ha::mesh::{MeshClient, TerminateWsStreamMeshReq};
+use crate::ha::{STALE_REPLICA_CLEANUP_SECS, list_active_peers};
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::{AppState, SystemEvent};
@@ -129,15 +129,7 @@ pub async fn logout(
         None
     };
 
-    let mut terminated_streams = state
-        .active_ws
-        .cancel_session(auth.user_id, auth.session_id);
-    if let Some(csid) = cookie_sid
-        && Some(csid) != auth.session_id
-    {
-        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(csid));
-    }
-
+    let mut terminated_streams = 0usize;
     let mesh_secret = state
         .config
         .ha
@@ -145,21 +137,25 @@ pub async fn logout(
         .as_ref()
         .map(|s| s.expose_secret().as_bytes());
     let cluster_mode = state.config.ha.is_cluster();
-    crate::ha::event_bus::publish_system_event(
-        &state.pool,
-        &state.event_tx,
-        state.replica_id,
-        mesh_secret,
-        cluster_mode,
-        SystemEvent::AuthSessionRevoked {
-            user_id: auth.user_id,
-            session_id: auth.session_id,
-        },
-    )
-    .await;
+    if let Some(sid) = auth.session_id {
+        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(sid));
+        crate::ha::event_bus::publish_system_event(
+            &state.pool,
+            &state.event_tx,
+            state.replica_id,
+            mesh_secret,
+            cluster_mode,
+            SystemEvent::AuthSessionRevoked {
+                user_id: auth.user_id,
+                session_id: Some(sid),
+            },
+        )
+        .await;
+    }
     if let Some(csid) = cookie_sid
         && Some(csid) != auth.session_id
     {
+        terminated_streams += state.active_ws.cancel_session(auth.user_id, Some(csid));
         crate::ha::event_bus::publish_system_event(
             &state.pool,
             &state.event_tx,
@@ -283,7 +279,8 @@ async fn terminate_ws_stream_on_peers(
     actor_user_id: UserId,
     is_superadmin: bool,
 ) -> Result<UserId, AppError> {
-    let peers = list_active_non_draining_peers(&state.pool, state.replica_id).await?;
+    let peers =
+        list_active_peers(&state.pool, state.replica_id, STALE_REPLICA_CLEANUP_SECS).await?;
     if peers.is_empty() {
         return Err(AppError::new(
             ErrorCode::NotFound,

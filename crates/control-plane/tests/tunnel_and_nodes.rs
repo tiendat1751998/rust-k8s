@@ -274,6 +274,7 @@ async fn live_ws_agent_connects_multiplexes_rpc_and_streams_and_reports_agents()
                 user_id: UserId::new_v4(),
                 is_superadmin: false,
                 session_id: None,
+                token_session_id: None,
             })),
         stream_router(),
     );

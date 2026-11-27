@@ -221,13 +221,17 @@ pub async fn refresh(
     let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
 
     if revoked_at.is_some() {
-        sqlx::query(
+        let mut revoked_ids: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE auth_sessions SET revoked_at = now() \
-             WHERE user_id = $1 AND token_kind = 'refresh' AND revoked_at IS NULL",
+             WHERE user_id = $1 AND token_kind = 'refresh' AND revoked_at IS NULL \
+             RETURNING id",
         )
         .bind(user_id.as_uuid())
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        if !revoked_ids.contains(&session_id) {
+            revoked_ids.push(session_id);
+        }
 
         sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
             .bind(workspace_id.to_string())
@@ -251,6 +255,25 @@ pub async fn refresh(
         )
         .await?;
         tx.commit().await?;
+
+        let mesh_secret = state.config.ha.internal_mesh_secret();
+        let cluster_mode = state.config.ha.is_cluster();
+        for sid in revoked_ids {
+            state.active_ws.cancel_session(user_id, Some(sid));
+            crate::ha::event_bus::publish_system_event(
+                &state.pool,
+                &state.event_tx,
+                state.replica_id,
+                mesh_secret,
+                cluster_mode,
+                crate::SystemEvent::AuthSessionRevoked {
+                    user_id,
+                    session_id: Some(sid),
+                },
+            )
+            .await;
+        }
+
         return Ok(cleared_error(
             ErrorCode::Unauthorized,
             "refresh token reuse detected",

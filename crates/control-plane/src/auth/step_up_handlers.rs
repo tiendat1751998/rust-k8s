@@ -427,7 +427,7 @@ pub async fn ws_ticket(
         auth.user_id,
         auth.is_superadmin,
         ws.workspace_id,
-        auth.session_id,
+        auth.ws_session_id(),
         payload.scope,
         step_up_verified,
         target_id.as_deref(),

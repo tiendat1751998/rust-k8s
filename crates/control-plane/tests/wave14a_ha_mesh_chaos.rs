@@ -127,7 +127,42 @@ async fn wave14a_two_replica_mesh_rpc_ws_stream_and_chaos_drain() {
                 .collect();
             rep_a.state.telemetry_ingest.try_enqueue_batch(ws, node_id, MetricsBatch { samples });
 
-            // Switch ALB upstream to Replica B and start graceful drain on Replica A
+            // Switch ALB upstream to Replica B and start graceful drain on Replica A;
+            // verify draining peer WS stream termination works before :8081 mesh closes.
+            let c_draining = rep_a.state.shutdown.child_token();
+            let (drain_stream_id, _drain_guard) =
+                rep_a
+                    .state
+                    .active_ws
+                    .register_with_session(ws, admin_id, None, c_draining.clone());
+            control_plane::ha::mark_replica_draining(&app_pool, rep_a.state.replica_id)
+                .await
+                .unwrap();
+            let non_draining =
+                control_plane::ha::list_active_non_draining_peers(&app_pool, rep_b.state.replica_id)
+                    .await
+                    .unwrap();
+            assert!(!non_draining.iter().any(|p| p.replica_id == rep_a.state.replica_id));
+            let active_peers = control_plane::ha::list_active_peers(
+                &app_pool,
+                rep_b.state.replica_id,
+                control_plane::ha::STALE_REPLICA_CLEANUP_SECS,
+            )
+            .await
+            .unwrap();
+            assert!(active_peers.iter().any(|p| p.replica_id == rep_a.state.replica_id));
+            let (st_term_drain, _) = authed_router_json(
+                &router_b,
+                Method::DELETE,
+                &format!("/api/v1/sessions/terminals/{drain_stream_id}"),
+                &jwt,
+                ws,
+                None,
+            )
+            .await;
+            assert_eq!(st_term_drain, StatusCode::OK);
+            assert!(c_draining.is_cancelled());
+
             *alb_target.write().unwrap() = rep_b.ext_addr;
             let handles_a = rep_a.drain_handles.take().unwrap();
             let drain_task = tokio::spawn(execute_graceful_drain(handles_a));

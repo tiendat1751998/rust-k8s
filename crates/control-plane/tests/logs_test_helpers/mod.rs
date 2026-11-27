@@ -153,6 +153,7 @@ pub fn authed_logs_app(state: &AppState, ws: WorkspaceId) -> Router {
         user_id: UserId::new_v4(),
         is_superadmin: false,
         session_id: None,
+        token_session_id: None,
     };
     let ctx = WorkspaceContext {
         workspace_id: ws,

@@ -114,7 +114,17 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalApiKeyWorkspaceScope {
 pub struct AuthUser {
     pub user_id: UserId,
     pub is_superadmin: bool,
+    /// Interactive login session ID (`Some` ONLY for JWT sessions; `None` for API keys so TOTP/step-up remain gated).
     pub session_id: Option<Uuid>,
+    /// Underlying `auth_sessions.id` for both JWT sessions and API keys (`ws-ticket`, `ActiveWsRegistry`, and DB fencing).
+    pub token_session_id: Option<Uuid>,
+}
+
+impl AuthUser {
+    /// Returns the underlying `auth_sessions.id` bound to WebSocket tickets/streams for both JWT and API-key principals.
+    pub fn ws_session_id(&self) -> Option<Uuid> {
+        self.token_session_id.or(self.session_id)
+    }
 }
 
 /// Verified workspace scope and RBAC role extracted after membership/superadmin validation.
@@ -265,6 +275,7 @@ impl FromRequestParts<AppState> for AuthUser {
                     user_id: claims.sub,
                     is_superadmin,
                     session_id: Some(sid),
+                    token_session_id: Some(sid),
                 },
                 None,
             )
@@ -331,6 +342,7 @@ impl FromRequestParts<AppState> for AuthUser {
                     user_id,
                     is_superadmin: false,
                     session_id: None,
+                    token_session_id: Some(key_id),
                 },
                 Some(ApiKeyWorkspaceScope {
                     workspace_id,
@@ -518,5 +530,95 @@ impl FromRequestParts<AppState> for TotpSetupUser {
             is_superadmin: row.try_get("is_superadmin")?,
             is_enrollment_token: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use axum::http::Request;
+    use tokio::sync::watch;
+
+    fn test_state_lazy() -> Result<AppState, String> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
+            .map_err(|e| format!("connect_lazy: {e}"))?;
+        let cfg = Arc::new(
+            crate::config::AppConfig::from_vars([
+                (
+                    "DATABASE_URL",
+                    "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
+                ),
+                ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+                ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                (
+                    "MASTER_ENCRYPTION_KEY",
+                    "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                ),
+                ("APP_CORS_ORIGINS", "https://console.example.com"),
+            ])
+            .map_err(|e| format!("from_vars: {e}"))?,
+        );
+        let (_rtx, readiness) = watch::channel(crate::http::probes::ReadinessSnapshot::initial());
+        AppState::try_new(
+            pool,
+            cfg,
+            readiness,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .map_err(|e| format!("AppState::try_new: {e:?}"))
+    }
+
+    #[tokio::test]
+    async fn api_key_tracks_token_session_id_while_preserving_totp_forbidden() -> Result<(), String>
+    {
+        let state = test_state_lazy()?;
+        let user_id = UserId::new_v4();
+        let key_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+
+        let api_user = AuthUser {
+            user_id,
+            is_superadmin: false,
+            session_id: None,
+            token_session_id: Some(key_id),
+        };
+        assert_eq!(api_user.ws_session_id(), Some(key_id));
+
+        let mut api_req = Request::builder()
+            .uri("/api/v1/auth/totp/enroll")
+            .body(())
+            .map_err(|e| format!("request build: {e}"))?;
+        api_req.extensions_mut().insert(api_user);
+        let (mut parts_api, _) = api_req.into_parts();
+        let Err(err) = TotpSetupUser::from_request_parts(&mut parts_api, &state).await else {
+            return Err("API key must stay 403 on TOTP endpoints".to_owned());
+        };
+        assert_eq!(err.code(), ErrorCode::Forbidden);
+
+        let jwt_user = AuthUser {
+            user_id,
+            is_superadmin: false,
+            session_id: Some(sid),
+            token_session_id: Some(sid),
+        };
+        assert_eq!(jwt_user.ws_session_id(), Some(sid));
+
+        let mut jwt_req = Request::builder()
+            .uri("/api/v1/auth/totp/enroll")
+            .body(())
+            .map_err(|e| format!("request build: {e}"))?;
+        jwt_req.extensions_mut().insert(jwt_user);
+        let (mut parts_jwt, _) = jwt_req.into_parts();
+        let ok = TotpSetupUser::from_request_parts(&mut parts_jwt, &state)
+            .await
+            .map_err(|e| format!("interactive session should pass TotpSetupUser: {e:?}"))?;
+        assert_eq!(ok.user_id, user_id);
+        assert!(!ok.is_enrollment_token);
+        Ok(())
     }
 }

@@ -333,6 +333,7 @@ async fn login_bounds_and_totp_verify_rate_limit_work_without_pg() {
         user_id: UserId::new_v4(),
         is_superadmin: false,
         session_id: Some(Uuid::new_v4()),
+        token_session_id: None,
     };
     let app = build_router_with(
         make_lazy_state(),

@@ -901,16 +901,10 @@ fn request_looks_like_downgrade(
         || req
             .enroll_token_ttl_secs
             .is_some_and(|v| v > cur.enroll_token_ttl_secs)
-        || req
-            .approval_ttl_secs
-            .is_some_and(|v| v > cur.approval_ttl_secs)
         || req.invite_ttl_secs.is_some_and(|v| v > cur.invite_ttl_secs)
         || req
             .api_key_default_ttl_days
             .is_some_and(|v| v > cur.api_key_default_ttl_days)
-        || req
-            .playbook_default_cooldown_secs
-            .is_some_and(|v| v > cur.playbook_default_cooldown_secs)
         || req
             .terminal_idle_timeout_secs
             .is_some_and(|v| v > cur.terminal_idle_timeout_secs)
@@ -931,10 +925,8 @@ fn has_ttl_or_retention_downgrade(
         || next.mfa_challenge_ttl_secs > cur.mfa_challenge_ttl_secs
         || next.mfa_enroll_ttl_secs > cur.mfa_enroll_ttl_secs
         || next.enroll_token_ttl_secs > cur.enroll_token_ttl_secs
-        || next.approval_ttl_secs > cur.approval_ttl_secs
         || next.invite_ttl_secs > cur.invite_ttl_secs
         || next.api_key_default_ttl_days > cur.api_key_default_ttl_days
-        || next.playbook_default_cooldown_secs > cur.playbook_default_cooldown_secs
         || next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs
         || next.terminal_max_duration_secs > cur.terminal_max_duration_secs
         || next.audit_retention_days < cur.audit_retention_days
@@ -997,12 +989,6 @@ fn build_security_downgrade_payload(
             serde_json::json!(next.enroll_token_ttl_secs),
         );
     }
-    if next.approval_ttl_secs > cur.approval_ttl_secs {
-        map.insert(
-            "approval_ttl_secs".to_owned(),
-            serde_json::json!(next.approval_ttl_secs),
-        );
-    }
     if next.invite_ttl_secs > cur.invite_ttl_secs {
         map.insert(
             "invite_ttl_secs".to_owned(),
@@ -1013,12 +999,6 @@ fn build_security_downgrade_payload(
         map.insert(
             "api_key_default_ttl_days".to_owned(),
             serde_json::json!(next.api_key_default_ttl_days),
-        );
-    }
-    if next.playbook_default_cooldown_secs > cur.playbook_default_cooldown_secs {
-        map.insert(
-            "playbook_default_cooldown_secs".to_owned(),
-            serde_json::json!(next.playbook_default_cooldown_secs),
         );
     }
     if next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs {
@@ -1299,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_settings_validates_bounds_and_downgrade_detection() {
+    fn merge_settings_validates_bounds_and_downgrade_detection() -> Result<(), String> {
         let existing = serde_json::json!({ "terminal_idle_timeout_secs": 600 });
         let invalid_idle = UpdateWorkspaceSettingsRequest {
             terminal_idle_timeout_secs: Some(29),
@@ -1358,5 +1338,135 @@ mod tests {
             ..Default::default()
         };
         assert!(request_looks_like_downgrade(&cur, &lower_ret));
+
+        let ops_only = UpdateWorkspaceSettingsRequest {
+            approval_ttl_secs: Some(3_600),
+            playbook_default_cooldown_secs: Some(1_200),
+            ..Default::default()
+        };
+        assert!(!request_looks_like_downgrade(&cur, &ops_only));
+        let ops_merged =
+            merge_settings_json(&serde_json::json!({ "require_mfa": true }), &ops_only)
+                .map_err(|e| format!("operational defaults succeed without downgrade: {e:?}"))?;
+        let next_ops = EffectiveWorkspacePolicy::resolve_parts(
+            &ops_merged,
+            &auth,
+            &defaults,
+            &retention,
+            600,
+            1_800,
+            true,
+        );
+        assert!(!policy_is_security_downgrade(&cur, &next_ops));
+
+        for (label, req) in [
+            (
+                "require_four_eyes",
+                UpdateWorkspaceSettingsRequest {
+                    require_four_eyes: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "require_mfa",
+                UpdateWorkspaceSettingsRequest {
+                    require_mfa: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "step_up_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    step_up_ttl_secs: Some(60),
+                    ..Default::default()
+                },
+            ),
+            (
+                "ws_ticket_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    ws_ticket_ttl_secs: Some(60),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mfa_challenge_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    mfa_challenge_ttl_secs: Some(600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mfa_enroll_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    mfa_enroll_ttl_secs: Some(900),
+                    ..Default::default()
+                },
+            ),
+            (
+                "enroll_token_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    enroll_token_ttl_secs: Some(1_800),
+                    ..Default::default()
+                },
+            ),
+            (
+                "invite_ttl_secs",
+                UpdateWorkspaceSettingsRequest {
+                    invite_ttl_secs: Some(1_209_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "api_key_default_ttl_days",
+                UpdateWorkspaceSettingsRequest {
+                    api_key_default_ttl_days: Some(180),
+                    ..Default::default()
+                },
+            ),
+            (
+                "terminal_idle_timeout_secs",
+                UpdateWorkspaceSettingsRequest {
+                    terminal_idle_timeout_secs: Some(900),
+                    ..Default::default()
+                },
+            ),
+            (
+                "terminal_max_duration_secs",
+                UpdateWorkspaceSettingsRequest {
+                    terminal_max_duration_secs: Some(3_600),
+                    ..Default::default()
+                },
+            ),
+            (
+                "audit_retention_days",
+                UpdateWorkspaceSettingsRequest {
+                    audit_retention_days: Some(90),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(
+                request_looks_like_downgrade(&cur, &req),
+                "expected request_looks_like_downgrade for {label}"
+            );
+            let merged = merge_settings_json(
+                &serde_json::json!({ "require_mfa": true, "audit_retention_days": 180 }),
+                &req,
+            )
+            .map_err(|e| format!("merge_settings_json failed for {label}: {e:?}"))?;
+            let next = EffectiveWorkspacePolicy::resolve_parts(
+                &merged, &auth, &defaults, &retention, 600, 1_800, true,
+            );
+            assert!(
+                policy_is_security_downgrade(&cur, &next),
+                "expected policy_is_security_downgrade for {label}"
+            );
+            let payload = build_security_downgrade_payload(&cur, &next);
+            assert!(
+                payload.get(label).is_some(),
+                "expected payload field for {label}"
+            );
+        }
+        Ok(())
     }
 }

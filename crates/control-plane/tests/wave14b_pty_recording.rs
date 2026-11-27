@@ -148,6 +148,7 @@ async fn h5_pty_idle_timeout_and_asciinema_s3_worm_recording() {
         user_id: admin_id,
         is_superadmin: false,
         session_id: Some(Uuid::new_v4()),
+        token_session_id: None,
     }));
     let pty_app = build_router_with(state.clone(), rest, streams);
     let pty_l = TcpListener::bind("127.0.0.1:0").await.unwrap();

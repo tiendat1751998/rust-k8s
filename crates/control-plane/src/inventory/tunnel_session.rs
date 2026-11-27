@@ -244,12 +244,16 @@ async fn run_tunnel_session(
     let check_every = (timing.ping_interval / 3)
         .max(Duration::from_millis(20))
         .min(Duration::from_secs(5));
-    let mut ping_interval = tokio::time::interval(timing.ping_interval);
+    let now_tokio = Instant::now();
+    // Defer initial server Ping and watchdog ticks by one period so t=0ms does not race with
+    // the agent's initial Heartbeat frame.
+    let mut ping_interval =
+        tokio::time::interval_at(now_tokio + timing.ping_interval, timing.ping_interval);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut watchdog_interval = tokio::time::interval(check_every);
+    let mut watchdog_interval = tokio::time::interval_at(now_tokio + check_every, check_every);
     watchdog_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let session_epoch = Instant::now();
+    let session_epoch = now_tokio;
     let mut last_activity = session_epoch;
     let mut current_status = NodeStatus::Online;
     let mut await_peer_close = false;

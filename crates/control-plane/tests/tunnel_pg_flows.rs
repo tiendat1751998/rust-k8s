@@ -246,7 +246,7 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
                 agent_cancel.clone(),
             ));
 
-            let hb_before_drop: DateTime<Utc> = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     let mut tx = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
                     let r = sqlx::query("SELECT status, last_heartbeat_at, agent_version FROM nodes WHERE id = $1")
@@ -258,8 +258,8 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
                     let status: String = r.try_get("status").unwrap();
                     let ver: Option<String> = r.try_get("agent_version").unwrap();
                     let hb: Option<DateTime<Utc>> = r.try_get("last_heartbeat_at").unwrap();
-                    if status == "online" && ver.is_some() && let Some(ts) = hb {
-                        break ts;
+                    if status == "online" && ver.is_some() && hb.is_some() {
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -297,6 +297,18 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let (st, detail) = authed(&app, Method::GET, &format!("/api/v1/hosts/{node_id}"), &jwt_a, &ws_a_s, vec![], None).await;
             assert_eq!((st, detail["data"]["status"].as_str()), (StatusCode::OK, Some("online")));
             assert_eq!(authed(&app, Method::GET, &format!("/api/v1/hosts/{node_id}"), &jwt_a, &ws_b_s, vec![], None).await.0, StatusCode::FORBIDDEN);
+
+            // Capture latest last_heartbeat_at right before disconnect so intermediate traffic does not race
+            let mut tx_hb = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
+            let hb_before_drop: DateTime<Utc> = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT last_heartbeat_at FROM nodes WHERE id = $1",
+            )
+            .bind(node_id.as_uuid())
+            .fetch_one(&mut *tx_hb)
+            .await
+            .unwrap()
+            .expect("last_heartbeat_at must be non-null before disconnect");
+            tx_hb.commit().await.unwrap();
 
             // Disconnect agent -> status offline & last_heartbeat_at preserved unchanged
             agent_cancel.cancel();

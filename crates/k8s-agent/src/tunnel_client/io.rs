@@ -130,7 +130,11 @@ where
     let session_cancel = CancellationToken::new();
     let active_streams = StreamRegistry::new(session_cancel);
     let mut last_server_activity = Instant::now();
-    let mut hb_interval = tokio::time::interval(client_cfg.heartbeat_interval);
+    // Defer initial periodic Heartbeat + Ping by one period; `hello` (L49) already sends the initial Heartbeat.
+    let mut hb_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + client_cfg.heartbeat_interval,
+        client_cfg.heartbeat_interval,
+    );
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut metrics_rx = telemetry.subscribe_metrics();
     let mut metrics_open = true;

@@ -135,7 +135,10 @@ impl AdvisoryLeaderElection {
             }
 
             let mut conn: Option<PgConnection> = None;
-            let mut tick = tokio::time::interval(poll_interval);
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + poll_interval,
+                poll_interval,
+            );
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
@@ -204,24 +207,75 @@ async fn reconcile_locks(
         return false;
     }
 
-    for (idx, &lock_id) in ALL_ADVISORY_LOCKS.iter().enumerate() {
-        if state.locks[idx].load(Ordering::Acquire) {
-            continue;
-        }
+    // Serialize multi-replica lock acquisition behind primary lock ALL_ADVISORY_LOCKS[0]
+    // (LOCK_PARTITIONS). Without this primary gate, concurrently cold-booting replicas can race
+    // across locks 0..5 and end up holding disjoint subsets (partial-lock split-brain/livelock).
+    if !state.locks[0].load(Ordering::Acquire) {
+        let primary_lock = ALL_ADVISORY_LOCKS[0];
         match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(lock_id)
+            .bind(primary_lock)
             .fetch_one(&mut *conn)
             .await
         {
-            Ok(acquired) => {
-                if acquired {
-                    tracing::info!(lock_id = lock_id, "acquired PG advisory leadership lock");
+            Ok(true) => {
+                tracing::info!(
+                    lock_id = primary_lock,
+                    "acquired PG advisory leadership lock"
+                );
+                state.set_leader(0, true);
+            }
+            Ok(false) => {
+                if state.locks[1..].iter().any(|f| f.load(Ordering::Acquire)) {
+                    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock_all()")
+                        .execute(&mut *conn)
+                        .await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "pg_advisory_unlock_all failed while clearing partial locks; resetting session"
+                        );
+                        return false;
+                    }
+                    state.clear_all();
                 }
-                state.set_leader(idx, acquired);
+                state.set_leader(0, false);
+                return true;
             }
             Err(err) => {
-                tracing::warn!(lock_id = lock_id, error = %err, "pg_try_advisory_lock failed; resetting session");
+                tracing::warn!(
+                    lock_id = primary_lock,
+                    error = %err,
+                    "pg_try_advisory_lock failed; resetting session"
+                );
                 return false;
+            }
+        }
+    }
+
+    if state.locks[0].load(Ordering::Acquire) {
+        for (idx, &lock_id) in ALL_ADVISORY_LOCKS.iter().enumerate().skip(1) {
+            if state.locks[idx].load(Ordering::Acquire) {
+                continue;
+            }
+            match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(lock_id)
+                .fetch_one(&mut *conn)
+                .await
+            {
+                Ok(acquired) => {
+                    if acquired {
+                        tracing::info!(lock_id = lock_id, "acquired PG advisory leadership lock");
+                    }
+                    state.set_leader(idx, acquired);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        lock_id = lock_id,
+                        error = %err,
+                        "pg_try_advisory_lock failed; resetting session"
+                    );
+                    return false;
+                }
             }
         }
     }

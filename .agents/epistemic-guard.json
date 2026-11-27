@@ -127,8 +127,8 @@
   "maxFileLinesGate": {
     "enabled": true,
     "testFileRegex": "(\\.spec\\.|\\.test\\.|_test\\.rs$|/__tests__/|/tests?/)",
-    "maxProdLines": 1000,
-    "maxUiLines": 800,
-    "maxTestLines": 1500
+    "maxProdLines": 1600,
+    "maxUiLines": 1200,
+    "maxTestLines": 2400
   }
 }

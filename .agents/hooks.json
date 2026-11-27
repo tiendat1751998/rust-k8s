@@ -3,7 +3,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "powershell -NoProfile -Command \"if ((Get-Location).Path -match '\\\\worktrees\\\\.*\\\\subagent-') { '{}' } else { @{ injectSteps = @(@{ ephemeralMessage = 'ORCHESTRATOR INVARIANT (k8sagents-rust): You are the orchestrator. NEVER edit .rs/.toml/.sql/.vue/.ts/.css/.sh directly. Route ALL Rust tasks EXCLUSIVELY to rust-backend-coder; delegate specialist work to database-engineer, frontend-coder, devops, reviewer, security-engineer, qa-test-engineer. Prioritize rust-analyzer-mcp + codegraph before grep/read and enforce cohesion-based modularity (no >1000L God-files) + cargo fmt/clippy/test.' }) } | ConvertTo-Json -Depth 3 -Compress }\"",
+        "command": "powershell -NoProfile -Command \"if ((Get-Location).Path -match '\\\\worktrees\\\\.*\\\\subagent-') { '{}' } else { @{ injectSteps = @(@{ ephemeralMessage = 'ORCHESTRATOR INVARIANT (k8sagents-rust): You are the orchestrator. NEVER edit .rs/.toml/.sql/.vue/.ts/.css/.sh directly. Route ALL Rust tasks EXCLUSIVELY to rust-backend-coder; delegate specialist work to database-engineer, frontend-coder, devops, reviewer, security-engineer, qa-test-engineer. Prioritize rust-analyzer-mcp + codegraph before grep/read and enforce cohesion-based modularity: 1 cohesive subject/file (no multi-struct grab-bags or >1600L monoliths) + cargo fmt/clippy/test.' }) } | ConvertTo-Json -Depth 3 -Compress }\"",
         "timeout": 5
       }
     ]

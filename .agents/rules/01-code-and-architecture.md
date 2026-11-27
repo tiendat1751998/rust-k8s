@@ -6,12 +6,12 @@
 - Always query **`rust-analyzer-mcp`** (hover, definitions, references, diagnostics) and **`codegraph`** (`codegraph_explore` with `projectPath: "d:\\project\\k8sagents-rust"`) **BEFORE** plain text grep/find or reading files blindly.
 - Inspect complete symbol definitions, callers/callees, and `Cargo.toml` / `Cargo.lock` crate versions before editing. Cite `file:line` evidence for every change.
 
-## 2. Cohesion-Based Modularity & Anti-God-File Ceiling
-- **Cohesion Over Arbitrary Line-Golfing (`LES-009`)**: Split modules strictly by responsibility boundary (transport vs domain state machine vs persistence — **never** artificial `foo_part2` line-golf splits), keeping deep modules cohesive (`~300–750` lines natural target).
-- **Hard Anti-God-File Ceilings** (enforced by `epistemic-guard v3.1.0` `maxFileLinesGate` and `.github/workflows/ci.yml`):
-  - **Production `.rs` / `.ts`** (excluding inline `#[cfg(test)]`): **`<= 1,000` lines**.
-  - **Vue 3 Co-location (`.vue` / `.css`)**: `.vue` single-file components keep `<template>`, `<script setup>`, and `<style scoped>` co-located **`<= 800` lines** (`.css` **`<= 800` lines**). Never create empty pass-through wrapper components or detach component-private CSS into global folders.
-  - **Test suites** (`tests/**`, `*.spec.ts`, total `.rs` including inline `#[cfg(test)]`): **`<= 1,500` lines**.
+## 2. Cohesion-Based Modularity & Runaway Monolith Guard
+- **Cohesion Is the Primary Law at ANY Line Count (`LES-009`)**: **1 file = 1 cohesive subject**. Strictly forbid dumping multiple unrelated structs/classes/handlers/repos or `utils`/`helpers` grab-bag functions into one file (P1 blocker even at 200 lines), and **never** perform artificial `foo_part2` line-golf splits. Conversely, a **single genuinely cohesive struct, state machine, or protocol engine up to ~`1,500` prod lines is explicitly welcome together**.
+- **Emergency Runaway Safety Ceilings** (enforced by `epistemic-guard v3.1.0` `maxFileLinesGate` and `.github/workflows/ci.yml`):
+  - **Production `.rs` / `.ts`** (excluding inline `#[cfg(test)]`): **`<= 1,600` lines**.
+  - **Vue 3 Co-location (`.vue` / `.css`)**: `.vue` single-file components keep `<template>`, `<script setup>`, and `<style scoped>` co-located **`<= 1,200` lines** (`.css` **`<= 1,200` lines**). Never create empty pass-through wrapper components or detach component-private CSS into global folders.
+  - **Test suites** (`tests/**`, `*.spec.ts`, total `.rs` including inline `#[cfg(test)]`): **`<= 2,400` lines**.
 
 ## 3. Canonical 3-Crate Rust 2024 Workspace & Pure-Rust Supply Chain
 1. **`crates/common`**:

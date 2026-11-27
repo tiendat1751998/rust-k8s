@@ -77,11 +77,6 @@ pub async fn is_four_eyes_enabled(
     state: &AppState,
     workspace_id: WorkspaceId,
 ) -> Result<bool, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(state.config.require_four_eyes_default);
-    }
-
     let val: Option<Option<bool>> = sqlx::query_scalar(
         "SELECT (settings->>'require_four_eyes')::boolean FROM workspaces WHERE id = $1",
     )
@@ -152,30 +147,15 @@ pub async fn consume_four_eyes_defer_audit_in_tx(
     expected_payload_sha256: &[u8; 32],
     step_up_used: bool,
 ) -> Result<Option<ConsumedApprovalAudit>, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    let enabled = if state.tunnel_hub.in_memory_store().is_some() {
-        state.config.require_four_eyes_default
-    } else {
-        let val: Option<Option<bool>> = sqlx::query_scalar(
-            "SELECT (settings->>'require_four_eyes')::boolean FROM workspaces WHERE id = $1",
-        )
-        .bind(workspace_id.as_uuid())
-        .fetch_optional(&mut **tx)
-        .await?;
-        val.flatten()
-            .unwrap_or(state.config.require_four_eyes_default)
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let enabled = {
-        let val: Option<Option<bool>> = sqlx::query_scalar(
-            "SELECT (settings->>'require_four_eyes')::boolean FROM workspaces WHERE id = $1",
-        )
-        .bind(workspace_id.as_uuid())
-        .fetch_optional(&mut **tx)
-        .await?;
-        val.flatten()
-            .unwrap_or(state.config.require_four_eyes_default)
-    };
+    let val: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT (settings->>'require_four_eyes')::boolean FROM workspaces WHERE id = $1",
+    )
+    .bind(workspace_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let enabled = val
+        .flatten()
+        .unwrap_or(state.config.require_four_eyes_default);
     if !enabled {
         return Ok(None);
     }

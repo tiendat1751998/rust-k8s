@@ -94,7 +94,10 @@ fn origin_parts(raw: &str) -> Option<(String, String, Option<u16>)> {
     ))
 }
 
-fn validate_refresh_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+fn validate_refresh_csrf_with_config(
+    cfg: &crate::config::AppConfig,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
     if let Some(sfs_hdr) = headers.get("sec-fetch-site") {
         let val = sfs_hdr
             .to_str()
@@ -119,12 +122,12 @@ fn validate_refresh_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), Ap
             })?;
 
         let mut allowed = Vec::new();
-        if let Some(ref pub_url) = state.config.public_control_plane_url
+        if let Some(ref pub_url) = cfg.public_control_plane_url
             && let Some(parts) = origin_parts(pub_url)
         {
             allowed.push(parts);
         }
-        for cors_hdr in state.config.cors_origins() {
+        for cors_hdr in cfg.cors_origins() {
             if let Ok(s) = cors_hdr.to_str()
                 && let Some(parts) = origin_parts(s)
             {
@@ -144,7 +147,7 @@ fn validate_refresh_csrf(state: &AppState, headers: &HeaderMap) -> Result<(), Ap
                         "Origin validation failed: missing Host allowlist match",
                     )
                 })?;
-            let expected_scheme = if state.config.security.hsts_enabled {
+            let expected_scheme = if cfg.security.hsts_enabled {
                 "https"
             } else {
                 req_origin.0.as_str()
@@ -181,7 +184,7 @@ pub async fn refresh(
     ClientIp(ip_addr): ClientIp,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    validate_refresh_csrf(&state, &headers)?;
+    validate_refresh_csrf_with_config(&state.config, &headers)?;
     let cookie_secure = state.config.security.cookie_secure;
     let Some(raw_refresh) = extract_refresh_cookie(&headers) else {
         return Ok(cleared_error(
@@ -372,18 +375,11 @@ pub async fn refresh(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    use tokio::sync::watch;
-    use tokio_util::sync::CancellationToken;
-
     use super::*;
     use crate::config::AppConfig;
-    use crate::http::probes::ReadinessSnapshot;
 
-    #[tokio::test]
-    async fn validate_refresh_csrf_requires_https_when_hsts_enabled() {
+    #[test]
+    fn validate_refresh_csrf_requires_https_when_hsts_enabled() {
         let mut cfg = AppConfig::from_vars([
             (
                 "DATABASE_URL",
@@ -401,17 +397,6 @@ mod tests {
         cfg.security.cors_origins.clear();
         cfg.security.hsts_enabled = true;
         cfg.public_control_plane_url = None;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-            .unwrap();
-        let state = AppState::try_new(
-            pool,
-            Arc::new(cfg),
-            watch::channel(ReadinessSnapshot::initial()).1,
-            Arc::new(AtomicBool::new(true)),
-            CancellationToken::new(),
-        )
-        .unwrap();
 
         let mut http_hdrs = HeaderMap::new();
         http_hdrs.insert(
@@ -422,7 +407,7 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://console.example.com"),
         );
-        assert!(validate_refresh_csrf(&state, &http_hdrs).is_err());
+        assert!(validate_refresh_csrf_with_config(&cfg, &http_hdrs).is_err());
 
         let mut https_hdrs = HeaderMap::new();
         https_hdrs.insert(
@@ -433,6 +418,6 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://console.example.com"),
         );
-        assert!(validate_refresh_csrf(&state, &https_hdrs).is_ok());
+        assert!(validate_refresh_csrf_with_config(&cfg, &https_hdrs).is_ok());
     }
 }

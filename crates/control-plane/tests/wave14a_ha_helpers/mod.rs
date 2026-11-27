@@ -272,6 +272,10 @@ impl HaReplicaNode {
             state.event_tx.clone(),
             worker_shutdown.child_token(),
         );
+        let ws_rev_handle = control_plane::inventory::shell_approval::spawn_ws_revocation_listener(
+            state.clone(),
+            worker_shutdown.child_token(),
+        );
 
         let handles = DrainHandles {
             state: state.clone(),
@@ -283,7 +287,13 @@ impl HaReplicaNode {
             mtls_handle: None,
             mesh_handle: Some(mesh_handle),
             ingest_handle,
-            background_handles: vec![probe_handle, hb_handle, leader_handle, bus_handle],
+            background_handles: vec![
+                probe_handle,
+                hb_handle,
+                leader_handle,
+                bus_handle,
+                ws_rev_handle,
+            ],
         };
 
         Self {

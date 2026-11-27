@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod host_docker_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 mod wave13b_helpers;
 
@@ -22,16 +21,15 @@ use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::automation::AuditSiemExporter;
 use control_plane::backups::scheduler::prune_policy_retention;
 use control_plane::config::AppConfig;
-use control_plane::db::{
-    AuditEventInsert, begin_workspace_tx, build_pg_pool, record_audit_event, run_migrations,
-};
+use control_plane::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::http::server::{
     HTTP1_HEADER_READ_TIMEOUT, MAX_TCP_CONNECTIONS, serve_with_hardened_hyper_config,
 };
 use control_plane::{AppState, build_router, build_router_with};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,12 +76,8 @@ async fn spawn_mock_siem_s3(shutdown: CancellationToken) -> (SocketAddr, MockSie
 
 #[tokio::test]
 async fn pg16_audit_hash_chain_tamper_detection_siem_s3_and_s3_worm_archived() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -98,7 +92,7 @@ async fn pg16_audit_hash_chain_tamper_detection_siem_s3_and_s3_worm_archived() {
             let (s3_addr, s3_store) = spawn_mock_siem_s3(siem_cancel.child_token()).await;
             let cfg = Arc::new(
                 AppConfig::from_vars([
-                    ("DATABASE_URL", "postgres://app_user:secret@127.0.0.1:5432/k8sagents"),
+                    ("DATABASE_URL", app_url.as_str()),
                     ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
                     ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
                     ("MASTER_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
@@ -260,12 +254,12 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
     assert_eq!(HTTP1_HEADER_READ_TIMEOUT, Duration::from_secs(5));
     assert_eq!(MAX_TCP_CONNECTIONS, 4096);
 
+    let (_, app_url) = live_db_urls();
+    let (_, pool) = live_pg_pools().await;
+
     let cfg = Arc::new(
         AppConfig::from_vars([
-            (
-                "DATABASE_URL",
-                "postgres://app_user:secret@127.0.0.1:1/k8sagents",
-            ),
+            ("DATABASE_URL", app_url.as_str()),
             ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
             ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
             (
@@ -280,12 +274,8 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
         ])
         .unwrap(),
     );
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
     let shutdown = CancellationToken::new();
-    let mut state = AppState::try_new(
+    let state = AppState::try_new(
         pool,
         cfg,
         watch::channel(ReadinessSnapshot::initial()).1,
@@ -293,7 +283,6 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
         shutdown.clone(),
     )
     .unwrap();
-    state.ephemeral_tokens = Arc::new(control_plane::EphemeralTokenStore::new());
     let app = build_router(state.clone());
 
     // 1. Slowloris header timeout via hardened Hyper server
@@ -408,7 +397,10 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
         .unwrap();
     assert_eq!(r_apply_over.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    wave13b_helpers::verify_csp_csrf_metrics_and_ws_protocol(&app, addr, &state, &shutdown).await;
+    wave13b_helpers::verify_csp_csrf_metrics_and_ws_protocol(
+        &app, addr, &state, &app_url, &shutdown,
+    )
+    .await;
 
     shutdown.cancel();
 }

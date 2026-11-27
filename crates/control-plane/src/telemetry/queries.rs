@@ -260,6 +260,17 @@ pub async fn query_node_window(
     query_node_window_at(pool, workspace_id, node_id, Utc::now(), window_secs).await
 }
 
+/// Validates metric query `window_secs` bounds (`1..=7776000` / 90 days).
+pub fn validate_query_window_secs(window_secs: i64) -> Result<i64, AppError> {
+    if window_secs <= 0 || window_secs > MAX_QUERY_WINDOW_SECS {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "window_secs must be between 1 and 7776000 (90 days)",
+        ));
+    }
+    Ok(window_secs)
+}
+
 /// Deterministic timestamp variant of [`query_node_window`] routing `<= 6h` to raw and `> 6h` to `1m` rollups.
 #[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id, node_id = %node_id, window_secs))]
 pub async fn query_node_window_at(
@@ -269,12 +280,7 @@ pub async fn query_node_window_at(
     now: DateTime<Utc>,
     window_secs: i64,
 ) -> Result<Vec<NodeWindowSample>, AppError> {
-    if window_secs <= 0 || window_secs > MAX_QUERY_WINDOW_SECS {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "window_secs must be between 1 and 7776000 (90 days)",
-        ));
-    }
+    validate_query_window_secs(window_secs)?;
 
     let start = now - ChronoDuration::seconds(window_secs);
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
@@ -381,24 +387,18 @@ pub async fn query_node_window_at(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use sqlx::postgres::PgPoolOptions;
-
     use super::*;
 
-    #[tokio::test]
-    async fn query_node_window_at_rejects_zero_and_over_90_day_windows() {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-            .unwrap();
-        let ws = WorkspaceId::new_v4();
-        let node = NodeId::new_v4();
-        let now = Utc::now();
-
+    #[test]
+    fn query_node_window_rejects_zero_and_over_90_day_windows() {
         for bad in [0, -60, MAX_QUERY_WINDOW_SECS + 1] {
-            let err = query_node_window_at(&pool, ws, node, now, bad)
-                .await
-                .unwrap_err();
+            let err = validate_query_window_secs(bad).unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidInput);
         }
+        assert_eq!(validate_query_window_secs(300).unwrap(), 300);
+        assert_eq!(
+            validate_query_window_secs(MAX_QUERY_WINDOW_SECS).unwrap(),
+            MAX_QUERY_WINDOW_SECS
+        );
     }
 }

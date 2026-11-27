@@ -10,8 +10,6 @@ use tokio::time::Instant;
 
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
-#[cfg(any(test, feature = "test-support"))]
-use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{ConnectedAgentDto, LiveNodeTelemetry};
 use crate::inventory::tunnel_hub::TunnelHub;
 use crate::inventory::tunnel_stream::{ActiveSession, SessionSlotGuard};
@@ -239,34 +237,6 @@ impl TunnelHub {
             });
         }
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub async fn mark_node_online(
-    pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-    hb: Option<&TunnelHeartbeat>,
-) -> Result<(), AppError> {
-    mark_node_online_with_approval(pool, in_memory, workspace_id, node_id, hb)
-        .await
-        .map(|_| ())
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub async fn mark_node_online_with_approval(
-    pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
-    workspace_id: WorkspaceId,
-    node_id: NodeId,
-    hb: Option<&TunnelHeartbeat>,
-) -> Result<bool, AppError> {
-    if let Some(store) = in_memory {
-        store.mark_online(node_id, hb);
-        return Ok(store.get(node_id).is_some_and(|n| n.host_shell_approved));
-    }
-    mark_node_online_pg_returning_approval(pool, workspace_id, node_id, hb).await
 }
 
 /// Marks a node `'online'` in PostgreSQL with refreshed timestamps and telemetry metadata.

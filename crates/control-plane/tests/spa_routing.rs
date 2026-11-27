@@ -1,69 +1,47 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod pg_test_helpers;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::telemetry::TelemetryIngestBuffer;
-use control_plane::{AppState, EphemeralTokenStore, TunnelHub, build_router};
+use control_plane::{AppState, build_router};
+use pg_test_helpers::{live_db_urls, live_pg_pools};
 use serde_json::Value;
-use sqlx::postgres::PgPoolOptions;
-use tokio::sync::{broadcast, watch};
+use sqlx::PgPool;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn make_test_state() -> AppState {
-    let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-        ),
-        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
-        ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
-        (
-            "MASTER_ENCRYPTION_KEY",
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-        ),
-        ("APP_CORS_ORIGINS", "https://console.example.com"),
-        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
-    ])
-    .unwrap();
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
+fn make_real_state(app_pool: PgPool, app_url: &str) -> AppState {
+    let cfg = Arc::new(
+        AppConfig::from_vars([
+            ("DATABASE_URL", app_url),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+            ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
+            (
+                "MASTER_ENCRYPTION_KEY",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+            ("APP_CORS_ORIGINS", "https://console.example.com"),
+            ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
+        ])
+        .unwrap(),
+    );
     let (_readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _event_rx) = broadcast::channel(32);
-    let cfg = Arc::new(cfg);
-    AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness: readiness_rx,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: Arc::new(TunnelHub::new()),
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
-        ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    }
+    AppState::try_new(
+        app_pool,
+        cfg,
+        readiness_rx,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap()
 }
 
 async fn send(app: &Router, method: Method, uri: &str) -> axum::response::Response {
@@ -125,7 +103,9 @@ fn extract_asset_path(html: &str, attr_prefix: &str, ext: &str) -> String {
 
 #[tokio::test]
 async fn spa_routes_serve_index_html_with_no_cache_and_security_headers() {
-    let app = build_router(make_test_state());
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let app = build_router(make_real_state(app_pool, &app_url));
     for route in [
         "/",
         "/login",
@@ -174,7 +154,9 @@ async fn spa_routes_serve_index_html_with_no_cache_and_security_headers() {
 
 #[tokio::test]
 async fn embedded_vite_assets_serve_with_mime_and_immutable_cache() {
-    let app = build_router(make_test_state());
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let app = build_router(make_real_state(app_pool, &app_url));
     let index = send(&app, Method::GET, "/").await;
     assert_eq!(index.status(), StatusCode::OK);
     let html = String::from_utf8(read_body(index).await).unwrap();
@@ -235,7 +217,9 @@ async fn embedded_vite_assets_serve_with_mime_and_immutable_cache() {
 
 #[tokio::test]
 async fn missing_assets_static_extensions_and_traversal_return_404_not_index_html() {
-    let app = build_router(make_test_state());
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let app = build_router(make_real_state(app_pool, &app_url));
     for path in [
         "/assets/does-not-exist-999.js",
         "/assets/missing.css",
@@ -262,7 +246,9 @@ async fn missing_assets_static_extensions_and_traversal_return_404_not_index_htm
 
 #[tokio::test]
 async fn reserved_api_ws_prefixes_and_non_get_methods_return_404_json_envelope() {
-    let app = build_router(make_test_state());
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let app = build_router(make_real_state(app_pool, &app_url));
     for (method, path) in [
         (Method::GET, "/api/v1/nonexistent"),
         (Method::GET, "/api/unknown"),
@@ -292,7 +278,9 @@ async fn reserved_api_ws_prefixes_and_non_get_methods_return_404_json_envelope()
 
 #[tokio::test]
 async fn probes_and_metrics_remain_unaffected_by_spa_fallback() {
-    let app = build_router(make_test_state());
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let app = build_router(make_real_state(app_pool, &app_url));
 
     let healthz = send(&app, Method::GET, "/healthz").await;
     assert_eq!(healthz.status(), StatusCode::OK);

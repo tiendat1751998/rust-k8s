@@ -16,8 +16,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
-#[cfg(any(test, feature = "test-support"))]
-use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
@@ -25,16 +23,11 @@ use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
-#[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
-    OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
+    RelayTimeoutMode, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg,
+    extract_ws_protocol_ticket, relay_ws_to_agent_stream_recorded_fenced,
+    resolve_ws_workspace_id_strict, verify_ws_ticket_target,
 };
-use crate::terminal_relay::{
-    RelayTimeoutMode, WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket,
-    relay_ws_to_agent_stream_recorded_fenced, verify_ws_ticket_target,
-};
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
 use super::rbac_scope::{ExecWsAudit, check_docker_node_scope, record_exec_ws_audit};
@@ -62,7 +55,6 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
                   Path(container_id): Path<String>,
                   Query(query): Query<ExecContainerWsQuery>,
                   headers: HeaderMap,
-                  OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
                   ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
                 exec_container_ws_with_timeout(
                     state.0,
@@ -70,7 +62,6 @@ pub fn exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<AppStat
                     container_id,
                     query,
                     headers,
-                    ext_ws,
                     ws,
                     Some(idle_timeout),
                 )
@@ -87,57 +78,25 @@ pub async fn exec_container_ws(
     Path(container_id): Path<String>,
     Query(query): Query<ExecContainerWsQuery>,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))]
-    OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
-    exec_container_ws_with_timeout(
-        state,
-        meta,
-        container_id,
-        query,
-        headers,
-        #[cfg(any(test, feature = "test-support"))]
-        ext_ws,
-        ws,
-        None,
-    )
-    .await
+    exec_container_ws_with_timeout(state, meta, container_id, query, headers, ws, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn exec_container_ws_with_timeout(
     state: AppState,
     meta: PtyAuditMeta,
     container_id: String,
     query: ExecContainerWsQuery,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
-    #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
-        let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-        let res = authenticate_ws_ticket_and_role(
-            &state,
-            Some(ticket),
-            WsScope::Exec,
-            workspace_id,
-            ext_ws,
-        )
-        .await?;
-        (workspace_id, res)
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
-        let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let res =
-            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
-                .await?;
-        (workspace_id, res)
-    };
+    let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
+    let (auth_user, role, step_up, ticket_target) =
+        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+            .await?;
     verify_ws_ticket_target(ticket_target.as_deref(), &[container_id.trim()])?;
 
     if !role.satisfies(WorkspaceRole::Operator) {

@@ -43,6 +43,15 @@ pub use crate::inventory::cluster_eks::{ClusterAuthMode, spawn_cluster_probe_wor
 
 const MAX_CLUSTER_NAME_LEN: usize = 128;
 
+fn effective_k8s_policy(state: &AppState) -> K8sEndpointPolicy {
+    #[cfg(any(test, feature = "test-support"))]
+    if state.config.allow_loopback_k8s_http_for_tests {
+        return K8sEndpointPolicy::TestAllowLoopbackHttp;
+    }
+    let _ = state;
+    K8sEndpointPolicy::StrictProduction
+}
+
 fn map_cluster_row(row: &sqlx::postgres::PgRow) -> Result<ClusterSummary, AppError> {
     Ok(ClusterSummary {
         id: ClusterId::from_uuid(row.try_get("id")?),
@@ -179,11 +188,8 @@ pub async fn create_cluster(
         ));
     }
 
-    let prepared = prepare_create_cluster(
-        &payload,
-        &state.config.k8s,
-        K8sEndpointPolicy::StrictProduction,
-    )?;
+    let prepared =
+        prepare_create_cluster(&payload, &state.config.k8s, effective_k8s_policy(&state))?;
 
     let cluster_id = ClusterId::new_v4();
     let (enc_blob, enc_key_ver) = match prepared.raw_creds {
@@ -310,7 +316,7 @@ pub async fn test_cluster(
                 eks_assume_role_arn: eks_assume_role_arn.as_deref(),
                 eks_external_id: eks_external_id.as_deref(),
                 kubeconfig_enc: kubeconfig_enc.as_deref(),
-                policy: K8sEndpointPolicy::StrictProduction,
+                policy: effective_k8s_policy(&state),
                 aws_provider: &state.aws_provider,
             },
             &state.config.k8s,

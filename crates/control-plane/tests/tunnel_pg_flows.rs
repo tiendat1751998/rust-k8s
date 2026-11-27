@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::sync::Arc;
@@ -14,13 +13,13 @@ use chrono::{DateTime, Utc};
 use common::{AgentCommand, AgentResponse, ClusterId, NodeId, UserId, WorkspaceId};
 use control_plane::auth::password::hash_password;
 use control_plane::config::AppConfig;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, build_router};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::tunnel_client::{AgentDispatcher, TunnelClientConfig, run_tunnel_client};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -100,12 +99,7 @@ async fn authed(
 
 #[tokio::test]
 async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delete() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let (ws_a, ws_b) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());

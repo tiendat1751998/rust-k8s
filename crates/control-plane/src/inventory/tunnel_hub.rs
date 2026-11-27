@@ -21,8 +21,6 @@ use crate::ha::{
     AttachRouteArgs, RouteHeartbeatUpdate, attach_node_route, detach_node_route, lookup_node_route,
     update_node_route_heartbeat,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::inventory::node_state::InMemoryNodeStore;
 use crate::inventory::node_state::{HeartbeatTiming, LiveNodeTelemetry, TunnelPushEvent};
 use crate::inventory::tokens::AuthenticatedNode;
 use crate::inventory::tunnel_stream::{
@@ -41,8 +39,6 @@ const PUSH_BUS_CAPACITY: usize = 256;
 pub struct TunnelHub {
     pub(super) sessions: RwLock<HashMap<NodeId, Arc<ActiveSession>>>,
     timing: HeartbeatTiming,
-    #[cfg(any(test, feature = "test-support"))]
-    in_memory_store: Option<Arc<InMemoryNodeStore>>,
     push_tx: broadcast::Sender<TunnelPushEvent>,
     rpc_requests_total: AtomicU64,
     rpc_timeouts_total: AtomicU64,
@@ -51,18 +47,11 @@ pub struct TunnelHub {
 }
 
 impl TunnelHub {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new() -> Self {
-        Self::with_timing(HeartbeatTiming::default())
-    }
-
     pub fn with_timing(timing: HeartbeatTiming) -> Self {
         let (push_tx, _rx) = broadcast::channel(PUSH_BUS_CAPACITY);
         Self {
             sessions: RwLock::new(HashMap::new()),
             timing,
-            #[cfg(any(test, feature = "test-support"))]
-            in_memory_store: None,
             push_tx,
             rpc_requests_total: AtomicU64::new(0),
             rpc_timeouts_total: AtomicU64::new(0),
@@ -75,20 +64,8 @@ impl TunnelHub {
         &self.rpc_latency
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_in_memory(store: Arc<InMemoryNodeStore>, timing: HeartbeatTiming) -> Self {
-        let mut hub = Self::with_timing(timing);
-        hub.in_memory_store = Some(store);
-        hub
-    }
-
     pub const fn timing(&self) -> HeartbeatTiming {
         self.timing
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn in_memory_store(&self) -> Option<&InMemoryNodeStore> {
-        self.in_memory_store.as_deref()
     }
 
     pub fn subscribe_push_events(&self) -> broadcast::Receiver<TunnelPushEvent> {
@@ -449,13 +426,6 @@ impl TunnelHub {
 
     pub fn rpc_timeouts_total(&self) -> u64 {
         self.rpc_timeouts_total.load(Ordering::Relaxed)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Default for TunnelHub {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

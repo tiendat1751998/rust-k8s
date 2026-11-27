@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod pg_test_helpers;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::State as AxumState;
@@ -15,28 +16,24 @@ use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::automation::{ChannelKind, TestChannelRequest, execute_channel_test};
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::HeartbeatTiming;
-use control_plane::telemetry::TelemetryIngestBuffer;
-use control_plane::{AppState, TunnelHub, build_router_with};
+use control_plane::{AppState, build_router_with};
 use hmac::{Hmac, Mac};
+use pg_test_helpers::{live_db_urls, live_pg_pools};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn make_lazy_state() -> AppState {
+fn make_real_state(app_pool: PgPool, app_url: &str) -> AppState {
     let cfg = Arc::new(
         AppConfig::from_vars([
-            (
-                "DATABASE_URL",
-                "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-            ),
+            ("DATABASE_URL", app_url),
             ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
             ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
             (
@@ -47,36 +44,15 @@ fn make_lazy_state() -> AppState {
         ])
         .unwrap(),
     );
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _rx) = broadcast::channel(16);
-    AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
+    AppState::try_new(
+        app_pool,
+        cfg,
         readiness,
-        tunnel_liveness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        tunnel_hub: Arc::new(TunnelHub::with_timing(HeartbeatTiming::default())),
-        ephemeral_tokens: Arc::new(control_plane::EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
-        ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    }
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap()
 }
 
 fn authed_automation_router(
@@ -263,7 +239,9 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
 
 #[tokio::test]
 async fn rbac_audit_immutability_and_http_boundary_rejections() {
-    let state = make_lazy_state();
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let state = make_real_state(app_pool, &app_url);
     let ws = WorkspaceId::new_v4();
     let pb_id = Uuid::new_v4();
     let target_uid = Uuid::new_v4();

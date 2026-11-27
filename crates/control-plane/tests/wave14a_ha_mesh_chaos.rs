@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 mod wave14a_ha_helpers;
 
@@ -15,9 +14,7 @@ use common::{
 };
 use control_plane::automation::handle_system_event;
 use control_plane::config::RetentionConfig;
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions};
 use control_plane::ha::advisory_leader::{ALL_ADVISORY_LOCKS, AdvisoryLeaderElection};
 use control_plane::ha::drain::execute_graceful_drain;
 use control_plane::ha::event_bus::publish_system_event;
@@ -25,9 +22,11 @@ use control_plane::ha::mesh::{
     HDR_INTERNAL_GENERATION, HDR_INTERNAL_NONCE, HDR_INTERNAL_SIG, HDR_INTERNAL_TS,
     HDR_INTERNAL_WORKSPACE_ID, MeshServerState, MeshVerifier, internal_mesh_router,
 };
+use control_plane::inventory::HeartbeatTiming;
 use control_plane::{AlertSeverity, IncidentEventPayload, SystemEvent, build_router};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -42,12 +41,8 @@ use wave14a_ha_helpers::{
 
 #[tokio::test]
 async fn wave14a_two_replica_mesh_rpc_ws_stream_and_chaos_drain() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -249,14 +244,15 @@ async fn wave14a_two_replica_mesh_rpc_ws_stream_and_chaos_drain() {
 
 #[tokio::test]
 async fn wave14a_mesh_8081_rejects_bad_hmac_expired_ts_and_replayed_nonces() {
+    let (_, app_pool) = live_pg_pools().await;
     let secret = SecretString::from(TEST_MESH_SECRET.to_owned());
-    let hub = Arc::new(control_plane::TunnelHub::new());
+    let hub = Arc::new(control_plane::TunnelHub::with_timing(
+        HeartbeatTiming::default(),
+    ));
     let app = internal_mesh_router(MeshServerState {
         tunnel_hub: hub,
         active_ws: Arc::new(control_plane::ActiveWsRegistry::new()),
-        pool: sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1/unused")
-            .unwrap(),
+        pool: app_pool,
         verifier: MeshVerifier::new(Some(secret)),
         shutdown: CancellationToken::new(),
     });
@@ -344,9 +340,7 @@ async fn wave14a_mesh_8081_rejects_bad_hmac_expired_ts_and_replayed_nonces() {
 
 #[tokio::test]
 async fn wave14a_advisory_leader_single_leader_and_failover() {
-    let Some((_, app_url)) = live_db_urls() else {
-        return;
-    };
+    let (_, app_url) = live_db_urls();
     let pool = build_pg_pool(&app_url).await.unwrap();
     let opts = pool.connect_options().as_ref().clone();
 
@@ -405,12 +399,8 @@ async fn wave14a_advisory_leader_single_leader_and_failover() {
 
 #[tokio::test]
 async fn wave14a_cross_replica_event_bus_and_automation_xact_dedup() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();

@@ -1,14 +1,8 @@
-//! Node heartbeat staleness evaluation, telemetry DTOs, and PG-less test directory.
+//! Node heartbeat staleness evaluation and telemetry DTOs.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::RwLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-#[cfg(any(test, feature = "test-support"))]
-use common::{ClusterId, TunnelHeartbeat};
 use common::{FrameKind, NodeId, WorkspaceId};
 use serde::Serialize;
 
@@ -98,123 +92,6 @@ pub struct LiveNodeTelemetry {
     pub host_shell_enabled: bool,
     pub docker_available: Option<bool>,
     pub swarm_active: Option<bool>,
-}
-
-/// In-memory node record used by PG-less integration tests to verify auth and `last_heartbeat_at` invariants.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone)]
-pub struct InMemoryNodeRecord {
-    pub id: NodeId,
-    pub workspace_id: WorkspaceId,
-    pub cluster_id: Option<ClusterId>,
-    pub hostname: String,
-    pub runtime_kind: RuntimeKind,
-    pub agent_token_hash: String,
-    pub agent_version: Option<String>,
-    pub os_arch: Option<String>,
-    pub status: NodeStatus,
-    pub host_shell_enabled: bool,
-    pub host_shell_approved: bool,
-    pub last_heartbeat_at: Option<DateTime<Utc>>,
-    pub checked_at: Option<DateTime<Utc>>,
-    pub metadata: serde_json::Value,
-}
-
-/// Thread-safe in-memory node directory mirroring PostgreSQL `nodes` state transitions for unit/WS tests.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Default)]
-pub struct InMemoryNodeStore {
-    nodes: RwLock<HashMap<NodeId, InMemoryNodeRecord>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl InMemoryNodeStore {
-    pub fn new() -> Self {
-        Self {
-            nodes: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub fn insert(&self, record: InMemoryNodeRecord) {
-        let mut guard = self
-            .nodes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(record.id, record);
-    }
-
-    pub fn get(&self, node_id: NodeId) -> Option<InMemoryNodeRecord> {
-        let guard = self
-            .nodes
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(&node_id).cloned()
-    }
-
-    pub fn find_by_hash(
-        &self,
-        workspace_id: WorkspaceId,
-        token_hash: &str,
-    ) -> Option<InMemoryNodeRecord> {
-        let guard = self
-            .nodes
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .values()
-            .find(|n| n.workspace_id == workspace_id && n.agent_token_hash == token_hash)
-            .cloned()
-    }
-
-    pub fn mark_online(&self, node_id: NodeId, hb: Option<&TunnelHeartbeat>) {
-        let now = Utc::now();
-        let mut guard = self
-            .nodes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(node) = guard.get_mut(&node_id) {
-            node.status = NodeStatus::Online;
-            node.last_heartbeat_at = Some(now);
-            node.checked_at = Some(now);
-            if let Some(info) = hb {
-                node.host_shell_enabled = info.host_shell_enabled;
-                node.agent_version = Some(info.agent_version.clone());
-                node.os_arch = Some(info.os_arch.clone());
-            }
-        }
-    }
-
-    pub fn mark_degraded(&self, node_id: NodeId) {
-        let mut guard = self
-            .nodes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(node) = guard.get_mut(&node_id) {
-            node.status = NodeStatus::Degraded;
-            node.checked_at = Some(Utc::now());
-        }
-    }
-
-    pub fn mark_offline(&self, node_id: NodeId) {
-        let mut guard = self
-            .nodes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(node) = guard.get_mut(&node_id) {
-            node.status = NodeStatus::Offline;
-            node.checked_at = Some(Utc::now());
-        }
-    }
-
-    pub fn set_host_shell_approved(&self, node_id: NodeId, approved: bool) {
-        let mut guard = self
-            .nodes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(node) = guard.get_mut(&node_id) {
-            node.host_shell_approved = approved;
-        }
-    }
 }
 
 #[cfg(test)]

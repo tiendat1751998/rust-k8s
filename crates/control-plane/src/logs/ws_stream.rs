@@ -16,15 +16,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
-#[cfg(any(test, feature = "test-support"))]
-use crate::auth::consume_ws_ticket;
 use crate::auth::rbac::parse_optional_workspace_header;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::error::AppError;
 use crate::http::ws_keepalive::{WsKeepalive, WsKeepaliveAction};
 use crate::inventory::{AgentStreamHandle, StreamChunk};
-#[cfg(any(test, feature = "test-support"))]
-use crate::terminal_relay::OptionalWorkspaceContext;
 use crate::terminal_relay::{
     WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
 };
@@ -99,8 +95,6 @@ fn resolve_ws_workspace(
 pub async fn logs_stream_ws(
     State(state): State<AppState>,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))]
-    OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
     query_res: Result<Query<LogsStreamParams>, QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
@@ -117,27 +111,9 @@ pub async fn logs_stream_ws(
     let ticket = extract_ws_protocol_ticket(&headers, params.ticket.as_deref())?;
 
     let workspace_id = resolve_ws_workspace(&headers, params.workspace_id.as_deref())?;
-    #[cfg(any(test, feature = "test-support"))]
-    let (auth_user, role, ticket_target) = if state.tunnel_hub.in_memory_store().is_some() {
-        let (auth_user, _step_up, target_id) =
-            consume_ws_ticket(&state, ticket, WsScope::Logs, workspace_id).await?;
-        let role = ext_ws
-            .filter(|ctx| ctx.workspace_id == workspace_id)
-            .map_or(WorkspaceRole::Viewer, |ctx| ctx.role);
-        (auth_user, role, target_id)
-    } else {
-        let (auth_user, role, _step_up, target_id) =
-            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
-                .await?;
-        (auth_user, role, target_id)
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let (auth_user, role, ticket_target) = {
-        let (auth_user, role, _step_up, target_id) =
-            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
-                .await?;
-        (auth_user, role, target_id)
-    };
+    let (auth_user, role, _step_up, ticket_target) =
+        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Logs, workspace_id)
+            .await?;
     if !role.satisfies(WorkspaceRole::Viewer) {
         return Err(AppError::new(
             ErrorCode::Forbidden,

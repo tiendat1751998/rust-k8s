@@ -186,10 +186,6 @@ name = "wave13a_lockout_and_gc"
 required-features = ["test-support"]
 
 [[test]]
-name = "wave13a_oidc_hardening"
-required-features = ["test-support"]
-
-[[test]]
 name = "wave13a_oidc_sso"
 required-features = ["test-support"]
 
@@ -199,10 +195,6 @@ required-features = ["test-support"]
 
 [[test]]
 name = "wave13b_governance_approvals"
-required-features = ["test-support"]
-
-[[test]]
-name = "wave13b_remediation"
 required-features = ["test-support"]
 
 [[test]]
@@ -222,19 +214,11 @@ name = "wave14b_aws_and_obs"
 required-features = ["test-support"]
 
 [[test]]
-name = "wave14b_hardening_fixes"
-required-features = ["test-support"]
-
-[[test]]
 name = "wave14b_hardening_pg"
 required-features = ["test-support"]
 
 [[test]]
 name = "wave14b_mtls_and_aws"
-required-features = ["test-support"]
-
-[[test]]
-name = "wave14b_obs_and_metrics"
 required-features = ["test-support"]
 
 [[test]]

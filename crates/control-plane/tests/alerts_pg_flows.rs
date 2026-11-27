@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::sync::Arc;
@@ -16,14 +15,12 @@ use chrono::{Duration as ChronoDuration, Utc};
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::alerts::{NotifierClient, evaluate_workspace_alerts_at};
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::telemetry::ingest::{QueuedMetricSample, flush_workspace_samples};
 use control_plane::{AppState, SystemEvent, build_router};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -111,12 +108,7 @@ async fn webhook_counter(AxumState(hits): AxumState<Arc<AtomicUsize>>) -> Status
 
 #[tokio::test]
 async fn pg16_alerts_hysteresis_dedup_terminal_lifecycle_silence_and_slo() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, user_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("alerts-{suffix}@example.test");

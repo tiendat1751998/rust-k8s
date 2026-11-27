@@ -22,19 +22,13 @@ use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 use crate::inventory::RuntimeKind;
 use crate::inventory::pty_proxy::PtyAuditMeta;
-#[cfg(any(test, feature = "test-support"))]
-use crate::terminal_relay::OptionalWorkspaceContext;
 use crate::workloads::docker::{DockerWorkloadsAdapter, ExecContainerWsQuery, exec_container_ws};
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
 use crate::workloads::k8s::{
     DrainOutcomeDto, K8sResourceKind, WorkloadDetail, WorkloadSummary, WorkloadsListResponse,
     apply_k8s_manifest, drain_k8s_node, inspect_k8s_workload, list_k8s_workloads, mask_env_pairs,
-    parse_k8s_target, restart_k8s_deployment, rollback_k8s_deployment, scale_k8s_deployment,
-    validate_k8s_apply_manifest,
+    parse_k8s_target, resolve_workspace_k8s_client_pg, restart_k8s_deployment,
+    rollback_k8s_deployment, scale_k8s_deployment, validate_k8s_apply_manifest,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::workloads::k8s::{K8sTestOverride, OptionalK8sOverride, resolve_workspace_k8s_client};
 use crate::workloads::k8s_client::K8sClient;
 use crate::workloads::k8s_streams::{K8sExecWsQuery, exec_k8s_ws};
 use crate::workloads::rbac_scope::{
@@ -50,11 +44,7 @@ pub(crate) async fn require_k8s_client(
     state: &AppState,
     workspace_id: WorkspaceId,
     cluster_id: Option<ClusterId>,
-    #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<&K8sTestOverride>,
 ) -> Result<K8sClient, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    let client = resolve_workspace_k8s_client(state, workspace_id, cluster_id, k8s_ov).await?;
-    #[cfg(not(any(test, feature = "test-support")))]
     let client = resolve_workspace_k8s_client_pg(state, workspace_id, cluster_id).await?;
     client.ok_or_else(|| {
         AppError::new(
@@ -72,10 +62,6 @@ pub(crate) async fn audit_if_pg(
     target_id: &str,
     metadata: Value,
 ) -> Result<(), AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(());
-    }
     let target_type = if action == "host.drained" {
         "node"
     } else {
@@ -103,46 +89,6 @@ pub(crate) async fn audit_if_pg(
 }
 
 /// `GET /api/v1/workloads` (`viewer+`) — Merges K8s `:6443` workloads with Docker/Swarm items.
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(state, k8s_ov), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
-pub async fn list_unified_workloads(
-    State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    OptionalK8sOverride(k8s_ov): OptionalK8sOverride,
-    Query(query): Query<UnifiedWorkloadsQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let (scope, runtime_norm) = prepare_list_scope(&state, ws.workspace_id, &auth, &query).await?;
-    let k8s_client = if runtime_norm.0 {
-        let resolved_cluster_id =
-            check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
-        resolve_workspace_k8s_client(
-            &state,
-            ws.workspace_id,
-            resolved_cluster_id,
-            k8s_ov.as_ref(),
-        )
-        .await?
-    } else {
-        None
-    };
-    list_unified_workloads_with_client(
-        state,
-        req_id,
-        auth,
-        ws,
-        scope,
-        k8s_client,
-        query,
-        runtime_norm,
-    )
-    .await
-}
-
-/// `GET /api/v1/workloads` (`viewer+`) — Merges K8s `:6443` workloads with Docker/Swarm items.
-#[cfg(not(any(test, feature = "test-support")))]
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn list_unified_workloads(
     State(state): State<AppState>,
@@ -311,39 +257,6 @@ async fn list_unified_workloads_with_client(
 }
 
 /// `GET /api/v1/workloads/{runtime}/{id}` (`viewer+`) — Inspects workload with Secret/env masking.
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(state, k8s_ov), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, runtime = %runtime, workload_id = %id))]
-pub async fn inspect_unified_workload(
-    State(state): State<AppState>,
-    req_id: RequestId,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    OptionalK8sOverride(k8s_ov): OptionalK8sOverride,
-    Path((runtime, id)): Path<(String, String)>,
-    Query(query): Query<WorkloadTargetQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    let k8s_client = if runtime.trim().eq_ignore_ascii_case("k8s") {
-        let resolved_cluster_id =
-            check_k8s_inspect_scope(&state, ws.workspace_id, &scope, &id, &query).await?;
-        Some(
-            require_k8s_client(
-                &state,
-                ws.workspace_id,
-                resolved_cluster_id,
-                k8s_ov.as_ref(),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    inspect_unified_workload_inner(state, req_id, auth, ws, k8s_client, runtime, id, query).await
-}
-
-/// `GET /api/v1/workloads/{runtime}/{id}` (`viewer+`) — Inspects workload with Secret/env masking.
-#[cfg(not(any(test, feature = "test-support")))]
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn inspect_unified_workload(
     State(state): State<AppState>,
@@ -683,14 +596,8 @@ pub async fn scale_unified_workload(
                 json!({ "action": "scale", "replicas": body.replicas }),
             )
             .await?;
-            let client = require_k8s_client(
-                &state,
-                ctx.ws.workspace_id,
-                resolved_cluster_id,
-                #[cfg(any(test, feature = "test-support"))]
-                ctx.k8s_ov.as_ref(),
-            )
-            .await?;
+            let client =
+                require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
             scale_k8s_deployment(&client, &target.namespace, &target.name, body.replicas).await?
         }
         "swarm" => {
@@ -756,14 +663,8 @@ pub async fn restart_unified_workload(
                 json!({ "action": "restart" }),
             )
             .await?;
-            let client = require_k8s_client(
-                &state,
-                ctx.ws.workspace_id,
-                resolved_cluster_id,
-                #[cfg(any(test, feature = "test-support"))]
-                ctx.k8s_ov.as_ref(),
-            )
-            .await?;
+            let client =
+                require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
             restart_k8s_deployment(&client, &target.namespace, &target.name).await?
         }
         "docker" => {
@@ -833,14 +734,7 @@ pub async fn rollback_k8s_workload(
         json!({ "action": "rollback", "revision": req.revision }),
     )
     .await?;
-    let client = require_k8s_client(
-        &state,
-        ctx.ws.workspace_id,
-        resolved_cluster_id,
-        #[cfg(any(test, feature = "test-support"))]
-        ctx.k8s_ov.as_ref(),
-    )
-    .await?;
+    let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
     let outcome =
         rollback_k8s_deployment(&client, &target.namespace, &target.name, req.revision).await?;
     audit_if_pg(
@@ -875,14 +769,7 @@ pub async fn apply_k8s_workload(
         json!({ "action": "apply", "manifest": &body.manifest }),
     )
     .await?;
-    let client = require_k8s_client(
-        &state,
-        ctx.ws.workspace_id,
-        resolved_cluster_id,
-        #[cfg(any(test, feature = "test-support"))]
-        ctx.k8s_ov.as_ref(),
-    )
-    .await?;
+    let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
     let outcome = apply_k8s_manifest(&client, &body.manifest, default_ns).await?;
     audit_if_pg(
         &state,
@@ -929,18 +816,6 @@ pub async fn drain_host(
         ));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    let (runtime_kind, hostname, cluster_id) = if let Some(mem) = state.tunnel_hub.in_memory_store()
-    {
-        let rec = mem
-            .get(node_id)
-            .filter(|n| n.workspace_id == ctx.ws.workspace_id)
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "host not found in workspace"))?;
-        (rec.runtime_kind, rec.hostname, rec.cluster_id)
-    } else {
-        lookup_drain_node_pg(&state, ctx.ws.workspace_id, node_id).await?
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
     let (runtime_kind, hostname, cluster_id) =
         lookup_drain_node_pg(&state, ctx.ws.workspace_id, node_id).await?;
 
@@ -980,14 +855,7 @@ pub async fn drain_host(
 
     let outcome = match runtime_kind {
         RuntimeKind::Kubernetes => {
-            let client = require_k8s_client(
-                &state,
-                ctx.ws.workspace_id,
-                cluster_id,
-                #[cfg(any(test, feature = "test-support"))]
-                ctx.k8s_ov.as_ref(),
-            )
-            .await?;
+            let client = require_k8s_client(&state, ctx.ws.workspace_id, cluster_id).await?;
             drain_k8s_node(&client, node_id, &hostname).await?
         }
         RuntimeKind::DockerSwarm => {
@@ -1057,9 +925,6 @@ pub async fn exec_unified_ws(
     Path((runtime, id)): Path<(String, String)>,
     Query(query): Query<UnifiedExecWsQuery>,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))]
-    OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
-    #[cfg(any(test, feature = "test-support"))] OptionalK8sOverride(k8s_ov): OptionalK8sOverride,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
     match runtime.trim().to_ascii_lowercase().as_str() {
@@ -1072,19 +937,7 @@ pub async fn exec_unified_ws(
                 container: query.container,
                 cmd: query.cmd,
             };
-            exec_k8s_ws(
-                state,
-                meta,
-                id,
-                kq,
-                headers,
-                #[cfg(any(test, feature = "test-support"))]
-                ext_ws,
-                #[cfg(any(test, feature = "test-support"))]
-                k8s_ov,
-                ws,
-            )
-            .await
+            exec_k8s_ws(state, meta, id, kq, headers, ws).await
         }
         "docker" => {
             let dq = ExecContainerWsQuery {
@@ -1095,17 +948,7 @@ pub async fn exec_unified_ws(
                 cols: query.cols,
                 rows: query.rows,
             };
-            exec_container_ws(
-                State(state),
-                meta,
-                Path(id),
-                Query(dq),
-                headers,
-                #[cfg(any(test, feature = "test-support"))]
-                OptionalWorkspaceContext(ext_ws),
-                ws,
-            )
-            .await
+            exec_container_ws(State(state), meta, Path(id), Query(dq), headers, ws).await
         }
         other => Err(AppError::new(
             ErrorCode::InvalidInput,

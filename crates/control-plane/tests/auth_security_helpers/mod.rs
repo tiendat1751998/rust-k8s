@@ -2,19 +2,16 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use control_plane::auth::JwtKeys;
+use control_plane::AppState;
 use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::telemetry::TelemetryIngestBuffer;
-use control_plane::{AppState, EphemeralTokenStore, TunnelHub};
 use serde_json::Value;
-use sqlx::postgres::PgPoolOptions;
-use tokio::sync::{broadcast, watch};
+use sqlx::PgPool;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -22,13 +19,10 @@ pub const TEST_JWT_SECRET: &str = "test-jwt-secret-must-be-at-least-32-bytes";
 const TEST_MASTER_KEY_HEX: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
-pub fn test_config() -> Arc<AppConfig> {
+pub fn test_config_for_url(app_url: &str) -> Arc<AppConfig> {
     let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-        ),
-        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+        ("DATABASE_URL", app_url),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
         ("JWT_SECRET", TEST_JWT_SECRET),
         ("MASTER_ENCRYPTION_KEY", TEST_MASTER_KEY_HEX),
         ("APP_CORS_ORIGINS", "https://console.example.com"),
@@ -37,38 +31,16 @@ pub fn test_config() -> Arc<AppConfig> {
     Arc::new(cfg)
 }
 
-pub fn make_lazy_state() -> AppState {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
+pub fn build_real_state(app_pool: PgPool, app_url: &str) -> AppState {
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _rx) = broadcast::channel(16);
-    let cfg = test_config();
-    AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
+    AppState::try_new(
+        app_pool,
+        test_config_for_url(app_url),
         readiness,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: Arc::new(TunnelHub::new()),
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
-        ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    }
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap()
 }
 
 pub async fn req_json(

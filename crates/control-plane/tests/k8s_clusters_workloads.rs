@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod k8s_test_helpers;
+mod pg_test_helpers;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -13,12 +13,16 @@ use common::{ClusterId, TerminalStreamFrame, UserId, WorkspaceId};
 use control_plane::EphemeralTokenPayload;
 use control_plane::auth::jwt::issue_ws_ticket;
 use control_plane::auth::{WorkspaceRole, WsScope};
-use control_plane::inventory::{InMemoryNodeStore, RuntimeKind};
-use control_plane::workloads::k8s::K8sTestOverride;
+use control_plane::db::begin_workspace_tx;
+use control_plane::inventory::RuntimeKind;
 use futures_util::{SinkExt, StreamExt};
 use k8s_test_helpers::{
-    MockK8sState, layered_k8s_app, make_in_memory_state, req_json, seed_in_memory_node,
+    MockK8sState, build_real_k8s_state, layered_k8s_app, req_json, seed_mock_k8s_cluster,
     spawn_mock_k8s_server, test_k8s_client,
+};
+use pg_test_helpers::{
+    create_test_node, live_db_urls, live_pg_pools_with_partitions, run_with_lifo_cleanup,
+    setup_ws_and_user, teardown_lifo,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,53 +34,84 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain_sse_exec() {
-    let store = Arc::new(InMemoryNodeStore::new());
-    let ws = WorkspaceId::new_v4();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let (ws_unconf, ws) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let uid = UserId::new_v4();
-    let k8s_node = seed_in_memory_node(&store, ws, "k8s-worker-01", RuntimeKind::Kubernetes);
-    let bare_node = seed_in_memory_node(&store, ws, "bare-01", RuntimeKind::BareMetal);
-    let state = make_in_memory_state(store);
+    let cleanup_pool = migrator_pool.clone();
 
-    // 1. Unconfigured K8s (Option<K8sClient> = None) -> k8s_configured: false, empty items
-    let unconf_app = layered_k8s_app(
-        state.clone(),
-        uid,
-        ws,
-        WorkspaceRole::Viewer,
-        Some(K8sTestOverride::Unconfigured),
-        None,
-    );
-    let (st_unconf, body_unconf) =
-        req_json(unconf_app, Method::GET, "/api/v1/workloads", None, None).await;
-    assert_eq!(st_unconf, StatusCode::OK);
-    assert_eq!(body_unconf["data"]["k8s_configured"], false);
-    assert_eq!(body_unconf["data"]["items"], json!([]));
-    assert_eq!(body_unconf["meta"]["has_more"], false);
-    assert_eq!(body_unconf["meta"]["limit"], 50);
-    assert!(body_unconf["meta"]["next_cursor"].is_null());
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("k8s-wk-{ws}"),
+                Some((uid, &format!("k8s-wk-{ws}@example.test"))),
+            )
+            .await?;
+            setup_ws_and_user(&migrator_pool, ws_unconf, &format!("k8s-unc-{ws}"), None).await?;
+            pg_test_helpers::setup_user_and_member(
+                &migrator_pool,
+                ws_unconf,
+                uid,
+                &format!("k8s-wk-{ws}@example.test"),
+                "viewer",
+            )
+            .await?;
+            let (k8s_node, _) = create_test_node(
+                &app_pool,
+                ws,
+                "k8s-worker-01",
+                RuntimeKind::Kubernetes,
+                false,
+            )
+            .await?;
+            let (bare_node, _) =
+                create_test_node(&app_pool, ws, "bare-01", RuntimeKind::BareMetal, false).await?;
 
-    // 2. Live mock :6443 server
-    let mock_state = MockK8sState::new(Some("k8s-lan-token-1"));
-    let mock_addr = spawn_mock_k8s_server(mock_state.clone(), state.shutdown.child_token()).await;
-    let client = test_k8s_client(mock_addr, "k8s-lan-token-1");
-    assert_eq!(client.probe_version().await.unwrap(), "v1.31.2");
+            let state = build_real_k8s_state(app_pool.clone(), &app_url, true);
 
-    let op_app = layered_k8s_app(
-        state.clone(),
-        uid,
-        ws,
-        WorkspaceRole::Operator,
-        Some(K8sTestOverride::Client(client.clone())),
-        None,
-    );
-    let viewer_app = layered_k8s_app(
-        state.clone(),
-        uid,
-        ws,
-        WorkspaceRole::Viewer,
-        Some(K8sTestOverride::Client(client.clone())),
-        None,
-    );
+            // 1. Unconfigured K8s (no clusters in PG for `ws_unconf`) -> k8s_configured: false, empty items
+            let unconf_app =
+                layered_k8s_app(state.clone(), uid, ws_unconf, WorkspaceRole::Viewer, None);
+            let (st_unconf, body_unconf) =
+                req_json(unconf_app, Method::GET, "/api/v1/workloads", None, None).await;
+            assert_eq!(st_unconf, StatusCode::OK);
+            assert_eq!(body_unconf["data"]["k8s_configured"], false);
+            assert_eq!(body_unconf["data"]["items"], json!([]));
+            assert_eq!(body_unconf["meta"]["has_more"], false);
+            assert_eq!(body_unconf["meta"]["limit"], 50);
+            assert!(body_unconf["meta"]["next_cursor"].is_null());
+
+            // 2. Live mock :6443 server backed by encrypted kubeconfig in PG
+            let mock_state = MockK8sState::new(Some("k8s-lan-token-1"));
+            let mock_addr =
+                spawn_mock_k8s_server(mock_state.clone(), state.shutdown.child_token()).await;
+            let client = test_k8s_client(mock_addr, "k8s-lan-token-1");
+            assert_eq!(client.probe_version().await.unwrap(), "v1.31.2");
+
+            let cid = ClusterId::new_v4();
+            seed_mock_k8s_cluster(
+                &app_pool,
+                &state,
+                ws,
+                cid,
+                "k8s-mock",
+                mock_addr,
+                "k8s-lan-token-1",
+            )
+            .await;
+            let mut tx_link = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            sqlx::query("UPDATE nodes SET cluster_id = $1 WHERE id = $2")
+                .bind(cid.as_uuid())
+                .bind(k8s_node.as_uuid())
+                .execute(&mut *tx_link)
+                .await
+                .unwrap();
+            tx_link.commit().await.unwrap();
+
+            let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None);
+            let viewer_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Viewer, None);
 
     // List workloads with limit=2 & cursor pagination -> emits meta.next_cursor & meta.has_more
     let (st_p1, p1) = req_json(
@@ -276,14 +311,7 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     assert_eq!(mock_state.applied_objects.lock().unwrap().len(), 1);
 
     // StepUpVerified gates on DELETE /clusters/{id} and POST /hosts/{id}/drain
-    let admin_app = layered_k8s_app(
-        state.clone(),
-        uid,
-        ws,
-        WorkspaceRole::Admin,
-        Some(K8sTestOverride::Client(client.clone())),
-        None,
-    );
+    let admin_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Admin, None);
     let (st_del_no_su, b_del) = req_json(
         admin_app,
         Method::DELETE,
@@ -310,24 +338,26 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
     );
 
+    let su_drain_1 = format!("su-drain-1-{ws}");
     let b_d1 = control_plane::auth::step_up_handlers::step_up_binding_sha256(
         "host.drain",
         &k8s_node.to_string(),
     );
     state
         .ephemeral_tokens
-        .insert(
-            "su-drain-1",
+        .insert_async(
+            &su_drain_1,
             EphemeralTokenPayload::step_up_with_binding(uid, ws, Uuid::new_v4(), Some(b_d1)),
             Duration::from_secs(30),
         )
+        .await
         .unwrap();
     let (st_dr_ok, dr_b) = req_json(
         op_app.clone(),
         Method::POST,
         &format!("/api/v1/hosts/{k8s_node}/drain"),
         None,
-        Some("su-drain-1"),
+        Some(&su_drain_1),
     )
     .await;
     assert_eq!(st_dr_ok, StatusCode::OK);
@@ -342,37 +372,32 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
         &["default/web-pod-1"]
     );
 
+    let su_drain_2 = format!("su-drain-2-{ws}");
     let b_d2 = control_plane::auth::step_up_handlers::step_up_binding_sha256(
         "host.drain",
         &bare_node.to_string(),
     );
     state
         .ephemeral_tokens
-        .insert(
-            "su-drain-2",
+        .insert_async(
+            &su_drain_2,
             EphemeralTokenPayload::step_up_with_binding(uid, ws, Uuid::new_v4(), Some(b_d2)),
             Duration::from_secs(30),
         )
+        .await
         .unwrap();
     let (st_bare, _) = req_json(
         op_app,
         Method::POST,
         &format!("/api/v1/hosts/{bare_node}/drain"),
         None,
-        Some("su-drain-2"),
+        Some(&su_drain_2),
     )
     .await;
     assert_eq!(st_bare, StatusCode::BAD_REQUEST);
 
     // Live TCP server using production workloads stream_router() (SSE logs + unified Exec WS)
-    let sse_app = layered_k8s_app(
-        state.clone(),
-        uid,
-        ws,
-        WorkspaceRole::Operator,
-        Some(K8sTestOverride::Client(client)),
-        None,
-    );
+    let sse_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None);
     let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = srv_listener.local_addr().unwrap();
     let srv_shutdown = state.shutdown.child_token();
@@ -484,5 +509,10 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     .await
     .unwrap();
 
-    state.shutdown.cancel();
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws_unconf, ws], vec![uid]),
+    )
+    .await;
 }

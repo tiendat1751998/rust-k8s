@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod k8s_test_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -11,8 +10,7 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use common::{ClusterId, ErrorCode, UserId, WorkspaceId};
 use control_plane::auth::WorkspaceRole;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
-use control_plane::inventory::InMemoryNodeStore;
+use control_plane::db::begin_workspace_tx;
 use control_plane::inventory::clusters::{
     ClusterAuthMode, ClusterKind, ClusterStatus, ClusterSummary, decrypt_kubeconfig,
     encrypt_kubeconfig, encrypt_kubeconfig_with_cipher, probe_kubernetes_clusters_once,
@@ -24,9 +22,10 @@ use control_plane::workloads::k8s_client::{
     validate_api_endpoint, validate_api_endpoint_with_cidrs,
 };
 use control_plane::{EphemeralTokenPayload, build_router};
-use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
+use k8s_test_helpers::{build_real_k8s_state, layered_k8s_app, req_json, test_config_for_url};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use serde_json::json;
 use sqlx::Row;
@@ -189,72 +188,88 @@ async fn ssrf_dns_pinning_blocks_loopback_metadata_cgnat_allows_lan_and_fails_fa
         assert_eq!(pinned[0].port(), 6443);
     }
 
-    let state = make_in_memory_state(Arc::new(InMemoryNodeStore::new()));
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
     let uid = UserId::new_v4();
     let ws = WorkspaceId::new_v4();
-    let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None, None);
-    let (op_st, _) = req_json(
-        op_app,
-        Method::POST,
-        "/api/v1/clusters",
-        Some(json!({ "name": "c1", "kind": "kubernetes", "api_endpoint": "https://192.168.1.10:6443" })),
-        None,
+    let cleanup_pool = migrator_pool.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("k8s-ssrf-{ws}"),
+                Some((uid, &format!("k8s-ssrf-{ws}@example.test"))),
+            )
+            .await?;
+
+            let state = build_real_k8s_state(app_pool, &app_url, false);
+            let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None);
+            let (op_st, _) = req_json(
+                op_app,
+                Method::POST,
+                "/api/v1/clusters",
+                Some(json!({ "name": "c1", "kind": "kubernetes", "api_endpoint": "https://192.168.1.10:6443" })),
+                None,
+            )
+            .await;
+            assert_eq!(op_st, StatusCode::FORBIDDEN);
+
+            let admin_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Admin, None);
+            for ssrf_ep in ["https://127.0.0.1:6443", "https://169.254.169.254:6443"] {
+                let (st, body) = req_json(
+                    admin_app.clone(),
+                    Method::POST,
+                    "/api/v1/clusters",
+                    Some(json!({ "name": "ssrf", "kind": "kubernetes", "api_endpoint": ssrf_ep })),
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "endpoint {ssrf_ep}");
+                assert_eq!(body["error"]["code"], "INVALID_INPUT");
+            }
+
+            let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow_addr = slow_listener.local_addr().unwrap();
+            let slow_cancel = CancellationToken::new();
+            let slow_tok = slow_cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = slow_tok.cancelled() => {}
+                    Ok((sock, _)) = slow_listener.accept() => {
+                        let _held = sock;
+                        slow_tok.cancelled().await;
+                    }
+                }
+            });
+            let timeout_client =
+                K8sClient::new_insecure_http_for_test(&format!("http://{slow_addr}"), None)
+                    .unwrap()
+                    .with_timeouts(Duration::from_millis(800), Duration::from_millis(250));
+            let t0 = Instant::now();
+            let err = timeout_client.probe_version().await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::UpstreamTimeout);
+            assert!(t0.elapsed() < Duration::from_millis(1200));
+
+            let connect_budget_client =
+                K8sClient::new_insecure_http_for_test("http://127.0.0.1:1", None)
+                    .unwrap()
+                    .with_timeouts(Duration::from_millis(800), Duration::from_millis(800));
+            let _ = connect_budget_client.probe_version().await.unwrap_err();
+            slow_cancel.cancel();
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![uid]),
     )
     .await;
-    assert_eq!(op_st, StatusCode::FORBIDDEN);
-
-    let admin_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Admin, None, None);
-    for ssrf_ep in ["https://127.0.0.1:6443", "https://169.254.169.254:6443"] {
-        let (st, body) = req_json(
-            admin_app.clone(),
-            Method::POST,
-            "/api/v1/clusters",
-            Some(json!({ "name": "ssrf", "kind": "kubernetes", "api_endpoint": ssrf_ep })),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "endpoint {ssrf_ep}");
-        assert_eq!(body["error"]["code"], "INVALID_INPUT");
-    }
-
-    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let slow_addr = slow_listener.local_addr().unwrap();
-    let slow_cancel = CancellationToken::new();
-    let slow_tok = slow_cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            () = slow_tok.cancelled() => {}
-            Ok((sock, _)) = slow_listener.accept() => {
-                let _held = sock;
-                slow_tok.cancelled().await;
-            }
-        }
-    });
-    let timeout_client =
-        K8sClient::new_insecure_http_for_test(&format!("http://{slow_addr}"), None)
-            .unwrap()
-            .with_timeouts(Duration::from_millis(800), Duration::from_millis(250));
-    let t0 = Instant::now();
-    let err = timeout_client.probe_version().await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::UpstreamTimeout);
-    assert!(t0.elapsed() < Duration::from_millis(1200));
-
-    let connect_budget_client = K8sClient::new_insecure_http_for_test("http://127.0.0.1:1", None)
-        .unwrap()
-        .with_timeouts(Duration::from_millis(800), Duration::from_millis(800));
-    let _ = connect_budget_client.probe_version().await.unwrap_err();
-    slow_cancel.cancel();
-    state.shutdown.cancel();
 }
 
 #[tokio::test]
 async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nullifies() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -273,7 +288,7 @@ async fn pg16_cluster_probe_timeout_preserves_node_links_while_stepup_delete_nul
             .await?;
             let state = control_plane::AppState::try_new(
                 app_pool.clone(),
-                test_config(),
+                test_config_for_url(&app_url, false),
                 tokio::sync::watch::channel(control_plane::http::probes::ReadinessSnapshot::initial()).1,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 CancellationToken::new(),

@@ -1,32 +1,42 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode, header};
-use chrono::Utc;
+use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::routing::put;
+use chrono::{DateTime, Utc};
 use common::{IncidentId, NodeId, RuleId, UserId, WorkspaceId};
-use control_plane::automation::{claim_due_playbooks_for_workspace, handle_system_event};
+use control_plane::auth::step_up_handlers::step_up_binding_sha256;
+use control_plane::automation::{
+    AuditSiemExporter, claim_due_playbooks_for_workspace, handle_system_event,
+};
 use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::crypto::decrypt_json_secret;
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent, build_router};
+use control_plane::{
+    AlertSeverity, AppState, EphemeralTokenPayload, IncidentEventPayload, SystemEvent, build_router,
+};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    build_real_test_state, create_test_session_jwt, live_db_urls, live_pg_pools,
+    live_pg_pools_with_partitions, run_with_lifo_cleanup, setup_user_and_member, setup_ws_and_user,
+    teardown_lifo,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -128,12 +138,7 @@ async fn create_pb(app: &Router, jwt: &str, ws_s: &str, payload: Value) -> Strin
 
 #[tokio::test]
 async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, admin_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("auto-admin-{suffix}@example.test");
@@ -313,12 +318,7 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
 
 #[tokio::test]
 async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -490,6 +490,369 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             Ok(())
         },
         || teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin1_id, admin2_id, op_id]),
+    )
+    .await;
+}
+
+#[derive(Clone)]
+struct CapturedWormPut {
+    path: String,
+    lock_mode: Option<String>,
+    retain_until: Option<String>,
+    body: String,
+}
+
+#[tokio::test]
+async fn pg16_tier3_settings_roundtrip_downgrade_cas_and_siem_short_object_lock() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let suffix = Uuid::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let admin1_id = UserId::new_v4();
+    let admin2_id = UserId::new_v4();
+    let cleanup_pool = migrator_pool.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("t3-{suffix}"),
+                Some((admin1_id, &format!("t3-a1-{suffix}@example.test"))),
+            )
+            .await?;
+            setup_user_and_member(
+                &migrator_pool,
+                ws,
+                admin2_id,
+                &format!("t3-a2-{suffix}@example.test"),
+                "admin",
+            )
+            .await?;
+
+            let (state, app, _rtx) = build_pg_state(app_pool.clone());
+            let jwt1 = create_test_session_jwt(&app_pool, &state, admin1_id, ws, false).await?;
+            let jwt2 = create_test_session_jwt(&app_pool, &state, admin2_id, ws, false).await?;
+            let ws_s = ws.to_string();
+
+            // 1. Tighten/configure all 12 Tier-3 fields + security flags -> 200 OK without Step-Up
+            let (st_put_all, put_all) = authed_req(
+                &app,
+                Method::PUT,
+                "/api/v1/settings",
+                &jwt1,
+                &ws_s,
+                Some(json!({
+                    "require_mfa": true,
+                    "require_four_eyes": true,
+                    "step_up_ttl_secs": 20,
+                    "ws_ticket_ttl_secs": 15,
+                    "mfa_challenge_ttl_secs": 120,
+                    "mfa_enroll_ttl_secs": 180,
+                    "enroll_token_ttl_secs": 300,
+                    "approval_ttl_secs": 1800,
+                    "invite_ttl_secs": 86400,
+                    "api_key_default_ttl_days": 30,
+                    "playbook_default_cooldown_secs": 600,
+                    "terminal_idle_timeout_secs": 120,
+                    "terminal_max_duration_secs": 900,
+                    "audit_retention_days": 400
+                })),
+            )
+            .await;
+            assert_eq!(st_put_all, StatusCode::OK, "put_all={put_all}");
+
+            // Fresh AppState + GET /api/v1/settings verifies real PG16 round-trip of all 12 Tier-3 fields
+            let state_fresh = build_real_test_state(app_pool.clone(), test_config());
+            let app_fresh = build_router(state_fresh.clone());
+            let (st_get_all, get_all) = authed_req(
+                &app_fresh,
+                Method::GET,
+                "/api/v1/settings",
+                &jwt1,
+                &ws_s,
+                None,
+            )
+            .await;
+            assert_eq!(st_get_all, StatusCode::OK);
+            let d = &get_all["data"];
+            assert_eq!(d["require_mfa"], true);
+            assert_eq!(d["require_four_eyes"], true);
+            assert_eq!(d["step_up_ttl_secs"], 20);
+            assert_eq!(d["ws_ticket_ttl_secs"], 15);
+            assert_eq!(d["mfa_challenge_ttl_secs"], 120);
+            assert_eq!(d["mfa_enroll_ttl_secs"], 180);
+            assert_eq!(d["enroll_token_ttl_secs"], 300);
+            assert_eq!(d["approval_ttl_secs"], 1800);
+            assert_eq!(d["invite_ttl_secs"], 86400);
+            assert_eq!(d["api_key_default_ttl_days"], 30);
+            assert_eq!(d["playbook_default_cooldown_secs"], 600);
+            assert_eq!(d["terminal_idle_timeout_secs"], 120);
+            assert_eq!(d["terminal_max_duration_secs"], 900);
+            assert_eq!(d["audit_retention_days"], 400);
+            state_fresh.shutdown.cancel();
+
+            // 2. Operational fields (approval_ttl_secs / playbook_default_cooldown_secs) save 200 OK WITHOUT Step-Up or 4-Eyes
+            for (app_ttl, cooldown) in [(3600_i64, 120_i64), (1500_i64, 900_i64)] {
+                let (st_ops, ops_body) = authed_req(
+                    &app,
+                    Method::PUT,
+                    "/api/v1/settings",
+                    &jwt1,
+                    &ws_s,
+                    Some(json!({
+                        "approval_ttl_secs": app_ttl,
+                        "playbook_default_cooldown_secs": cooldown
+                    })),
+                )
+                .await;
+                assert_eq!(st_ops, StatusCode::OK, "ops_body={ops_body}");
+                assert_eq!(ops_body["data"]["approval_ttl_secs"], app_ttl);
+                assert_eq!(ops_body["data"]["playbook_default_cooldown_secs"], cooldown);
+            }
+
+            // 3. Security downgrade (audit_retention_days: 400 -> 30):
+            // (a) Without Step-Up -> 403 STEP_UP_REQUIRED
+            let (st_no_su, err_no_su) = authed_req(
+                &app,
+                Method::PUT,
+                "/api/v1/settings",
+                &jwt1,
+                &ws_s,
+                Some(json!({ "audit_retention_days": 30 })),
+            )
+            .await;
+            assert_eq!(
+                (st_no_su, err_no_su["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
+            );
+
+            // (b) With Step-Up but WITHOUT 4-Eyes X-Approval-Request-Id -> 403 FORBIDDEN
+            let su_tok1 = format!("su-downgrade-1-{suffix}");
+            let su_bind = step_up_binding_sha256("settings.security_downgrade", &ws_s);
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    &su_tok1,
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin1_id,
+                        ws,
+                        Uuid::new_v4(),
+                        Some(su_bind.clone()),
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let req_no_4eyes = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+                .header("x-workspace-id", &ws_s)
+                .header("x-step-up-token", &su_tok1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "audit_retention_days": 30 }).to_string(),
+                ))
+                .unwrap();
+            let resp_no_4eyes = app.clone().oneshot(req_no_4eyes).await.unwrap();
+            assert_eq!(resp_no_4eyes.status(), StatusCode::FORBIDDEN);
+
+            // (c) Create 4-Eyes request (admin1) -> Approve (admin2) -> PUT with Step-Up + X-Approval-Request-Id -> 200 OK
+            let (st_cr, cr_body) = authed_req(
+                &app,
+                Method::POST,
+                "/api/v1/approvals",
+                &jwt1,
+                &ws_s,
+                Some(json!({
+                    "action_kind": "settings.security_downgrade",
+                    "target_id": ws_s,
+                    "payload": { "audit_retention_days": 30 },
+                    "reason": "reduce test retention to 30 days"
+                })),
+            )
+            .await;
+            assert_eq!(st_cr, StatusCode::CREATED, "cr_body={cr_body}");
+            let approval_id = cr_body["data"]["id"].as_str().unwrap().to_owned();
+            let (st_app, app_body) = authed_req(
+                &app,
+                Method::POST,
+                &format!("/api/v1/approvals/{approval_id}/approve"),
+                &jwt2,
+                &ws_s,
+                None,
+            )
+            .await;
+            assert_eq!(st_app, StatusCode::OK, "app_body={app_body}");
+
+            let su_tok2 = format!("su-downgrade-2-{suffix}");
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    &su_tok2,
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin1_id,
+                        ws,
+                        Uuid::new_v4(),
+                        Some(su_bind),
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let req_ok = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+                .header("x-workspace-id", &ws_s)
+                .header("x-step-up-token", &su_tok2)
+                .header("x-approval-request-id", &approval_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "audit_retention_days": 30 }).to_string(),
+                ))
+                .unwrap();
+            let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
+            assert_eq!(resp_ok.status(), StatusCode::OK);
+            let ok_json_body: Value =
+                serde_json::from_slice(&to_bytes(resp_ok.into_body(), 1_048_576).await.unwrap())
+                    .unwrap();
+            assert_eq!(ok_json_body["data"]["audit_retention_days"], 30);
+
+            // 4. Concurrent PUT /api/v1/settings CAS race on updated_at -> >=1 200 OK and >=1 409 CONFLICT
+            let mut race_set = JoinSet::new();
+            for idx in 0..8_i64 {
+                let app_bg = app.clone();
+                let jwt_bg = jwt1.clone();
+                let ws_bg = ws_s.clone();
+                race_set.spawn(async move {
+                    authed_req(
+                        &app_bg,
+                        Method::PUT,
+                        "/api/v1/settings",
+                        &jwt_bg,
+                        &ws_bg,
+                        Some(json!({ "approval_ttl_secs": 1500 + idx })),
+                    )
+                    .await
+                });
+            }
+            let mut ok_count = 0_usize;
+            let mut conflict_count = 0_usize;
+            while let Some(res) = race_set.join_next().await {
+                let (st, body) = res.unwrap();
+                match st {
+                    StatusCode::OK => ok_count += 1,
+                    StatusCode::CONFLICT => {
+                        assert_eq!(body["error"]["code"].as_str(), Some("CONFLICT"));
+                        conflict_count += 1;
+                    }
+                    other => panic!("unexpected CAS race status {other}: {body}"),
+                }
+            }
+            assert!(ok_count >= 1, "at least one CAS writer must commit");
+            assert!(
+                conflict_count >= 1,
+                "concurrent writers must hit 409 CONFLICT"
+            );
+
+            // 5. Loopback S3 WORM server proves audit_retention_days=30 emits +30d retain-until (never forced to 365d)
+            let captured: Arc<Mutex<Vec<CapturedWormPut>>> = Arc::new(Mutex::new(Vec::new()));
+            let cap_ref = Arc::clone(&captured);
+            let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let s3_addr = s3_listener.local_addr().unwrap();
+            let s3_stop = CancellationToken::new();
+            let s3_tok = s3_stop.child_token();
+            let s3_app = Router::new()
+                .route(
+                    "/{*key}",
+                    put(
+                        |AxumState(store): AxumState<Arc<Mutex<Vec<CapturedWormPut>>>>,
+                         AxumPath(key): AxumPath<String>,
+                         headers: HeaderMap,
+                         body: String| async move {
+                            let lock_mode = headers
+                                .get("x-amz-object-lock-mode")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let retain_until = headers
+                                .get("x-amz-object-lock-retain-until-date")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            store.lock().unwrap().push(CapturedWormPut {
+                                path: key,
+                                lock_mode,
+                                retain_until,
+                                body,
+                            });
+                            StatusCode::OK
+                        },
+                    ),
+                )
+                .with_state(cap_ref);
+            tokio::spawn(async move {
+                let _ = axum::serve(s3_listener, s3_app)
+                    .with_graceful_shutdown(s3_tok.cancelled_owned())
+                    .await;
+            });
+
+            let s3_ep = format!("http://{s3_addr}");
+            let siem_cfg = Arc::new(
+                AppConfig::from_vars([
+                    ("DATABASE_URL", app_url.as_str()),
+                    ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+                    ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                    (
+                        "MASTER_ENCRYPTION_KEY",
+                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    ),
+                    ("APP_CORS_ORIGINS", "https://console.example.com"),
+                    ("AWS_ACCESS_KEY_ID", "AKIATESTSIEM01"),
+                    ("AWS_SECRET_ACCESS_KEY", "secret-siem-signing-key"),
+                    ("AWS_REGION", "ap-southeast-1"),
+                    ("AUDIT_SIEM_S3_URI", "s3://worm-audit-bucket/siem"),
+                    ("AUDIT_SIEM_ENDPOINT_URL", s3_ep.as_str()),
+                ])
+                .unwrap(),
+            );
+            let siem_state = build_real_test_state(app_pool.clone(), siem_cfg);
+            let exporter =
+                AuditSiemExporter::from_state(&siem_state, "s3://worm-audit-bucket/siem").unwrap();
+            let before_export = Utc::now();
+            let mut watermarks = HashMap::new();
+            let exported = exporter
+                .export_cycle_once(&siem_state, &mut watermarks)
+                .await
+                .unwrap();
+            assert!(exported > 0);
+            s3_stop.cancel();
+            siem_state.shutdown.cancel();
+
+            let guard = captured.lock().unwrap();
+            let ws_put = guard
+                .iter()
+                .find(|p| p.path.contains(&format!("audit/{ws}/")))
+                .expect("S3 PUT for workspace audit NDJSON must be captured");
+            assert_eq!(ws_put.lock_mode.as_deref(), Some("COMPLIANCE"));
+            let retain_raw = ws_put
+                .retain_until
+                .as_deref()
+                .expect("x-amz-object-lock-retain-until-date header must be present");
+            let retain_dt = DateTime::parse_from_rfc3339(retain_raw)
+                .expect("valid RFC3339 Object Lock timestamp")
+                .with_timezone(&Utc);
+            let delta_secs = (retain_dt - before_export).num_seconds();
+            assert!(
+                (29 * 86_400..=31 * 86_400).contains(&delta_secs),
+                "expected ~30d Object Lock retain-until, got {delta_secs}s ({retain_raw})"
+            );
+            assert!(ws_put.body.contains("settings.updated"));
+
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![admin1_id, admin2_id]),
     )
     .await;
 }

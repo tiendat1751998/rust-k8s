@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod k8s_test_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 mod wave13b_helpers;
 
@@ -10,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use axum::Extension;
 use axum::http::{Method, StatusCode};
 use common::{ClusterId, NodeId, UserId, WorkspaceId};
 use control_plane::approvals::{
@@ -19,14 +17,16 @@ use control_plane::approvals::{
 };
 use control_plane::auth::WsScope;
 use control_plane::auth::jwt::issue_ws_ticket;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::workloads::k8s::K8sTestOverride;
 use control_plane::{AppState, build_router};
 use futures_util::SinkExt;
-use k8s_test_helpers::{MockK8sState, spawn_mock_k8s_server, test_k8s_client};
+use k8s_test_helpers::{
+    MockK8sState, seed_mock_k8s_cluster, spawn_mock_k8s_server, test_config_for_url,
+};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -44,12 +44,8 @@ use wave13b_helpers::{
 
 #[tokio::test]
 async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -67,7 +63,7 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
             setup_ws_and_user(&migrator_pool, ws, &format!("w13b-4e-{suffix}"), None).await?;
             let state = AppState::try_new(
                 app_pool.clone(),
-                test_config(),
+                test_config_for_url(&app_url, true),
                 watch::channel(ReadinessSnapshot::initial()).1,
                 Arc::new(AtomicBool::new(true)),
                 CancellationToken::new(),
@@ -92,22 +88,12 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
             .await?;
             add_ws_member(&migrator_pool, ws, op_free, "operator", None, None).await?;
 
+            let k8s_mock = MockK8sState::new(Some("tok"));
+            let k8s_addr = spawn_mock_k8s_server(k8s_mock.clone(), state.shutdown.child_token()).await;
+            seed_mock_k8s_cluster(&app_pool, &state, ws, cid_a, "cluster-a", k8s_addr, "tok").await;
+            seed_mock_k8s_cluster(&app_pool, &state, ws, cid_b, "cluster-b", k8s_addr, "tok").await;
+
             let mut tx_seed = begin_workspace_tx(&app_pool, ws).await.unwrap();
-            for (cid, name, url) in [
-                (cid_a, "cluster-a", "https://10.10.0.10:6443"),
-                (cid_b, "cluster-b", "https://10.10.0.11:6443"),
-            ] {
-                sqlx::query(
-                    "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, status) VALUES ($1, $2, $3, 'kubernetes', $4, 'healthy')",
-                )
-                .bind(cid.as_uuid())
-                .bind(ws.as_uuid())
-                .bind(name)
-                .bind(url)
-                .execute(&mut *tx_seed)
-                .await
-                .unwrap();
-            }
             sqlx::query(
                 "INSERT INTO nodes (id, workspace_id, cluster_id, hostname, agent_token_hash, runtime_kind, status, host_shell_enabled, host_shell_approved) \
                  VALUES ($1, $2, $3, 'k8s-drain-01', $4, 'kubernetes', 'online', true, true)",
@@ -121,11 +107,7 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
             .unwrap();
             tx_seed.commit().await.unwrap();
 
-            let k8s_mock = MockK8sState::new(Some("tok"));
-            let k8s_addr = spawn_mock_k8s_server(k8s_mock.clone(), state.shutdown.child_token()).await;
-            let app = build_router(state.clone()).layer(Extension(K8sTestOverride::Client(
-                test_k8s_client(k8s_addr, "tok"),
-            )));
+            let app = build_router(state.clone());
             let ws_s = ws.to_string();
             let jwt1 = create_test_session_jwt(&migrator_pool, &state, admin1, ws, false).await?;
             let jwt2 = create_test_session_jwt(&migrator_pool, &state, admin2, ws, false).await?;
@@ -264,12 +246,7 @@ async fn pg16_four_eyes_approvals_payload_binding_step_up_scoping_and_playbooks(
 
 #[tokio::test]
 async fn pg16_invitations_non_enumeration_admin_promotion_and_live_ws_kill_switch() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let (ws_a, ws_b) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());

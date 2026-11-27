@@ -1,14 +1,8 @@
 //! Shared WebSocket <-> `AgentStreamHandle` terminal relay and WS ticket auth helpers.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, feature = "test-support"))]
-use axum::extract::FromRequestParts;
 use axum::extract::ws::{Message, WebSocket};
-#[cfg(any(test, feature = "test-support"))]
-use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -52,23 +46,7 @@ pub fn extract_ws_protocol_ticket<'a>(
     ))
 }
 
-/// Optional [`WorkspaceContext`] extractor for WebSocket endpoints that also work in PG-less test harnesses.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug)]
-pub struct OptionalWorkspaceContext(pub Option<WorkspaceContext>);
-
-#[cfg(any(test, feature = "test-support"))]
-impl<S: Send + Sync> FromRequestParts<S> for OptionalWorkspaceContext {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.extensions.get::<WorkspaceContext>().copied()))
-    }
-}
-
 use crate::AppState;
-#[cfg(any(test, feature = "test-support"))]
-use crate::auth::WorkspaceContext;
 use crate::auth::rbac::parse_workspace_header;
 use crate::auth::{AuthUser, WorkspaceRole, WsScope, consume_ws_ticket};
 use crate::error::AppError;
@@ -106,22 +84,6 @@ pub fn resolve_ws_workspace_id_strict(
         ErrorCode::InvalidInput,
         "missing workspace_id query parameter or X-Workspace-Id header",
     ))
-}
-
-/// Resolves workspace ID from `?workspace_id=`, `X-Workspace-Id` header, or injected test extension.
-#[cfg(any(test, feature = "test-support"))]
-pub fn resolve_ws_workspace_id(
-    query_ws: Option<WorkspaceId>,
-    headers: &HeaderMap,
-    ext_ws: Option<WorkspaceContext>,
-) -> Result<WorkspaceId, AppError> {
-    if query_ws.is_some() || headers.contains_key(crate::auth::rbac::X_WORKSPACE_ID_HEADER) {
-        return resolve_ws_workspace_id_strict(query_ws, headers);
-    }
-    if let Some(ctx) = ext_ws {
-        return Ok(ctx.workspace_id);
-    }
-    resolve_ws_workspace_id_strict(query_ws, headers)
 }
 
 /// Verifies a consumed WebSocket ticket `target_id` matches one of the allowed exact endpoint targets.
@@ -165,50 +127,6 @@ pub async fn authenticate_ws_ticket_and_role_pg(
 
     let role = resolve_member_role_pg(state, &auth_user, workspace_id).await?;
     Ok((auth_user, role, step_up_verified, target_id))
-}
-
-/// Consumes a single-use scoped WS ticket and resolves the caller's `WorkspaceRole`.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn authenticate_ws_ticket_and_role(
-    state: &AppState,
-    ticket: Option<&str>,
-    scope: WsScope,
-    workspace_id: WorkspaceId,
-    ext_ws: Option<WorkspaceContext>,
-) -> Result<(AuthUser, WorkspaceRole, bool, Option<String>), AppError> {
-    let raw_ticket = ticket
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
-
-    let (auth_user, step_up_verified, target_id) =
-        consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
-
-    let role = resolve_member_role(state, &auth_user, workspace_id, ext_ws).await?;
-    Ok((auth_user, role, step_up_verified, target_id))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-async fn resolve_member_role(
-    state: &AppState,
-    auth_user: &AuthUser,
-    workspace_id: WorkspaceId,
-    ext_ws: Option<WorkspaceContext>,
-) -> Result<WorkspaceRole, AppError> {
-    if let Some(ctx) = ext_ws
-        && ctx.workspace_id == workspace_id
-    {
-        return Ok(ctx.role);
-    }
-
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "workspace access denied",
-        ));
-    }
-
-    resolve_member_role_pg(state, auth_user, workspace_id).await
 }
 
 async fn resolve_member_role_pg(

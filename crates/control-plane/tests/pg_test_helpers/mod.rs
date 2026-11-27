@@ -1,34 +1,180 @@
+#![allow(dead_code)]
+
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use common::{NodeId, UserId, WorkspaceId};
 use control_plane::AppState;
 use control_plane::auth::jwt::sign_access_token;
-use control_plane::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use control_plane::config::{AppConfig, RetentionConfig};
+use control_plane::db::{
+    AuditEventInsert, begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions,
+    record_audit_event, run_migrations,
+};
+use control_plane::http::probes::ReadinessSnapshot;
+use control_plane::inventory::RuntimeKind;
+use control_plane::inventory::tokens::generate_agent_token;
 use futures_util::FutureExt;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::sync::{OnceCell, watch};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub fn live_db_urls() -> Option<(String, String)> {
+static MIGRATIONS_READY: OnceCell<()> = OnceCell::const_new();
+static PARTITIONS_READY: OnceCell<()> = OnceCell::const_new();
+
+/// Returns `(MIGRATOR_DATABASE_URL, DATABASE_URL)` fail-closed; panics if either is missing/blank.
+pub fn live_db_urls() -> (String, String) {
     let m = std::env::var("MIGRATOR_DATABASE_URL")
         .ok()
-        .filter(|v| !v.trim().is_empty());
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .expect(
+            "MIGRATOR_DATABASE_URL must be set and non-empty for PostgreSQL 16 integration tests",
+        );
     let a = std::env::var("DATABASE_URL")
         .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (m, a) {
-        (Some(migrator), Some(app)) => Some((migrator, app)),
-        (None, None) => {
-            eprintln!(
-                "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
-            );
-            None
-        }
-        _ => panic!("both MIGRATOR_DATABASE_URL and DATABASE_URL must be set together"),
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .expect("DATABASE_URL must be set and non-empty for PostgreSQL 16 integration tests");
+    (m, a)
+}
+
+/// Ensures SQLx migrations `0001..0008` have been executed once per test process.
+pub async fn ensure_live_migrated() -> (String, String) {
+    let (migrator_url, app_url) = live_db_urls();
+    MIGRATIONS_READY
+        .get_or_init(|| async {
+            run_migrations(&migrator_url)
+                .await
+                .expect("PG16 migrations must succeed");
+        })
+        .await;
+    (migrator_url, app_url)
+}
+
+/// Runs migrations once (`OnceCell`-cached) and builds fresh `(migrator_pool, app_pool)` for the current runtime.
+pub async fn live_pg_pools() -> (PgPool, PgPool) {
+    let (migrator_url, app_url) = ensure_live_migrated().await;
+    let migrator_pool = build_pg_pool(&migrator_url)
+        .await
+        .expect("connect migrator PG16 pool");
+    let app_pool = build_pg_pool(&app_url)
+        .await
+        .expect("connect app_user PG16 pool");
+    (migrator_pool, app_pool)
+}
+
+/// Ensures migrations and current/upcoming metrics+audit partitions exist (cached once per test binary).
+pub async fn live_pg_pools_with_partitions() -> (PgPool, PgPool) {
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+    PARTITIONS_READY
+        .get_or_init(|| async {
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
+                .await
+                .expect("ensure upcoming partitions");
+        })
+        .await;
+    (migrator_pool, app_pool)
+}
+
+/// Canonical `AppConfig` pointing at live `app_url` (and optional `migrator_url`).
+pub fn base_test_config(app_url: &str, migrator_url: Option<&str>) -> Arc<AppConfig> {
+    let mut vars = vec![
+        ("DATABASE_URL", app_url),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
+    ];
+    if let Some(m) = migrator_url {
+        vars.push(("MIGRATOR_DATABASE_URL", m));
     }
+    Arc::new(AppConfig::from_vars(vars).expect("valid test AppConfig"))
+}
+
+/// Builds a production [`AppState`] wired strictly to real PostgreSQL `app_pool`.
+pub fn build_real_test_state(app_pool: PgPool, cfg: Arc<AppConfig>) -> AppState {
+    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    AppState::try_new(
+        app_pool,
+        cfg,
+        readiness,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .expect("AppState::try_new must succeed")
+}
+
+/// Seeds a real node row in PostgreSQL `nodes` under workspace RLS and returns `(node_id, raw_agent_token)`.
+pub async fn create_test_node(
+    app_pool: &PgPool,
+    ws: WorkspaceId,
+    hostname: &str,
+    runtime_kind: RuntimeKind,
+    host_shell_enabled: bool,
+) -> Result<(NodeId, String), String> {
+    let node_id = NodeId::new_v4();
+    let token = generate_agent_token(ws);
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let mut tx = begin_workspace_tx(app_pool, ws)
+        .await
+        .map_err(|e| format!("begin_workspace_tx create_test_node: {e}"))?;
+    sqlx::query(
+        "INSERT INTO nodes (id, workspace_id, hostname, runtime_kind, agent_token_hash, status, host_shell_enabled, host_shell_approved) \
+         VALUES ($1, $2, $3, $4, $5, 'offline', $6, $6)",
+    )
+    .bind(node_id.as_uuid())
+    .bind(ws.as_uuid())
+    .bind(hostname)
+    .bind(runtime_kind.as_str())
+    .bind(token_hash)
+    .bind(host_shell_enabled)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("insert node {hostname}: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit node {hostname}: {e}"))?;
+    Ok((node_id, token))
+}
+
+/// Ensures user + workspace membership exists with an explicit role (`admin`, `operator`, `viewer`).
+pub async fn setup_user_and_member(
+    migrator_pool: &PgPool,
+    ws: WorkspaceId,
+    uid: UserId,
+    email: &str,
+    role: &str,
+) -> Result<(), String> {
+    sqlx::query("INSERT INTO users (id, email, display_name, password_hash) VALUES ($1, $2, 'Test', $3) ON CONFLICT (id) DO NOTHING")
+        .bind(uid.as_uuid())
+        .bind(email)
+        .bind("$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        .execute(migrator_pool)
+        .await
+        .map_err(|e| format!("insert user {email}: {e}"))?;
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3) \
+         ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+    )
+    .bind(ws.as_uuid())
+    .bind(uid.as_uuid())
+    .bind(role)
+    .execute(migrator_pool)
+    .await
+    .map_err(|e| format!("insert workspace_member: {e}"))?;
+    Ok(())
 }
 
 pub async fn run_with_lifo_cleanup<F, Fut, C, CFut>(test_fn: F, cleanup_fn: C)
@@ -171,13 +317,16 @@ pub async fn seed_tenant_rows(
 }
 
 pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<UserId>) {
-    // Tables 5..14 enforce FORCE ROW LEVEL SECURITY even on `k8sagents_migrator`, so delete under local `app.workspace_id`.
+    // Tables enforcing FORCE ROW LEVEL SECURITY must be deleted inside local `app.workspace_id`.
     for ws_id in &ws_ids {
         if let Ok(mut tx) = begin_workspace_tx(&pool, *ws_id).await {
             for table in [
+                "node_certificates",
+                "enroll_tokens",
                 "change_requests",
                 "workspace_invitations",
                 "audit_events",
+                "audit_chain_state",
                 "node_metrics_1m",
                 "node_metrics_raw",
                 "automation_playbooks",
@@ -199,13 +348,47 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
 
     let ws_uuids: Vec<Uuid> = ws_ids.into_iter().map(Uuid::from).collect();
     let user_uuids: Vec<Uuid> = user_ids.into_iter().map(Uuid::from).collect();
+    let ws_strs: Vec<String> = ws_uuids.iter().map(Uuid::to_string).collect();
+    let user_strs: Vec<String> = user_uuids.iter().map(Uuid::to_string).collect();
 
-    for table in ["auth_sessions", "workspace_members"] {
-        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE workspace_id = ANY($1)"))
+    let _ = sqlx::query("DELETE FROM node_tunnel_routes WHERE workspace_id = ANY($1)")
+        .bind(&ws_uuids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(
+        "DELETE FROM ephemeral_tokens \
+         WHERE (payload->>'workspace_id') = ANY($1) OR (payload->>'user_id') = ANY($2)",
+    )
+    .bind(&ws_strs)
+    .bind(&user_strs)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query(
+        "DELETE FROM auth_rate_limits \
+         WHERE split_part(bucket_key, ':', 2) = ANY($1) \
+            OR split_part(bucket_key, ':', 3) = ANY($1) \
+            OR bucket_key IN ('ip:0.0.0.0', 'ip:127.0.0.1')",
+    )
+    .bind(&user_strs)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM user_identities WHERE user_id = ANY($1)")
+        .bind(&user_uuids)
+        .execute(&pool)
+        .await;
+    let _ =
+        sqlx::query("DELETE FROM auth_sessions WHERE workspace_id = ANY($1) OR user_id = ANY($2)")
             .bind(&ws_uuids)
+            .bind(&user_uuids)
             .execute(&pool)
             .await;
-    }
+    let _ = sqlx::query(
+        "DELETE FROM workspace_members WHERE workspace_id = ANY($1) OR user_id = ANY($2)",
+    )
+    .bind(&ws_uuids)
+    .bind(&user_uuids)
+    .execute(&pool)
+    .await;
     let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
         .bind(&ws_uuids)
         .execute(&pool)
@@ -216,7 +399,6 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
         .await;
 }
 
-#[allow(dead_code)]
 pub async fn create_test_session_jwt(
     pool: &PgPool,
     state: &AppState,
@@ -241,54 +423,4 @@ pub async fn create_test_session_jwt(
 
     sign_access_token(&state.jwt_keys, user_id, is_superadmin, Some(sid))
         .map_err(|e| format!("sign test jwt: {e:?}"))
-}
-
-#[allow(dead_code)]
-pub fn make_in_memory_state(
-    store: std::sync::Arc<control_plane::inventory::InMemoryNodeStore>,
-    cfg: std::sync::Arc<control_plane::config::AppConfig>,
-) -> Result<(AppState, std::sync::Arc<control_plane::TunnelHub>), String> {
-    use std::sync::{Arc, atomic::AtomicBool};
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .map_err(|e| format!("connect_lazy: {e}"))?;
-    let (_tx, readiness) =
-        tokio::sync::watch::channel(control_plane::http::probes::ReadinessSnapshot::initial());
-    let (event_tx, _rx) = tokio::sync::broadcast::channel(32);
-    let hub = Arc::new(control_plane::TunnelHub::new_in_memory(
-        store,
-        control_plane::inventory::HeartbeatTiming::default(),
-    ));
-    let crypto = Arc::new(
-        control_plane::EnvelopeCipher::from_config(&cfg).map_err(|e| format!("crypto: {e:?}"))?,
-    );
-    let jwt_keys = Arc::new(
-        control_plane::auth::JwtKeys::from_config(&cfg).map_err(|e| format!("jwt: {e:?}"))?,
-    );
-    let state = AppState {
-        pool,
-        config: cfg.clone(),
-        crypto,
-        jwt_keys,
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: hub.clone(),
-        ephemeral_tokens: Arc::new(control_plane::EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: control_plane::telemetry::ingest::TelemetryIngestBuffer::new(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
-        replica_id: Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
-        ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    };
-    Ok((state, hub))
 }

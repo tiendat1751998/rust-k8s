@@ -3,7 +3,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -215,6 +214,7 @@ pub async fn verify_csp_csrf_metrics_and_ws_protocol(
     app: &Router,
     addr: SocketAddr,
     state: &AppState,
+    app_url: &str,
     shutdown: &CancellationToken,
 ) {
     // 3. Tight CSP + Permissions-Policy (hsts=true disables ws:, !hsts allows ws: wss:)
@@ -361,10 +361,7 @@ pub async fn verify_csp_csrf_metrics_and_ws_protocol(
     // Check !hsts_enabled CSP includes `ws: wss:` & METRICS_PUBLIC_ALLOW=true allows /metrics
     let pub_cfg = Arc::new(
         AppConfig::from_vars([
-            (
-                "DATABASE_URL",
-                "postgres://app_user:secret@127.0.0.1:1/k8sagents",
-            ),
+            ("DATABASE_URL", app_url),
             ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
             ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
             (
@@ -377,12 +374,8 @@ pub async fn verify_csp_csrf_metrics_and_ws_protocol(
         ])
         .unwrap(),
     );
-    let pub_pool = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
     let pub_state = AppState::try_new(
-        pub_pool,
+        state.pool.clone(),
         pub_cfg,
         watch::channel(ReadinessSnapshot::initial()).1,
         Arc::new(AtomicBool::new(true)),

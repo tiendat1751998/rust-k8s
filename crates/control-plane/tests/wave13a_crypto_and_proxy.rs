@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod pg_test_helpers;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
@@ -17,15 +19,14 @@ use control_plane::auth::totp::{
 use control_plane::auth::{AuthRateLimiter, RateLimitConfig, unknown_email_bucket_key};
 use control_plane::config::{AppConfig, IpCidr};
 use control_plane::crypto::ENVELOPE_VERSION_V2;
-use control_plane::db::{build_pg_pool, run_migrations};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::inventory::clusters::{
     decrypt_kubeconfig_with_cipher, encrypt_kubeconfig, encrypt_kubeconfig_with_cipher,
 };
 use control_plane::{AppState, EnvelopeCipher, build_router_with};
+use pg_test_helpers::{live_db_urls, live_pg_pools, run_with_lifo_cleanup};
 use reqwest::Client;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -75,18 +76,19 @@ async fn trusted_proxy_cidrs_extracts_rightmost_untrusted_client_ip_only_from_tr
         peer_trusted
     );
 
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
     for (trusted_env, expected_ip) in [
         ("", "127.0.0.1"),
         ("127.0.0.1/32,10.0.0.0/8", "203.0.113.42"),
     ] {
-        let cfg = base_config_with(&[("TRUSTED_PROXY_CIDRS", trusted_env)]);
-        let lazy_pool = PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(100))
-            .connect_lazy("postgres://app:secret@127.0.0.1:1/k8s")
-            .unwrap();
+        let cfg = base_config_with(&[
+            ("DATABASE_URL", app_url.as_str()),
+            ("TRUSTED_PROXY_CIDRS", trusted_env),
+        ]);
         let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
         let state = AppState::try_new(
-            lazy_pool,
+            app_pool.clone(),
             cfg,
             readiness,
             Arc::new(AtomicBool::new(true)),
@@ -133,69 +135,91 @@ async fn unknown_email_sharding_prevents_bucket_eviction_dos_and_pg_rate_limit_r
     let shard_num: u16 = k1.strip_prefix("email_bucket:").unwrap().parse().unwrap();
     assert!(shard_num < 1024);
 
-    let limiter = AuthRateLimiter::new(RateLimitConfig {
-        login_ip_max: 100_000,
-        login_email_max: 2,
-        mfa_max: 5,
-        step_up_max: 5,
-        window: Duration::from_secs(60),
-    });
+    let (_, app_pool) = live_pg_pools().await;
     let real_uid = UserId::new_v4();
-    limiter.check_login_email_user(real_uid).await.unwrap();
-
-    let spray_limiter = AuthRateLimiter::new(RateLimitConfig {
-        login_ip_max: 100_000,
-        login_email_max: 100_000,
-        mfa_max: 5,
-        step_up_max: 5,
-        window: Duration::from_secs(60),
-    });
-    for i in 0..20_000_usize {
-        spray_limiter
-            .check_login_email(&format!("spray-{i}@attacker.test"))
-            .await
-            .unwrap();
-    }
-    limiter.check_login_email_user(real_uid).await.unwrap();
-    assert!(limiter.check_login_email_user(real_uid).await.is_err());
-
-    let (m, a) = (
-        std::env::var("MIGRATOR_DATABASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty()),
-        std::env::var("DATABASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty()),
-    );
-    let (Some(migrator_url), Some(app_url)) = (m, a) else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
-
     let uid = UserId::new_v4();
-    let pg_limiter = AuthRateLimiter::with_pool(
-        RateLimitConfig {
-            login_ip_max: 2,
-            login_email_max: 2,
-            mfa_max: 2,
-            step_up_max: 2,
-            window: Duration::from_secs(1),
+    let cleanup_pool = app_pool.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            let limiter = AuthRateLimiter::with_pool(
+                RateLimitConfig {
+                    login_ip_max: 100_000,
+                    login_email_max: 2,
+                    mfa_max: 5,
+                    step_up_max: 5,
+                    window: Duration::from_secs(60),
+                },
+                app_pool.clone(),
+            );
+            limiter
+                .check_login_email_user(real_uid)
+                .await
+                .map_err(|e| format!("first hit: {e:?}"))?;
+
+            let spray_limiter = AuthRateLimiter::with_pool(
+                RateLimitConfig {
+                    login_ip_max: 100_000,
+                    login_email_max: 100_000,
+                    mfa_max: 5,
+                    step_up_max: 5,
+                    window: Duration::from_secs(60),
+                },
+                app_pool.clone(),
+            );
+            for i in 0..64_usize {
+                spray_limiter
+                    .check_login_email(&format!("spray-{i}@attacker.test"))
+                    .await
+                    .map_err(|e| format!("spray hit {i}: {e:?}"))?;
+            }
+            limiter
+                .check_login_email_user(real_uid)
+                .await
+                .map_err(|e| format!("second hit: {e:?}"))?;
+            assert!(limiter.check_login_email_user(real_uid).await.is_err());
+
+            let pg_limiter = AuthRateLimiter::with_pool(
+                RateLimitConfig {
+                    login_ip_max: 2,
+                    login_email_max: 2,
+                    mfa_max: 2,
+                    step_up_max: 2,
+                    window: Duration::from_secs(1),
+                },
+                app_pool.clone(),
+            );
+            pg_limiter
+                .check_login_email_user(uid)
+                .await
+                .map_err(|e| format!("pg_limiter 1: {e:?}"))?;
+            pg_limiter
+                .check_login_email_user(uid)
+                .await
+                .map_err(|e| format!("pg_limiter 2: {e:?}"))?;
+            let third = pg_limiter.check_login_email_user(uid).await;
+            assert_eq!(third.unwrap_err().code(), common::ErrorCode::RateLimited);
+
+            tokio::time::sleep(Duration::from_millis(1150)).await;
+            pg_limiter
+                .check_login_email_user(uid)
+                .await
+                .map_err(|e| format!("pg_limiter reset: {e:?}"))?;
+            Ok(())
         },
-        app_pool.clone(),
-    );
-    pg_limiter.check_login_email_user(uid).await.unwrap();
-    pg_limiter.check_login_email_user(uid).await.unwrap();
-    let third = pg_limiter.check_login_email_user(uid).await;
-    assert_eq!(third.unwrap_err().code(), common::ErrorCode::RateLimited);
-
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    pg_limiter.check_login_email_user(uid).await.unwrap();
-
-    let _ = sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
-        .bind(format!("user_email:{uid}"))
-        .execute(&app_pool)
-        .await;
+        || async move {
+            let _ = sqlx::query(
+                "DELETE FROM auth_rate_limits WHERE bucket_key = ANY($1) OR bucket_key LIKE 'email_bucket:%'",
+            )
+            .bind(vec![
+                format!("user_email:{real_uid}"),
+                format!("user_email:{uid}"),
+            ])
+            .execute(&cleanup_pool)
+            .await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

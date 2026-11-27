@@ -394,7 +394,7 @@ fn load_identity_from_disk(
         "persisted client.crt workspace {ws} != configured {expected_ws}"
     );
 
-    let ca_chain_pem = if cert_dir.join("ca.crt").is_file() {
+    let ca_chain_pem = if is_real_file(&cert_dir.join("ca.crt")) {
         read_regular_cert_pem(&cert_dir.join("ca.crt"))?
     } else if let Some(path) = ca_path_fallback {
         fs::read_to_string(path).context("reading AGENT_CA_CERT_PATH")?
@@ -423,17 +423,17 @@ pub(crate) fn recover_cert_dir_on_disk(cert_dir: &Path) -> anyhow::Result<()> {
 
     remove_stale_tmp_files(cert_dir)
         .with_context(|| format!("cleaning stale temp files in {}", cert_dir.display()))?;
-    if staging.is_dir() {
+    if is_real_dir(&staging) {
         remove_stale_tmp_files(&staging)
             .with_context(|| format!("cleaning stale temp files in {}", staging.display()))?;
     }
-    if backup.is_dir() {
+    if is_real_dir(&backup) {
         remove_stale_tmp_files(&backup)
             .with_context(|| format!("cleaning stale temp files in {}", backup.display()))?;
     }
 
     let committing = staging.join("COMMITTING");
-    if fs::symlink_metadata(&committing).is_ok() {
+    if is_real_dir(&staging) && is_real_file(&committing) {
         match load_verified_ready_dir(&staging) {
             Ok(staged) => {
                 tracing::warn!(
@@ -455,17 +455,19 @@ pub(crate) fn recover_cert_dir_on_disk(cert_dir: &Path) -> anyhow::Result<()> {
                 tracing::warn!(
                     cert_dir = %cert_dir.display(),
                     error = %err,
-                    "staging/COMMITTING exists but staging/READY verification failed"
+                    "staging/COMMITTING exists but staging/READY verification failed; checking backup/ rollback"
                 );
             }
         }
-    } else if !live_bundle_matches_key(cert_dir)
-        && backup.is_dir()
+    }
+
+    if !live_bundle_matches_key(cert_dir)
+        && is_real_dir(&backup)
         && let Ok(bak) = load_verified_ready_dir(&backup)
     {
         tracing::warn!(
             cert_dir = %cert_dir.display(),
-            "detected torn mTLS live bundle without staging/COMMITTING; rolling back from backup/"
+            "detected torn mTLS live bundle without valid staged commit; rolling back from backup/"
         );
         write_bundle_to_live_dir(cert_dir, &bak).with_context(|| {
             format!("rolling back backup mTLS bundle in {}", cert_dir.display())
@@ -499,8 +501,8 @@ fn live_bundle_matches_key(cert_dir: &Path) -> bool {
 
 fn load_verified_ready_dir(dir: &Path) -> anyhow::Result<StagedBundle> {
     ensure!(
-        dir.is_dir(),
-        "{} is not an mTLS recovery directory",
+        is_real_dir(dir),
+        "{} is not a non-symlink mTLS recovery directory",
         dir.display()
     );
     let ready_raw = read_regular_cert_pem(&dir.join("READY"))
@@ -639,7 +641,7 @@ fn read_valid_live_bundle_for_backup(cert_dir: &Path) -> Option<StagedBundle> {
     let signing_key = P256SigningKey::from_pkcs8_pem(&key_pem).ok()?;
     verify_cert_matches_key(&cert_pem, &signing_key).ok()?;
     let ca_path = cert_dir.join("ca.crt");
-    let ca_pem = if ca_path.is_file() {
+    let ca_pem = if is_real_file(&ca_path) {
         read_regular_cert_pem(&ca_path).ok()
     } else {
         None
@@ -672,6 +674,14 @@ fn write_bundle_to_live_dir(cert_dir: &Path, bundle: &StagedBundle) -> io::Resul
     Ok(())
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -683,8 +693,17 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => match fs::remove_file(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+        Ok(_) => match fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }

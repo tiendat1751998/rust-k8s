@@ -704,6 +704,125 @@ async fn torn_post_committing_mtls_rolls_forward_from_staging_with_matching_spki
 }
 
 #[tokio::test]
+async fn corrupted_post_committing_staging_falls_back_to_backup() {
+    let tmp = TempDirGuard::new("mtls_corrupt_stage_fallback");
+    let cert_dir = tmp.0.join("certs");
+    let ca = generate_ca_cert("test-corrupt-stage-ca", 365).unwrap();
+    let ws = WorkspaceId::new_v4();
+    let node_id = NodeId::new_v4();
+    let enroll_tok = format!("k8se_{ws}_{}", "f".repeat(64));
+
+    let (addr, enroll_calls, _, stop) = spawn_mtls_test_server(
+        ca.cert_pem.clone(),
+        ca.key_pem.clone(),
+        ws,
+        node_id,
+        enroll_tok.clone(),
+    )
+    .await;
+    let ws_url = format!("ws://{addr}/api/v1/agents/tunnel");
+    let cert_dir_str = cert_dir.to_string_lossy().into_owned();
+
+    let cfg = AgentConfig::from_vars([
+        ("CONTROL_PLANE_URL", ws_url.as_str()),
+        ("AGENT_ENROLL_TOKEN", enroll_tok.as_str()),
+        ("AGENT_MTLS_CERT_DIR", cert_dir_str.as_str()),
+        ("AGENT_HOSTNAME", "edge-fallback-01"),
+        ("AGENT_OS_PAGE_SIZE", "4096"),
+    ])
+    .unwrap();
+
+    let orig = bootstrap_mtls_identity(&cfg).await.unwrap().unwrap();
+    assert_eq!(enroll_calls.load(Ordering::SeqCst), 1);
+
+    let key_b = P256SigningKey::generate().unwrap();
+    let key_b_pem = key_b.to_pkcs8_pem().unwrap();
+    let csr_b = generate_agent_csr(
+        &key_b,
+        "edge-fallback-01",
+        &format_node_spiffe_uri(ws, node_id),
+    )
+    .unwrap();
+    let verified_b = verify_agent_csr(&csr_b).unwrap();
+    let (cert_b_pem, _) =
+        sign_agent_leaf_cert(&ca.cert_pem, &ca.key_pem, &verified_b, ws, node_id, 60).unwrap();
+
+    let staging = cert_dir.join("staging");
+    let backup = cert_dir.join("backup");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&backup).unwrap();
+
+    // `staging/COMMITTING` is present, `staging/READY` holds key_b's digest,
+    // but `staging/client.key` itself is corrupted; `backup/` remains valid for `orig`.
+    write_restricted_test_file(&staging.join("client.key"), b"corrupted-key-bytes", true);
+    write_restricted_test_file(&staging.join("client.crt"), cert_b_pem.as_bytes(), false);
+    write_restricted_test_file(&staging.join("ca.crt"), ca.cert_pem.as_bytes(), false);
+    write_restricted_test_file(
+        &staging.join("READY"),
+        format_bundle_ready_manifest(
+            key_b_pem.as_bytes(),
+            cert_b_pem.as_bytes(),
+            Some(ca.cert_pem.as_bytes()),
+        )
+        .as_bytes(),
+        false,
+    );
+    write_restricted_test_file(&staging.join("COMMITTING"), b"1", false);
+
+    write_restricted_test_file(&backup.join("client.key"), orig.key_pem.as_bytes(), true);
+    write_restricted_test_file(&backup.join("client.crt"), orig.cert_pem.as_bytes(), false);
+    write_restricted_test_file(&backup.join("ca.crt"), ca.cert_pem.as_bytes(), false);
+    write_restricted_test_file(
+        &backup.join("READY"),
+        format_bundle_ready_manifest(
+            orig.key_pem.as_bytes(),
+            orig.cert_pem.as_bytes(),
+            Some(ca.cert_pem.as_bytes()),
+        )
+        .as_bytes(),
+        false,
+    );
+
+    // Live bundle is also torn (`key_b` + `orig.crt`).
+    write_restricted_test_file(&cert_dir.join("client.key"), key_b_pem.as_bytes(), true);
+
+    let recovered = bootstrap_mtls_identity(&cfg)
+        .await
+        .expect("corrupted staging/COMMITTING with valid backup/ must roll back cleanly")
+        .expect("rolled-back identity must exist");
+
+    assert_eq!(
+        enroll_calls.load(Ordering::SeqCst),
+        1,
+        "load_identity_from_disk fallback must run before k8se_ bootstrap"
+    );
+    assert_eq!(recovered.cert_pem, orig.cert_pem);
+    assert_eq!(*recovered.key_pem, *orig.key_pem);
+
+    let disk_key =
+        P256SigningKey::from_pkcs8_pem(&fs::read_to_string(cert_dir.join("client.key")).unwrap())
+            .unwrap();
+    verify_cert_matches_key(
+        &fs::read_to_string(cert_dir.join("client.crt")).unwrap(),
+        &disk_key,
+    )
+    .unwrap();
+    assert!(!staging.exists());
+    assert!(!backup.exists());
+
+    let tokenless_cfg = AgentConfig::from_vars([
+        ("CONTROL_PLANE_URL", ws_url.as_str()),
+        ("AGENT_MTLS_CERT_DIR", cert_dir_str.as_str()),
+        ("AGENT_HOSTNAME", "edge-fallback-01"),
+        ("AGENT_OS_PAGE_SIZE", "4096"),
+    ])
+    .unwrap();
+    assert_eq!(tokenless_cfg.workspace_id, ws);
+
+    stop.cancel();
+}
+
+#[tokio::test]
 async fn mtls_renew_ratio_pct_governs_renewal_delay_accurately() {
     let nb = Utc::now() - ChronoDuration::hours(1);
     let na = nb + ChronoDuration::hours(10);

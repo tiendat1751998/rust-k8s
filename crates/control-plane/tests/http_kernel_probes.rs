@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::borrow::Cow;
-use std::error::Error as StdError;
-use std::fmt;
+mod pg_test_helpers;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -15,17 +14,23 @@ use axum::routing::get;
 use chrono::Utc;
 use common::{DomainError, ErrorCode, IncidentId, NodeId, RuleId, WorkspaceId};
 use control_plane::config::AppConfig;
+use control_plane::db::begin_workspace_tx;
 use control_plane::error::AppError;
 use control_plane::http::middleware::{REST_REQUEST_TIMEOUT, RequestId, apply_rest_timeout_with};
 use control_plane::http::ok_json;
 use control_plane::http::probes::{
     ReadinessChecks, ReadinessSnapshot, probe_once, spawn_readiness_probe,
 };
+use control_plane::inventory::RuntimeKind;
 use control_plane::{
     AlertSeverity, AppState, IncidentEventPayload, SystemEvent, build_router, build_router_with,
 };
+use pg_test_helpers::{
+    create_test_node, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
+};
 use serde_json::Value;
-use sqlx::error::{DatabaseError, ErrorKind};
+use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,12 +39,9 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-fn test_config() -> Arc<AppConfig> {
+fn test_config(app_url: &str) -> Arc<AppConfig> {
     let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:super-secret-db-pass@127.0.0.1:5432/k8sagents",
-        ),
+        ("DATABASE_URL", app_url),
         ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
         ("JWT_SECRET", "jwt-secret-must-be-at-least-32-bytes-long"),
         (
@@ -53,60 +55,20 @@ fn test_config() -> Arc<AppConfig> {
     Arc::new(cfg)
 }
 
-fn make_test_state() -> (AppState, watch::Sender<ReadinessSnapshot>) {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
+fn make_real_state(
+    app_pool: PgPool,
+    app_url: &str,
+) -> (AppState, watch::Sender<ReadinessSnapshot>) {
     let (readiness_tx, readiness_rx) = watch::channel(ReadinessSnapshot::initial());
     let state = AppState::try_new(
-        pool,
-        test_config(),
+        app_pool,
+        test_config(app_url),
         readiness_rx,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),
     )
     .unwrap();
     (state, readiness_tx)
-}
-
-#[derive(Debug)]
-struct MockPgDatabaseError {
-    code: &'static str,
-    message: &'static str,
-}
-
-impl fmt::Display for MockPgDatabaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message)
-    }
-}
-impl StdError for MockPgDatabaseError {}
-
-impl DatabaseError for MockPgDatabaseError {
-    fn message(&self) -> &str {
-        self.message
-    }
-    fn code(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(self.code))
-    }
-    fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
-        self
-    }
-    fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
-        self
-    }
-    fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
-        self
-    }
-    fn kind(&self) -> ErrorKind {
-        match self.code {
-            "23505" => ErrorKind::UniqueViolation,
-            "23503" => ErrorKind::ForeignKeyViolation,
-            "23514" => ErrorKind::CheckViolation,
-            _ => ErrorKind::Other,
-        }
-    }
 }
 
 async fn send_get(app: &Router, uri: &str) -> axum::response::Response {
@@ -151,7 +113,9 @@ fn assert_security_headers(h: &HeaderMap) {
 
 #[tokio::test]
 async fn healthz_and_readyz_probe_state_transitions_and_stale_detection() {
-    let (state, readiness_tx) = make_test_state();
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let (state, readiness_tx) = make_real_state(app_pool, &app_url);
     let app = build_router(state.clone());
 
     let (status, body) = get_json(&app, "/healthz").await;
@@ -167,17 +131,8 @@ async fn healthz_and_readyz_probe_state_transitions_and_stale_detection() {
     assert_eq!(body["checks"]["postgres"], "unknown");
     assert_eq!(body["stale"], false);
 
-    // Healthy snapshot -> 200 without per-request DB SQL (lazy closed port 1)
-    let ok_snap = ReadinessSnapshot {
-        status: "ready",
-        checks: ReadinessChecks {
-            postgres: "ok",
-            tunnel_hub: "ok",
-        },
-        checked_at: Utc::now(),
-        stale: false,
-    };
-    readiness_tx.send(ok_snap.clone()).unwrap();
+    // Real probe_once against live PG16 -> 200 ready
+    probe_once(&state.pool, &state.tunnel_liveness, &readiness_tx).await;
     let (status, body) = get_json(&app, "/readyz").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ready");
@@ -185,18 +140,23 @@ async fn healthz_and_readyz_probe_state_transitions_and_stale_detection() {
     assert_eq!(body["stale"], false);
 
     // >30s old snapshot -> 503 stale: true
-    readiness_tx
-        .send(ReadinessSnapshot {
-            checked_at: Utc::now() - chrono::Duration::seconds(31),
-            ..ok_snap
-        })
-        .unwrap();
+    let ok_snap = ReadinessSnapshot {
+        status: "ready",
+        checks: ReadinessChecks {
+            postgres: "ok",
+            tunnel_hub: "ok",
+        },
+        checked_at: Utc::now() - chrono::Duration::seconds(31),
+        stale: false,
+    };
+    readiness_tx.send(ok_snap).unwrap();
     let (status, body) = get_json(&app, "/readyz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["status"], "not_ready");
     assert_eq!(body["stale"], true);
 
-    // Real probe_once against unreachable PG -> postgres: "error", 503
+    // Real closed PG pool -> postgres: "error", 503
+    state.pool.close().await;
     probe_once(&state.pool, &state.tunnel_liveness, &readiness_tx).await;
     let (status, body) = get_json(&app, "/readyz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -232,101 +192,201 @@ async fn healthz_and_readyz_probe_state_transitions_and_stale_detection() {
 
 #[tokio::test]
 async fn app_error_maps_sqlx_and_domain_variants_without_leaking_sql_or_paths() {
-    let (state, _) = make_test_state();
-    let rest = Router::new().route(
-        "/err/{kind}",
-        get(|Path(kind): Path<String>| async move {
-            let db = |code: &'static str, message: &'static str| -> AppError {
-                sqlx::Error::Database(Box::new(MockPgDatabaseError { code, message })).into()
-            };
-            let err = match kind.as_str() {
-                "not-found" => sqlx::Error::RowNotFound.into(),
-                "timeout" => sqlx::Error::PoolTimedOut.into(),
-                "23505" => db("23505", "duplicate key violates \"users_email_key\""),
-                "23503" => db("23503", "insert on table nodes violates fk"),
-                "23514" => db("23514", "relation alert_rules violates check"),
-                "22P02" => db("22P02", "invalid input syntax for uuid"),
-                "42501" => db(
-                    "42501",
-                    "SELECT * FROM users WHERE /etc/k8s-control/secrets.env",
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+    let suffix = Uuid::new_v4();
+    let ws = WorkspaceId::new_v4();
+    let cleanup_pool = migrator_pool.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(&migrator_pool, ws, &format!("probe-err-{suffix}"), None).await?;
+            let (node_id, _) =
+                create_test_node(&app_pool, ws, "probe-node-01", RuntimeKind::BareMetal, false)
+                    .await?;
+
+            let tiny_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_millis(50))
+                .connect(&app_url)
+                .await
+                .map_err(|e| format!("connect tiny_pool: {e}"))?;
+            let held_conn = tiny_pool
+                .acquire()
+                .await
+                .map_err(|e| format!("hold tiny_pool conn: {e}"))?;
+
+            let (state, _) = make_real_state(app_pool.clone(), &app_url);
+            let q_pool = app_pool.clone();
+            let t_pool = tiny_pool.clone();
+            let rest = Router::new().route(
+                "/err/{kind}",
+                get(move |Path(kind): Path<String>| {
+                    let q_pool = q_pool.clone();
+                    let t_pool = t_pool.clone();
+                    async move {
+                        let err: AppError = match kind.as_str() {
+                            "not-found" => {
+                                let mut tx = begin_workspace_tx(&q_pool, ws).await?;
+                                let sql_err = sqlx::query_scalar::<_, Uuid>(
+                                    "SELECT id FROM nodes WHERE id = $1",
+                                )
+                                .bind(Uuid::new_v4())
+                                .fetch_one(&mut *tx)
+                                .await
+                                .unwrap_err();
+                                sql_err.into()
+                            }
+                            "timeout" => sqlx::query("SELECT 1")
+                                .execute(&t_pool)
+                                .await
+                                .unwrap_err()
+                                .into(),
+                            "23505" => {
+                                let mut tx = begin_workspace_tx(&q_pool, ws).await?;
+                                let sql_err = sqlx::query(
+                                    "INSERT INTO nodes (id, workspace_id, hostname, agent_token_hash, runtime_kind, status) \
+                                     VALUES ($1, $2, $3, $4, 'bare_metal', 'offline')",
+                                )
+                                .bind(node_id.as_uuid())
+                                .bind(ws.as_uuid())
+                                .bind("probe-dup")
+                                .bind(format!("dup-hash-{suffix}"))
+                                .execute(&mut *tx)
+                                .await
+                                .unwrap_err();
+                                sql_err.into()
+                            }
+                            "23503" => {
+                                let mut tx = begin_workspace_tx(&q_pool, ws).await?;
+                                let sql_err = sqlx::query(
+                                    "INSERT INTO backup_policies (id, workspace_id, node_id, name, driver, target_path_or_db, secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, next_run_at, retention_count) \
+                                     VALUES ($1, $2, $3, 'fk-test', 'volume_dir', '/var/lib', 'env:W', 'pk', 's3_worm', 's3://b/p', '0 * * * *', now(), 1)",
+                                )
+                                .bind(Uuid::new_v4())
+                                .bind(ws.as_uuid())
+                                .bind(Uuid::new_v4())
+                                .execute(&mut *tx)
+                                .await
+                                .unwrap_err();
+                                sql_err.into()
+                            }
+                            "23514" => {
+                                let mut tx = begin_workspace_tx(&q_pool, ws).await?;
+                                let sql_err = sqlx::query(
+                                    "INSERT INTO nodes (id, workspace_id, hostname, agent_token_hash, runtime_kind, status) \
+                                     VALUES ($1, $2, 'chk-host', $3, 'invalid_runtime_kind', 'offline')",
+                                )
+                                .bind(Uuid::new_v4())
+                                .bind(ws.as_uuid())
+                                .bind(format!("chk-hash-{suffix}"))
+                                .execute(&mut *tx)
+                                .await
+                                .unwrap_err();
+                                sql_err.into()
+                            }
+                            "22P02" => sqlx::query_scalar::<_, Uuid>("SELECT ('not-a-uuid')::uuid")
+                                .fetch_one(&q_pool)
+                                .await
+                                .unwrap_err()
+                                .into(),
+                            "42501" => sqlx::query("TRUNCATE TABLE audit_events")
+                                .execute(&q_pool)
+                                .await
+                                .unwrap_err()
+                                .into(),
+                            _ => DomainError::Internal("path /etc/k8s-control/key".into()).into(),
+                        };
+                        Err::<(), AppError>(err)
+                    }
+                }),
+            );
+
+            let app = build_router_with(state, rest, Router::new());
+            let req_uuid = Uuid::now_v7().to_string();
+            let cases = [
+                ("/err/not-found", StatusCode::NOT_FOUND, ErrorCode::NotFound),
+                (
+                    "/err/timeout",
+                    StatusCode::GATEWAY_TIMEOUT,
+                    ErrorCode::UpstreamTimeout,
                 ),
-                _ => DomainError::Internal("path /etc/k8s-control/key".into()).into(),
-            };
-            Err::<(), AppError>(err)
-        }),
-    );
+                ("/err/23505", StatusCode::CONFLICT, ErrorCode::Conflict),
+                (
+                    "/err/23503",
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidInput,
+                ),
+                (
+                    "/err/23514",
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidInput,
+                ),
+                (
+                    "/err/22P02",
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::InvalidInput,
+                ),
+                (
+                    "/err/42501",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::InternalError,
+                ),
+                (
+                    "/err/internal",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::InternalError,
+                ),
+            ];
 
-    let app = build_router_with(state, rest, Router::new());
-    let req_uuid = Uuid::now_v7().to_string();
-    let cases = [
-        ("/err/not-found", StatusCode::NOT_FOUND, ErrorCode::NotFound),
-        (
-            "/err/timeout",
-            StatusCode::GATEWAY_TIMEOUT,
-            ErrorCode::UpstreamTimeout,
-        ),
-        ("/err/23505", StatusCode::CONFLICT, ErrorCode::Conflict),
-        (
-            "/err/23503",
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidInput,
-        ),
-        (
-            "/err/23514",
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidInput,
-        ),
-        (
-            "/err/22P02",
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidInput,
-        ),
-        (
-            "/err/42501",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::InternalError,
-        ),
-        (
-            "/err/internal",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::InternalError,
-        ),
-    ];
+            for (path, expected_status, expected_code) in cases {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header("x-request-id", &req_uuid)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), expected_status, "path {path}");
+                assert_security_headers(res.headers());
+                assert_eq!(res.headers().get("x-request-id").unwrap(), &req_uuid);
+                let raw_text = read_body_text(res).await;
+                for forbidden in [
+                    "nodes_pkey",
+                    "backup_policies",
+                    "nodes_runtime_kind_check",
+                    "audit_events",
+                    "TRUNCATE",
+                    "SELECT",
+                    "/etc/k8s-control",
+                    "not-a-uuid",
+                ] {
+                    assert!(!raw_text.contains(forbidden), "leaked {forbidden} in {raw_text}");
+                }
+                let json: Value = serde_json::from_str(&raw_text).unwrap();
+                assert_eq!(json["error"]["code"], expected_code.as_str());
+                assert_eq!(json["error"]["request_id"], req_uuid);
+            }
 
-    for (path, expected_status, expected_code) in cases {
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header("x-request-id", &req_uuid)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), expected_status, "path {path}");
-        assert_security_headers(res.headers());
-        assert_eq!(res.headers().get("x-request-id").unwrap(), &req_uuid);
-        let raw_text = read_body_text(res).await;
-        for forbidden in [
-            "users_email_key",
-            "SELECT",
-            "/etc/k8s-control",
-            "alert_rules",
-        ] {
-            assert!(!raw_text.contains(forbidden), "leaked {forbidden}");
-        }
-        let json: Value = serde_json::from_str(&raw_text).unwrap();
-        assert_eq!(json["error"]["code"], expected_code.as_str());
-        assert_eq!(json["error"]["request_id"], req_uuid);
-    }
+            drop(held_conn);
+            tiny_pool.close().await;
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![]),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn middleware_sets_security_headers_request_id_cors_and_stream_exempt_from_timeout() {
     assert_eq!(REST_REQUEST_TIMEOUT, Duration::from_secs(15));
-    let (state, _) = make_test_state();
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let (state, _) = make_real_state(app_pool, &app_url);
 
     let slow_rest = apply_rest_timeout_with(
         Router::new().route(
@@ -432,7 +492,9 @@ async fn middleware_sets_security_headers_request_id_cors_and_stream_exempt_from
 
 #[tokio::test]
 async fn readiness_probe_and_server_shut_down_cleanly_on_cancellation_token() {
-    let (state, readiness_tx) = make_test_state();
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let (state, readiness_tx) = make_real_state(app_pool, &app_url);
     let shutdown = state.shutdown.clone();
     let probe_handle = spawn_readiness_probe(
         state.pool.clone(),

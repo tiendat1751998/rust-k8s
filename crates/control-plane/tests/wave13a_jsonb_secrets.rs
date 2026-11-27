@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::sync::Arc;
@@ -20,15 +19,13 @@ use control_plane::auth::jwt::sign_access_token_with_config;
 use control_plane::auth::rbac::sha256_hex;
 use control_plane::config::{AppConfig, IpCidr, RetentionConfig};
 use control_plane::crypto::{decrypt_json_secret, is_encrypted_json_secret};
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::telemetry::ingest::{QueuedMetricSample, flush_workspace_samples};
 use control_plane::{AppState, build_router};
 use hmac::{Hmac, Mac};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -56,12 +53,7 @@ fn test_config() -> Arc<AppConfig> {
 
 #[tokio::test]
 async fn pg16_jsonb_secrets_encrypt_dispatch_mask_and_migrate_legacy_plaintext() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("sec-jsonb-{suffix}@example.test");
@@ -302,14 +294,7 @@ async fn send_json_req(
 
 #[tokio::test]
 async fn pg16_api_key_session_rejected_and_optimistic_conflict_returns_409() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let (migrator_pool, app_pool) = (
-        build_pg_pool(&migrator_url).await.unwrap(),
-        build_pg_pool(&app_url).await.unwrap(),
-    );
+    let (migrator_pool, app_pool) = live_pg_pools().await;
     let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("conc-409-{suffix}@example.test");
     let rule_id_slot = Arc::new(tokio::sync::Mutex::new(None::<Uuid>));

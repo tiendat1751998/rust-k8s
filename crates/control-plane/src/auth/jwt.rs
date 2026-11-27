@@ -30,10 +30,6 @@ pub const JWT_AUDIENCE: &str = "k8sagents-api";
 pub const JWT_ISSUER: &str = "k8sagents-control-plane";
 #[cfg(any(test, feature = "test-support"))]
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 15 * 60;
-pub const MFA_CHALLENGE_TTL_SECS: i64 = 5 * 60;
-pub const MFA_ENROLL_TTL_SECS: i64 = 10 * 60;
-pub const WS_TICKET_TTL_SECS: u64 = 30;
-pub const STEP_UP_TTL_SECS: u64 = 30;
 const MAX_JWT_LEN: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,22 +234,6 @@ pub fn sign_access_token(
     )
 }
 
-#[tracing::instrument(skip(keys, issuer), fields(user_id = %user_id, remember_session))]
-pub fn sign_mfa_challenge_token_with_issuer(
-    keys: &JwtKeys,
-    issuer: &str,
-    user_id: UserId,
-    remember_session: bool,
-) -> Result<String, AppError> {
-    sign_mfa_challenge_token_with_ttl(
-        keys,
-        issuer,
-        user_id,
-        remember_session,
-        MFA_CHALLENGE_TTL_SECS,
-    )
-}
-
 #[tracing::instrument(skip(keys, issuer), fields(user_id = %user_id, remember_session, ttl_secs))]
 pub fn sign_mfa_challenge_token_with_ttl(
     keys: &JwtKeys,
@@ -281,15 +261,6 @@ pub fn sign_mfa_challenge_token_with_ttl(
     )
 }
 
-#[tracing::instrument(skip(keys, issuer), fields(user_id = %user_id))]
-pub fn sign_mfa_enroll_token_with_issuer(
-    keys: &JwtKeys,
-    issuer: &str,
-    user_id: UserId,
-) -> Result<String, AppError> {
-    sign_mfa_enroll_token_with_ttl(keys, issuer, user_id, MFA_ENROLL_TTL_SECS)
-}
-
 #[tracing::instrument(skip(keys, issuer), fields(user_id = %user_id, ttl_secs))]
 pub fn sign_mfa_enroll_token_with_ttl(
     keys: &JwtKeys,
@@ -314,16 +285,6 @@ pub fn sign_mfa_enroll_token_with_ttl(
             remember: None,
         },
     )
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(keys), fields(user_id = %user_id, remember_session))]
-pub fn sign_mfa_challenge_token(
-    keys: &JwtKeys,
-    user_id: UserId,
-    remember_session: bool,
-) -> Result<String, AppError> {
-    sign_mfa_challenge_token_with_issuer(keys, JWT_ISSUER, user_id, remember_session)
 }
 
 #[tracing::instrument(skip(keys, expected_issuer, token))]

@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::{
@@ -16,13 +15,9 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike,
 use common::{NodeId, NodeMetricsSample, UserId, WorkspaceId};
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::{
-    InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind, tokens::generate_agent_token,
-};
+use control_plane::inventory::RuntimeKind;
 use control_plane::telemetry::{
     ingest::{QueuedMetricSample, flush_workspace_samples},
     queries::{
@@ -39,11 +34,10 @@ use k8s_agent::{
     tunnel_client::{AgentDispatcher, TunnelClientConfig, connect_once},
 };
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, make_in_memory_state, run_with_lifo_cleanup,
-    setup_ws_and_user, teardown_lifo,
+    base_test_config, build_real_test_state, create_test_node, create_test_session_jwt,
+    live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use sqlx::Row;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -52,20 +46,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn test_config() -> Arc<AppConfig> {
-    let vars = [
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-        ),
-        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
-        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
-        (
-            "MASTER_ENCRYPTION_KEY",
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-        ),
-        ("APP_CORS_ORIGINS", "https://console.example.com"),
-    ];
-    Arc::new(AppConfig::from_vars(vars).unwrap())
+    let (_, app_url) = live_db_urls();
+    base_test_config(&app_url, None)
 }
 
 fn mk_sample(
@@ -277,124 +259,129 @@ fn overview_honest_nulls_and_range_routing_unit_invariants() {
 
 #[tokio::test]
 async fn agent_watch_overwrites_when_disconnected_and_forwards_metrics_batch_over_tunnel() {
-    let store = Arc::new(InMemoryNodeStore::new());
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
     let ws = WorkspaceId::new_v4();
-    let node_id = NodeId::new_v4();
-    let token = generate_agent_token(ws);
-    store.insert(InMemoryNodeRecord {
-        id: node_id,
-        workspace_id: ws,
-        cluster_id: None,
-        hostname: "edge-telemetry-01".into(),
-        runtime_kind: RuntimeKind::BareMetal,
-        agent_token_hash: hex::encode(Sha256::digest(token.as_bytes())),
-        agent_version: None,
-        os_arch: None,
-        status: NodeStatus::Offline,
-        host_shell_enabled: false,
-        host_shell_approved: false,
-        last_heartbeat_at: None,
-        checked_at: None,
-        metadata: json!({}),
-    });
+    let uid = UserId::new_v4();
+    let cleanup_pool = migrator_pool.clone();
 
-    let (state, hub) = make_in_memory_state(store, test_config()).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let srv_shutdown = state.shutdown.child_token();
-    let srv_app = build_router(state.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, srv_app)
-            .with_graceful_shutdown(srv_shutdown.cancelled_owned())
-            .await;
-    });
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("tel-ws-{ws}"),
+                Some((uid, &format!("tel-{ws}@example.test"))),
+            )
+            .await?;
+            let (node_id, token) = create_test_node(
+                &app_pool,
+                ws,
+                "edge-telemetry-01",
+                RuntimeKind::BareMetal,
+                false,
+            )
+            .await?;
 
-    let telemetry = Arc::new(AgentTelemetryState::new());
-    let dummy_id = NodeId::from_uuid(Uuid::nil());
-    telemetry.publish_metrics_sample(mk_sample(dummy_id, Utc::now(), 10.0, 100));
-    telemetry.publish_metrics_sample(mk_sample(dummy_id, Utc::now(), 62.5, 200));
-    assert_eq!(telemetry.latest_metrics_sample().unwrap().cpu_pct, 62.5);
+            let state = build_real_test_state(app_pool.clone(), base_test_config(&app_url, None));
+            let hub = Arc::clone(&state.tunnel_hub);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: SocketAddr = listener.local_addr().unwrap();
+            let srv_shutdown = state.shutdown.child_token();
+            let srv_app = build_router(state.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, srv_app)
+                    .with_graceful_shutdown(srv_shutdown.cancelled_owned())
+                    .await;
+            });
 
-    let ws_url = format!("ws://{addr}/api/v1/agents/tunnel");
-    let vars = [
-        ("CONTROL_PLANE_URL", ws_url),
-        ("AGENT_AUTH_TOKEN", token),
-        ("AGENT_HOSTNAME", "edge-telemetry-01".into()),
-    ];
-    let agent_cfg = Arc::new(AgentConfig::from_vars(vars).unwrap());
-    let (cfg, tel, shut) = (
-        agent_cfg.clone(),
-        telemetry.clone(),
-        state.shutdown.child_token(),
-    );
-    let client_task = tokio::spawn(async move {
-        let d = Arc::new(AgentDispatcher::from_config(&cfg));
-        connect_once(&cfg, tel, d, TunnelClientConfig::default(), shut).await
-    });
+            let telemetry = Arc::new(AgentTelemetryState::new());
+            let dummy_id = NodeId::from_uuid(Uuid::nil());
+            telemetry.publish_metrics_sample(mk_sample(dummy_id, Utc::now(), 10.0, 100));
+            telemetry.publish_metrics_sample(mk_sample(dummy_id, Utc::now(), 62.5, 200));
+            assert_eq!(telemetry.latest_metrics_sample().unwrap().cpu_pct, 62.5);
 
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !hub.is_connected_in_workspace(ws, node_id) {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap();
+            let ws_url = format!("ws://{addr}/api/v1/agents/tunnel");
+            let vars = [
+                ("CONTROL_PLANE_URL", ws_url),
+                ("AGENT_AUTH_TOKEN", token),
+                ("AGENT_HOSTNAME", "edge-telemetry-01".into()),
+            ];
+            let agent_cfg = Arc::new(AgentConfig::from_vars(vars).unwrap());
+            let (cfg, tel, shut) = (
+                agent_cfg.clone(),
+                telemetry.clone(),
+                state.shutdown.child_token(),
+            );
+            let client_task = tokio::spawn(async move {
+                let d = Arc::new(AgentDispatcher::from_config(&cfg));
+                connect_once(&cfg, tel, d, TunnelClientConfig::default(), shut).await
+            });
 
-    telemetry.publish_metrics_sample(mk_sample(NodeId::new_v4(), Utc::now(), 77.5, 400));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !hub.is_connected_in_workspace(ws, node_id) {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
 
-    let mut rx = state.telemetry_ingest.take_receiver().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(item) = rx.recv().await {
-            assert_eq!((item.workspace_id, item.sample.node_id), (ws, node_id));
-            if (item.sample.cpu_pct - 77.5).abs() < 0.01 {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+            telemetry.publish_metrics_sample(mk_sample(NodeId::new_v4(), Utc::now(), 77.5, 400));
 
-    let authed_app = build_router_with(
-        state.clone(),
-        control_plane::telemetry::router()
-            .layer(Extension(WorkspaceContext {
-                workspace_id: ws,
-                role: WorkspaceRole::Viewer,
-            }))
-            .layer(Extension(AuthUser {
-                user_id: UserId::new_v4(),
-                is_superadmin: false,
-                session_id: None,
-                token_session_id: None,
-            })),
-        Router::new(),
-    );
-    let bad_range = authed_app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/metrics/nodes/{node_id}?range=invalid"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
-    let err_json: Value =
-        serde_json::from_slice(&to_bytes(bad_range.into_body(), 65_536).await.unwrap()).unwrap();
-    assert_eq!(err_json["error"]["code"], "INVALID_INPUT");
+            let mut rx = state.telemetry_ingest.take_receiver().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(item) = rx.recv().await {
+                    assert_eq!((item.workspace_id, item.sample.node_id), (ws, node_id));
+                    if (item.sample.cpu_pct - 77.5).abs() < 0.01 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
 
-    state.shutdown.cancel();
-    let _ = client_task.await;
+            let authed_app = build_router_with(
+                state.clone(),
+                control_plane::telemetry::router()
+                    .layer(Extension(WorkspaceContext {
+                        workspace_id: ws,
+                        role: WorkspaceRole::Viewer,
+                    }))
+                    .layer(Extension(AuthUser {
+                        user_id: uid,
+                        is_superadmin: false,
+                        session_id: None,
+                        token_session_id: None,
+                    })),
+                Router::new(),
+            );
+            let bad_range = authed_app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/metrics/nodes/{node_id}?range=invalid"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
+            let err_json: Value =
+                serde_json::from_slice(&to_bytes(bad_range.into_body(), 65_536).await.unwrap())
+                    .unwrap();
+            assert_eq!(err_json["error"]["code"], "INVALID_INPUT");
+
+            state.shutdown.cancel();
+            let _ = client_task.await;
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![uid]),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn pg16_unnest_ingest_idempotent_rollup_overview_nulls_and_range_tiers() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, user_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("tel-{suffix}@example.test");

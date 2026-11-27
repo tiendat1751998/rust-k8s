@@ -1,51 +1,38 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod exec_checks;
-
-#[allow(unused_imports)]
-pub use exec_checks::verify_docker_exec_idle_and_rbac_gates;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use axum::{Extension, Router};
-use common::{
-    AgentCommand, AgentResponse, ErrorCode, FrameKind, NodeId, TunnelFrame, UserId, WorkspaceId,
-};
+use common::{NodeId, UserId, WorkspaceId};
 use control_plane::auth::jwt::issue_ws_ticket;
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole, WsScope};
 use control_plane::config::AppConfig;
-use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::tokens::generate_agent_token;
-use control_plane::inventory::{
-    HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
-    stream_router as inventory_stream_router,
-};
+use control_plane::inventory::{TunnelHub, stream_router as inventory_stream_router};
+use control_plane::workloads::docker::exec_stream_router_with_timeout;
 use control_plane::workloads::rest_router as workloads_rest_router;
-use control_plane::{
-    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router_with,
-};
-use k8s_agent::config::AgentConfig;
-use k8s_agent::dispatcher::{CommandHandler, StreamRegistry};
-use k8s_agent::health::AgentTelemetryState;
-use k8s_agent::pty_session::PtyCommandSpec;
-use k8s_agent::tunnel_client::{TunnelClientConfig, connect_once};
+use control_plane::{AppState, build_router, build_router_with};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use std::sync::atomic::Ordering;
+use sqlx::PgPool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+use k8s_agent::config::AgentConfig;
+use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler};
+use k8s_agent::docker_ops::DockerOps;
+use k8s_agent::health::AgentTelemetryState;
+use k8s_agent::pty_session::PtyCommandSpec;
+use k8s_agent::tunnel_client::{TunnelClientConfig, connect_once};
 
 pub type TestWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -169,142 +156,385 @@ pub async fn post_json(
     )
 }
 
-pub struct MockExecAgent {
-    pub closed_flag: Arc<AtomicBool>,
+fn docker_multiplex_frame(stream_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.push(stream_type);
+    frame.extend_from_slice(&[0_u8, 0, 0]);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
 }
 
-impl CommandHandler for MockExecAgent {
-    async fn handle_command(
-        &self,
-        stream_id: u64,
-        cmd: AgentCommand,
-        outbound: mpsc::Sender<TunnelFrame>,
-    ) -> AgentResponse {
-        let standalone = StreamRegistry::standalone();
-        self.handle_command_with_context(stream_id, cmd, outbound, &standalone)
-            .await
-    }
+pub struct LoopbackDockerEngine {
+    pub addr: SocketAddr,
+    pub shutdown: CancellationToken,
+    pub restart_hits: Arc<AtomicUsize>,
+    pub resize_hits: Arc<AtomicUsize>,
+    pub exec_closed: Arc<AtomicBool>,
+}
 
-    async fn handle_command_with_context(
-        &self,
-        stream_id: u64,
-        cmd: AgentCommand,
-        outbound: mpsc::Sender<TunnelFrame>,
-        streams: &StreamRegistry,
-    ) -> AgentResponse {
-        match cmd {
-            AgentCommand::ExecContainer { .. } => {
-                let (mut rx, cancel) = streams.register(stream_id, 16);
-                let closed = self.closed_flag.clone();
-                let reg = streams.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = cancel.cancelled() => {}
-                        frame = rx.recv() => { let _unused = frame; }
-                    }
-                    closed.store(true, Ordering::SeqCst);
-                    if let Err(err) = outbound
-                        .send(TunnelFrame {
-                            version: 1,
-                            stream_id,
-                            kind: FrameKind::StreamClose,
-                            payload: Vec::new(),
+/// Deterministic loopback HTTP/1.1 Docker Engine daemon implementing `bollard` wire contracts.
+pub async fn spawn_loopback_docker_engine() -> LoopbackDockerEngine {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let srv_stop = shutdown.child_token();
+    let restart_hits = Arc::new(AtomicUsize::new(0));
+    let resize_hits = Arc::new(AtomicUsize::new(0));
+    let exec_closed = Arc::new(AtomicBool::new(false));
+    let restart_srv = Arc::clone(&restart_hits);
+    let resize_srv = Arc::clone(&resize_hits);
+    let closed_srv = Arc::clone(&exec_closed);
+
+    tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                () = srv_stop.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut sock, _)) = accept_res else {
+                break;
+            };
+            let restart_srv = Arc::clone(&restart_srv);
+            let resize_srv = Arc::clone(&resize_srv);
+            let closed_srv = Arc::clone(&closed_srv);
+            let conn_stop = srv_stop.child_token();
+            tokio::spawn(async move {
+                loop {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let read_res = tokio::select! {
+                            () = conn_stop.cancelled() => return,
+                            r = sock.read(&mut tmp) => r,
+                        };
+                        let Ok(n) = read_res else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
                         })
-                        .await
-                    {
-                        tracing::debug!(?err, "mock exec stream close skipped");
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
                     }
-                    reg.remove(stream_id);
-                });
-                AgentResponse::StreamOpened { stream_id }
-            }
-            _ => AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: "unexpected".into(),
-            },
+
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let route = path.split('?').next().unwrap_or(path);
+
+                    let write_json = |body: String, status: &str| {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+
+                    if method == "GET" && (route.ends_with("/version") || route == "/_ping") {
+                        let body = json!({
+                            "Version": "27.1.1",
+                            "ApiVersion": "1.45",
+                            "MinAPIVersion": "1.24"
+                        })
+                        .to_string();
+                        if sock
+                            .write_all(write_json(body, "200 OK").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "GET" && route.ends_with("/info") {
+                        let body = json!({
+                            "ID": "docker-loopback",
+                            "Swarm": { "LocalNodeState": "inactive" }
+                        })
+                        .to_string();
+                        if sock
+                            .write_all(write_json(body, "200 OK").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "GET" && route.ends_with("/containers/json") {
+                        let body = json!([{
+                            "Id": "c1",
+                            "Names": ["/api-1"],
+                            "Image": "nginx:1.27",
+                            "State": "running",
+                            "Status": "Up 5m",
+                            "Created": 1732680000,
+                            "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}],
+                            "Labels": {"app": "api"}
+                        }])
+                        .to_string();
+                        if sock
+                            .write_all(write_json(body, "200 OK").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "GET" && route.ends_with("/containers/c1/json") {
+                        let body = json!({
+                            "Id": "c1",
+                            "Name": "/api-1",
+                            "State": {"Status": "running"},
+                            "RestartCount": 1,
+                            "Created": "2026-11-27T00:00:00Z",
+                            "Config": {
+                                "Image": "nginx:1.27",
+                                "Cmd": ["nginx", "-g", "daemon off;"],
+                                "Env": ["PORT=8080", "DB_PASSWORD=topsecret"]
+                            },
+                            "Mounts": [{"Source": "/var/data", "Destination": "/data"}],
+                            "NetworkSettings": {"Networks": {"bridge": {}}}
+                        })
+                        .to_string();
+                        if sock
+                            .write_all(write_json(body, "200 OK").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "POST" && route.ends_with("/containers/c1/restart") {
+                        restart_srv.fetch_add(1, Ordering::SeqCst);
+                        if sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "POST" && route.ends_with("/containers/c1/exec") {
+                        let body = json!({"Id": "exec-1"}).to_string();
+                        if sock
+                            .write_all(write_json(body, "201 Created").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "POST" && route.ends_with("/exec/exec-1/start") {
+                        let mut upgrade = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n".to_vec();
+                        upgrade.extend_from_slice(&docker_multiplex_frame(
+                            1,
+                            b"exec-stdout Bearer execsecret99\n",
+                        ));
+                        upgrade.extend_from_slice(&docker_multiplex_frame(
+                            2,
+                            b"exec-stderr tok=execerrsecret\n",
+                        ));
+                        if sock.write_all(&upgrade).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        let mut stdin_buf = [0u8; 1024];
+                        loop {
+                            let n = tokio::select! {
+                                () = conn_stop.cancelled() => break,
+                                res = sock.read(&mut stdin_buf) => match res {
+                                    Ok(n) if n > 0 => n,
+                                    _ => break,
+                                }
+                            };
+                            let echo = docker_multiplex_frame(1, &stdin_buf[..n]);
+                            if sock.write_all(&echo).await.is_err() {
+                                break;
+                            }
+                        }
+                        closed_srv.store(true, Ordering::SeqCst);
+                        return;
+                    } else if method == "POST" && route.ends_with("/exec/exec-1/resize") {
+                        resize_srv.fetch_add(1, Ordering::SeqCst);
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if method == "GET" && route.ends_with("/exec/exec-1/json") {
+                        let body = json!({"Running": false, "ExitCode": 0}).to_string();
+                        if sock
+                            .write_all(write_json(body, "200 OK").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        let body =
+                            json!({"message": format!("unhandled {method} {route}")}).to_string();
+                        let _ = sock
+                            .write_all(write_json(body, "404 Not Found").as_bytes())
+                            .await;
+                        return;
+                    }
+                }
+            });
         }
-    }
-}
-
-pub fn test_config() -> Arc<AppConfig> {
-    let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-        ),
-        ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
-        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
-        (
-            "MASTER_ENCRYPTION_KEY",
-            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-        ),
-        ("APP_CORS_ORIGINS", "https://console.example.com"),
-    ])
-    .unwrap();
-    Arc::new(cfg)
-}
-
-pub fn make_state(store: Arc<InMemoryNodeStore>) -> AppState {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
-    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _rx) = broadcast::channel(32);
-    let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
-    let cfg = test_config();
-    AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: hub,
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
-        ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    }
-}
-
-pub fn seed_node(
-    store: &InMemoryNodeStore,
-    ws: WorkspaceId,
-    hostname: &str,
-    host_shell_enabled: bool,
-) -> (NodeId, String) {
-    let node_id = NodeId::new_v4();
-    let token = generate_agent_token(ws);
-    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-    store.insert(InMemoryNodeRecord {
-        id: node_id,
-        workspace_id: ws,
-        cluster_id: None,
-        hostname: hostname.to_owned(),
-        runtime_kind: RuntimeKind::BareMetal,
-        agent_token_hash: token_hash,
-        agent_version: None,
-        os_arch: None,
-        status: NodeStatus::Offline,
-        host_shell_enabled,
-        host_shell_approved: host_shell_enabled,
-        last_heartbeat_at: None,
-        checked_at: None,
-        metadata: json!({}),
     });
-    (node_id, token)
+
+    LoopbackDockerEngine {
+        addr,
+        shutdown,
+        restart_hits,
+        resize_hits,
+        exec_closed,
+    }
+}
+
+pub async fn verify_docker_exec_idle_and_rbac_gates(
+    app_pool: PgPool,
+    cfg: Arc<AppConfig>,
+    ws: WorkspaceId,
+    viewer_id: UserId,
+    operator_id: UserId,
+    node_id: NodeId,
+    tok_e: String,
+) {
+    let (_tx, readiness) =
+        tokio::sync::watch::channel(control_plane::http::probes::ReadinessSnapshot::initial());
+    let state2 = AppState::try_new(
+        app_pool,
+        cfg,
+        readiness,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let docker = spawn_loopback_docker_engine().await;
+    let t_srv2 = spawn_server(build_router(state2.clone()), state2.shutdown.child_token()).await;
+    let sh2 = CancellationToken::new();
+    let docker_ops = DockerOps::connect_http_for_tests(
+        &format!("http://{}", docker.addr),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let handler = Arc::new(AgentDispatcher::from_config_with_docker(
+        &agent_cfg("docker-exec-01", false),
+        docker_ops,
+    ));
+    spawn_agent(t_srv2, tok_e, "docker-exec-01", false, handler, sh2.clone()).await;
+    wait_agent_online(&state2.tunnel_hub, ws, node_id).await;
+
+    // Verify real Docker REST roundtrips through AgentDispatcher + bollard HTTP engine
+    let op_app = layered_app(
+        state2.clone(),
+        operator_id,
+        ws,
+        WorkspaceRole::Operator,
+        None,
+    );
+    let (lc_st, lc_j) = get_json(
+        op_app.clone(),
+        &format!("/api/v1/workloads/docker/containers?node_id={node_id}"),
+    )
+    .await;
+    assert_eq!(
+        (lc_st, lc_j["data"]["items"][0]["id"].as_str()),
+        (StatusCode::OK, Some("c1"))
+    );
+    let (ins_st, ins_j) = get_json(
+        op_app.clone(),
+        &format!("/api/v1/workloads/docker/containers/c1?node_id={node_id}"),
+    )
+    .await;
+    assert_eq!(ins_st, StatusCode::OK);
+    assert!(!ins_j["data"]["env"].to_string().contains("topsecret"));
+    let (rst_st, _) = post_json(
+        op_app,
+        &format!("/api/v1/workloads/docker/containers/c1/restart?node_id={node_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rst_st, StatusCode::OK);
+    assert_eq!(docker.restart_hits.load(Ordering::SeqCst), 1);
+
+    let exec_url =
+        format!("/api/v1/workloads/docker/containers/c1/exec?workspace_id={ws}&node_id={node_id}");
+    let exec_opt = || Some(exec_stream_router_with_timeout(Duration::from_millis(250)));
+
+    let vt = mk_ticket(&state2, viewer_id, ws, WsScope::Exec, true, Some("c1")).await;
+    let (v_st, _) = get_json_with_ticket(
+        layered_app(
+            state2.clone(),
+            viewer_id,
+            ws,
+            WorkspaceRole::Viewer,
+            exec_opt(),
+        ),
+        &exec_url,
+        &vt,
+    )
+    .await;
+    assert_eq!(v_st, StatusCode::FORBIDDEN);
+
+    let no_su = mk_ticket(&state2, operator_id, ws, WsScope::Exec, false, Some("c1")).await;
+    let (su_st, su_j) = get_json_with_ticket(
+        layered_app(
+            state2.clone(),
+            operator_id,
+            ws,
+            WorkspaceRole::Operator,
+            exec_opt(),
+        ),
+        &exec_url,
+        &no_su,
+    )
+    .await;
+    assert_eq!(
+        (su_st, su_j["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("STEP_UP_REQUIRED"))
+    );
+
+    let op_exec = layered_app(
+        state2.clone(),
+        operator_id,
+        ws,
+        WorkspaceRole::Operator,
+        exec_opt(),
+    );
+    let exec_srv = spawn_server(op_exec, state2.shutdown.child_token()).await;
+    let et = mk_ticket(&state2, operator_id, ws, WsScope::Exec, true, Some("c1")).await;
+    let mut exec_ws = connect_ws_with_ticket(format!("ws://{exec_srv}{exec_url}"), &et).await;
+    await_ws_close(&mut exec_ws).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !docker.exec_closed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(docker.resize_hits.load(Ordering::SeqCst) >= 1);
+
+    docker.shutdown.cancel();
+    sh2.cancel();
+    state2.shutdown.cancel();
 }
 
 pub async fn spawn_server(app: Router, shutdown: CancellationToken) -> SocketAddr {
@@ -337,7 +567,10 @@ pub fn layered_app(
     };
     let auth_router = control_plane::auth::router_with_runtime(Arc::new(
         control_plane::auth::AuthRuntime::with_rate_limiter(
-            control_plane::auth::AuthRateLimiter::new(state.config.auth_rate_limit),
+            control_plane::auth::AuthRateLimiter::with_pool(
+                state.config.auth_rate_limit,
+                state.pool.clone(),
+            ),
         ),
     ));
     let rest = workloads_rest_router()

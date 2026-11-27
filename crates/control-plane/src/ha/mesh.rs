@@ -1550,49 +1550,31 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn terminate_ws_stream_mesh_enforces_hmac_and_strict_dto() -> anyhow::Result<()> {
-        let secret = SecretString::from("0123456789abcdef0123456789abcdef".to_owned());
+    #[test]
+    fn terminate_ws_stream_mesh_enforces_hmac_and_strict_dto() -> anyhow::Result<()> {
+        let server_secret = SecretString::from("0123456789abcdef0123456789abcdef".to_owned());
         let bad_json = r#"{"stream_id":"00000000-0000-0000-0000-000000000001","actor_user_id":"00000000-0000-0000-0000-000000000002","is_superadmin":false,"extra":1}"#;
         assert!(serde_json::from_str::<TerminateWsStreamMeshReq>(bad_json).is_err());
 
-        let (listener, addr) = bind_mesh_listener("127.0.0.1:0".parse()?).await?;
-        let shutdown = CancellationToken::new();
-        let state = MeshServerState {
-            tunnel_hub: Arc::new(TunnelHub::new()),
-            active_ws: Arc::new(ActiveWsRegistry::new()),
-            pool: sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy("postgres://127.0.0.1/unused")?,
-            verifier: MeshVerifier::new(Some(secret.clone())),
-            shutdown: shutdown.child_token(),
-        };
-        let srv = tokio::spawn(serve_mesh(
-            listener,
-            state,
-            shutdown.clone(),
-            Duration::from_secs(5),
-        ));
-
-        let client = MeshClient::new(Some(SecretString::from(
+        let verifier = MeshVerifier::new(Some(server_secret));
+        let wrong_client = MeshClient::new(Some(SecretString::from(
             "wrong-secret-00000000000000000000000".to_owned(),
         )))?;
-        let err = client
-            .terminate_ws_stream(
-                &format!("http://{addr}"),
-                WorkspaceId::new_v4(),
-                &TerminateWsStreamMeshReq {
-                    stream_id: Uuid::new_v4(),
-                    actor_user_id: UserId::new_v4(),
-                    is_superadmin: false,
-                },
-            )
-            .await
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected Unauthorized for wrong mesh HMAC secret"))?;
-        assert_eq!(err.code(), ErrorCode::Unauthorized);
+        let ws = WorkspaceId::new_v4();
+        let req_bytes = serde_json::to_vec(&TerminateWsStreamMeshReq {
+            stream_id: Uuid::new_v4(),
+            actor_user_id: UserId::new_v4(),
+            is_superadmin: false,
+        })?;
+        let signed = wrong_client
+            .sign("POST", "/internal/ws/terminate", ws, 0, &req_bytes)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let hdrs = headers_from_signed(&signed)?;
 
-        shutdown.cancel();
-        let _ = srv.await;
+        match verifier.verify_headers("POST", "/internal/ws/terminate", &hdrs, &req_bytes) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::Unauthorized),
+            Ok(_) => anyhow::bail!("expected forged mesh HMAC to fail with Unauthorized"),
+        }
         Ok(())
     }
 }

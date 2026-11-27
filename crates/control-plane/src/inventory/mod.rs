@@ -31,8 +31,6 @@ pub use node_state::{
     ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, StreamChunk, TunnelPushEvent,
     evaluate_heartbeat_staleness,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use node_state::{InMemoryNodeRecord, InMemoryNodeStore};
 pub use tunnel_hub::TunnelHub;
 pub use tunnel_stream::AgentStreamHandle;
 
@@ -170,11 +168,11 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
-    use super::{RuntimeKind, TunnelHub, tokens::AuthenticatedNode};
+    use super::{HeartbeatTiming, RuntimeKind, TunnelHub, tokens::AuthenticatedNode};
 
     #[test]
     fn slot_reservation_rejects_duplicate_and_prevents_stale_drop_eviction() {
-        let hub = Arc::new(TunnelHub::new());
+        let hub = Arc::new(TunnelHub::with_timing(HeartbeatTiming::default()));
         let node = AuthenticatedNode {
             node_id: NodeId::new_v4(),
             workspace_id: WorkspaceId::new_v4(),

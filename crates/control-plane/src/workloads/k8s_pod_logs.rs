@@ -16,11 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
-use crate::workloads::k8s::validate_k8s_ident;
-#[cfg(any(test, feature = "test-support"))]
-use crate::workloads::k8s::{OptionalK8sOverride, resolve_workspace_k8s_client};
+use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
 
 const MAX_LOG_TAIL_LINES: u16 = 1000;
@@ -87,50 +83,6 @@ impl PodLogSseState {
 }
 
 /// `GET /api/v1/workloads/k8s/pods/{ns}/{pod}/logs` (`viewer+`, SSE + `InStreamRedactor` + `CancellationToken`).
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(state, test_override), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, ns = %raw_ns, pod = %raw_pod))]
-pub async fn pod_logs_sse(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    OptionalK8sOverride(test_override): OptionalK8sOverride,
-    Path((raw_ns, raw_pod)): Path<(String, String)>,
-    Query(query): Query<PodLogsQuery>,
-) -> Result<Response, AppError> {
-    ws.require(WorkspaceRole::Viewer)?;
-    let (ns, pod, container, tail_lines, follow) =
-        parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
-    let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    scope.check_namespace(&ns)?;
-    let resolved_cluster_id =
-        check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
-    let client = resolve_workspace_k8s_client(
-        &state,
-        ws.workspace_id,
-        resolved_cluster_id,
-        test_override.as_ref(),
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::new(
-            ErrorCode::NotFound,
-            "no Kubernetes cluster configured in workspace",
-        )
-    })?;
-    stream_pod_logs_response(
-        state,
-        client,
-        &ns,
-        &pod,
-        container.as_deref(),
-        tail_lines,
-        follow,
-    )
-    .await
-}
-
-/// `GET /api/v1/workloads/k8s/pods/{ns}/{pod}/logs` (`viewer+`, SSE + `InStreamRedactor` + `CancellationToken`).
-#[cfg(not(any(test, feature = "test-support")))]
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, ns = %raw_ns, pod = %raw_pod))]
 pub async fn pod_logs_sse(
     State(state): State<AppState>,

@@ -17,8 +17,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
-#[cfg(any(test, feature = "test-support"))]
-use crate::auth::WorkspaceContext;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
@@ -26,20 +24,13 @@ use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
-#[cfg(any(test, feature = "test-support"))]
 use crate::terminal_relay::{
-    OptionalWorkspaceContext, authenticate_ws_ticket_and_role, resolve_ws_workspace_id,
+    WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
+    resolve_ws_workspace_id_strict, verify_ws_ticket_target,
 };
-use crate::terminal_relay::{
-    WS_SUBPROTOCOL_V1, extract_ws_protocol_ticket, verify_ws_ticket_target,
+use crate::workloads::k8s::{
+    K8sResourceKind, parse_k8s_target, resolve_workspace_k8s_client_pg, validate_k8s_ident,
 };
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::terminal_relay::{authenticate_ws_ticket_and_role_pg, resolve_ws_workspace_id_strict};
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
-use crate::workloads::k8s::{K8sResourceKind, parse_k8s_target, validate_k8s_ident};
-#[cfg(any(test, feature = "test-support"))]
-use crate::workloads::k8s::{K8sTestOverride, OptionalK8sOverride, resolve_workspace_k8s_client};
 use crate::workloads::k8s_exec_relay::relay_k8s_exec_ws;
 pub use crate::workloads::k8s_pod_logs::{PodLogsQuery, pod_logs_sse};
 use crate::workloads::rbac_scope::{
@@ -68,8 +59,6 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
                   Path(raw_id): Path<String>,
                   Query(query): Query<K8sExecWsQuery>,
                   headers: HeaderMap,
-                  OptionalWorkspaceContext(ext_ws): OptionalWorkspaceContext,
-                  OptionalK8sOverride(k8s_ov): OptionalK8sOverride,
                   ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
                 exec_k8s_ws_with_timeout(
                     state.0,
@@ -77,8 +66,6 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
                     raw_id,
                     query,
                     headers,
-                    ext_ws,
-                    k8s_ov,
                     ws,
                     Some(idle_timeout),
                 )
@@ -89,67 +76,31 @@ pub fn k8s_exec_stream_router_with_timeout(idle_timeout: Duration) -> Router<App
 }
 
 /// `GET /api/v1/workloads/k8s/{id}/exec` (`operator+`, `WsScope::Exec`).
-#[allow(clippy::too_many_arguments)]
 pub async fn exec_k8s_ws(
     state: AppState,
     meta: PtyAuditMeta,
     raw_id: String,
     query: K8sExecWsQuery,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
-    #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<K8sTestOverride>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
-    exec_k8s_ws_with_timeout(
-        state,
-        meta,
-        raw_id,
-        query,
-        headers,
-        #[cfg(any(test, feature = "test-support"))]
-        ext_ws,
-        #[cfg(any(test, feature = "test-support"))]
-        k8s_ov,
-        ws,
-        None,
-    )
-    .await
+    exec_k8s_ws_with_timeout(state, meta, raw_id, query, headers, ws, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn exec_k8s_ws_with_timeout(
     state: AppState,
     meta: PtyAuditMeta,
     raw_id: String,
     query: K8sExecWsQuery,
     headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))] ext_ws: Option<WorkspaceContext>,
-    #[cfg(any(test, feature = "test-support"))] k8s_ov: Option<K8sTestOverride>,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
-    #[cfg(any(test, feature = "test-support"))]
-    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
-        let workspace_id = resolve_ws_workspace_id(query.workspace_id, &headers, ext_ws)?;
-        let res = authenticate_ws_ticket_and_role(
-            &state,
-            Some(ticket),
-            WsScope::Exec,
-            workspace_id,
-            ext_ws,
-        )
-        .await?;
-        (workspace_id, res)
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let (workspace_id, (auth_user, role, step_up, ticket_target)) = {
-        let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-        let res =
-            authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
-                .await?;
-        (workspace_id, res)
-    };
+    let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
+    let (auth_user, role, step_up, ticket_target) =
+        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+            .await?;
 
     if !role.satisfies(WorkspaceRole::Operator) {
         return Err(AppError::new(
@@ -227,11 +178,6 @@ async fn exec_k8s_ws_with_timeout(
     )
     .await?;
 
-    #[cfg(any(test, feature = "test-support"))]
-    let client =
-        resolve_workspace_k8s_client(&state, workspace_id, resolved_cluster_id, k8s_ov.as_ref())
-            .await?;
-    #[cfg(not(any(test, feature = "test-support")))]
     let client = resolve_workspace_k8s_client_pg(&state, workspace_id, resolved_cluster_id).await?;
     let client = client.ok_or_else(|| {
         AppError::new(

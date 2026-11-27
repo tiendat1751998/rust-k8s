@@ -158,6 +158,8 @@ pub struct AppConfig {
     pub observability: ObservabilityConfig,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_loopback_k8s_http_for_tests: bool,
 }
 
 impl AppConfig {
@@ -454,6 +456,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         observability,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_loopback_k8s_http_for_tests: false,
     })
 }
 

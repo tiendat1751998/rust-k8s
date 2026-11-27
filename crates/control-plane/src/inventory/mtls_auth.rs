@@ -174,14 +174,6 @@ pub(crate) async fn authenticate_tunnel_connection(
         ));
     }
     let token = extract_bearer_raw(headers)?;
-    #[cfg(any(test, feature = "test-support"))]
-    let node = crate::inventory::tokens::authenticate_agent_token(
-        &state.pool,
-        state.tunnel_hub.in_memory_store(),
-        token,
-    )
-    .await?;
-    #[cfg(not(any(test, feature = "test-support")))]
     let node = crate::inventory::tokens::authenticate_agent_token_pg(&state.pool, token).await?;
     Ok((node, None, None))
 }

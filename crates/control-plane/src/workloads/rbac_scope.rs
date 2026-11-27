@@ -20,8 +20,6 @@ use crate::auth::{AuthUser, WorkspaceContext};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
-#[cfg(any(test, feature = "test-support"))]
-use crate::workloads::k8s::{K8sTestOverride, OptionalK8sOverride};
 
 /// Resolved per-member `allowed_namespaces` & `allowed_cluster_ids` constraints (`None` = unrestricted).
 #[derive(Debug, Clone, Default)]
@@ -72,10 +70,6 @@ pub async fn load_member_rbac_scope(
     if auth.is_superadmin {
         return Ok(MemberRbacScope::default());
     }
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(MemberRbacScope::default());
-    }
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let row = sqlx::query(
@@ -110,10 +104,6 @@ pub async fn check_k8s_cluster_scope(
     requested_cluster_id: Option<ClusterId>,
 ) -> Result<Option<ClusterId>, AppError> {
     scope.check_explicit_cluster(requested_cluster_id)?;
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(requested_cluster_id);
-    }
 
     let effective: Option<Uuid> = match requested_cluster_id {
         Some(cid) => {
@@ -152,18 +142,6 @@ pub async fn check_docker_node_scope(
     let Some(ref allowed) = scope.allowed_cluster_ids else {
         return Ok(());
     };
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(mem) = state.tunnel_hub.in_memory_store() {
-        let cid = mem.get(node_id).and_then(|n| n.cluster_id);
-        let ok = cid.is_some_and(|c| allowed.contains(&c.as_uuid()));
-        if !ok {
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "node is outside member allowed_cluster_ids scope",
-            ));
-        }
-        return Ok(());
-    }
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let node_cid: Option<Option<Uuid>> =
@@ -227,21 +205,6 @@ pub async fn load_allowed_node_ids(
     let Some(ref allowed) = scope.allowed_cluster_ids else {
         return Ok(None);
     };
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(mem) = state.tunnel_hub.in_memory_store() {
-        let allowed_nodes = state
-            .tunnel_hub
-            .connected_agents_for_workspace(workspace_id)
-            .into_iter()
-            .filter(|a| {
-                mem.get(a.node_id)
-                    .and_then(|n| n.cluster_id)
-                    .is_some_and(|cid| allowed.contains(&cid.as_uuid()))
-            })
-            .map(|a| a.node_id)
-            .collect();
-        return Ok(Some(allowed_nodes));
-    }
 
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let node_uuids: Vec<Uuid> =
@@ -319,10 +282,6 @@ pub async fn record_exec_ws_audit(
     state: &AppState,
     audit: ExecWsAudit<'_>,
 ) -> Result<(), AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(());
-    }
     let mut tx = begin_workspace_tx(&state.pool, audit.workspace_id).await?;
     record_audit_event(
         &mut tx,
@@ -344,15 +303,13 @@ pub async fn record_exec_ws_audit(
     Ok(())
 }
 
-/// Bundled request identity, workspace RBAC context, headers, request ID, IP, and test override.
+/// Bundled request identity, workspace RBAC context, headers, request ID, and IP.
 pub struct RequestAuditCtx {
     pub req_id: RequestId,
     pub ip_addr: Option<IpAddr>,
     pub auth: AuthUser,
     pub ws: WorkspaceContext,
     pub headers: HeaderMap,
-    #[cfg(any(test, feature = "test-support"))]
-    pub k8s_ov: Option<K8sTestOverride>,
 }
 
 impl FromRequestParts<AppState> for RequestAuditCtx {
@@ -366,17 +323,12 @@ impl FromRequestParts<AppState> for RequestAuditCtx {
         let ClientIp(ip_addr) = ClientIp::from_request_parts(parts, state).await?;
         let auth = AuthUser::from_request_parts(parts, state).await?;
         let ws = WorkspaceContext::from_request_parts(parts, state).await?;
-        #[cfg(any(test, feature = "test-support"))]
-        let Ok(OptionalK8sOverride(k8s_ov)) =
-            OptionalK8sOverride::from_request_parts(parts, state).await;
         Ok(Self {
             req_id,
             ip_addr,
             auth,
             ws,
             headers: parts.headers.clone(),
-            #[cfg(any(test, feature = "test-support"))]
-            k8s_ov,
         })
     }
 }

@@ -74,43 +74,6 @@ pub async fn update_host_shell_approval(
     )
     .await?;
 
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(mem) = state.tunnel_hub.in_memory_store() {
-        let rec = mem
-            .get(node_id)
-            .filter(|n| n.workspace_id == ws.workspace_id)
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "host not found in workspace"))?;
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &headers,
-            auth.user_id,
-            ws.workspace_id,
-            Some(("host.shell_approval", &node_target)),
-        )
-        .await?;
-        mem.set_host_shell_approved(node_id, payload.approved);
-        state
-            .tunnel_hub
-            .set_host_shell_approved(ws.workspace_id, node_id, payload.approved);
-        if !payload.approved {
-            state.active_ws.cancel_host_ptys(ws.workspace_id, node_id);
-            if let Err(err) = state.event_tx.send(crate::SystemEvent::HostShellRevoked {
-                workspace_id: ws.workspace_id,
-                node_id,
-            }) {
-                tracing::debug!(error = %err, "no local HostShellRevoked subscribers");
-            }
-        }
-        return Ok(ok_json(
-            &req_id,
-            HostShellApprovalResponse {
-                node_id,
-                host_shell_approved: payload.approved,
-                host_shell_enabled: rec.host_shell_enabled && payload.approved,
-            },
-        ));
-    }
-
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let existing = sqlx::query(
         "SELECT host_shell_enabled FROM nodes WHERE id = $1 AND workspace_id = $2 FOR UPDATE",

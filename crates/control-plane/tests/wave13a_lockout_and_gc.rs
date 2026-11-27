@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::sync::{Arc, atomic::AtomicBool};
@@ -14,14 +13,11 @@ use control_plane::auth::password::hash_password;
 use control_plane::aws::{AwsClientError, AwsCredentialProvider};
 use control_plane::config::aws::AwsEnvConfig;
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::{
-    build_pg_pool, ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits,
-    run_migrations,
-};
+use control_plane::db::{ensure_upcoming_partitions, prune_expired_ephemeral_and_rate_limits};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, build_router};
 use futures_util::future::join_all;
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -32,12 +28,7 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn pg16_concurrent_login_lockout_serializes_at_five_attempts_and_resets_after_expiry() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("burst-lock-{suffix}@example.test");
@@ -206,11 +197,7 @@ async fn pg16_concurrent_login_lockout_serializes_at_five_attempts_and_resets_af
 
 #[tokio::test]
 async fn pg16_prune_expired_ephemeral_and_rate_limits_removes_only_stale_rows() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let exp_tok_1 = Sha256::digest(format!("gc-exp-1-{suffix}").as_bytes()).to_vec();

@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::fs;
@@ -19,11 +18,13 @@ use control_plane::backups::scheduler::{claim_due_policies_for_workspace, prune_
 use control_plane::backups::verify::execute_verify_run;
 use control_plane::backups::{BackupRunStatus, BackupTriggerKind};
 use control_plane::config::AppConfig;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, EphemeralTokenPayload, build_router};
 use k8s_agent::backup::{BackupRequest, BackupRuntimeConfig, execute_run_backup};
-use pg_test_helpers::{live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo};
+use pg_test_helpers::{
+    live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
@@ -67,13 +68,8 @@ fn pg_app_config(db_url: &str) -> Arc<AppConfig> {
 
 #[tokio::test]
 async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-
-    run_migrations(&migrator_url).await.expect("migrate pg16");
-    let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
-    let app_pool = build_pg_pool(&app_url).await.expect("app pool");
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let ws = WorkspaceId::new_v4();
     let admin_id = UserId::new_v4();

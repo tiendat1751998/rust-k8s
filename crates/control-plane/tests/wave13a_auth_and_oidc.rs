@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::net::SocketAddr;
@@ -14,13 +13,11 @@ use common::{UserId, WorkspaceId};
 use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::password::{hash_password, validate_password_policy};
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::{
-    begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions, run_migrations,
-};
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, EphemeralTokenKind, EphemeralTokenPayload, build_router};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -84,12 +81,7 @@ async fn req_http(
 
 #[tokio::test]
 async fn pg16_ephemeral_tokens_sid_strictness_and_api_key_hardening() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws, admin_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let email = format!("ak-admin-{suffix}@example.test");
@@ -275,12 +267,7 @@ async fn pg16_ephemeral_tokens_sid_strictness_and_api_key_hardening() {
 
 #[tokio::test]
 async fn pg16_password_policy_lockout_failed_audits_and_require_mfa_enforcement() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     assert!(validate_password_policy("Short99!", Some("alice@ex.test")).is_err());
     assert!(validate_password_policy("Alice12345!!long", Some("alice@ex.test")).is_err());

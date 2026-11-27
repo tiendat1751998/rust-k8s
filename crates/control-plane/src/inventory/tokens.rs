@@ -23,8 +23,6 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::inventory::RuntimeKind;
-#[cfg(any(test, feature = "test-support"))]
-use crate::inventory::node_state::InMemoryNodeStore;
 
 const AGENT_TOKEN_PREFIX: &str = "k8sa_";
 const AGENT_TOKEN_SECRET_BYTES: usize = 32;
@@ -318,46 +316,6 @@ pub async fn issue_agent_token(
             },
         ),
     ))
-}
-
-/// Authenticates an edge agent bearer token under workspace RLS (with test-only `InMemoryNodeStore` hook).
-#[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(pool, in_memory, bearer_token))]
-pub async fn authenticate_agent_token(
-    pool: &PgPool,
-    in_memory: Option<&InMemoryNodeStore>,
-    bearer_token: &str,
-) -> Result<AuthenticatedNode, AppError> {
-    if let Some(store) = in_memory {
-        let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
-            let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "invalid agent authentication token",
-            ));
-        };
-        let digest_hex = hex::encode(expected_digest);
-        let Some(rec) = store.find_by_hash(workspace_id, &digest_hex) else {
-            let _dummy = expected_digest.ct_eq(&[0u8; 32]);
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "invalid agent authentication token",
-            ));
-        };
-        if !verify_token_digest_ct(&expected_digest, &rec.agent_token_hash) {
-            return Err(AppError::new(
-                ErrorCode::Unauthorized,
-                "invalid agent authentication token",
-            ));
-        }
-        return Ok(AuthenticatedNode {
-            node_id: rec.id,
-            workspace_id: rec.workspace_id,
-            hostname: rec.hostname,
-            runtime_kind: rec.runtime_kind,
-        });
-    }
-    authenticate_agent_token_pg(pool, bearer_token).await
 }
 
 /// Authenticates an edge agent bearer token under PostgreSQL workspace RLS using `subtle::ConstantTimeEq`.

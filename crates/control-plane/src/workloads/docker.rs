@@ -460,14 +460,6 @@ impl DockerWorkloadsAdapter {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     ) -> Result<String, AppError> {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(mem) = self.state.tunnel_hub.in_memory_store() {
-            let rec = mem
-                .get(node_id)
-                .filter(|n| n.workspace_id == workspace_id)
-                .ok_or_else(|| AppError::new(ErrorCode::NotFound, "host not found in workspace"))?;
-            return Ok(rec.hostname);
-        }
         let mut tx = begin_workspace_tx(&self.state.pool, workspace_id).await?;
         let hostname: Option<String> =
             sqlx::query_scalar("SELECT hostname FROM nodes WHERE id = $1 AND workspace_id = $2")

@@ -1,12 +1,5 @@
 //! Kubernetes `:6443` client resolution, workload listing/inspection, and Secret/env redaction.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::convert::Infallible;
-
-#[cfg(any(test, feature = "test-support"))]
-use axum::extract::FromRequestParts;
-#[cfg(any(test, feature = "test-support"))]
-use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use common::{ClusterId, ErrorCode, InStreamRedactor, NodeId, WorkspaceId};
 use http::Method;
@@ -31,26 +24,6 @@ pub use crate::workloads::k8s_ops::{
     restart_k8s_deployment, rollback_k8s_deployment, scale_k8s_deployment,
     validate_k8s_apply_manifest,
 };
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone)]
-pub enum K8sTestOverride {
-    Unconfigured,
-    Client(K8sClient),
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Default)]
-pub struct OptionalK8sOverride(pub Option<K8sTestOverride>);
-
-#[cfg(any(test, feature = "test-support"))]
-impl<S: Send + Sync> FromRequestParts<S> for OptionalK8sOverride {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(parts.extensions.get::<K8sTestOverride>().cloned()))
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,25 +159,6 @@ pub fn parse_k8s_target(
     })
 }
 
-/// Resolves workspace `Option<K8sClient>` with optional test override or PG-less early return.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn resolve_workspace_k8s_client(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    cluster_id: Option<ClusterId>,
-    test_override: Option<&K8sTestOverride>,
-) -> Result<Option<K8sClient>, AppError> {
-    match test_override {
-        Some(K8sTestOverride::Unconfigured) => return Ok(None),
-        Some(K8sTestOverride::Client(c)) => return Ok(Some(c.clone())),
-        None => {}
-    }
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(None);
-    }
-    resolve_workspace_k8s_client_pg(state, workspace_id, cluster_id).await
-}
-
 /// Resolves workspace `Option<K8sClient>` in a short RLS transaction (closes TX before network I/O).
 pub async fn resolve_workspace_k8s_client_pg(
     state: &AppState,
@@ -276,7 +230,20 @@ pub async fn resolve_workspace_k8s_client_pg(
             eks_assume_role_arn: eks_assume_role_arn.as_deref(),
             eks_external_id: eks_external_id.as_deref(),
             kubeconfig_bytes: decrypted.as_deref().map(Vec::as_slice),
-            policy: K8sEndpointPolicy::StrictProduction,
+            policy: {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    if state.config.allow_loopback_k8s_http_for_tests {
+                        K8sEndpointPolicy::TestAllowLoopbackHttp
+                    } else {
+                        K8sEndpointPolicy::StrictProduction
+                    }
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    K8sEndpointPolicy::StrictProduction
+                }
+            },
             aws_provider: &state.aws_provider,
         },
         &state.config.k8s,

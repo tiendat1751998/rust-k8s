@@ -5,31 +5,23 @@ pub mod mock_server;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use axum::{Extension, Router};
-use common::{NodeId, UserId, WorkspaceId};
+use common::{ClusterId, UserId, WorkspaceId};
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::config::AppConfig;
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::tokens::generate_agent_token;
-use control_plane::inventory::{
-    HeartbeatTiming, InMemoryNodeRecord, InMemoryNodeStore, NodeStatus, RuntimeKind,
-    rest_router as inventory_rest_router,
-};
-use control_plane::workloads::k8s::K8sTestOverride;
+use control_plane::inventory::clusters::encrypt_kubeconfig_with_cipher;
 use control_plane::workloads::k8s_client::K8sClient;
 use control_plane::workloads::rest_router as workloads_rest_router;
 use control_plane::workloads::stream_router as workloads_stream_router;
-use control_plane::{
-    AppState, EphemeralTokenStore, TelemetryIngestBuffer, TunnelHub, build_router_with,
-};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use tokio::sync::{broadcast, watch};
+use control_plane::{AppState, build_router_with, inventory::rest_router as inventory_rest_router};
+use serde_json::Value;
+use sqlx::PgPool;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -37,85 +29,71 @@ use uuid::Uuid;
 #[allow(unused_imports)]
 pub use mock_server::{MockK8sState, spawn_mock_k8s_server};
 
-pub fn test_config() -> Arc<AppConfig> {
-    Arc::new(
-        AppConfig::from_vars([
-            (
-                "DATABASE_URL",
-                "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-            ),
-            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
-            ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
-            (
-                "MASTER_ENCRYPTION_KEY",
-                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-            ),
-            ("APP_CORS_ORIGINS", "https://console.example.com"),
-        ])
-        .unwrap(),
-    )
-}
-
-pub fn make_in_memory_state(store: Arc<InMemoryNodeStore>) -> AppState {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
-    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
-    let (event_tx, _rx) = broadcast::channel(32);
-    let hub = Arc::new(TunnelHub::new_in_memory(store, HeartbeatTiming::default()));
-    let cfg = test_config();
-    AppState {
-        pool,
-        config: cfg.clone(),
-        crypto: Arc::new(control_plane::EnvelopeCipher::from_config(&cfg).unwrap()),
-        jwt_keys: Arc::new(control_plane::auth::JwtKeys::from_config(&cfg).unwrap()),
-        audit_chain_key: Arc::new(control_plane::db::AuditChainKey::derive_from_config(&cfg)),
-        readiness,
-        tunnel_liveness: Arc::new(AtomicBool::new(true)),
-        tunnel_hub: hub,
-        ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-        active_ws: Arc::new(control_plane::ws_registry::ActiveWsRegistry::new()),
-        event_tx,
-        telemetry_ingest: TelemetryIngestBuffer::new(),
-        shutdown: CancellationToken::new(),
-        replica_id: uuid::Uuid::new_v4(),
-        draining: Arc::new(AtomicBool::new(false)),
-        advisory_leader: control_plane::AdvisoryLeaderElection::single_node(),
-        aws_provider: Arc::new(
-            control_plane::aws::AwsCredentialProvider::new(cfg.aws.clone()).unwrap(),
+pub fn test_config_for_url(app_url: &str, allow_loopback_k8s_http: bool) -> Arc<AppConfig> {
+    let mut cfg = AppConfig::from_vars([
+        ("DATABASE_URL", app_url),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
         ),
-        k8s_pool: Arc::new(control_plane::K8sClientPool::new()),
-        http_metrics: Arc::new(control_plane::HttpMetrics::new()),
-        otlp_exporter: None,
-    }
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+    ])
+    .unwrap();
+    cfg.allow_loopback_k8s_http_for_tests = allow_loopback_k8s_http;
+    Arc::new(cfg)
 }
 
-pub fn seed_in_memory_node(
-    store: &InMemoryNodeStore,
+pub fn build_real_k8s_state(
+    app_pool: PgPool,
+    app_url: &str,
+    allow_loopback_k8s_http: bool,
+) -> AppState {
+    let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+    AppState::try_new(
+        app_pool,
+        test_config_for_url(app_url, allow_loopback_k8s_http),
+        readiness,
+        Arc::new(AtomicBool::new(true)),
+        CancellationToken::new(),
+    )
+    .unwrap()
+}
+
+pub async fn seed_mock_k8s_cluster(
+    app_pool: &PgPool,
+    state: &AppState,
     ws: WorkspaceId,
-    hostname: &str,
-    runtime_kind: RuntimeKind,
-) -> NodeId {
-    let node_id = NodeId::new_v4();
-    let token = generate_agent_token(ws);
-    store.insert(InMemoryNodeRecord {
-        id: node_id,
-        workspace_id: ws,
-        cluster_id: None,
-        hostname: hostname.to_owned(),
-        runtime_kind,
-        agent_token_hash: hex::encode(Sha256::digest(token.as_bytes())),
-        agent_version: None,
-        os_arch: None,
-        status: NodeStatus::Online,
-        host_shell_enabled: false,
-        host_shell_approved: false,
-        last_heartbeat_at: None,
-        checked_at: None,
-        metadata: json!({}),
-    });
-    node_id
+    cluster_id: ClusterId,
+    name: &str,
+    mock_addr: SocketAddr,
+    bearer_token: &str,
+) {
+    let endpoint = format!("http://{mock_addr}");
+    let kubeconfig_yaml = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: {endpoint}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\ncurrent-context: test\nusers:\n- name: test\n  user:\n    token: {bearer_token}\n"
+    );
+    let sealed =
+        encrypt_kubeconfig_with_cipher(&state.crypto, ws, cluster_id, kubeconfig_yaml.as_bytes())
+            .await
+            .unwrap();
+    let mut tx = begin_workspace_tx(app_pool, ws).await.unwrap();
+    sqlx::query(
+        "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, status) \
+         VALUES ($1, $2, $3, 'kubernetes', $4, $5, $6, 'healthy') \
+         ON CONFLICT (id) DO UPDATE SET api_endpoint = EXCLUDED.api_endpoint, kubeconfig_enc = EXCLUDED.kubeconfig_enc, kubeconfig_key_version = EXCLUDED.kubeconfig_key_version, status = 'healthy'",
+    )
+    .bind(cluster_id.as_uuid())
+    .bind(ws.as_uuid())
+    .bind(name)
+    .bind(&endpoint)
+    .bind(&sealed.ciphertext)
+    .bind(sealed.key_version)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 }
 
 pub fn layered_k8s_app(
@@ -123,7 +101,6 @@ pub fn layered_k8s_app(
     user_id: UserId,
     ws: WorkspaceId,
     role: WorkspaceRole,
-    k8s_override: Option<K8sTestOverride>,
     custom_streams: Option<Router<AppState>>,
 ) -> Router {
     let auth = AuthUser {
@@ -138,22 +115,21 @@ pub fn layered_k8s_app(
     };
     let auth_router = control_plane::auth::router_with_runtime(Arc::new(
         control_plane::auth::AuthRuntime::with_rate_limiter(
-            control_plane::auth::AuthRateLimiter::new(state.config.auth_rate_limit),
+            control_plane::auth::AuthRateLimiter::with_pool(
+                state.config.auth_rate_limit,
+                state.pool.clone(),
+            ),
         ),
     ));
-    let mut rest = inventory_rest_router()
+    let rest = inventory_rest_router()
         .merge(workloads_rest_router())
         .nest("/api/v1/auth", auth_router)
         .layer(Extension(wctx))
         .layer(Extension(auth.clone()));
-    let mut streams = custom_streams
+    let streams = custom_streams
         .unwrap_or_else(workloads_stream_router)
         .layer(Extension(wctx))
         .layer(Extension(auth));
-    if let Some(ov) = k8s_override {
-        rest = rest.layer(Extension(ov.clone()));
-        streams = streams.layer(Extension(ov));
-    }
     build_router_with(state, rest, streams)
 }
 

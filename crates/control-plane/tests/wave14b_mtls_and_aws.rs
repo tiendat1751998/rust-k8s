@@ -1,7 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod host_docker_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::net::SocketAddr;
@@ -20,14 +19,15 @@ use common::{TunnelFrame, TunnelHeartbeat, UserId, WorkspaceId};
 use control_plane::approvals::{ACTION_HOST_SHELL_APPROVAL, canonical_payload_sha256};
 use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::config::AppConfig;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::inventory::tokens::generate_agent_token;
 use control_plane::{AppState, EphemeralTokenPayload, build_router};
 use futures_util::SinkExt;
 use host_docker_helpers::wait_agent_online;
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -122,12 +122,8 @@ fn pct_encode_pem(pem: &str) -> String {
 
 #[tokio::test]
 async fn pg16_mtls_enroll_tunnel_renew_revoke_trusted_proxy_crl_and_shell_approval() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (migrator_url, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let ca = generate_ca_cert("wave14b-mtls-ca", 365).unwrap();
     let suffix = Uuid::new_v4();

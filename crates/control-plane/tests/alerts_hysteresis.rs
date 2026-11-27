@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod pg_test_helpers;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
@@ -21,19 +22,17 @@ use control_plane::config::AppConfig;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::telemetry::NodeWindowSample;
 use control_plane::{AppState, build_router_with};
+use pg_test_helpers::{live_db_urls, live_pg_pools};
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn test_config() -> Arc<AppConfig> {
+fn test_config(app_url: &str) -> Arc<AppConfig> {
     Arc::new(
         AppConfig::from_vars([
-            (
-                "DATABASE_URL",
-                "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-            ),
+            ("DATABASE_URL", app_url),
             ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
             ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
             (
@@ -46,15 +45,11 @@ fn test_config() -> Arc<AppConfig> {
     )
 }
 
-fn lazy_authed_alerts_router(role: WorkspaceRole) -> Router {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
+fn real_authed_alerts_router(app_pool: PgPool, app_url: &str, role: WorkspaceRole) -> Router {
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let state = AppState::try_new(
-        pool,
-        test_config(),
+        app_pool,
+        test_config(app_url),
         readiness,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),
@@ -183,7 +178,9 @@ fn continuous_hysteresis_rejects_dip_single_spike_and_short_span() {
 
 #[tokio::test]
 async fn alert_rule_boundary_validation_rejects_invalid_inputs_and_viewer_mutations() {
-    let viewer_app = lazy_authed_alerts_router(WorkspaceRole::Viewer);
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let viewer_app = real_authed_alerts_router(app_pool.clone(), &app_url, WorkspaceRole::Viewer);
     let (st_rbac, body_rbac) = send_json(
         &viewer_app,
         Method::POST,
@@ -203,7 +200,7 @@ async fn alert_rule_boundary_validation_rejects_invalid_inputs_and_viewer_mutati
         (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
     );
 
-    let op_app = lazy_authed_alerts_router(WorkspaceRole::Operator);
+    let op_app = real_authed_alerts_router(app_pool, &app_url, WorkspaceRole::Operator);
     let invalid_cases = [
         json!({ "name": "short", "metric_name": "cpu_pct", "operator": "gt", "threshold": 90.0, "window_secs": 14, "severity": "warning" }),
         json!({ "name": "long", "metric_name": "cpu_pct", "operator": "gt", "threshold": 90.0, "window_secs": 86401, "severity": "warning" }),
@@ -287,7 +284,9 @@ async fn inline_channel_secrets_mask_preserve_on_update_and_validate_telegram_fi
     );
 
     // Create must reject masked placeholders and invalid telegram/webhook fields
-    let op_app = lazy_authed_alerts_router(WorkspaceRole::Operator);
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let op_app = real_authed_alerts_router(app_pool, &app_url, WorkspaceRole::Operator);
     let reject_cases = [
         json!({
             "name": "masked-wh-create",
@@ -411,14 +410,12 @@ fn empty_slo_returns_null_actual_and_merges_overlapping_critical_incidents() {
 
 #[tokio::test]
 async fn tenant_endpoints_reject_missing_and_blank_workspace_header_with_400() {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")
-        .unwrap();
+    let (_, app_url) = live_db_urls();
+    let (_, pool) = live_pg_pools().await;
     let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
     let state = AppState::try_new(
         pool,
-        test_config(),
+        test_config(&app_url),
         readiness,
         Arc::new(AtomicBool::new(true)),
         CancellationToken::new(),

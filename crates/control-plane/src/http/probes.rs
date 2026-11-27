@@ -133,13 +133,16 @@ pub async fn healthz() -> impl IntoResponse {
     )
 }
 
-/// Lock-free readiness check reading the `10s` background snapshot over `watch::Receiver`.
-pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    let mut snapshot = state.readiness.borrow().clone();
-    let age = Utc::now() - snapshot.checked_at;
-    let stale = age > readiness_stale_threshold(state.config.timings.readiness_probe_interval);
-    let draining = state.draining.load(Ordering::Acquire);
-    let tunnel_ok = state.tunnel_liveness.load(Ordering::Acquire);
+/// Evaluates a readiness snapshot against probe interval staleness, draining, and tunnel state.
+pub fn evaluate_readyz_snapshot(
+    mut snapshot: ReadinessSnapshot,
+    probe_interval: Duration,
+    draining: bool,
+    tunnel_ok: bool,
+    now: DateTime<Utc>,
+) -> (StatusCode, ReadinessSnapshot) {
+    let age = now - snapshot.checked_at;
+    let stale = age > readiness_stale_threshold(probe_interval);
     let ready = !draining && tunnel_ok && snapshot.checks.postgres == "ok" && !stale;
 
     snapshot.stale = stale;
@@ -153,6 +156,21 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    (status_code, snapshot)
+}
+
+/// Lock-free readiness check reading the `10s` background snapshot over `watch::Receiver`.
+pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let snapshot = state.readiness.borrow().clone();
+    let draining = state.draining.load(Ordering::Acquire);
+    let tunnel_ok = state.tunnel_liveness.load(Ordering::Acquire);
+    let (status_code, snapshot) = evaluate_readyz_snapshot(
+        snapshot,
+        state.config.timings.readiness_probe_interval,
+        draining,
+        tunnel_ok,
+        Utc::now(),
+    );
     (status_code, Json(snapshot))
 }
 
@@ -351,26 +369,14 @@ pub fn spawn_readiness_probe_with_interval(
 
 #[cfg(test)]
 mod readiness_threshold_tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-
-    use axum::extract::State;
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse;
     use chrono::Utc;
-    use sqlx::postgres::PgPoolOptions;
-    use tokio::sync::{broadcast, watch};
-    use tokio_util::sync::CancellationToken;
+    use http::StatusCode;
 
-    use super::{ReadinessSnapshot, readiness_stale_threshold, readyz};
+    use super::{ReadinessSnapshot, evaluate_readyz_snapshot, readiness_stale_threshold};
     use crate::config::AppConfig;
-    use crate::telemetry::TelemetryIngestBuffer;
-    use crate::workloads::k8s_pool::K8sClientPool;
-    use crate::{AppState, EphemeralTokenStore, HttpMetrics, TunnelHub};
 
-    #[tokio::test]
-    async fn readyz_uses_dynamic_interval_threshold_when_interval_is_60s() -> anyhow::Result<()> {
+    #[test]
+    fn readyz_uses_dynamic_interval_threshold_when_interval_is_60s() -> anyhow::Result<()> {
         let cfg = AppConfig::from_vars([
             (
                 "DATABASE_URL",
@@ -388,39 +394,31 @@ mod readiness_threshold_tests {
             readiness_stale_threshold(cfg.timings.readiness_probe_interval),
             chrono::Duration::seconds(180)
         );
+        let now = Utc::now();
         let mut snapshot = ReadinessSnapshot::initial();
         snapshot.checks.postgres = "ok";
-        snapshot.checked_at = Utc::now() - chrono::Duration::seconds(45);
-        let (_tx, rx) = watch::channel(snapshot);
-        let (event_tx, _) = broadcast::channel(8);
-        let pool = PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(200))
-            .connect_lazy("postgres://app_user:secret@127.0.0.1:1/k8sagents")?;
-        let cfg = Arc::new(cfg);
-        let state = AppState {
-            pool,
-            crypto: Arc::new(crate::EnvelopeCipher::from_config(&cfg)?),
-            aws_provider: Arc::new(crate::aws::AwsCredentialProvider::new(cfg.aws.clone())?),
-            jwt_keys: Arc::new(crate::JwtKeys::from_config(&cfg)?),
-            audit_chain_key: Arc::new(crate::db::AuditChainKey::derive_from_config(&cfg)),
-            config: cfg,
-            readiness: rx,
-            tunnel_liveness: Arc::new(AtomicBool::new(true)),
-            tunnel_hub: Arc::new(TunnelHub::new()),
-            ephemeral_tokens: Arc::new(EphemeralTokenStore::new()),
-            active_ws: Arc::new(crate::ws_registry::ActiveWsRegistry::new()),
-            event_tx,
-            telemetry_ingest: TelemetryIngestBuffer::new(),
-            shutdown: CancellationToken::new(),
-            replica_id: uuid::Uuid::new_v4(),
-            draining: Arc::new(AtomicBool::new(false)),
-            advisory_leader: crate::AdvisoryLeaderElection::single_node(),
-            k8s_pool: Arc::new(K8sClientPool::new()),
-            http_metrics: Arc::new(HttpMetrics::new()),
-            otlp_exporter: None,
-        };
-        let resp = readyz(State(state)).await.into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
+        snapshot.checked_at = now - chrono::Duration::seconds(45);
+        let (st_fresh, evaluated) = evaluate_readyz_snapshot(
+            snapshot.clone(),
+            cfg.timings.readiness_probe_interval,
+            false,
+            true,
+            now,
+        );
+        assert_eq!(st_fresh, StatusCode::OK);
+        assert_eq!(evaluated.status, "ready");
+        assert!(!evaluated.stale);
+
+        snapshot.checked_at = now - chrono::Duration::seconds(181);
+        let (st_stale, eval_stale) = evaluate_readyz_snapshot(
+            snapshot,
+            cfg.timings.readiness_probe_interval,
+            false,
+            true,
+            now,
+        );
+        assert_eq!(st_stale, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(eval_stale.stale);
         Ok(())
     }
 }

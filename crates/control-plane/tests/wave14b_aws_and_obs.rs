@@ -1,7 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod k8s_test_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,27 +8,28 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{Extension, State as AxumState};
 use axum::http::{HeaderMap, Method, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use common::{ClusterId, UserId, WorkspaceId};
+use common::{ClusterId, ErrorCode, UserId, WorkspaceId};
 use control_plane::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use control_plane::aws::AwsCredentialProvider;
 use control_plane::backups::verify::{S3AuditorClient, verify_s3_artifact_with_client};
-use control_plane::config::AppConfig;
-use control_plane::db::{build_pg_pool, run_migrations};
+use control_plane::config::{AppConfig, LogFormat};
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::inventory::InMemoryNodeStore;
+use control_plane::inventory::tokens::derive_tunnel_url_checked;
 use control_plane::workloads::k8s_client::{K8sClient, K8sEndpointPolicy, validate_api_endpoint};
 use control_plane::workloads::k8s_pool::{EksStsAuth, EksStsAuthConfig, K8sClientPool};
-use control_plane::{AppState, build_router, build_router_with};
-use k8s_test_helpers::{layered_k8s_app, make_in_memory_state, req_json, test_config};
+use control_plane::{AppState, OtlpExporter, build_router, build_router_with};
+use k8s_test_helpers::{build_real_k8s_state, layered_k8s_app, req_json, test_config_for_url};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_session_jwt, live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user,
+    teardown_lifo,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -69,11 +69,11 @@ async fn backups_sts_security_token_presign_3600_and_system_path_denylist() {
             .await;
     });
 
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+
     let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:1/k8sagents",
-        ),
+        ("DATABASE_URL", app_url.as_str()),
         ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
         ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
         (
@@ -122,56 +122,73 @@ async fn backups_sts_security_token_presign_3600_and_system_path_denylist() {
     stop.cancel();
 
     // System path denylist in /api/v1/backups/policies
-    let state = make_in_memory_state(Arc::new(InMemoryNodeStore::new()));
+    let state = build_real_k8s_state(app_pool.clone(), &app_url, false);
     let uid = UserId::new_v4();
     let ws = WorkspaceId::new_v4();
-    let bkp_app = Router::new()
-        .merge(control_plane::backups::router())
-        .layer(Extension(WorkspaceContext {
-            workspace_id: ws,
-            role: WorkspaceRole::Admin,
-        }))
-        .layer(Extension(AuthUser {
-            user_id: uid,
-            is_superadmin: false,
-            session_id: None,
-            token_session_id: None,
-        }));
-    let router = build_router_with(state.clone(), bkp_app, Router::new());
-    for forbidden_path in ["/etc/cron.d", "\\etc\\k8s-agent", "/usr/bin"] {
-        let (st, body) = req_json(
-            router.clone(),
-            Method::POST,
-            "/api/v1/backups/policies",
-            Some(json!({
-                "node_id": Uuid::new_v4(),
-                "name": "bad-sys",
-                "driver": "volume_dir",
-                "target_path_or_db": forbidden_path,
-                "secret_ref": "env:V",
-                "x25519_public_key": "1111111111111111111111111111111111111111111111111111111111111111",
-                "dest_kind": "local_nfs",
-                "dest_uri": "/var/backups",
-                "cron_expr": "0 * * * *",
-                "retention_count": 3
-            })),
-            None,
-        )
-        .await;
-        assert_eq!(
-            (st, body["error"]["code"].as_str()),
-            (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
-        );
-    }
-    state.shutdown.cancel();
+    let cleanup_pool = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("w14b-bkp-{ws}"),
+                Some((uid, &format!("w14b-bkp-{ws}@example.test"))),
+            )
+            .await?;
+            let bkp_app = Router::new()
+                .merge(control_plane::backups::router())
+                .layer(Extension(WorkspaceContext {
+                    workspace_id: ws,
+                    role: WorkspaceRole::Admin,
+                }))
+                .layer(Extension(AuthUser {
+                    user_id: uid,
+                    is_superadmin: false,
+                    session_id: None,
+                    token_session_id: None,
+                }));
+            let router = build_router_with(state.clone(), bkp_app, Router::new());
+            for forbidden_path in ["/etc/cron.d", "\\etc\\k8s-agent", "/usr/bin"] {
+                let (st, body) = req_json(
+                    router.clone(),
+                    Method::POST,
+                    "/api/v1/backups/policies",
+                    Some(json!({
+                        "node_id": Uuid::new_v4(),
+                        "name": "bad-sys",
+                        "driver": "volume_dir",
+                        "target_path_or_db": forbidden_path,
+                        "secret_ref": "env:V",
+                        "x25519_public_key": "1111111111111111111111111111111111111111111111111111111111111111",
+                        "dest_kind": "local_nfs",
+                        "dest_uri": "/var/backups",
+                        "cron_expr": "0 * * * *",
+                        "retention_count": 3
+                    })),
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    (st, body["error"]["code"].as_str()),
+                    (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+                );
+            }
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![uid]),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn k8s_imds_v6_insecure_kubeconfig_pss_restricted_eks_sts_and_pool_reuse() {
-    let state = make_in_memory_state(Arc::new(InMemoryNodeStore::new()));
+    let (_, app_url) = live_db_urls();
+    let (_, app_pool) = live_pg_pools().await;
+    let state = build_real_k8s_state(app_pool, &app_url, false);
     let uid = UserId::new_v4();
     let ws = WorkspaceId::new_v4();
-    let admin_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Admin, None, None);
+    let admin_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Admin, None);
 
     // 1) IPv6 AWS IMDS fd00:ec2::254 rejected
     assert!(
@@ -207,7 +224,7 @@ async fn k8s_imds_v6_insecure_kubeconfig_pss_restricted_eks_sts_and_pool_reuse()
     );
 
     // 3) K8s PSS Restricted enforcement on POST /api/v1/workloads/k8s/apply
-    let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None, None);
+    let op_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None);
     let non_pss_deploy = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: lax\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        image: alpine\n";
     let (st_lax, _) = req_json(
         op_app,
@@ -283,11 +300,11 @@ async fn k8s_imds_v6_insecure_kubeconfig_pss_restricted_eks_sts_and_pool_reuse()
         }
     });
 
+    let (_, app_url) = live_db_urls();
+    let (_migrator_pool, _app_pool) = live_pg_pools().await;
+
     let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:1/k8sagents",
-        ),
+        ("DATABASE_URL", app_url.as_str()),
         ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
         ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
         (
@@ -345,12 +362,8 @@ async fn k8s_imds_v6_insecure_kubeconfig_pss_restricted_eks_sts_and_pool_reuse()
 
 #[tokio::test]
 async fn pg16_create_eks_sts_cluster_persists_and_masks_credentials() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -369,7 +382,7 @@ async fn pg16_create_eks_sts_cluster_persists_and_masks_credentials() {
             let (_tx, rx) = watch::channel(ReadinessSnapshot::initial());
             let state = AppState::try_new(
                 app_pool.clone(),
-                test_config(),
+                test_config_for_url(&app_url, false),
                 rx,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 CancellationToken::new(),
@@ -436,4 +449,148 @@ async fn pg16_create_eks_sts_cluster_persists_and_masks_credentials() {
         || teardown_lifo(migrator_pool.clone(), vec![ws], vec![uid]),
     )
     .await;
+}
+
+#[tokio::test]
+async fn otlp_batch_flush_json_log_enriched_metrics_and_strict_tunnel_url() {
+    #[derive(Clone, Default)]
+    struct OtlpSink(Arc<Mutex<Vec<Value>>>);
+    async fn recv_traces(AxumState(sink): AxumState<OtlpSink>, Json(v): Json<Value>) -> StatusCode {
+        sink.0.lock().unwrap().push(v);
+        StatusCode::OK
+    }
+
+    let sink = OtlpSink::default();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let otlp_addr = l.local_addr().unwrap();
+    let otlp_stop = CancellationToken::new();
+    let otlp_tok = otlp_stop.child_token();
+    let otlp_app = Router::new()
+        .route("/v1/traces", post(recv_traces))
+        .with_state(sink.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, otlp_app)
+            .with_graceful_shutdown(otlp_tok.cancelled_owned())
+            .await;
+    });
+
+    let (_, app_url) = live_db_urls();
+    let (_, pool) = live_pg_pools().await;
+    let cfg = Arc::new(
+        AppConfig::from_vars([
+            ("DATABASE_URL", app_url.as_str()),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+            ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+            (
+                "MASTER_ENCRYPTION_KEY",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+            ("APP_CORS_ORIGINS", "https://console.example.com"),
+            ("METRICS_PUBLIC_ALLOW", "true"),
+            ("LOG_FORMAT", "json"),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                &format!("http://{otlp_addr}"),
+            ),
+        ])
+        .unwrap(),
+    );
+    assert_eq!(cfg.observability.log_format, LogFormat::Json);
+
+    let exporter = Arc::new(OtlpExporter::new(format!("http://{otlp_addr}")));
+    let worker_stop = CancellationToken::new();
+    let worker_h = exporter.spawn_worker(worker_stop.child_token()).unwrap();
+    let sub = tracing_subscriber::registry().with(exporter.layer());
+    tracing::subscriber::with_default(sub, || {
+        let s = tracing::info_span!(
+            "wave14b_otlp_test_span",
+            api_token = "secret123",
+            target = "node-1"
+        );
+        let _g = s.enter();
+        tracing::info!("span active");
+    });
+    exporter.flush().await;
+    assert_eq!(exporter.exported_batches_total(), 1);
+    {
+        let captured = sink.0.lock().unwrap();
+        let span_json = &captured[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span_json["name"], "wave14b_otlp_test_span");
+        let attrs_str = span_json["attributes"].to_string();
+        assert!(
+            !attrs_str.contains("secret123"),
+            "sensitive attr must be redacted"
+        );
+    }
+    worker_stop.cancel();
+    let _ = worker_h.await;
+    otlp_stop.cancel();
+
+    // Enriched /metrics endpoint (pool_size, pool_idle, telemetry_ingest_dropped_total, latency histograms)
+    let (_tx, rx) = watch::channel(ReadinessSnapshot::initial());
+    let state = AppState::try_new_with_otlp(
+        pool,
+        cfg,
+        rx,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let srv_stop = state.shutdown.child_token();
+    let app = build_router(state.clone());
+    let l_m = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_m = l_m.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_m, app)
+            .with_graceful_shutdown(srv_stop.cancelled_owned())
+            .await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let _ = http
+        .get(format!("http://{addr_m}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    let metrics_text = http
+        .get(format!("http://{addr_m}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for expected in [
+        "control_plane_db_pool_size",
+        "control_plane_db_pool_idle",
+        "control_plane_telemetry_ingest_dropped_total",
+        "control_plane_http_request_duration_seconds_bucket{le=\"0.005\"}",
+        "control_plane_tunnel_rpc_duration_seconds_bucket{le=\"+Inf\"}",
+    ] {
+        assert!(
+            metrics_text.contains(expected),
+            "missing metric '{expected}' in:\n{metrics_text}"
+        );
+    }
+    state.shutdown.cancel();
+
+    // Strict derive_tunnel_url_checked refuses unset URL and insecure http:// outside test-support
+    let hdrs = HeaderMap::new();
+    assert_eq!(
+        derive_tunnel_url_checked(None, &hdrs, false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        derive_tunnel_url_checked(Some("http://cp.example.com"), &hdrs, false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        derive_tunnel_url_checked(Some("https://cp.example.com:8443"), &hdrs, false).unwrap(),
+        "wss://cp.example.com:8443/api/v1/agents/tunnel"
+    );
 }

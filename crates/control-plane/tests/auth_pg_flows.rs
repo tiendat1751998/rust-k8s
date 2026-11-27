@@ -1,36 +1,39 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod pg_test_helpers;
+
+use std::io;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::{UserId, WorkspaceId};
+use control_plane::auth::bootstrap_first_admin_with;
 use control_plane::auth::jwt::{sign_access_token, verify_access_token};
 use control_plane::auth::password::hash_password;
 use control_plane::auth::{WsScope, consume_ws_ticket, revoke_workspace_user_sessions};
-use control_plane::config::AppConfig;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::config::{AppConfig, BootstrapConfig};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, SystemEvent, build_router};
 use futures_util::FutureExt;
+use pg_test_helpers::{live_db_urls, live_pg_pools};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use totp_rs::{Algorithm, Secret, TOTP};
 use tower::ServiceExt;
+use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 
-fn test_config() -> Arc<AppConfig> {
+fn test_config(app_url: &str) -> Arc<AppConfig> {
     let cfg = AppConfig::from_vars([
-        (
-            "DATABASE_URL",
-            "postgres://app_user:secret@127.0.0.1:5432/k8sagents",
-        ),
+        ("DATABASE_URL", app_url),
         ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
         ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
         (
@@ -41,25 +44,6 @@ fn test_config() -> Arc<AppConfig> {
     ])
     .unwrap();
     Arc::new(cfg)
-}
-
-fn live_db_urls() -> Option<(String, String)> {
-    let m = std::env::var("MIGRATOR_DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let a = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (m, a) {
-        (Some(migrator), Some(app)) => Some((migrator, app)),
-        (None, None) => {
-            eprintln!(
-                "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
-            );
-            None
-        }
-        _ => panic!("both MIGRATOR_DATABASE_URL and DATABASE_URL must be set together"),
-    }
 }
 
 async fn req_json(
@@ -160,12 +144,8 @@ async fn cleanup_auth_pg(pool: &PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec<
 
 #[tokio::test]
 async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws_a, ws_b) = (Uuid::new_v4(), WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let (user_a, user_op, user_orphan) = (UserId::new_v4(), UserId::new_v4(), UserId::new_v4());
@@ -210,7 +190,7 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
         let state = AppState::try_new(
             app_pool.clone(),
-            test_config(),
+            test_config(&app_url),
             readiness,
             Arc::new(AtomicBool::new(true)),
             CancellationToken::new(),
@@ -496,4 +476,63 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         Ok(Err(err)) => panic!("{err}"),
         Err(payload) => resume_unwind(payload),
     }
+}
+
+struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for SharedBufWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pg16_bootstrap_first_admin_with_does_not_log_audit_chain_key() {
+    let (_, app_pool) = live_pg_pools().await;
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = Mutex::new(SharedBufWriter(Arc::clone(&captured)));
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_span_events(FmtSpan::NEW)
+        .with_writer(writer)
+        .finish();
+
+    let bootstrap = BootstrapConfig {
+        admin_email: None,
+        admin_password: None,
+        admin_name: "Platform Administrator".to_owned(),
+        workspace_slug: "default".to_owned(),
+        workspace_name: "Default Workspace".to_owned(),
+    };
+    let key = [0xA5_u8; 32];
+
+    let fut = async { bootstrap_first_admin_with(&app_pool, &bootstrap, &key).await };
+    let _guard = tracing::subscriber::set_default(subscriber);
+    fut.await.unwrap();
+
+    let guard = captured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let logged = String::from_utf8(guard.clone()).unwrap();
+    assert!(
+        logged.contains("bootstrap_first_admin_with"),
+        "expected JSON span event for bootstrap_first_admin_with, got: {logged}"
+    );
+    assert!(
+        !logged.contains("audit_chain_key"),
+        "audit_chain_key field must not appear in tracing JSON logs: {logged}"
+    );
+    assert!(
+        !logged.contains("165,165,165") && !logged.contains("165, 165, 165"),
+        "audit_chain_key bytes must not appear in tracing JSON logs: {logged}"
+    );
 }

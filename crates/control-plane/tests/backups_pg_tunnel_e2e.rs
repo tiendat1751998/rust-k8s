@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod backups_e2e_support;
+mod pg_test_helpers;
 
 use std::fs;
 use std::future::Future;
@@ -17,7 +18,7 @@ use backups_e2e_support::{
 };
 use common::{NodeId, UserId, WorkspaceId};
 use control_plane::config::AppConfig;
-use control_plane::db::{begin_workspace_tx, build_pg_pool, run_migrations};
+use control_plane::db::begin_workspace_tx;
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, EphemeralTokenPayload, build_router};
 use futures_util::FutureExt;
@@ -36,22 +37,8 @@ use zeroize::Zeroizing;
 
 #[tokio::test]
 async fn pg16_live_http_trigger_verify_and_presigned_restore_over_tunnel() {
-    let m = std::env::var("MIGRATOR_DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let a = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let (Some(migrator_url), Some(app_url)) = (m, a) else {
-        eprintln!(
-            "[SKIPPED: live PostgreSQL 16 env vars MIGRATOR_DATABASE_URL / DATABASE_URL not set]"
-        );
-        return;
-    };
-
-    run_migrations(&migrator_url).await.unwrap();
-    let mig_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = pg_test_helpers::live_db_urls();
+    let (mig_pool, app_pool) = pg_test_helpers::live_pg_pools().await;
     let (s3_addr, s3_store, s3_cancel) = spawn_split_s3_mock().await;
     let s3_ep = format!("http://{s3_addr}");
 

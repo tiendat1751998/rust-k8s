@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod host_docker_helpers;
 mod k8s_test_helpers;
-#[allow(dead_code)]
 mod pg_test_helpers;
 mod wave13b_helpers;
 
@@ -9,32 +9,40 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, Path as AxumPath, State as AxumState};
-use axum::http::{Method, StatusCode};
+use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::routing::put;
 use chrono::Utc;
-use common::{BackupRunId, ClusterId, NodeId, PolicyId, UserId, WorkspaceId};
+use common::{BackupRunId, ClusterId, ErrorCode, NodeId, PolicyId, UserId, WorkspaceId};
 use control_plane::approvals::{
-    ACTION_BACKUP_POLICY_DELETE, ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE,
-    ACTION_MEMBER_INVITE_ADMIN, ACTION_SETTINGS_SECURITY_DOWNGRADE,
+    ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_INVITE_ADMIN, ACTION_SETTINGS_SECURITY_DOWNGRADE,
 };
-use control_plane::auth::WsScope;
 use control_plane::auth::jwt::issue_ws_ticket;
+use control_plane::auth::step_up_handlers::step_up_binding_sha256;
+use control_plane::auth::{StepUpVerified, WorkspaceRole, WsScope};
 use control_plane::automation::AuditSiemExporter;
 use control_plane::config::{AppConfig, RetentionConfig};
 use control_plane::db::{
-    AuditEventInsert, AuditHashFields, begin_workspace_tx, build_pg_pool, compute_audit_entry_hash,
-    ensure_upcoming_partitions, record_audit_event, run_migrations, verify_workspace_audit_chain,
+    AuditEventInsert, AuditHashFields, begin_workspace_tx, compute_audit_entry_hash,
+    ensure_upcoming_partitions, record_audit_event, verify_workspace_audit_chain,
 };
 use control_plane::http::probes::ReadinessSnapshot;
-use control_plane::workloads::k8s::K8sTestOverride;
-use control_plane::{AppState, build_router};
-use k8s_test_helpers::{MockK8sState, spawn_mock_k8s_server, test_k8s_client};
+use control_plane::inventory::RuntimeKind;
+use control_plane::workloads::docker::exec_stream_router_with_timeout;
+use control_plane::{AppState, EphemeralTokenPayload, build_router};
+use host_docker_helpers::{get_json_with_ticket, layered_app, mk_ticket, post_json};
+use k8s_test_helpers::{
+    MockK8sState, build_real_k8s_state, layered_k8s_app, seed_mock_k8s_cluster,
+    spawn_mock_k8s_server, test_config_for_url,
+};
 use pg_test_helpers::{
-    create_test_session_jwt, live_db_urls, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
+    create_test_node, create_test_session_jwt, live_db_urls, live_pg_pools,
+    live_pg_pools_with_partitions, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -47,7 +55,7 @@ use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 use wave13b_helpers::{
     add_ws_member, api_json, create_and_approve, insert_user_with_totp, issue_step_up_http,
-    spawn_router_server, test_config,
+    spawn_router_server,
 };
 
 #[derive(Clone, Default)]
@@ -84,12 +92,8 @@ async fn spawn_mock_s3(shutdown: CancellationToken) -> (SocketAddr, MockSiemS3) 
 
 #[tokio::test]
 async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_preservation() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let ws = WorkspaceId::new_v4();
@@ -113,7 +117,7 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
                 .map_err(|e| format!("partitions: {e}"))?;
             let state = AppState::try_new(
                 app_pool.clone(),
-                test_config(),
+                test_config_for_url(&app_url, true),
                 watch::channel(ReadinessSnapshot::initial()).1,
                 Arc::new(AtomicBool::new(true)),
                 CancellationToken::new(),
@@ -140,11 +144,11 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
             add_ws_member(&migrator_pool, ws, op_scoped, "operator", Some(&["app-ns"]), Some(&[cid_a.into()])).await?;
             add_ws_member(&migrator_pool, ws, inactive_uid, "viewer", None, None).await?;
 
+            let k8s_addr = spawn_mock_k8s_server(MockK8sState::new(Some("tok")), state.shutdown.child_token()).await;
+            seed_mock_k8s_cluster(&app_pool, &state, ws, cid_a, "c-a", k8s_addr, "tok").await;
+            seed_mock_k8s_cluster(&app_pool, &state, ws, cid_b, "c-b", k8s_addr, "tok").await;
+
             let mut tx_seed = begin_workspace_tx(&app_pool, ws).await.unwrap();
-            for (cid, name, url) in [(cid_a, "c-a", "https://10.10.0.10:6443"), (cid_b, "c-b", "https://10.10.0.11:6443")] {
-                sqlx::query("INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, status) VALUES ($1, $2, $3, 'kubernetes', $4, 'healthy')")
-                    .bind(cid.as_uuid()).bind(ws.as_uuid()).bind(name).bind(url).execute(&mut *tx_seed).await.unwrap();
-            }
             for (nid, cid, hn) in [(node_a, cid_a, "n-a"), (node_b, cid_b, "n-b")] {
                 sqlx::query("INSERT INTO nodes (id, workspace_id, cluster_id, hostname, agent_token_hash, runtime_kind, status, host_shell_enabled) VALUES ($1, $2, $3, $4, $5, 'kubernetes', 'online', true)")
                     .bind(nid.as_uuid()).bind(ws.as_uuid()).bind(cid.as_uuid()).bind(hn).bind(format!("th-{hn}-{suffix}")).execute(&mut *tx_seed).await.unwrap();
@@ -155,8 +159,7 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
                 .bind(run_id.as_uuid()).bind(ws.as_uuid()).bind(policy_id.as_uuid()).bind(node_a.as_uuid()).execute(&mut *tx_seed).await.unwrap();
             tx_seed.commit().await.unwrap();
 
-            let k8s_addr = spawn_mock_k8s_server(MockK8sState::new(Some("tok")), state.shutdown.child_token()).await;
-            let app = build_router(state.clone()).layer(Extension(K8sTestOverride::Client(test_k8s_client(k8s_addr, "tok"))));
+            let app = build_router(state.clone());
             let ws_s = ws.to_string();
             let jwt1 = create_test_session_jwt(&migrator_pool, &state, admin1, ws, false).await?;
             let jwt2 = create_test_session_jwt(&migrator_pool, &state, admin2, ws, false).await?;
@@ -248,12 +251,8 @@ async fn pg16_scoped_reads_drain_logs_kubesystem_settings_and_policy_stepup_pres
 
 #[tokio::test]
 async fn pg16_invitations_anti_oracle_siem_watermark_redaction_and_pruned_chain() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-    run_migrations(&migrator_url).await.unwrap();
-    let migrator_pool = build_pg_pool(&migrator_url).await.unwrap();
-    let app_pool = build_pg_pool(&app_url).await.unwrap();
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let suffix = Uuid::new_v4();
     let (ws, ws_pruned) = (WorkspaceId::new_v4(), WorkspaceId::new_v4());
@@ -274,7 +273,7 @@ async fn pg16_invitations_anti_oracle_siem_watermark_redaction_and_pruned_chain(
                 .map_err(|e| format!("partitions: {e}"))?;
             let (s3_addr, s3_store) = spawn_mock_s3(cancel.child_token()).await;
             let mut cfg_vars = vec![
-                ("DATABASE_URL", "postgres://app_user:secret@127.0.0.1:5432/k8sagents"),
+                ("DATABASE_URL", app_url.as_str()),
                 ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
                 ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
                 ("MASTER_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
@@ -392,6 +391,219 @@ async fn pg16_invitations_anti_oracle_siem_watermark_redaction_and_pruned_chain(
             Ok(())
         },
         || teardown_lifo(migrator_pool.clone(), vec![ws, ws_pruned], vec![admin1, admin2, uninvited_uid, inactive_uid]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn step_up_fail_closed_binding_peek_and_ws_ticket_target_enforcement() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let ws = WorkspaceId::new_v4();
+    let uid = UserId::new_v4();
+    let sid = Uuid::new_v4();
+    let cleanup_pool = migrator_pool.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("w13b-su-{ws}"),
+                Some((uid, &format!("w13b-su-{ws}@example.test"))),
+            )
+            .await?;
+            let (node_a, _) =
+                create_test_node(&app_pool, ws, "pty-node-a", RuntimeKind::BareMetal, true).await?;
+            let (node_b, _) =
+                create_test_node(&app_pool, ws, "pty-node-b", RuntimeKind::BareMetal, true).await?;
+            let state = build_real_k8s_state(app_pool.clone(), &app_url, true);
+            let base_tokens = state.ephemeral_tokens.active_len_async().await;
+
+            // 1. Unbound step-up token MUST fail closed on action-bound operations.
+            let su_unbound = format!("su-unbound-{ws}");
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    &su_unbound,
+                    EphemeralTokenPayload::step_up(uid, ws, sid),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let mut unbound_hdrs = HeaderMap::new();
+            unbound_hdrs.insert(
+                "x-step-up-token",
+                HeaderValue::from_str(&su_unbound).unwrap(),
+            );
+            let err = StepUpVerified::consume_for_action_from_headers(
+                &state.ephemeral_tokens,
+                &unbound_hdrs,
+                uid,
+                ws,
+                Some((ACTION_BACKUP_RESTORE, "run-1")),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::StepUpRequired);
+
+            // 2. Peek validates binding without consuming token across target mismatch, leaving token consumable.
+            let su_bound = format!("su-bound-r1-{ws}");
+            let bind_r1 = step_up_binding_sha256(ACTION_BACKUP_RESTORE, "run-1");
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    &su_bound,
+                    EphemeralTokenPayload::step_up_with_binding(uid, ws, sid, Some(bind_r1)),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let mut bound_hdrs = HeaderMap::new();
+            bound_hdrs.insert("x-step-up-token", HeaderValue::from_str(&su_bound).unwrap());
+            assert_eq!(
+                StepUpVerified::peek_for_action_from_headers(
+                    &state.ephemeral_tokens,
+                    &bound_hdrs,
+                    uid,
+                    ws,
+                    Some((ACTION_BACKUP_RESTORE, "run-2")),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                ErrorCode::StepUpRequired
+            );
+            assert_eq!(
+                state.ephemeral_tokens.active_len_async().await,
+                base_tokens + 1
+            );
+            assert!(
+                StepUpVerified::peek_for_action_from_headers(
+                    &state.ephemeral_tokens,
+                    &bound_hdrs,
+                    uid,
+                    ws,
+                    Some((ACTION_BACKUP_RESTORE, "run-1")),
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                state.ephemeral_tokens.active_len_async().await,
+                base_tokens + 1
+            );
+            assert!(
+                StepUpVerified::consume_for_action_from_headers(
+                    &state.ephemeral_tokens,
+                    &bound_hdrs,
+                    uid,
+                    ws,
+                    Some((ACTION_BACKUP_RESTORE, "run-1")),
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(state.ephemeral_tokens.active_len_async().await, base_tokens);
+
+            // 3. POST /api/v1/auth/ws-ticket requires non-empty target_id for Exec and Pty.
+            let app_admin = layered_app(state.clone(), uid, ws, WorkspaceRole::Admin, None);
+            let (st_pty_missing, j_pty_m) = post_json(
+                app_admin.clone(),
+                "/api/v1/auth/ws-ticket",
+                Some(json!({ "scope": "pty" })),
+                Some("su-unused"),
+            )
+            .await;
+            assert_eq!(
+                (st_pty_missing, j_pty_m["error"]["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+            );
+            let (st_exec_missing, j_exec_m) = post_json(
+                app_admin,
+                "/api/v1/auth/ws-ticket",
+                Some(json!({ "scope": "exec", "target_id": "   " })),
+                Some("su-unused"),
+            )
+            .await;
+            assert_eq!(
+                (st_exec_missing, j_exec_m["error"]["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
+            );
+
+            // 4. WS upgrade rejects cross-target tickets with 403 Forbidden (PTY, Docker Exec, K8s Exec).
+            let t_pty_a = mk_ticket(
+                &state,
+                uid,
+                ws,
+                WsScope::Pty,
+                true,
+                Some(&node_a.to_string()),
+            )
+            .await;
+            let (st_pty_b, j_pty_b) = get_json_with_ticket(
+                layered_app(state.clone(), uid, ws, WorkspaceRole::Admin, None),
+                &format!("/api/v1/hosts/{node_b}/pty?workspace_id={ws}"),
+                &t_pty_a,
+            )
+            .await;
+            assert_eq!(
+                (st_pty_b, j_pty_b["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+            );
+
+            let t_doc_c1 = mk_ticket(&state, uid, ws, WsScope::Exec, true, Some("c1")).await;
+            let (st_doc_c2, j_doc_c2) = get_json_with_ticket(
+                layered_app(
+                    state.clone(),
+                    uid,
+                    ws,
+                    WorkspaceRole::Operator,
+                    Some(exec_stream_router_with_timeout(Duration::from_secs(5))),
+                ),
+                &format!(
+                    "/api/v1/workloads/docker/containers/c2/exec?workspace_id={ws}&node_id={node_a}"
+                ),
+                &t_doc_c1,
+            )
+            .await;
+            assert_eq!(
+                (st_doc_c2, j_doc_c2["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+            );
+
+            let mock_addr =
+                spawn_mock_k8s_server(MockK8sState::new(Some("tok")), state.shutdown.child_token())
+                    .await;
+            let cid = ClusterId::new_v4();
+            seed_mock_k8s_cluster(&app_pool, &state, ws, cid, "rem-k8s", mock_addr, "tok").await;
+            let k8s_app = layered_k8s_app(state.clone(), uid, ws, WorkspaceRole::Operator, None);
+            let t_k8s_0 = issue_ws_ticket(
+                &state,
+                uid,
+                false,
+                ws,
+                None,
+                WsScope::Exec,
+                true,
+                Some("pod:app-ns:web-0"),
+            )
+            .await
+            .unwrap();
+            let (st_k8s_1, j_k8s_1) = get_json_with_ticket(
+                k8s_app,
+                &format!("/api/v1/workloads/k8s/app-ns:web-1/exec?workspace_id={ws}"),
+                &t_k8s_0,
+            )
+            .await;
+            assert_eq!(
+                (st_k8s_1, j_k8s_1["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+            );
+            state.shutdown.cancel();
+            Ok(())
+        },
+        || teardown_lifo(cleanup_pool.clone(), vec![ws], vec![uid]),
     )
     .await;
 }

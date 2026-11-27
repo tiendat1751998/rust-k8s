@@ -23,13 +23,10 @@ use crate::inventory::mtls_auth::{
     AgentMtlsPeer, authenticate_tunnel_connection, is_agent_cert_active_pg,
 };
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::inventory::tunnel_fleet::mark_node_online_pg_returning_approval;
 use crate::inventory::tunnel_fleet::{
-    detach_and_release_reserved, emit_system_event, mark_node_status_pg, parse_ping_rtt_ms,
+    detach_and_release_reserved, emit_system_event, mark_node_online_pg_returning_approval,
+    mark_node_status_pg, parse_ping_rtt_ms,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::inventory::tunnel_fleet::{mark_node_online, mark_node_online_with_approval};
 use crate::inventory::tunnel_stream::{ActiveSession, ReservedSession};
 use crate::{AppState, SystemEvent};
 
@@ -45,17 +42,7 @@ async fn persist_online(
     node_id: NodeId,
     hb: Option<&TunnelHeartbeat>,
 ) -> Result<bool, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    return mark_node_online_with_approval(
-        &state.pool,
-        state.tunnel_hub.in_memory_store(),
-        ws,
-        node_id,
-        hb,
-    )
-    .await;
-    #[cfg(not(any(test, feature = "test-support")))]
-    return mark_node_online_pg_returning_approval(&state.pool, ws, node_id, hb).await;
+    mark_node_online_pg_returning_approval(&state.pool, ws, node_id, hb).await
 }
 
 async fn persist_degraded(
@@ -63,11 +50,6 @@ async fn persist_degraded(
     ws: WorkspaceId,
     node_id: NodeId,
 ) -> Result<(), AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(store) = state.tunnel_hub.in_memory_store() {
-        store.mark_degraded(node_id);
-        return Ok(());
-    }
     mark_node_status_pg(&state.pool, ws, node_id, "degraded").await
 }
 
@@ -76,11 +58,6 @@ async fn persist_offline(
     ws: WorkspaceId,
     node_id: NodeId,
 ) -> Result<(), AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(store) = state.tunnel_hub.in_memory_store() {
-        store.mark_offline(node_id);
-        return Ok(());
-    }
     mark_node_status_pg(&state.pool, ws, node_id, "offline").await
 }
 

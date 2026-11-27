@@ -210,19 +210,11 @@ impl EffectiveWorkspacePolicy {
     }
 }
 
-/// Loads effective workspace policy from `workspaces.settings` inside an RLS-scoped transaction,
-/// falling back cleanly when legacy in-memory node store test fixtures are used.
+/// Loads effective workspace policy from `workspaces.settings` inside an RLS-scoped transaction.
 pub async fn load_effective_workspace_policy_for_state(
     state: &AppState,
     workspace_id: WorkspaceId,
 ) -> Result<EffectiveWorkspacePolicy, AppError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if state.tunnel_hub.in_memory_store().is_some() {
-        return Ok(EffectiveWorkspacePolicy::resolve(
-            &serde_json::Value::Null,
-            &state.config,
-        ));
-    }
     load_effective_workspace_policy(&state.pool, &state.config, workspace_id).await
 }
 

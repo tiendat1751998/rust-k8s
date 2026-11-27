@@ -6,11 +6,11 @@ use chrono::{Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
 use common::{NodeId, UserId, WorkspaceId};
 use control_plane::config::RetentionConfig;
 use control_plane::db::{
-    AuditEventInsert, begin_workspace_tx, build_pg_pool, ensure_upcoming_partitions,
-    prune_expired_partitions, record_audit_event, run_migrations,
+    AuditEventInsert, begin_workspace_tx, ensure_upcoming_partitions, prune_expired_partitions,
+    record_audit_event,
 };
 use pg_test_helpers::{
-    live_db_urls, monthly_part_name, raw_part_name, regclass_exists, run_with_lifo_cleanup,
+    live_pg_pools, monthly_part_name, raw_part_name, regclass_exists, run_with_lifo_cleanup,
     seed_tenant_rows, setup_ws_and_user, teardown_lifo,
 };
 use serde_json::json;
@@ -19,15 +19,7 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-
-    run_migrations(&migrator_url)
-        .await
-        .expect("sqlx::migrate! must run cleanly");
-    let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
-    let app_pool = build_pg_pool(&app_url).await.expect("app_user pool");
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let role =
         sqlx::query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
@@ -93,13 +85,7 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
 
 #[tokio::test]
 async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-
-    run_migrations(&migrator_url).await.expect("run migrations");
-    let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
-    let app_pool = build_pg_pool(&app_url).await.expect("app pool");
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let (suffix, ws_a, ws_b) = (Uuid::new_v4(), WorkspaceId::new_v4(), WorkspaceId::new_v4());
     let (user_a, user_b) = (UserId::new_v4(), UserId::new_v4());
@@ -165,13 +151,7 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
 
 #[tokio::test]
 async fn app_user_cannot_update_delete_truncate_or_access_child_audit_partitions() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-
-    run_migrations(&migrator_url).await.expect("run migrations");
-    let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
-    let app_pool = build_pg_pool(&app_url).await.expect("app pool");
+    let (migrator_pool, app_pool) = live_pg_pools().await;
     let (suffix, ws, uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
     let current_audit_part = monthly_part_name("audit_events", Utc::now().date_naive());
 
@@ -247,13 +227,7 @@ async fn app_user_cannot_update_delete_truncate_or_access_child_audit_partitions
 
 #[tokio::test]
 async fn partition_precreation_and_instant_drop_pruning() {
-    let Some((migrator_url, app_url)) = live_db_urls() else {
-        return;
-    };
-
-    run_migrations(&migrator_url).await.expect("run migrations");
-    let migrator_pool = build_pg_pool(&migrator_url).await.expect("migrator pool");
-    let app_pool = build_pg_pool(&app_url).await.expect("app pool");
+    let (migrator_pool, app_pool) = live_pg_pools().await;
 
     let now = Utc.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap();
     let (suffix, ws, node_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), NodeId::new_v4());

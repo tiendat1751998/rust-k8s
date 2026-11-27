@@ -1,19 +1,20 @@
 # Deployment Topology & Failure Recovery — `k8sagents-rust`
 
-> Runtime topology, port matrix, credential boundaries, failure modes, and 3 canonical deployment profiles for **1–200 nodes**.
+> Runtime topology, port matrix, credential boundaries, failure modes, and 4 canonical deployment profiles (Local, Single-Node TLS Compose, Bare-Metal + K8s LAN, and AWS EKS Multi-AZ HA) for **1–200 nodes**.
 
 ## 1. End-to-End Network Topology
 
 ```mermaid
 flowchart LR
-    OP["Browser / Vue 3 SPA"] -->|"HTTPS / WSS :8080 (dev Vite :3000)"| CP["control-plane (:8080, Axum + rust-embed)"]
-    CP -->|"sqlx + TLS + RLS (app_user)"| PG["PostgreSQL 16 (:5432, 14 Tables)"]
-    CP -->|"kube-rs direct LAN (800ms dial)"| K8S["Kubernetes API (:6443)"]
-    CP -->|"s3:HeadObject / GetObject (Auditor Verify)"| S3["S3 Object Lock (WORM)"]
-    AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound Keep-Alive WSS/TLS (/api/v1/agents/tunnel)"| CP
-    AG -->|"loopback only"| HL["127.0.0.1:9100 (/healthz, /metrics)"]
+    OP["Browser / Vue 3 SPA"] -->|"HTTPS / WSS :8080 (dev Vite :3000)"| CP["control-plane (:8080, :8081 HA mesh, :8443 mTLS)"]
+    CP <-->|"HMAC-SHA256 :8081 (HA_MODE=cluster)"| CP2["Peer Replica (:8081)"]
+    CP -->|"sqlx + TLS verify-full/IAM + RLS (app_user)"| PG["PostgreSQL 16 / RDS (:5432, 24 Tables 0001..0008)"]
+    CP -->|"kube-rs direct LAN (:6443) or EKS STS"| K8S["Kubernetes / AWS EKS API"]
+    CP -->|"Pure-Rust SigV4 (KMS, SM, STS, S3 Auditor/SIEM/PTY)"| AWS["AWS KMS / Secrets Manager / S3 WORM"]
+    AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound Keep-Alive WSS/TLS or mTLS (:8080 / :8443)"| CP
+    AG -->|"loopback only (--healthcheck)"| HL["127.0.0.1:9100 (/healthz, /metrics)"]
     AG -->|"bollard Unix socket"| DK["/var/run/docker.sock (Docker & Swarm)"]
-    AG -->|"s3:PutObject Write-Only + X25519 + AES-256-GCM"| S3
+    AG -->|"s3:PutObject Write-Only + X25519 + AES-256-GCM"| AWS
 ```
 
 ---
@@ -22,12 +23,14 @@ flowchart LR
 
 | Component | Bind / Target | Protocol | Auth / Access Boundary | Resource Target |
 | :--- | :--- | :--- | :--- | :--- |
-| **`control-plane`** (`crates/control-plane`) | `0.0.0.0:8080` | HTTPS / WSS / SSE | Argon2id + HS256 JWT (`15m`) + `APP_COOKIE_SECURE` Refresh Cookie + `APP_HSTS_ENABLED` + `PUBLIC_CONTROL_PLANE_URL` + TOTP Step-Up (`30s`) | `40–120 MiB` RSS (`512 MiB` limit) |
+| **`control-plane`** (`crates/control-plane`) | `0.0.0.0:8080` (`--healthcheck`, `--migrate-only`) | HTTPS / WSS / SSE | Argon2id + `EdDSA`/`HS256` JWT (`15m`) + PKCE OIDC + `APP_COOKIE_SECURE` Refresh Cookie + `APP_HSTS_ENABLED` + `PUBLIC_CONTROL_PLANE_URL` + TOTP Step-Up (`30s`) + 4-Eyes + `METRICS_SCRAPE_TOKEN` on `/metrics` | `40–120 MiB` RSS (`512 MiB` limit) |
+| **`control-plane` HA Mesh** (`HA_MODE=cluster`) | `0.0.0.0:8081` (`INTERNAL_MESH_BIND_ADDR`) | HTTP / WS (`HMAC-SHA256`) | `INTERNAL_MESH_SHARED_SECRET` (`>= 32B`), `REPLICA_ADVERTISE_URL`, PG advisory locks, `LISTEN/NOTIFY`, `SIGTERM` drain (`25s` ready grace + `5s` tunnel stagger) | Multi-AZ replica routing & fencing |
+| **`control-plane` Direct mTLS** *(optional)* | `:8443` (`AGENT_MTLS_BIND_ADDR`) | TLS 1.3 mTLS (`rustls`) | ECDSA P-256 leaf certs (`SPIFFE` SAN URI), PG `node_certificates` CRL, fail-closed `AGENT_MTLS_PROXY_HEADER_MODE=off` default | Dedicated agent mTLS ingress |
 | **Vite Dev Server** (`frontend-vue`) | `127.0.0.1:3000` | HTTP / WS proxy | Dev-only proxy `/api` & `/ws` -> `:8080` (prod uses `rust-embed`) | Dev workstation only |
-| **`k8s-agent` Health** (`crates/k8s-agent`) | `127.0.0.1:9100` | HTTP (`GET /healthz`, `/metrics`) | **Loopback-only**; **zero public/LAN listening ports** | `< 20 MiB` RSS, `< 0.5%` idle CPU |
-| **Agent Outbound Tunnel** | `:8080/api/v1/agents/tunnel` | Outbound Keep-Alive WSS/TLS | Per-node token (`SHA-256` -> `nodes.agent_token_hash`, `ct_eq`) | `15s` Ping/Pong, `45s` offline TTL |
-| **PostgreSQL 16** | `:5432` | TCP / TLS (`sqlx` + `rustls`) | `k8sagents_migrator` (DDL) vs `app_user` (`NOBYPASSRLS`) | `min=5`, `max=25`, `3s` acquire |
-| **Kubernetes API (LAN)** | `:6443` | HTTPS (`Option<kube::Client>`) | Workspace `clusters.kubeconfig_enc` (`AES-256-GCM`) | `800 ms` dial, `5s` RPC deadline |
+| **`k8s-agent` Health** (`crates/k8s-agent`) | `127.0.0.1:9100` (`--healthcheck`) | HTTP (`GET /healthz`, `/metrics`) | **Loopback-only**; **zero public/LAN listening ports** | `< 20 MiB` RSS, `< 0.5%` idle CPU |
+| **Agent Outbound Tunnel** | `:8080` or `:8443/api/v1/agents/tunnel` | Outbound Keep-Alive WSS/TLS or mTLS | `k8se_` mTLS CSR enroll + 50% TTL `/renew` (or `k8sa_` token `ct_eq`), PG CRL | `15s` Ping/Pong, `45s` offline TTL |
+| **PostgreSQL 16 / RDS** | `:5432` | TCP / TLS (`sqlx` + `rustls`, `verify-full`) | `k8sagents_migrator` (DDL via `--migrate-only`) vs `app_user` (`NOBYPASSRLS`), optional `RDS_AUTH_MODE=iam` | `min=5`, `max=25`, `3s` acquire |
+| **Kubernetes / EKS API** | `:6443` / `443` | HTTPS (`Option<kube::Client>`) | Workspace `clusters.kubeconfig_enc` (envelope v2) or `auth_mode = 'eks_sts'` | `800 ms` dial, `5s` RPC deadline |
 | **Docker Engine / Swarm** | `/var/run/docker.sock` | Local Unix Socket (`bollard`) | Edge host service group (`docker`); never exposed on TCP | Tunneled via `AgentCommand` |
 
 ---
@@ -36,14 +39,15 @@ flowchart LR
 
 | Asset / Credential | Owner / Location | Explicitly Forbidden On | Hardening Rule |
 | :--- | :--- | :--- | :--- |
-| **`k8sagents_migrator` DB Role** | `MIGRATOR_DATABASE_URL` (`sqlx migrate run`; optional in runtime env if run out-of-band) | `control-plane` runtime pool | Owns DDL (`14` tables); never used by runtime Axum pool. |
-| **`app_user` DB Role** | `control-plane` `DATABASE_URL` | DDL ownership / bypass | `NOBYPASSRLS`; `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM app_user;`. |
-| **`MASTER_ENCRYPTION_KEY`** | `control-plane` env (`64`-hex AES-256-GCM key) | PostgreSQL / `k8s-agent` / Git | Wraps `users.totp_secret_enc` & `clusters.kubeconfig_enc`. |
-| **Agent-Local Secret Refs (`env:*`)** | Edge host `/etc/k8s-agent/secrets.env` (`0600`) | `control-plane` DB or API payloads | Stores `PG_BACKUP_DSN`, `AGENT_AUTH_TOKEN`, `AGENT_HOSTNAME`, `AGENT_DOCKER_SOCK`, `AGENT_LOG_PATHS`; policy stores only `env:PG_BACKUP_DSN`. |
+| **`k8sagents_migrator` DB Role** | `MIGRATOR_DATABASE_URL` (`control-plane --migrate-only` or startup; optional in runtime pod) | `control-plane` runtime pool | Owns DDL (`24` tables across `0001..0008`); executed out-of-band by EKS migration Job & daily partition CronJob. |
+| **`app_user` DB Role** | `control-plane` `DATABASE_URL` | DDL ownership / bypass | `NOBYPASSRLS`; `FORCE RLS` on `15` tables; `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events` & `REVOKE DELETE, TRUNCATE ON audit_chain_state`. |
+| **Envelope Crypto v2 (`CRYPTO_BACKEND`)** | `control-plane` env (`master_key` / `ENCRYPTION_KEYRING_JSON` or AWS `kms` CMKs) | PostgreSQL / `k8s-agent` / Git | Wraps `users.totp_secret_enc` & `clusters.kubeconfig_enc`; AWS Secrets Manager overlay (`SECRETS_MANAGER_SECRET_ID`) capped to 6-key `ALLOWED_SECRET_OVERLAY_KEYS`. |
+| **Agent CA (`AGENT_CA_CERT_PATH` vs `KEY_PATH`)** | `control-plane` holds CA cert + key; `k8s-agent` holds `ca.crt` ONLY | `k8s-agent` pods/hosts (`ca.key` forbidden) | Helm mounts `agent-ca` with `items: [ca.crt]` on `k8s-agent`; agent generates private key locally & submits CSR to `/api/v1/agents/{enroll,renew}`. |
+| **Agent-Local Secret Refs (`env:*`) & Root Jails** | Edge host `/etc/k8s-agent/secrets.env` (`0600`) | `control-plane` DB or API payloads | Stores `PG_BACKUP_DSN`, `AGENT_AUTH_TOKEN`/`AGENT_ENROLL_TOKEN`, `AGENT_HOSTNAME`; `AGENT_ALLOWED_VOLUME_ROOTS`, `AGENT_ALLOWED_LOCAL_NFS_ROOTS`, and `AGENT_ALLOWED_SYSTEMD_UNITS` default empty (fail-closed). |
 | **`X25519` Private Key** | **Offline admin hardware/vault ONLY** | `control-plane`, `k8s-agent`, S3 | Only raw 32-byte `X25519` public key lives online in `/settings` (`PUT /api/v1/settings`) or backup policy; restore uses transient operator input + Step-Up TOTP. |
-| **S3 Edge Writer IAM** | Edge host `k8s-agent` env (`0600`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, mandatory `AWS_REGION`, optional `https://` `AWS_ENDPOINT_URL`) | Read/Delete operations | `Allow`: `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucketMultipartUploads`; `Deny`: `s3:GetObject`, `s3:DeleteObject*`, `s3:PutObjectRetention`. |
-| **S3 Read-Only Auditor IAM** | `control-plane` env ONLY (`0600`, `S3_AUDITOR_ACCESS_KEY_ID`, `S3_AUDITOR_SECRET_ACCESS_KEY`, mandatory `S3_AUDITOR_REGION`, optional `https://` `S3_AUDITOR_ENDPOINT_URL`) | Edge hosts (`k8s-agent`) | `Allow`: `s3:HeadObject`, `s3:GetObject` (for `/backups/runs/{id}/verify`); `Deny`: `s3:Delete*`, `s3:Put*`. |
-| **Host Shell PTY** | Edge host env (`AGENT_ENABLE_HOST_SHELL=false`) | Enabled by default | Disabled unless host env sets `true` AND `admin` presents `30s` Step-Up TOTP. |
+| **S3 Edge Writer IAM** | Edge host `k8s-agent` env (`0600` or IRSA/Pod Identity) | Read/Delete operations | `Allow`: `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucketMultipartUploads`; `Deny`: `s3:GetObject`, `s3:DeleteObject*`, `s3:PutObjectRetention`. |
+| **S3 Auditor / SIEM / PTY Buckets** | `control-plane` env/IRSA ONLY | Edge hosts (`k8s-agent`) | Auditor (`s3:HeadObject`, `s3:GetObject`); separate Object Lock (`COMPLIANCE`) buckets for `AUDIT_SIEM_S3_URI` & `TERMINAL_RECORDINGS_S3_URI`. |
+| **Host Shell PTY & `/metrics`** | `AGENT_ENABLE_HOST_SHELL=false`; `METRICS_PUBLIC_ALLOW=false` | Enabled/public by default | PTY requires host env `true` + `nodes.host_shell_approved=true` + `admin` + `30s` Step-Up; `/metrics` requires `METRICS_SCRAPE_TOKEN`. |
 
 ---
 
@@ -59,11 +63,13 @@ flowchart LR
 
 ---
 
-## 5. Three Canonical Deployment Profiles
+## 5. Four Canonical Deployment Profiles
 
 1. **Local Development Profile**:
-   - PostgreSQL 16 local (`sqlx migrate run` via `MIGRATOR_DATABASE_URL`), `cargo run -p control-plane` (`:8080`, explicit dev overrides `APP_COOKIE_SECURE=false`, `APP_HSTS_ENABLED=false`, `APP_CORS_ORIGINS=http://localhost:3000`), `cd frontend-vue && npm run dev` (`:3000` proxying `/api` & `/ws` to `:8080`), optional local `k8s-agent` (`127.0.0.1:9100`).
+   - PostgreSQL 16 local (`control-plane --migrate-only` or `sqlx migrate run` via `MIGRATOR_DATABASE_URL`), `cargo run -p control-plane` (`:8080`, explicit dev overrides `APP_COOKIE_SECURE=false`, `APP_HSTS_ENABLED=false`, `APP_CORS_ORIGINS=http://localhost:3000`, `METRICS_PUBLIC_ALLOW=true` only locally), `cd frontend-vue && npm run dev` (`:3000` proxying `/api` & `/ws` to `:8080`), optional local `k8s-agent` (`127.0.0.1:9100`).
 2. **Single-Node Compose Profile**:
-   - Reverse TLS proxy (`:443`) -> `control-plane :8080` (compiled **without** `test-support`, with embedded `rust-embed` Vue 3 SPA, `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `PUBLIC_CONTROL_PLANE_URL`) + PostgreSQL 16 container on private bridge network + local systemd `k8s-agent` (`127.0.0.1:9100`, `AGENT_ENABLE_HOST_SHELL=false`).
+   - Reverse TLS proxy (`:443`) -> `control-plane :8080` (Distroless `nonroot` `Dockerfile` compiled **without** `test-support`, with embedded `rust-embed` Vue 3 SPA, `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `PUBLIC_CONTROL_PLANE_URL`) + TLS PostgreSQL 16 container (`deploy/postgres/docker-entrypoint-tls.sh`) + local systemd `k8s-agent` (`127.0.0.1:9100`, `AGENT_ENABLE_HOST_SHELL=false`).
 3. **Multi-Node Bare-Metal + K8s LAN Profile (`1–200` Nodes)**:
    - Central `control-plane :8080` + PG16 `:5432` with direct LAN routing to Kubernetes API (`:6443`); static `x86_64-unknown-linux-musl` `k8s-agent` cross-compiled **without** `test-support` via `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent` and rolled out via canonical `./deploy-agent.sh` (`docs/DEPLOYMENT.md`) with `systemd` hardening (`NoNewPrivileges=yes`, `/etc/k8s-agent/secrets.env` `0600`) and zero inbound edge firewall ports.
+4. **AWS EKS Multi-AZ HA Profile (`deploy/terraform/aws/` + `deploy/helm/`)**:
+   - 6-module Terraform (`vpc`, `rds` Multi-AZ PG16 `verify-full` + optional IAM auth, `s3_worm` 3 Object Lock buckets, `kms_secrets` dual rotating CMKs + Secrets Manager, `eks_alb_waf` + NLB `:8443`, `observability`) + 2 Helm charts (`k8sagents-control-plane` with `HA_MODE=cluster` `:8081` mesh, `pre-install,pre-upgrade` `--migrate-only` Job, daily `15 2 * * *` partition CronJob, Distroless `nonroot` `65532:65532`; `k8sagents-agent` DaemonSet mounting only `ca.crt`). See `docs/AWS_EKS_DEPLOYMENT.md`.

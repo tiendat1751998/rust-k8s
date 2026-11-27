@@ -5,26 +5,26 @@
 ## 1. Cargo Workspace & Dependency Flow (3 Crates, 2 Binaries)
 
 ```text
-crates/control-plane (:8080, binary) ──┐
-                                       ├──▶ crates/common (library, zero runtime deps)
-crates/k8s-agent (127.0.0.1:9100, bin) ┘
+crates/control-plane (:8080, optional :8081 HA mesh / :8443 mTLS) ──┐
+                                                                  ├──▶ crates/common (zero runtime deps)
+crates/k8s-agent (127.0.0.1:9100 loopback, 0 public ports)       ┘
 ```
 
-- **`crates/common`**: Pure Rust 2024 crate (`serde`, `thiserror`, `uuid`, `chrono`). Defines domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), typed `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, shared `common::s3` canonicalization/validation (`aws_pct_encode`, `validate_s3_key`, `parse_s3_uri_parts`, `build_s3_object_url`), and canonical error codes. Zero `axum`, `sqlx`, `kube`, `bollard`, or `tokio` dependencies.
-- **`crates/control-plane` (`:8080`)**: Runs `axum` + `tower` / `tower-http`, PostgreSQL 16 (`sqlx` + `rustls` + `sqlx::migrate!`), `Option<kube::Client>` for direct LAN `:6443` K8s API access, Outbound Agent Tunnel Hub, `SKIP LOCKED` scheduler, and `rust-embed` Vue 3 SPA (`frontend-vue`, dev `:3000`).
-- **`crates/k8s-agent` (`127.0.0.1:9100` loopback health only)**: Static `musl` Linux binary on `#[tokio::main(flavor = "current_thread")]` targeting `< 20 MiB` RSS and `< 0.5%` idle CPU with **zero external listening ports**.
+- **`crates/common`**: Pure Rust 2024 crate (`serde`, `thiserror`, `uuid`, `chrono`, pure-Rust crypto). Defines domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), compiled `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, shared `common::s3` + `s3_sigv4`, `common::pki` (ECDSA P-256 / SPIFFE), `common::ssrf`, and canonical error codes. Zero `axum`, `sqlx`, `kube`, `bollard`, or `tokio` dependencies (`deny.toml` enforces zero-C supply chain).
+- **`crates/control-plane` (`:8080`)**: Runs `axum` + `tower` / `tower-http`, PostgreSQL 16 (`sqlx` + `rustls` + `sqlx::migrate!` + `--migrate-only`), `Option<kube::Client>` for direct LAN `:6443` / EKS STS K8s API access, Outbound Agent Tunnel Hub, optional `:8081` HMAC cluster mesh (`HA_MODE=cluster`, advisory locks, `LISTEN/NOTIFY`, `SIGTERM` drain), optional `:8443` direct agent mTLS listener (`AGENT_MTLS_BIND_ADDR`), `SKIP LOCKED` scheduler, `--healthcheck`, and `rust-embed` Vue 3 SPA (`frontend-vue`, dev `:3000`).
+- **`crates/k8s-agent` (`127.0.0.1:9100` loopback health + `--healthcheck`)**: Static `musl` Linux binary on `#[tokio::main(flavor = "current_thread")]` targeting `< 20 MiB` RSS and `< 0.5%` idle CPU with **zero external listening ports**, mTLS (`k8se_` CSR enrollment, 50% TTL renewal) or `k8sa_` WSS/TLS tunnel, and fail-closed `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS` & `AGENT_ALLOWED_SYSTEMD_UNITS`.
 
 ## 2. Outbound Agent Tunnel & Telemetry Runtime Flow
 
 ```mermaid
 sequenceDiagram
   participant A as k8s-agent (current_thread)
-  participant C as control-plane (:8080 Tunnel Hub)
-  participant DB as PostgreSQL 16 (RLS + Partitions)
+  participant C as control-plane (:8080 / :8443 Tunnel Hub, :8081 HA Mesh)
+  participant DB as PostgreSQL 16 (24 Tables, RLS + Partitions)
   participant UI as Vue 3 SPA (Browser)
 
-  A->>C: Outbound Keep-Alive WSS/TLS (/api/v1/agents/tunnel)
-  C->>DB: Validate node token + update nodes.last_heartbeat_at
+  A->>C: Outbound Keep-Alive WSS/TLS or mTLS (/api/v1/agents/tunnel)
+  C->>DB: Validate node token / mTLS cert CRL + upsert node_tunnel_routes
   loop Every 15s (watch channel)
     A->>C: TunnelFrame::MetricsBatch (/proc + bollard stats)
     C->>DB: Batch INSERT node_metrics_raw (checked_at = now())
@@ -37,12 +37,12 @@ sequenceDiagram
   end
 ```
 
-## 3. Exact 8 Phase-1 Backend Domain Modules
+## 3. Core Domain Modules (8) & Stage-1 Enterprise Modules (`approvals`, `ha`, `aws`, `crypto`, `observability`)
 
-1. **`auth`**: Argon2id password verification, short-lived JWT + rotating refresh tokens (`auth_sessions`), TOTP MFA & step-up verification (`totp-rs`), workspace-scoped API keys, RBAC (`admin`, `operator`, `viewer`).
-2. **`inventory`**: Workspaces (`workspaces`, initial row seeded by migration `0001` / bootstrap config; strict explicit `X-Workspace-Id` or API-key workspace binding on all tenant routes with zero silent runtime fallback), bare-metal `nodes`, Tunnel Hub connection registry, typed `systemd`/disk/process `AgentCommand` RPCs, opt-in TOTP Host PTY (`AGENT_ENABLE_HOST_SHELL=false` default), K8s & Swarm `clusters`.
+1. **`auth`**: Argon2id password verification, `EdDSA` (`JWT_SIGNING_KEY_PEM` / `JWT_VERIFYING_KEYS_JSON`) & `HS256` JWT + rotating refresh tokens (`auth_sessions`), PKCE OIDC SSO (`user_identities`), `>= 5` failure lockout + `auth_rate_limits` (`UNLOGGED`), TOTP MFA & `30s` step-up (`ephemeral_tokens`), scoped API keys (`max_role`, `allowed_cidrs`), live WS kill switch (`DELETE /api/v1/sessions/terminals/{stream_id}`), and RBAC (`admin`, `operator`, `viewer`).
+2. **`inventory`**: Workspaces (`workspaces`, initial row seeded by migration `0001` / bootstrap config; strict explicit `X-Workspace-Id` or API-key workspace binding on all tenant routes with zero silent runtime fallback), `nodes`, Tunnel Hub + mTLS PKI/CRL (`enroll_tokens` `k8se_`, `node_certificates`, 50% TTL renewal, `:8443` or fail-closed `AGENT_MTLS_PROXY_HEADER_MODE=off`), typed allowlisted `systemd`/disk/process `AgentCommand` RPCs, triple-gated Host PTY (`AGENT_ENABLE_HOST_SHELL=false` default + `nodes.host_shell_approved` + optional S3 `.cast.gz.enc` recording), K8s (`kubeconfig` / `eks_sts`) & Swarm `clusters`.
 3. **`workloads`**:
-   - **Kubernetes (`Option<kube::Client>` direct LAN `:6443`)**: Deployments, StatefulSets, DaemonSets, Pods, Jobs, Services, Ingress, ConfigMaps, PVCs; Scale/Restart/Rollback; Node Cordon/Drain; Pod SSE Logs & WS Exec. If no LAN cluster is configured, returns explicit unconfigured state (`None`).
+   - **Kubernetes (`Option<kube::Client>` direct LAN `:6443` / EKS STS)**: Deployments, StatefulSets, DaemonSets, Pods, Jobs, Services, Ingress, ConfigMaps, PVCs; Scale/Restart/Rollback; Node Cordon/Drain; Pod SSE Logs & WS Exec (scoped by `allowed_namespaces` / `allowed_cluster_ids`). If no LAN/EKS cluster is configured, returns explicit unconfigured state (`None`).
    - **Docker & Swarm (`bollard` over `/var/run/docker.sock` via tunnel)**: Containers, Swarm Services, and Swarm Nodes mapped through typed `AgentCommand` / `AgentResponse` frames.
 4. **`telemetry`**:
    - Agent samples `/proc` + Docker stats into a `tokio::sync::watch` snapshot; `control-plane` batch-inserts every `15s` into `node_metrics_raw` and rolls up `1m` buckets into `node_metrics_1m`.
@@ -52,25 +52,28 @@ sequenceDiagram
    - **Sources & Scanner**: `inotify` (`notify`) watches OS-rotated `/var/log/pods`, Docker container logs, and `journald`. History tailing uses SIMD `8 KB` reverse chunk scan via `memchr::memmem`.
    - **Storm & Backpressure Guard**: Identical burst lines coalesce into `[repeated xN]`; bounded `mpsc::channel(512)` uses `try_send` and increments `dropped_logs_total` instead of blocking or OOMing.
    - **Redaction & Stream**: `InStreamRedactor` masks secrets before `100ms` WS micro-batching (`<= 200` lines/tick).
-6. **`alerts`**: Threshold evaluation over latest metrics/health probes, rule silences (`silenced_until`), deduplicated `incidents` grouping/triage, and async Webhook + Telegram delivery.
+6. **`alerts`**: Threshold evaluation over latest metrics/health probes, rule silences (`silenced_until`), deduplicated `incidents` grouping/triage, workspace SLO error budgets, and async SSRF-pinned Webhook + Telegram delivery.
 7. **`backups`**:
-   - **LIVE on `HEAD` (Phase 1)**: `postgres` (`pg_dump`/`pg_restore`) + `volume_dir` (`.tar.zst`) streaming `zstd` -> ephemeral `AES-256-GCM` DEK -> `X25519` public-key wrap with `SHA-256` manifest to S3 Write-Only/WORM or Local/NFS; Agent-Local Secret Refs (`env:*` -> `PGPASSWORD`); `control-plane` Read-Only S3 Auditor (`s3_auditor`) issuing pre-signed `GET` URLs (`<= 300s` in `s3_sigv4`); `FOR UPDATE SKIP LOCKED` cron scheduler; synchronous `/trigger` & `/restore` (`200 OK`) gated by `admin` + `30s` Step-Up TOTP + transient `X25519` private key.
-   - **Phase 2.1 Extensions `(Phase 2.1 Target: T017–T022, PENDING)`**: Adds `mysql`, `mongodb`, and `valkey` (CRC-64/Jones + AOF stop-swap auto-rollback) over Host CLI or `bollard` Docker Exec (`docker:<container>/...`), `rustix::fs::statvfs` disk guard, `bwlimit_kbps` throttling, replica-lag checks, `202 Accepted` async jobs + `FrameKind::BackupProgress = 8` lease renewal, `<= 3600s` pre-signed GET TTL (`policy.timeout_secs.clamp(300, 3600)`), automatic `pre_restore` snapshots + `/rollback`, `auto_verify`, GFS retention, `/storage/summary`, and deduplicated `backup_policy_failed:<policy_id>` incident alerting.
-8. **`automation`**: Event-trigger matcher (`incidents`, node events, schedules) dispatching compiled typed `AgentCommand` actions, pre-approved runbooks, workspace settings, and immutable append-only `audit_events`.
+   - **LIVE on `HEAD` (Stage 1 Baseline)**: `postgres` (`pg_dump`/`pg_restore`) + `volume_dir` (`.tar.zst`, fail-closed `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS`) streaming `zstd` -> ephemeral `AES-256-GCM` DEK -> `X25519` public-key wrap with `SHA-256` manifest to S3 Write-Only/WORM or Local/NFS; Agent-Local Secret Refs (`env:*` -> `PGPASSWORD`); `control-plane` Read-Only S3 Auditor (`s3_auditor`) issuing pre-signed `GET` URLs (`300s` in `restore.rs:176`, `s3_sigv4.rs:14` `MAX_BACKUP_PRESIGN_SECS = 3600`); `FOR UPDATE SKIP LOCKED` cron scheduler; `'archived'` status (`0006`) + `ON DELETE RESTRICT` WORM FK (`0008`); synchronous `/trigger` & `/restore` (`200 OK`) gated by `admin` + `30s` Step-Up TOTP (+ optional 4-Eyes) + transient `X25519` private key.
+   - **Stage 3 `M1` Extensions `(Stage 3 M1 Target — migration 0009+, superseding Phase 2.1, PENDING)`**: Adds `mysql`, `mongodb`, and `valkey` (CRC-64/Jones + AOF stop-swap auto-rollback) over Host CLI or `bollard` Docker Exec (`docker:<container>/...`), `rustix::fs::statvfs` disk guard, `bwlimit_kbps` throttling, replica-lag checks, `202 Accepted` async jobs + `FrameKind::BackupProgress = 8` lease renewal, `<= 3600s` pre-signed GET TTL (`policy.timeout_secs.clamp(300, 3600)`), automatic `pre_restore` snapshots + `/rollback`, `auto_verify`, GFS retention, `/storage/summary`, and deduplicated `backup_policy_failed:<policy_id>` incident alerting.
+8. **`automation` + Stage-1 `approvals`, `ha`, `aws`, `crypto`, `observability`**:
+   - **`automation`**: Event-trigger matcher dispatching compiled typed `AgentCommand` playbooks, `workspace_invitations`, workspace settings, and tamper-evident `HMAC-SHA256` `audit_events` (`audit_chain_state`, `/api/v1/audit/verify-chain`, S3 Object Lock NDJSON SIEM exporter `siem_last_seq`).
+   - **Stage-1 Cross-Cutting Modules**: `approvals` (4-Eyes `change_requests` + `0007` constraint), `ha` (`:8081` HMAC replica mesh, PG advisory leader, `LISTEN/NOTIFY`, `SIGTERM` drain), `aws` (pure-Rust SigV4 KMS/Secrets Manager `ALLOWED_SECRET_OVERLAY_KEYS`/STS/RDS IAM), `crypto` (Envelope v2 `CRYPTO_BACKEND=kms|master_key`, `ENCRYPTION_KEYRING_JSON`), and `observability` (`LOG_FORMAT=json`, pure-Rust OTLP/HTTP JSON traces, fail-closed `METRICS_SCRAPE_TOKEN` `/metrics`).
 
 ## 4. Database, API & Frontend Parity
 
-- **14 PostgreSQL 16 Core Tables**: `workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`.
-- **9 Canonical `/api/v1/*` Route Groups**: `/api/v1/auth`, `/api/v1/agents/tunnel`, `/api/v1/hosts` & `/api/v1/clusters`, `/api/v1/workloads`, `/api/v1/metrics`, `/api/v1/logs`, `/api/v1/alerts` & `/api/v1/incidents`, `/api/v1/backups`, and `/api/v1/automation` / `/api/v1/settings` / `/api/v1/workspaces/members` / `/api/v1/audit` (plus `/healthz`, `/readyz`, and `/metrics`).
+- **24 PostgreSQL 16 Tables (`0001..0008` LIVE on `HEAD`)**: `14` Phase-1 core (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`) + `10` Stage-1 HA/Zero-Trust (`7` logged: `control_plane_replicas`, `user_identities`, `workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`; `3` `UNLOGGED`: `node_tunnel_routes`, `ephemeral_tokens`, `auth_rate_limits`).
+- **9 Canonical `/api/v1/*` Route Groups**: `/api/v1/auth` (incl. OIDC + `/sessions/terminals/{stream_id}`), `/api/v1/agents/*`, `/api/v1/hosts/*` & `/api/v1/clusters*` + `/api/v1/approvals*`, `/api/v1/workloads*`, `/api/v1/metrics*`, `/api/v1/logs*`, `/api/v1/alerts*` & `/api/v1/incidents*`, `/api/v1/backups*`, and `/api/v1/automation*` / `/api/v1/settings*` / `/api/v1/workspaces/members*` / `/api/v1/members/invite` / `/api/v1/invitations/accept` / `/api/v1/audit*` (plus `/healthz`, `/readyz`, and fail-closed `/metrics`).
 - **9 Frontend Routes**: `/login` + **8 Operational Sidebar Screens** (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 
-## 5. Phase 1 Core vs Phase 2.1 Active & Roadmap
+## 5. Locked 3-Stage Roadmap (Stage 1 Merged -> Stage 2 UI/UX v2 -> Stage 3 `M1–M6`)
 
-- **Phase 1 Core (Implemented Baseline)**: All 3 crates (2 binaries), 8 modules, 14 tables, 9 frontend routes, and `PostgreSQL` + `Volume/Directory` encrypted backups.
-- **Phase 2.1 Active Spec (Enterprise Multi-DB Backup & DR)** — see [`2026-11-25-phase2-1-enterprise-multidb-backup-dr-design.md`](../../docs/superpowers/specs/2026-11-25-phase2-1-enterprise-multidb-backup-dr-design.md):
-  - Adds `mysql` (`mariadb-dump`/`mysqldump`), `mongodb`, and `valkey` (pure-Rust RDB CRC-64/Jones + AOF-aware swap rollback) drivers, `docker:<container>/...` `bollard` Exec transport, `rustix::fs::statvfs` disk guard, `bwlimit_kbps` throttling, async `202 Accepted` + `FrameKind::BackupProgress = 8` lease heartbeat, 3-layer safe rollback (`pre_restore_run_id`), GFS retention, `auto_verify`, and deduplicated failure alerting.
-- **Phases 2.2–2.5 Future Roadmap**:
-  - **Phase 2.2**: Giant-file (`50 GB+`) `O(log N)` binary-search timestamp seek, multi-path glob discovery, `.gz`/`.zst` rotated reader, and S3 `.zst` cold archive (`> 200` nodes).
-  - **Phase 2.3**: Live edge static `musl` rollout (`10.10.10.133`), DB replication topology discovery, lag monitoring, and Step-Up failover console.
-  - **Phase 2.4**: DevSecOps TLS certificate expiry scanner, listening-port/config drift audit, and zero-downtime `AGENT_AUTH_TOKEN` rotation.
-  - **Phase 2.5**: K8s-over-Tunnel NAT relay, Helm v3 Release UI/API, async LLM Incident RCA assistant, and GitOps auto-PR + interactive Telegram Step-Up callback approvals.
+- **Stage 1 (`Waves 1.1–1.5` Merged on `main`; Wave 1.6 Verification Next)**: All 3 crates (2 binaries), 8 core + 5 Stage-1 modules, 24 PG16 tables (`0001..0008`), Multi-AZ HA `:8081` mesh, `EdDSA` + OIDC SSO + 4-Eyes + mTLS PKI/CRL (`:8443`), pure-Rust AWS KMS/SM/STS/RDS IAM (`deny.toml`), Distroless `--migrate-only`/`--healthcheck`, 6-module AWS Terraform & EKS Helm charts.
+- **Stage 2 (NEXT — Pending): Enterprise UI/UX v2 Overhaul**: Self-hosted Inter/JetBrains Mono fonts, `lucide-vue-next`, `uplot`, persistent multi-tab `@xterm/xterm` bottom dock, WCAG 2.2 AA 4-tier `tokens.css`, single workspace switcher, Notification Center popover, dynamic `Ctrl+K`, Onboarding Checklist, Master-Detail Alerts, 2-column Settings, SSO Login buttons, remove orphan `OperationalHubStubView.vue`, 5-Gate Live E2E Dark/Light.
+- **Stage 3 (QUEUED — `M1–M6` Starting at Migration `0009`, Superseding Prior `Phase 2.1–2.5`)**:
+  - **`M1`**: Multi-DB Async Backups (`mysql`, `mongodb`, `valkey`, `202 Accepted` jobs, `FrameKind::BackupProgress = 8`, `statvfs`, `bwlimit_kbps`, `pre_restore`/rollback, GFS, `auto_verify` — maps `T017–T022` from migration `0009+`).
+  - **`M2`**: Docker Compose/Stacks, Volumes, Networks & Container Registry Manager.
+  - **`M3`**: K8s/EKS YAML Editor, Helm v3 Release Manager, Service Topology, RBAC Inspector & K8s-over-Tunnel NAT relay (maps `Phase 2.5`).
+  - **`M4`**: Multi-Path `50 GB` `O(log N)` Logs, `.gz`/`.zst` rotated reader, S3 `.zst` Cold Archive (`> 200` nodes) & OTel Traces UI (maps `Phase 2.2`).
+  - **`M5`**: DevSecOps Cert Expiry Radar, Drift Detection & Automated Credential/Token Rotation (maps `Phase 2.4`).
+  - **`M6`**: DB Replication HA, Lag Monitoring, Failover Console & Async LLM Incident RCA Automation (maps `Phase 2.3` + `2.5`).

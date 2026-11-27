@@ -4,8 +4,8 @@
 
 ## Summary Matrix
 
-- **Workspace**: **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`), **2 binaries** (`control-plane :8080`, `k8s-agent` `127.0.0.1:9100`).
-- **Backend & Data**: **8 domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`), **14 PostgreSQL 16 core tables** (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`).
+- **Workspace**: **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`), **2 binaries** (`control-plane :8080` + optional `:8081` HA mesh / `:8443` mTLS + `--healthcheck`/`--migrate-only`, `k8s-agent` `127.0.0.1:9100` + `--healthcheck`). Pure-Rust zero-C supply chain (`deny.toml`).
+- **Backend & Data**: **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**; **`24` PostgreSQL 16 tables across migrations `0001..0008`** (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust [`7` logged + `3` `UNLOGGED`]).
 - **Frontend**: **9 routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 
 ---
@@ -20,26 +20,26 @@
 
 ## ADR-002: PostgreSQL 16 as Sole Store (Partitions + `SKIP LOCKED` + RLS)
 
-- **Decision**: Use **PostgreSQL 16** (14 core tables via `sqlx::migrate!`) for relational inventory, daily/monthly partitioned telemetry, `SKIP LOCKED` job scheduling, and append-only audit logs—with **zero** external time-series databases, distributed message brokers, external search clusters, or in-memory cache daemons.
+- **Decision**: Use **PostgreSQL 16** (`24` tables across `0001..0008` via `sqlx::migrate!` + `--migrate-only`: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust [`7` logged + `3` `UNLOGGED`]) for relational inventory, daily/monthly partitioned telemetry, `SKIP LOCKED` job scheduling, HA coordination (`control_plane_replicas`, `node_tunnel_routes`, `ephemeral_tokens`, `auth_rate_limits`), and tamper-evident audit logs—with **zero** external time-series databases, distributed message brokers, external search clusters, or external cache daemons (e.g., Redis).
 - **Rationale**:
   - At `1–200` nodes (`15s` batch inserts = `~13` rows/sec peak), native PostgreSQL 16 declarative range partitioning (`node_metrics_raw` 7-day, `node_metrics_1m` 90-day, `audit_events` 365-day) keeps ingestion flat and drops expired partitions instantaneously via `DROP TABLE`.
-  - `FOR UPDATE SKIP LOCKED` provides atomic, lock-free job claiming for `backups` and `automation` without operating an external queue broker.
-- **Trade-off**: Scales cleanly to `<= 200` nodes; beyond `200` nodes, Phase 2 adds optional S3 `.zst` cold log archiving rather than changing the Phase 1 database topology.
+  - `FOR UPDATE SKIP LOCKED` + PG advisory locks + `LISTEN/NOTIFY` + `UNLOGGED` coordination tables deliver Multi-AZ HA coordination without operating an external broker or Redis cluster.
+- **Trade-off**: Scales cleanly to `<= 200` nodes; beyond `200` nodes, Stage 3 (`M4`, superseding Phase 2.2) adds optional S3 `.zst` cold log archiving rather than changing the database topology.
 
 ## ADR-003: Outbound-Only Agent Tunnel & Disabled-by-Default Host PTY
 
-- **Decision**: `k8s-agent` exposes **zero external listening ports** (only loopback `127.0.0.1:9100` for local health checks) and dials an outbound Keep-Alive WSS/TLS stream to `control-plane :8080/api/v1/agents/tunnel`. Interactive Host PTY is **off by default** (`AGENT_ENABLE_HOST_SHELL=false`).
+- **Decision**: `k8s-agent` exposes **zero external listening ports** (only loopback `127.0.0.1:9100` + `--healthcheck` for local health checks) and dials an outbound Keep-Alive WSS/TLS or ECDSA P-256 mTLS stream (`k8se_` enrollment, 50% TTL renewal, `:8443` direct or fail-closed `AGENT_MTLS_PROXY_HEADER_MODE=off`, PG `node_certificates` CRL) to `control-plane /api/v1/agents/tunnel`. Interactive Host PTY is **off by default** (`AGENT_ENABLE_HOST_SHELL=false` + `nodes.host_shell_approved` + optional S3 `.cast.gz.enc` recording).
 - **Rationale**:
   - Eliminates SSH keys, bastion hosts, and inbound firewall holes on managed bare-metal or edge nodes.
-  - Typed `AgentCommand` enums enforce allowlisted `systemd`/disk/process/Docker actions; even if a user account is compromised, Host PTY cannot execute unless explicitly opted in on the target host and authorized via `admin` + TOTP step-up.
+  - Typed `AgentCommand` enums enforce allowlisted `systemd`/disk/process/Docker actions alongside fail-closed `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS` / `AGENT_ALLOWED_SYSTEMD_UNITS`; even if a user account is compromised, Host PTY cannot execute unless explicitly opted in on the target host, approved on the node, and authorized via `admin` + TOTP step-up.
 
-## ADR-004: Direct LAN `:6443` `kube-rs` vs Agent-Tunneled `bollard`
+## ADR-004: Direct LAN `:6443` / EKS STS `kube-rs` vs Agent-Tunneled `bollard`
 
-- **Decision**: `control-plane` connects directly to LAN Kubernetes API servers on `:6443` via `Option<kube::Client>`, while Bare-Metal and Docker (Standalone & Swarm) workloads execute through `k8s-agent` (`bollard` over `/var/run/docker.sock`).
+- **Decision**: `control-plane` connects directly to LAN Kubernetes `:6443` or AWS EKS (`auth_mode = 'eks_sts'` via pure-Rust STS) via `Option<kube::Client>`, while Bare-Metal and Docker (Standalone & Swarm) workloads execute through `k8s-agent` (`bollard` over `/var/run/docker.sock`).
 - **Rationale**:
-  - Direct `kube-rs` avoids proxying multi-megabyte Pod exec/log streams and K8s watch lists through a second WebSocket hop in Phase 1 LAN deployments.
+  - Direct `kube-rs` avoids proxying multi-megabyte Pod exec/log streams and K8s watch lists through a second WebSocket hop in direct/EKS deployments.
   - Keeping the client optional (`Option<kube::Client>`) allows bare-metal/Docker-only environments to run cleanly without K8s dependencies.
-- **Upgrade Path**: NATted Kubernetes clusters without LAN reachability are deferred to **Phase 2** (K8s-over-Tunnel relay).
+- **Upgrade Path**: NATted Kubernetes clusters without direct/VPC reachability are deferred to **Stage 3 `M3`** (K8s-over-Tunnel relay, superseding prior Phase 2.5).
 
 ## ADR-005: Fixed `4 MiB` `dmesg`-Style Ring Buffer & `memchr` SIMD Scanner
 
@@ -73,12 +73,24 @@
   4. **Cargo `test-support` Feature Isolation**: Gate all test-only insecure HTTP/SSRF/loopback relaxations and helpers behind `#[cfg(any(test, feature = "test-support"))]` so release binaries (`cargo build --release --bin control-plane`, `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) ship zero test bypasses while full CI runs clippy on both `--lib --bins` and `--all-targets --all-features`.
 - **Rationale**: Prevents cross-tenant fallback bugs, fail-open SSRF/TLS configurations, silent default-config drift, and test helper leakage into release artifacts.
 
-## Phase 1 Core vs Phase 2 Future Backlog
+## ADR-010: Stage 1 Multi-AZ HA, Pure-Rust Zero-C Supply Chain (`deny.toml`), mTLS PKI/CRL, 4-Eyes, KMS/OIDC & EKS IaC
 
-- **Phase 1 Core**: All 3 crates (2 binaries), 8 domain modules, 14 tables, 9 frontend routes, and `PostgreSQL` + `Volume/Directory` streaming encrypted backups.
-- **Phase 2 Future Backlog** *(after Phase 1 stabilizes & demand warrants)*:
-  1. `MySQL/MariaDB`, `MongoDB`, and `Valkey` (in-memory RDB snapshot) backup drivers on the shared `zstd + X25519 + AES-256-GCM` streaming pipeline.
-  2. Helm v3 Release UI/API.
-  3. Async LLM Incident RCA assistant.
-  4. GitOps auto-PR & interactive Telegram callback bot.
-  5. Optional S3 `.zst` cold log archive (>200 nodes) & K8s-over-Tunnel relay (NATted K8s clusters without LAN).
+> Cross-reference: [`decision_log.jsonl`](../memory/decision_log.jsonl) (`DEC-011` Stage 1 Waves `1.1–1.5`, `DEC-012` Principal 5-Axis `[SYSTEM_MODEL]` + `epistemic-guard v3.0`, `DEC-013` Cohesion-First Modularity `1600/1200/2400`).
+
+- **Decision**: Expand the 3-crate pure-Rust PG16 architecture across Stage 1 (`0006..0008`, `24` tables) without adding C build toolchains or external cache/broker daemons:
+  1. **Zero-C Supply Chain (`deny.toml`)**: Ban `openssl*`, `aws-lc-*`, `aws-sdk-*`, `aws-config`, `libz-sys`, and `miniz-sys`; implement PKI (`p256`/`rcgen`/`x509-parser`), `EdDSA` JWT (`ed25519-dalek`), `flate2` (`rust_backend`), and AWS SigV4 (KMS/Secrets Manager/STS/RDS IAM/S3) strictly in pure Rust over `rustls + ring`.
+  2. **Multi-AZ HA & Graceful Drain**: Run `:8081` HMAC replica mesh (`HA_MODE=cluster`), PG advisory locks, `LISTEN/NOTIFY`, `UNLOGGED` `node_tunnel_routes` / `ephemeral_tokens` / `auth_rate_limits`, and `SIGTERM` drain (`DRAIN_READY_GRACE_SECS=25`, `DRAIN_TUNNEL_STAGGER_SECS=5`).
+  3. **Zero-Trust Auth, 4-Eyes & Audit Integrity**: Support `EdDSA` JWT + `JWT_VERIFYING_KEYS_JSON`, PKCE OIDC SSO (`user_identities`), `>= 5` failure lockout, `change_requests` 4-Eyes (`0007` constraint), mTLS PKI/CRL (`k8se_` + `:8443` + fail-closed `AGENT_MTLS_PROXY_HEADER_MODE=off`), `6`-key `ALLOWED_SECRET_OVERLAY_KEYS`, HMAC-SHA256 `audit_events` hash chain + S3 Object Lock SIEM (`0008`), fail-closed `METRICS_SCRAPE_TOKEN` `/metrics`, `--migrate-only`/`--healthcheck` Distroless `nonroot` (`65532:65532`) containers, 6-module AWS Terraform, and 2 EKS Helm charts.
+- **Rationale**: Preserves single-DB PG16 operational simplicity and static `musl` portability while meeting enterprise Multi-AZ HA, compliance, and supply-chain gates.
+
+## Stage 1 Baseline (Merged on `HEAD`) vs. Stage 2 & Stage 3 (`M1–M6`)
+
+- **Stage 1 Baseline (`Waves 1.1–1.5` Merged on `main`; Wave 1.6 Verification Next)**: All 3 crates (2 binaries), 8 core + 5 Stage-1 modules, 24 PG16 tables (`0001..0008`), 9 frontend routes, `PostgreSQL` + `Volume/Directory` streaming encrypted backups, Multi-AZ HA, Zero-Trust mTLS/OIDC/4-Eyes/KMS, and AWS EKS IaC.
+- **Stage 2 (NEXT — Pending): Enterprise UI/UX v2 Overhaul**: Self-hosted typography (`Inter`, `JetBrains Mono`), `lucide-vue-next`, `uplot`, `@xterm/xterm` bottom dock, WCAG 2.2 AA 4-tier `tokens.css`, single workspace switcher, Notification Center, dynamic `Ctrl+K`, Onboarding Checklist, Master-Detail Alerts, 2-column Settings, SSO Login buttons, and 5-Gate Live E2E Dark/Light.
+- **Stage 3 (QUEUED — `M1–M6` Starting at Migration `0009`, Superseding Prior `Phase 2.1–2.5`)**:
+  1. **`M1`**: Multi-DB Async Backups (`MySQL/MariaDB`, `MongoDB`, `Valkey` RDB/AOF rollback, `202` jobs, `pre_restore`/rollback, GFS, `auto_verify` — migration `0009+`).
+  2. **`M2`**: Docker Compose/Stacks, Volumes, Networks & Registry Manager.
+  3. **`M3`**: K8s/EKS YAML Editor, Helm v3 Release UI/API, Service Topology, RBAC Inspector & K8s-over-Tunnel NAT relay.
+  4. **`M4`**: Multi-Path `50 GB` `O(log N)` Logs, `.gz`/`.zst` rotated reader, optional S3 `.zst` cold log archive (`> 200` nodes) & OTel Traces UI.
+  5. **`M5`**: DevSecOps Cert Expiry Radar, Config Drift Detection & Automated Credential/Token Rotation.
+  6. **`M6`**: DB Replication HA, Lag Monitoring, Failover Console & Async LLM Incident RCA + Telegram/GitOps workflows.

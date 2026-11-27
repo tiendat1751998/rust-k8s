@@ -50,7 +50,7 @@ flowchart TD
   T015 --> T016
 ```
 
-## 3. Complete Target File Tree (Cohesive `~300–750` LOC; `<= 1,000` prod, `<= 800` `.vue`/`.css`, `<= 1,500` tests)
+## 3. Complete Target File Tree (1 Cohesive Subject/File; `<= 1,600` prod, `<= 1,200` `.vue`/`.css`, `<= 2,400` tests)
 
 ```text
 k8sagents-rust/
@@ -119,7 +119,7 @@ k8sagents-rust/
 
 1. **Lifecycle**: `PENDING` -> `IN_PROGRESS` (on branch `feat/T0XX-...`) -> `COMPLETED` (move task file to [`.agents/tasks/done/`](./done/.gitkeep) and delete merged branch + `git worktree prune`).
 2. **Routing**: Rust tasks route exclusively to `rust-backend-coder`; PostgreSQL DDL to `database-engineer`/`rust-backend-coder`; UI to `frontend-coder`; packaging to `devops`; E2E to `qa-test-engineer`.
-3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` with zero panics, zero mock theater, and cohesion-based Anti-God-File ceilings (`<= 1,000` prod `.rs`/`.ts` excl. inline tests, `<= 800` `.vue`/`.css`, `<= 1,500` tests; no `foo_part2` splits). Production `--release` binaries MUST compile without `test-support`.
+3. **Mandatory Gate**: Every Rust PR passes `cargo fmt --all -- --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace --all-targets --all-features` with zero panics, zero mock theater, and single-subject cohesion (zero multi-struct/`utils` grab-bag files at ANY line count; single cohesive modules up to ~`1,500` prod lines welcome; emergency ceilings `<= 1,600` prod `.rs`/`.ts` excl. inline tests, `<= 1,200` `.vue`/`.css`, `<= 2,400` tests; no `foo_part2` splits). Production `--release` binaries MUST compile without `test-support`.
 
 ### Task Catalog (`001`–`016` — All `16/16` Completed & Archived in `done/`)
 

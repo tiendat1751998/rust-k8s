@@ -94,21 +94,21 @@ jobs:
 
               total = len(raw_text.splitlines())
               if "tests" in rel.parts or "__tests__" in rel.parts or p.name.endswith((".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", "_test.rs")):
-                  if total > 1500:
-                      bad.append((rel.as_posix(), total, 1500, "test"))
+                  if total > 2400:
+                      bad.append((rel.as_posix(), total, 2400, "test"))
               elif p.suffix in {".vue", ".css"}:
-                  if total > 800:
-                      bad.append((rel.as_posix(), total, 800, "vue/css"))
+                  if total > 1200:
+                      bad.append((rel.as_posix(), total, 1200, "vue/css"))
               elif p.suffix == ".rs":
                   m = cfg_test_re.search(raw_text)
                   prod_lines = len(raw_text[:m.start()].splitlines()) if m else total
-                  if prod_lines > 1000:
-                      bad.append((rel.as_posix(), prod_lines, 1000, "rust-prod"))
-                  if total > 1500:
-                      bad.append((rel.as_posix(), total, 1500, "rust-total"))
+                  if prod_lines > 1600:
+                      bad.append((rel.as_posix(), prod_lines, 1600, "rust-prod"))
+                  if total > 2400:
+                      bad.append((rel.as_posix(), total, 2400, "rust-total"))
               elif p.suffix in {".ts", ".tsx"}:
-                  if total > 1000:
-                      bad.append((rel.as_posix(), total, 1000, "ts/tsx"))
+                  if total > 1600:
+                      bad.append((rel.as_posix(), total, 1600, "ts/tsx"))
 
           if bad:
               for path, actual, ceiling, category in bad:

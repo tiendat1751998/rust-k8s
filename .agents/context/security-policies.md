@@ -34,12 +34,15 @@
 - **Step-Up TOTP (`30s` freshness window)**: `/api/v1/auth/step-up` verifies a fresh 6-digit TOTP code, stamps `auth_sessions.totp_verified_at`, and issues a single-use `X-Step-Up-Token` (`ephemeral_tokens`) valid for **`30 seconds`**.
 - **4-Eyes Dual Approval (`change_requests`)**: When `APP_REQUIRE_FOUR_EYES_DEFAULT=true` (or workspace 4-Eyes enabled), sensitive operations additionally require `X-Approval-Request-Id` pointing to an approved `change_requests` row (`approved_by <> requested_by`, payload SHA-256 bound, `0007` check `status NOT IN ('approved','consumed') OR approved_by IS NOT NULL`).
 - **Strictly Step-Up Required On**:
-  1. **Restore Backup** (`POST /api/v1/backups/runs/{id}/restore` — `LIVE on HEAD`)
+  1. **Restore Backup** (`POST /api/v1/backups/runs/{id}/restore` — `LIVE on HEAD`; + optional 4-Eyes)
   2. **Rollback Backup** (`POST /api/v1/backups/runs/{id}/rollback` — `Stage 3 M1 Target — migration 0009+, superseding Phase 2.1`)
-  3. **Delete Cluster / Node** (`DELETE /api/v1/clusters/{id}`, `DELETE /api/v1/hosts/{id}`)
-  4. **Drain Node** (`POST /api/v1/hosts/{id}/drain`)
-  5. **Host PTY** (`GET /api/v1/hosts/{id}/pty`)
-  6. **Issue Agent Enroll Token** (`POST /api/v1/hosts/enroll-tokens`)
+  3. **Delete Backup Policy** (`DELETE /api/v1/backups/policies/{id}` — `admin` + Step-Up + optional 4-Eyes)
+  4. **Delete Cluster / Node** (`DELETE /api/v1/clusters/{id}`, `DELETE /api/v1/hosts/{id}`)
+  5. **Drain Node** (`POST /api/v1/hosts/{id}/drain` — + optional 4-Eyes)
+  6. **Revoke Host Cert & Toggle Host Shell Approval** (`POST /api/v1/hosts/{id}/revoke-cert`, `PATCH /api/v1/hosts/{id}/shell-approval` + optional 4-Eyes)
+  7. **Host PTY & Container Exec WS Ticket** (`GET /api/v1/hosts/{id}/pty` + optional 4-Eyes, `POST /api/v1/auth/ws-ticket` for `exec`/`pty`)
+  8. **Issue Agent Enroll Token** (`POST /api/v1/hosts/enroll-tokens`)
+  9. **Security-Downgrade Workspace Settings & Admin Role Grants** (`PUT /api/v1/settings` `settings.security_downgrade` + optional 4-Eyes; adding/promoting/inviting `admin` on `/workspaces/members*` & `/members/invite` + optional 4-Eyes)
 
 ---
 

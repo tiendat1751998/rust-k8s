@@ -73,7 +73,7 @@ aws ecr create-repository --repository-name k8sagents-agent --image-tag-mutabili
      "MIGRATOR_DATABASE_URL": "postgres://k8sagents_migrator@<RDS_ENDPOINT>:5432/k8sagents?sslmode=verify-full"
    }'
    ```
-   When `RDS_AUTH_MODE=iam`, `control-plane` signs `900s` `rds-db:connect` tokens every `10m` via IRSA (`--migrate-only` jobs do the same using `migrator` IRSA). Note that `--migrate-only` (`MigratorCliConfig`, `crates/control-plane/src/config/migrator_cli.rs:57-76`) reads `MIGRATOR_DATABASE_URL` strictly from pod environment / the `k8sagents-control-plane-migrator` K8s Secret (populated externally or via External Secrets Operator from `k8sagents/migrator`) — NOT via `SECRETS_MANAGER_SECRET_ID` overlay. Also populate `k8sagents-control-plane-runtime` (placeholder/fallback or `METRICS_SCRAPE_TOKEN` if not in SM) via K8s Secret or ESO.
+   When `RDS_AUTH_MODE=iam`, `control-plane` signs `900s` `rds-db:connect` tokens every `10m` via IRSA (`--migrate-only` jobs do the same using `migrator` IRSA). Note that `--migrate-only` (`MigratorCliConfig` `:18-27` and `parse_migrator_cli` `:59-78` in `crates/control-plane/src/config/migrator_cli.rs`) reads `MIGRATOR_DATABASE_URL` strictly from pod environment / the `k8sagents-control-plane-migrator` K8s Secret (populated externally or via External Secrets Operator from `k8sagents/migrator`) — NOT via `SECRETS_MANAGER_SECRET_ID` overlay. Also populate `k8sagents-control-plane-runtime` (placeholder/fallback or `METRICS_SCRAPE_TOKEN` if not in SM) via K8s Secret or ESO.
 
 ---
 

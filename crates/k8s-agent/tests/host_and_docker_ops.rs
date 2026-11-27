@@ -477,3 +477,236 @@ async fn systemd_denylist_and_allowlist_enforce_forbidden_and_docker_env_scrubs_
     assert_eq!(scrubbed[31], "CUSTOM_17=val redis://[REDACTED]@cache:6379");
     assert_eq!(scrubbed[32], "APP_ENV=production");
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn loopback_http_docker_ops_exercises_bollard_list_inspect_restart_and_exec_idle_timeout() {
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let restart_hits = Arc::new(AtomicUsize::new(0));
+    let resize_hits = Arc::new(AtomicUsize::new(0));
+    let restart_srv = Arc::clone(&restart_hits);
+    let resize_srv = Arc::clone(&resize_hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let restart_srv = Arc::clone(&restart_srv);
+            let resize_srv = Arc::clone(&resize_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let route = path.split('?').next().unwrap_or(path);
+                if method == "GET" && route.ends_with("/containers/json") {
+                    let body = json!([{
+                        "Id": "cid-1",
+                        "Names": ["/api-1"],
+                        "Image": "nginx:1.27",
+                        "State": "running",
+                        "Status": "Up 5m",
+                        "Created": 1732680000,
+                        "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}],
+                        "Labels": {"app": "api"}
+                    }])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && route.ends_with("/containers/cid-1/json") {
+                    let body = json!({
+                        "Id": "cid-1",
+                        "Name": "/api-1",
+                        "State": {"Status": "running"},
+                        "RestartCount": 2,
+                        "Created": "2026-11-27T00:00:00Z",
+                        "Config": {
+                            "Image": "nginx:1.27",
+                            "Cmd": ["nginx", "-g", "daemon off;"],
+                            "Env": ["PORT=8080", "DB_PASSWORD=topsecret"]
+                        },
+                        "Mounts": [{"Source": "/var/data", "Destination": "/data"}],
+                        "NetworkSettings": {"Networks": {"bridge": {}}}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && route.ends_with("/containers/cid-1/restart") {
+                    restart_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if method == "POST" && route.ends_with("/containers/cid-1/exec") {
+                    let body = json!({"Id": "exec-1"}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && route.ends_with("/exec/exec-1/start") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nhello password=execsecret\n",
+                        )
+                        .await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else if method == "POST" && route.ends_with("/exec/exec-1/resize") {
+                    resize_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else if method == "GET" && route.ends_with("/exec/exec-1/json") {
+                    let body = json!({"Running": false, "ExitCode": 0}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_millis(250))
+            .expect("loopback HTTP DockerOps connect must succeed");
+    assert_eq!(docker.status(), (true, false));
+
+    let cfg = test_agent_cfg("docker-loopback-01", false);
+    let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+    let (tx, _rx) = mpsc::channel(16);
+    let streams = StreamRegistry::standalone();
+
+    let listed = dispatcher
+        .handle_command_with_context(
+            1,
+            AgentCommand::ListContainers { all: true },
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    match listed {
+        AgentResponse::ContainersList {
+            docker_available,
+            swarm_active,
+            containers,
+        } => {
+            assert!(docker_available);
+            assert!(!swarm_active);
+            assert_eq!(containers.len(), 1);
+            assert_eq!(containers[0].id, "cid-1");
+        }
+        other => panic!("unexpected ListContainers response: {other:?}"),
+    }
+
+    let inspected = dispatcher
+        .handle_command_with_context(
+            2,
+            AgentCommand::InspectContainer {
+                container_id: "cid-1".into(),
+            },
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    match inspected {
+        AgentResponse::ContainerInspect(info) => {
+            assert_eq!(info.id, "cid-1");
+            assert!(info.env.contains(&"DB_PASSWORD=[REDACTED]".to_owned()));
+            assert!(!info.env.iter().any(|v| v.contains("topsecret")));
+        }
+        other => panic!("unexpected InspectContainer response: {other:?}"),
+    }
+
+    let restarted = dispatcher
+        .handle_command_with_context(
+            3,
+            AgentCommand::RestartContainer {
+                container_id: "cid-1".into(),
+            },
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(matches!(restarted, AgentResponse::CommandOk { .. }));
+    assert_eq!(restart_hits.load(Ordering::SeqCst), 1);
+
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    let exec_resp = dispatcher
+        .handle_command_with_context(
+            88,
+            AgentCommand::ExecContainer {
+                container_id: "cid-1".into(),
+                cmd: vec!["/bin/sh".into()],
+                cols: 120,
+                rows: 40,
+            },
+            out_tx,
+            &streams,
+        )
+        .await;
+    assert_eq!(exec_resp, AgentResponse::StreamOpened { stream_id: 88 });
+    assert_eq!(resize_hits.load(Ordering::SeqCst), 1);
+
+    let mut saw_stdout = String::new();
+    let mut saw_close = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = out_rx.recv().await {
+            if frame.kind == FrameKind::StreamData
+                && let Ok(TerminalStreamFrame::Stdout { data_b64 }) =
+                    serde_json::from_slice(&frame.payload)
+            {
+                let bytes = B64.decode(&data_b64).unwrap();
+                saw_stdout.push_str(&String::from_utf8_lossy(&bytes));
+            } else if frame.kind == FrameKind::StreamClose {
+                saw_close = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("exec_idle_timeout (250ms) must close idle exec stream");
+
+    assert!(saw_close);
+    assert!(
+        saw_stdout.contains("hello")
+            && saw_stdout.contains("[REDACTED]")
+            && !saw_stdout.contains("execsecret"),
+        "expected exec stdout redacted, got {saw_stdout:?}"
+    );
+}

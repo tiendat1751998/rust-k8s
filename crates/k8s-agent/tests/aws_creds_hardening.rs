@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::{Duration as ChronoDuration, Utc};
 use common::WorkspaceId;
 use k8s_agent::backup::aws_creds::AwsCredentialProvider;
-use k8s_agent::backup::sigv4::S3WriterError;
+use k8s_agent::backup::s3_writer::S3WriterError;
 use k8s_agent::config::{AgentConfig, AwsEnvConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

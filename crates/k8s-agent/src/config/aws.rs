@@ -25,6 +25,7 @@ pub struct AwsEnvConfig {
     pub ec2_metadata_disabled: bool,
     pub region: Option<String>,
     pub endpoint_url: Option<String>,
+    pub s3_part_size_bytes: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub sts_endpoint_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -59,6 +60,7 @@ impl fmt::Debug for AwsEnvConfig {
             .field("ec2_metadata_disabled", &self.ec2_metadata_disabled)
             .field("region", &self.region)
             .field("endpoint_url", &self.endpoint_url)
+            .field("s3_part_size_bytes", &self.s3_part_size_bytes)
             .finish()
     }
 }
@@ -69,6 +71,7 @@ pub(crate) fn parse_aws_env_config(
     raw_secret_access_key: Option<String>,
     raw_region: Option<String>,
     raw_endpoint: Option<String>,
+    s3_part_size_bytes: usize,
 ) -> Result<AwsEnvConfig, DomainError> {
     let access_key_id = trim_non_empty(raw_access_key_id);
     let secret_access_key = trim_non_empty(raw_secret_access_key).map(SecretString::from);
@@ -117,6 +120,7 @@ pub(crate) fn parse_aws_env_config(
         ec2_metadata_disabled,
         region,
         endpoint_url,
+        s3_part_size_bytes,
         #[cfg(any(test, feature = "test-support"))]
         sts_endpoint_override: None,
         #[cfg(any(test, feature = "test-support"))]

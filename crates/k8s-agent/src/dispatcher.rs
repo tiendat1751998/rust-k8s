@@ -1,9 +1,6 @@
-//! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs) and backoff math.
+//! Edge agent command dispatch (`InspectHost`, host ops, Docker/Swarm, PTY, logs, backups), stream registry, and backoff math.
 
-mod backoff;
-mod backup_exec;
-mod stream_registry;
-
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,21 +8,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, LogBatchItem, LogLevel, TunnelFrame,
+    AgentCommand, AgentResponse, ErrorCode, FrameKind, InStreamRedactor, LogBatchItem, LogLevel,
+    TunnelFrame,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub use backoff::{
-    SessionEndReason, TunnelConnectError, fast_reconnect_delay, next_backoff_duration,
-    next_backoff_duration_with_max,
-};
-use backup_exec::{RunBackupInput, RunRestoreInput, execute_backup_cmd, execute_restore_cmd};
-pub use stream_registry::StreamRegistry;
-
-use crate::backup::BackupRuntimeConfig;
 use crate::backup::aws_creds::AwsCredentialProvider;
+use crate::backup::{
+    BackupRequest, BackupRuntimeConfig, RestoreExecRequest, execute_run_backup, execute_run_restore,
+};
 use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
@@ -36,12 +29,13 @@ use crate::logs_ring::LogRingSlab;
 use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
-use crate::pty_session::{self, DEFAULT_PTY_MAX_DURATION, PtyOpenOpts};
+use crate::pty_session::{self, PtyOpenOpts};
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_BACKOFF_SECS: u64 = 30;
 
 /// Timing configuration governing agent keep-alive pings and reconnect checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +54,149 @@ impl Default for TunnelClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_backoff: DEFAULT_MAX_BACKOFF,
         }
+    }
+}
+
+/// Reason a single outbound tunnel session ended cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndReason {
+    Shutdown,
+    RemoteClosed,
+    ServerDraining,
+    HeartbeatTimeout,
+}
+
+/// Error returned by a single outbound tunnel connection attempt.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TunnelConnectError {
+    #[error("control-plane rejected tunnel handshake with HTTP {status}")]
+    HttpRejected { status: u16, body: String },
+    #[error("tunnel transport error: {0}")]
+    Transport(String),
+}
+
+/// Computes jittered exponential backoff clamped between `500 ms` and `30s` (`1s -> 30s` base).
+pub fn next_backoff_duration(attempt: u32, jitter_unit: f64) -> Duration {
+    next_backoff_duration_with_max(attempt, jitter_unit, Duration::from_secs(MAX_BACKOFF_SECS))
+}
+
+/// Computes jittered exponential backoff clamped between `500 ms` and `max_backoff`.
+pub fn next_backoff_duration_with_max(
+    attempt: u32,
+    jitter_unit: f64,
+    max_backoff: Duration,
+) -> Duration {
+    let max_ms = u64::try_from(max_backoff.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(500);
+    let max_secs = (max_ms / 1000).max(1);
+    let base_secs = 1u64
+        .checked_shl(attempt.min(30))
+        .unwrap_or(max_secs)
+        .min(max_secs);
+    let base_ms = base_secs.saturating_mul(1000).min(max_ms) as f64;
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let jittered_ms = (base_ms * (0.5 + 0.5 * clamped)).round() as u64;
+    Duration::from_millis(jittered_ms.clamp(500, max_ms))
+}
+
+/// Computes uniform `200ms..=2000ms` fast-reconnect jitter after `Close(1001 GoingAway)`.
+pub fn fast_reconnect_delay(jitter_unit: f64) -> Duration {
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    let ms = (200.0 + 1800.0 * clamped).round() as u64;
+    Duration::from_millis(ms.clamp(200, 2000))
+}
+
+#[derive(Clone)]
+struct StreamEntry {
+    tx: mpsc::Sender<TunnelFrame>,
+    cancel: CancellationToken,
+}
+
+/// Active multiplexed stream registry scoped to one tunnel session (`StreamData` / `StreamClose`).
+#[derive(Clone)]
+pub struct StreamRegistry {
+    streams: Arc<Mutex<HashMap<u64, StreamEntry>>>,
+    session_cancel: CancellationToken,
+}
+
+impl StreamRegistry {
+    pub fn new(session_cancel: CancellationToken) -> Self {
+        Self {
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            session_cancel,
+        }
+    }
+
+    pub fn standalone() -> Self {
+        Self::new(CancellationToken::new())
+    }
+
+    pub fn register(
+        &self,
+        stream_id: u64,
+        capacity: usize,
+    ) -> (mpsc::Receiver<TunnelFrame>, CancellationToken) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let cancel = self.session_cancel.child_token();
+        let entry = StreamEntry {
+            tx,
+            cancel: cancel.clone(),
+        };
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(stream_id, entry);
+        (rx, cancel)
+    }
+
+    pub fn dispatch_inbound(&self, frame: TunnelFrame) {
+        let sid = frame.stream_id;
+        let entry = {
+            let mut guard = self
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if frame.kind == FrameKind::StreamClose {
+                guard.remove(&sid)
+            } else {
+                guard.get(&sid).cloned()
+            }
+        };
+        if let Some(entry) = entry {
+            if frame.kind == FrameKind::StreamClose {
+                entry.cancel.cancel();
+            }
+            if let Err(err) = entry.tx.try_send(frame) {
+                tracing::debug!(stream_id = sid, error = %err, "dropped stream input frame");
+            }
+        }
+    }
+
+    pub fn remove(&self, stream_id: u64) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.remove(&stream_id) {
+            entry.cancel.cancel();
+        }
+    }
+
+    pub fn close_all(&self) {
+        self.session_cancel.cancel();
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, entry) in guard.drain() {
+            entry.cancel.cancel();
+        }
+    }
+
+    pub fn session_token(&self) -> &CancellationToken {
+        &self.session_cancel
     }
 }
 
@@ -149,8 +286,9 @@ impl AgentDispatcher {
         telemetry: Arc<AgentTelemetryState>,
         slab: Option<Arc<Mutex<LogRingSlab>>>,
         log_sources: Vec<LogSourceSpec>,
-        docker: DockerOps,
+        mut docker: DockerOps,
     ) -> Self {
+        docker.apply_config_exec_idle_timeout(config.exec_idle_timeout);
         let aws_creds = if config.aws_creds.has_any_source() {
             match AwsCredentialProvider::new(config.aws_creds.clone()) {
                 Ok(provider) => Some(Arc::new(provider)),
@@ -169,7 +307,7 @@ impl AgentDispatcher {
             started_at: Instant::now(),
             #[cfg(any(test, feature = "test-support"))]
             pty_command_override: None,
-            pty_max_duration: DEFAULT_PTY_MAX_DURATION,
+            pty_max_duration: config.pty_max_duration,
             proc_root: config.proc_root.clone(),
             os_release_path: config.os_release_path.clone(),
             os_page_size: config.os_page_size,
@@ -425,7 +563,7 @@ impl CommandHandler for AgentDispatcher {
                 execute_backup_cmd(
                     &self.backup_cfg,
                     &self.backup_sem,
-                    RunBackupInput {
+                    BackupRequest {
                         run_id,
                         policy_id,
                         driver,
@@ -454,7 +592,7 @@ impl CommandHandler for AgentDispatcher {
                 execute_restore_cmd(
                     &self.backup_cfg,
                     &self.backup_sem,
-                    RunRestoreInput {
+                    RestoreExecRequest {
                         run_id,
                         source_run_id,
                         driver,
@@ -475,5 +613,155 @@ impl CommandHandler for AgentDispatcher {
 
     fn on_stream_close(&self, stream_id: u64) {
         self.stream_hub.cancel_stream(stream_id);
+    }
+}
+
+async fn execute_backup_cmd(
+    cfg: &BackupRuntimeConfig,
+    sem: &Arc<Semaphore>,
+    req: BackupRequest,
+) -> AgentResponse {
+    let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
+        return AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: "backup execution semaphore closed".to_owned(),
+        };
+    };
+    match execute_run_backup(cfg, req).await {
+        Ok(manifest) => AgentResponse::BackupManifest(manifest),
+        Err(err) => AgentResponse::Error {
+            code: err.error_code(),
+            message: err.to_string(),
+        },
+    }
+}
+
+async fn execute_restore_cmd(
+    cfg: &BackupRuntimeConfig,
+    sem: &Arc<Semaphore>,
+    req: RestoreExecRequest,
+) -> AgentResponse {
+    let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
+        return AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: "backup execution semaphore closed".to_owned(),
+        };
+    };
+    match execute_run_restore(cfg, req).await {
+        Ok(message) => AgentResponse::CommandOk {
+            message: Some(message),
+            detail: None,
+        },
+        Err(err) => AgentResponse::Error {
+            code: err.error_code(),
+            message: err.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use common::{BackupDestKind, BackupDriver, BackupRunId, PolicyId, SecretRefName};
+
+    #[test]
+    fn backoff_scales_exponentially_with_30s_cap_and_jitter() {
+        assert_eq!(next_backoff_duration(0, 0.0), Duration::from_millis(500));
+        assert_eq!(next_backoff_duration(0, 1.0), Duration::from_secs(1));
+        assert_eq!(next_backoff_duration(1, 1.0), Duration::from_secs(2));
+        assert_eq!(next_backoff_duration(2, 1.0), Duration::from_secs(4));
+        assert_eq!(next_backoff_duration(5, 0.0), Duration::from_secs(15));
+        assert_eq!(next_backoff_duration(5, 1.0), Duration::from_secs(30));
+        assert_eq!(next_backoff_duration(20, 1.0), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff_duration_with_max(7, 1.0, Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            next_backoff_duration_with_max(6, 1.0, Duration::from_secs(120)),
+            Duration::from_secs(64)
+        );
+        assert_eq!(
+            next_backoff_duration_with_max(4, 1.0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_handles_inspect_and_enforces_command_guards() {
+        let cfg = AgentConfig::from_vars([
+            (
+                "CONTROL_PLANE_URL",
+                "ws://127.0.0.1:8080/api/v1/agents/tunnel",
+            ),
+            (
+                "AGENT_AUTH_TOKEN",
+                "k8sa_00000000-0000-0000-0000-000000000001_00",
+            ),
+            ("AGENT_HOSTNAME", "edge-test-01"),
+        ])
+        .unwrap();
+        let dispatcher = AgentDispatcher::from_config(&cfg);
+        let (tx, _rx) = mpsc::channel(4);
+
+        let ok = dispatcher
+            .handle_command(0, AgentCommand::InspectHost {}, tx.clone())
+            .await;
+        match ok {
+            AgentResponse::HostInspect(info) => {
+                assert_eq!(info.hostname, "edge-test-01");
+                assert!(!info.host_shell_enabled);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let logs = dispatcher
+            .handle_command(
+                0,
+                AgentCommand::QueryLogs {
+                    source: None,
+                    query: None,
+                    limit: 10,
+                },
+                tx.clone(),
+            )
+            .await;
+        assert!(matches!(logs, AgentResponse::LogQueryResult { .. }));
+
+        let bad_backup = dispatcher
+            .handle_command(
+                0,
+                AgentCommand::RunBackup {
+                    run_id: BackupRunId::new_v4(),
+                    policy_id: PolicyId::new_v4(),
+                    driver: BackupDriver::Postgres,
+                    target_path_or_db: "db".into(),
+                    secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
+                    x25519_public_key: "pub".into(),
+                    dest_kind: BackupDestKind::LocalNfs,
+                    dest_uri: "/backups".into(),
+                },
+                tx.clone(),
+            )
+            .await;
+        assert!(matches!(
+            bad_backup,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                ..
+            }
+        ));
+
+        let pty_disabled = dispatcher
+            .handle_command(0, AgentCommand::OpenHostPty { cols: 80, rows: 24 }, tx)
+            .await;
+        assert!(matches!(
+            pty_disabled,
+            AgentResponse::Error {
+                code: ErrorCode::HostShellDisabled,
+                ..
+            }
+        ));
     }
 }

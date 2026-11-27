@@ -166,7 +166,7 @@ pub fn pty_stream_router_with_options(
 
 /// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
 #[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(skip(state, headers, ws, ext_ws), fields(node_id = %node_id))]
+#[tracing::instrument(skip(state, query, headers, ws, ext_ws), fields(node_id = %node_id))]
 pub async fn host_pty_ws(
     State(state): State<AppState>,
     meta: PtyAuditMeta,
@@ -194,7 +194,7 @@ pub async fn host_pty_ws(
 
 /// `GET /api/v1/hosts/{id}/pty` (`admin` + `30s` `WsScope::Pty` ticket + `AGENT_ENABLE_HOST_SHELL=true`).
 #[cfg(not(any(test, feature = "test-support")))]
-#[tracing::instrument(skip(state, headers, ws), fields(node_id = %node_id))]
+#[tracing::instrument(skip(state, query, headers, ws), fields(node_id = %node_id))]
 pub async fn host_pty_ws(
     State(state): State<AppState>,
     meta: PtyAuditMeta,

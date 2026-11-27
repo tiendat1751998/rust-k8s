@@ -47,6 +47,7 @@ export interface RequestOptions extends RequestInit {
   stepUpAction?: string;
   stepUpTargetId?: string;
   stepUpSummary?: string;
+  approvalRequestId?: string;
   skipAuthRefresh?: boolean;
   skipStepUp?: boolean;
 }
@@ -246,11 +247,23 @@ async function executeRequest<T>(
   if (opts.stepUpToken && !headers.has('X-Step-Up-Token')) {
     headers.set('X-Step-Up-Token', opts.stepUpToken);
   }
+  if (opts.approvalRequestId?.trim() && !headers.has('X-Approval-Request-Id')) {
+    headers.set('X-Approval-Request-Id', opts.approvalRequestId.trim());
+  }
   if (opts.body && typeof opts.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const { stepUpToken: _su, stepUpAction: _sa, stepUpTargetId: _st, stepUpSummary: _ss, skipAuthRefresh, skipStepUp, ...fetchInit } = opts;
+  const {
+    stepUpToken: _su,
+    stepUpAction: _sa,
+    stepUpTargetId: _st,
+    stepUpSummary: _ss,
+    approvalRequestId: _ar,
+    skipAuthRefresh,
+    skipStepUp,
+    ...fetchInit
+  } = opts;
   const response = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers });
 
   if (response.ok) {

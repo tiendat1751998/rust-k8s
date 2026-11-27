@@ -1,10 +1,10 @@
-# T019: Agent MySQL/MariaDB, MongoDB & Valkey CRC-64/AOF-Rollback Drivers
+# T019: Stage 3 M1 Agent MySQL/MariaDB, MongoDB & Valkey CRC-64/AOF-Rollback Drivers
 
 - **Task ID**: `T019`
 - **Status**: `PENDING`
-- **Wave**: `Wave 6C`
+- **Stage / Wave**: `Stage 3 M1 (Wave 6C — supersedes Phase 2.1)`
 - **Depends On**:
-  - [017-phase2-1-common-contracts-and-migration-0006.md](./017-phase2-1-common-contracts-and-migration-0006.md)
+  - [017-stage3-m1-common-contracts-and-migration-0009.md](./017-stage3-m1-common-contracts-and-migration-0009.md)
   - [018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md)
 - **Assigned Specialist**: `rust-backend-coder`
 - **Mandatory Review Gates**: `reviewer`, `security-engineer`, `performance-engineer`
@@ -12,15 +12,15 @@
 
 ## 1. (a) Goal & Business Purpose
 
-Implement the three new Phase 2.1 streaming backup and safe-restore drivers inside `crates/k8s-agent/src/backup/`: **MySQL/MariaDB** (`mysql_driver.rs`), **MongoDB** (`mongo_driver.rs`), and **Valkey** (`valkey_driver.rs`). Every driver streams directly through `T018`'s Host/`bollard` Docker transport, `storage_guard` throttling/progress emitter, and the existing `64 KB` `zstd + X25519 + AES-256-GCM` encryption pipeline with zero plaintext secrets on disk or CLI arguments.
+Implement the three new Stage 3 `M1` streaming backup and safe-restore drivers inside `crates/k8s-agent/src/backup/`: **MySQL/MariaDB** (`mysql_driver.rs`), **MongoDB** (`mongo_driver.rs`), and **Valkey** (`valkey_driver.rs`). Every driver streams directly through `T018`'s Host/`bollard` Docker transport, `storage_guard` throttling/progress emitter, and the existing `64 KB` `zstd + X25519 + AES-256-GCM` encryption pipeline with zero plaintext secrets on disk or CLI arguments.
 
 ## 2. (b) Exact File Scope & Cross-Task Interfaces (`Consumes` / `Produces`)
 
 - **Consumes (From `T017` & `T018`, plus Existing Agent Crypto/Secrets)**:
   - From `T017`: `BackupDriver::{Mysql, Mongodb, Valkey}`, `BackupDriverOptions`, `BackupJobPhase`, `BackupProgressFrame`
   - From `T018` (disjoint files; wire into `backup/mod.rs` after `T018` lands): `exec_transport::{ExecSpec, spawn_streaming_exec}`, `storage_guard::{check_disk_headroom, BwLimitedReader, BackupProgressEmitter}`
-  - Existing helpers: `crates/k8s-agent/src/backup/crypto_stream.rs`, `secrets::resolve_agent_secret`, `host_ops::ValidatedUnitName` (`crates/common/src/tunnel/command.rs:24`)
-- **Target Files (Cohesive modules; `<= 1,000` prod / `<= 1,500` test LOC)**:
+  - Existing helpers: `crates/k8s-agent/src/backup/crypto_stream.rs`, `crates/k8s-agent/src/backup/mod.rs` (`resolve_agent_secret`), `ValidatedUnitName` (`crates/common/src/tunnel.rs:254`)
+- **Target Files (Cohesion-First: 1 cohesive subject/file; `<= 1,600` prod / `<= 2,400` test lines per `LES-009`)**:
   - `crates/k8s-agent/src/backup/mysql_driver.rs` *(new)* — `mariadb-dump`/`mysqldump` & `mariadb`/`mysql` driver (`Host` + `docker:<container>/<db>`).
   - `crates/k8s-agent/src/backup/mongo_driver.rs` *(new)* — `mongodump`/`mongorestore --archive` driver (`Host` + `docker:<container>/<db>`) with `0600` ephemeral `--config` guard.
   - `crates/k8s-agent/src/backup/valkey_driver.rs` *(new)* — `valkey-cli`/`redis-cli --rdb -` driver, pure-Rust `REDIS` magic + `0xFF` + **CRC-64/Jones** (`0xad93d23594c935a9`) verifier, and AOF-aware stop-then-swap with auto-rollback.

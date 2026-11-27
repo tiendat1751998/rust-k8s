@@ -1,39 +1,39 @@
-# T022: Phase 2.1 Live PostgreSQL 16 Migration, Driver Verification & 5-Gate E2E
+# T022: Stage 3 M1 Live PostgreSQL 16 Migration `0009`, Driver Verification & 5-Gate E2E
 
 - **Task ID**: `T022`
 - **Status**: `PENDING`
-- **Wave**: `Wave 6F`
+- **Stage / Wave**: `Stage 3 M1 (Wave 6F — supersedes Phase 2.1)`
 - **Depends On**:
-  - [017-phase2-1-common-contracts-and-migration-0006.md](./017-phase2-1-common-contracts-and-migration-0006.md)
+  - [017-stage3-m1-common-contracts-and-migration-0009.md](./017-stage3-m1-common-contracts-and-migration-0009.md)
   - [018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md)
   - [019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md)
   - [020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md)
   - [021-phase2-1-vue3-enterprise-backups-console.md](./021-phase2-1-vue3-enterprise-backups-console.md)
 - **Assigned Specialist**: `rust-backend-coder` + `qa-test-engineer`
 - **Mandatory Review Gates**: `reviewer`, `security-engineer`, `performance-engineer`, `qa-test-engineer`
-- **Branch**: `feat/T022-phase2-1-pg16-and-5gate-e2e`
+- **Branch**: `feat/T022-stage3-m1-pg16-and-5gate-e2e`
 
 ## 1. (a) Goal & Business Purpose
 
-Execute end-to-end verification of Phase 2.1 across live PostgreSQL 16 (`10.10.10.133:5432/k8sagents`), Rust workspace integration suites, embedded `rust-embed` Vue 3 production bundle, and the **5-Gate Zero-Theater `chrome-devtools-mcp` E2E sweep** on `:8080/backups` (and affected `/alerts` failure incident integration), ensuring zero mock theater, zero leaked DB rows, and 3-viewport Dark/Light UI perfection.
+Execute end-to-end verification of Stage 3 `M1` *(formerly Phase 2.1)* across live PostgreSQL 16 (`10.10.10.133:5432/k8sagents`), Rust workspace integration suites, embedded `rust-embed` Vue 3 production bundle, and the **5-Gate Zero-Theater `chrome-devtools-mcp` E2E sweep** on `:8080/backups` (and affected `/alerts` failure incident integration), ensuring zero mock theater, zero leaked DB rows, and 3-viewport Dark/Light UI perfection.
 
 ## 2. (b) Exact File Scope & Cross-Task Interfaces (`Consumes` / `Produces`)
 
 - **Consumes**:
-  - All Phase 2.1 implementation artifacts from `T017`–`T021`
+  - All Stage 3 `M1` implementation artifacts from `T017`–`T021`
   - Existing DB & E2E patterns: `crates/control-plane/tests/{backups_pg_flows.rs, backups_pg_tunnel_e2e.rs}`, `.agents/rules/02-pipeline-and-quality-gates.md`
   - Live database config from `.env` (never hardcode DSNs or credentials in test files or scratch scripts!)
-- **Target Files (Cohesive modules; `<= 1,000` prod / `<= 1,500` test LOC)**:
-  - `crates/control-plane/tests/phase2_1_backups_e2e.rs` *(new)* — Live PG16 + `TunnelHub` integration suite covering `0006` RLS, `202 Accepted` async dispatch, `BackupProgressFrame` lease renewal, `pre_restore` + `/rollback`, GFS retention, `/storage/summary`, and failure incident creation + auto-resolve.
+- **Target Files (Cohesion-First: 1 cohesive subject/file; `<= 1,600` prod / `<= 2,400` test lines per `LES-009`)**:
+  - `crates/control-plane/tests/stage3_m1_backups_e2e.rs` *(new)* — Live PG16 + `TunnelHub` integration suite covering `0009` RLS (`24` PG16 tables preserved), `202 Accepted` async dispatch, `BackupProgressFrame` lease renewal, `pre_restore` + `/rollback`, GFS retention, `/storage/summary`, and failure incident creation + auto-resolve.
   - `crates/k8s-agent/tests/backup_drivers.rs` *(extended/verified from `T019`)* — 5 drivers, `docker:<container>/...`, `statvfs` disk guard, `bwlimit_kbps`, RDB **CRC-64/Jones** (`0xad93d23594c935a9`) pass & tamper failure, Valkey AOF stop-then-swap rollback simulation.
-  - `docs/qa-evidence/2026-11-25/phase2-1-backups-e2e/*.png` — Unblurred live `:8080` Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) Dark & Light screenshots covering `/backups` (`?tab=snapshots|policies|storage`), `BackupPolicyDrawer`, `BackupJobLogDrawer`, `RestoreBackupModal`, and `/alerts` failure incident.
+  - `docs/qa-evidence/<DATE>/stage3-m1-backups-e2e/*.png` — Unblurred live `:8080` Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) Dark & Light screenshots covering `/backups` (`?tab=snapshots|policies|storage`), `BackupPolicyDrawer`, `BackupJobLogDrawer`, `RestoreBackupModal`, and `/alerts` failure incident.
   - `.agents/memory/project_state.md` & `.agents/tasks/done/` — Archive completed tasks `T017`–`T022` and update verified metrics after merge.
 
 ## 3. (c) Business Rules, State Machines & Mandatory Edge Cases
 
 1. **Live PG16 Migration & LIFO Hygiene (`10.10.10.133:5432/k8sagents`)**:
-   - Run `0006_phase2_1_enterprise_backups.sql` via `k8sagents_migrator`, verify `app_user` (`NOBYPASSRLS`) obeys `FORCE ROW LEVEL SECURITY` on extended `backup_policies` and `backup_runs`, and verify all integration tests register `t.Cleanup(pool.Close)` (or safe cleanup order) so zero ephemeral test rows remain in `10.10.10.133:5432/k8sagents` after `cargo test`.
-2. **Comprehensive Phase 2.1 Behavioral Matrix**:
+   - Run `0009_stage3_m1_enterprise_backups.sql` via `k8sagents_migrator`, verify `app_user` (`NOBYPASSRLS`) obeys `FORCE ROW LEVEL SECURITY` on extended `backup_policies` and `backup_runs` across all `24` PG16 tables, and verify all integration tests register cleanup guards (`t.Cleanup` / LIFO teardown) so zero ephemeral test rows remain in `10.10.10.133:5432/k8sagents` after `cargo test`.
+2. **Comprehensive Stage 3 `M1` Behavioral Matrix**:
    - **5 Drivers & Exec Transport**: Assert `postgres`, `volume_dir`, `mysql`, `mongodb`, `valkey` command specs + `docker:<container>/<db>` (`postgres|mysql|mongodb`) and `docker:<container>:<container_rdb_path>` (`valkey`) exec + zero secrets in CLI args.
    - **CRC-64/Jones & Valkey Rollback**: Assert 1-bit tampered RDB fails verification; assert live swap `PING` failure restores `.pre-restore.<run_id>/` (`dump.rdb` + `appendonlydir/`) and restarts service.
    - **Async Progress & Lease Renewal**: Assert `POST /trigger`, `/restore`, `/rollback` return `202 Accepted`; `BackupProgressFrame` extends `locked_until` and updates `progress_bytes`, `throughput_bps`, `phase`, `run_metadata.log_tail`.
@@ -58,4 +58,4 @@ cd frontend-vue && npm run type-check && npm run build && npx vitest run
 ```
 - [ ] `cargo fmt`, two-stage `cargo clippy -- -D warnings`, and `cargo test --workspace --all-targets --all-features -- --test-threads=1` pass `100%` (`0` warnings, `0` skipped, `0` leaked PG16 rows).
 - [ ] `frontend-vue` type-check, production build, and Vitest behavioral suite pass `100%`.
-- [ ] Live `:8080` 5-Gate E2E sweep passes across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) Dark & Light modes with `F5` persistence, viewport reset to `1440x900`, and unblurred PNG evidence stored in `docs/qa-evidence/2026-11-25/phase2-1-backups-e2e/` and inspected on main thread.
+- [ ] Live `:8080` 5-Gate E2E sweep passes across Desktop (`1440x900`), Tablet (`768x1024`), and Mobile (`375x812`) Dark & Light modes with `F5` persistence, viewport reset to `1440x900`, and unblurred PNG evidence stored in `docs/qa-evidence/<DATE>/stage3-m1-backups-e2e/` and inspected on main thread.

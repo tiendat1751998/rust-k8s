@@ -103,7 +103,7 @@ cargo build --locked --release --bin control-plane
 
 ### 5.2 Configure Control-Plane Environment & `systemd`
 
-Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]).
+Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]; optional Tier-2 bounds & defaults such as `AUTH_LOCKOUT_*`, `AUTH_*_TTL_*`, `ENROLL_TOKEN_TTL_SECS`, `APPROVAL_DEFAULT_TTL_SECS`, `INVITE_DEFAULT_TTL_SECS`, `PLAYBOOK_DEFAULT_COOLDOWN_SECS`, `TERMINAL_{IDLE_TIMEOUT,MAX_DURATION}_SECS` are parsed strictly in `crates/control-plane/src/config/{auth,ops}.rs`).
 
 Install `/etc/systemd/system/k8s-control-plane.service` matching [`deploy/systemd/k8s-control-plane.service`](../deploy/systemd/k8s-control-plane.service) (`MemoryMax=512M`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`):
 
@@ -138,8 +138,8 @@ ALWAYS deploy bare-metal / VM agents using [`./deploy-agent.sh`](../deploy-agent
 
 Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and configure `secrets.env` with any of the three auth modes accepted by `deploy-agent.sh`:
 - **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens`,
-- **mTLS enrollment token (`k8se_...`, 15m single-use)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic 50% TTL renewal (`POST /api/v1/agents/renew`), **or**
-- **Persisted regular non-symlink `client.crt` + `client.key`** (`root:root` `0:0`, mode `0600`/`0400`) inside `AGENT_MTLS_CERT_DIR`.
+- **mTLS enrollment token (`k8se_...`, `ENROLL_TOKEN_TTL_SECS=900` default)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic `AGENT_MTLS_RENEW_RATIO_PCT=50`% TTL renewal (`POST /api/v1/agents/renew`), committed crash-safely via `staging/READY -> backup/READY -> staging/COMMITTING` in `crates/k8s-agent/src/mtls.rs`, **or**
+- **Persisted regular non-symlink `client.crt` + `client.key`** (`root:root` `0:0`, mode `0600`/`0400`) inside a non-symlink `AGENT_MTLS_CERT_DIR` (alongside transient `staging/` and `backup/` recovery directories).
 
 ```bash
 sudo install -d -m 0750 /etc/k8s-agent /var/lib/k8s-agent/certs
@@ -153,6 +153,11 @@ AGENT_MTLS_CERT_DIR=/var/lib/k8s-agent/certs
 AGENT_HEALTH_BIND=127.0.0.1:9100
 AGENT_ENABLE_HOST_SHELL=false
 AGENT_SECRETS_ENV_PATH=/etc/k8s-agent/secrets.env
+# Agent Tier-2 mTLS renewal trigger & exec/PTY/S3 multipart tunables (config/mod.rs):
+AGENT_MTLS_RENEW_RATIO_PCT=50
+AGENT_EXEC_IDLE_TIMEOUT_SECS=600
+AGENT_PTY_MAX_DURATION_SECS=1800
+AGENT_S3_PART_SIZE_BYTES=5242880
 # Fail-closed root jails: leave empty to reject volume_dir/local_nfs operations
 AGENT_ALLOWED_VOLUME_ROOTS=/var/lib/postgresql,/srv/data
 AGENT_ALLOWED_LOCAL_NFS_ROOTS=/srv/backups
@@ -183,6 +188,7 @@ Install [`deploy/systemd/k8s-agent.service`](../deploy/systemd/k8s-agent.service
    - **`S3_AUDITOR_REGION is required` / `AWS_REGION is required`**: Both `control-plane` and `k8s-agent` fail fast if S3 keys are set without a region.
    - **`volume_dir` / `local_nfs` backup returns `403 Forbidden`**: `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS` are **fail-closed** when empty; explicitly list non-system host roots and check `systemd` `ReadWritePaths`.
    - **`systemd` unit action rejected**: `k8s-agent`, `ssh*`, `dbus`, `reboot`/`poweroff`/`shutdown`/`halt`, and `systemd-*` are permanently blocked; other units must match `AGENT_ALLOWED_SYSTEMD_UNITS` when set.
-   - **`AGENT_MTLS_PROXY_HEADER_MODE` / mTLS `401`**: Proxy cert headers default to `off` (fail-closed) and require `TRUSTED_PROXY_CIDRS` + `AGENT_CA_CERT_*`; check whether the host's cert was revoked via `POST /api/v1/hosts/{id}/revoke-cert`.
+   - **`AGENT_MTLS_PROXY_HEADER_MODE` / mTLS `401` / Torn Renewal**: Proxy cert headers default to `off` (fail-closed) and require `TRUSTED_PROXY_CIDRS` + `AGENT_CA_CERT_*`; check whether the host's cert was revoked via `POST /api/v1/hosts/{id}/revoke-cert` (`30s` tunnel CRL fence). On startup after power loss mid-renewal, `mtls.rs` rejects symlinks and rolls forward (`staging/COMMITTING`) or rolls back (`backup/READY`) automatically.
+   - **`DELETE /api/v1/sessions/terminals/{stream_id}` returns `503`**: In `HA_MODE=cluster`, terminating a remote WebSocket fails closed with `503` if any active or draining peer replica is unreachable over `:8081 POST /internal/ws/terminate`.
    - **`400 INVALID_INPUT: missing required X-Workspace-Id header`**: Pass `-H "X-Workspace-Id: $WORKSPACE_ID"` on every tenant route.
    - **`/metrics` returns `401 Unauthorized`**: Pass `Authorization: Bearer $METRICS_SCRAPE_TOKEN` (unless `METRICS_PUBLIC_ALLOW=true`).

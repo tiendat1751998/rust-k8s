@@ -17,8 +17,18 @@
       ".sql",
       ".vue",
       ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
       ".css",
       ".sh"
+    ],
+    "guardedFilenames": [
+      "cargo.toml",
+      "cargo.lock",
+      "package.json",
+      "dockerfile",
+      "justfile"
     ]
   },
   "readBeforeEditGate": {

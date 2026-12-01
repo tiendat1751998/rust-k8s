@@ -223,3 +223,644 @@ export async function streamPodLogsSse(
     }
   }
 }
+
+export const DOCKER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
+export const APPROVAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const MAX_COMPOSE_YAML_BYTES = 262_144;
+
+export type DockerMountKind = 'volume' | 'bind';
+export type StackStatus =
+  | 'pending'
+  | 'reconciling'
+  | 'running'
+  | 'degraded'
+  | 'failed'
+  | 'stopped'
+  | 'removed'
+  | string;
+
+export interface DockerMountSpec {
+  kind: DockerMountKind;
+  source: string;
+  target: string;
+  read_only: boolean;
+}
+
+export interface DockerPortPublishSpec {
+  host_ip?: string | null;
+  host_port?: number | null;
+  container_port: number;
+  protocol: string;
+}
+
+export interface DockerStackServiceSpec {
+  image: string;
+  command: string[];
+  environment: Record<string, string>;
+  ports: DockerPortPublishSpec[];
+  volumes: DockerMountSpec[];
+  networks: string[];
+  restart_policy?: string | null;
+  replicas: number;
+  labels: Record<string, string>;
+  memory_limit_bytes?: number | null;
+  nano_cpus?: number | null;
+}
+
+export interface DockerStackVolumeSpec {
+  driver?: string | null;
+  driver_opts: Record<string, string>;
+  labels: Record<string, string>;
+  external: boolean;
+}
+
+export interface DockerStackNetworkSpec {
+  driver?: string | null;
+  internal: boolean;
+  attachable: boolean;
+  labels: Record<string, string>;
+  external: boolean;
+}
+
+export interface DockerStackSpec {
+  services: Record<string, DockerStackServiceSpec>;
+  volumes: Record<string, DockerStackVolumeSpec>;
+  networks: Record<string, DockerStackNetworkSpec>;
+}
+
+export interface DockerStackDto {
+  id: string;
+  workspace_id: string;
+  node_id: string;
+  name: string;
+  compose_yaml: string;
+  normalized_spec: DockerStackSpec;
+  spec_sha256: string;
+  status: StackStatus;
+  services_count: number;
+  last_error: string | null;
+  last_reconciled_at: string | null;
+  locked_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DockerStackServiceStatus {
+  name: string;
+  image: string;
+  desired_replicas: number;
+  running_replicas: number;
+  status: string;
+  container_ids: string[];
+}
+
+export interface DockerStackInspectReport {
+  stack_name: string;
+  spec_sha256: string;
+  services: DockerStackServiceStatus[];
+  status: string;
+}
+
+export interface DockerStackGetResponse extends DockerStackDto {
+  live?: DockerStackInspectReport | null;
+}
+
+export interface StackServiceDiff {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  unchanged: string[];
+}
+
+export interface PreviewStackRequest {
+  node_id: string;
+  name: string;
+  compose_yaml: string;
+}
+
+export interface PreviewStackResponse {
+  node_id: string;
+  name: string;
+  spec: DockerStackSpec;
+  spec_sha256: string;
+  has_bind_mounts: boolean;
+  services_count: number;
+  existing_stack_id: string | null;
+  existing_spec_sha256: string | null;
+  diff: StackServiceDiff;
+}
+
+export interface DeployStackRequest {
+  node_id: string;
+  name: string;
+  compose_yaml: string;
+  registry_ids?: string[];
+}
+
+export interface ReconcileStackRequest {
+  registry_ids?: string[];
+}
+
+export interface DeployStackResponse {
+  stack: DockerStackDto;
+  report: DockerStackInspectReport;
+}
+
+export interface DockerStackRemovedReport {
+  stack_name: string;
+  removed_containers: number;
+  removed_networks: number;
+  removed_volumes: number;
+}
+
+export interface ListStacksFilter {
+  cursor?: string;
+  limit?: number;
+  node_id?: string;
+  status?: string;
+}
+
+export interface DockerNodeResourceList<T> {
+  node_id: string;
+  items: T[];
+}
+
+export interface DockerVolumeDto {
+  name: string;
+  driver: string;
+  mountpoint: string;
+  created_at?: string | null;
+  labels: Record<string, string>;
+  scope: string;
+}
+
+export interface CreateDockerVolumeRequest {
+  node_id?: string;
+  name: string;
+  driver?: string;
+  labels?: Record<string, string>;
+}
+
+export interface DockerNetworkDto {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+  internal: boolean;
+  attachable: boolean;
+  containers_count: number;
+  labels: Record<string, string>;
+}
+
+export interface CreateDockerNetworkRequest {
+  node_id?: string;
+  name: string;
+  driver?: 'bridge' | 'overlay';
+  internal?: boolean;
+  attachable?: boolean;
+  labels?: Record<string, string>;
+}
+
+export interface DockerImageDto {
+  id: string;
+  repo_tags: string[];
+  size_bytes: number;
+  created_at: number;
+}
+
+export interface PullDockerImageRequest {
+  node_id?: string;
+  image: string;
+  registry_id?: string | null;
+}
+
+export interface PruneDockerImagesRequest {
+  node_id?: string;
+  dangling_only?: boolean;
+}
+
+export interface DockerPruneReport {
+  removed_count: number;
+  reclaimed_bytes: number;
+  removed_ids: string[];
+}
+
+export interface ApprovalHelperBundle {
+  action_kind: string;
+  target_id: string;
+  canonical_json: string;
+}
+
+export function isReservedNetworkName(raw: string): boolean {
+  const norm = raw.trim().toLowerCase();
+  return norm === 'bridge' || norm === 'host' || norm === 'none';
+}
+
+export function validateDockerResourceName(raw: string, label = 'Name'): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return `${label} is required.`;
+  if (!DOCKER_NAME_REGEX.test(trimmed)) {
+    return `${label} must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ (1–63 chars).`;
+  }
+  return null;
+}
+
+export function validateOptionalApprovalUuid(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return APPROVAL_UUID_REGEX.test(trimmed)
+    ? null
+    : '4-Eyes approval request ID must be a valid UUID.';
+}
+
+export function parseKeyValueLines(raw: string): {
+  labels: Record<string, string>;
+  error: string | null;
+} {
+  const labels: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) {
+      return {
+        labels: {},
+        error: `Label line ${i + 1} ("${line}") must be formatted key=value.`,
+      };
+    }
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (!key) {
+      return { labels: {}, error: `Label line ${i + 1} has an empty key.` };
+    }
+    labels[key] = val;
+  }
+  return { labels, error: null };
+}
+
+export function stackHasBindMounts(spec: DockerStackSpec | null | undefined): boolean {
+  if (!spec?.services) return false;
+  return Object.values(spec.services).some((svc) =>
+    svc.volumes?.some((mount) => mount.kind === 'bind'),
+  );
+}
+
+export function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    for (const k of keys) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) {
+        out[k] = canonicalizeJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function canonicalJsonStringify(value: unknown): string {
+  return JSON.stringify(canonicalizeJsonValue(value));
+}
+
+export function buildApprovalHelper(
+  actionKind: string,
+  targetId: string,
+  payload: Record<string, unknown>,
+): ApprovalHelperBundle {
+  return {
+    action_kind: actionKind,
+    target_id: targetId,
+    canonical_json: canonicalJsonStringify(payload),
+  };
+}
+
+export async function computeCanonicalSha256Hex(value: unknown): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const bytes = new TextEncoder().encode(canonicalJsonStringify(value));
+    const digest = await subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeSortedRegistryIds(ids: string[]): string[] {
+  return Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean))).sort();
+}
+
+export async function listDockerStacks(
+  filter: ListStacksFilter = {},
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerStackDto[]>> {
+  const params = new URLSearchParams();
+  if (filter.cursor) params.set('cursor', filter.cursor);
+  if (filter.limit !== undefined) {
+    params.set('limit', String(Math.min(100, Math.max(1, filter.limit))));
+  }
+  if (filter.node_id) params.set('node_id', filter.node_id);
+  if (filter.status && filter.status !== 'all') params.set('status', filter.status);
+  const qs = params.toString();
+  return apiClient.request<DockerStackDto[]>(
+    `/api/v1/workloads/docker/stacks${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function previewDockerStack(
+  payload: PreviewStackRequest,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<PreviewStackResponse>> {
+  return apiClient.request<PreviewStackResponse>('/api/v1/workloads/docker/stacks/preview', {
+    method: 'POST',
+    body: JSON.stringify({
+      node_id: payload.node_id,
+      name: payload.name.trim(),
+      compose_yaml: payload.compose_yaml,
+    }),
+    signal,
+  });
+}
+
+export async function deployDockerStack(
+  payload: DeployStackRequest,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DeployStackResponse>> {
+  const cleanName = payload.name.trim();
+  const registryIds = normalizeSortedRegistryIds(payload.registry_ids ?? []);
+  return apiClient.request<DeployStackResponse>('/api/v1/workloads/docker/stacks', {
+    method: 'POST',
+    body: JSON.stringify({
+      node_id: payload.node_id,
+      name: cleanName,
+      compose_yaml: payload.compose_yaml,
+      registry_ids: registryIds,
+    }),
+    stepUpToken,
+    approvalRequestId,
+    stepUpAction: 'stack.deploy_bind_mounts',
+    stepUpTargetId: `${payload.node_id}:${cleanName}`,
+    stepUpSummary: `Deploy Compose Stack with Bind Mounts (${cleanName})`,
+  });
+}
+
+export async function getDockerStack(
+  id: string,
+  live = false,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerStackGetResponse>> {
+  const qs = live ? '?live=true' : '';
+  return apiClient.request<DockerStackGetResponse>(
+    `/api/v1/workloads/docker/stacks/${encodeURIComponent(id)}${qs}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function reconcileDockerStack(
+  id: string,
+  payload: ReconcileStackRequest = {},
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DeployStackResponse>> {
+  const registryIds = normalizeSortedRegistryIds(payload.registry_ids ?? []);
+  return apiClient.request<DeployStackResponse>(
+    `/api/v1/workloads/docker/stacks/${encodeURIComponent(id)}/reconcile`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ registry_ids: registryIds }),
+      stepUpToken,
+      approvalRequestId,
+      stepUpAction: 'stack.deploy_bind_mounts',
+      stepUpTargetId: id,
+      stepUpSummary: 'Reconcile Compose Stack with Bind Mounts',
+    },
+  );
+}
+
+export async function deleteDockerStack(
+  id: string,
+  removeVolumes = false,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DockerStackRemovedReport>> {
+  return apiClient.request<DockerStackRemovedReport>(
+    `/api/v1/workloads/docker/stacks/${encodeURIComponent(id)}?remove_volumes=${removeVolumes ? 'true' : 'false'}`,
+    {
+      method: 'DELETE',
+      stepUpToken,
+      approvalRequestId,
+      ...(removeVolumes
+        ? {
+            stepUpAction: 'stack.remove_volumes',
+            stepUpTargetId: id,
+            stepUpSummary: 'Delete Compose Stack & Remove Volumes',
+          }
+        : {}),
+    },
+  );
+}
+
+export async function listDockerVolumes(
+  nodeId?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerNodeResourceList<DockerVolumeDto>>> {
+  const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+  return apiClient.request<DockerNodeResourceList<DockerVolumeDto>>(
+    `/api/v1/workloads/docker/volumes${qs}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function createDockerVolume(
+  payload: CreateDockerVolumeRequest,
+): Promise<ApiEnvelope<DockerVolumeDto>> {
+  const body: CreateDockerVolumeRequest = {
+    name: payload.name.trim(),
+    ...(payload.node_id ? { node_id: payload.node_id } : {}),
+    ...(payload.driver?.trim() ? { driver: payload.driver.trim() } : {}),
+    ...(payload.labels && Object.keys(payload.labels).length > 0 ? { labels: payload.labels } : {}),
+  };
+  return apiClient.request<DockerVolumeDto>('/api/v1/workloads/docker/volumes', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteDockerVolume(
+  name: string,
+  opts: {
+    nodeId?: string;
+    force?: boolean;
+    stepUpToken?: string;
+    approvalRequestId?: string;
+  } = {},
+): Promise<ApiEnvelope<{ removed: boolean; name: string }>> {
+  const cleanName = name.trim();
+  const params = new URLSearchParams();
+  if (opts.nodeId) params.set('node_id', opts.nodeId);
+  if (opts.force) params.set('force', 'true');
+  const qs = params.toString();
+  return apiClient.request<{ removed: boolean; name: string }>(
+    `/api/v1/workloads/docker/volumes/${encodeURIComponent(cleanName)}${qs ? `?${qs}` : ''}`,
+    {
+      method: 'DELETE',
+      stepUpToken: opts.stepUpToken,
+      approvalRequestId: opts.approvalRequestId,
+      stepUpAction: 'volume.remove',
+      stepUpTargetId: opts.nodeId ? `${opts.nodeId}:${cleanName}` : cleanName,
+      stepUpSummary: `Remove Docker Volume (${cleanName})`,
+    },
+  );
+}
+
+export async function pruneDockerVolumes(
+  nodeId?: string,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DockerPruneReport>> {
+  return apiClient.request<DockerPruneReport>('/api/v1/workloads/docker/volumes/prune', {
+    method: 'POST',
+    body: JSON.stringify(nodeId ? { node_id: nodeId } : {}),
+    stepUpToken,
+    approvalRequestId,
+    stepUpAction: 'volume.prune',
+    stepUpTargetId: nodeId,
+    stepUpSummary: 'Prune Unused Docker Volumes',
+  });
+}
+
+export async function listDockerNetworks(
+  nodeId?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerNodeResourceList<DockerNetworkDto>>> {
+  const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+  return apiClient.request<DockerNodeResourceList<DockerNetworkDto>>(
+    `/api/v1/workloads/docker/networks${qs}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function createDockerNetwork(
+  payload: CreateDockerNetworkRequest,
+): Promise<ApiEnvelope<DockerNetworkDto>> {
+  const body: CreateDockerNetworkRequest = {
+    name: payload.name.trim(),
+    ...(payload.node_id ? { node_id: payload.node_id } : {}),
+    ...(payload.driver ? { driver: payload.driver } : {}),
+    internal: Boolean(payload.internal),
+    attachable: Boolean(payload.attachable),
+    ...(payload.labels && Object.keys(payload.labels).length > 0 ? { labels: payload.labels } : {}),
+  };
+  return apiClient.request<DockerNetworkDto>('/api/v1/workloads/docker/networks', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteDockerNetwork(
+  idOrName: string,
+  nodeId?: string,
+): Promise<ApiEnvelope<{ removed: boolean; id_or_name: string }>> {
+  const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+  return apiClient.request<{ removed: boolean; id_or_name: string }>(
+    `/api/v1/workloads/docker/networks/${encodeURIComponent(idOrName.trim())}${qs}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function pruneDockerNetworks(
+  nodeId?: string,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DockerPruneReport>> {
+  return apiClient.request<DockerPruneReport>('/api/v1/workloads/docker/networks/prune', {
+    method: 'POST',
+    body: JSON.stringify(nodeId ? { node_id: nodeId } : {}),
+    stepUpToken,
+    approvalRequestId,
+    stepUpAction: 'network.prune',
+    stepUpTargetId: nodeId,
+    stepUpSummary: 'Prune Unused Docker Networks',
+  });
+}
+
+export async function listDockerImages(
+  nodeId?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<DockerNodeResourceList<DockerImageDto>>> {
+  const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+  return apiClient.request<DockerNodeResourceList<DockerImageDto>>(
+    `/api/v1/workloads/docker/images${qs}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function pullDockerImage(
+  payload: PullDockerImageRequest,
+): Promise<ApiEnvelope<DockerImageDto>> {
+  const body: PullDockerImageRequest = {
+    image: payload.image.trim(),
+    ...(payload.node_id ? { node_id: payload.node_id } : {}),
+    ...(payload.registry_id ? { registry_id: payload.registry_id } : {}),
+  };
+  return apiClient.request<DockerImageDto>('/api/v1/workloads/docker/images/pull', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteDockerImage(
+  imageId: string,
+  opts: {
+    nodeId?: string;
+    force?: boolean;
+    stepUpToken?: string;
+    approvalRequestId?: string;
+  } = {},
+): Promise<ApiEnvelope<{ removed: boolean; image_id: string }>> {
+  const cleanId = imageId.trim();
+  const params = new URLSearchParams();
+  if (opts.nodeId) params.set('node_id', opts.nodeId);
+  if (opts.force) params.set('force', 'true');
+  const qs = params.toString();
+  return apiClient.request<{ removed: boolean; image_id: string }>(
+    `/api/v1/workloads/docker/images/${encodeURIComponent(cleanId)}${qs ? `?${qs}` : ''}`,
+    {
+      method: 'DELETE',
+      stepUpToken: opts.stepUpToken,
+      approvalRequestId: opts.approvalRequestId,
+      stepUpAction: 'image.remove',
+      stepUpTargetId: opts.nodeId ? `${opts.nodeId}:${cleanId}` : cleanId,
+      stepUpSummary: `Remove Docker Image (${cleanId.slice(0, 24)})`,
+    },
+  );
+}
+
+export async function pruneDockerImages(
+  payload: PruneDockerImagesRequest = {},
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<DockerPruneReport>> {
+  return apiClient.request<DockerPruneReport>('/api/v1/workloads/docker/images/prune', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(payload.node_id ? { node_id: payload.node_id } : {}),
+      dangling_only: Boolean(payload.dangling_only),
+    }),
+    stepUpToken,
+    approvalRequestId,
+    stepUpAction: 'image.prune',
+    stepUpTargetId: payload.node_id,
+    stepUpSummary: 'Prune Docker Images',
+  });
+}

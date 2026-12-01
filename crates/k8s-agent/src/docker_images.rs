@@ -1,6 +1,7 @@
 //! `bollard` Docker image list/pull/remove/prune operations with ephemeral in-memory registry auth.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
-use crate::docker_ops::validate_registry_ssrf;
+use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
 
 pub const DOCKER_PULL_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_PULL_PROGRESS_CHUNKS: usize = 100_000;
@@ -52,36 +53,106 @@ pub(crate) fn canonical_image_ref(image: &str) -> String {
     }
 }
 
+/// Extracts the registry host[:port] from an image reference, handling IPv6 brackets and rejecting malformed/SSRF forms.
+pub fn extract_image_registry_host(image: &str) -> Result<&str, String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid image reference".to_owned());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+    {
+        return Err("image reference must not contain URL scheme, query, or fragment".to_owned());
+    }
+    let name_part = match trimmed.split_once('@') {
+        Some((name, digest)) => {
+            if name.is_empty() || digest.is_empty() || digest.contains('@') {
+                return Err("invalid image digest reference".to_owned());
+            }
+            name
+        }
+        None => trimmed,
+    };
+
+    if let Some((first, rest)) = name_part.split_once('/') {
+        if first.is_empty() || rest.is_empty() || first.contains('@') {
+            return Err("invalid image registry reference".to_owned());
+        }
+        if first.starts_with('[') {
+            let Some(close_idx) = first.find(']') else {
+                return Err("unclosed IPv6 bracket in image registry host".to_owned());
+            };
+            if close_idx <= 1 || first[1..close_idx].contains('[') {
+                return Err("invalid IPv6 bracket syntax in image registry host".to_owned());
+            }
+            let suffix = &first[close_idx + 1..];
+            if !suffix.is_empty()
+                && (!suffix.starts_with(':')
+                    || suffix.len() < 2
+                    || !suffix[1..].bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err("invalid port syntax in IPv6 image registry host".to_owned());
+            }
+            return Ok(first);
+        }
+        if first.contains('[') || first.contains(']') {
+            return Err("invalid bracket syntax in image registry host".to_owned());
+        }
+        if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost") {
+            return Ok(first);
+        }
+        return Ok("docker.io");
+    }
+
+    if name_part.contains('[') || name_part.contains(']') || name_part.matches(':').count() > 1 {
+        return Err("invalid bare image reference syntax".to_owned());
+    }
+    let bare_repo = name_part.split(':').next().unwrap_or(name_part);
+    if bare_repo.parse::<IpAddr>().is_ok() || common::is_blocked_domain(bare_repo) {
+        return Err(format!(
+            "SSRF guard blocked bare image repository '{bare_repo}'"
+        ));
+    }
+    Ok("docker.io")
+}
+
 /// Matches `image`'s registry host against the provided `EphemeralRegistryAuth` list.
 pub fn match_registry_auth<'a>(
     image: &str,
     registries: &'a [EphemeralRegistryAuth],
 ) -> Option<&'a EphemeralRegistryAuth> {
-    let image_host = extract_image_registry_host(image);
+    let image_host = extract_image_registry_host(image).ok()?;
     registries
         .iter()
         .find(|auth| registry_hosts_match(image_host, &auth.server_address))
 }
 
-fn extract_image_registry_host(image: &str) -> &str {
-    let trimmed = image.trim();
-    if let Some((first, _rest)) = trimmed.split_once('/')
-        && (first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost"))
-    {
-        return first;
-    }
-    "docker.io"
-}
-
-fn normalize_registry_host(raw: &str) -> &str {
+fn parse_registry_host_port(raw: &str) -> Option<(String, Option<u16>, Option<u16>)> {
     let trimmed = raw.trim();
-    let no_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
-        .unwrap_or(trimmed);
-    no_scheme.split('/').next().unwrap_or(no_scheme)
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&normalized).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, parsed.port(), parsed.port_or_known_default()))
 }
 
 fn is_docker_hub_host(host: &str) -> bool {
@@ -91,10 +162,29 @@ fn is_docker_hub_host(host: &str) -> bool {
     )
 }
 
-fn registry_hosts_match(image_host: &str, server_address: &str) -> bool {
-    let norm_server = normalize_registry_host(server_address);
-    image_host.eq_ignore_ascii_case(norm_server)
-        || (is_docker_hub_host(image_host) && is_docker_hub_host(norm_server))
+/// Verifies `image_host` matches the registry `server_address` host (and port when explicitly specified).
+pub fn registry_hosts_match(image_host: &str, server_address: &str) -> bool {
+    let Some((img_host, img_explicit_port, img_eff_port)) = parse_registry_host_port(image_host)
+    else {
+        return false;
+    };
+    let Some((srv_host, srv_explicit_port, srv_eff_port)) =
+        parse_registry_host_port(server_address)
+    else {
+        return false;
+    };
+
+    if is_docker_hub_host(&img_host) && is_docker_hub_host(&srv_host) {
+        return img_explicit_port.is_none_or(|p| p == 443)
+            && srv_explicit_port.is_none_or(|p| p == 443);
+    }
+    if img_host != srv_host {
+        return false;
+    }
+    if img_explicit_port.is_none() && srv_explicit_port.is_none() {
+        return true;
+    }
+    img_eff_port == srv_eff_port
 }
 
 /// Converts [`EphemeralRegistryAuth`] into in-memory `bollard` [`DockerCredentials`] for a single pull.
@@ -107,13 +197,28 @@ pub fn to_bollard_credentials(auth: &EphemeralRegistryAuth) -> DockerCredentials
     }
 }
 
+fn invalid_input_err(msg: impl Into<String>) -> Box<AgentResponse> {
+    Box::new(AgentResponse::Error {
+        code: ErrorCode::InvalidInput,
+        message: msg.into(),
+    })
+}
+
 pub(crate) async fn pull_image_stream(
     docker: &Docker,
     image: &str,
     auth: Option<&EphemeralRegistryAuth>,
 ) -> Result<(), Box<AgentResponse>> {
+    let image_host = extract_image_registry_host(image).map_err(invalid_input_err)?;
+    validate_registry_ssrf(image_host).await?;
     if let Some(reg) = auth {
-        validate_registry_ssrf(&reg.server_address).await?;
+        validate_registry_auth(reg).await?;
+        if !registry_hosts_match(image_host, &reg.server_address) {
+            return Err(invalid_input_err(format!(
+                "registry credential host '{}' does not match image registry '{image_host}'",
+                reg.server_address
+            )));
+        }
     }
     let (from_image, tag) = split_image_repo_and_tag(image);
     let opts = CreateImageOptions {
@@ -153,6 +258,8 @@ pub(crate) async fn ensure_image_present_for_stack(
     auth: Option<&EphemeralRegistryAuth>,
 ) -> Result<(), Box<AgentResponse>> {
     let trimmed = image.trim();
+    let image_host = extract_image_registry_host(trimmed).map_err(invalid_input_err)?;
+    validate_registry_ssrf(image_host).await?;
     match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_image(trimmed)).await {
         Ok(Ok(_)) => return Ok(()),
         Ok(Err(bollard::errors::Error::DockerResponseServerError {
@@ -195,16 +302,31 @@ pub(crate) async fn pull_docker_image(
     registry: Option<EphemeralRegistryAuth>,
 ) -> AgentResponse {
     let trimmed = image.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
-        return AgentResponse::Error {
-            code: ErrorCode::InvalidInput,
-            message: "invalid image reference".to_owned(),
-        };
-    }
-    if let Some(ref reg) = registry
-        && let Err(resp) = validate_registry_ssrf(&reg.server_address).await
-    {
+    let image_host = match extract_image_registry_host(trimmed) {
+        Ok(h) => h,
+        Err(message) => {
+            return AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message,
+            };
+        }
+    };
+    if let Err(resp) = validate_registry_ssrf(image_host).await {
         return *resp;
+    }
+    if let Some(ref reg) = registry {
+        if let Err(resp) = validate_registry_auth(reg).await {
+            return *resp;
+        }
+        if !registry_hosts_match(image_host, &reg.server_address) {
+            return AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!(
+                    "registry credential host '{}' does not match image registry '{image_host}'",
+                    reg.server_address
+                ),
+            };
+        }
     }
 
     let Ok(_permit) = Arc::clone(op_sem).acquire_owned().await else {
@@ -369,5 +491,44 @@ mod tests {
         assert_eq!(hub.username.as_deref(), Some("hubuser"));
 
         assert!(match_registry_auth("quay.io/coreos/etcd:v3.5", &regs).is_none());
+    }
+
+    #[test]
+    fn extract_registry_host_and_match_enforce_ipv6_and_port_bounds() {
+        assert_eq!(
+            extract_image_registry_host("[fd00:ec2::254]:5000/app:1").unwrap(),
+            "[fd00:ec2::254]:5000"
+        );
+        assert_eq!(
+            extract_image_registry_host("[fd00:ec2::254]/x:1").unwrap(),
+            "[fd00:ec2::254]"
+        );
+        assert_eq!(
+            extract_image_registry_host("169.254.169.254/latest/meta-data:1").unwrap(),
+            "169.254.169.254"
+        );
+        assert_eq!(
+            extract_image_registry_host("metadata.google.internal/x:1").unwrap(),
+            "metadata.google.internal"
+        );
+        assert_eq!(
+            extract_image_registry_host("library/nginx:1.27").unwrap(),
+            "docker.io"
+        );
+        assert!(extract_image_registry_host("http://169.254.169.254/x:1").is_err());
+        assert!(extract_image_registry_host("169.254.169.254:80").is_err());
+
+        assert!(registry_hosts_match(
+            "[2001:db8::1]:5000",
+            "https://[2001:0db8::1]:5000"
+        ));
+        assert!(!registry_hosts_match(
+            "registry.example.com:5000",
+            "https://registry.example.com"
+        ));
+        assert!(!registry_hosts_match(
+            "evil.example.com",
+            "https://registry.example.com"
+        ));
     }
 }

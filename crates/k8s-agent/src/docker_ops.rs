@@ -518,6 +518,17 @@ pub fn check_resolved_registry_ips(host: &str, addrs: &[SocketAddr]) -> Result<(
     Ok(())
 }
 
+/// Validates an [`EphemeralRegistryAuth`] (`tls_verify` vs `http://` and registry host SSRF rules).
+pub async fn validate_registry_auth(reg: &EphemeralRegistryAuth) -> Result<(), Box<AgentResponse>> {
+    let lower = reg.server_address.trim().to_ascii_lowercase();
+    if reg.tls_verify && lower.starts_with("http://") {
+        return Err(invalid_input(
+            "http:// registry server_address requires tls_verify=false",
+        ));
+    }
+    validate_registry_ssrf(&reg.server_address).await
+}
+
 /// Validates a registry `server_address` host against SSRF rules (and resolves DNS in production).
 pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<AgentResponse>> {
     let trimmed = server_address.trim();
@@ -548,6 +559,15 @@ pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<Agen
         format!("https://{trimmed}")
     };
 
+    let after_scheme = normalized
+        .split_once("://")
+        .map_or(normalized.as_str(), |(_, rest)| rest);
+    if after_scheme.ends_with(':') {
+        return Err(invalid_input(
+            "registry server_address missing port after ':'",
+        ));
+    }
+
     let parsed = Url::parse(&normalized)
         .map_err(|err| invalid_input(format!("invalid registry server_address: {err}")))?;
     if !parsed.username().is_empty()
@@ -555,9 +575,10 @@ pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<Agen
         || (parsed.path() != "/" && !parsed.path().is_empty())
         || parsed.query().is_some()
         || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
     {
         return Err(invalid_input(
-            "registry server_address must not contain userinfo, path, query, or fragment",
+            "registry server_address must not contain userinfo, path, query, fragment, or port 0",
         ));
     }
     let host_raw = parsed
@@ -567,20 +588,21 @@ pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<Agen
     let host = host_raw.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port_or_known_default().unwrap_or(443);
 
+    if common::is_blocked_domain(host) {
+        return Err(invalid_input(format!(
+            "SSRF guard blocked internal registry hostname '{host}'"
+        )));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && common::is_ssrf_blocked_ip(ip, &[])
+    {
+        return Err(invalid_input(format!(
+            "SSRF guard blocked registry IP {ip}"
+        )));
+    }
+
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        if common::is_blocked_domain(host) {
-            return Err(invalid_input(format!(
-                "SSRF guard blocked internal registry hostname '{host}'"
-            )));
-        }
-        if let Ok(ip) = host.parse::<IpAddr>()
-            && common::is_ssrf_blocked_ip(ip, &[])
-        {
-            return Err(invalid_input(format!(
-                "SSRF guard blocked registry IP {ip}"
-            )));
-        }
         let addrs: Vec<SocketAddr> = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::net::lookup_host((host, port)),
@@ -595,13 +617,6 @@ pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<Agen
     #[cfg(any(test, feature = "test-support"))]
     {
         let _ = port;
-        if let Ok(ip) = host.parse::<IpAddr>()
-            && common::is_ssrf_blocked_ip_allowing_loopback_for_test(ip, &[])
-        {
-            return Err(invalid_input(format!(
-                "SSRF guard blocked registry IP {ip}"
-            )));
-        }
     }
 
     Ok(())

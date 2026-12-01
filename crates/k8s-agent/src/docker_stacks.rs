@@ -26,9 +26,12 @@ use tokio::sync::Semaphore;
 
 use crate::backup::BackupExecError;
 use crate::backup::path_jail::validate_contained_path;
-use crate::docker_images::{ensure_image_present_for_stack, match_registry_auth};
+use crate::docker_images::{
+    ensure_image_present_for_stack, extract_image_registry_host, match_registry_auth,
+};
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
-use crate::docker_ops::validate_registry_ssrf;
+use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
+use crate::docker_resources::is_reserved_k8sagents_label;
 
 pub const LABEL_MANAGED: &str = "com.k8sagents.managed";
 pub const LABEL_STACK: &str = "com.k8sagents.stack";
@@ -110,9 +113,16 @@ pub fn validate_and_resolve_service_mounts(
                     "AGENT_ALLOWED_VOLUME_ROOTS",
                 )
                 .map_err(map_path_jail_err)?;
+                let jailed_str = jailed.to_string_lossy().into_owned();
+                #[cfg(unix)]
+                if let Err(msg) = validate_safe_bind_source(&jailed_str) {
+                    return Err(invalid_in(format!(
+                        "service '{svc_name}' resolved bind mount rejected: {msg}"
+                    )));
+                }
                 mounts.push(Mount {
                     target: Some(m.target.clone()),
-                    source: Some(jailed.to_string_lossy().into_owned()),
+                    source: Some(jailed_str),
                     typ: Some(MountTypeEnum::BIND),
                     read_only: Some(m.read_only),
                     ..Default::default()
@@ -256,7 +266,19 @@ pub(crate) async fn deploy_docker_stack(
         return *resp;
     }
     for reg in &registries {
-        if let Err(resp) = validate_registry_ssrf(&reg.server_address).await {
+        if let Err(resp) = validate_registry_auth(reg).await {
+            return *resp;
+        }
+    }
+    let mut checked_image_hosts = BTreeSet::new();
+    for svc in spec.services.values() {
+        let image_host = match extract_image_registry_host(&svc.image) {
+            Ok(h) => h,
+            Err(msg) => return *invalid_in(msg),
+        };
+        if checked_image_hosts.insert(image_host)
+            && let Err(resp) = validate_registry_ssrf(image_host).await
+        {
             return *resp;
         }
     }
@@ -568,12 +590,11 @@ pub(crate) async fn remove_docker_stack(
     };
     let mut removed_networks: u32 = 0;
     for net in nets {
-        let matches_stack = net
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(LABEL_STACK))
-            .is_some_and(|v| v == trimmed);
-        if !matches_stack {
+        let is_managed_for_stack = net.labels.as_ref().is_some_and(|l| {
+            l.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+                && l.get(LABEL_STACK).map(String::as_str) == Some(trimmed)
+        });
+        if !is_managed_for_stack {
             continue;
         }
         let Some(net_name) = net.name.as_deref().or(net.id.as_deref()) else {
@@ -610,7 +631,10 @@ pub(crate) async fn remove_docker_stack(
             Err(_) => return timeout_err("list_stack_volumes"),
         };
         for vol in vols {
-            if vol.labels.get(LABEL_STACK).is_some_and(|v| v == trimmed) {
+            let is_managed_for_stack = vol.labels.get(LABEL_MANAGED).map(String::as_str)
+                == Some("true")
+                && vol.labels.get(LABEL_STACK).map(String::as_str) == Some(trimmed);
+            if is_managed_for_stack {
                 let opts = Some(RemoveVolumeOptions { force: true });
                 match tokio::time::timeout(DOCKER_TIMEOUT, docker.remove_volume(&vol.name, opts))
                     .await
@@ -650,6 +674,27 @@ pub(crate) fn validate_deploy_inputs(
         return Err(invalid_in("stack spec must define at least 1 service"));
     }
     spec.validate_bounds().map_err(invalid_in)?;
+    for (svc_name, svc) in &spec.services {
+        if svc.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
+            return Err(invalid_in(format!(
+                "service '{svc_name}' labels starting with 'com.k8sagents.' are reserved"
+            )));
+        }
+    }
+    for (net_name, net) in &spec.networks {
+        if net.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
+            return Err(invalid_in(format!(
+                "network '{net_name}' labels starting with 'com.k8sagents.' are reserved"
+            )));
+        }
+    }
+    for (vol_name, vol) in &spec.volumes {
+        if vol.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
+            return Err(invalid_in(format!(
+                "volume '{vol_name}' labels starting with 'com.k8sagents.' are reserved"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -681,6 +726,7 @@ fn prepare_all_services(
         let mut labels: HashMap<String, String> = svc
             .labels
             .iter()
+            .filter(|(k, _)| !is_reserved_k8sagents_label(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         labels.insert(LABEL_MANAGED.to_owned(), "true".to_owned());
@@ -927,7 +973,10 @@ async fn ensure_stack_networks(
         if existing_names.contains(&scoped_name) {
             continue;
         }
-        let mut labels: HashMap<String, String> = extra_labels.into_iter().collect();
+        let mut labels: HashMap<String, String> = extra_labels
+            .into_iter()
+            .filter(|(k, _)| !is_reserved_k8sagents_label(k))
+            .collect();
         labels.insert(LABEL_MANAGED.to_owned(), "true".to_owned());
         labels.insert(LABEL_STACK.to_owned(), stack_name.to_owned());
         let opts = CreateNetworkOptions {
@@ -999,7 +1048,10 @@ async fn ensure_stack_volumes(
         if existing_names.contains(&scoped_name) {
             continue;
         }
-        let mut labels: HashMap<String, String> = extra_labels.into_iter().collect();
+        let mut labels: HashMap<String, String> = extra_labels
+            .into_iter()
+            .filter(|(k, _)| !is_reserved_k8sagents_label(k))
+            .collect();
         labels.insert(LABEL_MANAGED.to_owned(), "true".to_owned());
         labels.insert(LABEL_STACK.to_owned(), stack_name.to_owned());
         let opts = CreateVolumeOptions {

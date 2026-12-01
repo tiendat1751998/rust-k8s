@@ -1729,3 +1729,298 @@ async fn class3_semaphore_bounds_concurrent_pulls_to_two_and_unavailable_fails_c
         ));
     }
 }
+
+#[tokio::test]
+async fn class2_ssrf_unauth_mismatched_auth_and_label_poisoning_regressions() {
+    let (addr, engine) = spawn_mock_docker_engine().await;
+    let (dispatcher, tx, streams) = build_dispatcher(addr, Vec::new());
+
+    // (a) Unauthenticated PullDockerImage against SSRF targets fails closed with 0 HTTP hits.
+    for blocked_img in [
+        "169.254.169.254/latest/meta-data:1",
+        "10.0.0.5:5000/team/api:1.0",
+        "[fd00:ec2::254]/x:1",
+        "[fd00:ec2::254]:5000/app:1",
+        "metadata.google.internal/x:1",
+        "localhost/x:1",
+    ] {
+        let resp = dispatcher
+            .handle_command_with_context(
+                301,
+                AgentCommand::PullDockerImage {
+                    image: blocked_img.to_owned(),
+                    registry: None,
+                },
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "expected InvalidInput for unauth blocked image '{blocked_img}', got {resp:?}"
+        );
+    }
+
+    // (a2) DeployDockerStack with registries=[] referencing SSRF image hosts fails closed with 0 HTTP hits.
+    for blocked_img in [
+        "169.254.169.254/latest/meta-data:1",
+        "[fd00:ec2::254]/x:1",
+        "metadata.google.internal/x:1",
+    ] {
+        let mut bad_spec = DockerStackSpec::default();
+        let mut svc = sample_service(blocked_img, 1);
+        svc.ports.clear();
+        svc.volumes.clear();
+        svc.networks.clear();
+        bad_spec.services.insert("web".to_owned(), svc);
+        let sha = sha256_hex(&serde_json::to_vec(&bad_spec).unwrap());
+        let resp = dispatcher
+            .handle_command_with_context(
+                302,
+                AgentCommand::DeployDockerStack {
+                    stack_name: "ssrf-stack".to_owned(),
+                    spec_sha256: sha,
+                    spec: bad_spec,
+                    registries: Vec::new(),
+                },
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "expected InvalidInput for unauth stack image '{blocked_img}', got {resp:?}"
+        );
+    }
+
+    // (b) Mismatched image host/port vs registry auth, and http:// with tls_verify=true, fail closed with 0 HTTP hits.
+    let mismatch_cases = [
+        (
+            "ghcr.io/acme/app:1.0",
+            EphemeralRegistryAuth {
+                server_address: "https://registry.example.com".to_owned(),
+                username: Some("bot".to_owned()),
+                secret: Zeroizing::new("never_send_secret_1".to_owned()),
+                tls_verify: true,
+            },
+        ),
+        (
+            "registry.example.com:5000/acme/app:1.0",
+            EphemeralRegistryAuth {
+                server_address: "https://registry.example.com".to_owned(),
+                username: Some("bot".to_owned()),
+                secret: Zeroizing::new("never_send_secret_2".to_owned()),
+                tls_verify: true,
+            },
+        ),
+        (
+            "registry.example.com/acme/app:1.0",
+            EphemeralRegistryAuth {
+                server_address: "http://registry.example.com".to_owned(),
+                username: Some("bot".to_owned()),
+                secret: Zeroizing::new("never_send_secret_3".to_owned()),
+                tls_verify: true,
+            },
+        ),
+    ];
+    for (img, auth) in mismatch_cases {
+        let resp = dispatcher
+            .handle_command_with_context(
+                303,
+                AgentCommand::PullDockerImage {
+                    image: img.to_owned(),
+                    registry: Some(auth),
+                },
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "expected InvalidInput for '{img}', got {resp:?}"
+        );
+    }
+
+    // (c1) Standalone CreateDockerVolume / CreateDockerNetwork / DeployDockerStack reject com.k8sagents.* labels.
+    for bad_key in ["com.k8sagents.stack", "COM.K8SAGENTS.MANAGED"] {
+        let vol_resp = dispatcher
+            .handle_command_with_context(
+                304,
+                AgentCommand::CreateDockerVolume {
+                    name: "poison-vol".to_owned(),
+                    driver: Some("local".to_owned()),
+                    labels: BTreeMap::from([(bad_key.to_owned(), "prod-sec".to_owned())]),
+                },
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(matches!(
+            vol_resp,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                ..
+            }
+        ));
+
+        let net_resp = dispatcher
+            .handle_command_with_context(
+                305,
+                AgentCommand::CreateDockerNetwork {
+                    name: "poison-net".to_owned(),
+                    driver: Some("bridge".to_owned()),
+                    internal: false,
+                    attachable: false,
+                    labels: BTreeMap::from([(bad_key.to_owned(), "prod-sec".to_owned())]),
+                },
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(matches!(
+            net_resp,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                ..
+            }
+        ));
+    }
+
+    let mut poison_stack = DockerStackSpec::default();
+    let mut poison_svc = sample_service("alpine:3.20", 1);
+    poison_svc.ports.clear();
+    poison_svc.volumes.clear();
+    poison_svc.networks.clear();
+    poison_svc
+        .labels
+        .insert("com.k8sagents.managed".to_owned(), "false".to_owned());
+    poison_stack.services.insert("web".to_owned(), poison_svc);
+    let poison_sha = sha256_hex(&serde_json::to_vec(&poison_stack).unwrap());
+    let poison_deploy = dispatcher
+        .handle_command_with_context(
+            306,
+            AgentCommand::DeployDockerStack {
+                stack_name: "poison-stack".to_owned(),
+                spec_sha256: poison_sha,
+                spec: poison_stack,
+                registries: Vec::new(),
+            },
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(matches!(
+        poison_deploy,
+        AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            ..
+        }
+    ));
+
+    // All rejections above must happen before ANY call reaches the Docker Engine.
+    {
+        let guard = engine.lock().unwrap();
+        assert_eq!(guard.http_hits.load(Ordering::SeqCst), 0);
+        assert!(guard.captured_registry_auth.is_empty());
+    }
+
+    // (c2) RemoveDockerStack requires BOTH com.k8sagents.managed=true AND com.k8sagents.stack=<stack>.
+    let mut sec_spec = DockerStackSpec::default();
+    let mut sec_svc = sample_service("alpine:3.20", 1);
+    sec_svc.ports.clear();
+    sec_svc.volumes.clear();
+    sec_spec.services.insert("app".to_owned(), sec_svc);
+    sec_spec
+        .volumes
+        .insert("managed_vol".to_owned(), DockerStackVolumeSpec::default());
+    sec_spec
+        .networks
+        .insert("frontend".to_owned(), DockerStackNetworkSpec::default());
+    let sec_sha = sha256_hex(&serde_json::to_vec(&sec_spec).unwrap());
+    let dep = dispatcher
+        .handle_command_with_context(
+            307,
+            AgentCommand::DeployDockerStack {
+                stack_name: "prod-sec".to_owned(),
+                spec_sha256: sec_sha,
+                spec: sec_spec,
+                registries: Vec::new(),
+            },
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(matches!(dep, AgentResponse::DockerStackDeployed(_)));
+
+    // Inject unmanaged volume & network carrying com.k8sagents.stack=prod-sec WITHOUT com.k8sagents.managed=true.
+    {
+        let mut guard = engine.lock().unwrap();
+        guard.volumes.push(StoredVolume {
+            name: "unmanaged-user-vol".to_owned(),
+            driver: "local".to_owned(),
+            labels: HashMap::from([("com.k8sagents.stack".to_owned(), "prod-sec".to_owned())]),
+            in_use: false,
+        });
+        guard.networks.push(StoredNetwork {
+            id: "net-unmanaged".to_owned(),
+            name: "unmanaged-user-net".to_owned(),
+            driver: "bridge".to_owned(),
+            internal: false,
+            attachable: false,
+            labels: HashMap::from([("com.k8sagents.stack".to_owned(), "prod-sec".to_owned())]),
+            containers: HashMap::new(),
+        });
+    }
+
+    let removed = dispatcher
+        .handle_command_with_context(
+            308,
+            AgentCommand::RemoveDockerStack {
+                stack_name: "prod-sec".to_owned(),
+                remove_volumes: true,
+            },
+            tx,
+            &streams,
+        )
+        .await;
+    assert_eq!(
+        removed,
+        AgentResponse::DockerStackRemoved {
+            stack_name: "prod-sec".to_owned(),
+            removed_containers: 1,
+            removed_networks: 1,
+            removed_volumes: 1,
+        }
+    );
+
+    let guard = engine.lock().unwrap();
+    assert!(
+        guard.volumes.iter().any(|v| v.name == "unmanaged-user-vol"),
+        "unmanaged volume without com.k8sagents.managed=true must NOT be deleted"
+    );
+    assert!(
+        guard
+            .networks
+            .iter()
+            .any(|n| n.name == "unmanaged-user-net"),
+        "unmanaged network without com.k8sagents.managed=true must NOT be deleted"
+    );
+}

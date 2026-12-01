@@ -31,6 +31,9 @@ function closeDrawer(): void {
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && props.open) {
+    if (document.body.querySelector('.modal-backdrop')) {
+      return;
+    }
     event.preventDefault();
     closeDrawer();
   }

@@ -414,3 +414,56 @@ export function truncateDigest(hash: string | null | undefined, length = 12): st
 export function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
 }
+
+export function clusterConnectionModeLabel(mode: string | null | undefined): string {
+  switch ((mode ?? 'direct').trim().toLowerCase()) {
+    case 'agent_tunnel':
+      return 'Tunnel Relay';
+    case 'direct':
+      return 'Direct API';
+    default:
+      return capitalizeLabel(mode);
+  }
+}
+
+export function clusterAuthModeLabel(mode: string | null | undefined): string {
+  switch ((mode ?? 'kubeconfig').trim().toLowerCase()) {
+    case 'in_cluster_sa':
+      return 'In-Cluster SA';
+    case 'eks_sts':
+      return 'EKS STS';
+    case 'kubeconfig':
+      return 'Kubeconfig';
+    default:
+      return capitalizeLabel(mode);
+  }
+}
+
+export function k8sDiffActionLabel(action: string | null | undefined): string {
+  switch ((action ?? '').trim().toLowerCase()) {
+    case 'create':
+      return 'Create';
+    case 'update':
+    case 'configure':
+      return 'Configure';
+    case 'unchanged':
+      return 'Unchanged';
+    default:
+      return capitalizeLabel(action);
+  }
+}
+
+export function helmStatusLabel(status: string | null | undefined): string {
+  if (!status) return '--';
+  return capitalizeLabel(status);
+}
+
+export function helmStatusTone(
+  status: string | null | undefined,
+): 'online' | 'warning' | 'offline' | 'neutral' {
+  const norm = (status ?? '').trim().toLowerCase();
+  if (norm === 'deployed') return 'online';
+  if (norm === 'failed') return 'offline';
+  if (norm.startsWith('pending') || norm === 'uninstalling') return 'warning';
+  return 'neutral';
+}

@@ -2,7 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { apiClient, requireWorkspaceId } from '@/api/client';
-import { listConnectedAgents, listHosts, type ConnectedAgentDto, type HostSummaryDto } from '@/api/hosts';
+import {
+  listClusters,
+  listConnectedAgents,
+  listHosts,
+  type ClusterSummaryDto,
+  type ConnectedAgentDto,
+  type HostSummaryDto,
+} from '@/api/hosts';
 import { listRegistries, type ContainerRegistryDto } from '@/api/registries';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
 import {
@@ -26,8 +33,11 @@ import OperationalTable, { type TableColumn } from '@/components/common/Operatio
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import ScaleModal from '@/components/workloads/ScaleModal.vue';
-import ApplyYamlModal from '@/components/workloads/ApplyYamlModal.vue';
+import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
+import HelmReleasesTab from '@/components/workloads/HelmReleasesTab.vue';
+import K8sTopologyTab from '@/components/workloads/K8sTopologyTab.vue';
+import K8sRbacTab from '@/components/workloads/K8sRbacTab.vue';
 import StacksTab from '@/components/workloads/StacksTab.vue';
 import StackDeployModal from '@/components/workloads/StackDeployModal.vue';
 import VolumesNetworksTab, { type ResourceSubMode } from '@/components/workloads/VolumesNetworksTab.vue';
@@ -42,6 +52,7 @@ import {
 } from '@/utils/format';
 
 type WorkloadsSection = 'workloads' | 'stacks' | 'resources' | 'images';
+type K8sSubView = 'resources' | 'helm' | 'topology' | 'rbac';
 type WorkloadsTab = 'deployments' | 'containers' | 'explorer';
 
 const WORKBENCH_SECTIONS: { id: WorkloadsSection; label: string }[] = [
@@ -49,6 +60,13 @@ const WORKBENCH_SECTIONS: { id: WorkloadsSection; label: string }[] = [
   { id: 'stacks', label: 'Compose Stacks' },
   { id: 'resources', label: 'Volumes & Networks' },
   { id: 'images', label: 'Images & Registries' },
+];
+
+const K8S_SUBVIEWS: { id: K8sSubView; label: string }[] = [
+  { id: 'resources', label: 'Resources' },
+  { id: 'helm', label: 'Helm Releases' },
+  { id: 'topology', label: 'Topology' },
+  { id: 'rbac', label: 'RBAC' },
 ];
 
 function resolveInitialSection(sectionQuery: unknown, tabQuery: unknown): WorkloadsSection {
@@ -61,6 +79,16 @@ function resolveInitialSection(sectionQuery: unknown, tabQuery: unknown): Worklo
   return 'workloads';
 }
 
+function resolveK8sSubView(k8sViewQuery: unknown, sectionQuery: unknown): K8sSubView {
+  if (k8sViewQuery === 'helm' || k8sViewQuery === 'topology' || k8sViewQuery === 'rbac' || k8sViewQuery === 'resources') {
+    return k8sViewQuery;
+  }
+  if (sectionQuery === 'helm' || sectionQuery === 'topology' || sectionQuery === 'rbac') {
+    return sectionQuery;
+  }
+  return 'resources';
+}
+
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -69,6 +97,9 @@ const terminalStore = useTerminalStore();
 
 const activeSection = ref<WorkloadsSection>(
   resolveInitialSection(route.query.section, route.query.tab),
+);
+const k8sSubView = ref<K8sSubView>(
+  resolveK8sSubView(route.query.k8s_view, route.query.section),
 );
 const activeTab = ref<WorkloadsTab>(
   route.query.tab === 'containers' || route.query.tab === 'explorer' ? route.query.tab : 'deployments',
@@ -79,6 +110,7 @@ const imagesSubMode = ref<ImagesSubMode>('registries');
 const k8sConfigured = ref(true);
 const items = ref<WorkloadSummary[]>([]);
 const hosts = ref<HostSummaryDto[]>([]);
+const clusters = ref<ClusterSummaryDto[]>([]);
 const connectedAgents = ref<ConnectedAgentDto[]>([]);
 const stacks = ref<DockerStackDto[]>([]);
 const registries = ref<ContainerRegistryDto[]>([]);
@@ -104,6 +136,9 @@ const stackDeployOpen = ref(false);
 const editingStack = ref<DockerStackDto | null>(null);
 const resourcesTabRef = ref<InstanceType<typeof VolumesNetworksTab> | null>(null);
 const imagesTabRef = ref<InstanceType<typeof ImagesRegistriesTab> | null>(null);
+const helmTabRef = ref<InstanceType<typeof HelmReleasesTab> | null>(null);
+const topoTabRef = ref<InstanceType<typeof K8sTopologyTab> | null>(null);
+const rbacTabRef = ref<InstanceType<typeof K8sRbacTab> | null>(null);
 
 let controller: AbortController | null = null;
 let loadEpoch = 0;
@@ -128,9 +163,10 @@ const logsRouteFor = (w: WorkloadSummary) => ({
 });
 
 watch(
-  () => [route.query.section, route.query.tab] as const,
-  ([sec, tab]) => {
+  () => [route.query.section, route.query.tab, route.query.k8s_view] as const,
+  ([sec, tab, kv]) => {
     activeSection.value = resolveInitialSection(sec, tab);
+    k8sSubView.value = resolveK8sSubView(kv, sec);
     if (tab === 'deployments' || tab === 'containers' || tab === 'explorer') {
       activeTab.value = tab;
     }
@@ -141,14 +177,35 @@ async function selectSection(sec: WorkloadsSection): Promise<void> {
   activeSection.value = sec;
   const nextQuery: Record<string, string> = {};
   for (const [k, v] of Object.entries(route.query)) {
-    if (typeof v === 'string' && k !== 'section' && k !== 'tab') {
+    if (typeof v === 'string' && k !== 'section' && k !== 'tab' && k !== 'k8s_view') {
       nextQuery[k] = v;
     }
   }
   if (sec === 'workloads') {
-    nextQuery.tab = activeTab.value;
+    if (k8sSubView.value !== 'resources') {
+      nextQuery.k8s_view = k8sSubView.value;
+    } else {
+      nextQuery.tab = activeTab.value;
+    }
   } else {
     nextQuery.section = sec;
+  }
+  await router.replace({ query: nextQuery });
+}
+
+async function selectK8sSubView(sub: K8sSubView): Promise<void> {
+  activeSection.value = 'workloads';
+  k8sSubView.value = sub;
+  const nextQuery: Record<string, string> = {};
+  for (const [k, v] of Object.entries(route.query)) {
+    if (typeof v === 'string' && k !== 'section' && k !== 'tab' && k !== 'k8s_view') {
+      nextQuery[k] = v;
+    }
+  }
+  if (sub === 'resources') {
+    nextQuery.tab = activeTab.value;
+  } else {
+    nextQuery.k8s_view = sub;
   }
   await router.replace({ query: nextQuery });
 }
@@ -306,11 +363,12 @@ async function loadAllWorkloads(): Promise<void> {
   registriesError.value = null;
 
   try {
-    const [wlRes, hostRes, agentsRes, stacksRes, regsRes, settingsRes] = await Promise.all([
+    const [wlRes, hostRes, clsRes, agentsRes, stacksRes, regsRes, settingsRes] = await Promise.all([
       listWorkloads({ cluster_id: app.selectedClusterId, limit: 100 }, reqController.signal).catch(
         (err) => ({ err }),
       ),
       listHosts({ limit: 100 }, reqController.signal).catch(() => null),
+      listClusters(100, reqController.signal).catch(() => null),
       listConnectedAgents(reqController.signal).catch(() => null),
       listDockerStacks({ limit: 100 }, reqController.signal).catch((err) => ({ err })),
       listRegistries({ limit: 100 }, reqController.signal).catch((err) => ({ err })),
@@ -335,6 +393,10 @@ async function loadAllWorkloads(): Promise<void> {
     }
 
     if (hostRes?.data) hosts.value = hostRes.data;
+    if (clsRes?.data) {
+      clusters.value = Array.isArray(clsRes.data) ? clsRes.data : [];
+      app.availableClusters = clusters.value.map((c) => ({ id: c.id, name: c.name }));
+    }
     if (agentsRes?.data) connectedAgents.value = agentsRes.data;
     workspaceSettings.value = settingsRes?.data ?? null;
 
@@ -408,6 +470,20 @@ async function refreshStacksOnly(): Promise<void> {
 }
 
 function handleRefreshActive(): void {
+  if (activeSection.value === 'workloads') {
+    if (k8sSubView.value === 'helm') {
+      void helmTabRef.value?.refresh();
+      return;
+    }
+    if (k8sSubView.value === 'topology') {
+      void topoTabRef.value?.refresh();
+      return;
+    }
+    if (k8sSubView.value === 'rbac') {
+      void rbacTabRef.value?.refresh();
+      return;
+    }
+  }
   if (activeSection.value === 'resources') {
     void resourcesTabRef.value?.refresh();
     return;
@@ -538,6 +614,7 @@ watch(
     controller?.abort();
     items.value = [];
     hosts.value = [];
+    clusters.value = [];
     connectedAgents.value = [];
     stacks.value = [];
     registries.value = [];
@@ -570,9 +647,10 @@ onUnmounted(() => {
     >
       <template #actions>
         <button
-          v-if="activeSection === 'workloads' && auth.isOperatorOrHigher && activeTab !== 'containers' && k8sConfigured"
+          v-if="activeSection === 'workloads' && k8sSubView === 'resources' && auth.isOperatorOrHigher && activeTab !== 'containers' && k8sConfigured"
           type="button"
           class="btn btn-primary btn-sm"
+          data-testid="open-k8s-apply-btn"
           @click="applyOpen = true"
         >
           <BaseIcon name="plus" :size="14" /><span>Deploy YAML</span>
@@ -649,73 +727,124 @@ onUnmounted(() => {
 
     <CompactSummaryStrip :items="summaryItems" />
 
-    <!-- Section 1: Existing Unified Workloads -->
+    <!-- Section 1: Unified Workloads + K8s Workbench -->
     <template v-if="activeSection === 'workloads'">
-      <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
-
-      <FilterToolbar v-model:search="search" search-placeholder="Search workloads, images, namespaces...">
-        <template #filters>
-          <select v-if="activeTab !== 'containers'" v-model="app.selectedNamespace" class="select select-sm filter-sel font-mono" aria-label="Namespace filter">
-            <option value="all">All Namespaces</option>
-            <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
-          </select>
-          <select v-if="activeTab === 'explorer'" v-model="explorerKind" class="select select-sm filter-sel" aria-label="Resource kind filter">
-            <option value="all">All Kinds</option><option value="pod">Pods</option><option value="service">Services</option><option value="configmap">ConfigMaps</option>
-          </select>
-          <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
-            <option value="all">All Statuses</option><option value="healthy">Healthy</option><option value="degraded">Degraded</option>
-          </select>
-        </template>
-      </FilterToolbar>
-
-      <div v-if="showK8sUnconfigured" class="card k8s-empty">
-        <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
-        <p class="empty-sub">Attach a direct LAN Kubernetes API (:6443) or kubeconfig in Nodes &amp; Clusters to manage Deployments and Pods.</p>
-        <router-link to="/hosts?tab=clusters" class="btn btn-primary btn-sm">Configure Cluster</router-link>
+      <div class="k8s-subview-row">
+        <div class="segmented-control workbench-switcher" role="group" aria-label="Kubernetes Workbench Views">
+          <button
+            v-for="sub in K8S_SUBVIEWS"
+            :key="sub.id"
+            type="button"
+            class="segmented-btn"
+            :class="{ 'is-active': k8sSubView === sub.id }"
+            :aria-pressed="k8sSubView === sub.id"
+            :data-testid="`k8s-subview-${sub.id}`"
+            @click="selectK8sSubView(sub.id)"
+          >
+            {{ sub.label }}
+          </button>
+        </div>
       </div>
 
-      <OperationalTable v-else :columns="activeColumns" :rows="(visibleRows as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No workloads found" empty-description="Attach a Kubernetes cluster or Docker edge node in Nodes & Clusters." @retry="loadAllWorkloads">
-        <template #empty-actions>
-          <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
-        </template>
-        <template #cell-name="{ row }">
-          <div class="wl-name-cell">
-            <span class="font-semibold">{{ asWorkload(row).name }}</span>
-            <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
-          </div>
-        </template>
-        <template #cell-kind="{ row }"><span class="badge badge-k8s">{{ workloadKindLabel(asWorkload(row).kind) }}</span></template>
-        <template #cell-runtime="{ row }"><span class="badge" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ runtimeLabel(asWorkload(row).runtime) }}</span></template>
-        <template #cell-ready="{ row }">
-          {{ asWorkload(row).replicas_desired !== null ? `${asWorkload(row).replicas_ready ?? 0} / ${asWorkload(row).replicas_desired}` : '--' }}
-        </template>
-        <template #cell-image="{ row }"><span class="truncate img-col">{{ asWorkload(row).image ?? '--' }}</span></template>
-        <template #cell-status="{ row }"><StatusDot :status="asWorkload(row).status" /></template>
-        <template #cell-age="{ row }">{{ formatRelativeTime(asWorkload(row).created_at) }}</template>
-        <template #cell-actions="{ row }">
-          <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
-            <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" data-testid="wl-scale-btn" @click="scaleTarget = asWorkload(row)">Scale</button>
-            <button v-if="canRestart(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRestart(asWorkload(row))">Restart</button>
-            <button v-if="canRollback(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRollback(asWorkload(row))">Rollback</button>
-            <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec WS</button>
-            <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
-          </div>
-        </template>
-        <template #mobile-card="{ row }">
-          <div class="m-head"><span class="font-semibold truncate">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
-          <div class="m-meta font-mono">
-            <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
-            <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
-            <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
-            <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
-            <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
-          </div>
-        </template>
-      </OperationalTable>
+      <template v-if="k8sSubView === 'resources'">
+        <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+
+        <FilterToolbar v-model:search="search" search-placeholder="Search workloads, images, namespaces...">
+          <template #filters>
+            <select v-if="activeTab !== 'containers'" v-model="app.selectedNamespace" class="select select-sm filter-sel font-mono" aria-label="Namespace filter">
+              <option value="all">All Namespaces</option>
+              <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
+            </select>
+            <select v-if="activeTab === 'explorer'" v-model="explorerKind" class="select select-sm filter-sel" aria-label="Resource kind filter">
+              <option value="all">All Kinds</option><option value="pod">Pods</option><option value="service">Services</option><option value="configmap">ConfigMaps</option>
+            </select>
+            <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
+              <option value="all">All Statuses</option><option value="healthy">Healthy</option><option value="degraded">Degraded</option>
+            </select>
+          </template>
+        </FilterToolbar>
+
+        <div v-if="showK8sUnconfigured" class="card k8s-empty">
+          <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
+          <p class="empty-sub">Attach a direct LAN Kubernetes API (:6443) or kubeconfig in Nodes &amp; Clusters to manage Deployments and Pods.</p>
+          <router-link to="/hosts?tab=clusters" class="btn btn-primary btn-sm">Configure Cluster</router-link>
+        </div>
+
+        <OperationalTable v-else :columns="activeColumns" :rows="(visibleRows as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No workloads found" empty-description="Attach a Kubernetes cluster or Docker edge node in Nodes & Clusters." @retry="loadAllWorkloads">
+          <template #empty-actions>
+            <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
+          </template>
+          <template #cell-name="{ row }">
+            <div class="wl-name-cell">
+              <span class="font-semibold">{{ asWorkload(row).name }}</span>
+              <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
+            </div>
+          </template>
+          <template #cell-kind="{ row }"><span class="badge badge-k8s">{{ workloadKindLabel(asWorkload(row).kind) }}</span></template>
+          <template #cell-runtime="{ row }"><span class="badge" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ runtimeLabel(asWorkload(row).runtime) }}</span></template>
+          <template #cell-ready="{ row }">
+            {{ asWorkload(row).replicas_desired !== null ? `${asWorkload(row).replicas_ready ?? 0} / ${asWorkload(row).replicas_desired}` : '--' }}
+          </template>
+          <template #cell-image="{ row }"><span class="truncate img-col">{{ asWorkload(row).image ?? '--' }}</span></template>
+          <template #cell-status="{ row }"><StatusDot :status="asWorkload(row).status" /></template>
+          <template #cell-age="{ row }">{{ formatRelativeTime(asWorkload(row).created_at) }}</template>
+          <template #cell-actions="{ row }">
+            <div class="row-actions">
+              <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
+              <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" data-testid="wl-scale-btn" @click="scaleTarget = asWorkload(row)">Scale</button>
+              <button v-if="canRestart(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRestart(asWorkload(row))">Restart</button>
+              <button v-if="canRollback(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRollback(asWorkload(row))">Rollback</button>
+              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec WS</button>
+              <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
+            </div>
+          </template>
+          <template #mobile-card="{ row }">
+            <div class="m-head"><span class="font-semibold truncate">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
+            <div class="m-meta font-mono">
+              <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
+              <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
+              <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
+              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
+              <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
+            </div>
+          </template>
+        </OperationalTable>
+      </template>
+
+      <HelmReleasesTab
+        v-else-if="k8sSubView === 'helm'"
+        ref="helmTabRef"
+        :clusters="clusters"
+        :selected-cluster-id="app.selectedClusterId"
+        :selected-namespace="app.selectedNamespace"
+        :is-admin="auth.isAdmin"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        :require-four-eyes="requireFourEyes"
+        :workspace-id="auth.workspaceId"
+        @notice="actionNotice = $event"
+        @error="errorMessage = $event"
+      />
+
+      <K8sTopologyTab
+        v-else-if="k8sSubView === 'topology'"
+        ref="topoTabRef"
+        :clusters="clusters"
+        :selected-cluster-id="app.selectedClusterId"
+        :selected-namespace="app.selectedNamespace"
+        :workspace-id="auth.workspaceId"
+      />
+
+      <K8sRbacTab
+        v-else
+        ref="rbacTabRef"
+        :clusters="clusters"
+        :selected-cluster-id="app.selectedClusterId"
+        :selected-namespace="app.selectedNamespace"
+        :workspace-id="auth.workspaceId"
+      />
     </template>
 
     <!-- Section 2: Compose Stacks -->
@@ -772,7 +901,15 @@ onUnmounted(() => {
     />
 
     <ScaleModal :open="Boolean(scaleTarget)" :workload="scaleTarget" :cluster-id="app.selectedClusterId" @close="scaleTarget = null" @scaled="actionNotice = 'Workload scale updated.'; loadAllWorkloads()" />
-    <ApplyYamlModal :open="applyOpen" :default-namespace="app.selectedNamespace" :cluster-id="app.selectedClusterId" @close="applyOpen = false" @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()" />
+    <K8sApplyYamlModal
+      :open="applyOpen"
+      :default-namespace="app.selectedNamespace"
+      :cluster-id="app.selectedClusterId"
+      :clusters="clusters"
+      :require-four-eyes="requireFourEyes"
+      @close="applyOpen = false"
+      @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()"
+    />
     <WorkloadInspectorDrawer :open="Boolean(inspectTarget)" :workload="inspectTarget" :cluster-id="app.selectedClusterId" @close="inspectTarget = null" />
     <StackDeployModal
       :open="stackDeployOpen"
@@ -787,7 +924,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.workbench-nav-row { display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.workbench-nav-row, .k8s-subview-row { display: flex; align-items: center; min-width: 0; max-width: 100%; }
 .workbench-switcher { max-width: 100%; }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }

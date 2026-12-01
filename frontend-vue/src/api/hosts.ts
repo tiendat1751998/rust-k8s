@@ -1,8 +1,16 @@
+import {
+  buildApprovalHelper,
+  type ApprovalHelperBundle,
+} from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
 import type { NodeStatus, RuntimeKind } from '@/api/telemetry';
 
 export type ClusterKind = 'kubernetes' | 'docker_swarm';
 export type ClusterStatus = 'healthy' | 'degraded' | 'unreachable' | 'unknown';
+export type ClusterConnectionMode = 'direct' | 'agent_tunnel';
+export type ClusterAuthMode = 'kubeconfig' | 'eks_sts' | 'in_cluster_sa';
+
+export const DEFAULT_IN_CLUSTER_ENDPOINT = 'https://kubernetes.default.svc:443';
 
 export interface HostSummaryDto {
   id: string;
@@ -70,6 +78,11 @@ export interface ClusterSummaryDto {
   id: string;
   name: string;
   kind: ClusterKind;
+  auth_mode?: ClusterAuthMode;
+  connection_mode?: ClusterConnectionMode;
+  relay_node_id?: string | null;
+  eks_cluster_name?: string | null;
+  aws_region?: string | null;
   api_endpoint: string | null;
   has_credentials: boolean;
   status: ClusterStatus;
@@ -82,9 +95,35 @@ export interface ClusterSummaryDto {
 export interface CreateClusterRequest {
   name: string;
   kind: ClusterKind;
+  auth_mode?: ClusterAuthMode;
+  connection_mode?: ClusterConnectionMode;
+  relay_node_id?: string | null;
   api_endpoint?: string | null;
+  endpoint_url?: string | null;
   kubeconfig?: string | null;
   bearer_token?: string | null;
+  eks_cluster_name?: string | null;
+  aws_region?: string | null;
+  eks_assume_role_arn?: string | null;
+  eks_external_id?: string | null;
+  ca_cert_pem?: string | null;
+}
+
+export interface UpdateClusterRequest {
+  name?: string | null;
+  auth_mode?: ClusterAuthMode | null;
+  connection_mode?: ClusterConnectionMode | null;
+  relay_node_id?: string | null;
+  api_endpoint?: string | null;
+  endpoint_url?: string | null;
+  kubeconfig?: string | null;
+  bearer_token?: string | null;
+  eks_cluster_name?: string | null;
+  aws_region?: string | null;
+  eks_assume_role_arn?: string | null;
+  eks_external_id?: string | null;
+  ca_cert_pem?: string | null;
+  clear_credentials?: boolean;
 }
 
 export interface ListHostsFilter {
@@ -94,6 +133,113 @@ export interface ListHostsFilter {
   runtime_kind?: RuntimeKind;
   cluster_id?: string;
   q?: string;
+}
+
+export function extractKubeconfigServer(rawKubeconfig: string | null | undefined): string | null {
+  const trimmed = rawKubeconfig?.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        clusters?: Array<{ cluster?: { server?: unknown } }>;
+      };
+      if (Array.isArray(parsed.clusters)) {
+        for (const entry of parsed.clusters) {
+          if (typeof entry?.cluster?.server === 'string' && entry.cluster.server.trim()) {
+            return entry.cluster.server.trim();
+          }
+        }
+      }
+    } catch {
+      // Fall through to line-based extraction for YAML/malformed input.
+    }
+  }
+
+  for (const line of trimmed.split(/\r?\n/)) {
+    const match = line.trim().match(/^(?:-\s*)?server\s*:\s*(.+)$/);
+    if (!match?.[1]) continue;
+    let raw = match[1].trim();
+    if (
+      (raw.startsWith('"') && raw.indexOf('"', 1) > 1) ||
+      (raw.startsWith("'") && raw.indexOf("'", 1) > 1)
+    ) {
+      const quote = raw[0];
+      raw = raw.slice(1, raw.indexOf(quote, 1)).trim();
+    } else {
+      raw = raw.replace(/\s+#.*$/, '').trim();
+    }
+    if (raw) return raw;
+  }
+  return null;
+}
+
+export function normalizeClusterEndpointPreview(
+  rawEndpoint: string | null | undefined,
+  authMode: ClusterAuthMode,
+  kind: 'kubernetes' | 'docker_swarm' = 'kubernetes',
+  rawKubeconfig?: string | null,
+): string | null {
+  let trimmed = rawEndpoint?.trim() ?? '';
+  if (!trimmed && kind === 'kubernetes' && authMode === 'kubeconfig') {
+    trimmed = extractKubeconfigServer(rawKubeconfig) ?? '';
+  }
+  if (!trimmed) {
+    return kind === 'kubernetes' && authMode === 'in_cluster_sa'
+      ? DEFAULT_IN_CLUSTER_ENDPOINT
+      : null;
+  }
+  if (kind === 'docker_swarm') {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const defaultPort = authMode === 'kubeconfig' ? '6443' : '443';
+    const port = parsed.port || defaultPort;
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+    return `${parsed.protocol}//${parsed.hostname}:${port}${path}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+export function buildClusterMutateApprovalHelper(opts: {
+  mode: 'create' | 'update';
+  cluster_id?: string;
+  name: string;
+  kind?: 'kubernetes' | 'docker_swarm';
+  kubeconfig?: string | null;
+  connection_mode: ClusterConnectionMode;
+  relay_node_id: string | null;
+  auth_mode: ClusterAuthMode;
+  api_endpoint: string | null;
+}): ApprovalHelperBundle {
+  const cleanName = opts.name.trim();
+  const normalizedEp = normalizeClusterEndpointPreview(
+    opts.api_endpoint,
+    opts.auth_mode,
+    opts.kind ?? 'kubernetes',
+    opts.kubeconfig,
+  );
+  const relayNodeId = opts.connection_mode === 'agent_tunnel' ? opts.relay_node_id : null;
+  if (opts.mode === 'update') {
+    const cid = (opts.cluster_id ?? '').trim();
+    return buildApprovalHelper('cluster.mutate', cid, {
+      cluster_id: cid,
+      name: cleanName,
+      connection_mode: opts.connection_mode,
+      relay_node_id: relayNodeId,
+      auth_mode: opts.auth_mode,
+      api_endpoint: normalizedEp,
+    });
+  }
+  return buildApprovalHelper('cluster.mutate', cleanName, {
+    name: cleanName,
+    connection_mode: opts.connection_mode,
+    relay_node_id: relayNodeId,
+    auth_mode: opts.auth_mode,
+    api_endpoint: normalizedEp,
+  });
 }
 
 export async function listHosts(
@@ -175,10 +321,40 @@ export async function listClusters(
 
 export async function createCluster(
   payload: CreateClusterRequest,
+  stepUpToken?: string,
+  approvalRequestId?: string,
 ): Promise<ApiEnvelope<ClusterSummaryDto>> {
+  const isTunnel = payload.connection_mode === 'agent_tunnel';
+  const cleanName = payload.name.trim();
   return apiClient.request<ClusterSummaryDto>('/api/v1/clusters', {
     method: 'POST',
     body: JSON.stringify(payload),
+    stepUpToken,
+    approvalRequestId,
+    ...(isTunnel
+      ? {
+          stepUpAction: 'cluster.mutate',
+          stepUpTargetId: cleanName,
+          stepUpSummary: `Register Tunnel Relay Cluster (${cleanName})`,
+        }
+      : {}),
+  });
+}
+
+export async function updateCluster(
+  clusterId: string,
+  payload: UpdateClusterRequest,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+): Promise<ApiEnvelope<ClusterSummaryDto>> {
+  return apiClient.request<ClusterSummaryDto>(`/api/v1/clusters/${encodeURIComponent(clusterId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+    stepUpToken,
+    approvalRequestId,
+    stepUpAction: 'cluster.mutate',
+    stepUpTargetId: clusterId,
+    stepUpSummary: `Update Cluster Topology (${payload.name?.trim() || clusterId.slice(0, 8)})`,
   });
 }
 

@@ -1,14 +1,18 @@
-//! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `volume_dir`).
+//! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `mysql`, `mongodb`, `valkey`, `volume_dir`).
 
 pub mod aws_creds;
 pub mod codec;
 pub mod crypto_stream;
 pub mod exec_transport;
+pub mod mongo_driver;
+pub mod mysql_driver;
 pub mod path_jail;
 pub mod pg_driver;
+pub mod rdb_verifier;
 pub mod s3_writer;
 pub mod storage_guard;
 pub mod tar_guard;
+pub mod valkey_driver;
 pub mod volume_tar;
 
 use std::collections::HashMap;
@@ -35,7 +39,9 @@ use crypto_stream::{
     BackupCryptoError, decrypt_stream, encrypt_stream, parse_x25519_private_key,
     parse_x25519_public_key,
 };
-use exec_transport::AbortOnDrop;
+use exec_transport::{AbortOnDrop, ValkeyTarget};
+use mongo_driver::{execute_mongo_backup, execute_mongo_restore};
+use mysql_driver::{execute_mysql_backup, execute_mysql_restore};
 pub use pg_driver::{PgCommandSpec, build_pg_dump_spec, build_pg_restore_spec};
 use pg_driver::{PostgresRestoreStream, execute_postgres_backup, execute_postgres_restore};
 use s3_writer::{
@@ -43,6 +49,7 @@ use s3_writer::{
     upload_s3_from_receiver, validate_local_nfs_dir,
 };
 use storage_guard::{BackupProgressEmitter, BwLimitedReader, check_disk_headroom};
+use valkey_driver::{execute_valkey_backup, execute_valkey_restore};
 use volume_tar::{
     VolumeTarError, atomic_swap_staging_dir, pack_volume_dir, prepare_staging_dir_with_headroom,
     unpack_volume_dir,
@@ -141,6 +148,7 @@ pub struct BackupExecOptions {
     pub docker: Option<DockerOps>,
     pub docker_sock_path: Option<PathBuf>,
     pub min_free_bytes: Option<u64>,
+    pub allowed_systemd_units: Vec<String>,
 }
 
 /// Verifies a Unix file mode has zero group/world permissions (`(mode & 0o077) == 0`).
@@ -294,6 +302,13 @@ impl Read for BlockingChannelReader {
     }
 }
 
+pub(crate) struct DriverRestoreStream {
+    pub(crate) rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    pub(crate) priv_key: Zeroizing<[u8; 32]>,
+    pub(crate) expected_manifest: [u8; 32],
+    pub(crate) deadline: tokio::time::Instant,
+}
+
 pub(crate) fn remaining_budget(
     deadline: tokio::time::Instant,
     op: &str,
@@ -332,15 +347,6 @@ pub async fn execute_run_backup_with_options(
         &opts.driver_options,
     )
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
-
-    if matches!(
-        req.driver,
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
-    ) {
-        return Err(BackupExecError::InvalidInput(
-            "driver implementation pending Wave 6B/6C".to_owned(),
-        ));
-    }
 
     let validated_vol_src = if req.driver == BackupDriver::VolumeDir {
         Some(path_jail::validate_contained_path(
@@ -389,10 +395,14 @@ pub async fn execute_run_backup_with_options(
             BackupDriver::Postgres => {
                 execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
             }
-            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
-                Err(BackupExecError::InvalidInput(
-                    "driver implementation pending Wave 6B/6C".to_owned(),
-                ))
+            BackupDriver::Mysql => {
+                execute_mysql_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+            }
+            BackupDriver::Mongodb => {
+                execute_mongo_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+            }
+            BackupDriver::Valkey => {
+                execute_valkey_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
             }
         }
     };
@@ -572,21 +582,24 @@ pub async fn execute_run_restore_with_options(
     )
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
 
-    if matches!(
-        req.driver,
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
-    ) {
-        return Err(BackupExecError::InvalidInput(
-            "driver implementation pending Wave 6B/6C".to_owned(),
-        ));
-    }
-
     let validated_vol_target = if req.driver == BackupDriver::VolumeDir {
         Some(path_jail::validate_contained_path(
             Path::new(&req.target_path_or_db),
             &cfg.allowed_volume_roots,
             "AGENT_ALLOWED_VOLUME_ROOTS",
         )?)
+    } else {
+        None
+    };
+    let validated_valkey_host_dir = if req.driver == BackupDriver::Valkey {
+        match ValkeyTarget::parse(&req.target_path_or_db)? {
+            ValkeyTarget::Host { rdb_path, .. } => {
+                let checked =
+                    path_jail::validate_valkey_host_rdb_path(&rdb_path, &cfg.allowed_volume_roots)?;
+                checked.parent().map(Path::to_path_buf)
+            }
+            ValkeyTarget::Docker { .. } => None,
+        }
     } else {
         None
     };
@@ -601,6 +614,9 @@ pub async fn execute_run_restore_with_options(
             .and_then(|p| p.parent())
             .map(Path::to_path_buf),
         BackupDriver::Postgres => Some(std::env::temp_dir().join("agent_restore_staging")),
+        BackupDriver::Valkey if !req.dry_run => {
+            Some(validated_valkey_host_dir.unwrap_or_else(std::env::temp_dir))
+        }
         _ => None,
     };
     if let Some(ref check_path) = headroom_target
@@ -741,10 +757,50 @@ pub async fn execute_run_restore_with_options(
                 )
                 .await
             }
-            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
-                Err(BackupExecError::InvalidInput(
-                    "driver implementation pending Wave 6B/6C".to_owned(),
-                ))
+            BackupDriver::Mysql => {
+                execute_mysql_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    DriverRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
+                    &emitter,
+                )
+                .await
+            }
+            BackupDriver::Mongodb => {
+                execute_mongo_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    DriverRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
+                    &emitter,
+                )
+                .await
+            }
+            BackupDriver::Valkey => {
+                execute_valkey_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    DriverRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
+                    &emitter,
+                )
+                .await
             }
         };
 
@@ -816,4 +872,227 @@ fn build_s3_client_for_backup(
     Err(BackupExecError::InvalidInput(
         "S3 writer credentials not configured on agent".into(),
     ))
+}
+
+pub(super) struct ProgressReader<R> {
+    pub(super) inner: R,
+    pub(super) emitter: BackupProgressEmitter,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if n > 0 {
+            self.emitter.record_bytes(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+pub(super) struct ProgressWriter<W> {
+    pub(super) inner: W,
+    pub(super) emitter: BackupProgressEmitter,
+}
+
+impl<W: Write> Write for ProgressWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.emitter.record_bytes(n as u64);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(super) fn is_missing_binary_error(err: &BackupExecError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("exited with code 127")
+        || msg.contains("exit status: 127")
+        || msg.contains("executable file not found")
+        || msg.contains("not found in $path")
+        || msg.contains("no such file or directory")
+        || msg.contains("program not found")
+        || msg.contains("cannot find the file specified")
+}
+
+#[cfg(unix)]
+pub(super) fn resolve_bollard_client_shared(
+    docker: Option<&DockerOps>,
+    explicit_sock: Option<&Path>,
+) -> Result<bollard::Docker, BackupExecError> {
+    if let Some(existing) = docker.and_then(DockerOps::client) {
+        return Ok(existing.clone());
+    }
+    let sock_path = explicit_sock
+        .or_else(|| {
+            docker
+                .map(DockerOps::sock_path)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .unwrap_or_else(|| Path::new(crate::config::DEFAULT_DOCKER_SOCK_PATH));
+    if !sock_path.exists() {
+        return Err(BackupExecError::Process(format!(
+            "docker socket '{}' not found",
+            sock_path.display()
+        )));
+    }
+    let sock_str = sock_path.to_str().ok_or_else(|| {
+        BackupExecError::InvalidInput("docker socket path must be valid UTF-8".to_owned())
+    })?;
+    bollard::Docker::connect_with_unix(sock_str, 30, bollard::API_DEFAULT_VERSION).map_err(|err| {
+        BackupExecError::Process(format!(
+            "failed connecting docker socket '{}': {err}",
+            sock_path.display()
+        ))
+    })
+}
+
+#[cfg(all(not(unix), any(test, feature = "test-support")))]
+pub(super) fn resolve_bollard_client_shared(
+    docker: Option<&DockerOps>,
+    _explicit_sock: Option<&Path>,
+) -> Result<bollard::Docker, BackupExecError> {
+    if let Some(existing) = docker.and_then(DockerOps::client) {
+        return Ok(existing.clone());
+    }
+    Err(BackupExecError::InvalidInput(
+        "docker container operation requires Unix Docker daemon".to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_deadline_fails_closed_for_mysql_mongo_valkey_when_expired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let expired = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let ws_id = WorkspaceId::new_v4();
+        let cfg = BackupRuntimeConfig {
+            workspace_id: ws_id,
+            secrets_env_path: None,
+            s3_writer: None,
+            aws_creds: None,
+            secret_overrides: HashMap::from([
+                (
+                    "MYSQL_DSN".into(),
+                    SecretString::from("mysql://u:p@127.0.0.1:3306/app"),
+                ),
+                (
+                    "MONGO_DSN".into(),
+                    SecretString::from("mongodb://u:p@127.0.0.1:27017/app"),
+                ),
+                (
+                    "VALKEY_DSN".into(),
+                    SecretString::from("redis://:p@127.0.0.1:6379"),
+                ),
+            ]),
+            allowed_volume_roots: Vec::new(),
+            allowed_local_nfs_roots: Vec::new(),
+        };
+        let mysql_sec = SecretRefName::parse("env:MYSQL_DSN")?;
+        let mongo_sec = SecretRefName::parse("env:MONGO_DSN")?;
+        let valkey_sec = SecretRefName::parse("env:VALKEY_DSN")?;
+        let run_id = BackupRunId::new_v4();
+        let emitter = BackupProgressEmitter::new(run_id, None);
+        let opts = BackupExecOptions::default();
+        let mk_bk = |driver: BackupDriver, target: &str, secret_ref: SecretRefName| BackupRequest {
+            run_id,
+            policy_id: PolicyId::new_v4(),
+            driver,
+            target_path_or_db: target.to_owned(),
+            secret_ref,
+            x25519_public_key: "11".repeat(32),
+            dest_kind: BackupDestKind::LocalNfs,
+            dest_uri: "/tmp/unused".to_owned(),
+        };
+
+        let my_bk = execute_mysql_backup(
+            &cfg,
+            &mk_bk(BackupDriver::Mysql, "app", mysql_sec.clone()),
+            &opts,
+            [0x11u8; 32],
+            &emitter,
+            expired,
+        )
+        .await;
+        assert!(matches!(my_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+
+        let mg_bk = execute_mongo_backup(
+            &cfg,
+            &mk_bk(BackupDriver::Mongodb, "app", mongo_sec.clone()),
+            &opts,
+            [0x11u8; 32],
+            &emitter,
+            expired,
+        )
+        .await;
+        assert!(matches!(mg_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+
+        let vk_bk = execute_valkey_backup(
+            &cfg,
+            &mk_bk(
+                BackupDriver::Valkey,
+                "docker:vk-1:/data/dump.rdb",
+                valkey_sec.clone(),
+            ),
+            &opts,
+            [0x11u8; 32],
+            &emitter,
+            expired,
+        )
+        .await;
+        assert!(matches!(vk_bk, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+
+        let mk_rs =
+            |driver: BackupDriver, target: &str, secret_ref: SecretRefName, dry_run: bool| {
+                let (_tx, rx_in) = mpsc::channel(1);
+                (
+                    RestoreExecRequest {
+                        run_id,
+                        source_run_id: BackupRunId::new_v4(),
+                        driver,
+                        target_path_or_db: target.to_owned(),
+                        secret_ref,
+                        dest_kind: BackupDestKind::LocalNfs,
+                        artifact_uri: "/tmp/unused.enc".to_owned(),
+                        dry_run,
+                        x25519_private_key: SecretString::from("22".repeat(32)),
+                        presigned_get_url: None,
+                        expected_sha256_manifest: Some("33".repeat(32)),
+                    },
+                    DriverRestoreStream {
+                        rx_in,
+                        priv_key: Zeroizing::new([0x22u8; 32]),
+                        expected_manifest: [0x33u8; 32],
+                        deadline: expired,
+                    },
+                )
+            };
+
+        let (my_req, my_stream) = mk_rs(BackupDriver::Mysql, "app", mysql_sec, true);
+        let my_rs = execute_mysql_restore(&cfg, &my_req, &opts, my_stream, &emitter).await;
+        assert!(matches!(my_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+
+        let (mg_req, mg_stream) = mk_rs(BackupDriver::Mongodb, "app", mongo_sec, false);
+        let mg_rs = execute_mongo_restore(&cfg, &mg_req, &opts, mg_stream, &emitter).await;
+        assert!(matches!(mg_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+
+        let (vk_req, vk_stream) = mk_rs(
+            BackupDriver::Valkey,
+            "docker:vk-1:/data/dump.rdb",
+            valkey_sec,
+            true,
+        );
+        let vk_rs = execute_valkey_restore(&cfg, &vk_req, &opts, vk_stream, &emitter).await;
+        assert!(matches!(vk_rs, Err(ref e) if e.error_code() == ErrorCode::UpstreamTimeout));
+        Ok(())
+    }
 }

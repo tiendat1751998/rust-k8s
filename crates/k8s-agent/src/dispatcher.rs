@@ -587,6 +587,7 @@ impl CommandHandler for AgentDispatcher {
                         docker: Some(self.docker.clone()),
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
+                        allowed_systemd_units: self.allowed_systemd_units.clone(),
                     },
                 )
                 .await
@@ -631,6 +632,7 @@ impl CommandHandler for AgentDispatcher {
                         docker: Some(self.docker.clone()),
                         docker_sock_path: Some(self.docker_sock_path.clone()),
                         min_free_bytes: None,
+                        allowed_systemd_units: self.allowed_systemd_units.clone(),
                     },
                 )
                 .await
@@ -785,19 +787,19 @@ mod tests {
             }
         ));
 
-        for pending in [
-            BackupDriver::Mysql,
-            BackupDriver::Mongodb,
-            BackupDriver::Valkey,
+        for (driver, target) in [
+            (BackupDriver::Mysql, "db"),
+            (BackupDriver::Mongodb, "db"),
+            (BackupDriver::Valkey, "/var/lib/valkey/dump.rdb"),
         ] {
-            let pending_resp = dispatcher
+            let wired_resp = dispatcher
                 .handle_command(
                     0,
                     AgentCommand::RunBackup {
                         run_id: BackupRunId::new_v4(),
                         policy_id: PolicyId::new_v4(),
-                        driver: pending,
-                        target_path_or_db: "db".into(),
+                        driver,
+                        target_path_or_db: target.into(),
                         secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
                         x25519_public_key: "11".repeat(32),
                         dest_kind: BackupDestKind::LocalNfs,
@@ -809,12 +811,18 @@ mod tests {
                     tx.clone(),
                 )
                 .await;
-            match pending_resp {
+            match wired_resp {
                 AgentResponse::Error { code, message } => {
-                    assert_eq!(code, ErrorCode::InvalidInput);
-                    assert!(message.contains("Wave 6B/6C"));
+                    assert!(
+                        !message.contains("Wave 6B/6C"),
+                        "driver {driver:?} must no longer return pending Wave 6B/6C: {message}"
+                    );
+                    assert!(matches!(
+                        code,
+                        ErrorCode::InvalidInput | ErrorCode::Forbidden
+                    ));
                 }
-                other => panic!("expected InvalidInput error, got {other:?}"),
+                other => panic!("expected error for missing secret/roots, got {other:?}"),
             }
         }
 

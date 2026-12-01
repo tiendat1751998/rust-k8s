@@ -1,10 +1,10 @@
 # T017: Stage 3 M1 Common Contracts & PostgreSQL 16 Migration `0009`
 
 - **Task ID**: `T017`
-- **Status**: `PENDING`
+- **Status**: `COMPLETED`
 - **Stage / Wave**: `Stage 3 M1 (Wave 6A — supersedes Phase 2.1)`
 - **Depends On**:
-  - [011-backups-x25519-streaming-verify-and-restore.md](./done/011-backups-x25519-streaming-verify-and-restore.md)
+  - [011-backups-x25519-streaming-verify-and-restore.md](./011-backups-x25519-streaming-verify-and-restore.md)
   - Stage 1 (`Waves 1.1–1.6` + `ADR-010`, migrations `0006..0008`, `24` PostgreSQL 16 tables)
 - **Assigned Specialist**: `rust-backend-coder` + `database-engineer`
 - **Mandatory Review Gates**: `reviewer`, `security-engineer`

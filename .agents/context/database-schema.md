@@ -1,6 +1,6 @@
-# PostgreSQL 16 Database Schema (24 Tables across Migrations `0001..0008` LIVE on `HEAD`)
+# PostgreSQL 16 Database Schema (24 Tables across Migrations `0001..0009` LIVE on `HEAD`)
 
-> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`) plus **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`) across **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, and **9 frontend routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
+> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`), **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`), and **Stage 3 `M1` migration `0009_stage3_m1_enterprise_backups.sql`** (extending `backup_policies` + `backup_runs` while preserving `24` tables; upcoming Stage 3 `M2` `0010` adds `docker_stacks` + `container_registries` -> `26` tables) across **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, and **9 frontend routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 
 ## 1. Global Identity & RBAC Tables (1–4)
 
@@ -184,13 +184,13 @@ CREATE TABLE incidents (
 CREATE UNIQUE INDEX idx_incidents_open_fp ON incidents (workspace_id, fingerprint) WHERE status <> 'resolved';
 CREATE INDEX idx_incidents_feed ON incidents (workspace_id, status, opened_at DESC);
 
--- 11. backup_policies (LIVE on HEAD 0004: 'postgres','volume_dir'; Stage 3 M1 Target [migration 0009+, superseding Phase 2.1 T017] adds 3 drivers + columns marked below)
+-- 11. backup_policies (LIVE on HEAD: 0004 base + 0009 Stage 3 M1 5-driver/GFS/throttle/timeout extensions)
 CREATE TABLE backup_policies (
   id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id      UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   node_id           UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
   name              TEXT NOT NULL,
-  driver            TEXT NOT NULL CHECK (driver IN ('postgres', 'volume_dir' /* Stage 3 M1 Target (0009+, superseding Phase 2.1 T017): 'mysql', 'mongodb', 'valkey' */)),
+  driver            TEXT NOT NULL CHECK (driver IN ('postgres', 'volume_dir', 'mysql', 'mongodb', 'valkey')), -- 0009 expands 2 -> 5 drivers
   target_path_or_db TEXT NOT NULL,
   secret_ref        TEXT NOT NULL CHECK (secret_ref LIKE 'env:%'),
   x25519_public_key TEXT NOT NULL,
@@ -198,7 +198,7 @@ CREATE TABLE backup_policies (
   dest_uri          TEXT NOT NULL,
   cron_expr         TEXT NOT NULL,
   retention_count   INTEGER NOT NULL DEFAULT 14 CHECK (retention_count >= 1),
-  -- Stage 3 M1 Target (migration 0009+, superseding Phase 2.1 T017 — PENDING, not yet in 0001..0008 on HEAD):
+  -- Stage 3 M1 extensions LIVE via migration 0009:
   timeout_secs      INTEGER NOT NULL DEFAULT 1800 CHECK (timeout_secs BETWEEN 60 AND 14400),
   bwlimit_kbps      INTEGER CHECK (bwlimit_kbps IS NULL OR bwlimit_kbps BETWEEN 256 AND 10485760),
   auto_verify       BOOLEAN NOT NULL DEFAULT true,
@@ -212,15 +212,15 @@ CREATE TABLE backup_policies (
 );
 CREATE INDEX idx_backup_policies_due ON backup_policies (next_run_at) WHERE enabled = true;
 
--- 12. backup_runs (LIVE on HEAD: 0004 columns + 0006 'archived' status + 0008 ON DELETE RESTRICT FK; Stage 3 M1 Target [migration 0009+, superseding Phase 2.1 T017] adds pre_restore + progress/lineage columns marked below)
+-- 12. backup_runs (LIVE on HEAD: 0004 columns + 0006 'archived' + 0008 ON DELETE RESTRICT + 0009 Stage 3 M1 pre_restore/progress/lineage extensions)
 CREATE TABLE backup_runs (
   id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id       UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   policy_id          UUID NOT NULL REFERENCES backup_policies(id) ON DELETE RESTRICT, -- 0008 WORM guard (replaces 0004 ON DELETE CASCADE)
   node_id            UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  trigger_kind       TEXT NOT NULL CHECK (trigger_kind IN ('cron', 'manual', 'verify', 'restore' /* Stage 3 M1 Target (0009+, superseding Phase 2.1 T017): 'pre_restore' */)),
-  status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'archived' /* 'archived' LIVE via 0006 */)),
-  -- Stage 3 M1 Target (migration 0009+, superseding Phase 2.1 T017 — PENDING, not yet in 0001..0008 on HEAD):
+  trigger_kind       TEXT NOT NULL CHECK (trigger_kind IN ('cron', 'manual', 'verify', 'restore', 'pre_restore')), -- 'pre_restore' LIVE via 0009
+  status             TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'archived')), -- 'archived' LIVE via 0006
+  -- Stage 3 M1 extensions LIVE via migration 0009:
   phase              TEXT NOT NULL DEFAULT 'queued' CHECK (phase IN (
     'queued', 'preflight', 'dumping', 'encrypting', 'uploading',
     'verifying', 'restoring', 'swapping', 'rolled_back', 'completed', 'failed'
@@ -232,7 +232,7 @@ CREATE TABLE backup_runs (
   sha256_manifest    TEXT,
   bytes_uncompressed BIGINT,
   bytes_compressed   BIGINT,
-  -- Stage 3 M1 Target (migration 0009+, superseding Phase 2.1 T017 — PENDING):
+  -- Stage 3 M1 extensions LIVE via migration 0009:
   verified_at        TIMESTAMPTZ,
   source_run_id      UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
   pre_restore_run_id UUID REFERENCES backup_runs(id) ON DELETE SET NULL,
@@ -243,8 +243,8 @@ CREATE TABLE backup_runs (
   finished_at        TIMESTAMPTZ
 );
 CREATE INDEX idx_backup_runs_policy ON backup_runs (workspace_id, policy_id, started_at DESC);
--- Stage 3 M1 Target (migration 0009+, superseding Phase 2.1 T017 — PENDING):
-CREATE INDEX idx_backup_runs_active ON backup_runs (workspace_id, status, started_at DESC)
+-- Stage 3 M1 partial indexes LIVE via migration 0009:
+CREATE INDEX idx_backup_runs_active ON backup_runs (workspace_id, started_at DESC)
   WHERE status IN ('queued', 'running');
 CREATE INDEX idx_backup_runs_verified ON backup_runs (workspace_id, policy_id, verified_at DESC)
   WHERE verified_at IS NOT NULL;
@@ -347,6 +347,6 @@ REVOKE DELETE, TRUNCATE ON audit_chain_state FROM app_user;
 
 The `control-plane` maintenance loop (and EKS `partition-cronjob` via `--migrate-only`) pre-creates partitions 3 days/2 months ahead; background workers claim due `backup_policies` / `automation_playbooks` rows via `FOR UPDATE SKIP LOCKED` (gated by advisory leadership in `HA_MODE=cluster`).
 
-## 7. Stage 3 Schema Evolution Note (`Migration 0009+`, Superseding Prior `Phase 2.1` `0006` Numbering)
+## 7. Stage 3 Schema Evolution (`0009` LIVE on `HEAD` -> `0010` Next for `M2`)
 
-On `HEAD`, **8 SQLx migrations (`0001..0008`) and `24` PostgreSQL 16 tables** are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables). **Stage 2 (Enterprise UI/UX v2 Overhaul)** requires zero database migrations. **Stage 3 `M1`** (starting at **migration `0009`**, explicitly superseding the prior `Phase 2.1` `0006` numbering) will add the multi-DB backup drivers (`mysql`, `mongodb`, `valkey`), `pre_restore` / `phase` / progress / lineage columns, `bwlimit_kbps`, `timeout_secs`, `auto_verify`, and `retention_policy` / `driver_options` JSONB directly onto `backup_policies` (table 11) and `backup_runs` (table 12).
+On `HEAD`, **9 SQLx migrations (`0001..0009`) and `24` PostgreSQL 16 tables** are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables, with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` [table 11] and `backup_runs` [table 12] for all 5 Stage 3 `M1` drivers, `timeout_secs`, `bwlimit_kbps`, `auto_verify`, `retention_policy`, `driver_options`, `pre_restore`, `phase`, progress, and lineage while preserving `24` tables). Next in **Stage 3 `M2`** (`DEC-018`), migration **`0010_stage3_m2_docker_stacks_and_registries.sql`** will add **`docker_stacks`** and **`container_registries`** (**`24 -> 26` tables** under `FORCE ROW LEVEL SECURITY` and `app_user` `NOBYPASSRLS`, with `EnvelopeCipher` v2 encrypting registry credentials).

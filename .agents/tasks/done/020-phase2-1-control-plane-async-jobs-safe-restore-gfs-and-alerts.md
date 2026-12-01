@@ -1,7 +1,7 @@
 # T020: Stage 3 M1 Control-Plane Async Jobs (`202`), Safe Restore/Rollback, GFS Retention & Failure Alerts
 
 - **Task ID**: `T020`
-- **Status**: `PENDING`
+- **Status**: `COMPLETED`
 - **Stage / Wave**: `Stage 3 M1 (Wave 6D — supersedes Phase 2.1)`
 - **Depends On**:
   - [017-stage3-m1-common-contracts-and-migration-0009.md](./017-stage3-m1-common-contracts-and-migration-0009.md)

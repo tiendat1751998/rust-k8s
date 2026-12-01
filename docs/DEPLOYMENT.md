@@ -49,7 +49,7 @@ flowchart LR
    CREATE USER app_user WITH PASSWORD '<CHANGE_ME_APP_USER_PASSWORD>'
      NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    ```
-2. Run migrations `0001..0008` (**24 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`]) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
+2. Run migrations `0001..0009` (**24 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` + `backup_runs`) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
    ```bash
    export MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
    ./target/release/control-plane --migrate-only

@@ -1,7 +1,7 @@
 # T019: Stage 3 M1 Agent MySQL/MariaDB, MongoDB & Valkey CRC-64/AOF-Rollback Drivers
 
 - **Task ID**: `T019`
-- **Status**: `PENDING`
+- **Status**: `COMPLETED`
 - **Stage / Wave**: `Stage 3 M1 (Wave 6C — supersedes Phase 2.1)`
 - **Depends On**:
   - [017-stage3-m1-common-contracts-and-migration-0009.md](./017-stage3-m1-common-contracts-and-migration-0009.md)

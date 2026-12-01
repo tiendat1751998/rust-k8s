@@ -1,7 +1,7 @@
 # T021: Stage 3 M1 Vue 3 Enterprise Backups Console (5 Drivers, Live Job Logs, 3-Layer Restore & Storage)
 
 - **Task ID**: `T021`
-- **Status**: `PENDING`
+- **Status**: `COMPLETED`
 - **Stage / Wave**: `Stage 3 M1 (Wave 6E — supersedes Phase 2.1)`
 - **Depends On**:
   - [020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md)

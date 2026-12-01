@@ -1,7 +1,7 @@
 # T022: Stage 3 M1 Live PostgreSQL 16 Migration `0009`, Driver Verification & 5-Gate E2E
 
 - **Task ID**: `T022`
-- **Status**: `PENDING`
+- **Status**: `COMPLETED`
 - **Stage / Wave**: `Stage 3 M1 (Wave 6F — supersedes Phase 2.1)`
 - **Depends On**:
   - [017-stage3-m1-common-contracts-and-migration-0009.md](./017-stage3-m1-common-contracts-and-migration-0009.md)

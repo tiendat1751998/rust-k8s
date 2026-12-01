@@ -164,7 +164,7 @@ async fn spawn_edge_tunnel_peer(
                                     }],
                                 }
                             }
-                            AgentCommand::ShipLogArchives => {
+                            AgentCommand::ShipLogArchives { .. } => {
                                 let manifests = ship_responses
                                     .lock()
                                     .unwrap()
@@ -258,6 +258,7 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
         ("S3_AUDITOR_SECRET_ACCESS_KEY", "read-only-secret"),
         ("S3_AUDITOR_ENDPOINT_URL", s3_ep.as_str()),
         ("S3_AUDITOR_REGION", "us-east-1"),
+        ("LOG_ARCHIVE_S3_URI", "s3://k8sagents-logs"),
     ])
     .unwrap();
     cfg.allow_insecure_s3_for_tests = true;
@@ -426,6 +427,11 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
                 "2026-12-01T10:00:00Z INFO startup complete\n",
                 "2026-12-01T10:01:00Z ERROR payment failed Authorization: Bearer SuperSecretToken_999\n",
                 "2026-12-01T10:02:00Z ERROR db connect failed dsn=postgres://svc:SecretDbPass@10.0.0.9:5432/prod\n",
+                "2026-12-01T10:02:30Z ERROR leaked key below:\n",
+                "-----BEGIN RSA PRIVATE KEY-----\n",
+                "MIIEowIBAAKCAQEA_PEM_SECRET_BODY_LINE_1\n",
+                "PEM_SECRET_BODY_LINE_2\n",
+                "-----END RSA PRIVATE KEY-----\n",
                 "2026-12-01T10:03:00Z WARN retry scheduled\n",
             );
             let gz_bytes = compress_log_archive_gzip(raw_gz_logs.as_bytes()).unwrap();
@@ -448,7 +454,7 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
             let n2_sha = sha256_hex(&n2_gz);
             s3_store.put("k8sagents-logs", &n2_key, n2_gz.clone());
 
-            // 2. Compromised agent spoofing prefix via FrameKind::LogArchiveManifest = 9 MUST NOT persist.
+            // 2. Compromised agent spoofing prefix or bucket via FrameKind::LogArchiveManifest = 9 MUST NOT persist.
             let spoofed_manifest = LogArchiveManifestFrame {
                 source: "/var/log/syslog".to_owned(),
                 bucket: "k8sagents-logs".to_owned(),
@@ -466,6 +472,17 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
                 .encode()
                 .unwrap();
             tunnel_tx.send(spoof_bytes).await.unwrap();
+
+            let wrong_bucket_manifest = LogArchiveManifestFrame {
+                bucket: "evil-attacker-bucket".to_owned(),
+                object_key: format!("{ws_a}/{node_1}/evil-bucket.log.gz"),
+                ..spoofed_manifest
+            };
+            let wrong_bucket_bytes = TunnelFrame::encode_log_archive_manifest(&wrong_bucket_manifest)
+                .unwrap()
+                .encode()
+                .unwrap();
+            tunnel_tx.send(wrong_bucket_bytes).await.unwrap();
 
             // 3. Valid + duplicate concurrent FrameKind::LogArchiveManifest = 9 upsert idempotently.
             let gz_manifest = LogArchiveManifestFrame {
@@ -631,6 +648,30 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
             assert_eq!(spoof_ship_st, StatusCode::FORBIDDEN);
             assert_eq!(spoof_ship_val["error"]["code"], ErrorCode::Forbidden.as_str());
 
+            // Mismatched bucket in ShipLogArchives response MUST also fail closed (403 FORBIDDEN).
+            ship_responses.lock().unwrap().push(vec![LogArchiveManifestFrame {
+                source: "docker:api".to_owned(),
+                bucket: "evil-other-bucket".to_owned(),
+                object_key: zst_key.clone(),
+                codec: LogArchiveCodec::Zstd,
+                min_ts: now - ChronoDuration::minutes(5),
+                max_ts: now,
+                line_count: 2,
+                raw_bytes: raw_zst_logs.len() as u64,
+                compressed_bytes: zst_bytes.len() as u64,
+                sha256_hex: zst_sha.clone(),
+            }]);
+            let (bad_bkt_ship_st, _) = send_authed_req(
+                &app,
+                "POST",
+                "/api/v1/logs/archives/ship",
+                &scoped_op_jwt,
+                ws_a,
+                Some(json!({"node_id": node_1})),
+            )
+            .await;
+            assert_eq!(bad_bkt_ship_st, StatusCode::FORBIDDEN);
+
             let zst_manifest = LogArchiveManifestFrame {
                 source: "docker:api".to_owned(),
                 bucket: "k8sagents-logs".to_owned(),
@@ -654,6 +695,10 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
             )
             .await;
             assert_eq!(ok_ship_st, StatusCode::OK);
+            assert!(recorded_cmds.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AgentCommand::ShipLogArchives { s3_uri } if s3_uri == "s3://k8sagents-logs"
+            )));
             let archive_zst_id = Uuid::parse_str(ship_val["data"][0]["id"].as_str().unwrap()).unwrap();
 
             let mut audit_tx = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
@@ -795,11 +840,58 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
             )
             .await;
             assert_eq!(gz_q_st, StatusCode::OK);
-            assert_eq!(gz_q_val["data"]["total_matched"], 2);
+            assert_eq!(gz_q_val["data"]["total_matched"], 3);
             let lines_str = serde_json::to_string(&gz_q_val["data"]["items"]).unwrap();
             assert!(!lines_str.contains("SuperSecretToken_999"));
             assert!(!lines_str.contains("SecretDbPass"));
+            assert!(!lines_str.contains("PEM_SECRET_BODY_LINE_1"));
+            assert!(!lines_str.contains("PEM_SECRET_BODY_LINE_2"));
             assert!(lines_str.contains("Bearer [REDACTED]"));
+
+            // Querying for PEM body inside archive MUST return 0 matches (scrubbed BEFORE search).
+            let (pem_oracle_st, pem_oracle_val) = send_authed_req(
+                &app,
+                "GET",
+                &format!("/api/v1/logs/archives/{archive_gz_id}/query?q=PEM_SECRET_BODY_LINE_2"),
+                &viewer_a_jwt,
+                ws_a,
+                None,
+            )
+            .await;
+            assert_eq!(pem_oracle_st, StatusCode::OK);
+            assert_eq!(pem_oracle_val["data"]["total_matched"], 0);
+            assert!(pem_oracle_val["data"]["items"].as_array().unwrap().is_empty());
+
+            // Pre-existing/stale PG archive row pointing to an unpinned bucket MUST be blocked (403).
+            let mut evil_bkt_tx = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
+            let evil_bkt_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO log_archives (workspace_id, node_id, source, bucket, object_key, codec, min_ts, max_ts, line_count, raw_bytes, compressed_bytes, sha256_hex) \
+                 VALUES ($1, $2, 'evil', 'evil-other-bucket', $3, 'gzip', $4, $5, 1, 10, 10, $6) \
+                 RETURNING id",
+            )
+            .bind(ws_a.as_uuid())
+            .bind(node_1.as_uuid())
+            .bind(format!("{ws_a}/{node_1}/evil-other.log.gz"))
+            .bind(now - ChronoDuration::minutes(1))
+            .bind(now)
+            .bind(&gz_sha)
+            .fetch_one(&mut *evil_bkt_tx)
+            .await
+            .unwrap();
+            evil_bkt_tx.commit().await.unwrap();
+            assert_eq!(
+                send_authed_req(
+                    &app,
+                    "GET",
+                    &format!("/api/v1/logs/archives/{evil_bkt_id}/query"),
+                    &viewer_a_jwt,
+                    ws_a,
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
 
             let (zst_q_st, zst_q_val) = send_authed_req(
                 &app,
@@ -872,6 +964,44 @@ async fn stage3_m4_log_archives_tunnel_frame_9_ship_s3_query_and_security_guards
                 .await
                 .0,
                 StatusCode::BAD_REQUEST
+            );
+
+            // Fail closed (503 SERVICE_UNAVAILABLE) when LOG_ARCHIVE_S3_URI is unconfigured.
+            let (_tx2, rx2) = watch::channel(ReadinessSnapshot::initial());
+            let state_unconfigured = AppState::try_new(
+                app_pool.clone(),
+                base_test_config(&app_url, Some(&migrator_url)),
+                rx2,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                bg_stop.child_token(),
+            )
+            .unwrap();
+            let app_unconfigured = build_router(state_unconfigured);
+            assert_eq!(
+                send_authed_req(
+                    &app_unconfigured,
+                    "POST",
+                    "/api/v1/logs/archives/ship",
+                    &admin_a_jwt,
+                    ws_a,
+                    Some(json!({"node_id": node_1})),
+                )
+                .await
+                .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                send_authed_req(
+                    &app_unconfigured,
+                    "GET",
+                    &format!("/api/v1/logs/archives/{archive_gz_id}/query"),
+                    &viewer_a_jwt,
+                    ws_a,
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::SERVICE_UNAVAILABLE
             );
 
             Ok(())
@@ -964,19 +1094,68 @@ async fn stage3_m4_otel_spans_pg_sink_waterfall_rls_and_backpressure() {
                 assert_eq!(resp.status(), StatusCode::OK);
             }
 
-            // Forged non-existent X-Workspace-Id MUST NOT crash PG batch writer (FK guarded).
-            let forged_req = Request::builder()
+            // Unauthenticated /healthz, 401 bogus JWT, and 403 Tenant-A cross-tenant attempts sending
+            // `X-Workspace-Id: <existing ws_b>` MUST emit ZERO spans into `ws_b`!
+            let forged_healthz = Request::builder()
                 .method("GET")
                 .uri("/healthz")
-                .header("x-workspace-id", WorkspaceId::new_v4().to_string())
+                .header("x-workspace-id", ws_b.to_string())
                 .body(Body::empty())
                 .unwrap();
-            let _ = app
-                .clone()
-                .oneshot(forged_req)
-                .with_subscriber(dispatch.clone())
-                .await
+            assert_eq!(
+                app.clone()
+                    .oneshot(forged_healthz)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            let unauth_req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/logs/archives?limit=5")
+                .header("authorization", "Bearer invalid.jwt.token")
+                .header("x-workspace-id", ws_b.to_string())
+                .body(Body::empty())
                 .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(unauth_req)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let cross_tenant_req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/logs/archives?limit=5")
+                .header("authorization", format!("Bearer {jwt_a}"))
+                .header("x-workspace-id", ws_b.to_string())
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(cross_tenant_req)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            state.otel_pg_sink.flush().await;
+            let mut ws_b_check_tx = begin_workspace_tx(&app_pool, ws_b).await.unwrap();
+            let ws_b_unauth_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM otel_spans WHERE workspace_id = $1")
+                    .bind(ws_b.as_uuid())
+                    .fetch_one(&mut *ws_b_check_tx)
+                    .await
+                    .unwrap();
+            ws_b_check_tx.commit().await.unwrap();
+            assert_eq!(
+                ws_b_unauth_count, 0,
+                "unauthenticated/401/403 requests must emit zero otel_spans into target workspace"
+            );
 
             // Emit an error span with sensitive attribute to verify redaction + error status filter.
             {
@@ -1085,6 +1264,51 @@ async fn stage3_m4_otel_spans_pg_sink_waterfall_rls_and_backpressure() {
             .await;
             assert_eq!(b_list_st, StatusCode::OK);
             assert!(b_list_val["data"].as_array().unwrap().is_empty());
+            assert_eq!(
+                send_authed_req(
+                    &app,
+                    "GET",
+                    &format!("/api/v1/logs/traces/{trace_id}"),
+                    &jwt_b,
+                    ws_b,
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+
+            // Authorized Tenant-B request MUST emit verified root + child spans into `ws_b`.
+            let authed_b_req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/logs/archives?limit=5")
+                .header("authorization", format!("Bearer {jwt_b}"))
+                .header("x-workspace-id", ws_b.to_string())
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone()
+                    .oneshot(authed_b_req)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            state.otel_pg_sink.flush().await;
+            let (b_verified_st, b_verified_val) = send_authed_req(
+                &app,
+                "GET",
+                "/api/v1/logs/traces",
+                &jwt_b,
+                ws_b,
+                None,
+            )
+            .await;
+            assert_eq!(b_verified_st, StatusCode::OK);
+            let b_traces = b_verified_val["data"].as_array().unwrap();
+            assert_eq!(b_traces.len(), 1);
+            assert!(b_traces[0]["span_count"].as_i64().unwrap() >= 2);
             assert_eq!(
                 send_authed_req(
                     &app,

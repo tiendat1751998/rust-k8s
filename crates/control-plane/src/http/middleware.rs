@@ -80,11 +80,6 @@ pub async fn request_context_middleware(
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let ws_uuid = req
-        .headers()
-        .get("x-workspace-id")
-        .and_then(|val| val.to_str().ok())
-        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
     req.extensions_mut().insert(RequestId(request_id.clone()));
 
     let span = tracing::info_span!(
@@ -97,9 +92,6 @@ pub async fn request_context_middleware(
         http_route = %path,
         http_status = tracing::field::Empty,
     );
-    if let Some(ws_id) = ws_uuid {
-        span.record("workspace_id", ws_id.to_string().as_str());
-    }
 
     let started = Instant::now();
     let mut response = CURRENT_REQUEST_ID

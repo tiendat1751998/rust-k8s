@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use common::{
     AgentCommand, AgentResponse, DomainError, ErrorCode, InStreamRedactor, LogArchiveCodec,
     LogArchiveManifestFrame, MAX_ARCHIVE_INFLATE_BYTES, NodeId, PageCursor, WorkspaceId,
-    clamp_limit, decompress_log_archive_bounded, sha256_hex, validate_archive_object_key_for_node,
+    clamp_limit, decompress_log_archive_bounded, parse_s3_uri_parts, sha256_hex,
+    validate_archive_object_key_for_node_with_prefix,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -105,14 +106,21 @@ pub struct ArchiveQueryResponse {
     pub items: Vec<ArchiveLogLineDto>,
 }
 
-/// Persists an inbound `FrameKind::LogArchiveManifest = 9` after enforcing `{workspace_id}/{node_id}/` prefix bounds.
+/// Persists an inbound `FrameKind::LogArchiveManifest = 9` after enforcing `LOG_ARCHIVE_S3_URI` bucket & prefix bounds.
 pub(crate) async fn handle_log_archive_manifest_frame(
     state: &AppState,
     workspace_id: WorkspaceId,
     node_id: NodeId,
     manifest: LogArchiveManifestFrame,
 ) -> Result<LogArchiveDto, AppError> {
-    validate_manifest_for_node(workspace_id, node_id, &manifest)?;
+    let (_s3_uri, configured_bucket, configured_prefix) = resolve_log_archive_s3_pin(state)?;
+    validate_manifest_for_node_pinned(
+        workspace_id,
+        node_id,
+        &configured_bucket,
+        &configured_prefix,
+        &manifest,
+    )?;
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let dto = upsert_archive_tx(&mut tx, workspace_id, node_id, &manifest).await?;
     tx.commit().await?;
@@ -247,13 +255,14 @@ pub async fn ship_archives(
     let Json(req) = body_res
         .map_err(|err| AppError::new(ErrorCode::InvalidInput, format!("invalid request: {err}")))?;
     check_docker_node_scope(&state, ws.workspace_id, &auth, req.node_id).await?;
+    let (s3_uri, configured_bucket, configured_prefix) = resolve_log_archive_s3_pin(&state)?;
 
     let resp = state
         .tunnel_hub
         .dispatch_rpc_in_workspace(
             ws.workspace_id,
             req.node_id,
-            AgentCommand::ShipLogArchives,
+            AgentCommand::ShipLogArchives { s3_uri },
             SHIP_RPC_TIMEOUT,
         )
         .await?;
@@ -270,7 +279,13 @@ pub async fn ship_archives(
     };
 
     for m in &manifests {
-        validate_manifest_for_node(ws.workspace_id, req.node_id, m)?;
+        validate_manifest_for_node_pinned(
+            ws.workspace_id,
+            req.node_id,
+            &configured_bucket,
+            &configured_prefix,
+            m,
+        )?;
     }
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -356,11 +371,25 @@ pub async fn query_archive(
 
     let archive = row_to_archive_dto(&row)?;
     check_docker_node_scope(&state, ws.workspace_id, &auth, archive.node_id).await?;
-    validate_archive_object_key_for_node(ws.workspace_id, archive.node_id, &archive.object_key)?;
+    let (_s3_uri, configured_bucket, configured_prefix) = resolve_log_archive_s3_pin(&state)?;
+    if archive.bucket != configured_bucket {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            format!(
+                "archive bucket '{}' does not match configured LOG_ARCHIVE_S3_URI bucket '{configured_bucket}'",
+                archive.bucket
+            ),
+        ));
+    }
+    validate_archive_object_key_for_node_with_prefix(
+        ws.workspace_id,
+        archive.node_id,
+        &configured_prefix,
+        &archive.object_key,
+    )?;
 
     let auditor = build_s3_auditor_from_config(&state)?.ok_or_else(|| {
-        AppError::new(
-            ErrorCode::InvalidInput,
+        AppError::service_unavailable(
             "S3 auditor credentials are not configured for cold archive queries",
         )
     })?;
@@ -372,12 +401,47 @@ pub async fn query_archive(
             MAX_ARCHIVE_INFLATE_BYTES,
         )
         .await?;
-    let actual_sha256 = sha256_hex(&compressed);
-    verify_sha256_ct(&archive.sha256_hex, &actual_sha256)?;
 
     let codec = archive.codec;
-    let raw = tokio::task::spawn_blocking(move || {
-        decompress_log_archive_bounded(&compressed, codec, MAX_ARCHIVE_INFLATE_BYTES)
+    let expected_sha256 = archive.sha256_hex.clone();
+    let max_items = usize::from(limit);
+    let (total_matched, truncated, items) = tokio::task::spawn_blocking(move || {
+        let actual_sha256 = sha256_hex(&compressed);
+        verify_sha256_ct(&expected_sha256, &actual_sha256)?;
+
+        let raw = decompress_log_archive_bounded(&compressed, codec, MAX_ARCHIVE_INFLATE_BYTES)?;
+        // Scrub the entire decompressed stream BEFORE splitting lines or matching `q`/`level`
+        // so multi-line PEM private keys cannot survive line boundaries or act as a query oracle.
+        let redacted_bytes = InStreamRedactor::redact_all(&raw);
+        let text = String::from_utf8_lossy(&redacted_bytes);
+
+        let mut items = Vec::new();
+        let mut total_matched = 0usize;
+        let mut truncated = false;
+
+        for (idx, redacted_line) in text.lines().enumerate() {
+            let lower_line = redacted_line.to_ascii_lowercase();
+            if let Some(ref lvl) = level_filter
+                && !line_matches_level(&lower_line, lvl)
+            {
+                continue;
+            }
+            if let Some(ref q) = needle
+                && !lower_line.contains(q)
+            {
+                continue;
+            }
+            total_matched += 1;
+            if items.len() < max_items {
+                items.push(ArchiveLogLineDto {
+                    line_number: idx + 1,
+                    line: redacted_line.to_owned(),
+                });
+            } else {
+                truncated = true;
+            }
+        }
+        Ok::<_, AppError>((total_matched, truncated, items))
     })
     .await
     .map_err(|err| {
@@ -386,35 +450,6 @@ pub async fn query_archive(
             format!("archive decompression worker join error: {err}"),
         )
     })??;
-
-    let text = String::from_utf8_lossy(&raw);
-    let max_items = usize::from(limit);
-    let mut items = Vec::new();
-    let mut total_matched = 0usize;
-    let mut truncated = false;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let lower_line = raw_line.to_ascii_lowercase();
-        if let Some(ref lvl) = level_filter
-            && !line_matches_level(&lower_line, lvl)
-        {
-            continue;
-        }
-        if let Some(ref q) = needle
-            && !lower_line.contains(q)
-        {
-            continue;
-        }
-        total_matched += 1;
-        if items.len() < max_items {
-            items.push(ArchiveLogLineDto {
-                line_number: idx + 1,
-                line: InStreamRedactor::redact_str(raw_line),
-            });
-        } else {
-            truncated = true;
-        }
-    }
 
     Ok(ok_json(
         &req_id,
@@ -432,13 +467,46 @@ pub async fn query_archive(
     ))
 }
 
-fn validate_manifest_for_node(
+fn resolve_log_archive_s3_pin(state: &AppState) -> Result<(String, String, String), AppError> {
+    let raw_uri = state
+        .config
+        .log_archive_s3_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::service_unavailable(
+                "cold log archiving is disabled (LOG_ARCHIVE_S3_URI is not configured)",
+            )
+        })?;
+    let (bucket, prefix) = parse_s3_uri_parts(raw_uri, false)
+        .map_err(|msg| AppError::new(ErrorCode::InvalidInput, msg))?;
+    Ok((raw_uri.to_owned(), bucket, prefix))
+}
+
+fn validate_manifest_for_node_pinned(
     workspace_id: WorkspaceId,
     node_id: NodeId,
+    configured_bucket: &str,
+    configured_prefix: &str,
     manifest: &LogArchiveManifestFrame,
 ) -> Result<(), AppError> {
     manifest.validate()?;
-    validate_archive_object_key_for_node(workspace_id, node_id, &manifest.object_key)?;
+    if manifest.bucket.trim() != configured_bucket {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            format!(
+                "archive bucket '{}' does not match configured LOG_ARCHIVE_S3_URI bucket '{configured_bucket}'",
+                manifest.bucket
+            ),
+        ));
+    }
+    validate_archive_object_key_for_node_with_prefix(
+        workspace_id,
+        node_id,
+        configured_prefix,
+        &manifest.object_key,
+    )?;
     i64::try_from(manifest.line_count)
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "line_count overflow"))?;
     i64::try_from(manifest.raw_bytes)

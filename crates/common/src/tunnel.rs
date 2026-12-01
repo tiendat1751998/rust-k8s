@@ -403,7 +403,9 @@ pub enum AgentCommand {
         include_rotated: bool,
     },
     ListLogSources,
-    ShipLogArchives,
+    ShipLogArchives {
+        s3_uri: String,
+    },
     RestartContainer {
         container_id: String,
     },
@@ -591,7 +593,9 @@ enum AgentCommandDef {
         include_rotated: bool,
     },
     ListLogSources,
-    ShipLogArchives,
+    ShipLogArchives {
+        s3_uri: String,
+    },
     RestartContainer {
         container_id: String,
     },
@@ -967,6 +971,10 @@ impl AgentCommand {
                 "invalid image_id"
             }
             Self::K8sApiProxy(req) => return req.validate(),
+            Self::ShipLogArchives { s3_uri } => {
+                crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         Err(bad_in(msg))

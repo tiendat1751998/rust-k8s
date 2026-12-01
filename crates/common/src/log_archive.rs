@@ -125,10 +125,14 @@ impl LogArchiveManifestFrame {
         validate_s3_bucket(&self.bucket)
             .map_err(|msg| DomainError::InvalidInput(msg.to_owned()))?;
 
-        if self.object_key.len() > MAX_ARCHIVE_OBJECT_KEY_BYTES || self.object_key.starts_with('/')
+        if self.object_key.len() > MAX_ARCHIVE_OBJECT_KEY_BYTES
+            || self.object_key.starts_with('/')
+            || self.object_key.contains('%')
+            || self.object_key.contains("//")
         {
             return Err(DomainError::InvalidInput(
-                "log archive object_key must be 1..=1024 bytes without leading '/'".to_owned(),
+                "log archive object_key must be 1..=1024 bytes without leading '/', '%', or '//'"
+                    .to_owned(),
             ));
         }
         let clean_key = validate_s3_key(&self.object_key, true)
@@ -171,9 +175,25 @@ pub fn validate_archive_object_key_for_node(
     node_id: NodeId,
     object_key: &str,
 ) -> Result<(), DomainError> {
-    if object_key.len() > MAX_ARCHIVE_OBJECT_KEY_BYTES || object_key.starts_with('/') {
+    validate_archive_object_key_for_node_with_prefix(workspace_id, node_id, "", object_key)
+}
+
+/// Ensures an S3 archive `object_key` is scoped under optional `{prefix}/{workspace_id}/{node_id}/`
+/// with no URL-encoding (`%`), empty path segments (`//`), or traversal segments.
+pub fn validate_archive_object_key_for_node_with_prefix(
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    configured_prefix: &str,
+    object_key: &str,
+) -> Result<(), DomainError> {
+    if object_key.len() > MAX_ARCHIVE_OBJECT_KEY_BYTES
+        || object_key.starts_with('/')
+        || object_key.contains('%')
+        || object_key.contains("//")
+    {
         return Err(DomainError::InvalidInput(
-            "log archive object_key must be 1..=1024 bytes without leading '/'".to_owned(),
+            "log archive object_key must be 1..=1024 bytes without leading '/', '%', or '//'"
+                .to_owned(),
         ));
     }
     let clean = validate_s3_key(object_key, true)
@@ -183,7 +203,12 @@ pub fn validate_archive_object_key_for_node(
             "log archive object_key must not contain leading or trailing '/'".to_owned(),
         ));
     }
-    let required_prefix = format!("{workspace_id}/{node_id}/");
+    let clean_root = configured_prefix.trim().trim_matches('/');
+    let required_prefix = if clean_root.is_empty() {
+        format!("{workspace_id}/{node_id}/")
+    } else {
+        format!("{clean_root}/{workspace_id}/{node_id}/")
+    };
     if !object_key.starts_with(&required_prefix) || object_key.len() <= required_prefix.len() {
         return Err(DomainError::Forbidden(format!(
             "log archive object_key must reside strictly under '{required_prefix}'"
@@ -377,7 +402,6 @@ fn decompress_zstd_bounded(
                 "invalid zstd frame magic number".to_owned(),
             ));
         }
-        let frame_start = pos;
         pos += 4;
 
         let fhd = *bytes.get(pos).ok_or_else(|| {
@@ -511,11 +535,10 @@ fn decompress_zstd_bounded(
                 }
                 2 => {
                     out.truncate(frame_out_start);
-                    return decode_remaining_zstd_native(
-                        &bytes[frame_start..],
-                        out,
-                        max_inflated_bytes,
-                    );
+                    return Err(DomainError::InvalidInput(
+                        "zstd compressed block type 2 is unsupported in pure-Rust archive decoder; use gzip or RFC 8878 raw/rle frames"
+                            .to_owned(),
+                    ));
                 }
                 _ => {
                     return Err(DomainError::InvalidInput(
@@ -543,42 +566,4 @@ fn decompress_zstd_bounded(
     }
 
     Ok(out)
-}
-
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-fn decode_remaining_zstd_native(
-    bytes: &[u8],
-    mut out: Vec<u8>,
-    max_inflated_bytes: usize,
-) -> Result<Vec<u8>, DomainError> {
-    let mut decoder = zstd::stream::read::Decoder::new(bytes)
-        .map_err(|err| DomainError::InvalidInput(format!("invalid zstd stream header: {err}")))?;
-    let mut chunk = [0u8; DECOMPRESS_CHUNK_BYTES];
-    loop {
-        let n = decoder
-            .read(&mut chunk)
-            .map_err(|err| DomainError::InvalidInput(format!("corrupt zstd archive: {err}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_inflated_bytes {
-            return Err(DomainError::InvalidInput(format!(
-                "zstd archive decompressed payload exceeds {max_inflated_bytes} byte limit"
-            )));
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Ok(out)
-}
-
-#[cfg(all(target_os = "windows", target_env = "gnu"))]
-fn decode_remaining_zstd_native(
-    _bytes: &[u8],
-    _out: Vec<u8>,
-    _max_inflated_bytes: usize,
-) -> Result<Vec<u8>, DomainError> {
-    Err(DomainError::InvalidInput(
-        "zstd compressed block decoding is unavailable on windows-gnu; use gzip or RFC 8878 raw/rle frames"
-            .to_owned(),
-    ))
 }

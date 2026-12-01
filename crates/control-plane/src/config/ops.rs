@@ -449,6 +449,17 @@ pub(super) fn parse_audit_siem(
     ))
 }
 
+pub(super) fn parse_log_archive_s3_uri(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<Option<String>> {
+    let s3_uri = parse_optional_trimmed(map.remove("LOG_ARCHIVE_S3_URI"));
+    if let Some(ref uri) = s3_uri {
+        common::parse_s3_uri_parts(uri, false)
+            .map_err(|msg| anyhow::anyhow!("LOG_ARCHIVE_S3_URI invalid: {msg}"))?;
+    }
+    Ok(s3_uri.map(|u| u.trim_end_matches('/').to_owned()))
+}
+
 pub(super) fn parse_agent_pki(map: &mut HashMap<String, String>) -> anyhow::Result<AgentPkiConfig> {
     let ca_cert_pem = load_pem_or_path(
         map.remove("AGENT_CA_CERT_PEM"),

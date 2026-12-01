@@ -29,6 +29,3 @@ rcgen = { workspace = true }
 p256 = { workspace = true }
 x509-parser = { workspace = true }
 time = { workspace = true }
-
-[target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
-zstd = { workspace = true }

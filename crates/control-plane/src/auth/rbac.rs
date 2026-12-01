@@ -420,6 +420,7 @@ impl FromRequestParts<AppState> for WorkspaceContext {
             role = role.min(max_role);
         }
 
+        tracing::Span::current().record("workspace_id", workspace_id.to_string().as_str());
         let ctx = WorkspaceContext { workspace_id, role };
         parts.extensions.insert(ctx);
         Ok(ctx)

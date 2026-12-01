@@ -121,7 +121,10 @@ impl OtelSpanRow {
             ) {
                 continue;
             }
-            filtered_attrs.insert(k.clone(), sanitize_optional_text(v, 1024));
+            filtered_attrs.insert(
+                sanitize_optional_text(k, 128),
+                sanitize_optional_text(v, 1024),
+            );
         }
         let attributes_json =
             serde_json::to_string(&filtered_attrs).unwrap_or_else(|_| "{}".to_owned());
@@ -775,15 +778,24 @@ pub async fn get_trace(
 }
 
 fn sanitize_bounded_text(raw: &str, fallback: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '\0')
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
         return fallback.to_owned();
     }
-    trimmed.chars().take(max_chars).collect()
+    cleaned
 }
 
 fn sanitize_optional_text(raw: &str, max_chars: usize) -> String {
-    raw.trim().chars().take(max_chars).collect()
+    raw.trim()
+        .chars()
+        .filter(|&c| c != '\0')
+        .take(max_chars)
+        .collect()
 }
 
 #[cfg(test)]

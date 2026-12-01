@@ -944,7 +944,7 @@ fn log_archive_manifest_frame_9_query_params_and_prefix_validation() {
     use chrono::Duration as ChronoDuration;
     use common::{
         LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, WorkspaceId,
-        validate_archive_object_key_for_node,
+        validate_archive_object_key_for_node, validate_archive_object_key_for_node_with_prefix,
     };
 
     assert_eq!(FrameKind::LogArchiveManifest as u8, 9);
@@ -963,6 +963,8 @@ fn log_archive_manifest_frame_9_query_params_and_prefix_validation() {
         format!("{ws_id}/{other_node}/docker-api/a.log.zst"),
         format!("{ws_id}/{node_id}/"),
         format!("{ws_id}/{node_id}/../escape.log.zst"),
+        format!("{ws_id}/{node_id}/pct%2fencode.log.zst"),
+        format!("{ws_id}/{node_id}//double-slash.log.zst"),
         "unscoped/a.log.zst".to_owned(),
     ] {
         assert!(
@@ -970,6 +972,19 @@ fn log_archive_manifest_frame_9_query_params_and_prefix_validation() {
             "spoofed key must fail prefix validation: {spoofed}"
         );
     }
+
+    let prefixed_ok = format!("prod-logs/{ws_id}/{node_id}/syslog.log.gz");
+    validate_archive_object_key_for_node_with_prefix(ws_id, node_id, "prod-logs/", &prefixed_ok)
+        .unwrap();
+    assert!(
+        validate_archive_object_key_for_node_with_prefix(
+            ws_id,
+            node_id,
+            "prod-logs",
+            &format!("{ws_id}/{node_id}/syslog.log.gz"),
+        )
+        .is_err()
+    );
 
     let manifest = LogArchiveManifestFrame {
         source: "docker:api".to_owned(),
@@ -1033,9 +1048,22 @@ fn log_archive_manifest_frame_9_query_params_and_prefix_validation() {
     let list_sources_cmd: AgentCommand =
         serde_json::from_value(serde_json::json!({"kind": "list_log_sources"})).unwrap();
     assert!(matches!(list_sources_cmd, AgentCommand::ListLogSources));
-    let ship_cmd: AgentCommand =
-        serde_json::from_value(serde_json::json!({"kind": "ship_log_archives"})).unwrap();
-    assert!(matches!(ship_cmd, AgentCommand::ShipLogArchives));
+    let ship_cmd: AgentCommand = serde_json::from_value(serde_json::json!({
+        "kind": "ship_log_archives",
+        "s3_uri": "s3://k8sagents-logs/archives"
+    }))
+    .unwrap();
+    assert!(matches!(
+        ship_cmd,
+        AgentCommand::ShipLogArchives { ref s3_uri } if s3_uri == "s3://k8sagents-logs/archives"
+    ));
+    assert!(
+        serde_json::from_value::<AgentCommand>(serde_json::json!({
+            "kind": "ship_log_archives",
+            "s3_uri": "https://not-s3/bucket"
+        }))
+        .is_err()
+    );
 
     let resp = AgentResponse::LogSources {
         sources: vec![LogSourceInfoDto {
@@ -1113,4 +1141,17 @@ fn decompress_log_archive_bounded_roundtrips_gzip_and_zstd_and_blocks_16mib_bomb
         )
         .is_err()
     );
+
+    // Pure-Rust zstd decoder cleanly rejects unsupported compressed block type 2 on all platforms.
+    let mut zst_type2_frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    let type2_hdr = 1_u32 | (2_u32 << 1) | (4_u32 << 3);
+    zst_type2_frame.extend_from_slice(&type2_hdr.to_le_bytes()[..3]);
+    zst_type2_frame.extend_from_slice(&[0u8; 4]);
+    let type2_err = decompress_log_archive_bounded(
+        &zst_type2_frame,
+        LogArchiveCodec::Zstd,
+        MAX_ARCHIVE_INFLATE_BYTES,
+    )
+    .unwrap_err();
+    assert!(type2_err.to_string().contains("pure-Rust archive decoder"));
 }

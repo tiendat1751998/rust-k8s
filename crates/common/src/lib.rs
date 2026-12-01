@@ -45,7 +45,7 @@ pub use log_archive::{
     LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, MAX_ARCHIVE_INFLATE_BYTES,
     MAX_ARCHIVE_OBJECT_KEY_BYTES, MAX_LOG_SOURCE_BYTES, compress_log_archive_gzip,
     compress_log_archive_zstd_rle, decompress_log_archive_bounded,
-    validate_archive_object_key_for_node,
+    validate_archive_object_key_for_node, validate_archive_object_key_for_node_with_prefix,
 };
 pub use pki::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,

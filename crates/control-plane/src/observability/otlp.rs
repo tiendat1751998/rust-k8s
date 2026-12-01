@@ -204,7 +204,7 @@ impl Visit for AttrVisitor<'_> {
         if is_sensitive_field(name) {
             self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
         } else {
-            let formatted = InStreamRedactor::redact_str(&format!("{value:?}"));
+            let formatted = InStreamRedactor::redact_str(&format!("{value:?}")).replace('\0', "");
             self.0.insert(name.to_owned(), formatted);
         }
     }
@@ -214,8 +214,10 @@ impl Visit for AttrVisitor<'_> {
         if is_sensitive_field(name) {
             self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
         } else {
-            self.0
-                .insert(name.to_owned(), InStreamRedactor::redact_str(value));
+            self.0.insert(
+                name.to_owned(),
+                InStreamRedactor::redact_str(value).replace('\0', ""),
+            );
         }
     }
 
@@ -304,11 +306,34 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id)
-            && let Some(ext) = span.extensions().get::<ActiveSpanExt>()
-        {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let recorded_ws = {
+            let exts = span.extensions();
+            let Some(ext) = exts.get::<ActiveSpanExt>() else {
+                return;
+            };
             let mut g = ext.0.lock().unwrap_or_else(|p| p.into_inner());
+            let had_ws = g.attrs.contains_key("workspace_id");
             values.record(&mut AttrVisitor(&mut g.attrs));
+            if !had_ws {
+                g.attrs.get("workspace_id").cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(ws) = recorded_ws {
+            let mut next_parent = span.parent();
+            while let Some(parent) = next_parent {
+                if let Some(ext) = parent.extensions().get::<ActiveSpanExt>() {
+                    let mut pg = ext.0.lock().unwrap_or_else(|p| p.into_inner());
+                    pg.attrs
+                        .entry("workspace_id".to_owned())
+                        .or_insert_with(|| ws.clone());
+                }
+                next_parent = parent.parent();
+            }
         }
     }
 

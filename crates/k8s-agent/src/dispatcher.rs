@@ -717,10 +717,12 @@ impl CommandHandler for AgentDispatcher {
                 self.docker.prune_docker_images(dangling_only).await
             }
             AgentCommand::K8sApiProxy(req) => self.k8s_relay.execute(req).await,
-            AgentCommand::ListLogSources | AgentCommand::ShipLogArchives => AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: "pending M4-B".to_owned(),
-            },
+            AgentCommand::ListLogSources | AgentCommand::ShipLogArchives { .. } => {
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "pending M4-B".to_owned(),
+                }
+            }
         }
     }
 

@@ -24,6 +24,7 @@ use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
 use crate::host_ops;
+use crate::k8s_relay::{K8sRelayConfig, K8sRelayProxy};
 use crate::logs_coalesce::LogStreamHub;
 use crate::logs_query::execute_query_logs;
 use crate::logs_ring::LogRingSlab;
@@ -244,6 +245,7 @@ pub struct AgentDispatcher {
     docker_sock_path: PathBuf,
     backup_cfg: BackupRuntimeConfig,
     backup_sem: Arc<Semaphore>,
+    k8s_relay: K8sRelayProxy,
 }
 
 impl AgentDispatcher {
@@ -329,12 +331,20 @@ impl AgentDispatcher {
                 allowed_local_nfs_roots: config.allowed_local_nfs_roots.clone(),
             },
             backup_sem: Arc::new(Semaphore::new(1)),
+            k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
         }
     }
 
     /// Overrides the backup runtime configuration (used by isolated integration tests).
     pub fn with_backup_config(mut self, backup_cfg: BackupRuntimeConfig) -> Self {
         self.backup_cfg = backup_cfg;
+        self
+    }
+
+    /// Overrides the Kubernetes API relay configuration (used by isolated integration tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_k8s_relay_config(mut self, relay_cfg: K8sRelayConfig) -> Self {
+        self.k8s_relay = K8sRelayProxy::new(relay_cfg);
         self
     }
 
@@ -700,10 +710,7 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::PruneDockerImages { dangling_only } => {
                 self.docker.prune_docker_images(dangling_only).await
             }
-            AgentCommand::K8sApiProxy(_) => AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: "k8s api proxy pending M3-B agent implementation".to_owned(),
-            },
+            AgentCommand::K8sApiProxy(req) => self.k8s_relay.execute(req).await,
         }
     }
 

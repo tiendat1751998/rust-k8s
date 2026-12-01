@@ -14,6 +14,7 @@ pub mod docker_resources;
 pub mod docker_stacks;
 pub mod health;
 pub mod host_ops;
+pub mod k8s_relay;
 pub mod logs_coalesce;
 pub mod logs_query;
 pub mod logs_ring;

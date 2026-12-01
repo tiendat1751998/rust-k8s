@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
         health_bind = %health_addr,
         control_plane_url = %config.control_plane_url,
         host_shell_enabled = config.enable_host_shell,
+        k8s_in_cluster = config.k8s_in_cluster,
         docker_available = docker.is_available(),
         swarm_active = docker.is_swarm_active(),
         "k8s-agent initialized"

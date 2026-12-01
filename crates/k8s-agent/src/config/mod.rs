@@ -1,6 +1,7 @@
 //! Fail-fast edge daemon configuration centralizing all env reads, security allowlists, auxv page-size parsing, and redaction.
 
 mod aws;
+mod k8s;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -11,8 +12,8 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use common::{
-    P256SigningKey, ValidatedUnitName, WorkspaceId, extract_cert_metadata, parse_enroll_token,
-    parse_node_spiffe_uri, verify_cert_matches_key,
+    IpCidr, P256SigningKey, ValidatedUnitName, WorkspaceId, extract_cert_metadata,
+    parse_enroll_token, parse_node_spiffe_uri, verify_cert_matches_key,
 };
 use secrecy::{ExposeSecret, SecretString};
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -33,6 +34,7 @@ use crate::mtls::{
 use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
+pub use k8s::DEFAULT_K8S_SA_DIR;
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub const DEFAULT_LOG_FILTER: &str = "info,k8s_agent=info";
@@ -82,6 +84,9 @@ pub struct AgentConfig {
     pub allowed_volume_roots: Vec<PathBuf>,
     pub allowed_local_nfs_roots: Vec<PathBuf>,
     pub allowed_systemd_units: Vec<String>,
+    pub k8s_allow_cidrs: Vec<IpCidr>,
+    pub k8s_in_cluster: bool,
+    pub k8s_sa_dir: PathBuf,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -187,6 +192,17 @@ impl AgentConfig {
         )?;
         let allowed_systemd_units =
             parse_allowed_systemd_units(map.remove("AGENT_ALLOWED_SYSTEMD_UNITS"))?;
+        let k8s_allow_cidrs = k8s::parse_k8s_allow_cidrs(map.remove("AGENT_K8S_ALLOW_CIDRS"))?;
+        let k8s_in_cluster = parse_bool_default(
+            map.remove("AGENT_K8S_IN_CLUSTER"),
+            false,
+            "AGENT_K8S_IN_CLUSTER",
+        )?;
+        let k8s_sa_dir = parse_path_default(
+            map.remove("AGENT_K8S_SA_DIR"),
+            DEFAULT_K8S_SA_DIR,
+            "AGENT_K8S_SA_DIR",
+        )?;
         let log_filter = parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let docker_sock_path = parse_path_default(
@@ -274,6 +290,9 @@ impl AgentConfig {
             allowed_volume_roots,
             allowed_local_nfs_roots,
             allowed_systemd_units,
+            k8s_allow_cidrs,
+            k8s_in_cluster,
+            k8s_sa_dir,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -329,6 +348,9 @@ impl fmt::Debug for AgentConfig {
             .field("allowed_volume_roots", &self.allowed_volume_roots)
             .field("allowed_local_nfs_roots", &self.allowed_local_nfs_roots)
             .field("allowed_systemd_units", &self.allowed_systemd_units)
+            .field("k8s_allow_cidrs", &self.k8s_allow_cidrs)
+            .field("k8s_in_cluster", &self.k8s_in_cluster)
+            .field("k8s_sa_dir", &self.k8s_sa_dir)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

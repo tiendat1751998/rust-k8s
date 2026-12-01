@@ -4,7 +4,7 @@
 //! enforces strict `.config` secret key redaction + manifest `Secret` masking, and protects
 //! `rollback`/`uninstall` behind `Admin` + `MemberRbacScope` + canonical `StepUpVerified` + 4-Eyes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read as _, Write as _};
 
 use axum::Json;
@@ -14,7 +14,7 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
-use common::{ClusterId, ErrorCode, InStreamRedactor};
+use common::{ClusterId, ErrorCode, InStreamRedactor, aws_pct_encode};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -43,7 +43,7 @@ use crate::workloads::k8s_ops::{
     resolve_k8s_manifest_doc, ssa_apply_or_fallback,
 };
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
+    MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
 };
 use crate::workloads::yaml_subset::parse_yaml_documents_bounded;
 
@@ -185,6 +185,51 @@ fn redact_helm_config_value(val: &mut Value) {
     }
 }
 
+fn collect_helm_resource_summaries(
+    doc: &Value,
+    default_ns: &str,
+    depth: usize,
+    out: &mut Vec<HelmManifestResourceDto>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let kind = doc
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_owned();
+    if kind.eq_ignore_ascii_case("List")
+        && let Some(items) = doc.get("items").and_then(Value::as_array)
+    {
+        for item in items {
+            collect_helm_resource_summaries(item, default_ns, depth + 1, out);
+        }
+        return;
+    }
+    let api_version = doc
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("v1")
+        .to_owned();
+    let name = doc
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let ns = doc
+        .pointer("/metadata/namespace")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some(default_ns.to_owned()));
+    out.push(HelmManifestResourceDto {
+        kind,
+        api_version,
+        namespace: ns,
+        name,
+    });
+}
+
 fn sanitize_helm_manifest(
     raw_manifest: &str,
     default_ns: &str,
@@ -196,35 +241,10 @@ fn sanitize_helm_manifest(
     let mut rendered_chunks = Vec::with_capacity(docs.len());
     let mut summaries = Vec::with_capacity(docs.len());
     for mut doc in docs {
-        let kind = doc
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown")
-            .to_owned();
-        let api_version = doc
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .unwrap_or("v1")
-            .to_owned();
-        let name = doc
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let ns = doc
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| Some(default_ns.to_owned()));
         mask_k8s_resource_secrets(&mut doc);
+        collect_helm_resource_summaries(&doc, default_ns, 0, &mut summaries);
         let serialized = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
         rendered_chunks.push(serialized);
-        summaries.push(HelmManifestResourceDto {
-            kind,
-            api_version,
-            namespace: ns,
-            name,
-        });
     }
     Ok((rendered_chunks.join("\n---\n"), summaries))
 }
@@ -423,28 +443,33 @@ impl HelmReleaseCodec {
     }
 }
 
-async fn fetch_helm_release_secrets(
-    client: &K8sClient,
-    namespace: Option<&str>,
+fn helm_secret_matches_target(item: &Value, target_name: &str) -> bool {
+    if let Some(label_name) = item
+        .pointer("/metadata/labels/name")
+        .and_then(Value::as_str)
+    {
+        return label_name == target_name;
+    }
+    let prefix = format!("sh.helm.release.v1.{target_name}.v");
+    item.pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix(&prefix))
+        .is_some_and(|rev| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn filter_and_decode_helm_secrets(
+    items: Vec<Value>,
     filter_release_name: Option<&str>,
     include_manifest: bool,
 ) -> Result<Vec<HelmReleaseCodec>, AppError> {
-    let path = match namespace {
-        Some(ns) => format!("/api/v1/namespaces/{ns}/secrets?labelSelector=owner%3Dhelm&limit=200"),
-        None => "/api/v1/secrets?labelSelector=owner%3Dhelm&limit=200".to_owned(),
-    };
-    let (st, val) = client.request_json(Method::GET, &path, None, None).await?;
-    if !st.is_success() {
-        return Err(map_k8s_http_status(st, &val, "list helm release secrets"));
-    }
-    let items = val
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let mut releases = Vec::new();
     for item in items {
         if item.get("type").and_then(Value::as_str) != Some("helm.sh/release.v1") {
+            continue;
+        }
+        if let Some(target_name) = filter_release_name
+            && !helm_secret_matches_target(&item, target_name)
+        {
             continue;
         }
         let decoded = decode_helm_release_secret(&item, include_manifest)?;
@@ -457,6 +482,32 @@ async fn fetch_helm_release_secrets(
     }
     releases.sort_by_key(|a| std::cmp::Reverse(a.version));
     Ok(releases)
+}
+
+async fn fetch_helm_release_secrets(
+    client: &K8sClient,
+    namespace: Option<&str>,
+    filter_release_name: Option<&str>,
+    include_manifest: bool,
+) -> Result<Vec<HelmReleaseCodec>, AppError> {
+    let selector = match filter_release_name {
+        Some(target_name) => format!("owner%3Dhelm%2Cname%3D{}", aws_pct_encode(target_name)),
+        None => "owner%3Dhelm".to_owned(),
+    };
+    let path = match namespace {
+        Some(ns) => format!("/api/v1/namespaces/{ns}/secrets?labelSelector={selector}&limit=200"),
+        None => format!("/api/v1/secrets?labelSelector={selector}&limit=200"),
+    };
+    let (st, val) = client.request_json(Method::GET, &path, None, None).await?;
+    if !st.is_success() {
+        return Err(map_k8s_http_status(st, &val, "list helm release secrets"));
+    }
+    let items = val
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    filter_and_decode_helm_secrets(items, filter_release_name, include_manifest)
 }
 
 /// `GET /api/v1/workloads/helm/releases?cluster_id=...&namespace=...` (`viewer+` + `MemberRbacScope`).
@@ -489,7 +540,23 @@ pub async fn list_helm_releases(
         return Ok(ok_json(&ctx.req_id, json!({ "releases": [] })));
     };
 
-    let decoded = fetch_helm_release_secrets(&client, safe_ns.as_deref(), None, false).await?;
+    let decoded = match safe_ns.as_deref() {
+        Some(ns) => fetch_helm_release_secrets(&client, Some(ns), None, false).await?,
+        None => match scope.allowed_namespaces.as_deref() {
+            Some(allowed) => {
+                let unique: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+                let mut combined = Vec::new();
+                for ns in unique {
+                    let valid_ns = validate_k8s_ident(ns, "namespace")?;
+                    combined.extend(
+                        fetch_helm_release_secrets(&client, Some(&valid_ns), None, false).await?,
+                    );
+                }
+                combined
+            }
+            None => fetch_helm_release_secrets(&client, None, None, false).await?,
+        },
+    };
     let mut latest_by_rel: BTreeMap<(String, String), HelmReleaseCodec> = BTreeMap::new();
     for rel in decoded {
         if let Some(ref allowed) = scope.allowed_namespaces
@@ -635,6 +702,28 @@ pub async fn diff_helm_release(
     ))
 }
 
+fn check_helm_docs_scope(
+    scope: &MemberRbacScope,
+    docs: &[ValidatedMultiManifestDoc],
+    action: &str,
+) -> Result<(), AppError> {
+    for doc in docs {
+        match doc.namespace.as_deref() {
+            Some(ns) => scope.check_namespace(ns)?,
+            None if scope.allowed_namespaces.is_some() => {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "namespace-scoped members cannot {action} releases containing cluster-scoped resources"
+                    ),
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_helm_manifest_docs(
     raw_manifest: &str,
     default_ns: &str,
@@ -715,11 +804,7 @@ pub async fn rollback_helm_release(
         })?;
 
     let docs = validate_helm_manifest_docs(&target.raw_manifest, &safe_ns)?;
-    for doc in &docs {
-        if let Some(ref ns) = doc.namespace {
-            scope.check_namespace(ns)?;
-        }
-    }
+    check_helm_docs_scope(&scope, &docs, "rollback")?;
 
     let approval_sha = canonical_payload_sha256(&json!({
         "cluster_id": resolved_cid,
@@ -952,11 +1037,7 @@ pub async fn uninstall_helm_release(
         )
     })?;
     let docs = validate_helm_manifest_docs(&latest.raw_manifest, &safe_ns)?;
-    for doc in &docs {
-        if let Some(ref ns) = doc.namespace {
-            scope.check_namespace(ns)?;
-        }
-    }
+    check_helm_docs_scope(&scope, &docs, "uninstall")?;
 
     let approval_sha = canonical_payload_sha256(&json!({
         "cluster_id": resolved_cid,
@@ -1092,4 +1173,54 @@ pub async fn uninstall_helm_release(
             "deleted_resources": deleted_resources,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helm_secret_prefilter_skips_corrupt_unrelated_secrets() -> Result<(), AppError> {
+        let valid_rel = json!({
+            "name": "target-app",
+            "namespace": "apps",
+            "version": 1,
+            "info": { "status": "deployed" },
+            "chart": { "metadata": { "name": "target-app", "version": "1.0.0" } },
+            "config": {},
+            "manifest": ""
+        });
+        let items = vec![
+            json!({
+                "type": "helm.sh/release.v1",
+                "metadata": {
+                    "name": "sh.helm.release.v1.corrupt-other.v1",
+                    "namespace": "apps",
+                    "labels": { "owner": "helm", "name": "corrupt-other" }
+                },
+                "data": { "release": "corrupt-base64!!!" }
+            }),
+            json!({
+                "type": "helm.sh/release.v1",
+                "metadata": {
+                    "name": "sh.helm.release.v1.unlabeled-other.v1",
+                    "namespace": "apps"
+                },
+                "data": { "release": "corrupt-base64!!!" }
+            }),
+            json!({
+                "type": "helm.sh/release.v1",
+                "metadata": {
+                    "name": "sh.helm.release.v1.target-app.v1",
+                    "namespace": "apps",
+                    "labels": { "owner": "helm", "name": "target-app" }
+                },
+                "data": { "release": encode_helm_release_payload(&valid_rel)? }
+            }),
+        ];
+        let decoded = filter_and_decode_helm_secrets(items, Some("target-app"), false)?;
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, "target-app");
+        Ok(())
+    }
 }

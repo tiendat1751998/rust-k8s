@@ -471,6 +471,13 @@ pub fn is_sensitive_k8s_key(name: &str) -> bool {
 
 /// Masks Kubernetes `Secret` `.data`/`.stringData` and `*SECRET*|*TOKEN*|*PASSWORD*|*KEY*` env values as `"***"`.
 pub fn mask_k8s_resource_secrets(val: &mut Value) {
+    mask_k8s_resource_secrets_depth(val, 0);
+}
+
+fn mask_k8s_resource_secrets_depth(val: &mut Value, depth: usize) {
+    if depth > 4 {
+        return;
+    }
     if let Some(anns) = val
         .pointer_mut("/metadata/annotations")
         .and_then(Value::as_object_mut)
@@ -482,6 +489,15 @@ pub fn mask_k8s_resource_secrets(val: &mut Value) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
+
+    if kind == "list" {
+        if let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                mask_k8s_resource_secrets_depth(item, depth + 1);
+            }
+        }
+        return;
+    }
 
     if kind == "secret" {
         for field in ["data", "stringData"] {
@@ -503,7 +519,11 @@ pub fn mask_k8s_resource_secrets(val: &mut Value) {
         }
     }
 
-    for ptr in ["/spec", "/spec/template/spec"] {
+    for ptr in [
+        "/spec",
+        "/spec/template/spec",
+        "/spec/jobTemplate/spec/template/spec",
+    ] {
         if let Some(pod_spec) = val.pointer_mut(ptr) {
             mask_pod_spec_env(pod_spec);
         }
@@ -539,7 +559,11 @@ fn mask_pod_spec_env(pod_spec: &mut Value) {
 
 pub fn collect_masked_env(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for ptr in ["/spec", "/spec/template/spec"] {
+    for ptr in [
+        "/spec",
+        "/spec/template/spec",
+        "/spec/jobTemplate/spec/template/spec",
+    ] {
         let Some(pod_spec) = val.pointer(ptr) else {
             continue;
         };

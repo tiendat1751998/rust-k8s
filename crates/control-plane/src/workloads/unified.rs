@@ -803,9 +803,15 @@ pub async fn apply_k8s_workload(
     Json(body): Json<ApplyManifestRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
-    let default_ns_raw = body.namespace.as_deref().unwrap_or("default");
-    let default_ns = validate_k8s_ident(default_ns_raw, "namespace")?;
-    let docs = validate_k8s_multi_manifests(&body.manifest, &default_ns, false)?;
+    let explicit_ns = body
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_k8s_ident(s, "namespace"))
+        .transpose()?;
+    let default_ns = explicit_ns.as_deref().unwrap_or("default");
+    let docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
 
     let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
     for doc in &docs {
@@ -845,11 +851,14 @@ pub async fn apply_k8s_workload(
         .with_mutation_timeout();
 
     if has_privileged {
-        let approval_sha = canonical_payload_sha256(&json!({
-            "action": "apply",
-            "cluster_id": resolved_cluster_id,
-            "manifest": &body.manifest,
-        }));
+        let mut approval_obj = serde_json::Map::new();
+        approval_obj.insert("action".to_owned(), json!("apply"));
+        approval_obj.insert("cluster_id".to_owned(), json!(resolved_cluster_id));
+        approval_obj.insert("manifest".to_owned(), json!(&body.manifest));
+        if let Some(ref ns) = explicit_ns {
+            approval_obj.insert("namespace".to_owned(), json!(ns));
+        }
+        let approval_sha = canonical_payload_sha256(&Value::Object(approval_obj));
         let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
         let approval_audit = match consume_four_eyes_defer_audit_in_tx(
             &mut tx1,

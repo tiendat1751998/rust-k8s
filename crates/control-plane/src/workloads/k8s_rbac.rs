@@ -204,21 +204,30 @@ pub async fn get_k8s_rbac(
     let rbs_p = format!("/apis/rbac.authorization.k8s.io/v1{ns_seg}/rolebindings?limit=200");
     let sas_p = format!("/api/v1{ns_seg}/serviceaccounts?limit=200");
 
-    let (roles_raw, rbs_raw, sas_raw, crs_raw, crbs_raw) = tokio::try_join!(
-        fetch_rbac_items(&client, &roles_p, "list roles"),
-        fetch_rbac_items(&client, &rbs_p, "list rolebindings"),
-        fetch_rbac_items(&client, &sas_p, "list serviceaccounts"),
-        fetch_rbac_items(
-            &client,
-            "/apis/rbac.authorization.k8s.io/v1/clusterroles?limit=200",
-            "list clusterroles"
-        ),
-        fetch_rbac_items(
-            &client,
-            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit=200",
-            "list clusterrolebindings"
-        ),
-    )?;
+    let (roles_raw, rbs_raw, sas_raw, crs_raw, crbs_raw) = if scope.allowed_namespaces.is_some() {
+        let (roles_raw, rbs_raw, sas_raw) = tokio::try_join!(
+            fetch_rbac_items(&client, &roles_p, "list roles"),
+            fetch_rbac_items(&client, &rbs_p, "list rolebindings"),
+            fetch_rbac_items(&client, &sas_p, "list serviceaccounts"),
+        )?;
+        (roles_raw, rbs_raw, sas_raw, Vec::new(), Vec::new())
+    } else {
+        tokio::try_join!(
+            fetch_rbac_items(&client, &roles_p, "list roles"),
+            fetch_rbac_items(&client, &rbs_p, "list rolebindings"),
+            fetch_rbac_items(&client, &sas_p, "list serviceaccounts"),
+            fetch_rbac_items(
+                &client,
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles?limit=200",
+                "list clusterroles"
+            ),
+            fetch_rbac_items(
+                &client,
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit=200",
+                "list clusterrolebindings"
+            ),
+        )?
+    };
 
     let in_scope_ns = |v: &Value| -> bool {
         let Some(ref allowed) = scope.allowed_namespaces else {
@@ -280,6 +289,23 @@ pub async fn get_k8s_rbac(
             cluster_role_bindings,
         },
     ))
+}
+
+fn validate_sar_token(raw: &str, field: &str, allow_empty: bool) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if !allow_empty && trimmed.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field} must not be empty"),
+        ));
+    }
+    if trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("{field} must be <= 128 characters with no whitespace or control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// `POST /api/v1/workloads/k8s/rbac/check` (`viewer+` + `MemberRbacScope`) — Executes K8s `SubjectAccessReview`.
@@ -369,6 +395,20 @@ pub async fn check_k8s_rbac_sar(
                     "user subject must be printable and <= 256 characters",
                 ));
             }
+            if scope.allowed_namespaces.is_some() {
+                let Some((sa_ns, sa_name)) = u
+                    .strip_prefix("system:serviceaccount:")
+                    .and_then(|rest| rest.split_once(':'))
+                else {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "namespace-scoped members may only evaluate ServiceAccounts within allowed namespaces",
+                    ));
+                };
+                let valid_ns = validate_k8s_ident(sa_ns, "serviceaccount namespace")?;
+                scope.check_namespace(&valid_ns)?;
+                let _ = validate_k8s_ident(sa_name, "serviceaccount name")?;
+            }
             u.to_owned()
         }
         (Some(_), Some(_)) => {
@@ -392,12 +432,14 @@ pub async fn check_k8s_rbac_sar(
         res_attrs.insert("namespace".to_owned(), json!(ns));
     }
     if let Some(ref grp) = req.group {
-        res_attrs.insert("group".to_owned(), json!(grp.trim()));
+        let clean_grp = validate_sar_token(grp, "group", true)?;
+        res_attrs.insert("group".to_owned(), json!(clean_grp));
     }
     if let Some(ref sub) = req.subresource
         && !sub.trim().is_empty()
     {
-        res_attrs.insert("subresource".to_owned(), json!(sub.trim()));
+        let clean_sub = validate_sar_token(sub, "subresource", false)?;
+        res_attrs.insert("subresource".to_owned(), json!(clean_sub));
     }
     if let Some(ref name) = req.name
         && !name.trim().is_empty()
@@ -414,7 +456,30 @@ pub async fn check_k8s_rbac_sar(
     if let Some(groups) = req.groups
         && !groups.is_empty()
     {
-        sar_spec.insert("groups".to_owned(), json!(groups));
+        if groups.len() > 16 {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "groups cannot exceed 16 entries",
+            ));
+        }
+        let mut clean_groups = Vec::with_capacity(groups.len());
+        for raw_g in groups {
+            let g = validate_sar_token(&raw_g, "group entry", false)?;
+            if scope.allowed_namespaces.is_some() {
+                let allowed_group = g == "system:serviceaccounts"
+                    || g.strip_prefix("system:serviceaccounts:")
+                        .and_then(|ns| validate_k8s_ident(ns, "group namespace").ok())
+                        .is_some_and(|ns| scope.check_namespace(&ns).is_ok());
+                if !allowed_group {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "namespace-scoped members cannot probe privileged or cross-namespace groups",
+                    ));
+                }
+            }
+            clean_groups.push(g);
+        }
+        sar_spec.insert("groups".to_owned(), json!(clean_groups));
     }
 
     let sar_body = serde_json::to_vec(&json!({

@@ -18,7 +18,7 @@ use common::{
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
@@ -44,6 +44,7 @@ use crate::inventory::cluster_eks::{
 };
 use crate::inventory::{RuntimeKind, TunnelHub};
 use crate::workloads::k8s_client::K8sEndpointPolicy;
+use crate::workloads::k8s_client::KubeconfigCredentials;
 use crate::workloads::k8s_pool::K8sClientPool;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
@@ -475,6 +476,15 @@ pub async fn update_cluster(
         None
     };
 
+    let new_kc_has_server = payload
+        .kubeconfig
+        .as_ref()
+        .and_then(|kc| {
+            KubeconfigCredentials::parse_bytes(kc.expose_secret().trim().as_bytes()).ok()
+        })
+        .and_then(|parsed| parsed.parsed_server)
+        .is_some();
+
     let req_for_validation = CreateClusterRequest {
         name: final_name.clone(),
         kind: cur_kind,
@@ -482,7 +492,7 @@ pub async fn update_cluster(
         connection_mode: final_conn_mode,
         relay_node_id: final_relay_node_id,
         api_endpoint: payload.api_endpoint.clone().or_else(|| {
-            if payload.endpoint_url.is_none() {
+            if payload.endpoint_url.is_none() && !new_kc_has_server {
                 cur_endpoint.clone()
             } else {
                 None

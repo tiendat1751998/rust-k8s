@@ -878,16 +878,43 @@ fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
     bad_path.path_and_query = "/api/v1/pods\r\n".into();
     assert!(bad_path.validate().is_err());
 
-    // Response roundtrip & size bound (<= 768 KiB decoded).
-    let resp = AgentResponse::K8sApiProxied(K8sApiProxyResponse {
+    // Response roundtrip & size bound (<= 700 KiB decoded, leaving headroom inside 1 MiB TunnelFrame).
+    assert_eq!(common::MAX_K8S_PROXY_RESPONSE_BODY_BYTES, 700 * 1024);
+    let max_body_b64 = format!("{}{}", "AAAA".repeat(716_800 / 3), "AA==");
+    let max_resp = K8sApiProxyResponse {
         status: 200,
         content_type: Some("application/json".into()),
-        body_b64: "e30=".into(),
+        body_b64: max_body_b64,
         is_gzip: false,
-    });
-    let json = serde_json::to_string(&resp).unwrap();
-    let rt: AgentResponse = serde_json::from_str(&json).unwrap();
-    assert_eq!(rt, resp);
+    };
+    max_resp.validate().unwrap();
+    let max_rpc_resp = RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::K8sApiProxied(max_resp.clone()),
+    };
+    let wire_resp = TunnelFrame::encode_rpc_response(&max_rpc_resp)
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(
+        wire_resp.len() <= MAX_TUNNEL_FRAME_BYTES,
+        "wire len {} exceeded MAX_TUNNEL_FRAME_BYTES {}",
+        wire_resp.len(),
+        MAX_TUNNEL_FRAME_BYTES
+    );
+    let decoded_resp = TunnelFrame::decode(&wire_resp)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(decoded_resp.resp, AgentResponse::K8sApiProxied(max_resp));
+
+    let over_max_resp = K8sApiProxyResponse {
+        status: 200,
+        content_type: Some("application/json".into()),
+        body_b64: format!("{}{}", "AAAA".repeat(716_800 / 3), "AAA="),
+        is_gzip: false,
+    };
+    assert!(over_max_resp.validate().is_err());
 
     // SSRF rule: kubernetes.default.svc(.cluster.local) allowed ONLY when allow_in_cluster_k8s == true.
     assert!(validate_k8s_https_url("https://kubernetes.default.svc:443", false, &[]).is_err());

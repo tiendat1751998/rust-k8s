@@ -13,7 +13,8 @@ use crate::ssrf::validate_k8s_proxy_target_url;
 
 pub const MAX_K8S_PROXY_PATH_AND_QUERY_BYTES: usize = 4096;
 pub const MAX_K8S_PROXY_REQUEST_BODY_BYTES: usize = 512 * 1024;
-pub const MAX_K8S_PROXY_RESPONSE_BODY_BYTES: usize = 768 * 1024;
+/// Bounded to 700 KiB (~933 KiB base64) so `RpcResponse(K8sApiProxied)` + 13B `TunnelFrame` fits inside `MAX_TUNNEL_FRAME_BYTES = 1 MiB`.
+pub const MAX_K8S_PROXY_RESPONSE_BODY_BYTES: usize = 700 * 1024;
 pub const MAX_K8S_PROXY_HEADER_BYTES: usize = 256;
 pub const MAX_K8S_PROXY_PEM_BYTES: usize = 64 * 1024;
 pub const MAX_K8S_PROXY_TOKEN_BYTES: usize = 16 * 1024;

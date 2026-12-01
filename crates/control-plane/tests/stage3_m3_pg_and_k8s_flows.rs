@@ -26,6 +26,7 @@ use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::db::begin_workspace_tx;
 use control_plane::http::build_router;
 use control_plane::inventory::RuntimeKind;
+use control_plane::workloads::k8s::{collect_masked_env, mask_k8s_resource_secrets};
 use control_plane::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
 use control_plane::workloads::k8s_helm::{
     HelmReleaseCodec, decode_helm_release_secret, encode_helm_release_payload,
@@ -262,6 +263,7 @@ async fn m3a_cluster_nat_relay_crud_constraints_and_gzip_bomb_protection() {
     let (app_url, migrator_url) = live_db_urls();
     let mut cfg_val = (*base_test_config(&app_url, Some(&migrator_url))).clone();
     cfg_val.allow_loopback_k8s_http_for_tests = true;
+    cfg_val.require_four_eyes_default = true;
     let state = build_real_test_state(app_pool.clone(), Arc::new(cfg_val));
     let state_clone = state.clone();
 
@@ -766,6 +768,127 @@ metadata:
     });
     assert!(decode_helm_release_secret(&bomb_secret, true).is_err());
 
+    // 2b. CronJob env secrets & kind: List items are masked recursively (both k8s & Helm manifest).
+    let mut cj = json!({
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": { "name": "nightly-sync", "namespace": "prod" },
+        "spec": {
+            "jobTemplate": {
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "worker",
+                                "env": [
+                                    { "name": "DB_PASSWORD", "value": "cron-secret-pw" },
+                                    { "name": "JWT_TOKEN", "value": "cron-jwt-secret" },
+                                    { "name": "LOG_LEVEL", "value": "info" }
+                                ]
+                            }]
+                        }
+                    }
+                }
+            }
+        }
+    });
+    mask_k8s_resource_secrets(&mut cj);
+    let cj_env = collect_masked_env(&cj);
+    assert!(
+        cj_env.contains(&"DB_PASSWORD=***".to_owned()),
+        "cron env: {cj_env:?}"
+    );
+    assert!(
+        cj_env.contains(&"JWT_TOKEN=***".to_owned()),
+        "cron env: {cj_env:?}"
+    );
+    assert!(
+        cj_env.contains(&"LOG_LEVEL=info".to_owned()),
+        "cron env: {cj_env:?}"
+    );
+
+    let mut list_doc = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "list-sec", "namespace": "prod" },
+                "data": { "API_KEY": "bGlzdC1zZWNyZXQ=" }
+            },
+            cj.clone()
+        ]
+    });
+    mask_k8s_resource_secrets(&mut list_doc);
+    assert_eq!(list_doc["items"][0]["data"]["API_KEY"], "***");
+
+    let list_rel = json!({
+        "name": "list-rel",
+        "namespace": "prod",
+        "version": 1,
+        "info": { "status": "deployed" },
+        "chart": { "metadata": { "name": "list-rel", "version": "1.0.0" } },
+        "config": {},
+        "manifest": r#"apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: nested-sec
+      namespace: prod
+    data:
+      TOKEN: bmVzdGVkLXNlY3JldA==
+  - apiVersion: batch/v1
+    kind: CronJob
+    metadata:
+      name: nested-cron
+      namespace: prod
+    spec:
+      jobTemplate:
+        spec:
+          template:
+            spec:
+              containers:
+                - name: sync
+                  env:
+                    - name: API_SECRET
+                      value: super-cron-secret
+"#
+    });
+    let list_outer_b64 = encode_helm_release_payload(&list_rel).unwrap();
+    let list_helm_secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "helm.sh/release.v1",
+        "metadata": { "name": "sh.helm.release.v1.list-rel.v1", "namespace": "prod" },
+        "data": { "release": list_outer_b64 }
+    });
+    let decoded_list = decode_helm_release_secret(&list_helm_secret, true).unwrap();
+    assert!(
+        !decoded_list
+            .sanitized_manifest
+            .contains("bmVzdGVkLXNlY3JldA=="),
+        "nested Secret leaked: {}",
+        decoded_list.sanitized_manifest
+    );
+    assert!(
+        !decoded_list
+            .sanitized_manifest
+            .contains("super-cron-secret"),
+        "nested CronJob env leaked: {}",
+        decoded_list.sanitized_manifest
+    );
+    assert!(
+        decoded_list
+            .resources
+            .iter()
+            .any(|r| r.kind == "CronJob" && r.name == "nested-cron"),
+        "expected nested List items in resource summaries: {:?}",
+        decoded_list.resources
+    );
+
     // 3. Topology DAG correlates Ingress -> Service -> Deployment -> Pod cleanly.
     let ingresses = vec![json!({
         "metadata": { "name": "api-ing", "namespace": "prod" },
@@ -821,6 +944,8 @@ struct FullM3MockK8s {
     objects: Mutex<std::collections::BTreeMap<String, Value>>,
     last_sar: Mutex<Option<Value>>,
     ssa_patch_calls: Mutex<Vec<String>>,
+    requested_paths: Mutex<Vec<String>>,
+    requested_label_selectors: Mutex<Vec<Option<String>>>,
 }
 
 impl FullM3MockK8s {
@@ -848,11 +973,24 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
 
     async fn list_kind(
         State(st): State<Arc<FullM3MockK8s>>,
+        req_path: String,
         kind: &str,
         list_kind_name: &str,
         ns: Option<String>,
         label_sel: Option<&str>,
     ) -> axum::Json<Value> {
+        st.requested_paths.lock().await.push(req_path);
+        if label_sel.is_some() {
+            st.requested_label_selectors
+                .lock()
+                .await
+                .push(label_sel.map(str::to_owned));
+        }
+        let target_helm_name = label_sel.and_then(|sel| {
+            sel.split(',')
+                .find_map(|part| part.trim().strip_prefix("name="))
+                .map(str::to_owned)
+        });
         let map = st.objects.lock().await;
         let items: Vec<Value> = map
             .values()
@@ -863,7 +1001,15 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
             })
             .filter(|v| match label_sel {
                 Some(sel) if sel.contains("owner=helm") => {
-                    v.pointer("/metadata/labels/owner").and_then(Value::as_str) == Some("helm")
+                    let owner_ok =
+                        v.pointer("/metadata/labels/owner").and_then(Value::as_str) == Some("helm");
+                    let name_ok = match target_helm_name.as_deref() {
+                        Some(name) => {
+                            v.pointer("/metadata/labels/name").and_then(Value::as_str) == Some(name)
+                        }
+                        None => true,
+                    };
+                    owner_ok && name_ok
                 }
                 _ => true,
             })
@@ -928,13 +1074,14 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
         .route(
             "/api/v1/secrets",
             get(|State(st): State<Arc<FullM3MockK8s>>, Query(q): Query<K8sQ>| async move {
-                list_kind(State(st), "Secret", "SecretList", None, q.label_selector.as_deref()).await
+                list_kind(State(st), "/api/v1/secrets".to_owned(), "Secret", "SecretList", None, q.label_selector.as_deref()).await
             }),
         )
         .route(
             "/api/v1/namespaces/{ns}/secrets",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>, Query(q): Query<K8sQ>| async move {
-                list_kind(State(st), "Secret", "SecretList", Some(ns), q.label_selector.as_deref()).await
+                let p = format!("/api/v1/namespaces/{ns}/secrets");
+                list_kind(State(st), p, "Secret", "SecretList", Some(ns), q.label_selector.as_deref()).await
             })
             .post(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>, Query(q): Query<K8sQ>, axum::Json(b): axum::Json<Value>| async move {
                 let name = b.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("unnamed").to_owned();
@@ -985,7 +1132,8 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
         .route(
             "/apis/apps/v1/namespaces/{ns}/deployments",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Deployment", "DeploymentList", Some(ns), None).await
+                let p = format!("/apis/apps/v1/namespaces/{ns}/deployments");
+                list_kind(State(st), p, "Deployment", "DeploymentList", Some(ns), None).await
             })
             .post(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>, Query(q): Query<K8sQ>, axum::Json(b): axum::Json<Value>| async move {
                 let name = b.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("unnamed").to_owned();
@@ -1012,25 +1160,29 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
         .route(
             "/api/v1/namespaces/{ns}/services",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Service", "ServiceList", Some(ns), None).await
+                let p = format!("/api/v1/namespaces/{ns}/services");
+                list_kind(State(st), p, "Service", "ServiceList", Some(ns), None).await
             }),
         )
         .route(
             "/api/v1/namespaces/{ns}/endpoints",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Endpoints", "EndpointsList", Some(ns), None).await
+                let p = format!("/api/v1/namespaces/{ns}/endpoints");
+                list_kind(State(st), p, "Endpoints", "EndpointsList", Some(ns), None).await
             }),
         )
         .route(
             "/api/v1/namespaces/{ns}/pods",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Pod", "PodList", Some(ns), None).await
+                let p = format!("/api/v1/namespaces/{ns}/pods");
+                list_kind(State(st), p, "Pod", "PodList", Some(ns), None).await
             }),
         )
         .route(
             "/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Ingress", "IngressList", Some(ns), None).await
+                let p = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses");
+                list_kind(State(st), p, "Ingress", "IngressList", Some(ns), None).await
             }),
         )
         .route(
@@ -1045,36 +1197,42 @@ async fn spawn_full_m3_mock_k8s(state: Arc<FullM3MockK8s>, stop: CancellationTok
             })
             .put(|State(st): State<Arc<FullM3MockK8s>>, Path(name): Path<String>, Query(q): Query<K8sQ>, axum::Json(b): axum::Json<Value>| async move {
                 upsert_obj(&st, "ClusterRole", None, &name, q.dry_run.as_deref(), b).await
+            })
+            .delete(|State(st): State<Arc<FullM3MockK8s>>, Path(name): Path<String>| async move {
+                delete_obj(&st, "ClusterRole", None, &name).await
             }),
         )
         .route(
             "/apis/rbac.authorization.k8s.io/v1/clusterroles",
             get(|State(st): State<Arc<FullM3MockK8s>>| async move {
-                list_kind(State(st), "ClusterRole", "ClusterRoleList", None, None).await
+                list_kind(State(st), "/apis/rbac.authorization.k8s.io/v1/clusterroles".to_owned(), "ClusterRole", "ClusterRoleList", None, None).await
             }),
         )
         .route(
             "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
             get(|State(st): State<Arc<FullM3MockK8s>>| async move {
-                list_kind(State(st), "ClusterRoleBinding", "ClusterRoleBindingList", None, None).await
+                list_kind(State(st), "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings".to_owned(), "ClusterRoleBinding", "ClusterRoleBindingList", None, None).await
             }),
         )
         .route(
             "/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "Role", "RoleList", Some(ns), None).await
+                let p = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles");
+                list_kind(State(st), p, "Role", "RoleList", Some(ns), None).await
             }),
         )
         .route(
             "/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "RoleBinding", "RoleBindingList", Some(ns), None).await
+                let p = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings");
+                list_kind(State(st), p, "RoleBinding", "RoleBindingList", Some(ns), None).await
             }),
         )
         .route(
             "/api/v1/namespaces/{ns}/serviceaccounts",
             get(|State(st): State<Arc<FullM3MockK8s>>, Path(ns): Path<String>| async move {
-                list_kind(State(st), "ServiceAccount", "ServiceAccountList", Some(ns), None).await
+                let p = format!("/api/v1/namespaces/{ns}/serviceaccounts");
+                list_kind(State(st), p, "ServiceAccount", "ServiceAccountList", Some(ns), None).await
             }),
         )
         .route(
@@ -1115,6 +1273,7 @@ async fn m3a_tunnel_relayed_diff_apply_helm_topology_and_rbac_flows_pg() {
     let (app_url, migrator_url) = live_db_urls();
     let mut cfg_val = (*base_test_config(&app_url, Some(&migrator_url))).clone();
     cfg_val.allow_loopback_k8s_http_for_tests = true;
+    cfg_val.require_four_eyes_default = true;
     let state = build_real_test_state(app_pool.clone(), Arc::new(cfg_val));
     let state_clone = state.clone();
 
@@ -1657,6 +1816,487 @@ spec:
                 migrator_cleanup,
                 vec![ws_id],
                 vec![admin_1, admin_2, op_scoped],
+            )
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn m3a_review_security_regressions_pg() {
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+    let (app_url, migrator_url) = live_db_urls();
+    let mut cfg_val = (*base_test_config(&app_url, Some(&migrator_url))).clone();
+    cfg_val.allow_loopback_k8s_http_for_tests = true;
+    cfg_val.require_four_eyes_default = true;
+    let state = build_real_test_state(app_pool.clone(), Arc::new(cfg_val));
+    let state_clone = state.clone();
+
+    let ws_id = WorkspaceId::new_v4();
+    let admin_full = UserId::new_v4();
+    let admin_peer = UserId::new_v4();
+    let admin_scoped = UserId::new_v4();
+    setup_ws_and_user(
+        &migrator_pool,
+        ws_id,
+        &format!("m3a-rev-{}", ws_id.as_uuid()),
+        Some((
+            admin_full,
+            &format!("m3a-rev1-{}@test.local", admin_full.as_uuid()),
+        )),
+    )
+    .await
+    .unwrap();
+    setup_user_and_member(
+        &migrator_pool,
+        ws_id,
+        admin_peer,
+        &format!("m3a-rev2-{}@test.local", admin_peer.as_uuid()),
+        "admin",
+    )
+    .await
+    .unwrap();
+    setup_user_and_member(
+        &migrator_pool,
+        ws_id,
+        admin_scoped,
+        &format!("m3a-revs-{}@test.local", admin_scoped.as_uuid()),
+        "admin",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE workspace_members SET allowed_namespaces = $3 \
+         WHERE workspace_id = $1 AND user_id = $2",
+    )
+    .bind(ws_id.as_uuid())
+    .bind(admin_scoped.as_uuid())
+    .bind(vec!["default".to_owned()])
+    .execute(&migrator_pool)
+    .await
+    .unwrap();
+
+    let migrator_cleanup = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            let router = build_router(state_clone.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cp_addr = listener.local_addr().unwrap();
+            let cancel = CancellationToken::new();
+            let srv_stop = cancel.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(srv_stop.cancelled_owned())
+                .await;
+            });
+
+            let jwt_full =
+                create_test_session_jwt(&migrator_pool, &state_clone, admin_full, ws_id, false)
+                    .await
+                    .unwrap();
+            let jwt_peer =
+                create_test_session_jwt(&migrator_pool, &state_clone, admin_peer, ws_id, false)
+                    .await
+                    .unwrap();
+            let jwt_scoped =
+                create_test_session_jwt(&migrator_pool, &state_clone, admin_scoped, ws_id, false)
+                    .await
+                    .unwrap();
+            let http = reqwest::Client::new();
+            let base = format!("http://{cp_addr}");
+            let tc = TestClient {
+                client: &http,
+                base_url: &base,
+                ws: ws_id,
+            };
+
+            let mock_k8s = Arc::new(FullM3MockK8s::default());
+            {
+                let mut objs = mock_k8s.objects.lock().await;
+                let cluster_rel_v1 = json!({
+                    "name": "cluster-rel",
+                    "namespace": "default",
+                    "version": 1,
+                    "info": { "status": "superseded" },
+                    "chart": { "metadata": { "name": "cluster-rel", "version": "1.0.0" } },
+                    "config": {},
+                    "manifest": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: helm-cr\n"
+                });
+                let cluster_rel_v2 = json!({
+                    "name": "cluster-rel",
+                    "namespace": "default",
+                    "version": 2,
+                    "info": { "status": "deployed" },
+                    "chart": { "metadata": { "name": "cluster-rel", "version": "1.1.0" } },
+                    "config": {},
+                    "manifest": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: helm-cr\n"
+                });
+                for (ver, rel, st) in [(1, cluster_rel_v1, "superseded"), (2, cluster_rel_v2, "deployed")] {
+                    objs.insert(
+                        FullM3MockK8s::key("Secret", Some("default"), &format!("sh.helm.release.v1.cluster-rel.v{ver}")),
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "type": "helm.sh/release.v1",
+                            "metadata": {
+                                "name": format!("sh.helm.release.v1.cluster-rel.v{ver}"),
+                                "namespace": "default",
+                                "labels": { "owner": "helm", "name": "cluster-rel", "status": st, "version": ver.to_string() }
+                            },
+                            "data": { "release": encode_helm_release_payload(&rel).unwrap() }
+                        }),
+                    );
+                }
+                // Corrupt unrelated Helm secret in default namespace (must NOT break single-release inspect/diff/rollback!).
+                objs.insert(
+                    FullM3MockK8s::key("Secret", Some("default"), "sh.helm.release.v1.corrupt-other.v1"),
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "type": "helm.sh/release.v1",
+                        "metadata": {
+                            "name": "sh.helm.release.v1.corrupt-other.v1",
+                            "namespace": "default",
+                            "labels": { "owner": "helm", "name": "corrupt-other" }
+                        },
+                        "data": { "release": "not-valid-base64!!!" }
+                    }),
+                );
+            }
+            let mock_addr = spawn_full_m3_mock_k8s(mock_k8s.clone(), cancel.clone()).await;
+            let mock_url = format!("http://{mock_addr}");
+
+            // Item 7: Create direct cluster with placeholder endpoint, then PUT updating only kubeconfig -> derives parsed_server!
+            let kc_old = "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://127.0.0.1:59991\nusers:\n- name: u\n  user:\n    token: t1\n";
+            let kc_new = format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: {mock_url}\nusers:\n- name: u\n  user:\n    token: t2\n"
+            );
+            let (st_cr, cr_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/clusters",
+                    &jwt_full,
+                    vec![],
+                    Some(json!({ "name": "direct-rev", "kind": "kubernetes", "kubeconfig": kc_old })),
+                )
+                .await;
+            assert_eq!(st_cr, StatusCode::CREATED, "create cluster: {cr_body}");
+            let cid = ClusterId::from_uuid(cr_body["data"]["id"].as_str().unwrap().parse().unwrap());
+
+            let su_put =
+                mint_bound_step_up(&state_clone, admin_full, ws_id, ACTION_CLUSTER_MUTATE, &cid.to_string()).await;
+            let ap_put = tc
+                .approve_four_eyes(
+                    &jwt_full,
+                    &jwt_peer,
+                    ACTION_CLUSTER_MUTATE,
+                    &cid.to_string(),
+                    json!({
+                        "cluster_id": cid,
+                        "name": "direct-rev",
+                        "connection_mode": "direct",
+                        "relay_node_id": null,
+                        "auth_mode": "kubeconfig",
+                        "api_endpoint": mock_url,
+                    }),
+                )
+                .await;
+            let (st_put, put_body) = tc
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/clusters/{cid}"),
+                    &jwt_full,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_put),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), ap_put),
+                    ],
+                    Some(json!({ "kubeconfig": kc_new })),
+                )
+                .await;
+            assert_eq!(st_put, StatusCode::OK, "PUT kubeconfig endpoint: {put_body}");
+            assert_eq!(put_body["data"]["api_endpoint"], mock_url);
+
+            // Item 3: Single-release inspect succeeds despite unrelated corrupt-other secret, and passes name= selector.
+            let (st_hi, hi_body) = tc
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/helm/releases/default/cluster-rel?cluster_id={cid}"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_hi, StatusCode::OK, "helm single inspect with corrupt sibling: {hi_body}");
+            assert!(
+                mock_k8s
+                    .requested_label_selectors
+                    .lock()
+                    .await
+                    .iter()
+                    .flatten()
+                    .any(|s| s.contains("owner=helm") && s.contains("name=cluster-rel"))
+            );
+
+            // Item 1: Namespace-scoped Admin (allowed_namespaces=["default"]) gets 403 FORBIDDEN on Helm rollback & uninstall of ClusterRole release!
+            let helm_target = format!("{cid}:default:cluster-rel");
+            let su_hrb =
+                mint_bound_step_up(&state_clone, admin_scoped, ws_id, "helm.rollback", &helm_target).await;
+            let (st_hrb, hrb_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/helm/releases/default/cluster-rel/rollback",
+                    &jwt_scoped,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_hrb.clone())],
+                    Some(json!({ "cluster_id": cid, "target_revision": 1 })),
+                )
+                .await;
+            assert_eq!(st_hrb, StatusCode::FORBIDDEN, "scoped admin helm rollback: {hrb_body}");
+            assert!(
+                state_clone
+                    .ephemeral_tokens
+                    .consume_async(&su_hrb, EphemeralTokenKind::StepUp)
+                    .await
+                    .is_some(),
+                "StepUp token must remain unconsumed after 403"
+            );
+
+            let su_hun =
+                mint_bound_step_up(&state_clone, admin_scoped, ws_id, "helm.uninstall", &helm_target).await;
+            let (st_hun, hun_body) = tc
+                .call(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/workloads/helm/releases/default/cluster-rel?cluster_id={cid}"),
+                    &jwt_scoped,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_hun.clone())],
+                    None,
+                )
+                .await;
+            assert_eq!(st_hun, StatusCode::FORBIDDEN, "scoped admin helm uninstall: {hun_body}");
+            assert!(
+                state_clone
+                    .ephemeral_tokens
+                    .consume_async(&su_hun, EphemeralTokenKind::StepUp)
+                    .await
+                    .is_some()
+            );
+
+            // Item 3b: Namespace-scoped list_helm_releases without ?namespace= queries /namespaces/default/secrets, NEVER /api/v1/secrets!
+            mock_k8s.requested_paths.lock().await.clear();
+            let (_st_hl, _) = tc
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/helm/releases?cluster_id={cid}"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            {
+                let paths = mock_k8s.requested_paths.lock().await;
+                assert!(
+                    paths.iter().any(|p| p == "/api/v1/namespaces/default/secrets"),
+                    "expected per-namespace helm secret query, got: {paths:?}"
+                );
+                assert!(
+                    !paths.iter().any(|p| p == "/api/v1/secrets"),
+                    "must NOT query cluster-wide /api/v1/secrets when namespace-scoped: {paths:?}"
+                );
+            }
+
+            // Item 6a: Namespace-scoped GET /k8s/rbac skips /clusterroles and /clusterrolebindings!
+            mock_k8s.requested_paths.lock().await.clear();
+            let (st_rbac, _) = tc
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/k8s/rbac?cluster_id={cid}&namespace=default"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_rbac, StatusCode::OK);
+            {
+                let paths = mock_k8s.requested_paths.lock().await;
+                assert!(
+                    !paths.iter().any(|p| p.contains("clusterrole")),
+                    "must NOT call clusterrole endpoints when namespace-scoped: {paths:?}"
+                );
+            }
+
+            // Item 6b: SAR validation & namespace-scoped rejection of arbitrary user / groups!
+            let (st_sar_bad_grp, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/rbac/check",
+                    &jwt_full,
+                    vec![],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "verb": "get",
+                        "resource": "pods",
+                        "service_account": "web",
+                        "group": "apps\nbad"
+                    })),
+                )
+                .await;
+            assert_eq!(st_sar_bad_grp, StatusCode::BAD_REQUEST);
+
+            let (st_sar_user_forb, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/rbac/check",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "verb": "get",
+                        "resource": "pods",
+                        "user": "system:admin"
+                    })),
+                )
+                .await;
+            assert_eq!(st_sar_user_forb, StatusCode::FORBIDDEN);
+
+            let (st_sar_cross_sa, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/rbac/check",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "verb": "get",
+                        "resource": "pods",
+                        "user": "system:serviceaccount:kube-system:default"
+                    })),
+                )
+                .await;
+            assert_eq!(st_sar_cross_sa, StatusCode::FORBIDDEN);
+
+            let (st_sar_masters, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/rbac/check",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "verb": "get",
+                        "resource": "pods",
+                        "user": "system:serviceaccount:default:web",
+                        "groups": ["system:masters"]
+                    })),
+                )
+                .await;
+            assert_eq!(st_sar_masters, StatusCode::FORBIDDEN);
+
+            let (st_sar_ok, sar_ok) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/rbac/check",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "verb": "get",
+                        "resource": "pods",
+                        "user": "system:serviceaccount:default:web",
+                        "groups": ["system:serviceaccounts:default"]
+                    })),
+                )
+                .await;
+            assert_eq!(st_sar_ok, StatusCode::OK, "valid scoped SAR: {sar_ok}");
+
+            // Item 5: /k8s/apply binds body.namespace in approval_sha when specified.
+            let ks_manifest = "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: ns-bound-cr\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ns-bound-cm\n";
+            let ap_ns = tc
+                .approve_four_eyes(
+                    &jwt_full,
+                    &jwt_peer,
+                    ACTION_K8S_KUBE_SYSTEM_MUTATE,
+                    &cid.to_string(),
+                    json!({
+                        "action": "apply",
+                        "cluster_id": cid,
+                        "namespace": "kube-system",
+                        "manifest": ks_manifest,
+                    }),
+                )
+                .await;
+            let su_ns_mismatch = mint_bound_step_up(
+                &state_clone,
+                admin_full,
+                ws_id,
+                "k8s.kube_system_mutate",
+                &cid.to_string(),
+            )
+            .await;
+            // Replaying approval approved for namespace=kube-system with namespace=default and IDENTICAL manifest MUST fail!
+            let (st_ns_mismatch, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/apply",
+                    &jwt_full,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_ns_mismatch.clone()),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), ap_ns.clone()),
+                    ],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "default",
+                        "manifest": ks_manifest,
+                    })),
+                )
+                .await;
+            assert_eq!(st_ns_mismatch, StatusCode::FORBIDDEN);
+            let _ = state_clone
+                .ephemeral_tokens
+                .consume_async(&su_ns_mismatch, EphemeralTokenKind::StepUp)
+                .await;
+
+            // Clean up matched approval + step-up by executing valid namespace=kube-system apply.
+            let su_ns_ok = mint_bound_step_up(
+                &state_clone,
+                admin_full,
+                ws_id,
+                "k8s.kube_system_mutate",
+                &cid.to_string(),
+            )
+            .await;
+            let (st_ns_ok, ns_ok_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/k8s/apply",
+                    &jwt_full,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_ns_ok),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), ap_ns),
+                    ],
+                    Some(json!({
+                        "cluster_id": cid,
+                        "namespace": "kube-system",
+                        "manifest": ks_manifest,
+                    })),
+                )
+                .await;
+            assert_eq!(st_ns_ok, StatusCode::OK, "namespace-bound apply: {ns_ok_body}");
+
+            cancel.cancel();
+            Ok(())
+        },
+        move || {
+            teardown_lifo(
+                migrator_cleanup,
+                vec![ws_id],
+                vec![admin_full, admin_peer, admin_scoped],
             )
         },
     )

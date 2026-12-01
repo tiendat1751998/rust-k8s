@@ -314,15 +314,30 @@ pub async fn build_ssrf_pinned_get_client(
     Ok((client, validated.url))
 }
 
+pub(crate) struct SourceArtifactRequest<'a> {
+    pub(crate) dest_kind: BackupDestKind,
+    pub(crate) artifact_uri: &'a str,
+    pub(crate) presigned_get_url: Option<SecretString>,
+    pub(crate) allowed_nfs_roots: &'a [PathBuf],
+    pub(crate) allow_http_loopback_for_test: bool,
+    pub(crate) bwlimit_kbps: Option<u32>,
+    pub(crate) emitter: super::storage_guard::BackupProgressEmitter,
+}
+
 /// Streams restore source ciphertext from jailed `LocalNfs` or SSRF-pinned `S3Worm` presigned GET.
 pub(crate) async fn stream_source_artifact(
-    dest_kind: BackupDestKind,
-    artifact_uri: &str,
-    presigned_get_url: Option<SecretString>,
-    allowed_nfs_roots: &[PathBuf],
-    allow_http_loopback_for_test: bool,
+    req: SourceArtifactRequest<'_>,
     tx: mpsc::Sender<Zeroizing<Vec<u8>>>,
 ) -> Result<(), BackupExecError> {
+    let SourceArtifactRequest {
+        dest_kind,
+        artifact_uri,
+        presigned_get_url,
+        allowed_nfs_roots,
+        allow_http_loopback_for_test,
+        bwlimit_kbps,
+        emitter,
+    } = req;
     match dest_kind {
         BackupDestKind::LocalNfs => {
             let raw_path = validate_local_nfs_artifact_path(artifact_uri)?;
@@ -331,6 +346,9 @@ pub(crate) async fn stream_source_artifact(
                 allowed_nfs_roots,
                 "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
             )?;
+            let mut bucket = bwlimit_kbps
+                .map(super::storage_guard::TokenBucket::new)
+                .transpose()?;
             tokio::task::spawn_blocking(move || {
                 let file = fs::File::open(&path)?;
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
@@ -340,6 +358,10 @@ pub(crate) async fn stream_source_artifact(
                     if n == 0 {
                         break;
                     }
+                    if let Some(ref mut b) = bucket {
+                        b.consume_blocking(n);
+                    }
+                    emitter.record_bytes(n as u64);
                     if tx.blocking_send(Zeroizing::new(buf[..n].to_vec())).is_err() {
                         break;
                     }
@@ -357,6 +379,7 @@ pub(crate) async fn stream_source_artifact(
                     "s3_worm restore requires control-plane presigned_get_url".to_owned(),
                 )
             })?;
+            let limiter = super::storage_guard::SharedBwLimiter::new(bwlimit_kbps)?;
             let (client, pinned_url) = build_ssrf_pinned_get_client(
                 signed_url.expose_secret(),
                 allow_http_loopback_for_test,
@@ -379,8 +402,12 @@ pub(crate) async fn stream_source_artifact(
                 .await
                 .map_err(|e| S3WriterError::Client(e.to_string()))?
             {
-                if tx.send(Zeroizing::new(chunk.to_vec())).await.is_err() {
-                    break;
+                for slice in chunk.chunks(64 * 1024) {
+                    limiter.consume(slice.len()).await;
+                    emitter.record_bytes(slice.len() as u64);
+                    if tx.send(Zeroizing::new(slice.to_vec())).await.is_err() {
+                        return Ok(());
+                    }
                 }
             }
             Ok(())

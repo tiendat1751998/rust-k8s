@@ -113,7 +113,12 @@ async fn verbatim_prefix_target_equals_root_and_forward_symlink_escape_are_rejec
     let escaped_tmp: Vec<_> = fs::read_dir(&tmp.0)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-"))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".restore-")
+                || n.starts_with(".staging.")
+                || n.starts_with(".pre-restore.")
+        })
         .collect();
     assert!(
         escaped_tmp.is_empty(),

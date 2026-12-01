@@ -237,7 +237,7 @@ async fn volume_restore_requires_manifest_stages_atomically_and_preserves_target
         b"keep-me-intact"
     );
 
-    // 2. Wrong sha256_manifest fails closed after staging, cleans `.restore-tmp-*`, and keeps `dst` intact!
+    // 2. Wrong sha256_manifest fails closed after staging, cleans `.staging.*`, and keeps `dst` intact!
     let wrong_sha = "0".repeat(64);
     assert!(
         execute_run_restore(
@@ -267,7 +267,12 @@ async fn volume_restore_requires_manifest_stages_atomically_and_preserves_target
     let leftovers: Vec<_> = fs::read_dir(&vol_root)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-"))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".restore-")
+                || n.starts_with(".staging.")
+                || n.starts_with(".pre-restore.")
+        })
         .collect();
     assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
 

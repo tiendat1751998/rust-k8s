@@ -270,7 +270,7 @@ pub fn unpack_volume_dir<R: Read>(
     Ok(count)
 }
 
-/// RAII staging directory cleaner removing `.restore-tmp-<run_id>` on error or early return.
+/// RAII staging directory cleaner removing `.staging.<run_id>` on error or early return.
 pub struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
@@ -294,12 +294,29 @@ impl Drop for StagingDirGuard {
     }
 }
 
-/// Creates a clean sibling `.restore-tmp-<run_id>` directory for atomic `volume_dir` staging,
-/// rejecting `target_dir == allowed_root` so sibling temp dirs stay strictly inside an allowed root.
+/// Phase reported to [`atomic_swap_staging_dir_with_hook`] for deterministic rollback testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapPhase {
+    PreRenameToTarget,
+    PostRenameSync,
+}
+
+/// Creates a clean sibling `.staging.<run_id>` directory for atomic `volume_dir` staging,
+/// enforcing preflight disk headroom and rejecting `target_dir == allowed_root`.
 pub fn prepare_staging_dir(
     target_dir: &Path,
     allowed_roots: &[PathBuf],
     run_id: BackupRunId,
+) -> io::Result<(PathBuf, StagingDirGuard)> {
+    prepare_staging_dir_with_headroom(target_dir, allowed_roots, run_id, None)
+}
+
+/// Creates a clean sibling `.staging.<run_id>` directory with explicit `min_free_bytes` disk headroom check.
+pub fn prepare_staging_dir_with_headroom(
+    target_dir: &Path,
+    allowed_roots: &[PathBuf],
+    run_id: BackupRunId,
+    min_free_bytes: Option<u64>,
 ) -> io::Result<(PathBuf, StagingDirGuard)> {
     let parent = target_dir.parent().ok_or_else(|| {
         io::Error::new(
@@ -338,7 +355,10 @@ pub fn prepare_staging_dir(
     }
 
     fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(".restore-tmp-{run_id}"));
+    super::storage_guard::check_disk_headroom(parent, min_free_bytes)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+
+    let staging = parent.join(format!(".staging.{run_id}"));
     if fs::symlink_metadata(&staging).is_ok() {
         fs::remove_dir_all(&staging)?;
     }
@@ -359,12 +379,61 @@ pub fn prepare_staging_dir(
     Ok((staging.clone(), StagingDirGuard(Some(staging))))
 }
 
-/// Atomically swaps a verified staging directory into `target_dir`, rolling back on failure.
+fn sync_dir_best_effort(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let handle = File::open(dir)?;
+        if let Err(err) = handle.sync_all() {
+            // Some virtual/network filesystems return EINVAL on directory fsync; surface real I/O errors.
+            if err.raw_os_error() != Some(22) {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn rollback_from_pre_restore(staging: &Path, target_dir: &Path, pre_restore: Option<&Path>) {
+    if fs::symlink_metadata(target_dir).is_ok() {
+        if fs::symlink_metadata(staging).is_err() {
+            if let Err(err) = fs::rename(target_dir, staging) {
+                tracing::error!(error = %err, "failed moving failed swap target back to staging");
+                if let Err(rm_err) = fs::remove_dir_all(target_dir) {
+                    tracing::error!(error = %rm_err, "failed removing partial target before rollback");
+                }
+            }
+        } else if let Err(rm_err) = fs::remove_dir_all(target_dir) {
+            tracing::error!(error = %rm_err, "failed removing partial target before rollback");
+        }
+    }
+    if let Some(backup) = pre_restore
+        && let Err(rb_err) = fs::rename(backup, target_dir)
+    {
+        tracing::error!(error = %rb_err, "rollback rename from .pre-restore failed after swap error");
+    }
+}
+
+/// Atomically swaps `.staging.<run_id>` into `target_dir` via `.pre-restore.<run_id>`, rolling back on failure.
 pub fn atomic_swap_staging_dir(
     guard: &mut StagingDirGuard,
     target_dir: &Path,
     run_id: BackupRunId,
 ) -> io::Result<()> {
+    atomic_swap_staging_dir_with_hook(guard, target_dir, run_id, |_| Ok(()))
+}
+
+/// Atomically swaps `.staging.<run_id>` into `target_dir` with a phase hook for deterministic failure injection.
+pub fn atomic_swap_staging_dir_with_hook<F>(
+    guard: &mut StagingDirGuard,
+    target_dir: &Path,
+    run_id: BackupRunId,
+    mut hook: F,
+) -> io::Result<()>
+where
+    F: FnMut(SwapPhase) -> io::Result<()>,
+{
     let staging = guard
         .0
         .take()
@@ -376,31 +445,44 @@ pub fn atomic_swap_staging_dir(
             "restore target_dir lacks parent",
         )
     })?;
-    let old_backup = parent.join(format!(".restore-old-{run_id}"));
-    if fs::symlink_metadata(&old_backup).is_ok() {
-        fs::remove_dir_all(&old_backup)?;
+    let pre_restore = parent.join(format!(".pre-restore.{run_id}"));
+    if fs::symlink_metadata(&pre_restore).is_ok()
+        && let Err(err) = fs::remove_dir_all(&pre_restore)
+    {
+        guard.0 = Some(staging);
+        return Err(err);
     }
+
     match fs::symlink_metadata(target_dir) {
         Ok(_) => {
-            if let Err(err) = fs::rename(target_dir, &old_backup) {
+            if let Err(err) = fs::rename(target_dir, &pre_restore) {
                 guard.0 = Some(staging);
                 return Err(err);
             }
-            if let Err(err) = fs::rename(&staging, target_dir) {
-                if let Err(rb_err) = fs::rename(&old_backup, target_dir) {
-                    tracing::error!(error = %rb_err, "rollback rename failed after swap error");
-                }
+            if let Err(err) = hook(SwapPhase::PreRenameToTarget)
+                .and_then(|()| fs::rename(&staging, target_dir))
+                .and_then(|()| sync_dir_best_effort(target_dir))
+                .and_then(|()| sync_dir_best_effort(parent))
+                .and_then(|()| hook(SwapPhase::PostRenameSync))
+            {
+                rollback_from_pre_restore(&staging, target_dir, Some(&pre_restore));
                 guard.0 = Some(staging);
                 return Err(err);
             }
-            if let Err(err) = fs::remove_dir_all(&old_backup) {
-                tracing::debug!(path = %old_backup.display(), error = %err, "cleanup old target backup failed");
+            if let Err(err) = fs::remove_dir_all(&pre_restore) {
+                tracing::debug!(path = %pre_restore.display(), error = %err, "cleanup .pre-restore dir failed");
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Err(rename_err) = fs::rename(&staging, target_dir) {
+            if let Err(err) = hook(SwapPhase::PreRenameToTarget)
+                .and_then(|()| fs::rename(&staging, target_dir))
+                .and_then(|()| sync_dir_best_effort(target_dir))
+                .and_then(|()| sync_dir_best_effort(parent))
+                .and_then(|()| hook(SwapPhase::PostRenameSync))
+            {
+                rollback_from_pre_restore(&staging, target_dir, None);
                 guard.0 = Some(staging);
-                return Err(rename_err);
+                return Err(err);
             }
         }
         Err(err) => {

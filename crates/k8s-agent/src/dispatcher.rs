@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backup::aws_creds::AwsCredentialProvider;
 use crate::backup::{
-    BackupRequest, BackupRuntimeConfig, RestoreExecRequest, execute_run_backup, execute_run_restore,
+    BackupExecOptions, BackupRequest, BackupRuntimeConfig, RestoreExecRequest,
+    execute_run_backup_with_options, execute_run_restore_with_options,
 };
 use crate::config::AgentConfig;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
@@ -240,6 +241,7 @@ pub struct AgentDispatcher {
     log_sources: Vec<LogSourceSpec>,
     allowed_systemd_units: Vec<String>,
     stream_hub: LogStreamHub,
+    docker_sock_path: PathBuf,
     backup_cfg: BackupRuntimeConfig,
     backup_sem: Arc<Semaphore>,
 }
@@ -316,6 +318,7 @@ impl AgentDispatcher {
             slab,
             log_sources,
             allowed_systemd_units: config.allowed_systemd_units.clone(),
+            docker_sock_path: config.docker_sock_path.clone(),
             backup_cfg: BackupRuntimeConfig {
                 workspace_id: config.workspace_id,
                 secrets_env_path: config.secrets_env_path.clone(),
@@ -559,9 +562,9 @@ impl CommandHandler for AgentDispatcher {
                 x25519_public_key,
                 dest_kind,
                 dest_uri,
-                bwlimit_kbps: _,
-                timeout_secs: _,
-                driver_options: _,
+                bwlimit_kbps,
+                timeout_secs,
+                driver_options,
             } => {
                 execute_backup_cmd(
                     &self.backup_cfg,
@@ -575,6 +578,15 @@ impl CommandHandler for AgentDispatcher {
                         x25519_public_key,
                         dest_kind,
                         dest_uri,
+                    },
+                    BackupExecOptions {
+                        bwlimit_kbps,
+                        timeout_secs,
+                        driver_options,
+                        progress_tx: Some(outbound),
+                        docker: Some(self.docker.clone()),
+                        docker_sock_path: Some(self.docker_sock_path.clone()),
+                        min_free_bytes: None,
                     },
                 )
                 .await
@@ -591,9 +603,9 @@ impl CommandHandler for AgentDispatcher {
                 x25519_private_key,
                 presigned_get_url,
                 expected_sha256_manifest,
-                bwlimit_kbps: _,
-                timeout_secs: _,
-                driver_options: _,
+                bwlimit_kbps,
+                timeout_secs,
+                driver_options,
             } => {
                 execute_restore_cmd(
                     &self.backup_cfg,
@@ -611,6 +623,15 @@ impl CommandHandler for AgentDispatcher {
                         presigned_get_url,
                         expected_sha256_manifest,
                     },
+                    BackupExecOptions {
+                        bwlimit_kbps,
+                        timeout_secs,
+                        driver_options,
+                        progress_tx: Some(outbound),
+                        docker: Some(self.docker.clone()),
+                        docker_sock_path: Some(self.docker_sock_path.clone()),
+                        min_free_bytes: None,
+                    },
                 )
                 .await
             }
@@ -626,6 +647,7 @@ async fn execute_backup_cmd(
     cfg: &BackupRuntimeConfig,
     sem: &Arc<Semaphore>,
     req: BackupRequest,
+    opts: BackupExecOptions,
 ) -> AgentResponse {
     let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
         return AgentResponse::Error {
@@ -633,7 +655,7 @@ async fn execute_backup_cmd(
             message: "backup execution semaphore closed".to_owned(),
         };
     };
-    match execute_run_backup(cfg, req).await {
+    match execute_run_backup_with_options(cfg, req, opts).await {
         Ok(manifest) => AgentResponse::BackupManifest(manifest),
         Err(err) => AgentResponse::Error {
             code: err.error_code(),
@@ -646,6 +668,7 @@ async fn execute_restore_cmd(
     cfg: &BackupRuntimeConfig,
     sem: &Arc<Semaphore>,
     req: RestoreExecRequest,
+    opts: BackupExecOptions,
 ) -> AgentResponse {
     let Ok(_permit) = Arc::clone(sem).acquire_owned().await else {
         return AgentResponse::Error {
@@ -653,7 +676,7 @@ async fn execute_restore_cmd(
             message: "backup execution semaphore closed".to_owned(),
         };
     };
-    match execute_run_restore(cfg, req).await {
+    match execute_run_restore_with_options(cfg, req, opts).await {
         Ok(message) => AgentResponse::CommandOk {
             message: Some(message),
             detail: None,

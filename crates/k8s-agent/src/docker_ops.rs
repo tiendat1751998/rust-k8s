@@ -151,6 +151,16 @@ impl DockerOps {
         }
     }
 
+    #[cfg(any(unix, test, feature = "test-support"))]
+    pub(crate) fn client(&self) -> Option<&bollard::Docker> {
+        self.client.as_ref()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sock_path(&self) -> &Path {
+        &self.sock_path
+    }
+
     pub fn is_available(&self) -> bool {
         self.flags.snapshot().0
     }

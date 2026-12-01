@@ -3,9 +3,11 @@
 pub mod aws_creds;
 pub mod codec;
 pub mod crypto_stream;
+pub mod exec_transport;
 pub mod path_jail;
 pub mod pg_driver;
 pub mod s3_writer;
+pub mod storage_guard;
 pub mod tar_guard;
 pub mod volume_tar;
 
@@ -15,29 +17,34 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_creds::AwsCredentialProvider;
 use common::{
-    BackupDestKind, BackupDriver, BackupManifestInfo, BackupRunId, ErrorCode, PolicyId,
-    SecretRefName, WorkspaceId,
+    BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupManifestInfo,
+    BackupRunId, DEFAULT_BACKUP_TIMEOUT_SECS, ErrorCode, PolicyId, SecretRefName, TunnelFrame,
+    WorkspaceId, validate_backup_exec_params,
 };
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::docker_ops::DockerOps;
 use crypto_stream::{
     BackupCryptoError, decrypt_stream, encrypt_stream, parse_x25519_private_key,
     parse_x25519_public_key,
 };
+use exec_transport::AbortOnDrop;
 pub use pg_driver::{PgCommandSpec, build_pg_dump_spec, build_pg_restore_spec};
-use pg_driver::{execute_postgres_backup, execute_postgres_restore};
+use pg_driver::{PostgresRestoreStream, execute_postgres_backup, execute_postgres_restore};
 use s3_writer::{
     LocalNfsFileWriter, ParsedS3Uri, S3WriteOnlyClient, S3WriterConfig, S3WriterError,
     upload_s3_from_receiver, validate_local_nfs_dir,
 };
+use storage_guard::{BackupProgressEmitter, BwLimitedReader, check_disk_headroom};
 use volume_tar::{
-    VolumeTarError, atomic_swap_staging_dir, pack_volume_dir, prepare_staging_dir,
+    VolumeTarError, atomic_swap_staging_dir, pack_volume_dir, prepare_staging_dir_with_headroom,
     unpack_volume_dir,
 };
 
@@ -59,6 +66,10 @@ pub enum BackupExecError {
     Tar(#[from] VolumeTarError),
     #[error("storage destination error: {0}")]
     Storage(#[from] S3WriterError),
+    #[error("insufficient disk headroom: {0}")]
+    InsufficientDiskSpace(String),
+    #[error("backup execution timed out: {0}")]
+    Timeout(String),
     #[error("subprocess error: {0}")]
     Process(String),
     #[error("I/O error: {0}")]
@@ -74,7 +85,10 @@ impl BackupExecError {
             | Self::Crypto(_)
             | Self::Tar(_) => ErrorCode::InvalidInput,
             Self::Forbidden(_) => ErrorCode::Forbidden,
-            Self::Storage(_) | Self::Process(_) | Self::Io(_) => ErrorCode::InternalError,
+            Self::Timeout(_) => ErrorCode::UpstreamTimeout,
+            Self::Storage(_) | Self::InsufficientDiskSpace(_) | Self::Process(_) | Self::Io(_) => {
+                ErrorCode::InternalError
+            }
         }
     }
 }
@@ -115,6 +129,18 @@ pub struct RestoreExecRequest {
     pub x25519_private_key: SecretString,
     pub presigned_get_url: Option<SecretString>,
     pub expected_sha256_manifest: Option<String>,
+}
+
+/// Stage 3 M1 execution controls wired from `AgentCommand::{RunBackup, RunRestore}` and `AgentDispatcher`.
+#[derive(Clone, Default)]
+pub struct BackupExecOptions {
+    pub bwlimit_kbps: Option<u32>,
+    pub timeout_secs: Option<u32>,
+    pub driver_options: BackupDriverOptions,
+    pub progress_tx: Option<mpsc::Sender<TunnelFrame>>,
+    pub docker: Option<DockerOps>,
+    pub docker_sock_path: Option<PathBuf>,
+    pub min_free_bytes: Option<u64>,
 }
 
 /// Verifies a Unix file mode has zero group/world permissions (`(mode & 0o077) == 0`).
@@ -268,53 +294,159 @@ impl Read for BlockingChannelReader {
     }
 }
 
-/// Executes a streaming zero-knowledge backup (`postgres` or `volume_dir`) to `s3_worm` or `local_nfs`.
+pub(crate) fn remaining_budget(
+    deadline: tokio::time::Instant,
+    op: &str,
+) -> Result<Duration, BackupExecError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(BackupExecError::Timeout(format!(
+            "{op} skipped: backup/restore deadline already expired"
+        )));
+    }
+    Ok(remaining)
+}
+
+/// Executes a streaming zero-knowledge backup with default options (`BackupExecOptions::default()`).
 pub async fn execute_run_backup(
     cfg: &BackupRuntimeConfig,
     req: BackupRequest,
+) -> Result<BackupManifestInfo, BackupExecError> {
+    execute_run_backup_with_options(cfg, req, BackupExecOptions::default()).await
+}
+
+/// Executes a streaming zero-knowledge backup with `bwlimit_kbps`, `timeout_secs`, `driver_options`, and `BackupProgress` streaming.
+pub async fn execute_run_backup_with_options(
+    cfg: &BackupRuntimeConfig,
+    req: BackupRequest,
+    opts: BackupExecOptions,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     if let Some(ref p) = cfg.secrets_env_path {
         check_secrets_env_permissions(p)?;
     }
     let pub_key = parse_x25519_public_key(&req.x25519_public_key)?;
-    match req.driver {
-        BackupDriver::VolumeDir => execute_volume_backup(cfg, &req, pub_key).await,
-        BackupDriver::Postgres => execute_postgres_backup(cfg, &req, pub_key).await,
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => Err(
-            BackupExecError::InvalidInput("driver implementation pending Wave 6B/6C".to_owned()),
-        ),
+    validate_backup_exec_params(
+        req.driver,
+        opts.bwlimit_kbps,
+        opts.timeout_secs,
+        &opts.driver_options,
+    )
+    .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
+
+    if matches!(
+        req.driver,
+        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
+    ) {
+        return Err(BackupExecError::InvalidInput(
+            "driver implementation pending Wave 6B/6C".to_owned(),
+        ));
+    }
+
+    let validated_vol_src = if req.driver == BackupDriver::VolumeDir {
+        Some(path_jail::validate_contained_path(
+            Path::new(&req.target_path_or_db),
+            &cfg.allowed_volume_roots,
+            "AGENT_ALLOWED_VOLUME_ROOTS",
+        )?)
+    } else {
+        None
+    };
+
+    let headroom_path = match req.dest_kind {
+        BackupDestKind::LocalNfs => {
+            let raw_dir = validate_local_nfs_dir(&req.dest_uri)?;
+            path_jail::validate_contained_path(
+                &raw_dir,
+                &cfg.allowed_local_nfs_roots,
+                "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
+            )?
+        }
+        BackupDestKind::S3Worm => {
+            let _ = ParsedS3Uri::parse(&req.dest_uri)?;
+            std::env::temp_dir()
+        }
+    };
+
+    let emitter = BackupProgressEmitter::new(req.run_id, opts.progress_tx.clone());
+    emitter.set_phase(BackupJobPhase::Preflight, None);
+    if let Err(err) = check_disk_headroom(&headroom_path, opts.min_free_bytes) {
+        emitter.set_phase(BackupJobPhase::Preflight, Some(&err.to_string()));
+        return Err(err);
+    }
+
+    let timeout = Duration::from_secs(u64::from(
+        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let exec_fut = async {
+        match req.driver {
+            BackupDriver::VolumeDir => {
+                let src_dir = validated_vol_src.ok_or_else(|| {
+                    BackupExecError::InvalidInput("missing validated volume_dir source".to_owned())
+                })?;
+                execute_volume_backup(cfg, &req, &opts, src_dir, pub_key, &emitter).await
+            }
+            BackupDriver::Postgres => {
+                execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
+            }
+            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
+                Err(BackupExecError::InvalidInput(
+                    "driver implementation pending Wave 6B/6C".to_owned(),
+                ))
+            }
+        }
+    };
+
+    match tokio::time::timeout_at(deadline, exec_fut).await {
+        Ok(Ok(manifest)) => {
+            emitter.set_phase(BackupJobPhase::Completed, None);
+            Ok(manifest)
+        }
+        Ok(Err(err)) => {
+            emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
+            Err(err)
+        }
+        Err(_) => {
+            let err = BackupExecError::Timeout(format!(
+                "backup execution exceeded timeout of {}s",
+                timeout.as_secs()
+            ));
+            emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
+            Err(err)
+        }
     }
 }
 
 async fn execute_volume_backup(
     cfg: &BackupRuntimeConfig,
     req: &BackupRequest,
+    opts: &BackupExecOptions,
+    src_dir: PathBuf,
     pub_key: [u8; 32],
+    emitter: &BackupProgressEmitter,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let src_dir = path_jail::validate_contained_path(
-        Path::new(&req.target_path_or_db),
-        &cfg.allowed_volume_roots,
-        "AGENT_ALLOWED_VOLUME_ROOTS",
-    )?;
+    emitter.set_phase(BackupJobPhase::Dumping, None);
     let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let tar_task = tokio::task::spawn_blocking(move || {
+    let tar_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         pack_volume_dir(&src_dir, BlockingChannelWriter(tx)).map_err(BackupExecError::from)
-    });
+    }));
     let producer_check = async move {
         tar_task
             .await
             .map_err(|e| BackupExecError::Process(format!("volume tar task failed: {e}")))?
     };
-    execute_backup_sink_pipeline(cfg, req, pub_key, rx, producer_check).await
+    execute_backup_sink_pipeline(cfg, req, opts, pub_key, rx, producer_check, emitter).await
 }
 
-/// Encrypts `rx_plain` concurrently with `producer_check`, committing S3/NFS ONLY if both succeed.
+/// Encrypts `rx_plain` concurrently with `producer_check`, throttling at `bwlimit_kbps` and committing S3/NFS ONLY if both succeed.
 pub(crate) async fn execute_backup_sink_pipeline<F>(
     cfg: &BackupRuntimeConfig,
     req: &BackupRequest,
+    opts: &BackupExecOptions,
     pub_key: [u8; 32],
     rx_plain: mpsc::Receiver<Zeroizing<Vec<u8>>>,
     producer_check: F,
+    emitter: &BackupProgressEmitter,
 ) -> Result<BackupManifestInfo, BackupExecError>
 where
     F: Future<Output = Result<(), BackupExecError>>,
@@ -322,6 +454,7 @@ where
     let ws_id = cfg.workspace_id;
     let run_id = req.run_id;
     let policy_id = req.policy_id;
+    let bwlimit_kbps = opts.bwlimit_kbps;
 
     match req.dest_kind {
         BackupDestKind::LocalNfs => {
@@ -331,22 +464,21 @@ where
                 &cfg.allowed_local_nfs_roots,
                 "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
             )?;
-            let enc_task = tokio::task::spawn_blocking(move || {
+            let enc_emitter = emitter.clone();
+            let enc_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
                 let mut sink = LocalNfsFileWriter::create(&dir, policy_id, run_id)?;
-                let enc = encrypt_stream(
-                    BlockingChannelReader::new(rx_plain),
-                    &mut sink,
-                    ws_id,
-                    run_id,
-                    &pub_key,
-                )?;
+                let limited_reader =
+                    BwLimitedReader::new(BlockingChannelReader::new(rx_plain), bwlimit_kbps)?
+                        .with_progress(enc_emitter);
+                let enc = encrypt_stream(limited_reader, &mut sink, ws_id, run_id, &pub_key)?;
                 Ok::<_, BackupExecError>((enc, sink))
-            });
+            }));
             let (prod_res, enc_join) = tokio::join!(producer_check, enc_task);
             let (enc, sink) = enc_join
                 .map_err(|e| BackupExecError::Process(format!("encrypt join failed: {e}")))??;
             prod_res?;
-            let final_path = tokio::task::spawn_blocking(move || sink.finish())
+            emitter.set_phase(BackupJobPhase::Uploading, None);
+            let final_path = AbortOnDrop::new(tokio::task::spawn_blocking(move || sink.finish()))
                 .await
                 .map_err(|e| BackupExecError::Process(format!("nfs finish join failed: {e}")))??;
             Ok(BackupManifestInfo {
@@ -367,28 +499,29 @@ where
             let (commit_tx, commit_rx) = oneshot::channel::<bool>();
             let upload_bucket = parsed.bucket.clone();
             let upload_key = key.clone();
-            let upload_task = tokio::spawn(async move {
+            let upload_task = AbortOnDrop::new(tokio::spawn(async move {
                 upload_s3_from_receiver(client, upload_bucket, upload_key, rx_cipher, commit_rx)
                     .await
-            });
+            }));
 
-            let enc_task = tokio::task::spawn_blocking(move || {
+            let enc_emitter = emitter.clone();
+            let enc_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
                 let mut writer = BlockingChannelWriter(tx_cipher);
-                encrypt_stream(
-                    BlockingChannelReader::new(rx_plain),
-                    &mut writer,
-                    ws_id,
-                    run_id,
-                    &pub_key,
-                )
-                .map_err(BackupExecError::from)
-            });
+                let limited_reader =
+                    BwLimitedReader::new(BlockingChannelReader::new(rx_plain), bwlimit_kbps)?
+                        .with_progress(enc_emitter);
+                encrypt_stream(limited_reader, &mut writer, ws_id, run_id, &pub_key)
+                    .map_err(BackupExecError::from)
+            }));
 
             let (prod_res, enc_join) = tokio::join!(producer_check, enc_task);
             let enc_res = enc_join
                 .map_err(|e| BackupExecError::Process(format!("encrypt join failed: {e}")))?;
 
             let ok_to_commit = prod_res.is_ok() && enc_res.is_ok();
+            if ok_to_commit {
+                emitter.set_phase(BackupJobPhase::Uploading, None);
+            }
             if commit_tx.send(ok_to_commit).is_err() {
                 tracing::debug!(run_id = %run_id, "S3 upload receiver closed before commit signal");
             }
@@ -412,16 +545,42 @@ where
     }
 }
 
-/// Executes a step-up authorized zero-knowledge restore (`dry_run` or live) using `source_run_id` AAD binding.
+/// Executes a step-up authorized zero-knowledge restore with default options (`BackupExecOptions::default()`).
 pub async fn execute_run_restore(
     cfg: &BackupRuntimeConfig,
     req: RestoreExecRequest,
+) -> Result<String, BackupExecError> {
+    execute_run_restore_with_options(cfg, req, BackupExecOptions::default()).await
+}
+
+/// Executes a step-up authorized zero-knowledge restore with `bwlimit_kbps`, `timeout_secs`, `driver_options`, and `BackupProgress` streaming.
+pub async fn execute_run_restore_with_options(
+    cfg: &BackupRuntimeConfig,
+    req: RestoreExecRequest,
+    opts: BackupExecOptions,
 ) -> Result<String, BackupExecError> {
     if let Some(ref p) = cfg.secrets_env_path {
         check_secrets_env_permissions(p)?;
     }
     let expected_manifest =
         path_jail::parse_required_expected_manifest(req.expected_sha256_manifest.as_deref())?;
+    validate_backup_exec_params(
+        req.driver,
+        opts.bwlimit_kbps,
+        opts.timeout_secs,
+        &opts.driver_options,
+    )
+    .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
+
+    if matches!(
+        req.driver,
+        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
+    ) {
+        return Err(BackupExecError::InvalidInput(
+            "driver implementation pending Wave 6B/6C".to_owned(),
+        ));
+    }
+
     let validated_vol_target = if req.driver == BackupDriver::VolumeDir {
         Some(path_jail::validate_contained_path(
             Path::new(&req.target_path_or_db),
@@ -432,6 +591,24 @@ pub async fn execute_run_restore(
         None
     };
     let priv_key = parse_x25519_private_key(req.x25519_private_key.expose_secret())?;
+
+    let emitter = BackupProgressEmitter::new(req.run_id, opts.progress_tx.clone());
+    emitter.set_phase(BackupJobPhase::Preflight, None);
+
+    let headroom_target = match req.driver {
+        BackupDriver::VolumeDir if !req.dry_run => validated_vol_target
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf),
+        BackupDriver::Postgres => Some(std::env::temp_dir().join("agent_restore_staging")),
+        _ => None,
+    };
+    if let Some(ref check_path) = headroom_target
+        && let Err(err) = check_disk_headroom(check_path, opts.min_free_bytes)
+    {
+        emitter.set_phase(BackupJobPhase::Preflight, Some(&err.to_string()));
+        return Err(err);
+    }
 
     let (tx_in, rx_in) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let dest_kind = req.dest_kind;
@@ -446,95 +623,158 @@ pub async fn execute_run_restore(
     #[cfg(not(feature = "test-support"))]
     let allow_http_loopback = false;
 
-    let source_task = tokio::spawn(async move {
-        path_jail::stream_source_artifact(
-            dest_kind,
-            &artifact_uri,
-            presigned_get_url,
-            &allowed_nfs_roots,
-            allow_http_loopback,
-            tx_in,
-        )
-        .await
-    });
+    let timeout = Duration::from_secs(u64::from(
+        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let source_emitter = emitter.clone();
+    let source_bw = opts.bwlimit_kbps;
 
     let ws_id = cfg.workspace_id;
     let run_id = req.run_id;
     let source_run_id = req.source_run_id;
     let dry_run = req.dry_run;
+    let min_free_bytes = opts.min_free_bytes;
 
-    let restore_res = match req.driver {
-        BackupDriver::VolumeDir => {
-            let target_dir = validated_vol_target.ok_or_else(|| {
-                BackupExecError::InvalidInput("missing validated volume_dir target".to_owned())
-            })?;
-            let allowed_vol_roots = cfg.allowed_volume_roots.clone();
-            let join_res = tokio::task::spawn_blocking(move || {
-                let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-                let dec_handle = std::thread::spawn(move || {
-                    decrypt_stream(
-                        BlockingChannelReader::new(rx_in),
-                        BlockingChannelWriter(tx_plain),
-                        ws_id,
-                        source_run_id,
-                        &priv_key,
-                    )
-                });
-                let (unpack_dir, mut staging_guard) = if dry_run {
-                    (target_dir.clone(), None)
-                } else {
-                    let (staging, guard) =
-                        prepare_staging_dir(&target_dir, &allowed_vol_roots, run_id).map_err(
-                            |err| {
-                                if err.kind() == io::ErrorKind::PermissionDenied {
-                                    BackupExecError::Forbidden(err.to_string())
-                                } else {
-                                    BackupExecError::Io(err)
-                                }
-                            },
-                        )?;
-                    (staging, Some(guard))
-                };
-                let unpack_res =
-                    unpack_volume_dir(BlockingChannelReader::new(rx_plain), &unpack_dir, dry_run);
-                let dec_res = dec_handle
-                    .join()
-                    .map_err(|_| BackupExecError::Process("decrypt thread panicked".to_owned()))?;
-                let dec_stats = dec_res?;
-                let count = unpack_res?;
-                path_jail::verify_manifest_constant_time(
-                    &dec_stats.sha256_manifest,
-                    &expected_manifest,
-                )?;
-                if let Some(ref mut guard) = staging_guard {
-                    atomic_swap_staging_dir(guard, &target_dir, run_id)?;
+    let restore_fut = async {
+        let source_task = AbortOnDrop::new(tokio::spawn(async move {
+            path_jail::stream_source_artifact(
+                path_jail::SourceArtifactRequest {
+                    dest_kind,
+                    artifact_uri: &artifact_uri,
+                    presigned_get_url,
+                    allowed_nfs_roots: &allowed_nfs_roots,
+                    allow_http_loopback_for_test: allow_http_loopback,
+                    bwlimit_kbps: source_bw,
+                    emitter: source_emitter,
+                },
+                tx_in,
+            )
+            .await
+        }));
+
+        let restore_res = match req.driver {
+            BackupDriver::VolumeDir => {
+                let target_dir = validated_vol_target.ok_or_else(|| {
+                    BackupExecError::InvalidInput("missing validated volume_dir target".to_owned())
+                })?;
+                let allowed_vol_roots = cfg.allowed_volume_roots.clone();
+                let swap_emitter = emitter.clone();
+                emitter.set_phase(BackupJobPhase::Restoring, None);
+                let join_res = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
+                    let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
+                    let dec_handle = std::thread::spawn(move || {
+                        decrypt_stream(
+                            BlockingChannelReader::new(rx_in),
+                            BlockingChannelWriter(tx_plain),
+                            ws_id,
+                            source_run_id,
+                            &priv_key,
+                        )
+                    });
+                    let (unpack_dir, mut staging_guard) = if dry_run {
+                        (target_dir.clone(), None)
+                    } else {
+                        let (staging, guard) = prepare_staging_dir_with_headroom(
+                            &target_dir,
+                            &allowed_vol_roots,
+                            run_id,
+                            min_free_bytes,
+                        )
+                        .map_err(|err| {
+                            if err.kind() == io::ErrorKind::PermissionDenied {
+                                BackupExecError::Forbidden(err.to_string())
+                            } else {
+                                BackupExecError::Io(err)
+                            }
+                        })?;
+                        (staging, Some(guard))
+                    };
+                    let unpack_res = unpack_volume_dir(
+                        BlockingChannelReader::new(rx_plain),
+                        &unpack_dir,
+                        dry_run,
+                    );
+                    let dec_res = dec_handle.join().map_err(|_| {
+                        BackupExecError::Process("decrypt thread panicked".to_owned())
+                    })?;
+                    let dec_stats = dec_res?;
+                    let count = unpack_res?;
+                    path_jail::verify_manifest_constant_time(
+                        &dec_stats.sha256_manifest,
+                        &expected_manifest,
+                    )?;
+                    if let Some(ref mut guard) = staging_guard {
+                        swap_emitter.set_phase(BackupJobPhase::Swapping, None);
+                        if let Err(err) = atomic_swap_staging_dir(guard, &target_dir, run_id) {
+                            swap_emitter
+                                .set_phase(BackupJobPhase::RolledBack, Some(&err.to_string()));
+                            return Err(BackupExecError::Io(err));
+                        }
+                    }
+                    Ok::<u64, BackupExecError>(count)
+                }))
+                .await;
+                match join_res {
+                    Ok(Ok(entries)) => Ok(format!(
+                        "volume_dir restore validated {entries} entries (dry_run={dry_run})"
+                    )),
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => Err(BackupExecError::Process(format!(
+                        "restore task failed: {err}"
+                    ))),
                 }
-                Ok::<u64, BackupExecError>(count)
-            })
-            .await;
-            match join_res {
-                Ok(Ok(entries)) => Ok(format!(
-                    "volume_dir restore validated {entries} entries (dry_run={dry_run})"
-                )),
-                Ok(Err(err)) => Err(err),
-                Err(err) => Err(BackupExecError::Process(format!(
-                    "restore task failed: {err}"
-                ))),
             }
-        }
-        BackupDriver::Postgres => {
-            execute_postgres_restore(cfg, &req, rx_in, priv_key, expected_manifest).await
-        }
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => Err(
-            BackupExecError::InvalidInput("driver implementation pending Wave 6B/6C".to_owned()),
-        ),
+            BackupDriver::Postgres => {
+                execute_postgres_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    PostgresRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
+                    &emitter,
+                )
+                .await
+            }
+            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
+                Err(BackupExecError::InvalidInput(
+                    "driver implementation pending Wave 6B/6C".to_owned(),
+                ))
+            }
+        };
+
+        let source_res = source_task
+            .await
+            .map_err(|e| BackupExecError::Process(format!("artifact source task failed: {e}")))?;
+        source_res?;
+        restore_res
     };
 
-    let source_res = source_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("artifact source task failed: {e}")))?;
-    source_res?;
-    restore_res
+    match tokio::time::timeout_at(deadline, restore_fut).await {
+        Ok(Ok(msg)) => {
+            emitter.set_phase(BackupJobPhase::Completed, None);
+            Ok(msg)
+        }
+        Ok(Err(err)) => {
+            if emitter.current_phase() != BackupJobPhase::RolledBack {
+                emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
+            }
+            Err(err)
+        }
+        Err(_) => {
+            let err = BackupExecError::Timeout(format!(
+                "restore execution exceeded timeout of {}s",
+                timeout.as_secs()
+            ));
+            emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
+            Err(err)
+        }
+    }
 }
 
 fn build_s3_client_for_backup(

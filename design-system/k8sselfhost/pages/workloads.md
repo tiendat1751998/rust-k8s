@@ -43,7 +43,7 @@
 
 - **`WorkloadInspectorDrawer` (`SlideOverDrawer`, `540px`)**: Tabs inside drawer (`Overview KV`, `Pods / Tasks`, `Sanitized YAML/JSON`, `Events`). Secrets values masked (`***`). Pod inspect includes direct `Pod SSE Logs` tail link (`GET /api/v1/workloads/k8s/pods/{ns}/{pod}/logs`).
 - **`ContainerExecDrawer` (`SlideOverDrawer`, `720px`)**: Interactive WebSocket PTY (`GET /api/v1/workloads/{runtime}/{id}/exec`) bridged over `TunnelFrame` (`sh` / `ash` / `bash` shell picker, `15m` idle timeout banner, clear `Disconnect` control).
-- **`ScaleModal` & `ApplyYamlModal`**: Numeric replica stepper (`0..500`, validates integer bounds) and monospace YAML editor (`Apply Manifest` triggers `800 ms` K8s API dial fail-fast).
+- **`ScaleModal` & `K8sApplyYamlModal`**: Numeric replica stepper (`0..500`, validates integer bounds) and monospace YAML editor (`Apply Manifest` triggers `800 ms` K8s API dial fail-fast).
 
 ---
 

@@ -1,28 +1,36 @@
 :root {
   color-scheme: dark;
 
-  /* Surface ladder (Dark default) */
-  --bg-app: #0b0f17;
-  --bg-canvas: #0b0f17;
-  --bg-terminal: #0b0f17;
-  --bg-sidebar: #111827;
-  --bg-surface: #111827;
-  --color-surface-inset: #111827;
-  --bg-card: #161f30;
-  --bg-elevated: #222f46;
+  /* 4-Tier Surface ladder (WCAG 2.2 AA Dark default) */
+  --surface-0: #0b0f17;
+  --surface-1: #111827;
+  --surface-2: #161f30;
+  --surface-3: #222f46;
+
+  --bg-app: var(--surface-0);
+  --bg-canvas: var(--surface-0);
+  --bg-terminal: var(--surface-0);
+  --bg-sidebar: var(--surface-1);
+  --bg-surface: var(--surface-1);
+  --color-surface-inset: var(--surface-1);
+  --bg-card: var(--surface-2);
+  --bg-elevated: var(--surface-3);
   --bg-card-hover: #222f46;
   --color-surface-active: #2a3952;
   --bg-backdrop: rgba(11, 15, 23, 0.72);
 
   /* Borders */
   --color-border-subtle: rgba(255, 255, 255, 0.08);
-  --color-border-strong: #384b6e;
+  --border-interactive: #6379a3;
+  --color-border-strong: var(--border-interactive);
 
   /* Brand & interactive */
   --color-primary: #326ce5;
-  --color-primary-hover: #3b82f6;
+  --color-primary-hover: #2563eb;
   --color-primary-contrast: #ffffff;
   --color-primary-subtle: rgba(50, 108, 229, 0.16);
+  --focus-ring: #60a5fa;
+  --focus-ring-width: 2px;
 
   /* Typography colors */
   --text-primary: #f8fafc;
@@ -35,9 +43,17 @@
   --color-status-warning: #f59e0b;
   --color-status-warning-bg: rgba(245, 158, 11, 0.14);
   --color-status-warning-border: rgba(245, 158, 11, 0.35);
-  --color-status-offline: #f85149;
-  --color-status-offline-bg: rgba(248, 81, 73, 0.14);
-  --color-status-offline-border: rgba(248, 81, 73, 0.35);
+  --color-status-offline: #fb6a63;
+  --color-status-offline-bg: rgba(251, 106, 99, 0.14);
+  --color-status-offline-border: rgba(251, 106, 99, 0.35);
+
+  /* Chart telemetry series */
+  --chart-cpu: #60a5fa;
+  --chart-mem: #3fb950;
+  --chart-disk: #f59e0b;
+  --chart-net: #38bdf8;
+  --chart-grid: rgba(255, 255, 255, 0.10);
+  --chart-axis: #94a3b8;
 
   /* Runtime classification tokens */
   --color-badge-k8s-fg: #58a6ff;
@@ -55,8 +71,8 @@
   --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.45);
 
   /* Typography families & scale */
-  --font-sans: 'IBM Plex Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Segoe UI Mono', Consolas, Menlo, monospace;
+  --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'Segoe UI Mono', Consolas, Menlo, monospace;
   --font-number: var(--font-mono);
 
   --text-title-fluid: clamp(18px, 4.5vw, 24px);
@@ -73,12 +89,15 @@
   --sidebar-collapsed-width: 64px;
   --topbar-height: 56px;
   --mobile-bar-height: 60px;
+  --dock-header-height: 36px;
 
   --rounded-sm: 4px;
   --rounded-md: 6px;
   --rounded-lg: 8px;
 
   --z-sticky: 10;
+  --z-dock: 30;
+  --z-popover: 35;
   --z-drawer: 40;
   --z-modal: 100;
 }
@@ -86,43 +105,58 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Surface ladder (Light parity) */
-  --bg-app: #f8fafc;
-  --bg-canvas: #f8fafc;
-  --bg-terminal: #f8fafc;
-  --bg-sidebar: #f1f5f9;
-  --bg-surface: #f1f5f9;
-  --color-surface-inset: #f1f5f9;
-  --bg-card: #ffffff;
-  --bg-elevated: #ffffff;
+  /* 4-Tier Surface ladder (WCAG 2.2 AA Light parity) */
+  --surface-0: #f8fafc;
+  --surface-1: #f1f5f9;
+  --surface-2: #ffffff;
+  --surface-3: #ffffff;
+
+  --bg-app: var(--surface-0);
+  --bg-canvas: var(--surface-0);
+  --bg-terminal: var(--surface-0);
+  --bg-sidebar: var(--surface-1);
+  --bg-surface: var(--surface-1);
+  --color-surface-inset: var(--surface-1);
+  --bg-card: var(--surface-2);
+  --bg-elevated: var(--surface-3);
   --bg-card-hover: #f8fafc;
   --color-surface-active: #e2e8f0;
   --bg-backdrop: rgba(15, 23, 42, 0.45);
 
   /* Borders */
   --color-border-subtle: rgba(15, 23, 42, 0.12);
-  --color-border-strong: #cbd5e1;
+  --border-interactive: #758499;
+  --color-border-strong: var(--border-interactive);
 
   /* Brand & interactive */
   --color-primary: #1d4ed8;
   --color-primary-hover: #2563eb;
   --color-primary-contrast: #ffffff;
   --color-primary-subtle: rgba(29, 78, 216, 0.1);
+  --focus-ring: #1d4ed8;
 
   /* Typography colors */
   --text-primary: #0f172a;
   --text-secondary: #334155;
-  --text-muted: #64748b;
+  --text-muted: #475569;
 
   /* Canonical semantic statuses ONLY (online, warning, offline) */
-  --color-status-online: #15803d;
-  --color-status-online-bg: rgba(21, 128, 61, 0.1);
-  --color-status-warning: #b45309;
-  --color-status-warning-bg: rgba(180, 83, 9, 0.1);
-  --color-status-warning-border: rgba(180, 83, 9, 0.3);
+  --color-status-online: #166534;
+  --color-status-online-bg: rgba(22, 101, 52, 0.1);
+  --color-status-warning: #9a4207;
+  --color-status-warning-bg: rgba(154, 66, 7, 0.1);
+  --color-status-warning-border: rgba(154, 66, 7, 0.3);
   --color-status-offline: #b91c1c;
   --color-status-offline-bg: rgba(185, 28, 28, 0.1);
   --color-status-offline-border: rgba(185, 28, 28, 0.3);
+
+  /* Chart telemetry series */
+  --chart-cpu: #1d4ed8;
+  --chart-mem: #15803d;
+  --chart-disk: #b45309;
+  --chart-net: #0369a1;
+  --chart-grid: rgba(15, 23, 42, 0.10);
+  --chart-axis: #475569;
 
   /* Runtime classification tokens */
   --color-badge-k8s-fg: #1d4ed8;

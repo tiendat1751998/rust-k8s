@@ -317,7 +317,7 @@
     font-weight: 600;
   }
 
-  body:has([role="dialog"], .modal-backdrop, .drawer-backdrop) .mobile-bottom-bar {
+  body:has([role="dialog"][aria-modal="true"], .modal-backdrop, .drawer-backdrop) .mobile-bottom-bar {
     display: none;
   }
 }

@@ -1,13 +1,7 @@
 <script setup lang="ts">
-import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 
-const auth = useAuthStore();
 const app = useAppStore();
-
-function onWorkspaceChange(event: Event): void {
-  auth.setWorkspaceId((event.target as HTMLSelectElement).value);
-}
 
 function onClusterChange(event: Event): void {
   app.selectedClusterId = (event.target as HTMLSelectElement).value;
@@ -20,23 +14,6 @@ function onNamespaceChange(event: Event): void {
 
 <template>
   <div class="context-selector" aria-label="Operational Scope">
-    <label for="hud-workspace-select" class="sr-only">Workspace</label>
-    <select
-      id="hud-workspace-select"
-      :value="auth.workspaceId"
-      class="select select-sm context-pill font-mono"
-      aria-label="Workspace selector"
-      @change="onWorkspaceChange"
-    >
-      <option
-        v-for="ws in auth.availableWorkspaces"
-        :key="ws.id"
-        :value="ws.id"
-      >
-        ws: {{ ws.name }}
-      </option>
-    </select>
-
     <label for="hud-cluster-select" class="sr-only">Cluster</label>
     <select
       id="hud-cluster-select"

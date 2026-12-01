@@ -88,6 +88,14 @@ export const useAppStore = defineStore('app', () => {
     commandPaletteOpen.value = false;
   }
 
+  function resetWorkspaceContext(): void {
+    selectedClusterId.value = 'all';
+    selectedNamespace.value = 'all';
+    availableClusters.value = [];
+    availableNamespaces.value = [];
+    alertCount.value = 0;
+  }
+
   function requestStepUp(opts: {
     actionSummary: string;
     resourceId?: string;
@@ -161,6 +169,7 @@ export const useAppStore = defineStore('app', () => {
     closeMobileSidebar,
     openCommandPalette,
     closeCommandPalette,
+    resetWorkspaceContext,
     requestStepUp,
     submitStepUpCode,
     cancelStepUp,

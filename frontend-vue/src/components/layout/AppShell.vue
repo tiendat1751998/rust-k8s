@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue';
+import { computed, onMounted, onUnmounted, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { apiClient } from '@/api/client';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
+import { useTerminalStore } from '@/stores/terminalStore';
 import type { RouteMetaInfo } from '@/router';
 import AppSidebar from './AppSidebar.vue';
 import TopHud from './TopHud.vue';
 import MobileBottomBar from './MobileBottomBar.vue';
 import CommandPaletteModal from './CommandPaletteModal.vue';
+import TerminalBottomDock from './TerminalBottomDock.vue';
 import StepUpTotpModal from '@/components/common/StepUpTotpModal.vue';
 
 const route = useRoute();
 const app = useAppStore();
+const auth = useAuthStore();
+const terminalStore = useTerminalStore();
 
 const contentClass = computed(() => {
   const meta = route.meta as Partial<RouteMetaInfo>;
@@ -39,8 +44,18 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalShortcut);
 });
 
+watch(
+  [() => auth.isAuthenticated, () => auth.workspaceId],
+  ([isAuth, wsId], [prevAuth, prevWs]) => {
+    if (!isAuth || (prevAuth && prevWs && wsId !== prevWs)) {
+      terminalStore.closeAll();
+    }
+  },
+);
+
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalShortcut);
+  terminalStore.closeAll();
 });
 </script>
 
@@ -56,6 +71,8 @@ onUnmounted(() => {
           <router-view />
         </slot>
       </main>
+
+      <TerminalBottomDock />
     </div>
 
     <MobileBottomBar />

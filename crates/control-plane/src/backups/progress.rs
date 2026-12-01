@@ -15,9 +15,9 @@ use crate::error::AppError;
 pub const MAX_CONCURRENT_BACKUP_JOBS: usize = 16;
 pub const MAX_LOG_TAIL_LINES: usize = 50;
 pub const MAX_LOG_TAIL_LINE_CHARS: usize = 512;
+pub const MAX_TRACKED_RUNS: usize = 2048;
 const PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_DB_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_TRACKED_RUNS: usize = 2048;
 const STALE_TRACKER_ENTRY_AGE: Duration = Duration::from_secs(3600);
 
 /// Bounded background job semaphore and progress coalescer owned by [`AppState`].
@@ -97,13 +97,18 @@ impl BackupProgressCoalescer {
         now: Instant,
     ) -> Option<FlushedProgressUpdate> {
         let mut guard = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_TRACKED_RUNS {
-            guard.retain(|_, st| {
-                st.last_flushed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < STALE_TRACKER_ENTRY_AGE)
-            });
-        }
         let key = (workspace_id, node_id, frame.run_id);
+        if !guard.contains_key(&key) {
+            if guard.len() >= MAX_TRACKED_RUNS {
+                guard.retain(|_, st| {
+                    st.last_flushed_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < STALE_TRACKER_ENTRY_AGE)
+                });
+            }
+            if guard.len() >= MAX_TRACKED_RUNS {
+                return None;
+            }
+        }
         let entry = guard.entry(key).or_insert_with(CoalescedRunProgress::new);
         if let Some(ref raw_line) = frame.log_line {
             entry.push_log_line(raw_line);
@@ -127,6 +132,18 @@ impl BackupProgressCoalescer {
                 .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
             log_tail: entry.log_tail.iter().cloned().collect(),
         })
+    }
+
+    /// Evicts a tracked entry without draining logs (used when PG rejects unknown/finished progress frames).
+    pub fn remove(&self, workspace_id: WorkspaceId, node_id: NodeId, run_id: Uuid) -> bool {
+        let mut guard = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(workspace_id, node_id, run_id)).is_some()
+    }
+
+    /// Current number of actively tracked run entries in this replica's coalescer.
+    pub fn tracked_len(&self) -> usize {
+        let guard = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len()
     }
 
     /// Returns any buffered log lines and drops tracking state once a run completes.
@@ -185,7 +202,7 @@ pub async fn handle_backup_progress_frame(
         return Ok(false);
     };
 
-    tokio::time::timeout(
+    let flushed = tokio::time::timeout(
         PROGRESS_DB_TIMEOUT,
         flush_progress_to_pg(&state.pool, workspace_id, node_id, frame.run_id, flush),
     )
@@ -195,7 +212,14 @@ pub async fn handle_backup_progress_frame(
             common::ErrorCode::UpstreamTimeout,
             "backup progress DB flush timed out",
         )
-    })?
+    })??;
+    if !flushed {
+        state
+            .backup_runtime
+            .coalescer
+            .remove(workspace_id, node_id, frame.run_id);
+    }
+    Ok(flushed)
 }
 
 async fn flush_progress_to_pg(
@@ -366,6 +390,64 @@ mod tests {
             .context("phase change must flush immediately")?;
         assert_eq!(phase_flush.phase, BackupJobPhase::Encrypting);
         assert_eq!(phase_flush.log_tail.len(), MAX_LOG_TAIL_LINES);
+        Ok(())
+    }
+
+    #[test]
+    fn coalescer_enforces_hard_cap_and_purges_stale_entries() -> anyhow::Result<()> {
+        let coalescer = BackupProgressCoalescer::new();
+        let ws = WorkspaceId::new_v4();
+        let node = NodeId::new_v4();
+        let t0 = Instant::now();
+
+        for idx in 0..super::MAX_TRACKED_RUNS {
+            let f = BackupProgressFrame::new_redacted(
+                Uuid::new_v4(),
+                BackupJobPhase::Dumping,
+                u64::try_from(idx).unwrap_or(0),
+                None,
+                None,
+            );
+            assert!(
+                coalescer
+                    .record_and_maybe_claim_flush(ws, node, &f, t0)
+                    .is_some()
+            );
+        }
+        assert_eq!(coalescer.tracked_len(), super::MAX_TRACKED_RUNS);
+
+        // Fresh overflow within STALE_TRACKER_ENTRY_AGE MUST be dropped when at hard cap.
+        let overflow = BackupProgressFrame::new_redacted(
+            Uuid::new_v4(),
+            BackupJobPhase::Dumping,
+            1,
+            None,
+            None,
+        );
+        assert!(
+            coalescer
+                .record_and_maybe_claim_flush(ws, node, &overflow, t0 + Duration::from_secs(10))
+                .is_none()
+        );
+        assert_eq!(coalescer.tracked_len(), super::MAX_TRACKED_RUNS);
+
+        // Once stale entries age past STALE_TRACKER_ENTRY_AGE, purge reclaims room for new runs.
+        let later = t0 + super::STALE_TRACKER_ENTRY_AGE + Duration::from_secs(1);
+        let recovered = BackupProgressFrame::new_redacted(
+            Uuid::new_v4(),
+            BackupJobPhase::Dumping,
+            1,
+            None,
+            None,
+        );
+        assert!(
+            coalescer
+                .record_and_maybe_claim_flush(ws, node, &recovered, later)
+                .is_some()
+        );
+        assert_eq!(coalescer.tracked_len(), 1);
+        assert!(coalescer.remove(ws, node, recovered.run_id));
+        assert_eq!(coalescer.tracked_len(), 0);
         Ok(())
     }
 }

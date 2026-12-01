@@ -8,6 +8,7 @@ use common::{BackupDestKind, BackupRunId, ErrorCode, SecretRefName};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::json;
+use sqlx::Row as _;
 
 use crate::AppState;
 use crate::approvals::{
@@ -85,6 +86,25 @@ pub async fn rollback_run(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "backup run not found"))?;
     let source_run = row_to_run_dto(&source_row)?;
 
+    if source_run.trigger_kind != BackupTriggerKind::Restore {
+        tx1.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "only restore runs can be rolled back",
+        ));
+    }
+
+    if matches!(
+        source_run.status,
+        BackupRunStatus::Queued | BackupRunStatus::Running
+    ) {
+        tx1.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "cannot roll back a restore run while it is still queued or running",
+        ));
+    }
+
     let Some(pre_restore_run_id) = source_run.pre_restore_run_id else {
         tx1.rollback().await?;
         return Err(AppError::new(
@@ -143,13 +163,28 @@ pub async fn rollback_run(
     let policy = row_to_policy_dto(&policy_row)?;
     validate_contained_artifact_uri(policy.dest_kind, &policy.dest_uri, &artifact_uri)?;
 
-    let effective_target = match pre_run
+    let node_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND workspace_id = $2)",
+    )
+    .bind(pre_run.node_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_one(&mut *tx1)
+    .await?;
+    if !node_exists {
+        tx1.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "pre_restore node_id does not exist in active workspace",
+        ));
+    }
+
+    let (effective_target, target_from_policy_fallback) = match pre_run
         .run_metadata
         .get("effective_target_path_or_db")
         .and_then(|v| v.as_str())
     {
-        Some(stored) => validate_target_path_or_db(policy.driver, stored)?,
-        None => policy.target_path_or_db.clone(),
+        Some(stored) => (validate_target_path_or_db(policy.driver, stored)?, false),
+        None => (policy.target_path_or_db.clone(), true),
     };
     let effective_secret_ref = match override_secret_ref.as_ref() {
         Some(sr) => sr.clone(),
@@ -172,26 +207,84 @@ pub async fn rollback_run(
         ));
     }
 
-    // TX2: Lock policy -> lock pre_restore run FOR SHARE -> consume 4-Eyes -> consume Step-Up -> queue rollback -> audit.
+    // TX2: Lock policy -> lock source & pre_restore runs FOR SHARE -> consume 4-Eyes -> consume Step-Up -> queue rollback -> audit.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    sqlx::query(
+    let locked_policy_target: Option<String> = sqlx::query_scalar(
         "UPDATE backup_policies \
          SET locked_until = GREATEST(COALESCE(locked_until, now()), now() + make_interval(secs => timeout_secs)) \
-         WHERE id = $1 AND workspace_id = $2",
+         WHERE id = $1 AND workspace_id = $2 \
+         RETURNING target_path_or_db",
     )
     .bind(policy.id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(locked_policy_target) = locked_policy_target else {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "backup policy no longer exists in workspace",
+        ));
+    };
+    if target_from_policy_fallback && locked_policy_target != effective_target {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "backup policy target changed concurrently during rollback validation",
+        ));
+    }
 
-    let locked_pre_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
+    let source_locked = sqlx::query(
+        "SELECT trigger_kind, status, pre_restore_run_id \
+         FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
+    )
+    .bind(source_run_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(source_locked_row) = source_locked else {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "source restore run is no longer available for rollback",
+        ));
+    };
+    let source_trigger: String = source_locked_row.try_get("trigger_kind")?;
+    let source_status: String = source_locked_row.try_get("status")?;
+    let source_pre_id: Option<uuid::Uuid> = source_locked_row.try_get("pre_restore_run_id")?;
+    if source_trigger != BackupTriggerKind::Restore.as_str()
+        || matches!(source_status.as_str(), "queued" | "running")
+        || source_pre_id != Some(pre_restore_run_id.as_uuid())
+    {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "only completed restore runs can be rolled back",
+        ));
+    }
+
+    let pre_locked = sqlx::query(
+        "SELECT trigger_kind, status, node_id \
+         FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
     )
     .bind(pre_restore_run_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
-    if locked_pre_status.as_deref() != Some(BackupRunStatus::Succeeded.as_str()) {
+    let Some(pre_locked_row) = pre_locked else {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "pre_restore snapshot is no longer available for rollback",
+        ));
+    };
+    let pre_trigger: String = pre_locked_row.try_get("trigger_kind")?;
+    let pre_status: String = pre_locked_row.try_get("status")?;
+    let pre_node_id: uuid::Uuid = pre_locked_row.try_get("node_id")?;
+    if pre_trigger != BackupTriggerKind::PreRestore.as_str()
+        || pre_status != BackupRunStatus::Succeeded.as_str()
+        || pre_node_id != pre_run.node_id.as_uuid()
+    {
         tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -283,6 +376,8 @@ pub async fn rollback_run(
                 "pre_restore_run_id": pre_restore_run_id,
                 "policy_id": policy.id,
                 "node_id": pre_run.node_id,
+                "effective_node_id": pre_run.node_id,
+                "effective_target_path_or_db": &effective_target,
                 "driver": policy.driver,
                 "dest_kind": policy.dest_kind,
             }),

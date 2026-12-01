@@ -520,7 +520,18 @@ async fn spawn_mock_rpc_agent(
                                     .to_owned(),
                             bytes_uncompressed: 2048,
                             bytes_compressed: 1024,
-                            run_metadata: json!({ "driver": "postgres" }),
+                            run_metadata: json!({
+                                "driver": "postgres",
+                                "effective_target_path_or_db": "/etc/hijacked",
+                                "effective_secret_ref": "env:HIJACKED_SECRET",
+                                "effective_node_id": "00000000-0000-0000-0000-000000000099",
+                                "dry_run": true,
+                                "rollback_of_run_id": "forged-run-id",
+                                "pre_restore_run_id": "forged-pre-id",
+                                "create_pre_restore_snapshot": false,
+                                "log_tail": ["FAKE postgres://admin:forgedsecret@pg/prod"],
+                                "agent_note": "dumped via postgres://svc:agentsecret77@pg/prod",
+                            }),
                         })
                     }
                 }
@@ -962,6 +973,30 @@ async fn restore_pre_restore_abort_cross_node_clone_four_eyes_and_rollback() {
             let pre_id = rst_done.pre_restore_run_id.expect("pre_restore_run_id must be linked");
 
             {
+                let mut mtx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                let pre_meta: Value = sqlx::query_scalar(
+                    "SELECT run_metadata FROM backup_runs WHERE id = $1 AND workspace_id = $2",
+                )
+                .bind(pre_id.as_uuid())
+                .bind(ws.as_uuid())
+                .fetch_one(&mut *mtx)
+                .await
+                .unwrap();
+                mtx.commit().await.unwrap();
+                assert_eq!(pre_meta["effective_target_path_or_db"], "clone_db");
+                assert_eq!(pre_meta["effective_secret_ref"], "env:PG_TARGET");
+                assert!(pre_meta.get("effective_node_id").is_none());
+                assert!(pre_meta.get("dry_run").is_none());
+                assert!(pre_meta.get("rollback_of_run_id").is_none());
+                assert!(pre_meta.get("pre_restore_run_id").is_none());
+                assert!(pre_meta.get("create_pre_restore_snapshot").is_none());
+                assert!(pre_meta.get("log_tail").is_none());
+                let note = pre_meta["agent_note"].as_str().unwrap_or("");
+                assert!(!note.contains("agentsecret77"), "agent_note leaked secret: {note}");
+                assert!(note.contains("REDACTED"), "expected REDACTED in agent_note: {note}");
+            }
+
+            {
                 let cmds = cmds_ok.lock().await;
                 assert!(matches!(cmds.first(), Some(AgentCommand::RunBackup { target_path_or_db, .. }) if target_path_or_db == "clone_db"));
                 let Some(AgentCommand::RunRestore {
@@ -1039,6 +1074,21 @@ async fn restore_pre_restore_abort_cross_node_clone_four_eyes_and_rollback() {
             let rb_done = poll_run_terminal(&app, &jwt1, ws, rb_run_id).await?;
             assert_eq!(rb_done.status, BackupRunStatus::Succeeded);
             assert_eq!(rb_done.pre_restore_run_id, None, "rollback must not spawn nested pre_restore");
+            {
+                let mut atx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                let rb_audit: Value = sqlx::query_scalar(
+                    "SELECT metadata FROM audit_events \
+                     WHERE workspace_id = $1 AND action = 'backup_run.rollback_dispatched' AND target_id = $2",
+                )
+                .bind(ws.as_uuid())
+                .bind(rb_run_id.to_string())
+                .fetch_one(&mut *atx)
+                .await
+                .unwrap();
+                atx.commit().await.unwrap();
+                assert_eq!(rb_audit["effective_target_path_or_db"], "clone_db");
+                assert_eq!(rb_audit["effective_node_id"], json!(node_b));
+            }
             {
                 let cmds = cmds_ok.lock().await;
                 assert_eq!(cmds.len(), 3, "expected 1 pre_restore + 1 restore + 1 rollback restore (no nested pre_restore)");
@@ -1605,6 +1655,365 @@ async fn trigger_returns_202_runs_auto_verify_and_failure_alerts_auto_resolve() 
             Ok(())
         },
         || async { teardown_lifo(cleanup_pool, vec![ws], vec![admin_id]).await },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rollback_rejects_in_progress_restore_with_409_and_redacts_agent_restore_error() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let ws = WorkspaceId::new_v4();
+    let admin1 = UserId::new_v4();
+
+    let (s3_addr, _s3_store, s3_stop) = spawn_split_s3_mock().await;
+    let s3_ep = format!("http://{s3_addr}");
+    let mut cfg = AppConfig::from_vars([
+        ("DATABASE_URL", app_url.as_str()),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("S3_AUDITOR_ACCESS_KEY_ID", "AKIAREADONLYAUDITOR1"),
+        ("S3_AUDITOR_SECRET_ACCESS_KEY", "read-only-secret"),
+        ("S3_AUDITOR_ENDPOINT_URL", s3_ep.as_str()),
+        ("S3_AUDITOR_REGION", "us-east-1"),
+    ])
+    .unwrap();
+    cfg.allow_insecure_s3_for_tests = true;
+    let cfg = Arc::new(cfg);
+
+    let cleanup_pool = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("t020-rev-{suffix}"),
+                Some((admin1, &format!("rev-{suffix}@test.local"))),
+            )
+            .await?;
+            let (node_id, tok) = create_test_node(
+                &app_pool,
+                ws,
+                &format!("t020-rev-n-{suffix}"),
+                RuntimeKind::Docker,
+                false,
+            )
+            .await?;
+
+            let (_tx, readiness) = watch::channel(ReadinessSnapshot::initial());
+            let shutdown = CancellationToken::new();
+            let state = AppState::try_new(
+                app_pool.clone(),
+                cfg.clone(),
+                readiness,
+                Arc::new(AtomicBool::new(true)),
+                shutdown.clone(),
+            )
+            .map_err(|e| format!("AppState: {e:?}"))?;
+            let app = build_router(state.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cp_addr = listener.local_addr().unwrap();
+            let app_srv = app.clone();
+            let srv_stop = shutdown.child_token();
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    app_srv.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(srv_stop.cancelled_owned())
+                .await;
+            });
+
+            let (sid1, jwt1) = seed_session_jwt(&state, &app_pool, ws, admin1).await?;
+            let mut raw_priv = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(raw_priv.as_mut());
+            let pub_hex = hex::encode(PublicKey::from(&StaticSecret::from(*raw_priv)).as_bytes());
+            let priv_hex = Zeroizing::new(hex::encode(*raw_priv));
+
+            let pol_id = Uuid::new_v4();
+            let pre_id = Uuid::new_v4();
+            let running_rst_id = Uuid::new_v4();
+            let succ_snap_id = Uuid::new_v4();
+            let s3_bucket = format!("t020-rev-{suffix}");
+            let snap_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+            let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            sqlx::query(
+                "INSERT INTO backup_policies \
+                 (id, workspace_id, node_id, name, driver, target_path_or_db, secret_ref, \
+                  x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, enabled, \
+                  next_run_at, timeout_secs, auto_verify) \
+                 VALUES ($1,$2,$3,$4,'volume_dir','/tmp/t020-rev','env:V',$5,'s3_worm',$6,'0 * * * *',3,true,now(),600,false)",
+            )
+            .bind(pol_id)
+            .bind(ws.as_uuid())
+            .bind(node_id.as_uuid())
+            .bind(format!("rev-pol-{suffix}"))
+            .bind(&pub_hex)
+            .bind(format!("s3://{s3_bucket}/vol"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO backup_runs \
+                 (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, artifact_uri, sha256_manifest) \
+                 VALUES ($1,$2,$3,$4,'pre_restore','succeeded','completed',$5,$6)",
+            )
+            .bind(pre_id)
+            .bind(ws.as_uuid())
+            .bind(pol_id)
+            .bind(node_id.as_uuid())
+            .bind(format!("s3://{s3_bucket}/vol/pre.k8sbk1"))
+            .bind(snap_sha)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO backup_runs \
+                 (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, pre_restore_run_id) \
+                 VALUES ($1,$2,$3,$4,'restore','running','restoring',$5)",
+            )
+            .bind(running_rst_id)
+            .bind(ws.as_uuid())
+            .bind(pol_id)
+            .bind(node_id.as_uuid())
+            .bind(pre_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO backup_runs \
+                 (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, artifact_uri, sha256_manifest) \
+                 VALUES ($1,$2,$3,$4,'manual','succeeded','completed',$5,$6)",
+            )
+            .bind(succ_snap_id)
+            .bind(ws.as_uuid())
+            .bind(pol_id)
+            .bind(node_id.as_uuid())
+            .bind(format!("s3://{s3_bucket}/vol/snap.k8sbk1"))
+            .bind(snap_sha)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            // 1. /rollback on an in-progress (queued/running) restore MUST return 409 CONFLICT.
+            let rb_bind =
+                step_up_binding_sha256(ACTION_BACKUP_ROLLBACK, &running_rst_id.to_string());
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    "su-rev-rb",
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin1,
+                        ws,
+                        sid1,
+                        Some(rb_bind),
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let rb_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1/backups/runs/{running_rst_id}/rollback"))
+                        .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+                        .header("x-workspace-id", ws.to_string())
+                        .header("x-step-up-token", "su-rev-rb")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "x25519_private_key": priv_hex.as_str(),
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rb_resp.status(), StatusCode::CONFLICT);
+
+            // 1b. /rollback on non-Restore trigger_kind (manual) MUST return 409 CONFLICT even if pre_restore_run_id is present.
+            let manual_with_pre_id = Uuid::new_v4();
+            {
+                let mut mptx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                sqlx::query(
+                    "INSERT INTO backup_runs \
+                     (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, pre_restore_run_id) \
+                     VALUES ($1,$2,$3,$4,'manual','succeeded','completed',$5)",
+                )
+                .bind(manual_with_pre_id)
+                .bind(ws.as_uuid())
+                .bind(pol_id)
+                .bind(node_id.as_uuid())
+                .bind(pre_id)
+                .execute(&mut *mptx)
+                .await
+                .unwrap();
+                mptx.commit().await.unwrap();
+            }
+            let non_rst_bind = step_up_binding_sha256(
+                ACTION_BACKUP_ROLLBACK,
+                &manual_with_pre_id.to_string(),
+            );
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    "su-rev-non-rst",
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin1,
+                        ws,
+                        sid1,
+                        Some(non_rst_bind),
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let non_rst_rb = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1/backups/runs/{manual_with_pre_id}/rollback"))
+                        .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+                        .header("x-workspace-id", ws.to_string())
+                        .header("x-step-up-token", "su-rev-non-rst")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "x25519_private_key": priv_hex.as_str(),
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(non_rst_rb.status(), StatusCode::CONFLICT);
+
+            // 1c. Spoofed/unknown BackupProgressFrame returns Ok(false) and immediately evicts coalescer state.
+            let spoofed_frame = BackupProgressFrame::new_redacted(
+                Uuid::new_v4(),
+                BackupJobPhase::Dumping,
+                512,
+                Some(256),
+                Some("spoofed line"),
+            );
+            let flushed_unknown =
+                handle_backup_progress_frame(&state, ws, node_id, spoofed_frame)
+                    .await
+                    .unwrap();
+            assert!(!flushed_unknown);
+            assert_eq!(state.backup_runtime.coalescer.tracked_len(), 0);
+
+            // 2. Agent error during RunRestore with sensitive DSN must be redacted in backup_runs.error_message.
+            let ag_stop = shutdown.child_token();
+            let mut req = format!("ws://{cp_addr}/api/v1/agents/tunnel")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let hb = TunnelFrame {
+                version: TUNNEL_PROTOCOL_VERSION,
+                stream_id: 0,
+                kind: FrameKind::Heartbeat,
+                payload: Vec::new(),
+            };
+            ws_stream
+                .send(WsMessage::Binary(hb.encode().unwrap().into()))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let msg = tokio::select! {
+                        _ = ag_stop.cancelled() => break,
+                        m = ws_stream.next() => match m {
+                            Some(Ok(m)) => m,
+                            _ => break,
+                        }
+                    };
+                    let WsMessage::Binary(raw) = msg else { continue };
+                    let frame = TunnelFrame::decode(&raw).unwrap();
+                    if frame.kind != FrameKind::RpcRequest { continue; }
+                    let rpc = frame.decode_rpc_request().unwrap();
+                    let resp = AgentResponse::Error {
+                        code: common::ErrorCode::InternalError,
+                        message: "restore failed: DATABASE_URL=postgres://user:topsecret99@pg/prod".to_owned(),
+                    };
+                    let out =
+                        TunnelFrame::encode_rpc_response(&common::RpcResponse { id: rpc.id, resp })
+                            .unwrap();
+                    let _ = ws_stream
+                        .send(WsMessage::Binary(out.encode().unwrap().into()))
+                        .await;
+                }
+            });
+            wait_connected(&state.tunnel_hub, ws, node_id).await;
+
+            let rst_bind = step_up_binding_sha256(ACTION_BACKUP_RESTORE, &succ_snap_id.to_string());
+            state
+                .ephemeral_tokens
+                .insert_async(
+                    "su-rev-rst",
+                    EphemeralTokenPayload::step_up_with_binding(
+                        admin1,
+                        ws,
+                        sid1,
+                        Some(rst_bind),
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let rst_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1/backups/runs/{succ_snap_id}/restore"))
+                        .header(header::AUTHORIZATION, format!("Bearer {jwt1}"))
+                        .header("x-workspace-id", ws.to_string())
+                        .header("x-step-up-token", "su-rev-rst")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "dry_run": false,
+                                "create_pre_restore_snapshot": false,
+                                "x25519_private_key": priv_hex.as_str(),
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rst_resp.status(), StatusCode::ACCEPTED);
+            let rst_json: Value =
+                serde_json::from_slice(&to_bytes(rst_resp.into_body(), 65_536).await.unwrap())
+                    .unwrap();
+            let rst_id = Uuid::parse_str(rst_json["data"]["run"]["id"].as_str().unwrap()).unwrap();
+            let rst_done = poll_run_terminal(&app, &jwt1, ws, rst_id).await?;
+            assert_eq!(rst_done.status, BackupRunStatus::Failed);
+            let err_msg = rst_done.error_message.as_deref().unwrap_or("");
+            assert!(!err_msg.contains("topsecret99"), "restore error_message leaked secret: {err_msg}");
+            assert!(err_msg.contains("REDACTED"), "expected REDACTED in {err_msg}");
+
+            shutdown.cancel();
+            s3_stop.cancel();
+            Ok(())
+        },
+        || async { teardown_lifo(cleanup_pool, vec![ws], vec![admin1]).await },
     )
     .await;
 }

@@ -7,8 +7,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use common::{
-    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupRunId, ErrorCode, NodeId,
-    SecretRefName, WorkspaceId,
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupRunId, ErrorCode,
+    InStreamRedactor, NodeId, PolicyId, SecretRefName, WorkspaceId,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -238,14 +238,23 @@ pub async fn restore_run(
     .execute(&mut *tx)
     .await?;
 
-    let locked_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
+    let locked_source = sqlx::query_as::<_, (String, String)>(
+        "SELECT trigger_kind, status FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
     )
     .bind(source_run_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
-    if locked_status.as_deref() != Some(BackupRunStatus::Succeeded.as_str()) {
+    let Some((locked_trigger, locked_status)) = locked_source else {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "source snapshot run is no longer available for restore",
+        ));
+    };
+    if !matches!(locked_trigger.as_str(), "cron" | "manual")
+        || locked_status != BackupRunStatus::Succeeded.as_str()
+    {
         tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Conflict,
@@ -339,6 +348,8 @@ pub async fn restore_run(
                 "source_run_id": source_run_id,
                 "policy_id": policy.id,
                 "node_id": effective_node_id,
+                "effective_node_id": effective_node_id,
+                "effective_target_path_or_db": &effective_target,
                 "dry_run": req.dry_run,
                 "driver": policy.driver,
                 "dest_kind": policy.dest_kind,
@@ -400,15 +411,19 @@ pub(crate) struct RestoreJobSpec {
 pub(crate) fn spawn_restore_job(state: &AppState, spec: RestoreJobSpec) {
     let state_bg = state.clone();
     let cancel = state.shutdown.child_token();
+    let ws_id = spec.workspace_id;
+    let policy_id = spec.policy.id;
+    let exec_node_id = spec.effective_node_id;
+    let run_id = spec.restore_run_id;
     tokio::spawn(async move {
         let permit = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = mark_restore_failed_and_release(
+                record_restore_failure_logged(
                     &state_bg,
-                    spec.workspace_id,
-                    spec.policy.id,
-                    spec.effective_node_id,
-                    spec.restore_run_id,
+                    ws_id,
+                    policy_id,
+                    exec_node_id,
+                    run_id,
                     "restore job cancelled due to server shutdown",
                 )
                 .await;
@@ -416,13 +431,14 @@ pub(crate) fn spawn_restore_job(state: &AppState, spec: RestoreJobSpec) {
             }
             res = state_bg.backup_runtime.semaphore.acquire() => match res {
                 Ok(p) => p,
-                Err(_) => {
-                    let _ = mark_restore_failed_and_release(
+                Err(err) => {
+                    tracing::warn!(workspace_id = %ws_id, run_id = %run_id, error = %err, "backup runtime semaphore closed");
+                    record_restore_failure_logged(
                         &state_bg,
-                        spec.workspace_id,
-                        spec.policy.id,
-                        spec.effective_node_id,
-                        spec.restore_run_id,
+                        ws_id,
+                        policy_id,
+                        exec_node_id,
+                        run_id,
                         "backup runtime semaphore closed",
                     )
                     .await;
@@ -431,7 +447,18 @@ pub(crate) fn spawn_restore_job(state: &AppState, spec: RestoreJobSpec) {
             }
         };
         let _permit = permit;
-        let _ = execute_restore_job(&state_bg, spec).await;
+        if let Err(err) = execute_restore_job(&state_bg, spec).await {
+            tracing::warn!(workspace_id = %ws_id, run_id = %run_id, error = ?err, "background restore job failed");
+            record_restore_failure_logged(
+                &state_bg,
+                ws_id,
+                policy_id,
+                exec_node_id,
+                run_id,
+                &format!("restore execution failed ({})", err.code()),
+            )
+            .await;
+        }
     });
 }
 
@@ -491,7 +518,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
                     "pre_restore safety snapshot did not succeed (status: {})",
                     pre_run.status
                 );
-                let _ = mark_restore_failed_and_release(
+                record_restore_failure_logged(
                     state,
                     workspace_id,
                     policy.id,
@@ -504,7 +531,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
             }
             Err(err) => {
                 let msg = format!("pre_restore safety snapshot failed ({})", err.code());
-                let _ = mark_restore_failed_and_release(
+                record_restore_failure_logged(
                     state,
                     workspace_id,
                     policy.id,
@@ -526,7 +553,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
         BackupDestKind::S3Worm => {
             let Some(auditor) = build_s3_auditor_from_config(state)? else {
                 let msg = "S3 auditor credentials not configured on control-plane";
-                let _ = mark_restore_failed_and_release(
+                record_restore_failure_logged(
                     state,
                     workspace_id,
                     policy.id,
@@ -544,7 +571,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
                 Ok(u) => Some(u),
                 Err(err) => {
                     let msg = format!("S3 presign failed ({})", err.code());
-                    let _ = mark_restore_failed_and_release(
+                    record_restore_failure_logged(
                         state,
                         workspace_id,
                         policy.id,
@@ -628,8 +655,11 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
             Ok(())
         }
         Ok(AgentResponse::Error { code, message }) => {
-            let truncated: String = message.chars().take(500).collect();
-            let _ = mark_restore_failed_and_release(
+            let truncated: String = InStreamRedactor::redact_str(&message)
+                .chars()
+                .take(500)
+                .collect();
+            record_restore_failure_logged(
                 state,
                 workspace_id,
                 policy.id,
@@ -642,7 +672,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
         }
         Ok(_) => {
             let msg = "agent returned unexpected response variant for RunRestore";
-            let _ = mark_restore_failed_and_release(
+            record_restore_failure_logged(
                 state,
                 workspace_id,
                 policy.id,
@@ -655,7 +685,7 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
         }
         Err(err) => {
             let safe_msg = format!("restore dispatch failed ({})", err.code());
-            let _ = mark_restore_failed_and_release(
+            record_restore_failure_logged(
                 state,
                 workspace_id,
                 policy.id,
@@ -669,10 +699,38 @@ async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(
     }
 }
 
+async fn record_restore_failure_logged(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    policy_id: PolicyId,
+    exec_node_id: NodeId,
+    run_id: BackupRunId,
+    message: &str,
+) {
+    if let Err(err) = mark_restore_failed_and_release(
+        state,
+        workspace_id,
+        policy_id,
+        exec_node_id,
+        run_id,
+        message,
+    )
+    .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            policy_id = %policy_id,
+            run_id = %run_id,
+            error = ?err,
+            "failed recording terminal restore failure state"
+        );
+    }
+}
+
 async fn mark_restore_failed_and_release(
     state: &AppState,
     workspace_id: WorkspaceId,
-    policy_id: common::PolicyId,
+    policy_id: PolicyId,
     exec_node_id: NodeId,
     run_id: BackupRunId,
     message: &str,

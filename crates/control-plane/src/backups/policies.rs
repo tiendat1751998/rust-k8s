@@ -1126,24 +1126,24 @@ pub fn parse_x25519_key_b32(raw: &str, field_name: &str) -> Result<Zeroizing<[u8
         ));
     }
 
-    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(trimmed).map_err(|_| {
-            AppError::new(ErrorCode::InvalidInput, format!("invalid hex {field_name}"))
-        })?
-    } else if let Ok(bytes) = B64_STD.decode(trimmed) {
-        bytes
-    } else {
-        B64_URL.decode(trimmed).map_err(|_| {
-            AppError::new(
-                ErrorCode::InvalidInput,
-                format!("{field_name} must be 32-byte hex or base64"),
-            )
-        })?
-    };
+    let decoded = Zeroizing::new(
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hex::decode(trimmed).map_err(|_| {
+                AppError::new(ErrorCode::InvalidInput, format!("invalid hex {field_name}"))
+            })?
+        } else if let Ok(bytes) = B64_STD.decode(trimmed) {
+            bytes
+        } else {
+            B64_URL.decode(trimmed).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{field_name} must be 32-byte hex or base64"),
+                )
+            })?
+        },
+    );
 
     if decoded.len() != 32 {
-        let mut wiped = decoded;
-        wiped.iter_mut().for_each(|b| *b = 0);
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             format!("{field_name} must decode to exactly 32 bytes"),

@@ -29,8 +29,6 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 
-pub const BACKUP_RPC_TIMEOUT: Duration = Duration::from_secs(300);
-
 pub(crate) const RUN_COLUMNS: &str = "id, workspace_id, policy_id, node_id, trigger_kind, status, \
     phase, progress_bytes, throughput_bps, artifact_uri, sha256_manifest, \
     bytes_uncompressed, bytes_compressed, error_message, started_at, finished_at, \
@@ -248,7 +246,7 @@ pub async fn dispatch_backup_policy(
     tokio::spawn(async move {
         let permit = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = mark_run_failed_and_release(
+                record_backup_failure_logged(
                     &state_bg,
                     workspace_id,
                     &policy,
@@ -262,8 +260,9 @@ pub async fn dispatch_backup_policy(
             }
             res = state_bg.backup_runtime.semaphore.acquire() => match res {
                 Ok(p) => p,
-                Err(_) => {
-                    let _ = mark_run_failed_and_release(
+                Err(err) => {
+                    tracing::warn!(workspace_id = %workspace_id, run_id = %run_id, error = %err, "backup runtime semaphore closed");
+                    record_backup_failure_logged(
                         &state_bg,
                         workspace_id,
                         &policy,
@@ -278,7 +277,7 @@ pub async fn dispatch_backup_policy(
             }
         };
         let _permit = permit;
-        let _ = execute_dispatched_backup_run_with_kind(
+        if let Err(err) = execute_dispatched_backup_run_with_kind(
             &state_bg,
             workspace_id,
             &policy,
@@ -286,7 +285,26 @@ pub async fn dispatch_backup_policy(
             trigger_kind,
             rpc_timeout,
         )
-        .await;
+        .await
+        {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                policy_id = %policy.id,
+                run_id = %run_id,
+                error = ?err,
+                "background backup run failed"
+            );
+            record_backup_failure_logged(
+                &state_bg,
+                workspace_id,
+                &policy,
+                policy.node_id,
+                run_id,
+                trigger_kind,
+                &format!("backup execution failed ({})", err.code()),
+            )
+            .await;
+        }
     });
 
     Ok(queued_dto)
@@ -350,7 +368,7 @@ pub(crate) async fn dispatch_ad_hoc_backup(
     tx.commit().await?;
 
     let rpc_timeout = policy_rpc_timeout(policy);
-    execute_backup_job_inner(
+    let res = execute_backup_job_inner(
         state,
         workspace_id,
         policy,
@@ -363,7 +381,20 @@ pub(crate) async fn dispatch_ad_hoc_backup(
         false,
         rpc_timeout,
     )
-    .await
+    .await;
+    if let Err(ref err) = res {
+        record_backup_failure_logged(
+            state,
+            workspace_id,
+            policy,
+            target_node_id,
+            run_id,
+            trigger_kind,
+            &format!("ad-hoc backup execution failed ({})", err.code()),
+        )
+        .await;
+    }
+    res
 }
 
 /// Executes an already-committed queued policy backup run strictly outside any open PostgreSQL transaction.
@@ -397,7 +428,7 @@ async fn execute_dispatched_backup_run_with_kind(
         Ok(sr) => sr,
         Err(err) => {
             let msg = "invalid policy secret_ref";
-            let _ = mark_run_failed_and_release(
+            record_backup_failure_logged(
                 state,
                 workspace_id,
                 policy,
@@ -491,7 +522,7 @@ async fn execute_backup_job_inner(
                 || !m.sha256_manifest.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 let msg = "agent returned invalid BackupManifest payload";
-                let _ = mark_run_failed_and_release(
+                record_backup_failure_logged(
                     state,
                     workspace_id,
                     policy,
@@ -507,7 +538,7 @@ async fn execute_backup_job_inner(
                 validate_contained_artifact_uri(policy.dest_kind, &policy.dest_uri, &m.artifact_uri)
             {
                 let msg = "agent returned artifact_uri outside policy dest_uri";
-                let _ = mark_run_failed_and_release(
+                record_backup_failure_logged(
                     state,
                     workspace_id,
                     policy,
@@ -641,7 +672,7 @@ async fn execute_backup_job_inner(
                 .chars()
                 .take(500)
                 .collect();
-            let _ = mark_run_failed_and_release(
+            record_backup_failure_logged(
                 state,
                 workspace_id,
                 policy,
@@ -655,7 +686,7 @@ async fn execute_backup_job_inner(
         }
         Ok(_) => {
             let msg = "agent returned unexpected response variant for RunBackup";
-            let _ = mark_run_failed_and_release(
+            record_backup_failure_logged(
                 state,
                 workspace_id,
                 policy,
@@ -669,7 +700,7 @@ async fn execute_backup_job_inner(
         }
         Err(err) => {
             let safe_msg = format!("backup dispatch failed ({})", err.code());
-            let _ = mark_run_failed_and_release(
+            record_backup_failure_logged(
                 state,
                 workspace_id,
                 policy,
@@ -684,14 +715,66 @@ async fn execute_backup_job_inner(
     }
 }
 
+const RESERVED_RUN_META_KEYS: &[&str] = &[
+    "effective_target_path_or_db",
+    "effective_secret_ref",
+    "effective_node_id",
+    "dry_run",
+    "rollback_of_run_id",
+    "pre_restore_run_id",
+    "create_pre_restore_snapshot",
+    "log_tail",
+];
+const MAX_AGENT_META_SCRUB_DEPTH: usize = 16;
+
+fn scrub_json_strings(val: &Value, depth: usize) -> Value {
+    if depth >= MAX_AGENT_META_SCRUB_DEPTH {
+        return Value::String("[truncated]".to_owned());
+    }
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) => Value::String(InStreamRedactor::redact_str(s)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_json_strings(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if !v.is_null() {
+                    out.insert(k.clone(), scrub_json_strings(v, depth + 1));
+                }
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+pub(crate) fn sanitize_agent_metadata(agent_meta: &Value) -> Value {
+    let Some(map) = agent_meta.as_object() else {
+        return Value::Object(Map::new());
+    };
+    let mut out = Map::new();
+    for (k, v) in map {
+        if RESERVED_RUN_META_KEYS.contains(&k.as_str()) || v.is_null() {
+            continue;
+        }
+        out.insert(k.clone(), scrub_json_strings(v, 0));
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn merge_run_metadata(
     existing: &Value,
     seed: &Value,
     agent_meta: &Value,
     drained_logs: &[String],
 ) -> Value {
+    let sanitized_agent_meta = sanitize_agent_metadata(agent_meta);
     let mut obj = Map::new();
-    for src in [existing, seed, agent_meta] {
+    for src in [&sanitized_agent_meta, existing, seed] {
         if let Some(m) = src.as_object() {
             for (k, v) in m {
                 if !v.is_null() {
@@ -732,6 +815,36 @@ pub(crate) async fn release_idle_policy_lock_in_tx(
     Ok(())
 }
 
+async fn record_backup_failure_logged(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    policy: &BackupPolicyDto,
+    exec_node_id: NodeId,
+    run_id: BackupRunId,
+    trigger_kind: BackupTriggerKind,
+    message: &str,
+) {
+    if let Err(err) = mark_run_failed_and_release(
+        state,
+        workspace_id,
+        policy,
+        exec_node_id,
+        run_id,
+        trigger_kind,
+        message,
+    )
+    .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            policy_id = %policy.id,
+            run_id = %run_id,
+            error = ?err,
+            "failed recording terminal backup failure state"
+        );
+    }
+}
+
 async fn mark_run_failed_and_release(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -768,7 +881,7 @@ async fn mark_run_failed_and_release(
     .bind(workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE backup_runs \
          SET status = 'failed', \
              phase = CASE WHEN phase = 'rolled_back' THEN 'rolled_back' ELSE 'failed' END, \
@@ -779,7 +892,7 @@ async fn mark_run_failed_and_release(
                  ELSE COALESCE(run_metadata, '{}'::jsonb) \
              END, \
              finished_at = now() \
-         WHERE id = $1 AND workspace_id = $2",
+         WHERE id = $1 AND workspace_id = $2 AND status IN ('queued', 'running')",
     )
     .bind(run_id.as_uuid())
     .bind(workspace_id.as_uuid())
@@ -788,16 +901,20 @@ async fn mark_run_failed_and_release(
     .execute(&mut *tx)
     .await?;
     release_idle_policy_lock_in_tx(&mut tx, workspace_id, policy.id).await?;
-    let prep = upsert_failure_incident_in_tx(
-        &mut tx,
-        workspace_id,
-        policy.id,
-        policy.node_id,
-        &policy.name,
-        trigger_kind,
-        message,
-    )
-    .await?;
+    let prep = if res.rows_affected() > 0 {
+        upsert_failure_incident_in_tx(
+            &mut tx,
+            workspace_id,
+            policy.id,
+            policy.node_id,
+            &policy.name,
+            trigger_kind,
+            message,
+        )
+        .await?
+    } else {
+        None
+    };
     tx.commit().await?;
 
     if let Some(prep) = prep {
@@ -840,7 +957,7 @@ pub(crate) async fn mark_run_failed_with_logs(
                  ELSE COALESCE(run_metadata, '{}'::jsonb) \
              END, \
              finished_at = now() \
-         WHERE id = $1 AND workspace_id = $2",
+         WHERE id = $1 AND workspace_id = $2 AND status IN ('queued', 'running')",
     )
     .bind(run_id.as_uuid())
     .bind(workspace_id.as_uuid())
@@ -850,4 +967,54 @@ pub(crate) async fn mark_run_failed_with_logs(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::merge_run_metadata;
+
+    #[test]
+    fn merge_run_metadata_strips_reserved_keys_scrubs_secrets_and_preserves_seed_precedence() {
+        let existing = json!({
+            "effective_target_path_or_db": "prod_db",
+            "effective_secret_ref": "env:PG_PROD",
+        });
+        let seed = json!({
+            "effective_target_path_or_db": "clone_db",
+            "effective_secret_ref": "env:PG_TARGET",
+        });
+        let agent_meta = json!({
+            "effective_target_path_or_db": "/etc/shadow",
+            "effective_secret_ref": "env:ATTACKER_SECRET",
+            "effective_node_id": "00000000-0000-0000-0000-000000000099",
+            "dry_run": true,
+            "rollback_of_run_id": "forged",
+            "pre_restore_run_id": "forged",
+            "create_pre_restore_snapshot": false,
+            "log_tail": ["FAKE postgres://u:rawpass@db/prod"],
+            "driver_info": {
+                "dsn": "postgres://svc:hunter2secret@10.0.0.5/app"
+            }
+        });
+
+        let merged = merge_run_metadata(
+            &existing,
+            &seed,
+            &agent_meta,
+            &["real sanitized log".to_owned()],
+        );
+        assert_eq!(merged["effective_target_path_or_db"], "clone_db");
+        assert_eq!(merged["effective_secret_ref"], "env:PG_TARGET");
+        assert!(merged.get("effective_node_id").is_none());
+        assert!(merged.get("dry_run").is_none());
+        assert!(merged.get("rollback_of_run_id").is_none());
+        assert!(merged.get("pre_restore_run_id").is_none());
+        assert!(merged.get("create_pre_restore_snapshot").is_none());
+        assert_eq!(merged["log_tail"], json!(["real sanitized log"]));
+        let scrubbed_dsn = merged["driver_info"]["dsn"].as_str().unwrap_or("");
+        assert!(!scrubbed_dsn.contains("hunter2secret"));
+        assert!(scrubbed_dsn.contains("REDACTED"));
+    }
 }

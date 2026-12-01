@@ -1,6 +1,6 @@
 # Master Task Index — `k8sagents-rust`
 
-> **Single Source of Truth Roadmap**: Tracks **`k8sagents-rust`** across **Phase 1 Core (`T001`–`T016`, `16/16 DONE`)**, **Stage 1 AWS Multi-AZ HA, Zero-Trust & `ADR-010` (`Waves 1.1–1.6`, `0006..0008`, `COMPLETE`)**, **Stage 2 UI/UX v2 Overhaul (`NEXT`)**, and **Stage 3 `M1–M6` (`QUEUED` at migration `0009+`, superseding `Phase 2.1–2.5`, starting with `M1` `T017–T022`)** — preserving **3 Rust 2024 crates (2 binaries)**, **8 core + 5 Stage-1 backend modules**, **`24` PostgreSQL 16 tables (`0001..0008`)**, **9 `/api/v1/*` route groups + 3 probes**, and **9 Vue 3 routes**.
+> **Single Source of Truth Roadmap**: Tracks **`k8sagents-rust`** across **Phase 1 Core (`T001`–`T016`, `16/16 DONE`)**, **Stage 1 AWS Multi-AZ HA, Zero-Trust & `ADR-010` (`Waves 1.1–1.6`, `0006..0008`, `f67f036`, `COMPLETE`)**, **Stage 2 Enterprise UI/UX v2 Overhaul (`Waves 2.0–2.4B`, `5de03bd`, `DEC-016`, `COMPLETE`)**, and **Stage 3 `M1` (`T017–T022`, `DEC-017`, migration `0009` — `NEXT / IN PROGRESS`) -> `M2–M6` (`QUEUED`, superseding `Phase 2.1–2.5`)** — preserving **3 Rust 2024 crates (2 binaries)**, **8 core + 5 Stage-1 backend modules**, **`24` PostgreSQL 16 tables (`0001..0008`)**, **9 `/api/v1/*` route groups + 3 probes**, and **9 Vue 3 routes**.
 
 ## 1. Topological Execution Waves (`<= 3` Concurrent Coders)
 
@@ -15,7 +15,8 @@
 | **Wave 4C** (`DONE`) | [T012](./done/012-automation-playbooks-settings-and-audit.md) | 1 (`rust-backend-coder`) | Typed `automation` playbooks, masked settings, `/api/v1/workspaces/members*`, read-only `/api/v1/audit`. |
 | **Wave 5A** (`DONE`) | [T014](./done/014-vue3-operations-views-overview-hosts-workloads-logs.md), [T015](./done/015-vue3-governance-views-alerts-backups-automation-settings.md) | 2 (`frontend-coder` x2) | All 8 operational screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`). |
 | **Wave 5B** (`DONE`) | [T016](./done/016-packaging-rust-embed-musl-deploy-and-5gate-e2e.md) | 1 (`devops` + `rust-backend-coder` + `qa-test-engineer`) | `rust-embed` SPA in `:8080`, static `musl` `./deploy-agent.sh`, `systemd`/Docker stack & QA evidence. |
-| **Stage 1 (`Waves 1.1–1.6` + `ADR-010`)** (`DONE`) | `DEC-011`..`DEC-015` | Multi-agent (`be0cc1f`) | `0006..0008` (`24` PG16 tables), `:8081` HA mesh + WS/tunnel fencing, OIDC/EdDSA/4-Eyes/mTLS `:8443` + atomic edge commit, 3-Tier Config, pure-Rust AWS KMS/SM/STS/RDS IAM (`deny.toml`), Terraform + Helm, Distroless images. |
+| **Stage 1 (`Waves 1.1–1.6` + `ADR-010`)** (`DONE`) | `DEC-011`..`DEC-015` | Multi-agent (`f67f036`) | `0006..0008` (`24` PG16 tables), `:8081` HA mesh + WS/tunnel fencing (`is_active = true`), OIDC/EdDSA/4-Eyes/mTLS `:8443` + atomic edge commit, 3-Tier Config, pure-Rust AWS KMS/SM/STS/RDS IAM (`deny.toml`), Terraform + Helm, Distroless images, `271/271` PG16 tests + Live 5-Gate E2E. |
+| **Stage 2 (`Waves 2.0–2.4B`)** (`DONE`) | `DEC-016`, `LES-011` | Multi-agent (`5de03bd`) | Browser OIDC `303` redirect (`?mode=browser\|json`), `vite.config.ts` `build.assetsInlineLimit: 0` (CSP `font-src 'self'`), self-hosted `@fontsource-variable/{inter,jetbrains-mono}`, `lucide-vue-next`, single-legend `uPlot`, persistent multi-tab `@xterm/xterm` + `CanvasAddon` dock, neutral obsidian/zinc 4-tier `tokens.css`, `NotificationCenterPopover`, dynamic `Ctrl+K`, Metric Ledger, flush `FilterToolbar`, split-screen `/login`, compact `OnboardingChecklistCard`, Master-Detail `/alerts`, horizontal `/settings`, `51/51` Vitest, `276/276` PG16 Rust, `54/54` 5-Gate Live E2E PASS. |
 
 ## 2. Dependency DAG
 
@@ -87,13 +88,14 @@ k8sagents-rust/
 │       └── src/{lib,main,dispatcher,docker_ops,docker_swarm_unix,docker_unix,health,host_ops,logs_coalesce,logs_query,logs_ring,logs_watcher,mtls,pty_session,telemetry_proc,tunnel_client}.rs
 │       └── src/{config/{mod,aws},backup/{mod,aws_creds,codec,crypto_stream,path_jail,pg_driver,s3_writer,tar_guard,volume_tar}}.rs
 └── frontend-vue/src/
-    ├── {main.ts,App.vue,style.css,router/index.ts,utils/format.ts,composables/{useLogStream,useTerminalWs}.ts}
-    ├── api/{client,telemetry,hosts,workloads,logs,alerts,backups,automation,settings}.ts
-    ├── stores/{authStore,appStore}.ts
+    ├── {main.ts,App.vue,style.css,router/index.ts,utils/format.ts,composables/useLogStream.ts}
+    ├── api/{alerts,approvals,automation,backups,client,hosts,logs,settings,telemetry,workloads}.ts
+    ├── stores/{appStore,authStore,terminalStore}.ts
     ├── assets/css/{tokens,base,primitives,shell}.css
-    ├── components/layout/{AppShell,AppSidebar,TopHud,GlobalContextSelector,CommandPaletteModal,MobileBottomBar}.vue
+    ├── components/layout/{AppShell,AppSidebar,TopHud,GlobalContextSelector,NotificationCenterPopover,CommandPaletteModal,TerminalBottomDock,MobileBottomBar}.vue
     ├── components/common/{PageHeader,CompactSummaryStrip,UnderlineTabs,FilterToolbar,OperationalTable,StatusDot,SlideOverDrawer,StepUpTotpModal,BaseIcon}.vue
-    ├── components/{overview,hosts,workloads,logs,alerts,backups,automation,settings}/*.vue
+    ├── components/overview/{NodeDiagnosticsDrawer,OnboardingChecklistCard,SaturationTrendsCanvas}.vue
+    ├── components/{hosts,workloads,logs,alerts,backups,automation,settings}/*.vue
     └── views/{LoginView,OverviewView,HostsView,WorkloadsView,LogsView,AlertsView,BackupsView,AutomationView,SettingsView}.vue
 ```
 
@@ -125,7 +127,7 @@ k8sagents-rust/
 | `alerts` (Group 7) | `/api/v1/alerts/{rules,slos}`, `/api/v1/incidents/*` | `T010`, `ADR-009` | `/alerts` | `T015` |
 | `backups` (Group 8) | `/api/v1/backups/{policies,runs}` (`verify`, `restore`, Stage 3 `M1`: `rollback`, `storage/summary`) | `T011`, Stage 1 (`0008`), `M1` | `/backups` | `T015`, `T021` |
 | `automation` (Group 9) | `/api/v1/automation/playbooks/*`, `/api/v1/settings/*` (12 Tier-3 policy fields), `/api/v1/workspaces/members*`, `/api/v1/members/invite`, `/api/v1/invitations/accept`, `/api/v1/audit/{,verify-chain}` | `T012`, Stage 1 + `ADR-010` | `/automation`, `/settings` | `T015` |
-| Packaging & HA Infra | `rust-embed` SPA (`:8080`), `--migrate-only`, `--healthcheck`, static `musl` `./deploy-agent.sh`, Terraform + Helm, CI/CD (`deny.toml`) | `T016`, Stage 1 (`Waves 1.1–1.6`) | All 9 routes | `T016`, Stage 2 |
+| Packaging & HA Infra | `rust-embed` SPA (`:8080`), `--migrate-only`, `--healthcheck`, static `musl` `./deploy-agent.sh`, Terraform + Helm, CI/CD (`deny.toml`) | `T016`, Stage 1 (`Waves 1.1–1.6`) | All 9 routes | `T016`, Stage 2 (`DONE`, `5de03bd`) |
 
 ## 5. Task Lifecycle & Definition of Done Rules
 
@@ -154,14 +156,14 @@ k8sagents-rust/
 
 ---
 
-## 6. Stage 3 `M1` — Enterprise Multi-DB Backups & Safe-Recovery (`Wave 6A`–`6F`: `T017`–`T022`, Starting at Migration `0009`)
+## 6. Stage 3 `M1` (`NEXT / IN PROGRESS`, `DEC-017`) — Enterprise Multi-DB Backups & Safe-Recovery (`Wave 6A`–`6F`: `T017`–`T022`, Starting at Migration `0009`)
 
 | Wave | Task IDs | Concurrency | Gate / Exit Criteria |
 | :--- | :--- | :--- | :--- |
 | **Wave 6A** (`PENDING`) | [T017](./017-stage3-m1-common-contracts-and-migration-0009.md) | 1 (`rust-backend-coder` + `database-engineer`) | Migration `0009_stage3_m1_enterprise_backups.sql` (`24` PG16 tables preserved); `BackupDriver` (5 drivers), `FrameKind::BackupProgress = 8`, `BackupDriverOptions`, `RetentionPolicySpec`, and workspace match-arm compatibility tested (`cargo test --workspace --all-targets --all-features`). |
 | **Wave 6B** (`PENDING`) | [T018](./018-phase2-1-agent-exec-transport-disk-guard-and-pg-volume-upgrade.md) | 1 (`rust-backend-coder`) | `exec_transport` (Host + `#[cfg(unix)]` `bollard` Docker) + `#[cfg(unix)]` `rustix::fs::statvfs` disk guard (`temp_dir` / `dest_uri`) + throttling + `pg_driver`/`volume_tar` atomic swap (`T018`). |
 | **Wave 6C** (`PENDING`) | [T019](./019-phase2-1-agent-mysql-mongodb-and-valkey-drivers.md) | 1 (`rust-backend-coder`, depends on `T018`) | `mysql`/`mongodb`/`valkey` CRC-64/Jones & AOF stop-swap auto-rollback drivers layered on `T018` (`#[cfg(unix)]` `bollard` upload/exec + `MONGODB_URI` stdin JS for `mongosh`, zero `backup/mod.rs` parallel conflict). |
-| **Wave 6D** (`PENDING`) | [T020](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md) | 1 (`rust-backend-coder`) | `202 Accepted` async jobs, `BackupProgress` + `scheduler.rs` unified `timeout_secs` lease, Cross-Node/Clone/`pre_restore`/`/rollback`, `s3_auditor` presign TTL `clamp(1, 3600)`, `auto_verify`, GFS retention, `/storage/summary`, failure incident alerts (`rule_id: None`) + `NotifierClient::dispatch_pending` + auto-resolve. |
+| **Wave 6D** (`PENDING`) | [T020](./020-phase2-1-control-plane-async-jobs-safe-restore-gfs-and-alerts.md) | 1 (`rust-backend-coder`) | `202 Accepted` async jobs, `BackupProgress` + `scheduler.rs` unified `timeout_secs` lease, `MESH_RPC_MAX_TIMEOUT_MS = 14_400_000` (`4h` HA peer RPC), Cross-Node/Clone/`pre_restore`/`/rollback` (`Admin` + Step-Up + `require_four_eyes`), `s3_auditor` presign TTL `clamp(1, 3600)`, `auto_verify`, GFS `s3_worm` `'archived'` preservation, `/storage/summary`, failure incident alerts (`rule_id: None`) + `NotifierClient::dispatch_pending` + auto-resolve. |
 | **Wave 6E** (`PENDING`) | [T021](./021-phase2-1-vue3-enterprise-backups-console.md) | 1 (`frontend-coder`) | `/backups` 5-driver policy drawer + Phase-1 copy update, `2000ms` live progress + `BackupJobLogDrawer`, 3-layer `RestoreBackupModal` (`mode: 'restore' | 'rollback'`) + `rollbackBackupRun()`, `StorageTab` summary (cohesive SFCs `<= 1,200` `.vue`/`.css`, `<= 1,600` `.ts`). |
 | **Wave 6F** (`PENDING`) | [T022](./022-phase2-1-live-pg16-and-5gate-e2e.md) | 1 (`rust-backend-coder` + `qa-test-engineer`) | Live `10.10.10.133:5432/k8sagents` migration `0009`, 5-driver/CRC-64/Valkey-rollback integration suites, and 5-Gate `chrome-devtools-mcp` E2E (`1440x900`, `768x1024`, `375x812` Dark/Light). |
 
@@ -171,6 +173,7 @@ k8sagents-rust/
 flowchart TD
   T011["T011 (DONE): Phase 1 Backups"] --> T017["T017: Common Contracts & Migration 0009"]
   S1["Stage 1 (DONE): Waves 1.1-1.6 + ADR-010 (0006..0008, 24 Tables)"] --> T017
+  S2["Stage 2 (DONE): UI/UX v2 Overhaul (5de03bd / DEC-016)"] --> T021
   T017 --> T018["T018: Exec Transport, statvfs Guard & PG/Volume"]
   T017 --> T019["T019: MySQL, MongoDB & Valkey CRC-64/AOF"]
   T018 --> T019
@@ -193,12 +196,12 @@ flowchart TD
 
 ---
 
-## 7. Master Roadmap: Stage 2 (NEXT) -> Stage 3 `M1–M6` Epics
+## 7. Master Roadmap: Stage 2 (`DONE`, `5de03bd`) -> Stage 3 `M1` (`NEXT / IN PROGRESS`) -> `M2–M6` Epics
 
 | Stage / Milestone | Epic Title | Scope & Core Engineering Objectives | Prerequisite |
 | :--- | :--- | :--- | :--- |
-| **Stage 2** (`NEXT`) | **Enterprise UI/UX v2 Overhaul** | Self-hosted `Inter` & `JetBrains Mono`, `lucide-vue-next`, `uplot`, persistent multi-tab `@xterm/xterm` bottom dock, WCAG 2.2 AA 4-tier `tokens.css`, single workspace switcher, Notification Center, dynamic `Ctrl+K`, Onboarding Checklist, Master-Detail Alerts, 2-column Settings, SSO Login buttons, 5-Gate Live E2E Dark/Light. | Stage 1 (`DONE`) |
-| **Stage 3 `M1`** | **Multi-DB Streaming Backups & DR (`T017–T022`)** | `mysql`/`mongodb`/`valkey` (`CRC-64/Jones` + AOF rollback), `docker:<container>/...` exec, async `202`, `BackupProgress`, `statvfs`, `bwlimit_kbps`, `pre_restore`/rollback, GFS, `auto_verify` (migration `0009`). | Stage 2 |
+| **Stage 2** (`DONE`, `5de03bd`) | **Enterprise UI/UX v2 Overhaul** | Browser OIDC `303` redirect (`?mode=browser\|json`), `vite.config.ts` `build.assetsInlineLimit: 0` (CSP `font-src 'self'`), self-hosted `@fontsource-variable/{inter,jetbrains-mono}`, `lucide-vue-next`, single-legend `uPlot`, persistent multi-tab `@xterm/xterm` + `CanvasAddon` dock, neutral obsidian/zinc 4-tier `tokens.css`, `NotificationCenterPopover`, dynamic `Ctrl+K`, Metric Ledger, flush `FilterToolbar`, split-screen `/login`, compact `OnboardingChecklistCard`, Master-Detail `/alerts`, horizontal `/settings`, `51/51` Vitest, `276/276` PG16 Rust, `54/54` 5-Gate Live E2E PASS. | Stage 1 (`DONE`) |
+| **Stage 3 `M1`** (`NEXT / IN PROGRESS`, `DEC-017`) | **Multi-DB Streaming Backups & DR (`T017–T022`)** | `postgres`/`volume_dir`/`mysql`/`mongodb`/`valkey` (`CRC-64/Jones` + AOF rollback), `docker:<container>/...` exec, async `202`, `FrameKind::BackupProgress = 8` lease renewal, `MESH_RPC_MAX_TIMEOUT_MS = 14_400_000` (`4h`), `statvfs`, `bwlimit_kbps`, `pre_restore`/rollback (`Admin` + Step-Up + `require_four_eyes`), GFS `s3_worm` `'archived'` preservation, `auto_verify`, Critical failure alerts (`0009`). | Stage 2 (`DONE`) |
 | **Stage 3 `M2`** | **Docker Compose/Stacks & Registry Manager** | Multi-container Compose stack deployment/diff, volume/network browser, and container registry credential & image lifecycle management. | `M1` (`T022`) |
 | **Stage 3 `M3`** | **K8s/EKS YAML, Helm v3, Topology & NAT Relay** | K8s-over-Tunnel NAT relay for NATted clusters without direct `:6443`, Helm v3 Release UI/API (`/workloads`), interactive YAML editor, service topology & RBAC inspector (supersedes `Phase 2.5`). | `M2` |
 | **Stage 3 `M4`** | **Multi-Path `50 GB` `O(log N)` Logs & OTel UI** | Multi-path host/container log tails, indexed `50 GB` rotated `.gz`/`.zst` segments with `O(log N)` timestamp binary seek (`memchr`), optional S3 `.zst` cold archive (`> 200` nodes), and OTel traces view (supersedes `Phase 2.2`). | `M3` |

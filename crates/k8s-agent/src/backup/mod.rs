@@ -1,14 +1,17 @@
-//! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `volume_dir`).
+//! Agent backup/restore execution (`^env:[A-Z0-9_]+$` resolver, `0600` check, `pg_dump`/`pg_restore`, `mysql`, `mongodb`, `valkey`, `volume_dir`).
 
 pub mod aws_creds;
 pub mod codec;
 pub mod crypto_stream;
 pub mod exec_transport;
+pub mod mongo_driver;
+pub mod mysql_driver;
 pub mod path_jail;
 pub mod pg_driver;
 pub mod s3_writer;
 pub mod storage_guard;
 pub mod tar_guard;
+pub mod valkey_driver;
 pub mod volume_tar;
 
 use std::collections::HashMap;
@@ -35,6 +38,9 @@ use crypto_stream::{
     BackupCryptoError, decrypt_stream, encrypt_stream, parse_x25519_private_key,
     parse_x25519_public_key,
 };
+use exec_transport::ValkeyTarget;
+use mongo_driver::{execute_mongo_backup, execute_mongo_restore};
+use mysql_driver::{execute_mysql_backup, execute_mysql_restore};
 pub use pg_driver::{PgCommandSpec, build_pg_dump_spec, build_pg_restore_spec};
 use pg_driver::{execute_postgres_backup, execute_postgres_restore};
 use s3_writer::{
@@ -42,6 +48,7 @@ use s3_writer::{
     upload_s3_from_receiver, validate_local_nfs_dir,
 };
 use storage_guard::{BackupProgressEmitter, BwLimitedReader, check_disk_headroom};
+use valkey_driver::{execute_valkey_backup, execute_valkey_restore};
 use volume_tar::{
     VolumeTarError, atomic_swap_staging_dir, pack_volume_dir, prepare_staging_dir_with_headroom,
     unpack_volume_dir,
@@ -140,6 +147,7 @@ pub struct BackupExecOptions {
     pub docker: Option<DockerOps>,
     pub docker_sock_path: Option<PathBuf>,
     pub min_free_bytes: Option<u64>,
+    pub allowed_systemd_units: Vec<String>,
 }
 
 /// Verifies a Unix file mode has zero group/world permissions (`(mode & 0o077) == 0`).
@@ -335,15 +343,6 @@ pub async fn execute_run_backup_with_options(
     )
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
 
-    if matches!(
-        req.driver,
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
-    ) {
-        return Err(BackupExecError::InvalidInput(
-            "driver implementation pending Wave 6B/6C".to_owned(),
-        ));
-    }
-
     let validated_vol_src = if req.driver == BackupDriver::VolumeDir {
         Some(path_jail::validate_contained_path(
             Path::new(&req.target_path_or_db),
@@ -390,10 +389,12 @@ pub async fn execute_run_backup_with_options(
             BackupDriver::Postgres => {
                 execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter).await
             }
-            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
-                Err(BackupExecError::InvalidInput(
-                    "driver implementation pending Wave 6B/6C".to_owned(),
-                ))
+            BackupDriver::Mysql => execute_mysql_backup(cfg, &req, &opts, pub_key, &emitter).await,
+            BackupDriver::Mongodb => {
+                execute_mongo_backup(cfg, &req, &opts, pub_key, &emitter).await
+            }
+            BackupDriver::Valkey => {
+                execute_valkey_backup(cfg, &req, &opts, pub_key, &emitter).await
             }
         }
     };
@@ -573,21 +574,27 @@ pub async fn execute_run_restore_with_options(
     )
     .map_err(|err| BackupExecError::InvalidInput(err.to_string()))?;
 
-    if matches!(
-        req.driver,
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey
-    ) {
-        return Err(BackupExecError::InvalidInput(
-            "driver implementation pending Wave 6B/6C".to_owned(),
-        ));
-    }
-
     let validated_vol_target = if req.driver == BackupDriver::VolumeDir {
         Some(path_jail::validate_contained_path(
             Path::new(&req.target_path_or_db),
             &cfg.allowed_volume_roots,
             "AGENT_ALLOWED_VOLUME_ROOTS",
         )?)
+    } else {
+        None
+    };
+    let validated_valkey_host_dir = if req.driver == BackupDriver::Valkey {
+        match ValkeyTarget::parse(&req.target_path_or_db)? {
+            ValkeyTarget::Host { rdb_path, .. } => {
+                let checked = path_jail::validate_contained_path(
+                    &rdb_path,
+                    &cfg.allowed_volume_roots,
+                    "AGENT_ALLOWED_VOLUME_ROOTS",
+                )?;
+                checked.parent().map(Path::to_path_buf)
+            }
+            ValkeyTarget::Docker { .. } => None,
+        }
     } else {
         None
     };
@@ -602,6 +609,9 @@ pub async fn execute_run_restore_with_options(
             .and_then(|p| p.parent())
             .map(Path::to_path_buf),
         BackupDriver::Postgres => Some(std::env::temp_dir().join("agent_restore_staging")),
+        BackupDriver::Valkey if !req.dry_run => {
+            Some(validated_valkey_host_dir.unwrap_or_else(std::env::temp_dir))
+        }
         _ => None,
     };
     if let Some(ref check_path) = headroom_target
@@ -737,10 +747,41 @@ pub async fn execute_run_restore_with_options(
                 )
                 .await
             }
-            BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
-                Err(BackupExecError::InvalidInput(
-                    "driver implementation pending Wave 6B/6C".to_owned(),
-                ))
+            BackupDriver::Mysql => {
+                execute_mysql_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    rx_in,
+                    priv_key,
+                    expected_manifest,
+                    &emitter,
+                )
+                .await
+            }
+            BackupDriver::Mongodb => {
+                execute_mongo_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    rx_in,
+                    priv_key,
+                    expected_manifest,
+                    &emitter,
+                )
+                .await
+            }
+            BackupDriver::Valkey => {
+                execute_valkey_restore(
+                    cfg,
+                    &req,
+                    &opts,
+                    rx_in,
+                    priv_key,
+                    expected_manifest,
+                    &emitter,
+                )
+                .await
             }
         };
 
@@ -812,5 +853,95 @@ fn build_s3_client_for_backup(
     }
     Err(BackupExecError::InvalidInput(
         "S3 writer credentials not configured on agent".into(),
+    ))
+}
+
+pub(super) struct ProgressReader<R> {
+    pub(super) inner: R,
+    pub(super) emitter: BackupProgressEmitter,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if n > 0 {
+            self.emitter.record_bytes(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+pub(super) struct ProgressWriter<W> {
+    pub(super) inner: W,
+    pub(super) emitter: BackupProgressEmitter,
+}
+
+impl<W: Write> Write for ProgressWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.emitter.record_bytes(n as u64);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(super) fn is_missing_binary_error(err: &BackupExecError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("exited with code 127")
+        || msg.contains("exit status: 127")
+        || msg.contains("executable file not found")
+        || msg.contains("not found in $path")
+        || msg.contains("no such file or directory")
+        || msg.contains("program not found")
+        || msg.contains("cannot find the file specified")
+}
+
+#[cfg(unix)]
+pub(super) fn resolve_bollard_client_shared(
+    docker: Option<&DockerOps>,
+    explicit_sock: Option<&Path>,
+) -> Result<bollard::Docker, BackupExecError> {
+    if let Some(existing) = docker.and_then(DockerOps::client) {
+        return Ok(existing.clone());
+    }
+    let sock_path = explicit_sock
+        .or_else(|| {
+            docker
+                .map(DockerOps::sock_path)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .unwrap_or_else(|| Path::new(crate::config::DEFAULT_DOCKER_SOCK_PATH));
+    if !sock_path.exists() {
+        return Err(BackupExecError::Process(format!(
+            "docker socket '{}' not found",
+            sock_path.display()
+        )));
+    }
+    let sock_str = sock_path.to_str().ok_or_else(|| {
+        BackupExecError::InvalidInput("docker socket path must be valid UTF-8".to_owned())
+    })?;
+    bollard::Docker::connect_with_unix(sock_str, 30, bollard::API_DEFAULT_VERSION).map_err(|err| {
+        BackupExecError::Process(format!(
+            "failed connecting docker socket '{}': {err}",
+            sock_path.display()
+        ))
+    })
+}
+
+#[cfg(all(not(unix), any(test, feature = "test-support")))]
+pub(super) fn resolve_bollard_client_shared(
+    docker: Option<&DockerOps>,
+    _explicit_sock: Option<&Path>,
+) -> Result<bollard::Docker, BackupExecError> {
+    if let Some(existing) = docker.and_then(DockerOps::client) {
+        return Ok(existing.clone());
+    }
+    Err(BackupExecError::InvalidInput(
+        "docker container operation requires Unix Docker daemon".to_owned(),
     ))
 }

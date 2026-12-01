@@ -263,13 +263,20 @@ fn is_blocked_ipv6(v6: Ipv6Addr, allowed_private: &[IpCidr], allow_loopback: boo
         || is_doc
 }
 
-/// Returns `true` for internal/local hostnames blocked by SSRF policy (`localhost`, `*.local`, `*.internal`).
+/// Returns `true` for internal/local hostnames blocked by SSRF policy (`localhost`, `*.local`, `*.internal`, `*.svc`).
 pub fn is_blocked_domain(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     lower.is_empty()
         || is_loopback_domain(&lower)
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".svc")
+}
+
+/// Returns `true` when `host` matches Kubernetes' canonical in-cluster service DNS hostnames.
+pub fn is_in_cluster_k8s_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "kubernetes.default.svc" || lower == "kubernetes.default.svc.cluster.local"
 }
 
 fn is_loopback_domain(lower_no_trailing_dot: &str) -> bool {
@@ -283,7 +290,7 @@ pub fn validate_https_url_and_port(
     raw: &str,
     allowed_ports: Option<&[u16]>,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, &[], false, false)
+    validate_url_inner(raw, allowed_ports, &[], false, false, false)
 }
 
 /// Validates an outbound HTTPS URL while permitting specified RFC1918 CIDRs (`allowed_private`).
@@ -292,7 +299,51 @@ pub fn validate_https_url_with_allowed_private(
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, allowed_private, false, false)
+    validate_url_inner(raw, allowed_ports, allowed_private, false, false, false)
+}
+
+/// Validates a Kubernetes API server HTTPS endpoint, permitting `kubernetes.default.svc(.cluster.local)` on `:443`/`:6443` exclusively when `allow_in_cluster_k8s` is `true` (`agent_tunnel` mode).
+pub fn validate_k8s_https_url(
+    raw: &str,
+    allow_in_cluster_k8s: bool,
+    allowed_private: &[IpCidr],
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    validate_url_inner(
+        raw,
+        None,
+        allowed_private,
+        false,
+        false,
+        allow_in_cluster_k8s,
+    )
+}
+
+/// Wire-level URL validation for `K8sApiProxyRequest`: enforces HTTPS (or loopback HTTP under `test-support`),
+/// `:443`/`:6443` for in-cluster Kubernetes DNS, and strict anti-IMDS/anti-localhost hygiene while
+/// permitting operator-configured private CIDRs (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`) already validated at cluster registration.
+pub(crate) fn validate_k8s_proxy_target_url(
+    raw: &str,
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    const TUNNEL_PRIVATE_CIDRS: [IpCidr; 4] = [
+        IpCidr {
+            addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+            prefix_len: 8,
+        },
+        IpCidr {
+            addr: IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)),
+            prefix_len: 12,
+        },
+        IpCidr {
+            addr: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)),
+            prefix_len: 16,
+        },
+        IpCidr {
+            addr: IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)),
+            prefix_len: 7,
+        },
+    ];
+    validate_url_inner(raw, None, &TUNNEL_PRIVATE_CIDRS, true, false, true)
 }
 
 /// Validates an outbound URL allowing plain `http://` only when explicitly enabled, while enforcing CIDR/SSRF blocks.
@@ -308,6 +359,7 @@ pub fn validate_http_or_https_url_with_allowed_private(
         allowed_private,
         false,
         allow_insecure_http,
+        false,
     )
 }
 
@@ -318,7 +370,7 @@ pub fn validate_url_allowing_http_loopback_for_test(
     allowed_ports: Option<&[u16]>,
     allowed_private: &[IpCidr],
 ) -> Result<ValidatedUrl, SsrfValidationError> {
-    validate_url_inner(raw, allowed_ports, allowed_private, true, false)
+    validate_url_inner(raw, allowed_ports, allowed_private, true, false, false)
 }
 
 fn validate_url_inner(
@@ -327,6 +379,7 @@ fn validate_url_inner(
     allowed_private: &[IpCidr],
     allow_http_loopback: bool,
     allow_insecure_http: bool,
+    allow_in_cluster_k8s: bool,
 ) -> Result<ValidatedUrl, SsrfValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control)
@@ -390,7 +443,16 @@ fn validate_url_inner(
             } else {
                 let lower = dom.trim_end_matches('.').to_ascii_lowercase();
                 let loopback_dom = is_loopback_domain(&lower);
-                if !(allow_test_loopback && loopback_dom) && is_blocked_domain(dom) {
+                let in_cluster_k8s = allow_in_cluster_k8s && is_in_cluster_k8s_host(&lower);
+                if in_cluster_k8s && port != 443 && port != 6443 {
+                    return Err(SsrfValidationError::SsrfBlocked(format!(
+                        "in-cluster Kubernetes endpoint port {port} must be 443 or 6443"
+                    )));
+                }
+                if !(allow_test_loopback && loopback_dom)
+                    && !in_cluster_k8s
+                    && is_blocked_domain(dom)
+                {
                     return Err(SsrfValidationError::SsrfBlocked(format!(
                         "internal hostname '{dom}' is blocked"
                     )));

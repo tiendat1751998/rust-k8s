@@ -9,10 +9,12 @@ use serde_json::{Value, json};
 
 use crate::error::AppError;
 use crate::inventory::RuntimeKind;
-use crate::workloads::k8s::{K8sResourceKind, validate_k8s_ident};
+use crate::workloads::k8s::{K8sResourceKind, mask_k8s_resource_secrets, validate_k8s_ident};
 use crate::workloads::k8s_client::K8sClient;
 use crate::workloads::k8s_pss::reject_privileged_pod_spec;
-use crate::workloads::yaml_subset::{MAX_MANIFEST_BYTES, parse_yaml_or_json};
+use crate::workloads::yaml_subset::{
+    MAX_MANIFEST_BYTES, MAX_YAML_MULTI_DOCS, parse_yaml_documents_bounded, parse_yaml_or_json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DrainOutcomeDto {
@@ -299,6 +301,349 @@ pub async fn apply_k8s_manifest(
         "namespace": valid.namespace,
         "name": valid.name,
     }))
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedMultiManifestDoc {
+    pub kind: String,
+    pub api_version: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub is_cluster_scoped: bool,
+    pub is_privileged_scope: bool,
+    pub resource_path: String,
+    pub collection_path: String,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct K8sManifestDiffDocDto {
+    pub kind: String,
+    pub api_version: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub cluster_scoped: bool,
+    pub action: String,
+    pub changed: bool,
+    pub before: Option<Value>,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct K8sDiffResponse {
+    pub documents: Vec<K8sManifestDiffDocDto>,
+    pub has_privileged_namespace_or_cluster_scope: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct K8sAppliedDocDto {
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub cluster_scoped: bool,
+    pub action: String,
+}
+
+/// Validates and maps a Kubernetes manifest JSON object to collection/resource paths + PSS checks.
+pub fn resolve_k8s_manifest_doc(
+    mut doc: Value,
+    default_ns: &str,
+    allow_secret: bool,
+) -> Result<ValidatedMultiManifestDoc, AppError> {
+    let kind_raw = doc
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "manifest missing 'kind'"))?
+        .trim()
+        .to_owned();
+    let api_version = doc
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("v1")
+        .trim()
+        .to_owned();
+    let name = doc
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "manifest missing 'metadata.name'"))
+        .and_then(|n| validate_k8s_ident(n, "metadata.name"))?;
+
+    let (base_group_prefix, plural, is_cluster_scoped, pod_spec_ptr): (
+        &str,
+        &str,
+        bool,
+        Option<&str>,
+    ) = match kind_raw.as_str() {
+        "Deployment" => (
+            "/apis/apps/v1",
+            "deployments",
+            false,
+            Some("/spec/template/spec"),
+        ),
+        "DaemonSet" => (
+            "/apis/apps/v1",
+            "daemonsets",
+            false,
+            Some("/spec/template/spec"),
+        ),
+        "StatefulSet" => (
+            "/apis/apps/v1",
+            "statefulsets",
+            false,
+            Some("/spec/template/spec"),
+        ),
+        "Job" => ("/apis/batch/v1", "jobs", false, Some("/spec/template/spec")),
+        "CronJob" => (
+            "/apis/batch/v1",
+            "cronjobs",
+            false,
+            Some("/spec/jobTemplate/spec/template/spec"),
+        ),
+        "Pod" => ("/api/v1", "pods", false, Some("/spec")),
+        "Service" => ("/api/v1", "services", false, None),
+        "ConfigMap" => ("/api/v1", "configmaps", false, None),
+        "ServiceAccount" => ("/api/v1", "serviceaccounts", false, None),
+        "PersistentVolumeClaim" => ("/api/v1", "persistentvolumeclaims", false, None),
+        "Ingress" => ("/apis/networking.k8s.io/v1", "ingresses", false, None),
+        "NetworkPolicy" => ("/apis/networking.k8s.io/v1", "networkpolicies", false, None),
+        "Role" => ("/apis/rbac.authorization.k8s.io/v1", "roles", false, None),
+        "RoleBinding" => (
+            "/apis/rbac.authorization.k8s.io/v1",
+            "rolebindings",
+            false,
+            None,
+        ),
+        "Secret" if allow_secret => ("/api/v1", "secrets", false, None),
+        "ClusterRole" => (
+            "/apis/rbac.authorization.k8s.io/v1",
+            "clusterroles",
+            true,
+            None,
+        ),
+        "ClusterRoleBinding" => (
+            "/apis/rbac.authorization.k8s.io/v1",
+            "clusterrolebindings",
+            true,
+            None,
+        ),
+        "Namespace" => ("/api/v1", "namespaces", true, None),
+        "CustomResourceDefinition" => (
+            "/apis/apiextensions.k8s.io/v1",
+            "customresourcedefinitions",
+            true,
+            None,
+        ),
+        other => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("manifest kind '{other}' is forbidden or unsupported"),
+            ));
+        }
+    };
+
+    if let Some(ptr) = pod_spec_ptr
+        && let Some(pod_spec) = doc.pointer(ptr)
+    {
+        reject_privileged_pod_spec(pod_spec)?;
+    }
+
+    let (namespace, collection_path, resource_path) = if is_cluster_scoped {
+        (
+            None,
+            format!("{base_group_prefix}/{plural}"),
+            format!("{base_group_prefix}/{plural}/{name}"),
+        )
+    } else {
+        let ns_raw = doc
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or(default_ns);
+        let ns = validate_k8s_ident(ns_raw, "metadata.namespace")?;
+        if let Some(meta) = doc.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.insert("namespace".to_owned(), Value::String(ns.clone()));
+        }
+        let coll = format!("{base_group_prefix}/namespaces/{ns}/{plural}");
+        let res = format!("{coll}/{name}");
+        (Some(ns), coll, res)
+    };
+
+    let is_privileged_scope = is_cluster_scoped
+        || namespace
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("kube-system"));
+
+    Ok(ValidatedMultiManifestDoc {
+        kind: kind_raw,
+        api_version,
+        namespace,
+        name,
+        is_cluster_scoped,
+        is_privileged_scope,
+        resource_path,
+        collection_path,
+        body: doc,
+    })
+}
+
+/// Parses and validates `1..=16` multi-doc YAML/JSON manifests through PSS and kind allowlists.
+pub fn validate_k8s_multi_manifests(
+    raw: &str,
+    default_ns: &str,
+    allow_secret: bool,
+) -> Result<Vec<ValidatedMultiManifestDoc>, AppError> {
+    let raw_docs = parse_yaml_documents_bounded(raw, MAX_YAML_MULTI_DOCS)?;
+    let mut out = Vec::with_capacity(raw_docs.len());
+    for doc in raw_docs {
+        out.push(resolve_k8s_manifest_doc(doc, default_ns, allow_secret)?);
+    }
+    Ok(out)
+}
+
+/// Applies or dry-runs one validated resource via SSA `PATCH` (`?fieldManager=k8sagents&force=true`) with clean `PUT`/`POST` fallback.
+pub async fn ssa_apply_or_fallback(
+    client: &K8sClient,
+    doc: &ValidatedMultiManifestDoc,
+    dry_run: bool,
+) -> Result<(String, Value), AppError> {
+    let bytes = serde_json::to_vec(&doc.body)
+        .map_err(|_| AppError::new(ErrorCode::InternalError, "failed to serialize manifest"))?;
+    let mut patch_url = format!("{}?fieldManager=k8sagents&force=true", doc.resource_path);
+    if dry_run {
+        patch_url.push_str("&dryRun=All");
+    }
+    let (st, val) = client
+        .request_json(
+            Method::PATCH,
+            &patch_url,
+            Some("application/apply-patch+yaml"),
+            Some(bytes.clone()),
+        )
+        .await?;
+    if st.is_success() {
+        return Ok(("applied".to_owned(), val));
+    }
+    if matches!(
+        st,
+        StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::NOT_IMPLEMENTED
+    ) {
+        let (get_st, _) = client
+            .request_json(Method::GET, &doc.resource_path, None, None)
+            .await?;
+        let (method, url, op_name) = if get_st == StatusCode::NOT_FOUND {
+            let mut post_url = doc.collection_path.clone();
+            if dry_run {
+                post_url.push_str("?dryRun=All");
+            }
+            (Method::POST, post_url, "created")
+        } else {
+            let mut put_url = doc.resource_path.clone();
+            if dry_run {
+                put_url.push_str("?dryRun=All");
+            }
+            (Method::PUT, put_url, "updated")
+        };
+        let (fb_st, fb_val) = client
+            .request_json(method, &url, Some("application/json"), Some(bytes))
+            .await?;
+        if !fb_st.is_success() {
+            return Err(map_k8s_http_status(
+                fb_st,
+                &fb_val,
+                "apply manifest fallback",
+            ));
+        }
+        return Ok((op_name.to_owned(), fb_val));
+    }
+    Err(map_k8s_http_status(st, &val, "apply manifest"))
+}
+
+/// Runs server-side dry-run + live GET per document, returning masked diff previews.
+pub async fn diff_k8s_manifests(
+    client: &K8sClient,
+    docs: &[ValidatedMultiManifestDoc],
+) -> Result<Vec<K8sManifestDiffDocDto>, AppError> {
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let (get_st, get_val) = client
+            .request_json(Method::GET, &doc.resource_path, None, None)
+            .await?;
+        let mut before = if get_st == StatusCode::NOT_FOUND {
+            None
+        } else if get_st.is_success() {
+            Some(get_val)
+        } else {
+            return Err(map_k8s_http_status(get_st, &get_val, "diff live get"));
+        };
+        if let Some(ref mut b) = before {
+            mask_k8s_resource_secrets(b);
+        }
+        let (_, mut after) = ssa_apply_or_fallback(client, doc, true).await?;
+        if after.is_null() {
+            after = doc.body.clone();
+        }
+        mask_k8s_resource_secrets(&mut after);
+        let changed = match &before {
+            None => true,
+            Some(prev) => prev != &after,
+        };
+        let action = if before.is_none() {
+            "create"
+        } else if changed {
+            "update"
+        } else {
+            "unchanged"
+        };
+        out.push(K8sManifestDiffDocDto {
+            kind: doc.kind.clone(),
+            api_version: doc.api_version.clone(),
+            namespace: doc.namespace.clone(),
+            name: doc.name.clone(),
+            cluster_scoped: doc.is_cluster_scoped,
+            action: action.to_owned(),
+            changed,
+            before,
+            after,
+        });
+    }
+    Ok(out)
+}
+
+/// Applies `1..=16` validated documents via SSA `PATCH` with clean fallback.
+pub async fn apply_k8s_manifests(
+    client: &K8sClient,
+    docs: &[ValidatedMultiManifestDoc],
+) -> Result<Vec<K8sAppliedDocDto>, AppError> {
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let (action, _) = ssa_apply_or_fallback(client, doc, false).await?;
+        out.push(K8sAppliedDocDto {
+            kind: doc.kind.clone(),
+            namespace: doc.namespace.clone(),
+            name: doc.name.clone(),
+            cluster_scoped: doc.is_cluster_scoped,
+            action,
+        });
+    }
+    Ok(out)
+}
+
+/// Deletes a single Kubernetes resource ignoring `404 NotFound` (for Helm uninstall cleanup).
+pub async fn delete_k8s_manifest_doc_ignore_not_found(
+    client: &K8sClient,
+    doc: &ValidatedMultiManifestDoc,
+) -> Result<bool, AppError> {
+    let (st, val) = client
+        .request_json(Method::DELETE, &doc.resource_path, None, None)
+        .await?;
+    if st == StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !st.is_success() {
+        return Err(map_k8s_http_status(st, &val, "delete resource"));
+    }
+    Ok(true)
 }
 
 pub async fn drain_k8s_node(

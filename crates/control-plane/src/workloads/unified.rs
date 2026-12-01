@@ -14,7 +14,10 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::approvals::{ACTION_HOST_DRAIN, canonical_payload_sha256, consume_four_eyes_if_enabled};
+use crate::approvals::{
+    ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx, consume_four_eyes_if_enabled,
+};
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -25,11 +28,14 @@ use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::workloads::docker::{DockerWorkloadsAdapter, ExecContainerWsQuery, exec_container_ws};
 use crate::workloads::k8s::{
     DrainOutcomeDto, K8sResourceKind, WorkloadDetail, WorkloadSummary, WorkloadsListResponse,
-    apply_k8s_manifest, drain_k8s_node, inspect_k8s_workload, list_k8s_workloads, mask_env_pairs,
-    parse_k8s_target, resolve_workspace_k8s_client_pg, restart_k8s_deployment,
-    rollback_k8s_deployment, scale_k8s_deployment, validate_k8s_apply_manifest,
+    drain_k8s_node, inspect_k8s_workload, list_k8s_workloads, mask_env_pairs, parse_k8s_target,
+    resolve_workspace_k8s_client_pg, restart_k8s_deployment, rollback_k8s_deployment,
+    scale_k8s_deployment, validate_k8s_ident,
 };
 use crate::workloads::k8s_client::K8sClient;
+use crate::workloads::k8s_ops::{
+    K8sDiffResponse, apply_k8s_manifests, diff_k8s_manifests, validate_k8s_multi_manifests,
+};
 use crate::workloads::k8s_streams::{K8sExecWsQuery, exec_k8s_ws};
 use crate::workloads::rbac_scope::{
     MemberRbacScope, check_docker_node_scope, check_k8s_cluster_scope, check_kube_system_four_eyes,
@@ -749,7 +755,47 @@ pub async fn rollback_k8s_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/k8s/apply` (`operator+`) — Applies validated allowlisted YAML/JSON manifest.
+/// `POST /api/v1/workloads/k8s/diff` (`operator+`) — Dry-runs `1..=16` YAML/JSON documents and masks any `Secret`.
+#[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
+pub async fn diff_k8s_workload(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Json(body): Json<ApplyManifestRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.ws.require(WorkspaceRole::Operator)?;
+    let default_ns_raw = body.namespace.as_deref().unwrap_or("default");
+    let default_ns = validate_k8s_ident(default_ns_raw, "namespace")?;
+    let docs = validate_k8s_multi_manifests(&body.manifest, &default_ns, true)?;
+
+    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    for doc in &docs {
+        match doc.namespace.as_deref() {
+            Some(ns) => scope.check_namespace(ns)?,
+            None => {
+                if scope.allowed_namespaces.is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "namespace-scoped members cannot diff cluster-scoped resources",
+                    ));
+                }
+            }
+        }
+    }
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, body.cluster_id).await?;
+    let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
+    let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
+    let documents = diff_k8s_manifests(&client, &docs).await?;
+    Ok(ok_json(
+        &ctx.req_id,
+        K8sDiffResponse {
+            documents,
+            has_privileged_namespace_or_cluster_scope: has_privileged,
+        },
+    ))
+}
+
+/// `POST /api/v1/workloads/k8s/apply` (`long_ops_router()`, `operator+`; `admin + StepUp + 4-Eyes` for `kube-system` or cluster-scoped RBAC/CRD/Namespace).
 #[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn apply_k8s_workload(
     State(state): State<AppState>,
@@ -757,35 +803,130 @@ pub async fn apply_k8s_workload(
     Json(body): Json<ApplyManifestRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
-    let default_ns = body.namespace.as_deref().unwrap_or("default");
-    let validated = validate_k8s_apply_manifest(&body.manifest, default_ns)?;
-    let resolved_cluster_id = authorize_k8s_mutation(
-        &state,
-        &ctx,
-        body.cluster_id,
-        validated.kind.as_str(),
-        &validated.namespace,
-        &validated.name,
-        json!({ "action": "apply", "manifest": &body.manifest }),
-    )
-    .await?;
-    let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
-    let outcome = apply_k8s_manifest(&client, &body.manifest, default_ns).await?;
+    let default_ns_raw = body.namespace.as_deref().unwrap_or("default");
+    let default_ns = validate_k8s_ident(default_ns_raw, "namespace")?;
+    let docs = validate_k8s_multi_manifests(&body.manifest, &default_ns, false)?;
+
+    let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
+    for doc in &docs {
+        match doc.namespace.as_deref() {
+            Some(ns) => scope.check_namespace(ns)?,
+            None => {
+                if scope.allowed_namespaces.is_some() {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "namespace-scoped members cannot apply cluster-scoped resources",
+                    ));
+                }
+            }
+        }
+    }
+    let resolved_cluster_id =
+        check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, body.cluster_id).await?;
+    let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
+    let target_cid = resolved_cluster_id
+        .unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()))
+        .to_string();
+
+    if has_privileged {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+        StepUpVerified::peek_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &ctx.headers,
+            ctx.auth.user_id,
+            ctx.ws.workspace_id,
+            Some(("k8s.kube_system_mutate", &target_cid)),
+        )
+        .await?;
+    }
+
+    let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id)
+        .await?
+        .with_mutation_timeout();
+
+    if has_privileged {
+        let approval_sha = canonical_payload_sha256(&json!({
+            "action": "apply",
+            "cluster_id": resolved_cluster_id,
+            "manifest": &body.manifest,
+        }));
+        let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+            &mut tx1,
+            &state,
+            ctx.ws.workspace_id,
+            ctx.auth.user_id,
+            ctx.req_id.as_uuid(),
+            ctx.ip_addr,
+            &ctx.headers,
+            ACTION_K8S_KUBE_SYSTEM_MUTATE,
+            &target_cid,
+            &approval_sha,
+            true,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &ctx.headers,
+            ctx.auth.user_id,
+            ctx.ws.workspace_id,
+            Some(("k8s.kube_system_mutate", &target_cid)),
+        )
+        .await
+        {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
+        if let Some(audit) = approval_audit {
+            audit
+                .record(&mut tx1, state.audit_chain_key.as_bytes())
+                .await?;
+        }
+        tx1.commit().await?;
+    }
+
+    let results = apply_k8s_manifests(&client, &docs).await?;
+    let target_summary = if results.len() == 1 {
+        let r = &results[0];
+        format!(
+            "{}:{}:{}",
+            r.kind,
+            r.namespace.as_deref().unwrap_or("_cluster"),
+            r.name
+        )
+    } else {
+        format!("{}:multi:{}", target_cid, results.len())
+    };
     audit_if_pg(
         &state,
         &ctx,
-        false,
+        has_privileged,
         "workload.applied",
-        &format!(
-            "{}:{}:{}",
-            validated.kind.as_str(),
-            validated.namespace,
-            validated.name
-        ),
-        json!({ "kind": validated.kind.as_str(), "namespace": validated.namespace }),
+        &target_summary,
+        json!({
+            "applied_count": results.len(),
+            "has_privileged_namespace_or_cluster_scope": has_privileged,
+            "targets": results,
+        }),
     )
     .await?;
-    Ok(ok_json(&ctx.req_id, outcome))
+
+    Ok(ok_json(
+        &ctx.req_id,
+        json!({
+            "applied": true,
+            "applied_count": results.len(),
+            "has_privileged_namespace_or_cluster_scope": has_privileged,
+            "results": results,
+        }),
+    ))
 }
 
 /// `POST /api/v1/hosts/{id}/drain` (`operator+` + `StepUpVerified` + optional 4-Eyes) — K8s/Swarm drain.

@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 use crate::error::AppError;
 
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_YAML_MULTI_DOCS: usize = 16;
 const MAX_YAML_DEPTH: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,118 @@ pub fn parse_yaml_or_json(raw: &str) -> Result<Value, AppError> {
         )));
     }
     Ok(val)
+}
+
+/// Parses 1..=`max_docs` YAML (`---`-separated) or JSON documents (`<= 256 KiB` total), skipping empty/comment blocks cleanly.
+pub fn parse_yaml_documents_bounded(raw: &str, max_docs: usize) -> Result<Vec<Value>, AppError> {
+    if max_docs == 0 {
+        return Err(bad_yaml("max_docs must be at least 1"));
+    }
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(bad_yaml("manifest exceeds maximum 256 KiB limit"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_yaml("manifest must not be empty"));
+    }
+    if trimmed.starts_with('{') {
+        let single: Value = serde_json::from_str(trimmed)
+            .map_err(|err| bad_yaml(format!("invalid JSON manifest: {err}")))?;
+        return Ok(vec![single]);
+    }
+    if trimmed.starts_with('[') {
+        let arr: Vec<Value> = serde_json::from_str(trimmed)
+            .map_err(|err| bad_yaml(format!("invalid JSON manifest array: {err}")))?;
+        if arr.is_empty() || arr.len() > max_docs {
+            return Err(bad_yaml(format!(
+                "JSON manifest array must contain 1..={max_docs} documents"
+            )));
+        }
+        return Ok(arr);
+    }
+
+    let doc_blocks = split_yaml_document_blocks(raw, max_docs)?;
+    if doc_blocks.is_empty() {
+        return Err(bad_yaml("YAML stream contains no documents"));
+    }
+    let mut parsed_docs = Vec::with_capacity(doc_blocks.len());
+    for block in doc_blocks {
+        let (val, next_idx) = parse_block(&block, 0, block[0].indent, 0)?;
+        if next_idx < block.len() {
+            return Err(bad_yaml(format!(
+                "unexpected trailing YAML content near '{}'",
+                block[next_idx].text
+            )));
+        }
+        parsed_docs.push(val);
+    }
+    Ok(parsed_docs)
+}
+
+fn split_yaml_document_blocks<'a>(
+    raw: &'a str,
+    max_docs: usize,
+) -> Result<Vec<Vec<Line<'a>>>, AppError> {
+    let mut docs: Vec<Vec<Line<'a>>> = Vec::new();
+    let mut current: Vec<Line<'a>> = Vec::new();
+
+    for raw_line in raw.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let leading = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if line[..leading].contains('\t') {
+            return Err(bad_yaml("YAML indentation cannot contain tab characters"));
+        }
+        let cleaned = strip_yaml_comment(line).trim_end();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" || trimmed.starts_with("--- ") {
+            if !current.is_empty() {
+                if docs.len() >= max_docs {
+                    return Err(bad_yaml(format!(
+                        "YAML stream exceeds maximum {max_docs} documents"
+                    )));
+                }
+                docs.push(std::mem::take(&mut current));
+            }
+            let rest = trimmed.strip_prefix("---").unwrap_or("").trim();
+            if !rest.is_empty() {
+                current.push(Line {
+                    indent: leading,
+                    text: rest,
+                });
+            }
+            continue;
+        }
+        if trimmed == "..." {
+            if !current.is_empty() {
+                if docs.len() >= max_docs {
+                    return Err(bad_yaml(format!(
+                        "YAML stream exceeds maximum {max_docs} documents"
+                    )));
+                }
+                docs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(Line {
+            indent: leading,
+            text: &cleaned[leading..],
+        });
+    }
+    if !current.is_empty() {
+        if docs.len() >= max_docs {
+            return Err(bad_yaml(format!(
+                "YAML stream exceeds maximum {max_docs} documents"
+            )));
+        }
+        docs.push(current);
+    }
+    Ok(docs)
 }
 
 fn preprocess_lines(raw: &str) -> Result<Vec<Line<'_>>, AppError> {

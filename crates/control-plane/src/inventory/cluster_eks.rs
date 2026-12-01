@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use common::{ClusterId, DomainError, ErrorCode, WorkspaceId};
+use common::{ClusterId, DomainError, ErrorCode, NodeId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -15,16 +15,48 @@ use crate::aws::AwsCredentialProvider;
 use crate::config::aws::validate_role_arn;
 use crate::config::{AwsEnvConfig, K8sSecurityConfig};
 use crate::error::AppError;
+use crate::inventory::TunnelHub;
 use crate::inventory::clusters::{
     ClusterKind, CreateClusterRequest, probe_kubernetes_clusters_once_with_config,
 };
 use crate::workloads::k8s_client::{
-    K8sClient, K8sEndpointPolicy, KubeconfigCredentials, validate_api_endpoint_with_cidrs,
-    validate_api_endpoint_with_default_port,
+    K8sClient, K8sEndpointPolicy, KubeconfigCredentials, validate_api_endpoint_for_mode,
 };
 use crate::workloads::k8s_pool::{
     EksStsAuthConfig, EndpointHashKey, K8sClientPool, compute_cluster_endpoint_hash,
 };
+
+/// Transport topology stored in `clusters.connection_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterConnectionMode {
+    #[default]
+    Direct,
+    AgentTunnel,
+}
+
+impl ClusterConnectionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::AgentTunnel => "agent_tunnel",
+        }
+    }
+}
+
+impl FromStr for ClusterConnectionMode {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "direct" => Ok(Self::Direct),
+            "agent_tunnel" => Ok(Self::AgentTunnel),
+            other => Err(DomainError::InvalidInput(format!(
+                "invalid cluster connection_mode '{other}'; expected direct or agent_tunnel"
+            ))),
+        }
+    }
+}
 
 /// Authentication mode stored in `clusters.auth_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -33,6 +65,7 @@ pub enum ClusterAuthMode {
     #[default]
     Kubeconfig,
     EksSts,
+    InClusterSa,
 }
 
 impl ClusterAuthMode {
@@ -40,6 +73,7 @@ impl ClusterAuthMode {
         match self {
             Self::Kubeconfig => "kubeconfig",
             Self::EksSts => "eks_sts",
+            Self::InClusterSa => "in_cluster_sa",
         }
     }
 }
@@ -51,8 +85,9 @@ impl FromStr for ClusterAuthMode {
         match s.trim() {
             "kubeconfig" => Ok(Self::Kubeconfig),
             "eks_sts" => Ok(Self::EksSts),
+            "in_cluster_sa" => Ok(Self::InClusterSa),
             other => Err(DomainError::InvalidInput(format!(
-                "invalid cluster auth_mode '{other}'; expected kubeconfig or eks_sts"
+                "invalid cluster auth_mode '{other}'; expected kubeconfig, eks_sts, or in_cluster_sa"
             ))),
         }
     }
@@ -100,7 +135,15 @@ pub(crate) fn prepare_create_cluster(
         if payload.auth_mode != ClusterAuthMode::Kubeconfig {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "Docker Swarm clusters do not support eks_sts auth_mode",
+                "Docker Swarm clusters only support kubeconfig auth_mode",
+            ));
+        }
+        if payload.connection_mode != ClusterConnectionMode::Direct
+            || payload.relay_node_id.is_some()
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Docker Swarm clusters cannot use agent_tunnel connection_mode or relay_node_id",
             ));
         }
         return Ok(PreparedClusterSpec {
@@ -113,6 +156,32 @@ pub(crate) fn prepare_create_cluster(
             eks_external_id: None,
         });
     }
+
+    match payload.connection_mode {
+        ClusterConnectionMode::Direct => {
+            if payload.relay_node_id.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "relay_node_id is only allowed when connection_mode='agent_tunnel'",
+                ));
+            }
+            if payload.auth_mode == ClusterAuthMode::InClusterSa {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "auth_mode='in_cluster_sa' is only valid when connection_mode='agent_tunnel'",
+                ));
+            }
+        }
+        ClusterConnectionMode::AgentTunnel => {
+            if payload.relay_node_id.is_none() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "relay_node_id is required when connection_mode='agent_tunnel'",
+                ));
+            }
+        }
+    }
+    let allow_in_cluster_k8s = payload.connection_mode == ClusterConnectionMode::AgentTunnel;
 
     match payload.auth_mode {
         ClusterAuthMode::Kubeconfig => {
@@ -136,10 +205,16 @@ pub(crate) fn prepare_create_cluster(
                         ));
                     }
                     let parsed = KubeconfigCredentials::parse_bytes(trimmed.as_bytes())?;
-                    if parsed.insecure_skip_tls_verify && !k8s_cfg.allow_insecure_tls {
+                    if parsed.insecure_skip_tls_verify
+                        && (allow_in_cluster_k8s || !k8s_cfg.allow_insecure_tls)
+                    {
                         return Err(AppError::new(
                             ErrorCode::InvalidInput,
-                            "kubeconfig insecure-skip-tls-verify is disallowed when ALLOW_INSECURE_K8S_TLS=false",
+                            if allow_in_cluster_k8s {
+                                "kubeconfig insecure-skip-tls-verify is disallowed in agent_tunnel mode"
+                            } else {
+                                "kubeconfig insecure-skip-tls-verify is disallowed when ALLOW_INSECURE_K8S_TLS=false"
+                            },
                         ));
                     }
                     parsed_server = parsed.parsed_server;
@@ -168,10 +243,16 @@ pub(crate) fn prepare_create_cluster(
                     "Kubernetes cluster requires api_endpoint or kubeconfig server",
                 )
             })?;
-            let valid =
-                validate_api_endpoint_with_cidrs(&raw_ep, policy, &k8s_cfg.allow_private_cidrs)?;
+            let valid = validate_api_endpoint_for_mode(
+                &raw_ep,
+                policy,
+                &k8s_cfg.allow_private_cidrs,
+                6443,
+                allow_in_cluster_k8s,
+            )?;
+            let scheme = if valid.scheme_https { "https" } else { "http" };
             Ok(PreparedClusterSpec {
-                normalized_ep: Some(format!("https://{}{}", valid.authority, valid.base_path)),
+                normalized_ep: Some(format!("{scheme}://{}{}", valid.authority, valid.base_path)),
                 raw_creds,
                 auth_mode: ClusterAuthMode::Kubeconfig,
                 eks_cluster_name: None,
@@ -180,7 +261,75 @@ pub(crate) fn prepare_create_cluster(
                 eks_external_id: None,
             })
         }
-        ClusterAuthMode::EksSts => prepare_eks_sts_cluster(payload, explicit_ep, k8s_cfg, policy),
+        ClusterAuthMode::EksSts => {
+            prepare_eks_sts_cluster(payload, explicit_ep, k8s_cfg, policy, allow_in_cluster_k8s)
+        }
+        ClusterAuthMode::InClusterSa => {
+            if payload.kubeconfig.is_some()
+                || payload.bearer_token.is_some()
+                || payload.eks_cluster_name.is_some()
+                || payload.eks_assume_role_arn.is_some()
+                || payload.eks_external_id.is_some()
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "auth_mode='in_cluster_sa' must not supply kubeconfig, bearer_token, or eks_* fields",
+                ));
+            }
+            let raw_ep = explicit_ep.unwrap_or_else(|| "https://kubernetes.default.svc".to_owned());
+            let valid = validate_api_endpoint_for_mode(
+                &raw_ep,
+                policy,
+                &k8s_cfg.allow_private_cidrs,
+                443,
+                true,
+            )?;
+            let scheme = if valid.scheme_https { "https" } else { "http" };
+            let normalized_ep = format!("{scheme}://{}{}", valid.authority, valid.base_path);
+            let raw_creds =
+                encode_optional_ca_kubeconfig(payload.ca_cert_pem.as_deref(), &normalized_ep)?;
+            Ok(PreparedClusterSpec {
+                normalized_ep: Some(normalized_ep),
+                raw_creds,
+                auth_mode: ClusterAuthMode::InClusterSa,
+                eks_cluster_name: None,
+                aws_region: None,
+                eks_assume_role_arn: None,
+                eks_external_id: None,
+            })
+        }
+    }
+}
+
+fn encode_optional_ca_kubeconfig(
+    ca_cert_pem: Option<&str>,
+    normalized_ep: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
+    match ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ca_pem) => {
+            if !ca_pem.contains("-----BEGIN CERTIFICATE-----") {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "ca_cert_pem must contain a valid PEM CERTIFICATE block",
+                ));
+            }
+            let doc = serde_json::json!({
+                "clusters": [{
+                    "name": "k8s",
+                    "cluster": {
+                        "server": normalized_ep,
+                        "certificate-authority-data": B64.encode(ca_pem.as_bytes()),
+                    }
+                }],
+                "contexts": [{ "name": "k8s", "context": { "cluster": "k8s" } }],
+                "current-context": "k8s",
+            });
+            let bytes = serde_json::to_vec(&doc).map_err(|_| {
+                AppError::new(ErrorCode::InternalError, "failed to encode CA kubeconfig")
+            })?;
+            Ok(Some(Zeroizing::new(bytes)))
+        }
+        None => Ok(None),
     }
 }
 
@@ -189,6 +338,7 @@ fn prepare_eks_sts_cluster(
     explicit_ep: Option<String>,
     k8s_cfg: &K8sSecurityConfig,
     policy: K8sEndpointPolicy,
+    allow_in_cluster_k8s: bool,
 ) -> Result<PreparedClusterSpec, AppError> {
     if payload.kubeconfig.is_some() || payload.bearer_token.is_some() {
         return Err(AppError::new(
@@ -277,45 +427,17 @@ fn prepare_eks_sts_cluster(
             "endpoint_url (or api_endpoint) is required for auth_mode='eks_sts'",
         )
     })?;
-    let valid = validate_api_endpoint_with_default_port(
+    let valid = validate_api_endpoint_for_mode(
         &raw_ep,
         policy,
         &k8s_cfg.allow_private_cidrs,
         443,
+        allow_in_cluster_k8s,
     )?;
-    let normalized_ep = format!("https://{}{}", valid.authority, valid.base_path);
+    let scheme = if valid.scheme_https { "https" } else { "http" };
+    let normalized_ep = format!("{scheme}://{}{}", valid.authority, valid.base_path);
 
-    let raw_creds = match payload
-        .ca_cert_pem
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(ca_pem) => {
-            if !ca_pem.contains("-----BEGIN CERTIFICATE-----") {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "ca_cert_pem must contain a valid PEM CERTIFICATE block",
-                ));
-            }
-            let doc = serde_json::json!({
-                "clusters": [{
-                    "name": "eks",
-                    "cluster": {
-                        "server": normalized_ep,
-                        "certificate-authority-data": B64.encode(ca_pem.as_bytes()),
-                    }
-                }],
-                "contexts": [{ "name": "eks", "context": { "cluster": "eks" } }],
-                "current-context": "eks",
-            });
-            let bytes = serde_json::to_vec(&doc).map_err(|_| {
-                AppError::new(ErrorCode::InternalError, "failed to encode EKS CA config")
-            })?;
-            Some(Zeroizing::new(bytes))
-        }
-        None => None,
-    };
+    let raw_creds = encode_optional_ca_kubeconfig(payload.ca_cert_pem.as_deref(), &normalized_ep)?;
 
     Ok(PreparedClusterSpec {
         normalized_ep: Some(normalized_ep),
@@ -333,6 +455,8 @@ pub(crate) struct ClusterClientParams<'a> {
     pub cluster_id: ClusterId,
     pub api_endpoint: Option<&'a str>,
     pub auth_mode: ClusterAuthMode,
+    pub connection_mode: ClusterConnectionMode,
+    pub relay_node_id: Option<NodeId>,
     pub eks_cluster_name: Option<&'a str>,
     pub aws_region: Option<&'a str>,
     pub eks_assume_role_arn: Option<&'a str>,
@@ -340,9 +464,10 @@ pub(crate) struct ClusterClientParams<'a> {
     pub kubeconfig_bytes: Option<&'a [u8]>,
     pub policy: K8sEndpointPolicy,
     pub aws_provider: &'a Arc<AwsCredentialProvider>,
+    pub tunnel_hub: Option<&'a Arc<TunnelHub>>,
 }
 
-/// Constructs a pooled [`K8sClient`] supporting both `kubeconfig` and live `eks_sts` authentication.
+/// Constructs a pooled [`K8sClient`] supporting `direct` (`kubeconfig`, `eks_sts`) and `agent_tunnel` (`in_cluster_sa`, `kubeconfig`, `eks_sts`) modes.
 pub(crate) fn build_pooled_k8s_client(
     params: ClusterClientParams<'_>,
     k8s_cfg: &K8sSecurityConfig,
@@ -351,6 +476,15 @@ pub(crate) fn build_pooled_k8s_client(
 ) -> Result<K8sClient, AppError> {
     let eks_cfg = match params.auth_mode {
         ClusterAuthMode::Kubeconfig => None,
+        ClusterAuthMode::InClusterSa => {
+            if params.connection_mode != ClusterConnectionMode::AgentTunnel {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "auth_mode='in_cluster_sa' requires connection_mode='agent_tunnel'",
+                ));
+            }
+            None
+        }
         ClusterAuthMode::EksSts => {
             let name = params
                 .eks_cluster_name
@@ -384,9 +518,12 @@ pub(crate) fn build_pooled_k8s_client(
             })
         }
     };
+    let relay_str = params.relay_node_id.map(|id| id.to_string());
     let ep_hash = compute_cluster_endpoint_hash(&EndpointHashKey {
         api_endpoint: params.api_endpoint.unwrap_or(""),
         auth_mode: params.auth_mode.as_str(),
+        connection_mode: params.connection_mode.as_str(),
+        relay_node_id: relay_str.as_deref(),
         eks_cluster_name: params.eks_cluster_name,
         aws_region: params.aws_region,
         assume_role_arn: params.eks_assume_role_arn,
@@ -396,15 +533,43 @@ pub(crate) fn build_pooled_k8s_client(
     });
     let (transport, eks_auth) =
         k8s_pool.get_or_create_cluster_bundle(params.cluster_id, ep_hash, eks_cfg);
-    K8sClient::from_cluster_spec(
-        params.api_endpoint,
-        params.kubeconfig_bytes,
-        params.policy,
-        &k8s_cfg.allow_private_cidrs,
-        k8s_cfg.allow_insecure_tls,
-        eks_auth,
-        Some(transport),
-    )
+
+    match params.connection_mode {
+        ClusterConnectionMode::Direct => K8sClient::from_cluster_spec(
+            params.api_endpoint,
+            params.kubeconfig_bytes,
+            params.policy,
+            &k8s_cfg.allow_private_cidrs,
+            k8s_cfg.allow_insecure_tls,
+            eks_auth,
+            Some(transport),
+        ),
+        ClusterConnectionMode::AgentTunnel => {
+            let relay_node_id = params.relay_node_id.ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "cluster tunnel relay node is unassigned or was deleted",
+                )
+            })?;
+            let tunnel_hub = params.tunnel_hub.ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "tunnel hub unavailable for agent_tunnel cluster",
+                )
+            })?;
+            K8sClient::from_tunnel_relay_spec(
+                params.api_endpoint,
+                params.kubeconfig_bytes,
+                params.policy,
+                &k8s_cfg.allow_private_cidrs,
+                eks_auth,
+                Arc::clone(tunnel_hub),
+                params.workspace_id,
+                relay_node_id,
+                params.auth_mode == ClusterAuthMode::InClusterSa,
+            )
+        }
+    }
 }
 
 /// Spawns the configured background Kubernetes cluster probe worker listening to `CancellationToken`.
@@ -416,6 +581,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
     let aws_cfg = state.config.aws.clone();
     let aws_provider = Arc::clone(&state.aws_provider);
     let k8s_pool = Arc::clone(&state.k8s_pool);
+    let tunnel_hub = Arc::clone(&state.tunnel_hub);
     let leader = Arc::clone(&state.advisory_leader);
     let shutdown = state.shutdown.child_token();
 
@@ -437,7 +603,7 @@ pub fn spawn_cluster_probe_worker(state: &AppState) -> JoinHandle<()> {
                         biased;
                         () = shutdown.cancelled() => break,
                         res = probe_kubernetes_clusters_once_with_config(
-                            &pool, &cipher, None, &k8s_cfg, &aws_cfg, &aws_provider, &k8s_pool,
+                            &pool, &cipher, None, &k8s_cfg, &aws_cfg, &aws_provider, &k8s_pool, Some(&tunnel_hub),
                         ) => {
                             if let Err(err) = res {
                                 tracing::warn!(error = ?err, "cluster background probe cycle failed");

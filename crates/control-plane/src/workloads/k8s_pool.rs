@@ -424,6 +424,8 @@ impl K8sClientPool {
 pub struct EndpointHashKey<'a> {
     pub api_endpoint: &'a str,
     pub auth_mode: &'a str,
+    pub connection_mode: &'a str,
+    pub relay_node_id: Option<&'a str>,
     pub eks_cluster_name: Option<&'a str>,
     pub aws_region: Option<&'a str>,
     pub assume_role_arn: Option<&'a str>,
@@ -438,6 +440,8 @@ pub fn compute_cluster_endpoint_hash(key: &EndpointHashKey<'_>) -> u64 {
     for s in [
         key.api_endpoint,
         key.auth_mode,
+        key.connection_mode,
+        key.relay_node_id.unwrap_or(""),
         key.eks_cluster_name.unwrap_or(""),
         key.aws_region.unwrap_or(""),
         key.assume_role_arn.unwrap_or(""),

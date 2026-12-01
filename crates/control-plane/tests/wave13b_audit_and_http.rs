@@ -334,20 +334,24 @@ async fn http_hardening_slowloris_body_limit_csp_csrf_metrics_and_ws_subprotocol
 
     let body_ws = WorkspaceId::new_v4();
     let body_uid = UserId::new_v4();
+    let body_ws_ctx = WorkspaceContext {
+        workspace_id: body_ws,
+        role: WorkspaceRole::Operator,
+    };
+    let body_auth = AuthUser {
+        user_id: body_uid,
+        is_superadmin: false,
+        session_id: Some(Uuid::new_v4()),
+        token_session_id: None,
+    };
     let body_app = build_router_with(
         state.clone(),
         control_plane::workloads::rest_router()
-            .layer(axum::Extension(WorkspaceContext {
-                workspace_id: body_ws,
-                role: WorkspaceRole::Operator,
-            }))
-            .layer(axum::Extension(AuthUser {
-                user_id: body_uid,
-                is_superadmin: false,
-                session_id: Some(Uuid::new_v4()),
-                token_session_id: None,
-            })),
-        Router::new(),
+            .layer(axum::Extension(body_ws_ctx))
+            .layer(axum::Extension(body_auth.clone())),
+        control_plane::workloads::long_ops_router()
+            .layer(axum::Extension(body_ws_ctx))
+            .layer(axum::Extension(body_auth)),
     );
     let r_scale_over = body_app
         .clone()

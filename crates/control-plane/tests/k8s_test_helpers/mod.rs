@@ -128,6 +128,7 @@ pub fn layered_k8s_app(
         .layer(Extension(auth.clone()));
     let streams = custom_streams
         .unwrap_or_else(workloads_stream_router)
+        .merge(control_plane::workloads::long_ops_router())
         .layer(Extension(wctx))
         .layer(Extension(auth));
     build_router_with(state, rest, streams)

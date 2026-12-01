@@ -493,10 +493,11 @@ onUnmounted(() => {
   align-items: center;
   flex-shrink: 0;
   max-width: 220px;
-  height: 28px;
+  height: 26px;
   border-radius: var(--rounded-sm);
   border: 1px solid transparent;
   background-color: transparent;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
 .dock-tab-wrap.is-active {

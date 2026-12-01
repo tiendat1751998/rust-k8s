@@ -269,7 +269,7 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
           <span v-if="loadingLive" class="spinner" aria-hidden="true" />
           <button
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs palette-esc-btn"
             aria-label="Close command palette"
             @click="emit('close')"
           >
@@ -313,9 +313,20 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
 .palette-input-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 10px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.palette-esc-btn {
+  height: 22px;
+  padding: 0 6px;
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
 .palette-icon {

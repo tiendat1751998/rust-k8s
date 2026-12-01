@@ -102,6 +102,8 @@ describe('Stage 2 Wave 2.1B Shell, Icons, Notification Center, Dynamic Ctrl+K & 
       'info',
       'bell',
       'activity',
+      'more-horizontal',
+      'inbox',
       'non-existent-icon',
     ];
     for (const name of names) {

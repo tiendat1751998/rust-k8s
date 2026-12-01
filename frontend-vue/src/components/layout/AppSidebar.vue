@@ -94,10 +94,12 @@ async function handleLogout(): Promise<void> {
     }"
     aria-label="Primary Sidebar"
   >
-    <div>
+    <div class="sidebar-top">
       <div class="sidebar-brand">
         <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
-          <BaseIcon name="shield" :size="18" class="brand-icon" />
+          <span class="brand-icon-badge" aria-hidden="true">
+            <BaseIcon name="shield" :size="14" />
+          </span>
           <span v-if="!isCollapsedView" class="truncate">k8sagents-rust</span>
         </router-link>
         <button
@@ -113,6 +115,30 @@ async function handleLogout(): Promise<void> {
         </button>
       </div>
 
+      <nav class="sidebar-nav" aria-label="Primary Navigation">
+        <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
+          <div v-if="!isCollapsedView" class="sidebar-group-label">
+            {{ group.label }}
+          </div>
+          <div class="sidebar-group-links">
+            <router-link
+              v-for="item in group.items"
+              :key="item.to"
+              :to="resolveLinkTarget(item)"
+              class="sidebar-link"
+              :class="{ 'is-active': isActive(item.to) }"
+              :title="isCollapsedView ? item.label : undefined"
+              @click="app.closeMobileSidebar()"
+            >
+              <BaseIcon :name="item.icon" :size="16" />
+              <span v-if="!isCollapsedView" class="truncate">{{ item.label }}</span>
+            </router-link>
+          </div>
+        </div>
+      </nav>
+    </div>
+
+    <div class="sidebar-footer">
       <div class="sidebar-ws-bar">
         <div v-if="!isCollapsedView" class="ws-switcher">
           <label for="sidebar-workspace-select" class="ws-label font-mono">Workspace</label>
@@ -145,31 +171,7 @@ async function handleLogout(): Promise<void> {
         </button>
       </div>
 
-      <nav class="sidebar-nav" aria-label="Primary Navigation">
-        <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
-          <div v-if="!isCollapsedView" class="sidebar-group-label">
-            {{ group.label }}
-          </div>
-          <div class="sidebar-group-links">
-            <router-link
-              v-for="item in group.items"
-              :key="item.to"
-              :to="resolveLinkTarget(item)"
-              class="sidebar-link"
-              :class="{ 'is-active': isActive(item.to) }"
-              :title="isCollapsedView ? item.label : undefined"
-              @click="app.closeMobileSidebar()"
-            >
-              <BaseIcon :name="item.icon" :size="16" />
-              <span v-if="!isCollapsedView" class="truncate">{{ item.label }}</span>
-            </router-link>
-          </div>
-        </div>
-      </nav>
-    </div>
-
-    <div class="sidebar-footer">
-      <div class="user-row">
+      <div class="user-row" :class="{ 'is-collapsed': isCollapsedView }">
         <div v-if="!isCollapsedView" class="user-meta">
           <span class="user-name truncate">{{ userDisplay }}</span>
           <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
@@ -189,14 +191,30 @@ async function handleLogout(): Promise<void> {
 </template>
 
 <style scoped>
-.brand-icon {
-  color: var(--color-primary);
+.brand-icon-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--rounded-md);
+  background-color: var(--color-primary-subtle);
+  color: var(--focus-ring);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
 }
 
+.collapse-btn {
+  width: 24px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.app-sidebar.is-collapsed .brand-icon-badge {
+  width: 22px;
+  height: 22px;
+}
+
 .sidebar-ws-bar {
-  padding: 10px 10px 8px;
-  border-bottom: 1px solid var(--color-border-subtle);
   display: flex;
   justify-content: center;
 }
@@ -217,8 +235,8 @@ async function handleLogout(): Promise<void> {
 }
 
 .ws-collapsed-btn {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 32px;
   padding: 0;
 }
 
@@ -227,6 +245,12 @@ async function handleLogout(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.user-row.is-collapsed {
+  justify-content: center;
 }
 
 .user-meta {

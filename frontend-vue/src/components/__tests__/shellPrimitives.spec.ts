@@ -9,6 +9,7 @@ import { useAppStore } from '@/stores/appStore';
 const TEST_WORKSPACE_ID = 'dddddddd-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
+import CompactSummaryStrip from '@/components/common/CompactSummaryStrip.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
@@ -135,6 +136,19 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     expect(errTable.find('[role="alert"]').text()).toContain('Upstream timeout');
     await errTable.find('button').trigger('click');
     expect(errTable.emitted('retry')).toHaveLength(1);
+
+    const emptyTable = mount(OperationalTable, {
+      props: {
+        columns: [{ key: 'hostname', label: 'Node' }],
+        rows: [],
+        emptyTitle: 'No hosts enrolled',
+        emptyDescription: 'Issue an agent token to connect.',
+      },
+    });
+    expect(emptyTable.find('.empty-panel').exists()).toBe(true);
+    expect(emptyTable.find('.empty-icon-badge svg').exists()).toBe(true);
+    expect(emptyTable.find('.empty-title').text()).toBe('No hosts enrolled');
+    expect(emptyTable.find('.empty-desc').text()).toBe('Issue an agent token to connect.');
   });
 
   it('renders 2-group 8-link sidebar, 5-tab mobile bar, route-scoped GlobalContextSelector, and Ctrl+K CommandPaletteModal', async () => {
@@ -172,10 +186,14 @@ describe('T013 Calm Operational Shell & Primitives', () => {
       '/settings',
     ]);
 
-    const mobileHrefs = wrapper
-      .findAll('.mobile-bottom-bar .mobile-bottom-link')
-      .map((el) => el.attributes('href'));
-    expect(mobileHrefs).toEqual(['/', '/hosts', '/workloads', '/logs', '/alerts']);
+    const mobileLinks = wrapper.findAll('.mobile-bottom-bar a.mobile-bottom-link');
+    const mobileHrefs = mobileLinks.map((el) => el.attributes('href'));
+    expect(mobileHrefs).toEqual(['/', '/hosts', '/workloads', '/alerts']);
+
+    const moreBtn = wrapper.find<HTMLButtonElement>('.mobile-bottom-bar button.mobile-bottom-link');
+    expect(moreBtn.exists()).toBe(true);
+    expect(moreBtn.text()).toContain('More');
+    expect(moreBtn.classes()).not.toContain('is-active');
 
     expect(wrapper.find('.context-selector').exists()).toBe(true);
     expect(wrapper.find('.hud-breadcrumb-section').text()).toBe('Operations');
@@ -184,6 +202,30 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     await router.push('/backups');
     await flushPromises();
     expect(wrapper.find('.context-selector').exists()).toBe(false);
+    expect(wrapper.find('.mobile-bottom-bar button.mobile-bottom-link').classes()).toContain(
+      'is-active',
+    );
+
+    for (const moreRoute of ['/logs', '/automation', '/settings']) {
+      await router.push(moreRoute);
+      await flushPromises();
+      expect(wrapper.find('.mobile-bottom-bar button.mobile-bottom-link').classes()).toContain(
+        'is-active',
+      );
+    }
+
+    await router.push('/hosts');
+    await flushPromises();
+    expect(wrapper.find('.mobile-bottom-bar button.mobile-bottom-link').classes()).not.toContain(
+      'is-active',
+    );
+
+    await moreBtn.trigger('click');
+    await nextTick();
+    expect(useAppStore().mobileSidebarOpen).toBe(true);
+    expect(wrapper.find('.app-sidebar').classes()).toContain('is-mobile-open');
+    useAppStore().closeMobileSidebar();
+    await nextTick();
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));
     await nextTick();
@@ -223,5 +265,41 @@ describe('T013 Calm Operational Shell & Primitives', () => {
     expect(opHrefs[7]).toBe('/settings?tab=security');
 
     wrapper.unmount();
+  });
+
+  it('renders CompactSummaryStrip as a metric ledger omitting dots on neutral KPIs while showing semantic dots and links', async () => {
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/');
+    await router.isReady();
+
+    const strip = mount(CompactSummaryStrip, {
+      props: {
+        items: [
+          { key: 'nodes', label: 'Nodes Online', value: '4 / 4', tone: 'success' },
+          { key: 'cpu', label: 'Avg CPU', value: '38%', tone: 'neutral' },
+          { key: 'mem', label: 'Avg Memory', value: '62%' },
+          { key: 'warn', label: 'Degraded', value: 1, tone: 'warning', pill: true },
+          { key: 'alerts', label: 'Firing Alerts', value: 2, tone: 'danger', pill: true, to: '/alerts' },
+        ],
+      },
+      global: { plugins: [router] },
+    });
+
+    const cells = strip.findAll('.summary-item');
+    expect(cells).toHaveLength(5);
+    expect(strip.findAll('.summary-divider')).toHaveLength(0);
+
+    // Semantic tones show status dot; neutral and undefined tones do not
+    expect(cells[0].find('.status-dot-6px.dot-success').exists()).toBe(true);
+    expect(cells[1].find('.status-dot-6px').exists()).toBe(false);
+    expect(cells[2].find('.status-dot-6px').exists()).toBe(false);
+    expect(cells[3].find('.status-dot-6px.dot-warning').exists()).toBe(true);
+    expect(cells[3].find('.badge.badge-amber').text()).toBe('1');
+    expect(cells[4].element.tagName).toBe('A');
+    expect(cells[4].attributes('href')).toBe('/alerts');
+    expect(cells[4].find('.status-dot-6px.dot-danger').exists()).toBe(true);
+    expect(cells[4].find('.badge.badge-rose').text()).toBe('2');
+
+    strip.unmount();
   });
 });

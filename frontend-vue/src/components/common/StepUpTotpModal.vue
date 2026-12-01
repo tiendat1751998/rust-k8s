@@ -212,6 +212,7 @@ function handleSubmit(): void {
 }
 
 .otp-input {
+  height: 42px;
   text-align: center;
   font-size: var(--text-title-sm);
   letter-spacing: 0.35em;

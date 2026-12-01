@@ -53,7 +53,7 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
 
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="btn btn-ghost btn-sm hud-icon-btn"
         :aria-label="app.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
         @click="app.toggleTheme()"
       >
@@ -68,5 +68,11 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.hud-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
 }
 </style>

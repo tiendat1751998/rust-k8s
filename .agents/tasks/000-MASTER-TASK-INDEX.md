@@ -67,6 +67,7 @@ k8sagents-rust/
 ├── crates/
 │   ├── common/src/{lib,ids,error,backup_contracts,pki,redactor,s3,ssrf,tunnel}.rs
 │   ├── control-plane/
+│   │   ├── build.rs
 │   │   ├── migrations/0001_identity_and_rbac.sql .. 0009_stage3_m1_enterprise_backups.sql
 │   │   ├── src/{main,lib,ephemeral,error,spa,terminal_relay,ws_registry}.rs
 │   │   ├── src/config/{mod,auth,aws,ha,ops,migrator_cli}.rs
@@ -103,7 +104,7 @@ k8sagents-rust/
 
 ## 4. 100% Architectural Traceability Matrix
 
-### 24 PostgreSQL 16 Tables (`0001..0008`: `14` Core + `10` Stage-1 HA/Zero-Trust)
+### 24 PostgreSQL 16 Tables (`0001..0009` LIVE: `14` Core + `10` Stage-1 HA/Zero-Trust; `0010` Next -> `26`)
 
 | Table(s) | Scope / Partitioning | DDL & RLS | Runtime Owner |
 | :--- | :--- | :--- | :--- |
@@ -111,7 +112,7 @@ k8sagents-rust/
 | `clusters`, `nodes` | RLS (`app.workspace_id`, `host_shell_approved`, `eks_sts`) | `T002`, `0006` | `T005`, `T008`, `T009`, Stage 1 |
 | `node_metrics_raw` (7d daily), `node_metrics_1m` (90d monthly) | RLS + Declarative Range Partition (`DROP TABLE`) | `T002` | `T006` |
 | `alert_rules`, `incidents` | RLS (`window_secs`, `open`/`acknowledged`/`resolved`) | `T002` | `T010` |
-| `backup_policies`, `backup_runs` | RLS (`SKIP LOCKED`, `'archived'` `0006`, `ON DELETE RESTRICT` `0008`) | `T002`, `0006`, `0008` | `T011`, Stage 3 `M1` (`T017`–`T022`) |
+| `backup_policies`, `backup_runs` | RLS (`SKIP LOCKED`, `'archived'` `0006`, `ON DELETE RESTRICT` `0008`, 5 drivers + `pre_restore`/progress `0009`) | `T002`, `0006`, `0008`, `0009` | `T011`, Stage 3 `M1` (`T017`–`T022` `DONE`) |
 | `automation_playbooks`, `audit_events` (365d monthly append-only) | RLS + `HMAC-SHA256` chain + `REVOKE UPDATE, DELETE, TRUNCATE` (`app_user`) | `T002`, `0006`, `0008` | `T002` helper, `audit_siem.rs`, all mutators |
 | `control_plane_replicas`, `user_identities`, `node_tunnel_routes` (`UNLOGGED`), `ephemeral_tokens` (`UNLOGGED`), `auth_rate_limits` (`UNLOGGED`) | Stage-1 Global/HA coordination (`:8081` mesh, OIDC, WS/Step-Up TTLs, lockout throttling) | `0006` | `ha`, `auth`, `inventory`, `ephemeral.rs` |
 | `workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state` | Stage-1 RLS (`15` total RLS tables; `0007` 4-Eyes check; `0008` `siem_last_seq`) | `0006`–`0008` | `automation`, `approvals`, `inventory`, `db` |

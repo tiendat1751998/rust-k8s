@@ -111,6 +111,70 @@ pub fn validate_contained_path(
     )))
 }
 
+/// Validates a Valkey host RDB file path: rejects trailing slashes, directories/symlinks, and requires BOTH file and parent dir (`data_dir`) to stay jailed under `AGENT_ALLOWED_VOLUME_ROOTS`.
+pub fn validate_valkey_host_rdb_path(
+    rdb_path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, BackupExecError> {
+    let raw_str = rdb_path.to_string_lossy();
+    if raw_str.ends_with('/') || raw_str.ends_with('\\') {
+        return Err(BackupExecError::InvalidInput(
+            "valkey host target must name an RDB file, not a directory".to_owned(),
+        ));
+    }
+    let Some(file_name) = rdb_path.file_name() else {
+        return Err(BackupExecError::InvalidInput(
+            "valkey host target must include parent directory and filename".to_owned(),
+        ));
+    };
+    let name_str = file_name.to_string_lossy();
+    if name_str.is_empty() || name_str == "." || name_str == ".." {
+        return Err(BackupExecError::InvalidInput(
+            "valkey host target has invalid RDB filename".to_owned(),
+        ));
+    }
+    let Some(raw_parent) = rdb_path.parent() else {
+        return Err(BackupExecError::InvalidInput(
+            "valkey host target must include parent directory and filename".to_owned(),
+        ));
+    };
+    if raw_parent.as_os_str().is_empty() {
+        return Err(BackupExecError::InvalidInput(
+            "valkey host target must include parent directory and filename".to_owned(),
+        ));
+    }
+
+    reject_dir_or_symlink(rdb_path)?;
+    validate_contained_path(rdb_path, allowed_roots, "AGENT_ALLOWED_VOLUME_ROOTS")?;
+    let canon_parent =
+        validate_contained_path(raw_parent, allowed_roots, "AGENT_ALLOWED_VOLUME_ROOTS")?;
+    reject_dir_or_symlink(&canon_parent.join(file_name))?;
+    let canon_rdb = validate_contained_path(
+        &canon_parent.join(file_name),
+        allowed_roots,
+        "AGENT_ALLOWED_VOLUME_ROOTS",
+    )?;
+    reject_dir_or_symlink(&canon_rdb)?;
+    Ok(canon_rdb)
+}
+
+fn reject_dir_or_symlink(path: &Path) -> Result<(), BackupExecError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_dir() || ft.is_symlink() {
+                return Err(BackupExecError::Forbidden(format!(
+                    "valkey host RDB path `{}` must not be a directory or symlink",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(BackupExecError::Io(err)),
+    }
+}
+
 pub(super) fn canonicalize_with_ancestor(raw: &Path) -> Result<PathBuf, BackupExecError> {
     let mut probe = raw.to_path_buf();
     let mut tail: Vec<OsString> = Vec::new();

@@ -8,6 +8,7 @@ pub mod mongo_driver;
 pub mod mysql_driver;
 pub mod path_jail;
 pub mod pg_driver;
+pub mod rdb_verifier;
 pub mod s3_writer;
 pub mod storage_guard;
 pub mod tar_guard;
@@ -593,11 +594,8 @@ pub async fn execute_run_restore_with_options(
     let validated_valkey_host_dir = if req.driver == BackupDriver::Valkey {
         match ValkeyTarget::parse(&req.target_path_or_db)? {
             ValkeyTarget::Host { rdb_path, .. } => {
-                let checked = path_jail::validate_contained_path(
-                    &rdb_path,
-                    &cfg.allowed_volume_roots,
-                    "AGENT_ALLOWED_VOLUME_ROOTS",
-                )?;
+                let checked =
+                    path_jail::validate_valkey_host_rdb_path(&rdb_path, &cfg.allowed_volume_roots)?;
                 checked.parent().map(Path::to_path_buf)
             }
             ValkeyTarget::Docker { .. } => None,

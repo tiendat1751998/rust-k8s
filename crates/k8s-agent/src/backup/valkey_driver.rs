@@ -1,8 +1,7 @@
-//! Valkey/Redis streaming `--rdb -` backup, pure-Rust `CRC-64/Jones` RDB validator, and AOF-aware stop-swap auto-rollback driver.
+//! Valkey/Redis streaming `--rdb -` backup, pure-Rust `CRC-64/Jones` RDB verification, and AOF-aware stop-swap auto-rollback driver.
 
-use std::collections::VecDeque;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, test, feature = "test-support"))]
 use std::sync::Arc;
@@ -21,7 +20,11 @@ use super::crypto_stream::decrypt_stream;
 use super::exec_transport::{
     AbortOnDrop, ExecLocation, ExecSpec, ValkeyTarget, run_captured_exec, spawn_streaming_exec,
 };
-use super::path_jail::{validate_contained_path, verify_manifest_constant_time};
+use super::path_jail::{validate_valkey_host_rdb_path, verify_manifest_constant_time};
+pub use super::rdb_verifier::{
+    CRC64_JONES_POLY, RdbStreamVerifier, RdbVerifyInfo, crc64_jones, crc64_jones_update,
+    verify_rdb_file, verify_rdb_stream,
+};
 #[cfg(any(unix, test, feature = "test-support"))]
 use super::resolve_bollard_client_shared;
 use super::storage_guard::{BackupProgressEmitter, check_disk_headroom};
@@ -33,226 +36,11 @@ use super::{
 use crate::docker_ops::DockerOps;
 use crate::host_ops::{systemd_op_with_allowlist, validate_systemd_unit_policy};
 
-/// Normal CRC-64/Jones polynomial (`0xad93d23594c935a9`); Redis/Valkey `crc64.c` reflects it (`reverse_bits()`) for LSB-first table evaluation (`"123456789" -> 0xe9c6d914c4b8d9ca`).
-pub const CRC64_JONES_POLY: u64 = 0xad93_d235_94c9_35a9;
-const CRC64_JONES_REFLECTED_POLY: u64 = CRC64_JONES_POLY.reverse_bits();
-const MIN_RDB_CRC_VERSION: u32 = 6;
-const RDB_HEADER_LEN: usize = 9;
-const RDB_FOOTER_LEN: usize = 9; // 0xFF EOF opcode + 8-byte LE CRC-64
 const VALKEY_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const VALKEY_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const VALKEY_PING_TIMEOUT: Duration = Duration::from_secs(15);
 const VALKEY_PING_INTERVAL: Duration = Duration::from_millis(250);
 const DOCKER_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(20);
-
-const CRC64_JONES_TABLE: [u64; 256] = build_crc64_jones_table();
-
-const fn build_crc64_jones_table() -> [u64; 256] {
-    let mut table = [0u64; 256];
-    let mut i = 0_usize;
-    while i < 256 {
-        let mut crc = i as u64;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ CRC64_JONES_REFLECTED_POLY
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-/// Incrementally updates a Redis/Valkey CRC-64/Jones checksum across a byte slice.
-pub const fn crc64_jones_update(mut crc: u64, data: &[u8]) -> u64 {
-    let mut idx = 0_usize;
-    while idx < data.len() {
-        let lut_idx = ((crc ^ (data[idx] as u64)) & 0xff) as usize;
-        crc = CRC64_JONES_TABLE[lut_idx] ^ (crc >> 8);
-        idx += 1;
-    }
-    crc
-}
-
-/// Computes the Redis/Valkey CRC-64/Jones checksum of `data`.
-pub const fn crc64_jones(data: &[u8]) -> u64 {
-    crc64_jones_update(0, data)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RdbVerifyInfo {
-    pub version: u32,
-    pub bytes_total: u64,
-    pub crc64: u64,
-}
-
-/// Streaming constant-memory pure-Rust RDB validator (`REDIS` + version `>= 0006` + `0xFF` + LE CRC-64/Jones).
-pub struct RdbStreamVerifier {
-    header_buf: [u8; RDB_HEADER_LEN],
-    header_len: usize,
-    version: Option<u32>,
-    tail: VecDeque<u8>,
-    crc: u64,
-    bytes_total: u64,
-}
-
-impl Default for RdbStreamVerifier {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RdbStreamVerifier {
-    pub fn new() -> Self {
-        Self {
-            header_buf: [0u8; RDB_HEADER_LEN],
-            header_len: 0,
-            version: None,
-            tail: VecDeque::with_capacity(RDB_FOOTER_LEN + 1),
-            crc: 0,
-            bytes_total: 0,
-        }
-    }
-
-    pub fn feed(&mut self, mut chunk: &[u8]) -> Result<(), BackupExecError> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.bytes_total = self.bytes_total.saturating_add(chunk.len() as u64);
-
-        if self.header_len < RDB_HEADER_LEN {
-            let take = (RDB_HEADER_LEN - self.header_len).min(chunk.len());
-            self.header_buf[self.header_len..self.header_len + take]
-                .copy_from_slice(&chunk[..take]);
-            self.header_len += take;
-            chunk = &chunk[take..];
-
-            if self.header_len == RDB_HEADER_LEN {
-                if &self.header_buf[0..5] != b"REDIS" {
-                    return Err(BackupExecError::InvalidInput(
-                        "invalid RDB header magic (expected REDIS)".to_owned(),
-                    ));
-                }
-                let ver_bytes = &self.header_buf[5..9];
-                if !ver_bytes.iter().all(u8::is_ascii_digit) {
-                    return Err(BackupExecError::InvalidInput(
-                        "invalid RDB version bytes (expected 4 ASCII digits)".to_owned(),
-                    ));
-                }
-                let version: u32 = std::str::from_utf8(ver_bytes)
-                    .map_err(|_| {
-                        BackupExecError::InvalidInput("non-UTF8 RDB version header".to_owned())
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        BackupExecError::InvalidInput("invalid RDB version integer".to_owned())
-                    })?;
-                if version < MIN_RDB_CRC_VERSION {
-                    return Err(BackupExecError::InvalidInput(format!(
-                        "unsupported RDB version {version:04} (< 0006 lacks CRC-64 checksum)"
-                    )));
-                }
-                self.version = Some(version);
-                self.crc = crc64_jones_update(self.crc, &self.header_buf);
-            }
-        }
-
-        if chunk.is_empty() {
-            return Ok(());
-        }
-
-        if chunk.len() >= RDB_FOOTER_LEN {
-            let tail_slice = self.tail.make_contiguous();
-            if !tail_slice.is_empty() {
-                self.crc = crc64_jones_update(self.crc, tail_slice);
-                self.tail.clear();
-            }
-            let body_end = chunk.len() - RDB_FOOTER_LEN;
-            self.crc = crc64_jones_update(self.crc, &chunk[..body_end]);
-            self.tail.extend(&chunk[body_end..]);
-        } else {
-            for &b in chunk {
-                if self.tail.len() == RDB_FOOTER_LEN
-                    && let Some(evicted) = self.tail.pop_front()
-                {
-                    self.crc = crc64_jones_update(self.crc, &[evicted]);
-                }
-                self.tail.push_back(b);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> Result<RdbVerifyInfo, BackupExecError> {
-        let Some(version) = self.version else {
-            return Err(BackupExecError::InvalidInput(
-                "truncated RDB stream: incomplete 9-byte header".to_owned(),
-            ));
-        };
-        if self.tail.len() < RDB_FOOTER_LEN {
-            return Err(BackupExecError::InvalidInput(
-                "truncated RDB stream: missing 0xFF EOF opcode and CRC-64 footer".to_owned(),
-            ));
-        }
-        let eof_byte = self.tail.pop_front().ok_or_else(|| {
-            BackupExecError::InvalidInput(
-                "truncated RDB stream: missing 0xFF EOF opcode".to_owned(),
-            )
-        })?;
-        if eof_byte != 0xFF {
-            return Err(BackupExecError::InvalidInput(format!(
-                "invalid RDB EOF opcode 0x{eof_byte:02x} (expected 0xff)"
-            )));
-        }
-        self.crc = crc64_jones_update(self.crc, &[0xFF]);
-
-        let mut expected_bytes = [0u8; 8];
-        for slot in &mut expected_bytes {
-            *slot = self.tail.pop_front().ok_or_else(|| {
-                BackupExecError::InvalidInput("truncated RDB CRC-64 footer".to_owned())
-            })?;
-        }
-        let expected_crc = u64::from_le_bytes(expected_bytes);
-        if self.crc != expected_crc {
-            return Err(BackupExecError::InvalidInput(format!(
-                "RDB CRC-64/Jones mismatch: computed 0x{:016x}, expected 0x{expected_crc:016x}",
-                self.crc
-            )));
-        }
-
-        Ok(RdbVerifyInfo {
-            version,
-            bytes_total: self.bytes_total,
-            crc64: self.crc,
-        })
-    }
-}
-
-/// Validates an RDB byte stream (`REDIS` + `>= 0006` + `0xFF` + LE CRC-64/Jones) in constant RAM.
-pub fn verify_rdb_stream<R: Read>(mut reader: R) -> Result<RdbVerifyInfo, BackupExecError> {
-    let mut verifier = RdbStreamVerifier::new();
-    let mut buf = [0u8; VALKEY_STREAM_CHUNK_BYTES];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        verifier.feed(&buf[..n])?;
-    }
-    verifier.finish()
-}
-
-/// Validates an RDB file on disk through [`verify_rdb_stream`].
-pub fn verify_rdb_file(path: &Path) -> Result<RdbVerifyInfo, BackupExecError> {
-    verify_rdb_stream(BufReader::with_capacity(
-        VALKEY_STREAM_CHUNK_BYTES,
-        File::open(path)?,
-    ))
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParsedValkeySecret {
@@ -431,28 +219,18 @@ fn validate_valkey_target_for_op(
     cfg: &BackupRuntimeConfig,
     raw_target: &str,
     opts: &BackupExecOptions,
-    require_systemd_allowlist_non_empty: bool,
 ) -> Result<ValkeyTarget, BackupExecError> {
-    let parsed = ValkeyTarget::parse(raw_target)?;
+    let mut parsed = ValkeyTarget::parse(raw_target)?;
     if let ValkeyTarget::Host {
         ref systemd_unit,
-        ref rdb_path,
+        ref mut rdb_path,
     } = parsed
     {
-        validate_contained_path(
-            rdb_path,
-            &cfg.allowed_volume_roots,
-            "AGENT_ALLOWED_VOLUME_ROOTS",
-        )?;
-        if rdb_path.file_name().is_none() || rdb_path.parent().is_none() {
-            return Err(BackupExecError::InvalidInput(
-                "valkey host target must include parent directory and filename".to_owned(),
-            ));
-        }
+        *rdb_path = validate_valkey_host_rdb_path(rdb_path, &cfg.allowed_volume_roots)?;
         if let Some(unit) = systemd_unit {
-            if require_systemd_allowlist_non_empty && opts.allowed_systemd_units.is_empty() {
+            if opts.allowed_systemd_units.is_empty() {
                 return Err(BackupExecError::Forbidden(
-                    "AGENT_ALLOWED_SYSTEMD_UNITS is empty; systemd stop/start is fail-closed"
+                    "AGENT_ALLOWED_SYSTEMD_UNITS is empty; systemd unit access is fail-closed"
                         .to_owned(),
                 ));
             }
@@ -472,7 +250,7 @@ pub(crate) async fn execute_valkey_backup(
     emitter: &BackupProgressEmitter,
     deadline: tokio::time::Instant,
 ) -> Result<BackupManifestInfo, BackupExecError> {
-    let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts, false)?;
+    let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts)?;
     let location = match target {
         ValkeyTarget::Host { .. } => ExecLocation::Host,
         ValkeyTarget::Docker { container, .. } => ExecLocation::Docker {
@@ -950,7 +728,7 @@ fn rollback_host_valkey_files(
 
 #[cfg(unix)]
 fn sync_dir_best_effort(dir: &Path) -> io::Result<()> {
-    let handle = File::open(dir)?;
+    let handle = fs::File::open(dir)?;
     if let Err(err) = handle.sync_all()
         && err.raw_os_error() != Some(22)
     {
@@ -1132,7 +910,7 @@ async fn execute_valkey_restore_core(
     #[cfg(any(test, feature = "test-support"))] test_hooks: Option<&ValkeyServiceHooks>,
     #[cfg(not(any(test, feature = "test-support")))] _test_hooks: Option<()>,
 ) -> Result<String, BackupExecError> {
-    let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts, !req.dry_run)?;
+    let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts)?;
     let (ws_id, source_run_id, deadline) = (cfg.workspace_id, req.source_run_id, stream.deadline);
 
     if req.dry_run {
@@ -1388,6 +1166,140 @@ async fn verify_valkey_live_and_aof(
 }
 
 #[cfg(any(unix, test, feature = "test-support"))]
+fn create_private_dir_0700(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        DirBuilder::new().create(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn open_private_file_0600(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let file = opts.open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+async fn download_container_archive_0600(
+    client: &bollard::Docker,
+    container: &str,
+    container_path: &str,
+    dest_tar: &Path,
+    timeout: Duration,
+) -> Result<bool, BackupExecError> {
+    use bollard::container::DownloadFromContainerOptions;
+    use futures_util::StreamExt;
+
+    let mut file = open_private_file_0600(dest_tar)?;
+    let mut found = false;
+    let res = tokio::time::timeout(timeout, async {
+        let mut dl_stream = client.download_from_container(
+            container,
+            Some(DownloadFromContainerOptions {
+                path: container_path,
+            }),
+        );
+        while let Some(item) = dl_stream.next().await {
+            match item {
+                Ok(bytes) => {
+                    found = true;
+                    file.write_all(&bytes)?;
+                }
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {
+                    found = false;
+                    break;
+                }
+                Err(err) => {
+                    return Err(BackupExecError::Process(InStreamRedactor::redact_str(
+                        &format!("docker download '{container_path}' failed: {err}"),
+                    )));
+                }
+            }
+        }
+        file.flush().map_err(BackupExecError::from)
+    })
+    .await;
+    drop(file);
+    match res {
+        Ok(Ok(())) => {
+            if !found
+                && let Err(rm_err) = fs::remove_file(dest_tar)
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!(
+                    path = %dest_tar.display(),
+                    error = %rm_err,
+                    "cleanup empty 404 archive failed"
+                );
+            }
+            Ok(found)
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(BackupExecError::Timeout(format!(
+            "docker download '{container_path}' timed out"
+        ))),
+    }
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn append_tar_file_0600<W: Write>(
+    builder: &mut tar::Builder<W>,
+    archive_name: &str,
+    src_path: &Path,
+) -> io::Result<()> {
+    let meta = fs::metadata(src_path)?;
+    let mut f = fs::File::open(src_path)?;
+    let mut hdr = tar::Header::new_ustar();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_size(meta.len());
+    hdr.set_mode(0o600);
+    hdr.set_uid(0);
+    hdr.set_gid(0);
+    builder.append_data(&mut hdr, archive_name, &mut f)
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn append_tar_bytes_0600<W: Write>(
+    builder: &mut tar::Builder<W>,
+    archive_name: &str,
+    data: &[u8],
+) -> io::Result<()> {
+    let mut hdr = tar::Header::new_ustar();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_size(data.len() as u64);
+    hdr.set_mode(0o600);
+    hdr.set_uid(0);
+    hdr.set_gid(0);
+    builder.append_data(&mut hdr, archive_name, data)
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
 async fn execute_valkey_docker_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
@@ -1396,8 +1308,7 @@ async fn execute_valkey_docker_restore(
     emitter: &BackupProgressEmitter,
     target: (&str, &str, &str),
 ) -> Result<String, BackupExecError> {
-    use bollard::container::{DownloadFromContainerOptions, UploadToContainerOptions};
-    use futures_util::StreamExt;
+    use bollard::container::UploadToContainerOptions;
 
     let (container, container_rdb_path, secret) = target;
     let deadline = stream.deadline;
@@ -1415,6 +1326,7 @@ async fn execute_valkey_docker_restore(
             }
         }
     }
+    create_private_dir_0700(&stage_root)?;
     let _stage_cleanup = DirCleanupGuard(stage_root.clone());
     let staged_rdb = stage_root.join("dump.rdb.staged");
     let rdb_info = decrypt_and_verify_rdb_file(
@@ -1447,75 +1359,97 @@ async fn execute_valkey_docker_restore(
         .ok_or_else(|| {
             BackupExecError::InvalidInput("docker valkey RDB path missing filename".to_owned())
         })?;
+    let join_container = |name: &str| {
+        if container_dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{container_dir}/{name}")
+        }
+    };
+    let aof_dir_path = join_container("appendonlydir");
+    let aof_file_path = join_container("appendonly.aof");
 
     emitter.set_phase(BackupJobPhase::Swapping, None);
     let stop_timeout =
         DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker stop")?);
     ctrl.stop(stop_timeout).await?;
 
-    let pre_tar_path = stage_root.join("pre_restore.tar");
-    let mut had_pre_rdb = false;
-    let dl_timeout =
-        DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker download")?);
-    let mut pre_file = File::create(&pre_tar_path)?;
-    let dl_res = tokio::time::timeout(dl_timeout, async {
-        let mut dl_stream = client.download_from_container(
+    let pre_rdb_tar = stage_root.join("pre_restore.rdb.tar");
+    let pre_aof_dir_tar = stage_root.join("pre_restore.appendonlydir.tar");
+    let pre_aof_file_tar = stage_root.join("pre_restore.appendonly_aof.tar");
+
+    let dl_res: Result<(bool, bool, bool), BackupExecError> = async {
+        let t_rdb =
+            DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker download")?);
+        let had_rdb = download_container_archive_0600(
+            &client,
             container,
-            Some(DownloadFromContainerOptions {
-                path: container_rdb_path,
-            }),
-        );
-        while let Some(item) = dl_stream.next().await {
-            match item {
-                Ok(bytes) => {
-                    had_pre_rdb = true;
-                    pre_file.write_all(&bytes)?;
-                }
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                }) => {
-                    had_pre_rdb = false;
-                    break;
-                }
-                Err(err) => {
-                    return Err(BackupExecError::Process(InStreamRedactor::redact_str(
-                        &format!("docker download pre-restore RDB failed: {err}"),
-                    )));
-                }
-            }
-        }
-        pre_file.flush().map_err(BackupExecError::from)
-    })
-    .await;
-    drop(pre_file);
-    let dl_err = match dl_res {
-        Ok(Ok(())) => None,
-        Ok(Err(err)) => Some(err),
-        Err(_) => Some(BackupExecError::Timeout(
-            "docker download pre-restore RDB timed out".to_owned(),
-        )),
-    };
-    if let Some(err) = dl_err {
-        if let Err(st_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
-            tracing::error!(error = %st_err, "valkey docker restart after download failure failed");
-        }
-        return Err(err);
+            container_rdb_path,
+            &pre_rdb_tar,
+            t_rdb,
+        )
+        .await?;
+        let t_dir = DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(
+            deadline,
+            "valkey docker AOF dir download",
+        )?);
+        let had_aof_dir = download_container_archive_0600(
+            &client,
+            container,
+            &aof_dir_path,
+            &pre_aof_dir_tar,
+            t_dir,
+        )
+        .await?;
+        let t_file = DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(
+            deadline,
+            "valkey docker AOF file download",
+        )?);
+        let had_aof_file = download_container_archive_0600(
+            &client,
+            container,
+            &aof_file_path,
+            &pre_aof_file_tar,
+            t_file,
+        )
+        .await?;
+        Ok((had_rdb, had_aof_dir, had_aof_file))
     }
+    .await;
+    let (had_pre_rdb, had_aof_dir, had_aof_file) = match dl_res {
+        Ok(flags) => flags,
+        Err(err) => {
+            if let Err(st_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
+                tracing::error!(error = %st_err, "valkey docker restart after download failure failed");
+            }
+            return Err(err);
+        }
+    };
 
     let (tx_tar, rx_tar) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let mut tar_task = AbortOnDrop::new(tokio::task::spawn_blocking({
         let (sp, name) = (staged_rdb.clone(), rdb_name.to_owned());
         move || {
-            let meta = fs::metadata(&sp)?;
-            let mut f = File::open(&sp)?;
             let mut builder = tar::Builder::new(BlockingChannelWriter(tx_tar));
-            let mut hdr = tar::Header::new_ustar();
-            hdr.set_entry_type(tar::EntryType::Regular);
-            hdr.set_size(meta.len());
-            hdr.set_mode(0o600);
-            hdr.set_uid(0);
-            hdr.set_gid(0);
-            builder.append_data(&mut hdr, &name, &mut f)?;
+            append_tar_file_0600(&mut builder, &name, &sp)?;
+            if had_aof_dir {
+                let mut dir_hdr = tar::Header::new_ustar();
+                dir_hdr.set_entry_type(tar::EntryType::Directory);
+                dir_hdr.set_size(0);
+                dir_hdr.set_mode(0o700);
+                dir_hdr.set_uid(0);
+                dir_hdr.set_gid(0);
+                builder.append_data(&mut dir_hdr, "appendonlydir", io::empty())?;
+                append_tar_file_0600(&mut builder, "appendonlydir/appendonly.aof.1.base.rdb", &sp)?;
+                append_tar_bytes_0600(
+                    &mut builder,
+                    "appendonlydir/appendonly.aof.manifest",
+                    b"file appendonly.aof.1.base.rdb seq 1 type b\n",
+                )?;
+            }
+            if had_aof_file {
+                append_tar_file_0600(&mut builder, "appendonly.aof", &sp)?;
+            }
             builder.finish()?;
             Ok::<(), io::Error>(())
         }
@@ -1551,28 +1485,36 @@ async fn execute_valkey_docker_restore(
         .await
         .map_err(|e| BackupExecError::Process(format!("tar stream join failed: {e}")))??;
 
-    if let Err(live_err) = verify_valkey_live_and_aof(&ctrl, false, deadline).await {
+    let had_aof = had_aof_dir || had_aof_file;
+    if let Err(live_err) = verify_valkey_live_and_aof(&ctrl, had_aof, deadline).await {
         if let Err(stop_err) = ctrl.stop(DOCKER_LIFECYCLE_TIMEOUT).await {
             tracing::error!(error = %stop_err, "valkey docker stop before rollback failed");
         }
-        if had_pre_rdb && let Ok(pre_bytes) = fs::read(&pre_tar_path) {
-            let rb_res = tokio::time::timeout(
-                DOCKER_LIFECYCLE_TIMEOUT,
-                client.upload_to_container(
-                    container,
-                    Some(UploadToContainerOptions {
-                        path: container_dir,
-                        ..Default::default()
-                    }),
-                    pre_bytes.into(),
-                ),
-            )
-            .await;
-            if !matches!(rb_res, Ok(Ok(()))) {
-                tracing::error!(
-                    ?rb_res,
-                    "valkey docker pre-restore RDB upload rollback failed"
-                );
+        for (present, archive_path, label) in [
+            (had_pre_rdb, &pre_rdb_tar, "RDB"),
+            (had_aof_dir, &pre_aof_dir_tar, "appendonlydir"),
+            (had_aof_file, &pre_aof_file_tar, "appendonly.aof"),
+        ] {
+            if present && let Ok(pre_bytes) = fs::read(archive_path) {
+                let rb_res = tokio::time::timeout(
+                    DOCKER_LIFECYCLE_TIMEOUT,
+                    client.upload_to_container(
+                        container,
+                        Some(UploadToContainerOptions {
+                            path: container_dir,
+                            ..Default::default()
+                        }),
+                        pre_bytes.into(),
+                    ),
+                )
+                .await;
+                if !matches!(rb_res, Ok(Ok(()))) {
+                    tracing::error!(
+                        ?rb_res,
+                        artifact = label,
+                        "valkey docker pre-restore upload rollback failed"
+                    );
+                }
             }
         }
         if let Err(start_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
@@ -1584,7 +1526,7 @@ async fn execute_valkey_docker_restore(
     }
 
     Ok(format!(
-        "valkey docker live restore completed (RDB v{:04}, crc64=0x{:016x})",
+        "valkey docker live restore completed (RDB v{:04}, crc64=0x{:016x}, aof={had_aof})",
         rdb_info.version, rdb_info.crc64
     ))
 }

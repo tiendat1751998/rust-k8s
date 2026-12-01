@@ -12,6 +12,7 @@ import {
   type ClusterSummaryDto,
   type HostSummaryDto,
 } from '@/api/hosts';
+import { getWorkspaceSettings } from '@/api/settings';
 import {
   fetchOverviewMetrics,
   type NodeMetricsSummary,
@@ -32,6 +33,8 @@ import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
 import {
   buildWsUrl,
+  clusterAuthModeLabel,
+  clusterConnectionModeLabel,
   clusterKindLabel,
   computeRatioPct,
   formatMemoryPair,
@@ -60,11 +63,14 @@ const statusFilter = ref('all');
 const viewMode = ref<'table' | 'cards'>('table');
 const enrollModalOpen = ref(false);
 const clusterModalOpen = ref(false);
+const editingCluster = ref<ClusterSummaryDto | null>(null);
+const requireFourEyes = ref(false);
 const detailHost = ref<HostSummaryDto | null>(null);
 const openingPtyHostId = ref<string | null>(null);
 const testingClusterId = ref<string | null>(null);
 
 let controller: AbortController | null = null;
+let loadEpoch = 0;
 
 const asHost = (row: Record<string, unknown>): HostSummaryDto => row as unknown as HostSummaryDto;
 const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as unknown as ClusterSummaryDto;
@@ -147,11 +153,34 @@ const hostColumns: TableColumn[] = [
 const clusterColumns: TableColumn[] = [
   { key: 'name', label: 'Cluster Name' },
   { key: 'kind', label: 'Kind' },
+  { key: 'transport', label: 'Transport' },
   { key: 'api_endpoint', label: 'API Endpoint', mono: true },
   { key: 'status', label: 'Status' },
   { key: 'checked_at', label: 'Checked At', mono: true },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
+
+const hostNamesById = computed(() => {
+  const map = new Map<string, string>();
+  for (const h of hosts.value) map.set(h.id, h.hostname);
+  return map;
+});
+
+function relayLabelForCluster(c: ClusterSummaryDto): string | null {
+  if ((c.connection_mode ?? 'direct') !== 'agent_tunnel') return null;
+  if (!c.relay_node_id) return 'Unassigned Relay';
+  return hostNamesById.value.get(c.relay_node_id) ?? `node:${c.relay_node_id.slice(0, 8)}`;
+}
+
+function openCreateClusterModal(): void {
+  editingCluster.value = null;
+  clusterModalOpen.value = true;
+}
+
+function openEditClusterModal(cluster: ClusterSummaryDto): void {
+  editingCluster.value = cluster;
+  clusterModalOpen.value = true;
+}
 
 function formatHostCpuMem(host: HostSummaryDto): string {
   if (host.status === 'offline') return '--';
@@ -167,24 +196,36 @@ function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
 
 async function loadInventory(): Promise<void> {
   controller?.abort();
-  controller = new AbortController();
+  const reqController = new AbortController();
+  controller = reqController;
+  const epoch = ++loadEpoch;
+  const wsAtStart = auth.workspaceId;
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [hRes, cRes, ovRes] = await Promise.all([
-      listHosts({ limit: 100 }, controller.signal),
-      listClusters(100, controller.signal),
-      fetchOverviewMetrics(controller.signal).catch(() => null),
+    const [hRes, cRes, ovRes, settingsRes] = await Promise.all([
+      listHosts({ limit: 100 }, reqController.signal),
+      listClusters(100, reqController.signal),
+      fetchOverviewMetrics(reqController.signal).catch(() => null),
+      auth.isAdmin
+        ? getWorkspaceSettings(reqController.signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
+    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) {
+      return;
+    }
     hosts.value = Array.isArray(hRes.data) ? hRes.data : [];
     clusters.value = Array.isArray(cRes.data) ? cRes.data : [];
     app.availableClusters = clusters.value.map((c) => ({ id: c.id, name: c.name }));
     overview.value = ovRes ? ovRes.data : null;
+    requireFourEyes.value = Boolean(settingsRes?.data?.require_four_eyes);
   } catch (err) {
-    if ((err as { name?: string }).name === 'AbortError') return;
+    if ((err as { name?: string }).name === 'AbortError' || epoch !== loadEpoch) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load hosts and clusters.';
   } finally {
-    loading.value = false;
+    if (epoch === loadEpoch) {
+      loading.value = false;
+    }
   }
 }
 
@@ -275,8 +316,31 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
   }
 }
 
+watch(
+  () => auth.workspaceId,
+  (nextWs, prevWs) => {
+    if (!nextWs || nextWs === prevWs) return;
+    loadEpoch += 1;
+    controller?.abort();
+    hosts.value = [];
+    clusters.value = [];
+    overview.value = null;
+    requireFourEyes.value = false;
+    actionNotice.value = null;
+    errorMessage.value = null;
+    enrollModalOpen.value = false;
+    clusterModalOpen.value = false;
+    editingCluster.value = null;
+    detailHost.value = null;
+    void loadInventory();
+  },
+);
+
 onMounted(() => void loadInventory());
-onUnmounted(() => controller?.abort());
+onUnmounted(() => {
+  loadEpoch += 1;
+  controller?.abort();
+});
 </script>
 
 <template>
@@ -286,7 +350,7 @@ onUnmounted(() => controller?.abort());
         <button v-if="auth.isAdmin && activeTab === 'hosts'" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Enroll Host</span>
         </button>
-        <button v-if="auth.isAdmin && activeTab === 'clusters'" type="button" class="btn btn-primary btn-sm" @click="clusterModalOpen = true">
+        <button v-if="auth.isAdmin && activeTab === 'clusters'" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
           <BaseIcon name="plus" :size="14" /><span>Register Cluster</span>
         </button>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadInventory">
@@ -369,11 +433,31 @@ onUnmounted(() => controller?.abort());
 
     <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a LAN Kubernetes (:6443) or Docker Swarm cluster." @retry="loadInventory">
       <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="clusterModalOpen = true">Register Cluster</button>
+        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="openCreateClusterModal">Register Cluster</button>
       </template>
-      <template #cell-name="{ row }"><span class="font-semibold">{{ asCluster(row).name }}</span></template>
+      <template #cell-name="{ row }">
+        <div class="host-cell">
+          <span class="font-semibold">{{ asCluster(row).name }}</span>
+          <span v-if="asCluster(row).kind === 'kubernetes'" class="sub-caption font-mono">
+            {{ clusterAuthModeLabel(asCluster(row).auth_mode) }}
+          </span>
+        </div>
+      </template>
       <template #cell-kind="{ row }">
         <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
+      </template>
+      <template #cell-transport="{ row }">
+        <div class="tunnel-cell">
+          <span
+            class="badge font-mono"
+            :class="(asCluster(row).connection_mode ?? 'direct') === 'agent_tunnel' ? 'badge-agent' : 'transport-direct'"
+          >
+            {{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}
+          </span>
+          <span v-if="relayLabelForCluster(asCluster(row))" class="sub-caption font-mono">
+            {{ relayLabelForCluster(asCluster(row)) }}
+          </span>
+        </div>
       </template>
       <template #cell-api_endpoint="{ row }">{{ asCluster(row).api_endpoint ?? '--' }}</template>
       <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>
@@ -381,13 +465,35 @@ onUnmounted(() => controller?.abort());
       <template #cell-actions="{ row }">
         <div class="row-actions">
           <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test Connection</button>
+          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="cluster-edit-btn" @click="openEditClusterModal(asCluster(row))">Edit Cluster</button>
           <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="cluster-delete-btn" @click="handleDeleteCluster(asCluster(row))">Delete Cluster</button>
+        </div>
+      </template>
+      <template #mobile-card="{ row }">
+        <div class="m-head"><span class="font-semibold truncate">{{ asCluster(row).name }}</span><StatusDot :status="asCluster(row).status" /></div>
+        <div class="m-meta font-mono">
+          <span>{{ clusterKindLabel(asCluster(row).kind) }}</span>
+          <span>{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
+          <span v-if="relayLabelForCluster(asCluster(row))">{{ relayLabelForCluster(asCluster(row)) }}</span>
+        </div>
+        <div class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</div>
+        <div class="row-actions">
+          <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test</button>
+          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="openEditClusterModal(asCluster(row))">Edit</button>
+          <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" @click="handleDeleteCluster(asCluster(row))">Delete</button>
         </div>
       </template>
     </OperationalTable>
 
     <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
-    <ClusterModal :open="clusterModalOpen" @close="clusterModalOpen = false" @created="loadInventory" />
+    <ClusterModal
+      :open="clusterModalOpen"
+      :hosts="hosts"
+      :cluster="editingCluster"
+      :require-four-eyes="requireFourEyes"
+      @close="clusterModalOpen = false; editingCluster = null"
+      @saved="loadInventory"
+    />
     <HostDetailDrawer :open="Boolean(detailHost)" :host="detailHost" :is-admin="auth.isAdmin" :is-operator-or-higher="auth.isOperatorOrHigher" @close="detailHost = null" @open-pty="handleOpenPty" @drain="handleDrainHost" />
   </div>
 </template>
@@ -397,6 +503,7 @@ onUnmounted(() => controller?.abort());
 .err-copy { flex: 1; }
 .filter-sel { width: auto; min-width: 130px; }
 .host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; }
+.transport-direct { background-color: var(--surface-1); border-color: var(--color-border-strong); color: var(--text-secondary); }
 .sub-caption { font-size: 11px; color: var(--text-muted); }
 .row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

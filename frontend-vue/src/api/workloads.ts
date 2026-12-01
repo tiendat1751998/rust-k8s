@@ -1,6 +1,17 @@
 import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 
+export {
+  APPROVAL_UUID_REGEX,
+  buildApprovalHelper,
+  canonicalJsonStringify,
+  canonicalizeJsonValue,
+  computeCanonicalSha256Hex,
+  validateOptionalApprovalUuid,
+  type ApprovalHelperBundle,
+} from '@/api/approvals';
+export * from '@/api/k8sExtended';
+
 export interface WorkloadSummary {
   id: string;
   runtime: 'k8s' | 'docker' | 'swarm' | string;
@@ -158,22 +169,6 @@ export async function rollbackK8sWorkload(
   );
 }
 
-export async function applyK8sManifest(payload: {
-  manifest: string;
-  namespace?: string;
-  cluster_id?: string;
-}): Promise<ApiEnvelope<Record<string, unknown>>> {
-  const body: { manifest: string; namespace?: string; cluster_id?: string } = {
-    manifest: payload.manifest,
-  };
-  if (payload.namespace && payload.namespace !== 'all') body.namespace = payload.namespace;
-  if (payload.cluster_id && payload.cluster_id !== 'all') body.cluster_id = payload.cluster_id;
-  return apiClient.request<Record<string, unknown>>('/api/v1/workloads/k8s/apply', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
-}
-
 export async function streamPodLogsSse(
   opts: {
     namespace: string;
@@ -225,7 +220,6 @@ export async function streamPodLogsSse(
 }
 
 export const DOCKER_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
-export const APPROVAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_COMPOSE_YAML_BYTES = 262_144;
 
 export type DockerMountKind = 'volume' | 'bind';
@@ -445,12 +439,6 @@ export interface DockerPruneReport {
   removed_ids: string[];
 }
 
-export interface ApprovalHelperBundle {
-  action_kind: string;
-  target_id: string;
-  canonical_json: string;
-}
-
 export function isReservedNetworkName(raw: string): boolean {
   const norm = raw.trim().toLowerCase();
   return norm === 'bridge' || norm === 'host' || norm === 'none';
@@ -463,14 +451,6 @@ export function validateDockerResourceName(raw: string, label = 'Name'): string 
     return `${label} must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ (1–63 chars).`;
   }
   return null;
-}
-
-export function validateOptionalApprovalUuid(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  return APPROVAL_UUID_REGEX.test(trimmed)
-    ? null
-    : '4-Eyes approval request ID must be a valid UUID.';
 }
 
 export function parseKeyValueLines(raw: string): {
@@ -504,54 +484,6 @@ export function stackHasBindMounts(spec: DockerStackSpec | null | undefined): bo
   return Object.values(spec.services).some((svc) =>
     svc.volumes?.some((mount) => mount.kind === 'bind'),
   );
-}
-
-export function canonicalizeJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonValue(item));
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    const keys = Object.keys(value as Record<string, unknown>).sort();
-    for (const k of keys) {
-      const v = (value as Record<string, unknown>)[k];
-      if (v !== undefined) {
-        out[k] = canonicalizeJsonValue(v);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-export function canonicalJsonStringify(value: unknown): string {
-  return JSON.stringify(canonicalizeJsonValue(value));
-}
-
-export function buildApprovalHelper(
-  actionKind: string,
-  targetId: string,
-  payload: Record<string, unknown>,
-): ApprovalHelperBundle {
-  return {
-    action_kind: actionKind,
-    target_id: targetId,
-    canonical_json: canonicalJsonStringify(payload),
-  };
-}
-
-export async function computeCanonicalSha256Hex(value: unknown): Promise<string | null> {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) return null;
-  try {
-    const bytes = new TextEncoder().encode(canonicalJsonStringify(value));
-    const digest = await subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  } catch {
-    return null;
-  }
 }
 
 export function normalizeSortedRegistryIds(ids: string[]): string[] {

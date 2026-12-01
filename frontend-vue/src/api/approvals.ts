@@ -1,5 +1,69 @@
 import { apiClient, type ApiEnvelope } from '@/api/client';
 
+export const APPROVAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ApprovalHelperBundle {
+  action_kind: string;
+  target_id: string;
+  canonical_json: string;
+}
+
+export function validateOptionalApprovalUuid(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return APPROVAL_UUID_REGEX.test(trimmed)
+    ? null
+    : '4-Eyes approval request ID must be a valid UUID.';
+}
+
+export function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    for (const k of keys) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) {
+        out[k] = canonicalizeJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function canonicalJsonStringify(value: unknown): string {
+  return JSON.stringify(canonicalizeJsonValue(value));
+}
+
+export function buildApprovalHelper(
+  actionKind: string,
+  targetId: string,
+  payload: Record<string, unknown>,
+): ApprovalHelperBundle {
+  return {
+    action_kind: actionKind,
+    target_id: targetId,
+    canonical_json: canonicalJsonStringify(payload),
+  };
+}
+
+export async function computeCanonicalSha256Hex(value: unknown): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const bytes = new TextEncoder().encode(canonicalJsonStringify(value));
+    const digest = await subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+}
+
 export type ApprovalActionStatus =
   | 'pending'
   | 'approved'

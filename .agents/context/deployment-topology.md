@@ -8,8 +8,8 @@
 flowchart LR
     OP["Browser / Vue 3 SPA"] -->|"HTTPS / WSS :8080 (dev Vite :3000)"| CP["control-plane (:8080, :8081 HA mesh, :8443 mTLS)"]
     CP <-->|"HMAC-SHA256 :8081 (HA_MODE=cluster)"| CP2["Peer Replica (:8081)"]
-    CP -->|"sqlx + TLS verify-full/IAM + RLS (app_user)"| PG["PostgreSQL 16 / RDS (:5432, 24 Tables 0001..0009)"]
-    CP -->|"kube-rs direct LAN (:6443) or EKS STS"| K8S["Kubernetes / AWS EKS API"]
+    CP -->|"sqlx + TLS verify-full/IAM + RLS (app_user)"| PG["PostgreSQL 16 / RDS (:5432, 26 Tables 0001..0010)"]
+    CP -->|"Native K8sClient direct LAN (:6443) or EKS STS"| K8S["Kubernetes / AWS EKS API"]
     CP -->|"Pure-Rust SigV4 (KMS, SM, STS, S3 Auditor/SIEM/PTY)"| AWS["AWS KMS / Secrets Manager / S3 WORM"]
     AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound Keep-Alive WSS/TLS or mTLS (:8080 / :8443)"| CP
     AG -->|"loopback only (--healthcheck)"| HL["127.0.0.1:9100 (/healthz, /metrics)"]
@@ -30,8 +30,8 @@ flowchart LR
 | **`k8s-agent` Health** (`crates/k8s-agent`) | `127.0.0.1:9100` (`--healthcheck`) | HTTP (`GET /healthz`, `/metrics`) | **Loopback-only**; **zero public/LAN listening ports** | `< 20 MiB` RSS, `< 0.5%` idle CPU |
 | **Agent Outbound Tunnel** | `:8080` or `:8443/api/v1/agents/tunnel` | Outbound Keep-Alive WSS/TLS or mTLS | `k8se_` mTLS CSR enroll + 50% TTL `/renew` (or `k8sa_` token `ct_eq`), PG CRL | `15s` Ping/Pong, `45s` offline TTL |
 | **PostgreSQL 16 / RDS** | `:5432` | TCP / TLS (`sqlx` + `rustls`, `verify-full`) | `k8sagents_migrator` (DDL via `--migrate-only`) vs `app_user` (`NOBYPASSRLS`), optional `RDS_AUTH_MODE=iam` | `min=5`, `max=25`, `3s` acquire |
-| **Kubernetes / EKS API** | `:6443` / `443` | HTTPS (`Option<kube::Client>`) | Workspace `clusters.kubeconfig_enc` (envelope v2) or `auth_mode = 'eks_sts'` | `800 ms` dial, `5s` RPC deadline |
-| **Docker Engine / Swarm** | `/var/run/docker.sock` | Local Unix Socket (`bollard`) | Edge host service group (`docker`); never exposed on TCP | Tunneled via `AgentCommand` |
+| **Kubernetes / EKS API** | `:6443` / `443` | HTTPS (`Option<K8sClient>`) | Workspace `clusters.kubeconfig_enc` (envelope v2) or `auth_mode = 'eks_sts'` (Stage 3 `M3` `0011` adds K8s-over-Tunnel NAT relay) | `800 ms` dial, `5s` RPC deadline |
+| **Docker Engine / Swarm / Compose** | `/var/run/docker.sock` | Local Unix Socket (`bollard`) | Edge host service group (`docker`); Compose `path_jail` (`AGENT_ALLOWED_VOLUME_ROOTS`), ephemeral `DockerCredentials`; never exposed on TCP | Tunneled via `AgentCommand` |
 
 ---
 
@@ -39,9 +39,9 @@ flowchart LR
 
 | Asset / Credential | Owner / Location | Explicitly Forbidden On | Hardening Rule |
 | :--- | :--- | :--- | :--- |
-| **`k8sagents_migrator` DB Role** | `MIGRATOR_DATABASE_URL` (`control-plane --migrate-only` or startup; optional in runtime pod) | `control-plane` runtime pool | Owns DDL (`24` tables across `0001..0009` LIVE; `M2` `0010` -> `26`); executed out-of-band by EKS migration Job & daily partition CronJob. |
-| **`app_user` DB Role** | `control-plane` `DATABASE_URL` | DDL ownership / bypass | `NOBYPASSRLS`; `FORCE RLS` on `15` tables; `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events` & `REVOKE DELETE, TRUNCATE ON audit_chain_state`. |
-| **Envelope Crypto v2 (`CRYPTO_BACKEND`)** | `control-plane` env (`master_key` / `ENCRYPTION_KEYRING_JSON` or AWS `kms` CMKs) | PostgreSQL / `k8s-agent` / Git | Wraps `users.totp_secret_enc` & `clusters.kubeconfig_enc` (plus `M2` `container_registries` creds); AWS Secrets Manager overlay (`SECRETS_MANAGER_SECRET_ID`) capped to 6-key `ALLOWED_SECRET_OVERLAY_KEYS`. |
+| **`k8sagents_migrator` DB Role** | `MIGRATOR_DATABASE_URL` (`control-plane --migrate-only` or startup; optional in runtime pod) | `control-plane` runtime pool | Owns DDL (`26` tables across `0001..0010` LIVE; `M3` `0011` preserves `26`); executed out-of-band by EKS migration Job & daily partition CronJob. |
+| **`app_user` DB Role** | `control-plane` `DATABASE_URL` | DDL ownership / bypass | `NOBYPASSRLS`; `FORCE RLS` on `17` tables; `REVOKE UPDATE, DELETE, TRUNCATE ON audit_events` & `REVOKE DELETE, TRUNCATE ON audit_chain_state`. |
+| **Envelope Crypto v2 (`CRYPTO_BACKEND`)** | `control-plane` env (`master_key` / `ENCRYPTION_KEYRING_JSON` or AWS `kms` CMKs) | PostgreSQL / `k8s-agent` / Git | Wraps `users.totp_secret_enc`, `clusters.kubeconfig_enc`, and `container_registries.credentials_enc` (`0010` LIVE); AWS Secrets Manager overlay (`SECRETS_MANAGER_SECRET_ID`) capped to 6-key `ALLOWED_SECRET_OVERLAY_KEYS`. |
 | **Agent CA (`AGENT_CA_CERT_PATH` vs `KEY_PATH`)** | `control-plane` holds CA cert + key; `k8s-agent` holds `ca.crt` + atomic `AGENT_MTLS_CERT_DIR` (`staging/`, `backup/`) | `k8s-agent` pods/hosts (`ca.key` forbidden; symlinks rejected) | Helm mounts `agent-ca` with `items: [ca.crt]` on `k8s-agent`; agent generates `0600` private key locally, renews at `AGENT_MTLS_RENEW_RATIO_PCT=50`%, and commits atomically (`staging/READY -> backup/READY -> staging/COMMITTING`). |
 | **Agent-Local Secret Refs (`env:*`) & Root Jails** | Edge host `/etc/k8s-agent/secrets.env` (`0600`) | `control-plane` DB or API payloads | Stores `PG_BACKUP_DSN`, `MYSQL_BACKUP_DSN`, `MONGO_BACKUP_URI`, `VALKEY_AUTH`, `AGENT_AUTH_TOKEN`/`AGENT_ENROLL_TOKEN`, `AGENT_HOSTNAME`; `AGENT_ALLOWED_VOLUME_ROOTS`, `AGENT_ALLOWED_LOCAL_NFS_ROOTS`, and `AGENT_ALLOWED_SYSTEMD_UNITS` default empty (fail-closed). |
 | **`X25519` Private Key** | **Offline admin hardware/vault ONLY** | `control-plane`, `k8s-agent`, S3 | Only raw 32-byte `X25519` public key lives online in `/settings` (`PUT /api/v1/settings`) or backup policy; restore uses transient operator input + Step-Up TOTP. |
@@ -56,7 +56,7 @@ flowchart LR
 | Failure Mode | Immediate Runtime Behavior | Recovery & Operator Action |
 | :--- | :--- | :--- |
 | **PostgreSQL 16 Restart / Transient Outage** | `control-plane` `10s` background probe marks `/readyz` `503` without blocking `/healthz` (`200`); active `app_user` queries fail fast within `3s` acquire timeout; agents keep buffering up to `4 MiB` local log slab and retry WSS tunnel with backoff. | PG16 restarts -> `sqlx` pool reconnects automatically -> `10s` probe restores `/readyz` `200` -> edge agents re-attach tunnel (`15s` metrics resume; `nodes.status -> online`). |
-| **LAN K8s API (`:6443`) Timeout** | `kube-rs` fails fast at **`800 ms` dial / `5s` RPC deadline**; `clusters.status` marks `'unreachable'` with `checked_at` stamped. Existing `nodes.cluster_id` links remain intact and metrics do **not** fake `0`. | Restore `:6443` network/apiserver -> click Test (`POST /api/v1/clusters/{id}/test`) or wait `<= 10s` background probe -> `clusters.status` returns `'healthy'`. |
+| **LAN K8s API (`:6443`) Timeout** | Native `K8sClient` fails fast at **`800 ms` dial / `5s` RPC deadline**; `clusters.status` marks `'unreachable'` with `checked_at` stamped. Existing `nodes.cluster_id` links remain intact and metrics do **not** fake `0`. | Restore `:6443` network/apiserver -> click Test (`POST /api/v1/clusters/{id}/test`) or wait `<= 10s` background probe -> `clusters.status` returns `'healthy'`. |
 | **Mid-Backup Tunnel Disconnect / Failure** | `k8s-agent` aborts stream cleanly (`s3:AbortMultipartUpload`), zeroizes ephemeral DEK, and rolls back Valkey AOF/RDB if `PING` fails within `15s`; `FrameKind::BackupProgress = 8` renews `locked_until` (`FOR UPDATE SKIP LOCKED`) up to `timeout_secs` (`<= 4h`, `MESH_RPC_MAX_TIMEOUT_MS = 14_400_000`), `pre_restore` failures abort destructive overwrites, and failed runs open a deduplicated `backup_policy_failed:<policy_id>` incident. | Verify edge network & S3 endpoint -> inspect `backup_runs.error_message` or `BackupJobLogDrawer` -> re-trigger (`202 Accepted` `/trigger`) or run Step-Up + 4-Eyes `/rollback`; next `succeeded` run auto-resolves the incident. |
 | **`100k/s` Log Storm on Container** | `k8s-agent` overwrites only inside pre-allocated `4 MiB` `Box<[u8; 4_194_304]>` ring, coalesces duplicates (`[repeated xN]`), uses non-blocking `mpsc::channel(512)` `try_send()`, increments `dropped_logs_total`, and caps WS push to `<= 200` lines / `100 ms`. | RSS stays `< 20 MiB`, `/proc` telemetry continues uninterrupted, UI shows explicit `dropped` badge; operator fixes noisy container without host OOM. |
 | **Host Clock Skew** | JWT `nbf`/`exp` or TOTP `30s` step verification fails safely; `totp_last_step` rejects replayed steps; `node_metrics_raw` partition lookup fails if timestamp falls outside `[-3d, +3d]` pre-created range. | Enable `chrony`/`systemd-timesyncd` NTP sync on `control-plane` and all edge nodes; verify `timedatectl status` (`System clock synchronized: yes`). |

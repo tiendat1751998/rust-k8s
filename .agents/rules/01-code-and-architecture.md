@@ -18,10 +18,10 @@
    - Shared API/agent DTOs, validated domain ID newtypes (`WorkspaceId`, `NodeId`, `ClusterId`, `UserId`), compiled `AgentCommand` / `AgentResponse` / `TunnelFrame` enums, `InStreamRedactor`, `common::s3`, `common::pki` (ECDSA P-256 / SPIFFE), `common::ssrf`, and `common::sigv4`.
    - Zero `axum`, `sqlx`, or `tokio` runtime leakage into pure domain models.
 2. **`crates/control-plane`** (`:8080`, dev Vite UI `:3000`):
-   - `axum` + `tower` + `sqlx` PostgreSQL 16 + `kube-rs` direct `:6443` / EKS STS + Outbound Agent Tunnel Hub + `rust-embed` Vue 3 UI + `--healthcheck` & `--migrate-only` CLI flags.
+   - `axum` + `tower` + `sqlx` PostgreSQL 16 + native pure-Rust `K8sClient` (`hyper` + `tokio-rustls` + `tokio-tungstenite`, NOT `kube-rs`) direct `:6443` / EKS STS + Outbound Agent Tunnel Hub + `rust-embed` Vue 3 UI + `--healthcheck` & `--migrate-only` CLI flags.
    - **8 Core Domain Modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`** (4-Eyes), **`ha`** (`:8081` HMAC mesh, advisory locks, `LISTEN/NOTIFY`, SIGTERM drain), **`aws`** (SigV4 KMS/SM/STS/RDS IAM), **`crypto`** (v2 envelope/keyring/KMS), **`observability`** (`LOG_FORMAT=json` + OTLP/HTTP JSON), and optional `:8443` direct mTLS listener (`AGENT_MTLS_BIND_ADDR`).
    - **9 Canonical `/api/v1/*` Route Groups** + `/healthz`, `/readyz` & fail-closed `/metrics` (`METRICS_SCRAPE_TOKEN`).
-   - **8 SQLx Migrations (`0001..0008`) & `24` PostgreSQL 16 Tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables (`7` logged + `3` `UNLOGGED`) managed via `sqlx::migrate!` + `--migrate-only`.
+   - **10 SQLx Migrations (`0001..0010`) & `26` PostgreSQL 16 Tables (`17` `FORCE`-RLS)**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables (`7` logged + `3` `UNLOGGED`) + `2` Stage 3 `M2` tables (`docker_stacks`, `container_registries`), with `0009` extending `backup_policies`/`backup_runs` (Stage 3 `M3` `0011` preserves `26`) managed via `sqlx::migrate!` + `--migrate-only`.
 3. **`crates/k8s-agent`** (static `musl` Linux binary):
    - `#[tokio::main(flavor = "current_thread")]`, `< 20 MiB` RSS, `< 0.5%` idle CPU.
    - **Zero public inbound ports**: loopback-only health on `127.0.0.1:9100` + `--healthcheck`; outbound Keep-Alive WSS/TLS or mTLS tunnel (`k8se_` CSR enrollment, 50% TTL renewal, PG CRL revocation).
@@ -52,7 +52,7 @@
 ## 6. Vue 3 Calm Operational Design System (`tokens.css`)
 - **9 Canonical Routes**: `/login` + 8 sidebar screens (`/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 - **Dual-Theme Discipline**: Use `tokens.css` variables (`:root` + `[data-theme="light"]`). Zero hardcoded neon hex or `rgba(15, 23, 42, ...)` outside `tokens.css`.
-- **Operational Anatomy**: Header (Title + 1 Primary CTA) -> optional compact summary strip -> URL-persistent tabs (`?tab=`) -> Filter Toolbar + Clean Operational Table/Cards. Healthy states use a `6px` dot + neutral text; colored pills strictly for warnings/errors. Wrap overlays in `<Teleport to="body">` and pair responsive breakpoints at `768px / 767.98px`. *(Stage 2 UI/UX v2 Overhaul will extend this system cleanly while preserving dual-theme tokens and 5-Gate E2E parity.)*
+- **Operational Anatomy**: Header (Title + 1 Primary CTA) -> optional compact summary strip -> URL-persistent tabs (`?tab=`) -> Filter Toolbar + Clean Operational Table/Cards. Healthy states use a `6px` dot + neutral text; colored pills strictly for warnings/errors. Wrap overlays in `<Teleport to="body">` with `--z-stepup: 140` (`StepUpTotpModal.vue`) strictly above `--z-drawer: 40` and `--z-modal: 100` (`LES-012`), keep `build.assetsInlineLimit: 0` (`LES-011`), and pair responsive breakpoints at `768px / 767.98px`. (`/workloads` spans 4 sections: `Workloads`, `Compose Stacks`, `Volumes & Networks`, `Images & Registries`.)
 
 ## 7. Configuration Discipline, Zero Silent Fallbacks & `test-support` Isolation (`LES-007`)
 - **Single Env Source (`config/`)**: Parse ALL runtime environment variables exclusively inside `crates/control-plane/src/config/` (`AppConfig` / `MigratorCliConfig`) and `crates/k8s-agent/src/config/` (`AgentConfig`). Runtime constructors MUST consume `AppConfig` / `AgentConfig` — zero hidden `std::env::var` calls in handlers and zero orphaned `::default()` production wiring.

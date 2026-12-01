@@ -10,7 +10,7 @@
 - **Control Plane HTTP/WS**: `http(s)://<control-plane-host>:8080/api/v1/*` (+ optional `:8081` HMAC HA replica mesh `/internal/v1/nodes/{node_id}/{rpc,stream}` when `HA_MODE=cluster`; optional `:8443` direct agent mTLS listener via `AGENT_MTLS_BIND_ADDR`; `--healthcheck` & `--migrate-only` CLI flags).
 - **Agent Local Loopback**: `http://127.0.0.1:9100/{healthz,metrics}` (+ `--healthcheck`, strictly `127.0.0.1`; zero public/LAN listening ports on managed nodes).
 - **Backend Modules (`crates/control-plane`)**: **8 Core Domain Modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`** (4-Eyes), **`ha`**, **`aws`**, **`crypto`**, **`observability`**.
-- **24 PostgreSQL 16 Tables (`0001..0009` LIVE on `HEAD`)**: `14` Phase-1 core (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`) + `10` Stage-1 HA/Zero-Trust (`7` logged: `control_plane_replicas`, `user_identities`, `workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`; `3` `UNLOGGED`: `node_tunnel_routes`, `ephemeral_tokens`, `auth_rate_limits`), extended in `0009` for Stage 3 `M1` enterprise backups (upcoming Stage 3 `M2` `0010` expands to `26` tables: `docker_stacks`, `container_registries`).
+- **26 PostgreSQL 16 Tables (`0001..0010` LIVE on `HEAD`; `17` `FORCE`-RLS)**: `14` Phase-1 core (`workspaces`, `users`, `workspace_members`, `auth_sessions`, `clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`) + `10` Stage-1 HA/Zero-Trust (`7` logged: `control_plane_replicas`, `user_identities`, `workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`; `3` `UNLOGGED`: `node_tunnel_routes`, `ephemeral_tokens`, `auth_rate_limits`) + `2` Stage 3 `M2` (`0010`: `docker_stacks`, `container_registries`), with `0009` extending backups and Stage 3 `M3` `0011` (`clusters.{connection_mode,relay_node_id}`) preserving `26` tables.
 
 ---
 
@@ -21,7 +21,7 @@
 | :--- | :--- | :--- |
 | `Authorization` | Yes (`/api/v1/*`, except `/auth/{login,refresh,oidc/*}`, `/agents/{enroll,tunnel}`) | `Bearer <short-lived-jwt>` (`15m` TTL, `EdDSA` `JWT_SIGNING_KEY_PEM` or `HS256`) or `Bearer <api_key>` (`auth_sessions`, optional `max_role` & `allowed_cidrs`) |
 | `X-Workspace-Id` | Required on tenant routes | Explicit UUID (zero silent fallback to `00000000-0000-0000-0000-000000000001`; missing or blank header fails fast with `400 INVALID_INPUT`). Scoped API keys validate against their bound `workspace_id`. Verified against `workspace_members`, then applied via `SELECT set_config('app.workspace_id', $1, true)`. |
-| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`ephemeral_tokens` / `auth_sessions.totp_verified_at`) required for `Restore Backup`, `Rollback Backup`, `Delete Backup Policy`, `Delete Cluster/Node`, `Drain Node`, `Revoke Host Cert`, `Approve Host Shell`, `Host PTY` & `ws-ticket` (`exec`/`pty`), `Issue Enroll Token`, `Security-Downgrade Settings`, and `Add/Promote/Invite Admin`. |
+| `X-Step-Up-Token` | Conditional (`403 STEP_UP_REQUIRED` if missing) | Single-use `30s` TOTP verification token (`ephemeral_tokens` / `auth_sessions.totp_verified_at`) required for `Restore Backup`, `Rollback Backup`, `Delete Backup Policy`, `Delete Cluster/Node`, `Drain Node`, `Revoke Host Cert`, `Approve Host Shell`, `Host PTY` & `ws-ticket` (`exec`/`pty`), `Issue Enroll Token`, `Security-Downgrade Settings`, `Add/Promote/Invite Admin`, and Stage 3 `M2` Docker ops (`stack.deploy_bind_mounts`, `stack.remove_volumes`, `volume.{remove,prune}`, `network.prune`, `image.{remove,prune}`, `registry.{create_insecure,rotate,delete}`). Enforces `LES-012` canonical peek-before-tx order so precondition `403`/`409` rejections never consume tokens. |
 | `X-Approval-Request-Id` | Conditional (when `APP_REQUIRE_FOUR_EYES_DEFAULT=true` or 4-Eyes enabled) | Approved `change_requests.id` UUID (`approved_by <> requested_by`, payload SHA-256 bound, consumed atomically inside `tx`). |
 | `X-Request-Id` | Optional | Client UUID echoed back; generated server-side if omitted. |
 
@@ -121,7 +121,7 @@ Example `/readyz` response:
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/hosts` | `viewer+` | Cursor list of `nodes`; filter by `status` (`online|degraded|offline`), `runtime_kind`, `q`. |
 | `GET` | `/api/v1/hosts/{id}` | `viewer+` | Node hardware metadata, `os_arch`, `agent_version`, `host_shell_approved`, `last_heartbeat_at`, `checked_at`. |
-| `POST` | `/api/v1/hosts/{id}/drain` | `operator+` + **Step-Up 30s** | Cordon/drain K8s (`kube-rs`) or Swarm node via typed `AgentCommand` (supports 4-Eyes `X-Approval-Request-Id`). |
+| `POST` | `/api/v1/hosts/{id}/drain` | `operator+` + **Step-Up 30s** | Cordon/drain K8s (native `K8sClient`) or Swarm node via typed `AgentCommand` (supports 4-Eyes `X-Approval-Request-Id`). |
 | `POST` | `/api/v1/hosts/{id}/revoke-cert` | `admin` + **Step-Up 30s** | Revoke active `node_certificates` rows (PG CRL) and fence/close live tunnel session across replicas. |
 | `PATCH` | `/api/v1/hosts/{id}/shell-approval` | `admin` + **Step-Up 30s** (+ optional 4-Eyes) | Toggle `nodes.host_shell_approved`; disabling immediately evicts active Host PTY streams via `LISTEN/NOTIFY`. |
 | `DELETE` | `/api/v1/hosts/{id}` | `admin` + **Step-Up 30s** | Revoke agent tunnel and remove `nodes` row from workspace. |
@@ -132,17 +132,29 @@ Example `/readyz` response:
 | `GET`/`POST` | `/api/v1/approvals` | `viewer+` / `operator+` | List or request 4-Eyes `change_requests` (`action_kind`, `target_id`, canonical `payload_sha256`). |
 | `POST` | `/api/v1/approvals/{id}/{approve,reject}` | `admin` (`approved_by <> requested_by`) | Approve or reject pending 4-Eyes `change_requests` (`0007` constraint enforces non-null `approved_by` on `approved`/`consumed`). |
 
-### Group 4 — `workloads` (`workloads` module)
+### Group 4 — `workloads` (`workloads` module — Stage 3 `M2` `0010` LIVE)
 | Method | Path | Role Gate | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/workloads` | `viewer+` | Unified cursor list across K8s (`Option<kube::Client>` `:6443`) & Docker/Swarm (`bollard` via tunnel). |
+| `GET` | `/api/v1/workloads` | `viewer+` | Unified cursor list across K8s (native pure-Rust `Option<K8sClient>` `:6443` / EKS STS) & Docker/Swarm (`bollard` via tunnel). |
 | `GET` | `/api/v1/workloads/{runtime}/{id}` | `viewer+` | Inspect workload spec, conditions, endpoints, and sanitized YAML/JSON. |
 | `POST` | `/api/v1/workloads/{runtime}/{id}/scale` | `operator+` | Scale K8s Deployment or Docker Swarm service (`0..500`). |
 | `POST` | `/api/v1/workloads/{runtime}/{id}/restart` | `operator+` | Rolling restart (K8s) or Docker container restart via `AgentCommand`. |
 | `POST` | `/api/v1/workloads/k8s/{id}/rollback` | `operator+` | Roll back K8s Deployment to target `revision`. |
-| `POST` | `/api/v1/workloads/k8s/apply` | `operator+` | Apply validated K8s YAML manifest (`800 ms` dial fail-fast). |
-| `GET` | `/api/v1/workloads/k8s/pods/{ns}/{pod}/logs` | `viewer+` (SSE) | Direct LAN K8s Pod log SSE stream via `kube-rs`. |
-| `GET` | `/api/v1/workloads/{runtime}/{id}/exec` | `operator+` (WS) | Interactive Pod (`kube-rs`) or Container (`bollard` + `TunnelFrame`) exec WebSocket. |
+| `POST` | `/api/v1/workloads/k8s/apply` | `operator+` | Apply validated K8s YAML manifest (`800 ms` dial fail-fast). *(Next in `M3`: Multi-Doc YAML Diff/SSA + Step-Up/4-Eyes on `kube-system`.)* |
+| `GET` | `/api/v1/workloads/k8s/pods/{ns}/{pod}/logs` | `viewer+` (SSE) | Direct LAN/EKS K8s Pod log SSE stream via native `K8sClient`. |
+| `GET` | `/api/v1/workloads/{runtime}/{id}/exec` | `operator+` (WS) | Interactive Pod (`K8sClient`) or Container (`bollard` + `TunnelFrame`) exec WebSocket. |
+| `GET`/`POST` | `/api/v1/workloads/docker/stacks` | `viewer+` / `operator+` (+ **Step-Up 30s** + 4-Eyes on bind mounts) | List `docker_stacks` or validate (`yaml_subset` `DockerStackSpec`, `384 KiB` body cap) & deploy stack (`300s` `long_ops_router`, `locked_until = now() + 300s` CAS lease, `stack.deploy_bind_mounts` / `ACTION_DOCKER_STACK_BIND_MOUNT`). |
+| `POST` | `/api/v1/workloads/docker/stacks/preview` | `operator+` | Dry-run parse & safety check (`DockerStackSpec`, blocks `privileged`, host PID, `/var/run/docker.sock`, invalid mounts; `384 KiB` body cap). |
+| `GET`/`DELETE` | `/api/v1/workloads/docker/stacks/{id}` | `viewer+` / `operator+` (+ `admin` + **Step-Up 30s** + 4-Eyes if `remove_volumes`) | Inspect desired-state stack/services or tear down stack (`locked_until = now() + 60s` CAS; `remove_volumes=true` enforces `admin` + `stack.remove_volumes` / `ACTION_DOCKER_STACK_REMOVE_VOLUMES`). |
+| `POST` | `/api/v1/workloads/docker/stacks/{id}/reconcile` | `operator+` (+ **Step-Up 30s** + 4-Eyes on bind mounts) | Reconcile running `com.k8sagents.*` containers against stored or updated Compose YAML (`300s` `long_ops_router`, `384 KiB` body cap). |
+| `GET`/`POST`/`DELETE` | `/api/v1/workloads/docker/volumes` (`/{name}`) | `viewer+` / `operator+` / `admin` + **Step-Up 30s** + 4-Eyes (`DELETE`) | List/create Docker local volumes (`driver` strictly `'local'` or `None`) or remove volume (`volume.remove` / `ACTION_DOCKER_VOLUME_REMOVE`). |
+| `POST` | `/api/v1/workloads/docker/volumes/prune` | `admin` + **Step-Up 30s** (+ 4-Eyes) | Prune unused Docker volumes (`volume.prune` / `ACTION_DOCKER_VOLUME_PRUNE`). |
+| `GET`/`POST`/`DELETE` | `/api/v1/workloads/docker/networks` (`/{id}`) | `viewer+` / `operator+` | List/create Docker networks or remove custom network (`operator+`, rejects `bridge`/`host`/`none`, zero Step-Up). |
+| `POST` | `/api/v1/workloads/docker/networks/prune` | `admin` + **Step-Up 30s** (+ 4-Eyes) | Prune unused Docker networks (`network.prune` / `ACTION_DOCKER_NETWORK_PRUNE`). |
+| `GET`/`DELETE` | `/api/v1/workloads/docker/images` (`/{image_id}`) | `viewer+` / `admin` + **Step-Up 30s** (+ 4-Eyes) | List cached Docker images or remove image (`image.remove` / `ACTION_DOCKER_IMAGE_REMOVE`). |
+| `POST` | `/api/v1/workloads/docker/images/pull` | `operator+` | Pull image via tunnel (`300s` `long_ops_router`), resolving optional `container_registries` row into ephemeral `DockerCredentials` (`Zeroizing`, SSRF-checked). |
+| `POST` | `/api/v1/workloads/docker/images/prune` | `admin` + **Step-Up 30s** (+ 4-Eyes) | Prune unused/dangling Docker images (`image.prune` / `ACTION_DOCKER_IMAGE_PRUNE`). |
+| `GET`/`POST`/`PUT`/`DELETE` | `/api/v1/workloads/registries` (`/{id}`) | `viewer+` / `admin` (+ **Step-Up 30s** + 4-Eyes on `!tls_verify`, `PUT` cred/endpoint/user changes & `DELETE`) | Manage `container_registries` (`EnvelopeCipher` v2 credentials); `POST` with `!tls_verify` gates on `registry.create_insecure` / `ACTION_REGISTRY_MUTATE`, `PUT` altering address/username/secret or `!tls_verify` gates on `registry.rotate` / `ACTION_REGISTRY_MUTATE`, and `DELETE` gates on `registry.delete` / `ACTION_REGISTRY_DELETE`. |
 
 ### Group 5 — `metrics` (`telemetry` module)
 | Method | Path | Role Gate | Description |

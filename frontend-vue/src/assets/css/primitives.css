@@ -73,7 +73,17 @@
 }
 
 .input-sm, .select-sm { height: 32px; font-size: var(--text-caption); }
-.input:focus, .select:focus { outline: none; border-color: var(--color-primary); }
+.input:focus,
+.select:focus {
+  border-color: var(--focus-ring);
+}
+
+.input:focus-visible,
+.select:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--focus-ring);
+}
 
 /* Active async spinner ONLY */
 @keyframes op-spin {

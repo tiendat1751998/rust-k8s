@@ -178,7 +178,7 @@ describe('T015 Round 1 Review Fixes', () => {
     wrapper.unmount();
   });
 
-  it('SettingsView syncs updated workspace name immediately to sidebar and HUD context selector', async () => {
+  it('SettingsView syncs updated workspace name immediately to single sidebar switcher and omits HUD workspace selector', async () => {
     useAuthStore().setSession('jwt-adm', {
       ...adminUser,
       workspaces: [{ id: TEST_WORKSPACE_ID, name: 'Default Workspace', role: 'admin' }],
@@ -213,7 +213,7 @@ describe('T015 Round 1 Review Fixes', () => {
     expect(wrapper.find('#sidebar-workspace-select').text()).toContain('Prod Control Plane');
     await router.push('/');
     await flushPromises();
-    expect(wrapper.find('#hud-workspace-select').text()).toContain('ws: Prod Control Plane');
+    expect(wrapper.find('#hud-workspace-select').exists()).toBe(false);
     wrapper.unmount();
   });
 

@@ -9,7 +9,7 @@ const IDENTITY_BOOTSTRAP_PATHS = new Set([
   '/api/v1/auth/logout',
   '/api/v1/auth/me',
 ]);
-const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz']);
+const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz', '/api/v1/auth/oidc/providers']);
 
 export type ErrorCode =
   | 'INVALID_INPUT' | 'INVALID_CURSOR' | 'UNAUTHORIZED' | 'TOKEN_EXPIRED'
@@ -48,8 +48,16 @@ export interface RequestOptions extends RequestInit {
   stepUpTargetId?: string;
   stepUpSummary?: string;
   approvalRequestId?: string;
+  skipAuth?: boolean;
   skipAuthRefresh?: boolean;
   skipStepUp?: boolean;
+}
+
+export interface PublicOidcProviderDto {
+  slug: string;
+  display_name: string;
+  issuer_url: string;
+  scopes: string[];
 }
 
 export interface LoginResult {
@@ -98,6 +106,7 @@ export interface ApiClient {
   logout(): Promise<void>;
   verifyStepUp(totpCode: string, action?: string, targetId?: string): Promise<string>;
   stepUp(totpCode: string, action?: string, targetId?: string): Promise<string>;
+  listOidcProviders(signal?: AbortSignal): Promise<PublicOidcProviderDto[]>;
   checkHealth(signal?: AbortSignal): Promise<boolean>;
 }
 
@@ -228,7 +237,7 @@ async function executeRequest<T>(
   const headers = new Headers(opts.headers);
   const pathname = path.split('?')[0];
 
-  if (CREDENTIAL_LOGIN_PATHS.has(pathname)) {
+  if (CREDENTIAL_LOGIN_PATHS.has(pathname) || opts.skipAuth) {
     headers.delete('X-Workspace-Id');
   } else if (IDENTITY_BOOTSTRAP_PATHS.has(pathname)) {
     const resolvedWs = headers.get('X-Workspace-Id')?.trim() || auth.workspaceId.trim();
@@ -241,7 +250,7 @@ async function executeRequest<T>(
     const resolvedWs = requireWorkspaceId(headers.get('X-Workspace-Id')?.trim() || auth.workspaceId);
     headers.set('X-Workspace-Id', resolvedWs);
   }
-  if (auth.accessToken && !headers.has('Authorization')) {
+  if (!opts.skipAuth && auth.accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${auth.accessToken}`);
   }
   if (opts.stepUpToken && !headers.has('X-Step-Up-Token')) {
@@ -260,6 +269,7 @@ async function executeRequest<T>(
     stepUpTargetId: _st,
     stepUpSummary: _ss,
     approvalRequestId: _ar,
+    skipAuth,
     skipAuthRefresh,
     skipStepUp,
     ...fetchInit
@@ -280,6 +290,7 @@ async function executeRequest<T>(
   if (
     response.status === 401 &&
     !retriedRefresh &&
+    !skipAuth &&
     !skipAuthRefresh &&
     shouldAttemptTokenRefresh(path, apiErr)
   ) {
@@ -298,6 +309,7 @@ async function executeRequest<T>(
     response.status === 403 &&
     apiErr.code === 'STEP_UP_REQUIRED' &&
     !retriedStepUp &&
+    !skipAuth &&
     !skipStepUp
   ) {
     const appStore = useAppStore();
@@ -474,6 +486,10 @@ export const apiClient: ApiClient = {
     return this.verifyStepUp(totpCode, action, targetId);
   },
 
+  async listOidcProviders(signal?: AbortSignal): Promise<PublicOidcProviderDto[]> {
+    return listOidcProviders(signal);
+  },
+
   async checkHealth(signal?: AbortSignal): Promise<boolean> {
     try {
       const response = await fetch('/healthz', { method: 'GET', signal });
@@ -483,3 +499,19 @@ export const apiClient: ApiClient = {
     }
   },
 };
+
+export async function listOidcProviders(
+  signal?: AbortSignal,
+): Promise<PublicOidcProviderDto[]> {
+  const envelope = await apiClient.request<PublicOidcProviderDto[]>(
+    '/api/v1/auth/oidc/providers',
+    {
+      method: 'GET',
+      signal,
+      skipAuth: true,
+      skipAuthRefresh: true,
+      skipStepUp: true,
+    },
+  );
+  return Array.isArray(envelope.data) ? envelope.data : [];
+}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
@@ -35,6 +35,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
+const workspaceSelectRef = ref<HTMLSelectElement | null>(null);
 
 const isCollapsedView = computed(
   () => app.sidebarCollapsed && !app.mobileSidebarOpen,
@@ -59,6 +60,15 @@ function isActive(path: string): boolean {
 function onWorkspaceChange(event: Event): void {
   const nextId = (event.target as HTMLSelectElement).value;
   auth.setWorkspaceId(nextId);
+  app.resetWorkspaceContext();
+}
+
+async function expandToSwitchWorkspace(): Promise<void> {
+  if (app.sidebarCollapsed) {
+    app.toggleSidebar();
+  }
+  await nextTick();
+  workspaceSelectRef.value?.focus();
 }
 
 async function handleLogout(): Promise<void> {
@@ -103,6 +113,38 @@ async function handleLogout(): Promise<void> {
         </button>
       </div>
 
+      <div class="sidebar-ws-bar">
+        <div v-if="!isCollapsedView" class="ws-switcher">
+          <label for="sidebar-workspace-select" class="ws-label font-mono">Workspace</label>
+          <select
+            id="sidebar-workspace-select"
+            ref="workspaceSelectRef"
+            :value="auth.workspaceId"
+            class="select select-sm font-mono"
+            aria-label="Active Workspace"
+            @change="onWorkspaceChange"
+          >
+            <option
+              v-for="ws in auth.availableWorkspaces"
+              :key="ws.id"
+              :value="ws.id"
+            >
+              {{ ws.name }}
+            </option>
+          </select>
+        </div>
+        <button
+          v-else
+          type="button"
+          class="btn btn-ghost ws-collapsed-btn"
+          aria-label="Expand sidebar to switch workspace"
+          title="Expand sidebar to switch workspace"
+          @click="expandToSwitchWorkspace"
+        >
+          <BaseIcon name="workloads" :size="16" />
+        </button>
+      </div>
+
       <nav class="sidebar-nav" aria-label="Primary Navigation">
         <div v-for="group in NAV_GROUPS" :key="group.label" class="sidebar-group">
           <div v-if="!isCollapsedView" class="sidebar-group-label">
@@ -127,25 +169,6 @@ async function handleLogout(): Promise<void> {
     </div>
 
     <div class="sidebar-footer">
-      <div v-if="!isCollapsedView" class="ws-switcher">
-        <label for="sidebar-workspace-select" class="sr-only">Active Workspace</label>
-        <select
-          id="sidebar-workspace-select"
-          :value="auth.workspaceId"
-          class="select select-sm font-mono"
-          aria-label="Active Workspace"
-          @change="onWorkspaceChange"
-        >
-          <option
-            v-for="ws in auth.availableWorkspaces"
-            :key="ws.id"
-            :value="ws.id"
-          >
-            {{ ws.name }}
-          </option>
-        </select>
-      </div>
-
       <div class="user-row">
         <div v-if="!isCollapsedView" class="user-meta">
           <span class="user-name truncate">{{ userDisplay }}</span>
@@ -171,8 +194,32 @@ async function handleLogout(): Promise<void> {
   flex-shrink: 0;
 }
 
+.sidebar-ws-bar {
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  display: flex;
+  justify-content: center;
+}
+
 .ws-switcher {
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ws-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.ws-collapsed-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
 }
 
 .user-row {

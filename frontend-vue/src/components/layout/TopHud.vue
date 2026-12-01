@@ -5,6 +5,7 @@ import { useAppStore } from '@/stores/appStore';
 import type { RouteMetaInfo } from '@/router';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import GlobalContextSelector from './GlobalContextSelector.vue';
+import NotificationCenterPopover from './NotificationCenterPopover.vue';
 
 const route = useRoute();
 const app = useAppStore();
@@ -48,16 +49,7 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
     <div class="hud-right">
       <GlobalContextSelector v-if="showContextSelector" />
 
-      <router-link
-        to="/alerts"
-        class="btn btn-ghost btn-sm alert-bell-btn"
-        aria-label="Open alerts and incidents"
-      >
-        <BaseIcon name="alerts" :size="16" />
-        <span v-if="app.alertCount > 0" class="badge badge-rose font-mono">
-          {{ app.alertCount }}
-        </span>
-      </router-link>
+      <NotificationCenterPopover />
 
       <button
         type="button"
@@ -76,9 +68,5 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
   display: inline-flex;
   align-items: center;
   gap: 8px;
-}
-
-.alert-bell-btn {
-  gap: 5px;
 }
 </style>

@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { listIncidents } from '@/api/alerts';
+import { listPlaybooks } from '@/api/automation';
+import { listClusters, listHosts } from '@/api/hosts';
+import { listWorkloads } from '@/api/workloads';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
+import { useTerminalStore } from '@/stores/terminalStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 
 interface PaletteEntry {
@@ -24,11 +29,111 @@ const emit = defineEmits<{
 const router = useRouter();
 const app = useAppStore();
 const auth = useAuthStore();
+const terminalStore = useTerminalStore();
 
 const query = ref('');
 const selectedIndex = ref(0);
+const loadingLive = ref(false);
+const liveEntries = ref<PaletteEntry[]>([]);
 const inputRef = ref<HTMLInputElement | null>(null);
 let previousFocused: HTMLElement | null = null;
+let fetchController: AbortController | null = null;
+
+function cancelLiveFetch(): void {
+  if (fetchController) {
+    fetchController.abort();
+    fetchController = null;
+  }
+}
+
+async function loadLiveEntities(): Promise<void> {
+  if (!auth.isAuthenticated || !auth.workspaceId.trim()) {
+    liveEntries.value = [];
+    return;
+  }
+  cancelLiveFetch();
+  const controller = new AbortController();
+  fetchController = controller;
+  loadingLive.value = true;
+
+  try {
+    const [hostsRes, clustersRes, workloadsRes, incidentsRes, playbooksRes] =
+      await Promise.all([
+        listHosts({ limit: 25 }, controller.signal).catch(() => null),
+        listClusters(25, controller.signal).catch(() => null),
+        listWorkloads({ limit: 25 }, controller.signal).catch(() => null),
+        listIncidents({ status: 'open', limit: 15 }, controller.signal).catch(() => null),
+        listPlaybooks({ limit: 15 }, controller.signal).catch(() => null),
+      ]);
+
+    if (controller.signal.aborted) return;
+
+    const dynamic: PaletteEntry[] = [];
+
+    if (hostsRes && Array.isArray(hostsRes.data)) {
+      for (const h of hostsRes.data) {
+        dynamic.push({
+          id: `host:${h.id}`,
+          label: `${h.hostname} (${h.status})`,
+          group: 'Host',
+          to: `/hosts?tab=hosts&q=${encodeURIComponent(h.hostname)}`,
+        });
+      }
+    }
+
+    if (clustersRes && Array.isArray(clustersRes.data)) {
+      for (const c of clustersRes.data) {
+        dynamic.push({
+          id: `cluster:${c.id}`,
+          label: `${c.name} (${c.kind})`,
+          group: 'Cluster',
+          to: `/hosts?tab=clusters&q=${encodeURIComponent(c.name)}`,
+        });
+      }
+    }
+
+    if (workloadsRes?.data && Array.isArray(workloadsRes.data.items)) {
+      for (const w of workloadsRes.data.items) {
+        const nsSuffix = w.namespace ? ` · ${w.namespace}` : '';
+        dynamic.push({
+          id: `workload:${w.id}`,
+          label: `${w.name}${nsSuffix}`,
+          group: 'Workload',
+          to: '/workloads',
+        });
+      }
+    }
+
+    if (incidentsRes && Array.isArray(incidentsRes.data)) {
+      for (const inc of incidentsRes.data) {
+        dynamic.push({
+          id: `incident:${inc.id}`,
+          label: inc.title,
+          group: 'Incident',
+          to: `/alerts?tab=incidents&incident=${encodeURIComponent(inc.id)}`,
+        });
+      }
+    }
+
+    if (playbooksRes && Array.isArray(playbooksRes.data)) {
+      for (const pb of playbooksRes.data) {
+        dynamic.push({
+          id: `playbook:${pb.id}`,
+          label: pb.name,
+          group: 'Playbook',
+          to: '/automation',
+        });
+      }
+    }
+
+    liveEntries.value = dynamic;
+  } finally {
+    if (fetchController === controller) {
+      fetchController = null;
+    }
+    loadingLive.value = false;
+  }
+}
 
 const entries = computed<PaletteEntry[]>(() => {
   const base: PaletteEntry[] = [
@@ -55,7 +160,16 @@ const entries = computed<PaletteEntry[]>(() => {
       to: '/settings',
     });
   }
-  return base;
+  if (terminalStore.tabs.length > 0) {
+    const isCollapsed = terminalStore.dockMode === 'minimized' || terminalStore.dockMode === 'hidden';
+    base.push({
+      id: 'toggle-dock',
+      label: isCollapsed ? 'Show Terminal Dock' : 'Minimize Terminal Dock',
+      group: 'Terminal',
+      action: () => terminalStore.setDockMode(isCollapsed ? 'open' : 'minimized'),
+    });
+  }
+  return [...base, ...liveEntries.value];
 });
 
 const filteredEntries = computed(() => {
@@ -103,9 +217,12 @@ watch(
       previousFocused =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       window.addEventListener('keydown', onKeydown);
+      void loadLiveEntities();
       await nextTick();
       inputRef.value?.focus();
     } else {
+      cancelLiveFetch();
+      liveEntries.value = [];
       window.removeEventListener('keydown', onKeydown);
       previousFocused?.focus();
       previousFocused = null;
@@ -115,6 +232,7 @@ watch(
 );
 
 onUnmounted(() => {
+  cancelLiveFetch();
   window.removeEventListener('keydown', onKeydown);
 });
 
@@ -146,8 +264,9 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
             v-model="query"
             type="text"
             class="palette-input"
-            placeholder="Navigate to route or run action..."
+            placeholder="Jump to route, host, workload, playbook..."
           />
+          <span v-if="loadingLive" class="spinner" aria-hidden="true" />
           <button
             type="button"
             class="btn btn-ghost btn-xs"
@@ -174,7 +293,7 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
               :class="{ 'is-selected': idx === selectedIndex }"
               @click="runEntry(entry)"
             >
-              <span>{{ entry.label }}</span>
+              <span class="truncate">{{ entry.label }}</span>
               <span class="badge badge-neutral font-mono">{{ entry.group }}</span>
             </button>
           </li>
@@ -186,7 +305,7 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
 
 <style scoped>
 .palette-dialog {
-  width: min(520px, 95vw);
+  width: min(560px, 95vw);
   padding: 0;
   overflow: hidden;
 }
@@ -205,6 +324,7 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
 
 .palette-input {
   flex: 1;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: var(--text-primary);
@@ -219,7 +339,7 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
   list-style: none;
   margin: 0;
   padding: 8px;
-  max-height: 320px;
+  max-height: 360px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

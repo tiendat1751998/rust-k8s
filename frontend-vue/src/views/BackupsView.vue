@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   deleteBackupPolicy,
+  getBackupStorageSummary,
   listBackupPolicies,
   listBackupRuns,
   triggerBackupPolicy,
@@ -11,6 +12,7 @@ import {
   type BackupPolicyDto,
   type BackupRunDto,
   type BackupRunStatus,
+  type BackupStorageSummaryDto,
   type RestoreRunResponse,
 } from '@/api/backups';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
@@ -25,6 +27,7 @@ import SnapshotsTab from '@/components/backups/SnapshotsTab.vue';
 import PoliciesTab from '@/components/backups/PoliciesTab.vue';
 import StorageTab from '@/components/backups/StorageTab.vue';
 import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
+import BackupJobLogDrawer from '@/components/backups/BackupJobLogDrawer.vue';
 import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
 
@@ -44,6 +47,7 @@ const runsHasMore = ref(false);
 const policies = ref<BackupPolicyDto[]>([]);
 const hosts = ref<HostSummaryDto[]>([]);
 const settings = ref<WorkspaceSettingsDto | null>(null);
+const storageSummary = ref<BackupStorageSummaryDto | null>(null);
 
 const loading = ref(true);
 const busyId = ref<string | null>(null);
@@ -54,10 +58,31 @@ const statusFilter = ref<'all' | BackupRunStatus>('all');
 const policyDrawerOpen = ref(false);
 const editingPolicy = ref<BackupPolicyDto | null>(null);
 const restoreTarget = ref<BackupRunDto | null>(null);
+const restoreModalMode = ref<'restore' | 'rollback'>('restore');
+const logTargetId = ref<string | null>(null);
+const logTargetSnapshot = ref<BackupRunDto | null>(null);
 
 let controller: AbortController | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInFlight = false;
+
+function isValidStorageSummary(raw: unknown): raw is BackupStorageSummaryDto {
+  return Boolean(
+    raw &&
+      typeof raw === 'object' &&
+      !Array.isArray(raw) &&
+      Array.isArray((raw as BackupStorageSummaryDto).destinations),
+  );
+}
+
+function upsertRunInList(nextRun: BackupRunDto): void {
+  const idx = runs.value.findIndex((r) => r.id === nextRun.id);
+  if (idx >= 0) {
+    runs.value = runs.value.map((r) => (r.id === nextRun.id ? nextRun : r));
+  } else {
+    runs.value = [nextRun, ...runs.value];
+  }
+}
 
 watch(
   () => route.query.tab,
@@ -78,16 +103,34 @@ const policiesById = computed(() => {
   return m;
 });
 
-const hasActiveRuns = computed(() => runs.value.some((r) => r.status === 'queued' || r.status === 'running'));
+const activeLogRun = computed(() => {
+  if (!logTargetId.value) return null;
+  return runs.value.find((r) => r.id === logTargetId.value) ?? logTargetSnapshot.value;
+});
 
-watch(hasActiveRuns, (active) => {
+const activeLogPolicy = computed(() =>
+  activeLogRun.value ? policiesById.value.get(activeLogRun.value.policy_id) ?? null : null,
+);
+
+const restorePolicy = computed(() =>
+  restoreTarget.value ? policiesById.value.get(restoreTarget.value.policy_id) ?? null : null,
+);
+
+const hasActiveRuns = computed(() =>
+  runs.value.some((r) => r.status === 'queued' || r.status === 'running'),
+);
+
+watch(hasActiveRuns, (active, prevActive) => {
   if (active && !pollTimer) {
     pollTimer = setInterval(() => {
       void refreshRunsOnly();
-    }, 3000);
+    }, 2000);
   } else if (!active && pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+    if (prevActive) {
+      void refreshStorageSummaryOnly();
+    }
   }
 });
 
@@ -97,7 +140,9 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
   const enabledPols = policies.value.filter((p) => p.enabled).length;
   const s3Count = policies.value.filter((p) => p.dest_kind === 's3_worm').length;
   const nfsCount = policies.value.filter((p) => p.dest_kind === 'local_nfs').length;
-  const totalBytes = runs.value.reduce((acc, r) => acc + (r.bytes_compressed ?? 0), 0);
+  const totalBytes = storageSummary.value
+    ? storageSummary.value.total_bytes_compressed
+    : runs.value.reduce((acc, r) => acc + (r.bytes_compressed ?? 0), 0);
   return [
     {
       key: 'runs',
@@ -107,58 +152,118 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
     },
     { key: 'policies', label: 'Active Policies', value: `${enabledPols} / ${policies.value.length}`, tone: 'neutral' },
     { key: 'dests', label: 'Destinations', value: `${s3Count} S3 / ${nfsCount} NFS`, tone: 'neutral' },
-    { key: 'bytes', label: 'Total Compressed', value: totalBytes > 0 ? formatBytes(totalBytes) : '--', tone: 'neutral' },
+    {
+      key: 'bytes',
+      label: 'Total Compressed',
+      value: totalBytes > 0 ? formatBytes(totalBytes) : storageSummary.value ? '0 B' : '--',
+      tone: 'neutral',
+    },
   ];
 });
 
 const tabs = computed(() => [
   { id: 'snapshots', label: 'Snapshots', count: runs.value.length },
   { id: 'policies', label: 'Policies', count: policies.value.length },
-  { id: 'storage', label: 'Targets & X25519 Keys' },
+  { id: 'storage', label: 'Storage & X25519 Keys' },
 ]);
+
+async function refreshStorageSummaryOnly(): Promise<void> {
+  const reqWs = auth.workspaceId;
+  const reqSignal = controller?.signal;
+  try {
+    const res = await getBackupStorageSummary(reqSignal);
+    if (reqSignal?.aborted || auth.workspaceId !== reqWs) return;
+    if (isValidStorageSummary(res.data)) {
+      storageSummary.value = res.data;
+    }
+  } catch {
+    // Non-fatal background refresh; primary loadAll surfaces errors with Retry.
+  }
+}
 
 async function refreshRunsOnly(): Promise<void> {
   if (pollInFlight) return;
+  const reqWs = auth.workspaceId;
+  const reqController = controller;
   pollInFlight = true;
   try {
-    const res = await listBackupRuns({ limit: 100 }, controller?.signal);
+    const res = await listBackupRuns({ limit: 100 }, reqController?.signal);
+    if (reqController?.signal.aborted || auth.workspaceId !== reqWs) return;
     runs.value = Array.isArray(res.data) ? res.data : [];
     runsCursor.value = res.meta.next_cursor ?? null;
     runsHasMore.value = Boolean(res.meta.has_more);
   } catch (err) {
-    if (!isAbortError(err)) {
+    if (!isAbortError(err) && auth.workspaceId === reqWs && !reqController?.signal.aborted) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to refresh backup runs.';
     }
   } finally {
-    pollInFlight = false;
+    if (controller === reqController) {
+      pollInFlight = false;
+    }
   }
 }
 
 async function loadAll(): Promise<void> {
   controller?.abort();
-  controller = new AbortController();
+  const reqController = new AbortController();
+  controller = reqController;
+  const reqWs = auth.workspaceId;
   loading.value = true;
   errorMessage.value = null;
   try {
-    const [runRes, polRes, hostRes, setRes] = await Promise.all([
-      listBackupRuns({ limit: 100 }, controller.signal),
-      listBackupPolicies({ limit: 100 }, controller.signal),
-      listHosts({ limit: 100 }, controller.signal).catch(() => null),
-      auth.isAdmin ? getWorkspaceSettings(controller.signal).catch(() => null) : Promise.resolve(null),
+    const [runRes, polRes, sumRes, hostRes, setRes] = await Promise.all([
+      listBackupRuns({ limit: 100 }, reqController.signal),
+      listBackupPolicies({ limit: 100 }, reqController.signal),
+      getBackupStorageSummary(reqController.signal).catch(() => null),
+      listHosts({ limit: 100 }, reqController.signal).catch(() => null),
+      auth.isAdmin ? getWorkspaceSettings(reqController.signal).catch(() => null) : Promise.resolve(null),
     ]);
+    if (reqController.signal.aborted || auth.workspaceId !== reqWs) return;
     runs.value = Array.isArray(runRes.data) ? runRes.data : [];
     runsCursor.value = runRes.meta.next_cursor ?? null;
     runsHasMore.value = Boolean(runRes.meta.has_more);
     policies.value = Array.isArray(polRes.data) ? polRes.data : [];
+    storageSummary.value = sumRes && isValidStorageSummary(sumRes.data) ? sumRes.data : null;
     if (hostRes?.data) hosts.value = hostRes.data;
     settings.value = setRes?.data ?? null;
   } catch (err) {
-    if (isAbortError(err)) return;
+    if (isAbortError(err) || reqController.signal.aborted || auth.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load backup vault.';
   } finally {
-    loading.value = false;
+    if (controller === reqController) {
+      loading.value = false;
+    }
   }
 }
+
+watch(
+  () => auth.workspaceId,
+  (nextWs, prevWs) => {
+    if (!nextWs || nextWs === prevWs) return;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollInFlight = false;
+    controller?.abort();
+    runs.value = [];
+    runsCursor.value = null;
+    runsHasMore.value = false;
+    policies.value = [];
+    hosts.value = [];
+    settings.value = null;
+    storageSummary.value = null;
+    actionNotice.value = null;
+    errorMessage.value = null;
+    busyId.value = null;
+    policyDrawerOpen.value = false;
+    editingPolicy.value = null;
+    restoreTarget.value = null;
+    logTargetId.value = null;
+    logTargetSnapshot.value = null;
+    void loadAll();
+  },
+);
 
 async function loadMoreRuns(): Promise<void> {
   if (!runsCursor.value) return;
@@ -180,6 +285,7 @@ async function handleVerify(run: BackupRunDto): Promise<void> {
     const lockInfo = res.data.object_lock_mode ? ` (Object Lock: ${res.data.object_lock_mode})` : '';
     actionNotice.value = `Verified snapshot ${run.id.slice(0, 8)}${lockInfo}.`;
     await refreshRunsOnly();
+    await refreshStorageSummaryOnly();
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Snapshot verification failed.';
   } finally {
@@ -192,7 +298,10 @@ async function handleTriggerPolicy(pol: BackupPolicyDto): Promise<void> {
   errorMessage.value = null;
   try {
     const res = await triggerBackupPolicy(pol.id);
-    actionNotice.value = `Dispatched backup run ${res.data.id.slice(0, 8)} for "${pol.name}".`;
+    if (res.data && typeof res.data === 'object' && 'id' in res.data) {
+      upsertRunInList(res.data);
+      actionNotice.value = `Queued backup run ${res.data.id.slice(0, 8)} for "${pol.name}".`;
+    }
     await refreshRunsOnly();
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Failed to trigger backup policy.';
@@ -235,8 +344,36 @@ async function handleDeletePolicy(pol: BackupPolicyDto): Promise<void> {
   }
 }
 
+function handleOpenRestore(run: BackupRunDto): void {
+  restoreModalMode.value = 'restore';
+  restoreTarget.value = run;
+}
+
+function handleRollback(run: BackupRunDto): void {
+  restoreModalMode.value = 'rollback';
+  restoreTarget.value = run;
+}
+
+function handleOpenLogs(run: BackupRunDto): void {
+  logTargetSnapshot.value = run;
+  logTargetId.value = run.id;
+}
+
+function handleCloseLogs(): void {
+  logTargetId.value = null;
+  logTargetSnapshot.value = null;
+}
+
 function handleRestored(res: RestoreRunResponse): void {
-  actionNotice.value = `${res.dry_run ? 'Dry-run' : 'Live'} restore ${res.run.status}: ${res.message ?? res.run.id}`;
+  if (res.run && typeof res.run === 'object' && 'id' in res.run) {
+    upsertRunInList(res.run);
+  }
+  const verb = restoreModalMode.value === 'rollback'
+    ? 'Rollback'
+    : res.dry_run
+      ? 'Dry-run restore'
+      : 'Live restore';
+  actionNotice.value = `${verb} ${res.run.status}: ${res.message ?? res.run.id}`;
   void refreshRunsOnly();
 }
 
@@ -270,7 +407,7 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader
       title="Backups"
-      description="PostgreSQL (pg_dump) & Volume/Directory (.tar.zst) backups with env:* secret refs, X25519+AES-256-GCM, and S3 WORM / NFS targets."
+      description="PostgreSQL, MySQL/MariaDB, MongoDB, Valkey, and Volume Directory backups with env:* secret refs, X25519+AES-256-GCM, and S3 WORM / NFS targets."
     >
       <template #actions>
         <button
@@ -318,7 +455,9 @@ onUnmounted(() => {
       @update:search="search = $event"
       @update:status-filter="statusFilter = $event"
       @verify="handleVerify"
-      @restore="restoreTarget = $event"
+      @restore="handleOpenRestore"
+      @rollback="handleRollback"
+      @logs="handleOpenLogs"
       @open-policies="openPoliciesFromEmptyState"
       @retry="loadAll"
       @load-more="loadMoreRuns"
@@ -343,7 +482,15 @@ onUnmounted(() => {
       @retry="loadAll"
     />
 
-    <StorageTab v-else :policies="policies" :settings="settings" />
+    <StorageTab
+      v-else
+      :policies="policies"
+      :settings="settings"
+      :summary="storageSummary"
+      :loading="loading"
+      :error="errorMessage"
+      @retry="loadAll"
+    />
 
     <BackupPolicyDrawer
       :open="policyDrawerOpen"
@@ -354,9 +501,22 @@ onUnmounted(() => {
       @saved="loadAll"
     />
 
+    <BackupJobLogDrawer
+      :open="Boolean(activeLogRun)"
+      :run="activeLogRun"
+      :policy="activeLogPolicy"
+      :host-name="activeLogRun ? hostNames.get(activeLogRun.node_id) : undefined"
+      @close="handleCloseLogs"
+      @updated="upsertRunInList"
+    />
+
     <RestoreBackupModal
       :open="Boolean(restoreTarget)"
       :run="restoreTarget"
+      :mode="restoreModalMode"
+      :hosts="hosts"
+      :policy="restorePolicy"
+      :require-four-eyes="Boolean(settings?.require_four_eyes)"
       @close="restoreTarget = null"
       @restored="handleRestored"
     />

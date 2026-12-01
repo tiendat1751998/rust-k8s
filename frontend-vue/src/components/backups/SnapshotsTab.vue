@@ -5,7 +5,17 @@ import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import { backupDestLabel, backupDriverLabel, formatBytes, formatUtcTimestamp, triggerKindLabel, truncateDigest } from '@/utils/format';
+import {
+  backupDestLabel,
+  backupDriverLabel,
+  backupPhaseLabel,
+  backupStatusLabel,
+  formatBytes,
+  formatRateBytes,
+  formatUtcTimestamp,
+  triggerKindLabel,
+  truncateDigest,
+} from '@/utils/format';
 
 const STATUS_FILTER_OPTIONS: { value: 'all' | BackupRunStatus; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -13,7 +23,22 @@ const STATUS_FILTER_OPTIONS: { value: 'all' | BackupRunStatus; label: string }[]
   { value: 'running', label: 'Running' },
   { value: 'queued', label: 'Queued' },
   { value: 'failed', label: 'Failed' },
+  { value: 'archived', label: 'Archived' },
 ];
+
+const PHASE_PCT: Record<string, number> = {
+  queued: 8,
+  preflight: 16,
+  dumping: 45,
+  encrypting: 68,
+  uploading: 84,
+  verifying: 93,
+  restoring: 62,
+  swapping: 88,
+  rolled_back: 100,
+  completed: 100,
+  failed: 100,
+};
 
 const props = defineProps<{
   runs: BackupRunDto[];
@@ -34,6 +59,8 @@ const emit = defineEmits<{
   'update:statusFilter': [value: 'all' | BackupRunStatus];
   verify: [run: BackupRunDto];
   restore: [run: BackupRunDto];
+  rollback: [run: BackupRunDto];
+  logs: [run: BackupRunDto];
   'open-policies': [];
   retry: [];
   'load-more': [];
@@ -49,9 +76,9 @@ const columns: TableColumn[] = [
   { key: 'started_at', label: 'Run / Started', mono: true },
   { key: 'policy', label: 'Policy & Node' },
   { key: 'driver', label: 'Driver & Dest' },
-  { key: 'size', label: 'Size', align: 'right', mono: true },
+  { key: 'size', label: 'Size & Rate', align: 'right', mono: true },
   { key: 'sha256', label: 'SHA-256', mono: true },
-  { key: 'status', label: 'Status' },
+  { key: 'status', label: 'Status & Phase' },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
@@ -65,16 +92,35 @@ const filteredRuns = computed(() => {
     return (
       run.id.toLowerCase().includes(q) ||
       (pol?.name ?? '').toLowerCase().includes(q) ||
+      backupDriverLabel(pol?.driver).toLowerCase().includes(q) ||
       node.toLowerCase().includes(q)
     );
   });
 });
+
+const runsById = computed(() => {
+  const m = new Map<string, BackupRunDto>();
+  for (const run of props.runs) m.set(run.id, run);
+  return m;
+});
+
+const isActiveRun = (r: BackupRunDto): boolean => r.status === 'queued' || r.status === 'running';
+
+const phaseWidthPct = (r: BackupRunDto): number => PHASE_PCT[r.phase ?? r.status] ?? 40;
 
 const canVerify = (r: BackupRunDto): boolean =>
   props.isOperatorOrHigher && r.status === 'succeeded' && Boolean(r.artifact_uri) && Boolean(r.sha256_manifest);
 
 const canRestore = (r: BackupRunDto): boolean =>
   props.isAdmin && r.status === 'succeeded' && (r.trigger_kind === 'cron' || r.trigger_kind === 'manual');
+
+const canRollback = (r: BackupRunDto): boolean => {
+  if (!props.isAdmin || isActiveRun(r) || r.trigger_kind !== 'restore' || !r.pre_restore_run_id) {
+    return false;
+  }
+  const preRun = runsById.value.get(r.pre_restore_run_id);
+  return preRun ? preRun.status === 'succeeded' : true;
+};
 
 async function copySha256(run: BackupRunDto): Promise<void> {
   if (!run.sha256_manifest) return;
@@ -104,7 +150,7 @@ onUnmounted(() => {
 
     <FilterToolbar
       :search="search"
-      search-placeholder="Search run ID, policy, or node..."
+      search-placeholder="Search run ID, policy, driver, or node..."
       @update:search="emit('update:search', $event)"
     >
       <template #filters>
@@ -129,7 +175,7 @@ onUnmounted(() => {
       :loading="loading"
       :error="error"
       empty-title="No backup snapshots yet"
-      empty-description="Create an encrypted backup policy targeting PostgreSQL or host volumes."
+      empty-description="Create an encrypted backup policy targeting PostgreSQL, MySQL/MariaDB, MongoDB, Valkey, or Volume Directories."
       @retry="emit('retry')"
     >
       <template #empty-actions>
@@ -140,7 +186,11 @@ onUnmounted(() => {
 
       <template #cell-started_at="{ row }">
         <div class="cell-col">
-          <span>{{ asRun(row).id.slice(0, 8) }} · {{ triggerKindLabel(asRun(row).trigger_kind) }}</span>
+          <div class="meta-line">
+            <span>{{ asRun(row).id.slice(0, 8) }}</span>
+            <span v-if="asRun(row).trigger_kind === 'pre_restore'" class="badge badge-neutral">Pre-Restore</span>
+            <span v-else>· {{ triggerKindLabel(asRun(row).trigger_kind) }}</span>
+          </div>
           <span class="sub-copy">{{ formatUtcTimestamp(asRun(row).started_at) }}</span>
         </div>
       </template>
@@ -162,15 +212,32 @@ onUnmounted(() => {
           <span>
             {{ backupDriverLabel(policiesById.get(asRun(row).policy_id)?.driver) }} · {{ backupDestLabel(policiesById.get(asRun(row).policy_id)?.dest_kind) }}
           </span>
-          <span class="sub-copy enc-tag font-mono">
-            <BaseIcon name="shield" :size="11" />
-            <span>Zstd · X25519 + AES-256-GCM</span>
-          </span>
+          <div class="meta-line">
+            <StatusDot
+              v-if="asRun(row).verified_at"
+              status="verified"
+              label="Verified"
+              :title="formatUtcTimestamp(asRun(row).verified_at)"
+            />
+            <span v-else class="sub-copy font-mono">X25519 + AES-256-GCM</span>
+          </div>
         </div>
       </template>
 
       <template #cell-size="{ row }">
-        {{ formatBytes(asRun(row).bytes_compressed) }} / {{ formatBytes(asRun(row).bytes_uncompressed) }}
+        <div v-if="isActiveRun(asRun(row))" class="cell-col text-right">
+          <span>{{ formatBytes(asRun(row).progress_bytes ?? 0) }}</span>
+          <span class="sub-copy">
+            {{
+              asRun(row).throughput_bps !== null && asRun(row).throughput_bps !== undefined
+                ? formatRateBytes(asRun(row).throughput_bps)
+                : backupPhaseLabel(asRun(row).phase ?? asRun(row).status)
+            }}
+          </span>
+        </div>
+        <span v-else>
+          {{ formatBytes(asRun(row).bytes_compressed) }} / {{ formatBytes(asRun(row).bytes_uncompressed) }}
+        </span>
       </template>
 
       <template #cell-sha256="{ row }">
@@ -190,13 +257,40 @@ onUnmounted(() => {
 
       <template #cell-status="{ row }">
         <div class="cell-col">
-          <StatusDot :status="asRun(row).status" />
-          <span v-if="asRun(row).error_message" class="err-hint">{{ asRun(row).error_message }}</span>
+          <div class="meta-line">
+            <StatusDot :status="asRun(row).status" :label="backupStatusLabel(asRun(row).status)" />
+            <span v-if="asRun(row).phase === 'rolled_back'" class="badge badge-amber">Rolled Back</span>
+            <span v-else-if="isActiveRun(asRun(row))" class="badge badge-neutral">
+              {{ backupPhaseLabel(asRun(row).phase ?? asRun(row).status) }}
+            </span>
+          </div>
+          <div
+            v-if="isActiveRun(asRun(row))"
+            class="mini-progress-track"
+            role="progressbar"
+            :aria-label="`Progress for ${asRun(row).id}`"
+            :aria-valuenow="phaseWidthPct(asRun(row))"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="mini-progress-fill" :style="{ width: `${phaseWidthPct(asRun(row))}%` }" />
+          </div>
+          <span v-if="asRun(row).error_message" class="err-hint" :title="asRun(row).error_message ?? undefined">
+            {{ asRun(row).error_message }}
+          </span>
         </div>
       </template>
 
       <template #cell-actions="{ row }">
         <div class="row-actions">
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-testid="backup-logs-btn"
+            @click="emit('logs', asRun(row))"
+          >
+            Logs
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -215,26 +309,41 @@ onUnmounted(() => {
           >
             Restore
           </button>
+          <button
+            v-if="canRollback(asRun(row))"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="backup-rollback-btn"
+            :disabled="busyRunId === asRun(row).id"
+            @click="emit('rollback', asRun(row))"
+          >
+            Rollback
+          </button>
         </div>
       </template>
 
       <template #mobile-card="{ row }">
         <div class="m-head">
           <span class="font-semibold">{{ policiesById.get(asRun(row).policy_id)?.name ?? asRun(row).id.slice(0, 8) }}</span>
-          <StatusDot :status="asRun(row).status" />
+          <div class="meta-line">
+            <StatusDot :status="asRun(row).status" :label="backupStatusLabel(asRun(row).status)" />
+            <span v-if="asRun(row).phase === 'rolled_back'" class="badge badge-amber">Rolled Back</span>
+          </div>
         </div>
         <div class="sub-copy font-mono">
-          {{ triggerKindLabel(asRun(row).trigger_kind) }} · {{ formatBytes(asRun(row).bytes_compressed) }} · {{ truncateDigest(asRun(row).sha256_manifest) }}
+          {{ triggerKindLabel(asRun(row).trigger_kind) }}
+          <template v-if="isActiveRun(asRun(row))">
+            · {{ backupPhaseLabel(asRun(row).phase ?? asRun(row).status) }} · {{ formatBytes(asRun(row).progress_bytes ?? 0) }}
+          </template>
+          <template v-else>
+            · {{ formatBytes(asRun(row).bytes_compressed) }} · {{ truncateDigest(asRun(row).sha256_manifest) }}
+          </template>
+        </div>
+        <div v-if="asRun(row).verified_at" class="meta-line">
+          <StatusDot status="verified" label="Verified" />
         </div>
         <div class="row-actions">
-          <button
-            v-if="asRun(row).sha256_manifest"
-            type="button"
-            class="btn btn-ghost btn-xs"
-            @click="copySha256(asRun(row))"
-          >
-            {{ copiedRunId === asRun(row).id ? 'Copied' : 'Copy SHA-256' }}
-          </button>
+          <button type="button" class="btn btn-ghost btn-xs" @click="emit('logs', asRun(row))">Logs</button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -251,6 +360,15 @@ onUnmounted(() => {
           >
             Restore
           </button>
+          <button
+            v-if="canRollback(asRun(row))"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :disabled="busyRunId === asRun(row).id"
+            @click="emit('rollback', asRun(row))"
+          >
+            Rollback
+          </button>
         </div>
       </template>
     </OperationalTable>
@@ -265,11 +383,31 @@ onUnmounted(() => {
 
 <style scoped>
 .tab-stack { display: flex; flex-direction: column; gap: 12px; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; }
+.cell-col { display: flex; flex-direction: column; gap: 3px; }
 .meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.enc-tag { display: inline-flex; align-items: center; gap: 4px; color: var(--color-status-online); }
-.err-hint { font-size: 11px; color: var(--color-status-offline); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-progress-track {
+  width: 110px;
+  max-width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background-color: var(--color-surface-active);
+  overflow: hidden;
+}
+.mini-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--color-primary);
+  transition: width 0.25s ease;
+}
+.err-hint {
+  font-size: 11px;
+  color: var(--color-status-offline);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sha-cell { display: inline-flex; align-items: center; gap: 4px; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

@@ -2,15 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
-import { defineComponent, nextTick } from 'vue';
+import { nextTick } from 'vue';
+import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
-import { useTerminalWs } from '@/composables/useTerminalWs';
+import { useTerminalStore } from '@/stores/terminalStore';
 
 const TEST_WORKSPACE_ID = 'ffffffff-1111-2222-3333-444444444444';
+const SECOND_WORKSPACE_ID = 'eeeeeeee-1111-2222-3333-444444444444';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
 import OverviewView from '@/views/OverviewView.vue';
-import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
+import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
+import SaturationTrendsCanvas, { UPLOT_MAX_POINTS } from '@/components/overview/SaturationTrendsCanvas.vue';
 import HostsView from '@/views/HostsView.vue';
 import WorkloadsView from '@/views/WorkloadsView.vue';
 import LogsView from '@/views/LogsView.vue';
@@ -94,7 +97,20 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     document.body.innerHTML = '';
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    if (typeof globalThis.Path2D === 'undefined') {
+      vi.stubGlobal(
+        'Path2D',
+        class JsdomPath2D {
+          moveTo() {}
+          lineTo() {}
+          rect() {}
+          arc() {}
+          bezierCurveTo() {}
+          closePath() {}
+          addPath() {}
+        },
+      );
+    }
   });
 
   afterEach(() => {
@@ -257,7 +273,10 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(ptyWs?.url).not.toContain('ticket=');
     expect(ptyWs?.url).not.toContain('pty-ticket-1');
     expect(ptyWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.pty-ticket-1']);
-    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
+    const terminalStore = useTerminalStore();
+    expect(terminalStore.tabs.some((t) => t.id === 'pty:h-2' && t.kind === 'pty' && t.defaultTimeoutSecs === 30 * 60 && !t.idleResetOnActivity)).toBe(true);
+    expect(wrapper.find('.terminal-dock').exists()).toBe(true);
+    terminalStore.closeTab('pty:h-2');
     await nextTick();
 
     await hostsView.findAll('[role="tab"]')[1].trigger('click');
@@ -427,6 +446,8 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
 
     const execBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
     expect(execBtn).toBeDefined();
+    // Double-click sends single ws-ticket request until resolved
+    await execBtn!.trigger('click');
     await execBtn!.trigger('click');
     await flushPromises();
 
@@ -435,11 +456,38 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(execWs?.url).not.toContain('ticket=');
     expect(execWs?.url).not.toContain('exec-ticket-9');
     expect(execWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.exec-ticket-9']);
+    expect(execWsPayloads.filter((p) => p.target_id === 'web-1')).toHaveLength(1);
     expect(execWsPayloads[0]).toEqual({ scope: 'exec', target_id: 'web-1' });
-    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
-    await nextTick();
 
-    await wrapper.findAll('[role="tab"]')[2].trigger('click');
+    const terminalStore = useTerminalStore();
+    const dockerTab = terminalStore.tabs.find((t) => t.id === 'exec:container:n-1:web-1');
+    expect(dockerTab?.defaultTimeoutSecs).toBe(15 * 60);
+    expect(dockerTab?.idleResetOnActivity).toBe(true);
+    expect(typeof dockerTab?.onReconnect).toBe('function');
+
+    // Navigate from /workloads -> /logs while Exec tab stays open in TerminalBottomDock
+    await router.push('/logs');
+    await flushPromises();
+    expect(terminalStore.tabs.some((t) => t.id === 'exec:container:n-1:web-1')).toBe(true);
+    expect(execWs?.readyState).toBe(1);
+
+    // Hide dock and re-open without losing xterm container mount
+    terminalStore.setDockMode('hidden');
+    await nextTick();
+    expect(wrapper.find('.terminal-dock [role="presentation"]').exists()).toBe(true);
+    terminalStore.setDockMode('open');
+    await nextTick();
+    expect(wrapper.find('.terminal-dock canvas').exists()).toBe(true);
+
+    // Disconnect and reconnect fetches fresh ws-ticket via onReconnect
+    terminalStore.disconnectTab('exec:container:n-1:web-1');
+    await nextTick();
+    await terminalStore.reconnectTab('exec:container:n-1:web-1');
+    await flushPromises();
+    expect(execWsPayloads.filter((p) => p.target_id === 'web-1')).toHaveLength(2);
+
+    // Navigate back to /workloads?tab=explorer and test K8s pod Exec WS with Step-Up
+    await router.push('/workloads?tab=explorer');
     await flushPromises();
     const k8sExecBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
     await k8sExecBtn!.trigger('click');
@@ -460,12 +508,186 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(k8sWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.exec-ticket-k8s']);
     wrapper.unmount();
 
-    const TermHarness = defineComponent({ setup: () => useTerminalWs(60, false), render: () => null });
-    const termWrapper = mount(TermHarness);
-    termWrapper.vm.connect('ws://localhost:3000/api/v1/test');
+    // Direct terminalStore protocol verification
+    const freshStore = useTerminalStore();
+    freshStore.openSession({ id: 'pty:direct-1', kind: 'pty', title: 'Direct', wsUrl: 'ws://localhost:3000/api/v1/test' });
     expect(MockWebSocket.instances.at(-1)?.protocols).toEqual(['k8sagents-v1']);
-    termWrapper.vm.connect('ws://localhost:3000/api/v1/test', 'term-ticket-2');
+    freshStore.openSession({ id: 'pty:direct-2', kind: 'pty', title: 'Direct 2', wsUrl: 'ws://localhost:3000/api/v1/test', ticket: 'term-ticket-2' });
     expect(MockWebSocket.instances.at(-1)?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.term-ticket-2']);
-    termWrapper.unmount();
+    freshStore.closeAll();
+  });
+
+  it('OnboardingChecklistCard computes real API progress, gates settings on admin, skips viewer, persists dismiss per workspace, and auto-hides on 4/4', async () => {
+    const auth = useAuthStore();
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/');
+    await router.isReady();
+
+    // 1. Viewer: never sees onboarding checklist and never fetches alert rules / backup policies / settings
+    auth.setSession('jwt-view', makeUser('viewer'));
+    const viewerUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      viewerUrls.push(url);
+      if (url.includes('/api/v1/metrics/overview')) {
+        return jsonRes({ data: { total_nodes: 0, online_nodes: 0, degraded_nodes: 0, offline_nodes: 0, avg_cpu_pct: null, total_mem_used_bytes: null, total_mem_total_bytes: null, checked_at: null, nodes: [] }, meta: { request_id: 'r' } });
+      }
+      if (url.includes('/api/v1/workloads')) return jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r' } });
+      if (url.endsWith('/readyz')) return jsonRes({ status: 'ready', checks: { tunnel_hub: 'ok' }, stale: false });
+      return jsonRes({ data: [], meta: { request_id: 'r' } });
+    });
+    const viewerWrap = mount(OverviewView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(viewerWrap.findComponent(OnboardingChecklistCard).exists()).toBe(false);
+    expect(viewerUrls.some((u) => u.includes('/api/v1/alerts/rules') || u.includes('/api/v1/backups/policies') || u.includes('/api/v1/settings'))).toBe(false);
+    viewerWrap.unmount();
+
+    // 2. Operator without TOTP: sees 0/4 with /settings?tab=security link and does NOT call /api/v1/settings
+    auth.setSession('jwt-op', { ...makeUser('operator'), totp_enabled: false });
+    const opUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      opUrls.push(url);
+      if (url.includes('/api/v1/metrics/overview')) {
+        return jsonRes({ data: { total_nodes: 0, online_nodes: 0, degraded_nodes: 0, offline_nodes: 0, avg_cpu_pct: null, total_mem_used_bytes: null, total_mem_total_bytes: null, checked_at: null, nodes: [] }, meta: { request_id: 'r' } });
+      }
+      if (url.includes('/api/v1/workloads')) return jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r' } });
+      if (url.endsWith('/readyz')) return jsonRes({ status: 'ready', checks: { tunnel_hub: 'ok' }, stale: false });
+      return jsonRes({ data: [], meta: { request_id: 'r' } });
+    });
+    const opWrap = mount(OverviewView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(opUrls.some((u) => u.includes('/api/v1/settings'))).toBe(false);
+    const opCard = opWrap.findComponent(OnboardingChecklistCard);
+    expect(opCard.exists()).toBe(true);
+    expect(opCard.find('ol').exists()).toBe(true);
+    expect(opCard.find('[role="progressbar"]').attributes('aria-valuenow')).toBe('0');
+    expect(opCard.find('a[href="/settings?tab=security"]').exists()).toBe(true);
+    expect(opCard.find('a[href="/hosts"]').exists()).toBe(true);
+    expect(opCard.find('a[href="/alerts?tab=rules"]').exists()).toBe(true);
+    expect(opCard.find('a[href="/backups?tab=policies"]').exists()).toBe(true);
+    expect(opCard.text()).toContain('Pending');
+
+    // Dismiss persists per workspace and exposes compact re-open button
+    await opCard.find('[data-testid="onboarding-dismiss-btn"]').trigger('click');
+    await nextTick();
+    expect(localStorage.getItem(`k8sagents_onboarding_dismissed:${TEST_WORKSPACE_ID}`)).toBe('1');
+    expect(opCard.find('ol').exists()).toBe(false);
+    await opCard.find('[data-testid="onboarding-reopen-btn"]').trigger('click');
+    await nextTick();
+    expect(localStorage.getItem(`k8sagents_onboarding_dismissed:${TEST_WORKSPACE_ID}`)).toBeNull();
+    expect(opCard.find('ol').exists()).toBe(true);
+    opWrap.unmount();
+
+    // 3. Admin with 3/4 complete (settings webhook configured, 0 backup policies) -> 3/4, then 4/4 auto-hides
+    localStorage.setItem(`k8sagents_onboarding_dismissed:${SECOND_WORKSPACE_ID}`, '1');
+    auth.setSession('jwt-adm', makeUser('admin'));
+    let backupPoliciesCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/metrics/overview')) {
+        return jsonRes({ data: { total_nodes: 1, online_nodes: 1, degraded_nodes: 0, offline_nodes: 0, avg_cpu_pct: 20, total_mem_used_bytes: 1024, total_mem_total_bytes: 4096, checked_at: '2026-12-01T00:00:00Z', nodes: [makeOverviewNode('n-1', 'edge-01', true)] }, meta: { request_id: 'r' } });
+      }
+      if (url.includes('/api/v1/settings')) {
+        return jsonRes({ data: { workspace_id: TEST_WORKSPACE_ID, name: 'Default', webhook_url: 'https://hooks.example.com/1', retention: { raw_metrics_days: 7, metrics_1m_days: 30, audit_events_days: 365 } }, meta: { request_id: 'r' } });
+      }
+      if (url.includes('/api/v1/backups/policies')) {
+        return jsonRes({ data: backupPoliciesCount > 0 ? [{ id: 'bp-1' }] : [], meta: { request_id: 'r' } });
+      }
+      if (url.includes('/api/v1/workloads')) return jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r' } });
+      if (url.endsWith('/readyz')) return jsonRes({ status: 'ready', checks: { tunnel_hub: 'ok' }, stale: false });
+      return jsonRes({ data: [], meta: { request_id: 'r' } });
+    });
+    const admWrap = mount(OverviewView, { global: { plugins: [router] } });
+    await flushPromises();
+    const admCard = admWrap.findComponent(OnboardingChecklistCard);
+    expect(admCard.find('[role="progressbar"]').attributes('aria-valuenow')).toBe('3');
+    expect(admCard.find('a[href="/settings?tab=general"]').exists()).toBe(true);
+    expect(admCard.text()).toContain('Completed');
+
+    backupPoliciesCount = 1;
+    await admWrap.find('button').trigger('click');
+    await flushPromises();
+    expect(admWrap.find('[role="progressbar"]').exists()).toBe(false);
+    admWrap.unmount();
+  });
+
+  it('SaturationTrendsCanvas mounts real uPlot chart for >=2 samples, caps at UPLOT_MAX_POINTS, updates on theme switch, and shows honest empty state for <2 samples', async () => {
+    const app = useAppStore();
+    expect(UPLOT_MAX_POINTS).toBe(720);
+
+    const makePoint = (i: number) => ({
+      ts: new Date(Date.UTC(2026, 11, 1, 0, 0, i * 10)).toISOString(),
+      cpu_pct: 20 + (i % 50),
+      cpu_max_pct: null,
+      mem_used_bytes: 2 * 1024 ** 3,
+      mem_max_bytes: null,
+      mem_total_bytes: 8 * 1024 ** 3,
+      disk_used_bytes: 10 * 1024 ** 3,
+      disk_total_bytes: 100 * 1024 ** 3,
+      net_rx_bytes_sec: 4096,
+      net_tx_bytes_sec: 2048,
+      load_1m: 0.4,
+      sample_count: 1,
+    });
+
+    // < 2 points renders honest empty state and zero uPlot DOM
+    const wrapper = mount(SaturationTrendsCanvas, {
+      props: {
+        points: [makePoint(0)],
+        connectedAgents: 1,
+        tunnelHealthy: true,
+        avgRttMs: 3,
+      },
+      attachTo: document.body,
+    });
+    await nextTick();
+    expect(wrapper.text()).toContain('No telemetry samples in the last 15m window.');
+    expect(wrapper.find('.uplot').exists()).toBe(false);
+
+    // >= 2 points (and > 720 points capped cleanly) mounts real uPlot canvas
+    const largeSeries = Array.from({ length: 800 }, (_, i) => makePoint(i));
+    await wrapper.setProps({ points: largeSeries });
+    await flushPromises();
+    expect(wrapper.find('.uplot').exists()).toBe(true);
+    expect(wrapper.find('.uplot canvas').exists()).toBe(true);
+
+    // Theme switch rebuilds uPlot cleanly without errors
+    app.toggleTheme();
+    await flushPromises();
+    expect(wrapper.find('.uplot canvas').exists()).toBe(true);
+
+    // Dropping back to < 2 points destroys uPlot cleanly
+    await wrapper.setProps({ points: [] });
+    await flushPromises();
+    expect(wrapper.find('.uplot').exists()).toBe(false);
+    expect(wrapper.text()).toContain('No telemetry samples in the last 15m window.');
+
+    wrapper.unmount();
+  });
+
+  it('HostsView opens EnrollAgentModal from ?enroll=1 only for admin users', async () => {
+    const auth = useAuthStore();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonRes({ data: [], meta: { request_id: 'r' } }));
+
+    // Operator cannot trigger enroll modal via ?enroll=1
+    auth.setSession('jwt-op', makeUser('operator'));
+    const opRouter = createAppRouter(createMemoryHistory());
+    await opRouter.push('/hosts?enroll=1');
+    await opRouter.isReady();
+    const opHosts = mount(HostsView, { global: { plugins: [opRouter] }, attachTo: document.body });
+    await flushPromises();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    opHosts.unmount();
+
+    // Admin sees EnrollAgentModal open from ?enroll=1
+    auth.setSession('jwt-adm', makeUser('admin'));
+    const admRouter = createAppRouter(createMemoryHistory());
+    await admRouter.push('/hosts?enroll=1');
+    await admRouter.isReady();
+    const admHosts = mount(HostsView, { global: { plugins: [admRouter] }, attachTo: document.body });
+    await flushPromises();
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('Enroll');
+    admHosts.unmount();
   });
 });

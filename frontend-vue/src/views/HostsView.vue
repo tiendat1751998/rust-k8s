@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { apiClient } from '@/api/client';
+import { apiClient, requireWorkspaceId } from '@/api/client';
 import {
   deleteCluster,
   deleteHost,
@@ -19,6 +19,7 @@ import {
 } from '@/api/telemetry';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
+import { useTerminalStore } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
@@ -29,8 +30,8 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
-import HostPtyDrawer from '@/components/hosts/HostPtyDrawer.vue';
 import {
+  buildWsUrl,
   computeRatioPct,
   formatMemoryPair,
   formatPct,
@@ -43,6 +44,7 @@ import {
 const route = useRoute();
 const auth = useAuthStore();
 const app = useAppStore();
+const terminalStore = useTerminalStore();
 
 const activeTab = ref<string>(route.query.tab === 'clusters' ? 'clusters' : 'hosts');
 const hosts = ref<HostSummaryDto[]>([]);
@@ -58,8 +60,7 @@ const viewMode = ref<'table' | 'cards'>('table');
 const enrollModalOpen = ref(false);
 const clusterModalOpen = ref(false);
 const detailHost = ref<HostSummaryDto | null>(null);
-const ptyHost = ref<HostSummaryDto | null>(null);
-const ptyTicket = ref<string | null>(null);
+const openingPtyHostId = ref<string | null>(null);
 const testingClusterId = ref<string | null>(null);
 
 let controller: AbortController | null = null;
@@ -72,6 +73,17 @@ watch(
   (q) => {
     if (q === 'hosts' || q === 'clusters') activeTab.value = q;
   },
+);
+
+watch(
+  () => route.query.enroll,
+  (q) => {
+    if (q === '1' && auth.isAdmin) {
+      activeTab.value = 'hosts';
+      enrollModalOpen.value = true;
+    }
+  },
+  { immediate: true },
 );
 
 const metricsByNode = computed(() => {
@@ -196,14 +208,36 @@ async function runStepUp(
   }
 }
 
-const handleOpenPty = (host: HostSummaryDto): Promise<void> =>
-  !host.host_shell_enabled || !auth.isAdmin
-    ? Promise.resolve()
-    : runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
-        ptyTicket.value = await apiClient.getWsTicket('pty', host.id, token);
-        ptyHost.value = host;
-        detailHost.value = null;
+async function handleOpenPty(host: HostSummaryDto): Promise<void> {
+  if (!host.host_shell_enabled || !auth.isAdmin || openingPtyHostId.value === host.id) {
+    return;
+  }
+  openingPtyHostId.value = host.id;
+  try {
+    await runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
+      const workspaceId = requireWorkspaceId(auth.workspaceId);
+      const ticket = await apiClient.getWsTicket('pty', host.id, token);
+      const params = new URLSearchParams({
+        workspace_id: workspaceId,
+        cols: '120',
+        rows: '36',
       });
+      terminalStore.openSession({
+        id: `pty:${host.id}`,
+        kind: 'pty',
+        title: `PTY ${host.hostname}`,
+        subtitle: `${runtimeLabel(host.runtime_kind)} · 30m max`,
+        wsUrl: buildWsUrl(`/api/v1/hosts/${encodeURIComponent(host.id)}/pty?${params.toString()}`),
+        ticket,
+        defaultTimeoutSecs: 30 * 60,
+        idleResetOnActivity: false,
+      });
+      detailHost.value = null;
+    });
+  } finally {
+    openingPtyHostId.value = null;
+  }
+}
 
 const handleDrainHost = (host: HostSummaryDto): Promise<void> =>
   runStepUp(`Drain Node (${host.hostname})`, 'host.drain', host.id, async (token) => {
@@ -347,7 +381,6 @@ onUnmounted(() => controller?.abort());
     <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
     <ClusterModal :open="clusterModalOpen" @close="clusterModalOpen = false" @created="loadInventory" />
     <HostDetailDrawer :open="Boolean(detailHost)" :host="detailHost" :is-admin="auth.isAdmin" :is-operator-or-higher="auth.isOperatorOrHigher" @close="detailHost = null" @open-pty="handleOpenPty" @drain="handleDrainHost" />
-    <HostPtyDrawer :open="Boolean(ptyHost && ptyTicket)" :host="ptyHost" :ws-ticket="ptyTicket" @close="ptyHost = null; ptyTicket = null" />
   </div>
 </template>
 

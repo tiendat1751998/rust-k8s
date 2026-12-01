@@ -1,8 +1,21 @@
+<script lang="ts">
+export const UPLOT_MAX_POINTS = 720;
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import uPlot from 'uplot';
 import type { NodeMetricPoint } from '@/api/telemetry';
 import { useAppStore } from '@/stores/appStore';
 import { computeRatioPct, formatPct, formatRateBytes, formatRttMs } from '@/utils/format';
+
+interface NormalizedPoint {
+  tsSec: number;
+  cpu: number | null;
+  mem: number | null;
+  disk: number | null;
+  net: number | null;
+}
 
 const props = withDefaults(
   defineProps<{
@@ -11,21 +24,45 @@ const props = withDefaults(
     tunnelHealthy: boolean | null;
     avgRttMs: number | null;
     title?: string;
+    windowLabel?: string;
     compact?: boolean;
   }>(),
   {
     title: '15-Minute Saturation Trends (node_metrics_raw)',
+    windowLabel: '15m',
     compact: false,
   },
 );
 
 const app = useAppStore();
-const canvasRef = ref<HTMLCanvasElement | null>(null);
-const cpuSwatchRef = ref<HTMLSpanElement | null>(null);
-const memSwatchRef = ref<HTMLSpanElement | null>(null);
-const diskSwatchRef = ref<HTMLSpanElement | null>(null);
-const netSwatchRef = ref<HTMLSpanElement | null>(null);
-const gridSwatchRef = ref<HTMLSpanElement | null>(null);
+const chartHostRef = ref<HTMLElement | null>(null);
+let uplotInstance: uPlot | null = null;
+let resizeObserver: ResizeObserver | null = null;
+
+const chartHeight = computed(() => (props.compact ? 110 : 148));
+
+const normalizedPoints = computed<NormalizedPoint[]>(() => {
+  const parsed: NormalizedPoint[] = [];
+  for (const p of props.points) {
+    const ms = Date.parse(p.ts);
+    if (!Number.isFinite(ms)) continue;
+    const cpu = Number.isFinite(p.cpu_pct) ? Math.min(100, Math.max(0, p.cpu_pct)) : null;
+    const mem = computeRatioPct(p.mem_used_bytes, p.mem_total_bytes);
+    const disk = computeRatioPct(p.disk_used_bytes, p.disk_total_bytes);
+    const net =
+      p.net_rx_bytes_sec !== null &&
+      p.net_tx_bytes_sec !== null &&
+      Number.isFinite(p.net_rx_bytes_sec) &&
+      Number.isFinite(p.net_tx_bytes_sec)
+        ? Math.max(0, p.net_rx_bytes_sec + p.net_tx_bytes_sec)
+        : null;
+    parsed.push({ tsSec: ms / 1000, cpu, mem, disk, net });
+  }
+  parsed.sort((a, b) => a.tsSec - b.tsSec);
+  return parsed.length > UPLOT_MAX_POINTS ? parsed.slice(-UPLOT_MAX_POINTS) : parsed;
+});
+
+const hasEnoughSamples = computed(() => normalizedPoints.value.length >= 2);
 
 const latestPoint = computed(() =>
   props.points.length > 0 ? props.points[props.points.length - 1] : null,
@@ -38,111 +75,190 @@ const latestDiskPct = computed(() =>
   computeRatioPct(latestPoint.value?.disk_used_bytes, latestPoint.value?.disk_total_bytes),
 );
 
-function resolveColor(el: HTMLElement | null): string {
-  if (!el || typeof window === 'undefined') return 'CanvasText';
-  const color = window.getComputedStyle(el).color;
-  return color || 'CanvasText';
+function readCssToken(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
+  if (!styles) return fallback;
+  const val = styles.getPropertyValue(name).trim();
+  return val.length > 0 ? val : fallback;
 }
 
-function drawLineSeries(
-  ctx: CanvasRenderingContext2D,
-  values: (number | null)[],
-  maxVal: number,
-  color: string,
-  width: number,
-  height: number,
-): void {
-  const pad = 8;
-  const plotW = Math.max(1, width - pad * 2);
-  const plotH = Math.max(1, height - pad * 2);
-  const count = values.length;
-  if (count === 0) return;
+function readChartTokens() {
+  const styles =
+    typeof window !== 'undefined' && typeof getComputedStyle === 'function'
+      ? getComputedStyle(document.documentElement)
+      : null;
+  return {
+    cpu: readCssToken(styles, '--chart-cpu', 'currentColor'),
+    mem: readCssToken(styles, '--chart-mem', 'currentColor'),
+    disk: readCssToken(styles, '--chart-disk', 'currentColor'),
+    net: readCssToken(styles, '--chart-net', 'currentColor'),
+    grid: readCssToken(styles, '--chart-grid', 'currentColor'),
+    axis: readCssToken(styles, '--chart-axis', 'currentColor'),
+    mono: readCssToken(styles, '--font-mono', 'monospace'),
+  };
+}
 
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  let started = false;
-  values.forEach((v, idx) => {
-    if (v === null || !Number.isFinite(v)) {
-      started = false;
-      return;
-    }
-    const x = count === 1 ? pad + plotW / 2 : pad + (idx / (count - 1)) * plotW;
-    const clamped = Math.min(maxVal, Math.max(0, v));
-    const y = pad + plotH - (clamped / Math.max(1, maxVal)) * plotH;
-    if (!started) {
-      ctx.moveTo(x, y);
-      started = true;
-    } else {
-      ctx.lineTo(x, y);
+function buildAlignedData(items: NormalizedPoint[]): uPlot.AlignedData {
+  return [
+    items.map((p) => p.tsSec),
+    items.map((p) => p.cpu),
+    items.map((p) => p.mem),
+    items.map((p) => p.disk),
+    items.map((p) => p.net),
+  ];
+}
+
+function destroyPlot(): void {
+  if (uplotInstance) {
+    uplotInstance.destroy();
+    uplotInstance = null;
+  }
+}
+
+function disconnectResizeObserver(): void {
+  if (resizeObserver) {
+    resizeObserver.disconnect();
+    resizeObserver = null;
+  }
+}
+
+function attachResizeObserver(el: HTMLElement): void {
+  disconnectResizeObserver();
+  if (typeof ResizeObserver === 'undefined') return;
+  resizeObserver = new ResizeObserver((entries) => {
+    const entry = entries[0];
+    const width = entry ? Math.floor(entry.contentRect.width) : Math.floor(el.clientWidth);
+    if (width >= 200 && uplotInstance) {
+      uplotInstance.setSize({ width, height: chartHeight.value });
     }
   });
-  ctx.stroke();
+  resizeObserver.observe(el);
 }
 
-function renderCanvas(): void {
-  const canvas = canvasRef.value;
-  if (!canvas || props.points.length === 0) return;
-  let ctx: CanvasRenderingContext2D | null = null;
-  try {
-    ctx = canvas.getContext('2d');
-  } catch {
-    ctx = null;
-  }
-  if (!ctx) return;
-
-  const w = canvas.clientWidth > 0 ? canvas.clientWidth : 640;
-  const h = props.compact ? 110 : 148;
-  canvas.width = w;
-  canvas.height = h;
-  ctx.clearRect(0, 0, w, h);
-
-  ctx.strokeStyle = resolveColor(gridSwatchRef.value);
-  ctx.lineWidth = 1;
-  for (let i = 1; i <= 3; i += 1) {
-    const y = (h / 4) * i;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(w, y);
-    ctx.stroke();
+function syncChart(forceRebuild = false): void {
+  const host = chartHostRef.value;
+  if (!hasEnoughSamples.value || !host) {
+    destroyPlot();
+    return;
   }
 
-  const cpuVals = props.points.map((p) => p.cpu_pct);
-  const memVals = props.points.map((p) => computeRatioPct(p.mem_used_bytes, p.mem_total_bytes));
-  const diskVals = props.points.map((p) => computeRatioPct(p.disk_used_bytes, p.disk_total_bytes));
-  const netRates = props.points.map((p) =>
-    p.net_rx_bytes_sec !== null && p.net_tx_bytes_sec !== null
-      ? p.net_rx_bytes_sec + p.net_tx_bytes_sec
-      : null,
-  );
-  const maxNet = Math.max(1024, ...netRates.filter((v): v is number => v !== null));
+  const alignedData = buildAlignedData(normalizedPoints.value);
+  if (uplotInstance && !forceRebuild) {
+    uplotInstance.setData(alignedData);
+    return;
+  }
 
-  drawLineSeries(ctx, cpuVals, 100, resolveColor(cpuSwatchRef.value), w, h);
-  drawLineSeries(ctx, memVals, 100, resolveColor(memSwatchRef.value), w, h);
-  drawLineSeries(ctx, diskVals, 100, resolveColor(diskSwatchRef.value), w, h);
-  drawLineSeries(ctx, netRates, maxNet, resolveColor(netSwatchRef.value), w, h);
+  destroyPlot();
+  const tokens = readChartTokens();
+  const width = Math.max(240, Math.floor(host.clientWidth || 640));
+  const opts: uPlot.Options = {
+    width,
+    height: chartHeight.value,
+    legend: { show: !props.compact },
+    cursor: { show: true, x: true, y: true, drag: { x: false, y: false } },
+    scales: {
+      x: { time: true },
+      pct: { auto: false, range: [0, 100] },
+      net: { auto: true },
+    },
+    series: [
+      {},
+      {
+        label: 'CPU %',
+        scale: 'pct',
+        stroke: tokens.cpu,
+        width: 2,
+        value: (_u, v) => formatPct(v),
+      },
+      {
+        label: 'Memory %',
+        scale: 'pct',
+        stroke: tokens.mem,
+        width: 2,
+        value: (_u, v) => formatPct(v),
+      },
+      {
+        label: 'Disk %',
+        scale: 'pct',
+        stroke: tokens.disk,
+        width: 2,
+        value: (_u, v) => formatPct(v),
+      },
+      {
+        label: 'Net Rx/Tx',
+        scale: 'net',
+        stroke: tokens.net,
+        width: 1.75,
+        value: (_u, v) => formatRateBytes(v),
+      },
+    ],
+    axes: [
+      {
+        stroke: tokens.axis,
+        grid: { stroke: tokens.grid, width: 1 },
+        ticks: { stroke: tokens.grid, width: 1 },
+        font: `11px ${tokens.mono}`,
+      },
+      {
+        scale: 'pct',
+        stroke: tokens.axis,
+        grid: { stroke: tokens.grid, width: 1 },
+        ticks: { stroke: tokens.grid, width: 1 },
+        font: `11px ${tokens.mono}`,
+        values: (_u, vals) => vals.map((v) => `${Math.round(v)}%`),
+      },
+      {
+        side: 1,
+        scale: 'net',
+        stroke: tokens.axis,
+        grid: { show: false },
+        ticks: { stroke: tokens.grid, width: 1 },
+        font: `11px ${tokens.mono}`,
+        size: 68,
+        values: (_u, vals) => vals.map((v) => formatRateBytes(v)),
+      },
+    ],
+  };
+
+  uplotInstance = new uPlot(opts, alignedData, host);
 }
 
-watch(
-  [() => props.points, () => app.theme],
-  async () => {
-    await nextTick();
-    renderCanvas();
-  },
-  { deep: true },
-);
-
-onMounted(() => {
-  renderCanvas();
-  if (typeof window !== 'undefined') {
-    window.addEventListener('resize', renderCanvas);
+watch(chartHostRef, (el) => {
+  if (el) {
+    attachResizeObserver(el);
+  } else {
+    disconnectResizeObserver();
+    destroyPlot();
   }
 });
 
-onUnmounted(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('resize', renderCanvas);
+watch(
+  normalizedPoints,
+  async () => {
+    await nextTick();
+    syncChart(false);
+  },
+  { flush: 'post' },
+);
+
+watch(
+  () => app.theme,
+  async () => {
+    await nextTick();
+    syncChart(true);
+  },
+);
+
+onMounted(async () => {
+  await nextTick();
+  if (chartHostRef.value) {
+    attachResizeObserver(chartHostRef.value);
   }
+  syncChart(true);
+});
+
+onUnmounted(() => {
+  disconnectResizeObserver();
+  destroyPlot();
 });
 </script>
 
@@ -152,11 +268,10 @@ onUnmounted(() => {
       <div>
         <h2 class="trends-title">{{ title }}</h2>
         <div class="trends-legend font-mono">
-          <span class="leg-item"><span ref="cpuSwatchRef" class="swatch-cpu status-dot-6px" /> CPU %</span>
-          <span class="leg-item"><span ref="memSwatchRef" class="swatch-mem status-dot-6px" /> Memory %</span>
-          <span class="leg-item"><span ref="diskSwatchRef" class="swatch-disk status-dot-6px" /> Disk %</span>
-          <span class="leg-item"><span ref="netSwatchRef" class="swatch-net status-dot-6px" /> Net Rx/Tx</span>
-          <span ref="gridSwatchRef" class="swatch-grid sr-only" />
+          <span class="leg-item"><span class="swatch-cpu status-dot-6px" /> CPU %</span>
+          <span class="leg-item"><span class="swatch-mem status-dot-6px" /> Memory %</span>
+          <span class="leg-item"><span class="swatch-disk status-dot-6px" /> Disk %</span>
+          <span class="leg-item"><span class="swatch-net status-dot-6px" /> Net Rx/Tx</span>
         </div>
       </div>
 
@@ -178,14 +293,14 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <div v-if="points.length === 0" class="trends-empty">
-      No telemetry samples in the last 15m window.
+    <div v-if="!hasEnoughSamples" class="trends-empty">
+      No telemetry samples in the last {{ windowLabel }} window.
     </div>
     <template v-else>
       <div class="desktop-chart">
-        <canvas
-          ref="canvasRef"
-          class="trends-canvas"
+        <div
+          ref="chartHostRef"
+          class="trends-uplot-host"
           :class="{ 'is-compact': compact }"
           aria-label="CPU, Memory, Disk, and Network saturation trend lines"
         />
@@ -206,11 +321,10 @@ onUnmounted(() => {
 .trends-title { font-size: var(--text-body-sm); font-weight: 600; color: var(--text-primary); }
 .trends-legend { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .leg-item { display: inline-flex; align-items: center; gap: 5px; }
-.swatch-cpu { color: var(--color-primary); background-color: var(--color-primary); }
-.swatch-mem { color: var(--color-status-online); background-color: var(--color-status-online); }
-.swatch-disk { color: var(--color-status-warning); background-color: var(--color-status-warning); }
-.swatch-net { color: var(--color-badge-docker-fg); background-color: var(--color-badge-docker-fg); }
-.swatch-grid { color: var(--color-border-subtle); }
+.swatch-cpu { background-color: var(--chart-cpu); }
+.swatch-mem { background-color: var(--chart-mem); }
+.swatch-disk { background-color: var(--chart-disk); }
+.swatch-net { background-color: var(--chart-net); }
 
 .trends-stats { display: flex; flex-wrap: wrap; gap: 12px; font-size: var(--text-caption); }
 .stat-pill { display: flex; flex-direction: column; gap: 2px; }
@@ -218,8 +332,11 @@ onUnmounted(() => {
 .stat-v { color: var(--text-primary); font-weight: 600; }
 
 .trends-empty { padding: 20px 8px; text-align: center; font-size: var(--text-caption); color: var(--text-muted); }
-.trends-canvas { display: block; width: 100%; height: 148px; }
-.trends-canvas.is-compact { height: 110px; }
+.desktop-chart { width: 100%; min-width: 0; overflow: hidden; }
+.trends-uplot-host { width: 100%; min-height: 148px; }
+.trends-uplot-host.is-compact { min-height: 110px; }
+.trends-uplot-host :deep(.uplot) { width: 100%; font-family: var(--font-mono); color: var(--text-secondary); }
+.trends-uplot-host :deep(.u-legend) { font-size: 11px; color: var(--text-secondary); }
 .mobile-spark-grid { display: none; }
 
 @media (max-width: 767.98px) {

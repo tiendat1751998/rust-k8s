@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { apiClient, ApiError, type LoginResult } from '@/api/client';
+import { apiClient, ApiError, type LoginResult, type PublicOidcProviderDto } from '@/api/client';
+import type { TotpEnrollResponse, TotpVerifyResponse } from '@/api/settings';
 import { isSafeRedirect } from '@/router';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
@@ -13,7 +14,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
-const step = ref<'credentials' | 'mfa'>('credentials');
+const step = ref<'credentials' | 'mfa' | 'enroll'>('credentials');
 const recoveryMode = ref(false);
 const username = ref('');
 const password = ref('');
@@ -22,13 +23,22 @@ const rememberSession = ref(false);
 const mfaChallengeToken = ref('');
 const mfaCode = ref('');
 const recoveryCode = ref('');
+const oidcProviders = ref<PublicOidcProviderDto[]>([]);
+const oidcEnrollToken = ref('');
+const enrollLoading = ref(false);
+const enrollData = ref<TotpEnrollResponse | null>(null);
+const enrollCode = ref('');
+const enrollConfirmed = ref(false);
+const enrollCopied = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const cooldownSeconds = ref(0);
 const healthStatus = ref<'online' | 'pending' | 'offline'>('pending');
 
 let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+let enrollCopyTimer: ReturnType<typeof setTimeout> | null = null;
 let healthController: AbortController | null = null;
+let enrollController: AbortController | null = null;
 
 const healthLabel = computed(() =>
   healthStatus.value === 'online'
@@ -49,6 +59,16 @@ const isStep2Disabled = computed(() => {
     : mfaCode.value.replace(/\D/g, '').length !== 6;
 });
 
+const isEnrollDisabled = computed(
+  () => submitting.value || cooldownSeconds.value > 0 || enrollCode.value.replace(/\D/g, '').length !== 6,
+);
+
+function buildOidcStartHref(slug: string): string {
+  const target = route.query.redirect;
+  const safeRedirect = isSafeRedirect(target) ? target : '/';
+  return `/api/v1/auth/oidc/${encodeURIComponent(slug)}/start?mode=browser&redirect=${encodeURIComponent(safeRedirect)}`;
+}
+
 function clearCooldown(): void {
   if (cooldownTimer) {
     clearInterval(cooldownTimer);
@@ -63,6 +83,26 @@ function startCooldown(seconds: number): void {
     cooldownSeconds.value = Math.max(0, cooldownSeconds.value - 1);
     if (cooldownSeconds.value === 0) clearCooldown();
   }, 1000);
+}
+
+function wipeEnrollSecrets(): void {
+  oidcEnrollToken.value = '';
+  enrollData.value = null;
+  enrollCode.value = '';
+  enrollConfirmed.value = false;
+  enrollCopied.value = false;
+  enrollLoading.value = false;
+}
+
+function backToCredentials(): void {
+  enrollController?.abort();
+  wipeEnrollSecrets();
+  mfaChallengeToken.value = '';
+  mfaCode.value = '';
+  recoveryCode.value = '';
+  recoveryMode.value = false;
+  errorMessage.value = null;
+  step.value = 'credentials';
 }
 
 async function finishLogin(res: LoginResult): Promise<void> {
@@ -96,6 +136,77 @@ function handleAuthFailure(err: unknown): void {
     return;
   }
   errorMessage.value = 'Unable to reach control plane — check connection.';
+}
+
+async function startOidcTotpEnroll(): Promise<void> {
+  if (!oidcEnrollToken.value) return;
+  enrollController?.abort();
+  enrollController = new AbortController();
+  enrollLoading.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await apiClient.request<TotpEnrollResponse>('/api/v1/auth/totp/enroll', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${oidcEnrollToken.value}` },
+      signal: enrollController.signal,
+      skipAuth: true,
+      skipAuthRefresh: true,
+      skipStepUp: true,
+    });
+    enrollData.value = res.data;
+  } catch (err) {
+    if ((err as { name?: string }).name === 'AbortError') return;
+    if (err instanceof ApiError && (err.status === 401 || err.status === 400)) {
+      errorMessage.value = 'Enrollment session expired or invalid. Please sign in again.';
+    } else {
+      handleAuthFailure(err);
+    }
+  } finally {
+    enrollLoading.value = false;
+  }
+}
+
+async function submitOidcTotpVerify(): Promise<void> {
+  if (isEnrollDisabled.value || !oidcEnrollToken.value) return;
+  const clean = enrollCode.value.replace(/\D/g, '').slice(0, 6);
+  submitting.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await apiClient.request<TotpVerifyResponse>('/api/v1/auth/totp/verify', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${oidcEnrollToken.value}` },
+      body: JSON.stringify({ code: clean }),
+      skipAuth: true,
+      skipAuthRefresh: true,
+      skipStepUp: true,
+    });
+    if (res.data?.totp_enabled) {
+      enrollConfirmed.value = true;
+      oidcEnrollToken.value = '';
+      enrollCode.value = '';
+      if (enrollData.value) {
+        enrollData.value = { ...enrollData.value, secret_base32: '', otpauth_uri: '' };
+      }
+    }
+  } catch (err) {
+    handleAuthFailure(err);
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function copyEnrollRecoveryCodes(): Promise<void> {
+  if (!enrollData.value) return;
+  try {
+    await navigator.clipboard.writeText(enrollData.value.recovery_codes.join('\n'));
+    enrollCopied.value = true;
+    if (enrollCopyTimer) clearTimeout(enrollCopyTimer);
+    enrollCopyTimer = setTimeout(() => {
+      enrollCopied.value = false;
+    }, 2000);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Clipboard copy unavailable.';
+  }
 }
 
 async function submitCredentials(): Promise<void> {
@@ -150,20 +261,73 @@ function handleEscape(): void {
     errorMessage.value = null;
   } else if (recoveryMode.value) {
     recoveryMode.value = false;
-  } else if (step.value === 'mfa') {
-    step.value = 'credentials';
-    mfaChallengeToken.value = '';
+  } else if (step.value === 'mfa' || (step.value === 'enroll' && !submitting.value)) {
+    backToCredentials();
+  }
+}
+
+function parseHashToken(rawHash: string, prefix: string): string | null {
+  if (!rawHash.startsWith(prefix)) return null;
+  const raw = rawHash.slice(prefix.length).trim();
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw).trim() || null;
+  } catch {
+    return raw;
+  }
+}
+
+function consumeOidcCallbackState(): void {
+  if (typeof window !== 'undefined') {
+    const rawHash = window.location.hash || route.hash || '';
+    const mfaToken = parseHashToken(rawHash, '#oidc_mfa=');
+    if (mfaToken) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      mfaChallengeToken.value = mfaToken;
+      mfaCode.value = '';
+      recoveryCode.value = '';
+      recoveryMode.value = false;
+      errorMessage.value = null;
+      step.value = 'mfa';
+      return;
+    }
+    const enrollToken = parseHashToken(rawHash, '#oidc_enroll=');
+    if (enrollToken) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      wipeEnrollSecrets();
+      oidcEnrollToken.value = enrollToken;
+      errorMessage.value = null;
+      step.value = 'enroll';
+      void startOidcTotpEnroll();
+      return;
+    }
+  }
+  const oidcErr = route.query.oidc_error;
+  const hasOidcError = Array.isArray(oidcErr)
+    ? oidcErr.some((v) => Boolean(v && String(v).trim()))
+    : Boolean(oidcErr && String(oidcErr).trim());
+  if (hasOidcError) {
+    errorMessage.value = 'Single sign-on authentication failed or expired. Please try again.';
   }
 }
 
 onMounted(async () => {
+  consumeOidcCallbackState();
   healthController = new AbortController();
-  healthStatus.value = (await apiClient.checkHealth(healthController.signal)) ? 'online' : 'offline';
+  const [healthy, providers] = await Promise.all([
+    apiClient.checkHealth(healthController.signal),
+    apiClient.listOidcProviders(healthController.signal).catch(() => []),
+  ]);
+  healthStatus.value = healthy ? 'online' : 'offline';
+  oidcProviders.value = providers;
 });
 
 onUnmounted(() => {
   clearCooldown();
+  if (enrollCopyTimer) clearTimeout(enrollCopyTimer);
   healthController?.abort();
+  enrollController?.abort();
+  wipeEnrollSecrets();
 });
 </script>
 
@@ -210,15 +374,23 @@ onUnmounted(() => {
       <main class="card login-card">
         <header>
           <h2 class="card-title">
-            {{ step === 'credentials' ? 'Sign In to Console' : 'Two-Factor Verification' }}
+            {{
+              step === 'credentials'
+                ? 'Sign In to Console'
+                : step === 'mfa'
+                  ? 'Two-Factor Verification'
+                  : 'Enroll Two-Factor Authentication'
+            }}
           </h2>
           <p class="card-subtitle">
             {{
               step === 'credentials'
                 ? 'Authenticate with your workspace credentials.'
-                : recoveryMode
-                  ? 'Enter a single-use backup recovery code.'
-                  : 'Enter the 6-digit code from your authenticator app.'
+                : step === 'mfa'
+                  ? recoveryMode
+                    ? 'Enter a single-use backup recovery code.'
+                    : 'Enter the 6-digit code from your authenticator app.'
+                  : 'Your workspace policy requires 2FA before completing SSO sign-in.'
             }}
           </p>
         </header>
@@ -239,59 +411,77 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <form v-if="step === 'credentials'" class="auth-form" @submit.prevent="submitCredentials">
-          <div class="field-group">
-            <label for="username" class="field-label">Email / Username</label>
-            <input
-              id="username"
-              v-model="username"
-              type="text"
-              autocomplete="username"
-              class="input"
-              placeholder="admin@infrastructure.local"
-              :aria-invalid="Boolean(errorMessage)"
-              :aria-describedby="errorMessage ? 'login-error-alert' : undefined"
-              :disabled="submitting"
-            />
-          </div>
-
-          <div class="field-group">
-            <label for="password" class="field-label">Password</label>
-            <div class="password-wrap">
+        <template v-if="step === 'credentials'">
+          <form class="auth-form" @submit.prevent="submitCredentials">
+            <div class="field-group">
+              <label for="username" class="field-label">Email / Username</label>
               <input
-                id="password"
-                v-model="password"
-                :type="showPassword ? 'text' : 'password'"
-                autocomplete="current-password"
-                class="input password-input"
+                id="username"
+                v-model="username"
+                type="text"
+                autocomplete="username"
+                class="input"
+                placeholder="admin@infrastructure.local"
                 :aria-invalid="Boolean(errorMessage)"
                 :aria-describedby="errorMessage ? 'login-error-alert' : undefined"
                 :disabled="submitting"
               />
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs toggle-pw-btn"
-                :aria-label="showPassword ? 'Hide password' : 'Show password'"
-                :aria-pressed="showPassword"
-                @click="showPassword = !showPassword"
+            </div>
+
+            <div class="field-group">
+              <label for="password" class="field-label">Password</label>
+              <div class="password-wrap">
+                <input
+                  id="password"
+                  v-model="password"
+                  :type="showPassword ? 'text' : 'password'"
+                  autocomplete="current-password"
+                  class="input password-input"
+                  :aria-invalid="Boolean(errorMessage)"
+                  :aria-describedby="errorMessage ? 'login-error-alert' : undefined"
+                  :disabled="submitting"
+                />
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs toggle-pw-btn"
+                  :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                  :aria-pressed="showPassword"
+                  @click="showPassword = !showPassword"
+                >
+                  <BaseIcon :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
+                </button>
+              </div>
+            </div>
+
+            <label for="remember-session" class="checkbox-row">
+              <input id="remember-session" v-model="rememberSession" type="checkbox" />
+              <span>Remember session</span>
+            </label>
+
+            <button type="submit" class="btn btn-primary btn-lg btn-full" :disabled="isStep1Disabled">
+              <span v-if="submitting" class="spinner" aria-hidden="true" />
+              <span>{{ submitting ? 'Authenticating...' : 'Sign In to Console' }}</span>
+            </button>
+          </form>
+
+          <div v-if="oidcProviders.length > 0" class="sso-section">
+            <div class="sso-divider" role="separator"><span>Or continue with SSO</span></div>
+            <div class="sso-list">
+              <a
+                v-for="p in oidcProviders"
+                :key="p.slug"
+                :href="buildOidcStartHref(p.slug)"
+                class="btn btn-secondary btn-lg btn-full sso-btn"
+                data-testid="oidc-sso-btn"
               >
-                <BaseIcon :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
-              </button>
+                <BaseIcon name="key-round" :size="16" />
+                <span>Continue with {{ p.display_name }}</span>
+              </a>
             </div>
           </div>
+        </template>
 
-          <label for="remember-session" class="checkbox-row">
-            <input id="remember-session" v-model="rememberSession" type="checkbox" />
-            <span>Remember session</span>
-          </label>
-
-          <button type="submit" class="btn btn-primary btn-lg btn-full" :disabled="isStep1Disabled">
-            <span v-if="submitting" class="spinner" aria-hidden="true" />
-            <span>{{ submitting ? 'Authenticating...' : 'Sign In to Console' }}</span>
-          </button>
-        </form>
-
-        <form v-else class="auth-form" @submit.prevent="submitMfa">
+        <form v-else-if="step === 'mfa'" class="auth-form" @submit.prevent="submitMfa">
           <div v-if="!recoveryMode" class="field-group">
             <label for="mfa-code" class="field-label">Authenticator Code</label>
             <input
@@ -336,11 +526,98 @@ onUnmounted(() => {
             >
               {{ recoveryMode ? 'Back to authenticator code' : 'Use backup recovery code' }}
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" @click="step = 'credentials'">
+            <button type="button" class="btn btn-ghost btn-sm" @click="backToCredentials">
               Back to sign in
             </button>
           </div>
         </form>
+
+        <div v-else class="auth-form">
+          <div v-if="enrollLoading" class="enroll-loading">
+            <span class="spinner" aria-hidden="true" />
+            <span>Generating encrypted TOTP secret...</span>
+          </div>
+
+          <template v-else-if="enrollData">
+            <div v-if="enrollConfirmed" class="notice-banner" role="status">
+              Two-factor authentication is now enabled. Save your recovery codes, then complete SSO sign-in below.
+            </div>
+
+            <div v-if="!enrollConfirmed && enrollData.secret_base32" class="enroll-card">
+              <div class="enroll-field">
+                <span class="field-label">Manual Secret (Base32)</span>
+                <code class="enroll-code font-mono">{{ enrollData.secret_base32 }}</code>
+              </div>
+              <div class="enroll-field">
+                <span class="field-label">otpauth:// URI</span>
+                <code class="enroll-code enroll-uri font-mono">{{ enrollData.otpauth_uri }}</code>
+              </div>
+            </div>
+
+            <div v-if="enrollData.recovery_codes.length > 0" class="enroll-card">
+              <div class="rec-head">
+                <span class="field-label">Recovery Codes (shown once)</span>
+                <button type="button" class="btn btn-secondary btn-xs" @click="copyEnrollRecoveryCodes">
+                  <BaseIcon :name="enrollCopied ? 'check' : 'copy'" :size="13" />
+                  <span>{{ enrollCopied ? 'Copied' : 'Copy All' }}</span>
+                </button>
+              </div>
+              <div class="rec-grid font-mono">
+                <span v-for="code in enrollData.recovery_codes" :key="code" class="rec-pill">{{ code }}</span>
+              </div>
+            </div>
+
+            <form v-if="!enrollConfirmed" class="auth-form enroll-verify-form" @submit.prevent="submitOidcTotpVerify">
+              <div class="field-group">
+                <label for="enroll-totp-code" class="field-label">Enter 6-Digit Code to Activate</label>
+                <input
+                  id="enroll-totp-code"
+                  v-model="enrollCode"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="6"
+                  autocomplete="one-time-code"
+                  placeholder="000000"
+                  class="input otp-field font-mono"
+                  :aria-invalid="Boolean(errorMessage)"
+                  :disabled="submitting"
+                />
+              </div>
+              <button type="submit" class="btn btn-primary btn-lg btn-full" :disabled="isEnrollDisabled">
+                <span v-if="submitting" class="spinner" aria-hidden="true" />
+                <span>Verify &amp; Enable 2FA</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="submitting" @click="backToCredentials">
+                Back to sign in
+              </button>
+            </form>
+
+            <div v-else class="sso-list">
+              <a
+                v-for="p in oidcProviders"
+                :key="p.slug"
+                :href="buildOidcStartHref(p.slug)"
+                class="btn btn-primary btn-lg btn-full sso-btn"
+                data-testid="oidc-sso-btn"
+              >
+                <BaseIcon name="key-round" :size="16" />
+                <span>Continue with {{ p.display_name }}</span>
+              </a>
+              <button type="button" class="btn btn-secondary btn-lg btn-full" @click="backToCredentials">
+                Back to Sign In
+              </button>
+            </div>
+          </template>
+
+          <div v-else class="mfa-links">
+            <button v-if="oidcEnrollToken" type="button" class="btn btn-secondary btn-sm" @click="startOidcTotpEnroll">
+              Retry Enrollment
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="backToCredentials">
+              Back to sign in
+            </button>
+          </div>
+        </div>
       </main>
     </div>
   </div>
@@ -372,12 +649,69 @@ onUnmounted(() => {
 .card-subtitle { margin-top: 4px; font-size: var(--text-caption); color: var(--text-muted); }
 .login-alert { margin-top: 14px; }
 .auth-form { margin-top: 18px; display: flex; flex-direction: column; gap: 14px; }
+.enroll-verify-form { margin-top: 0; }
 .password-wrap { position: relative; }
 .password-input { padding-right: 38px; }
 .toggle-pw-btn { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
 .checkbox-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-body-sm); color: var(--text-secondary); cursor: pointer; }
 .otp-field { text-align: center; font-size: var(--text-title-sm); letter-spacing: 0.35em; }
 .mfa-links { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+.sso-section { margin-top: 18px; display: flex; flex-direction: column; gap: 12px; }
+.sso-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.sso-divider::before,
+.sso-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background-color: var(--color-border-subtle);
+}
+.sso-list { display: flex; flex-direction: column; gap: 8px; }
+.sso-btn { text-decoration: none; }
+
+.enroll-loading { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: var(--text-body-sm); }
+.enroll-card {
+  padding: 12px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.enroll-field { display: flex; flex-direction: column; gap: 4px; }
+.enroll-code {
+  padding: 6px 8px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-terminal);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
+}
+.enroll-uri { word-break: break-all; }
+.rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.rec-pill {
+  padding: 5px 8px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-terminal);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
+  text-align: center;
+}
+.notice-banner {
+  padding: 8px 12px;
+  border-radius: var(--rounded-md);
+  background-color: var(--color-status-online-bg);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
+  color: var(--text-primary);
+}
 
 @media (max-width: 1023.98px) {
   .login-container { flex-direction: column; align-items: center; gap: 16px; }

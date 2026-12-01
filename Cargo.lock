@@ -1696,6 +1696,7 @@ dependencies = [
  "notify",
  "rand 0.8.8",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "secrecy",

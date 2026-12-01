@@ -98,6 +98,12 @@ const filteredRuns = computed(() => {
   });
 });
 
+const runsById = computed(() => {
+  const m = new Map<string, BackupRunDto>();
+  for (const run of props.runs) m.set(run.id, run);
+  return m;
+});
+
 const isActiveRun = (r: BackupRunDto): boolean => r.status === 'queued' || r.status === 'running';
 
 const phaseWidthPct = (r: BackupRunDto): number => PHASE_PCT[r.phase ?? r.status] ?? 40;
@@ -108,8 +114,13 @@ const canVerify = (r: BackupRunDto): boolean =>
 const canRestore = (r: BackupRunDto): boolean =>
   props.isAdmin && r.status === 'succeeded' && (r.trigger_kind === 'cron' || r.trigger_kind === 'manual');
 
-const canRollback = (r: BackupRunDto): boolean =>
-  props.isAdmin && Boolean(r.pre_restore_run_id);
+const canRollback = (r: BackupRunDto): boolean => {
+  if (!props.isAdmin || isActiveRun(r) || r.trigger_kind !== 'restore' || !r.pre_restore_run_id) {
+    return false;
+  }
+  const preRun = runsById.value.get(r.pre_restore_run_id);
+  return preRun ? preRun.status === 'succeeded' : true;
+};
 
 async function copySha256(run: BackupRunDto): Promise<void> {
   if (!run.sha256_manifest) return;
@@ -176,8 +187,9 @@ onUnmounted(() => {
       <template #cell-started_at="{ row }">
         <div class="cell-col">
           <div class="meta-line">
-            <span>{{ asRun(row).id.slice(0, 8) }} · {{ triggerKindLabel(asRun(row).trigger_kind) }}</span>
+            <span>{{ asRun(row).id.slice(0, 8) }}</span>
             <span v-if="asRun(row).trigger_kind === 'pre_restore'" class="badge badge-neutral">Pre-Restore</span>
+            <span v-else>· {{ triggerKindLabel(asRun(row).trigger_kind) }}</span>
           </div>
           <span class="sub-copy">{{ formatUtcTimestamp(asRun(row).started_at) }}</span>
         </div>

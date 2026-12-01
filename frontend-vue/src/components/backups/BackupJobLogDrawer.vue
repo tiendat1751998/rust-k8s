@@ -140,20 +140,24 @@ async function pollSingleRun(): Promise<void> {
   if (!props.open || !target || pollInFlight) return;
   pollInFlight = true;
   pollController?.abort();
-  pollController = new AbortController();
+  const controllerUsed = new AbortController();
+  pollController = controllerUsed;
   try {
-    const res = await getBackupRun(target.id, pollController.signal);
+    const res = await getBackupRun(target.id, controllerUsed.signal);
+    if (!props.open || props.run?.id !== target.id || controllerUsed.signal.aborted) return;
     if (res.data && typeof res.data === 'object' && 'id' in res.data) {
       polledRun.value = res.data;
       pollError.value = null;
       emit('updated', res.data);
     }
   } catch (err) {
-    if (!isAbortError(err)) {
+    if (!isAbortError(err) && props.open && props.run?.id === target.id && !controllerUsed.signal.aborted) {
       pollError.value = err instanceof Error ? err.message : 'Failed to refresh backup job logs.';
     }
   } finally {
-    pollInFlight = false;
+    if (pollController === controllerUsed) {
+      pollInFlight = false;
+    }
   }
 }
 

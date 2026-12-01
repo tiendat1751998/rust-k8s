@@ -168,8 +168,11 @@ const tabs = computed(() => [
 ]);
 
 async function refreshStorageSummaryOnly(): Promise<void> {
+  const reqWs = auth.workspaceId;
+  const reqSignal = controller?.signal;
   try {
-    const res = await getBackupStorageSummary(controller?.signal);
+    const res = await getBackupStorageSummary(reqSignal);
+    if (reqSignal?.aborted || auth.workspaceId !== reqWs) return;
     if (isValidStorageSummary(res.data)) {
       storageSummary.value = res.data;
     }
@@ -180,34 +183,42 @@ async function refreshStorageSummaryOnly(): Promise<void> {
 
 async function refreshRunsOnly(): Promise<void> {
   if (pollInFlight) return;
+  const reqWs = auth.workspaceId;
+  const reqController = controller;
   pollInFlight = true;
   try {
-    const res = await listBackupRuns({ limit: 100 }, controller?.signal);
+    const res = await listBackupRuns({ limit: 100 }, reqController?.signal);
+    if (reqController?.signal.aborted || auth.workspaceId !== reqWs) return;
     runs.value = Array.isArray(res.data) ? res.data : [];
     runsCursor.value = res.meta.next_cursor ?? null;
     runsHasMore.value = Boolean(res.meta.has_more);
   } catch (err) {
-    if (!isAbortError(err)) {
+    if (!isAbortError(err) && auth.workspaceId === reqWs && !reqController?.signal.aborted) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to refresh backup runs.';
     }
   } finally {
-    pollInFlight = false;
+    if (controller === reqController) {
+      pollInFlight = false;
+    }
   }
 }
 
 async function loadAll(): Promise<void> {
   controller?.abort();
-  controller = new AbortController();
+  const reqController = new AbortController();
+  controller = reqController;
+  const reqWs = auth.workspaceId;
   loading.value = true;
   errorMessage.value = null;
   try {
     const [runRes, polRes, sumRes, hostRes, setRes] = await Promise.all([
-      listBackupRuns({ limit: 100 }, controller.signal),
-      listBackupPolicies({ limit: 100 }, controller.signal),
-      getBackupStorageSummary(controller.signal).catch(() => null),
-      listHosts({ limit: 100 }, controller.signal).catch(() => null),
-      auth.isAdmin ? getWorkspaceSettings(controller.signal).catch(() => null) : Promise.resolve(null),
+      listBackupRuns({ limit: 100 }, reqController.signal),
+      listBackupPolicies({ limit: 100 }, reqController.signal),
+      getBackupStorageSummary(reqController.signal).catch(() => null),
+      listHosts({ limit: 100 }, reqController.signal).catch(() => null),
+      auth.isAdmin ? getWorkspaceSettings(reqController.signal).catch(() => null) : Promise.resolve(null),
     ]);
+    if (reqController.signal.aborted || auth.workspaceId !== reqWs) return;
     runs.value = Array.isArray(runRes.data) ? runRes.data : [];
     runsCursor.value = runRes.meta.next_cursor ?? null;
     runsHasMore.value = Boolean(runRes.meta.has_more);
@@ -216,10 +227,12 @@ async function loadAll(): Promise<void> {
     if (hostRes?.data) hosts.value = hostRes.data;
     settings.value = setRes?.data ?? null;
   } catch (err) {
-    if (isAbortError(err)) return;
+    if (isAbortError(err) || reqController.signal.aborted || auth.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load backup vault.';
   } finally {
-    loading.value = false;
+    if (controller === reqController) {
+      loading.value = false;
+    }
   }
 }
 
@@ -231,11 +244,23 @@ watch(
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    pollInFlight = false;
+    controller?.abort();
+    runs.value = [];
+    runsCursor.value = null;
+    runsHasMore.value = false;
+    policies.value = [];
+    hosts.value = [];
+    settings.value = null;
+    storageSummary.value = null;
+    actionNotice.value = null;
+    errorMessage.value = null;
+    busyId.value = null;
     policyDrawerOpen.value = false;
+    editingPolicy.value = null;
     restoreTarget.value = null;
     logTargetId.value = null;
     logTargetSnapshot.value = null;
-    storageSummary.value = null;
     void loadAll();
   },
 );

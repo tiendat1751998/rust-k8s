@@ -453,11 +453,12 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     const wrapper = mount(BackupsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
-    // No raw snake_case leaks (pre_restore, rolled_back, volume_dir)
+    // No raw snake_case leaks (pre_restore, rolled_back, volume_dir) or duplicate Pre-Restore text+badge
     expect(wrapper.text()).toContain('Dumping');
     expect(wrapper.text()).toContain('12.0 MiB');
     expect(wrapper.text()).toContain('4.0 MiB/s');
     expect(wrapper.text()).toContain('Pre-Restore');
+    expect(wrapper.find('table.operational-table tbody').text()).not.toMatch(/Pre-Restore\s*Pre-Restore/);
     expect(wrapper.text()).toContain('Rolled Back');
     expect(wrapper.text()).toContain('Verified');
     expect(wrapper.text()).not.toContain('pre_restore');
@@ -548,6 +549,42 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
       pre_restore_run_id: 'run-pre-9',
       run_metadata: { effective_target_path_or_db: 'app_prod' },
     });
+    const runningRestoreWithPre = makeRun({
+      id: 'run-rst-active',
+      policy_id: 'pol-pg',
+      node_id: 'node-1',
+      trigger_kind: 'restore',
+      status: 'running',
+      phase: 'restoring',
+      source_run_id: 'run-snap-1',
+      pre_restore_run_id: 'run-pre-9',
+    });
+    const failedPreRun = makeRun({
+      id: 'run-pre-bad',
+      policy_id: 'pol-pg',
+      node_id: 'node-1',
+      trigger_kind: 'pre_restore',
+      status: 'failed',
+      phase: 'failed',
+    });
+    const restoreWithFailedPre = makeRun({
+      id: 'run-rst-badpre',
+      policy_id: 'pol-pg',
+      node_id: 'node-1',
+      trigger_kind: 'restore',
+      status: 'failed',
+      phase: 'failed',
+      pre_restore_run_id: 'run-pre-bad',
+    });
+    const nonRestoreWithPre = makeRun({
+      id: 'run-manual-pre',
+      policy_id: 'pol-pg',
+      node_id: 'node-1',
+      trigger_kind: 'manual',
+      status: 'succeeded',
+      phase: 'completed',
+      pre_restore_run_id: 'run-pre-9',
+    });
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
@@ -572,7 +609,10 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
         }, 202);
       }
       if (url.includes('/api/v1/backups/runs')) {
-        return jsonRes({ data: [restorableRun, rollbackableRun], meta: { request_id: 'r-runs', has_more: false } });
+        return jsonRes({
+          data: [restorableRun, rollbackableRun, runningRestoreWithPre, failedPreRun, restoreWithFailedPre, nonRestoreWithPre],
+          meta: { request_id: 'r-runs', has_more: false },
+        });
       }
       if (url.includes('/api/v1/backups/policies')) {
         return jsonRes({ data: [makePolicy({ id: 'pol-pg', driver: 'postgres', target_path_or_db: 'app_prod' })], meta: { request_id: 'r-pol', has_more: false } });
@@ -799,5 +839,96 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     await flushPromises();
     expect(seenWorkspaces).toEqual([WS_ID, WS_ALT_ID]);
     bv.unmount();
+  });
+
+  it('P1 & P3: workspace switch clears prior workspace runs and restarts 2000ms polling across active-run workspaces; BackupJobLogDrawer ignores stale late polls', async () => {
+    vi.useFakeTimers();
+    const auth = useAuthStore();
+    auth.setSession('jwt-adm', adminUser);
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/backups?tab=snapshots');
+    await router.isReady();
+
+    const wsARun = makeRun({ id: 'run-wsa-active', workspace_id: WS_ID, status: 'running', phase: 'dumping', verified_at: null });
+    const wsBRun = makeRun({ id: 'run-wsb-active', workspace_id: WS_ALT_ID, status: 'queued', phase: 'queued', verified_at: null });
+    const wsRunPolls: Record<string, number> = { [WS_ID]: 0, [WS_ALT_ID]: 0 };
+    const wsBGate: { resolve: ((r: Response) => void) | null } = { resolve: null };
+    let holdWsB = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const wsHeader = new Headers(init?.headers).get('X-Workspace-Id') ?? '';
+      if (url.includes('/api/v1/backups/runs')) {
+        wsRunPolls[wsHeader] = (wsRunPolls[wsHeader] ?? 0) + 1;
+        if (wsHeader === WS_ALT_ID && holdWsB) {
+          holdWsB = false;
+          return new Promise<Response>((resolve) => {
+            wsBGate.resolve = resolve;
+          });
+        }
+        const items = wsHeader === WS_ALT_ID ? [wsBRun] : [wsARun];
+        return Promise.resolve(jsonRes({ data: items, meta: { request_id: 'r-runs', has_more: false } }));
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-x', has_more: false } }));
+    });
+
+    const bv = mount(BackupsView, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+    expect(bv.text()).toContain('run-wsa-');
+    expect(wsRunPolls[WS_ID]).toBe(1);
+
+    // Active polling works on Workspace A
+    vi.advanceTimersByTime(2100);
+    await flushPromises();
+    expect(wsRunPolls[WS_ID]).toBe(2);
+
+    // Switch to Workspace B while holding B's initial load -> Workspace A data must vanish immediately
+    holdWsB = true;
+    auth.setWorkspaceId(WS_ALT_ID);
+    await nextTick();
+    expect(bv.text()).not.toContain('run-wsa-');
+
+    wsBGate.resolve?.(jsonRes({ data: [wsBRun], meta: { request_id: 'r-b-init', has_more: false } }));
+    await flushPromises();
+    expect(bv.text()).toContain('run-wsb-');
+    expect(wsRunPolls[WS_ALT_ID]).toBe(1);
+
+    // Active 2000ms polling MUST restart for Workspace B despite both workspaces having active runs
+    vi.advanceTimersByTime(2100);
+    await flushPromises();
+    expect(wsRunPolls[WS_ALT_ID]).toBe(2);
+    bv.unmount();
+
+    // BackupJobLogDrawer ignores stale in-flight poll response if closed before resolution
+    const staleDeferred: { resolve: ((r: Response) => void) | null } = { resolve: null };
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      if (String(input).includes('/api/v1/backups/runs/run-stale')) {
+        return new Promise<Response>((resolve) => {
+          staleDeferred.resolve = resolve;
+        });
+      }
+      return Promise.resolve(jsonRes({ data: {}, meta: { request_id: 'r-x' } }));
+    });
+
+    const drawerWrap = mount(BackupJobLogDrawer, {
+      props: { open: true, run: makeRun({ id: 'run-stale', status: 'running', phase: 'dumping', run_metadata: { log_tail: ['fresh'] } }) },
+      attachTo: document.body,
+    });
+    await nextTick();
+    vi.advanceTimersByTime(2100);
+    await nextTick();
+
+    // Switch drawer to another run while first poll is still pending, then resolve stale response
+    await drawerWrap.setProps({ run: makeRun({ id: 'run-fresh', status: 'succeeded', phase: 'completed', run_metadata: { log_tail: ['new-run-line'] } }) });
+    await nextTick();
+    staleDeferred.resolve?.(jsonRes({
+      data: makeRun({ id: 'run-stale', status: 'succeeded', phase: 'completed', run_metadata: { log_tail: ['STALE_LEAK_LINE'] } }),
+      meta: { request_id: 'r-stale' },
+    }));
+    await flushPromises();
+    expect(document.body.querySelector('[data-testid="job-log-tail"]')?.textContent).toContain('new-run-line');
+    expect(document.body.querySelector('[data-testid="job-log-tail"]')?.textContent).not.toContain('STALE_LEAK_LINE');
+    expect(drawerWrap.emitted('updated')).toBeUndefined();
+    drawerWrap.unmount();
   });
 });

@@ -68,6 +68,9 @@ export function formatRateBytes(bytesPerSec: number | null | undefined): string 
   if (bytesPerSec === null || bytesPerSec === undefined || !Number.isFinite(bytesPerSec)) {
     return '--';
   }
+  if (bytesPerSec >= 1024 ** 3) {
+    return `${(bytesPerSec / 1024 ** 3).toFixed(2)} GiB/s`;
+  }
   if (bytesPerSec >= 1024 * 1024) {
     return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MiB/s`;
   }
@@ -268,6 +271,54 @@ export function backupDestLabel(destKind: string | null | undefined): string {
       return 'Local NFS';
     default:
       return capitalizeLabel(destKind);
+  }
+}
+
+export function backupPhaseLabel(phase: string | null | undefined): string {
+  if (!phase) return '--';
+  switch (phase.trim().toLowerCase()) {
+    case 'queued':
+      return 'Queued';
+    case 'preflight':
+      return 'Preflight';
+    case 'dumping':
+      return 'Dumping';
+    case 'encrypting':
+      return 'Encrypting';
+    case 'uploading':
+      return 'Uploading';
+    case 'verifying':
+      return 'Verifying';
+    case 'restoring':
+      return 'Restoring';
+    case 'swapping':
+      return 'Swapping';
+    case 'rolled_back':
+      return 'Rolled Back';
+    case 'completed':
+      return 'Completed';
+    case 'failed':
+      return 'Failed';
+    default:
+      return capitalizeLabel(phase);
+  }
+}
+
+export function backupStatusLabel(status: string | null | undefined): string {
+  if (!status) return '--';
+  switch (status.trim().toLowerCase()) {
+    case 'queued':
+      return 'Queued';
+    case 'running':
+      return 'Running';
+    case 'succeeded':
+      return 'Succeeded';
+    case 'failed':
+      return 'Failed';
+    case 'archived':
+      return 'Archived';
+    default:
+      return capitalizeLabel(status);
   }
 }
 

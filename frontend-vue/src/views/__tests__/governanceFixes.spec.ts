@@ -622,7 +622,7 @@ describe('T015 Round 1 Review Fixes', () => {
     const bkWrap = mount(BackupsView, { global: { plugins: [bkRouter] } });
     await flushPromises();
     const bkStatusPills = bkWrap.findAll('[aria-label="Backup status filter"] button').map((b) => b.text());
-    expect(bkStatusPills).toEqual(['All', 'Succeeded', 'Running', 'Queued', 'Failed']);
+    expect(bkStatusPills).toEqual(['All', 'Succeeded', 'Running', 'Queued', 'Failed', 'Archived']);
     expect(bkWrap.text()).toContain('PostgreSQL');
     expect(bkWrap.text()).toContain('S3 WORM');
     expect(bkWrap.findAll('.btn-primary')).toHaveLength(0);

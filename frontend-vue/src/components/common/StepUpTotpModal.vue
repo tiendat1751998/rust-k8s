@@ -72,7 +72,11 @@ function handleSubmit(): void {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="modal-backdrop" @click.self="!submitting && emit('cancel')">
+    <div
+      v-if="open"
+      class="modal-backdrop stepup-backdrop"
+      @click.self="!submitting && emit('cancel')"
+    >
       <section
         class="modal-dialog"
         role="dialog"
@@ -153,6 +157,10 @@ function handleSubmit(): void {
 </template>
 
 <style scoped>
+.stepup-backdrop {
+  z-index: var(--z-stepup);
+}
+
 .modal-header {
   display: flex;
   align-items: center;

@@ -102,6 +102,7 @@
   --z-popover: 35;
   --z-drawer: 40;
   --z-modal: 100;
+  --z-stepup: 140;
 }
 
 [data-theme="light"] {

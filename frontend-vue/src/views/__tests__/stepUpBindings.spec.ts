@@ -6,6 +6,7 @@ import { nextTick } from 'vue';
 import { useAuthStore } from '@/stores/authStore';
 import { createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
+import StepUpTotpModal from '@/components/common/StepUpTotpModal.vue';
 
 const TEST_WORKSPACE_ID = 'aaaaaaaa-2222-3333-4444-555555555555';
 
@@ -188,5 +189,25 @@ describe('Wave 1.3B Step-Up Binding Governance Callers', () => {
       { totp_code: '444444', action: 'settings.security_downgrade', target_id: TEST_WORKSPACE_ID },
     ]);
     wrapper.unmount();
+  });
+
+  it('StepUpTotpModal renders .stepup-backdrop above later-mounted .modal-backdrop overlays', async () => {
+    const stepUpWrap = mount(StepUpTotpModal, {
+      props: { open: true, actionSummary: 'Deploy Bind-Mount Stack' },
+      attachTo: document.body,
+    });
+    const callerBackdrop = document.createElement('div');
+    callerBackdrop.className = 'modal-backdrop';
+    document.body.appendChild(callerBackdrop);
+    await nextTick();
+
+    const backdrops = Array.from(document.body.querySelectorAll('.modal-backdrop'));
+    expect(backdrops).toHaveLength(2);
+    expect(backdrops[0].classList.contains('stepup-backdrop')).toBe(true);
+    expect(backdrops[0].textContent).toContain('Step-Up TOTP Verification');
+    expect(backdrops[1].classList.contains('stepup-backdrop')).toBe(false);
+
+    stepUpWrap.unmount();
+    callerBackdrop.remove();
   });
 });

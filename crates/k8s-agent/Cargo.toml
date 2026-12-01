@@ -15,6 +15,10 @@ required-features = ["test-support"]
 name = "aws_creds_hardening"
 required-features = ["test-support"]
 
+[[test]]
+name = "stage3_m2_docker_stacks"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
 

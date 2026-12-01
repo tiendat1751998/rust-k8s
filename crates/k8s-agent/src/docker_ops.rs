@@ -1,14 +1,19 @@
 //! Cross-platform graceful Docker & Docker Swarm adapter (`Option<bollard::Docker>`).
 
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{AgentResponse, ErrorCode, InStreamRedactor, TunnelFrame};
+use common::{
+    AgentResponse, DockerStackSpec, EphemeralRegistryAuth, ErrorCode, InStreamRedactor, TunnelFrame,
+};
+#[cfg(any(unix, test, feature = "test-support"))]
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use url::Url;
 
 use crate::dispatcher::StreamRegistry;
 
@@ -20,7 +25,7 @@ pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 mod swarm_unix;
 #[cfg(any(unix, test, feature = "test-support"))]
 #[path = "docker_unix.rs"]
-mod unix;
+pub(crate) mod unix;
 
 /// Parameters for launching an interactive Docker container exec session.
 #[derive(Debug, Clone)]
@@ -63,6 +68,8 @@ pub struct DockerOps {
     exec_idle_timeout: Duration,
     custom_exec_idle_timeout: bool,
     flags: Arc<DockerRuntimeFlags>,
+    #[cfg(any(unix, test, feature = "test-support"))]
+    op_sem: Arc<Semaphore>,
 }
 
 impl core::fmt::Debug for DockerOps {
@@ -86,6 +93,26 @@ impl DockerOps {
             exec_idle_timeout: DEFAULT_EXEC_IDLE_TIMEOUT,
             custom_exec_idle_timeout: false,
             flags: Arc::new(DockerRuntimeFlags::default()),
+            #[cfg(any(unix, test, feature = "test-support"))]
+            op_sem: Arc::new(Semaphore::new(2)),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_unix_client(
+        client: bollard::Docker,
+        sock_path: PathBuf,
+        exec_idle_timeout: Duration,
+        custom_exec_idle_timeout: bool,
+        flags: Arc<DockerRuntimeFlags>,
+    ) -> Self {
+        Self {
+            client: Some(client),
+            sock_path,
+            exec_idle_timeout,
+            custom_exec_idle_timeout,
+            flags,
+            op_sem: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -142,6 +169,7 @@ impl DockerOps {
             exec_idle_timeout,
             custom_exec_idle_timeout: true,
             flags,
+            op_sem: Arc::new(Semaphore::new(2)),
         })
     }
 
@@ -287,6 +315,318 @@ impl DockerOps {
         let _unused = (stream_id, opts, outbound, streams);
         runtime_unavailable()
     }
+
+    pub async fn deploy_docker_stack(
+        &self,
+        stack_name: &str,
+        spec_sha256: &str,
+        spec: DockerStackSpec,
+        registries: Vec<EphemeralRegistryAuth>,
+        allowed_volume_roots: &[PathBuf],
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_stacks::deploy_docker_stack(
+                docker,
+                &self.op_sem,
+                stack_name,
+                spec_sha256,
+                spec,
+                registries,
+                allowed_volume_roots,
+            )
+            .await;
+        }
+        let _unused = (
+            stack_name,
+            spec_sha256,
+            spec,
+            registries,
+            allowed_volume_roots,
+        );
+        runtime_unavailable()
+    }
+
+    pub async fn inspect_docker_stack(&self, stack_name: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_stacks::inspect_docker_stack(docker, stack_name).await;
+        }
+        let _unused = stack_name;
+        runtime_unavailable()
+    }
+
+    pub async fn remove_docker_stack(
+        &self,
+        stack_name: &str,
+        remove_volumes: bool,
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_stacks::remove_docker_stack(
+                docker,
+                &self.op_sem,
+                stack_name,
+                remove_volumes,
+            )
+            .await;
+        }
+        let _unused = (stack_name, remove_volumes);
+        runtime_unavailable()
+    }
+
+    pub async fn list_docker_volumes(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::list_docker_volumes(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn create_docker_volume(
+        &self,
+        name: String,
+        driver: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::create_docker_volume(docker, name, driver, labels)
+                .await;
+        }
+        let _unused = (name, driver, labels);
+        runtime_unavailable()
+    }
+
+    pub async fn remove_docker_volume(&self, name: &str, force: bool) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::remove_docker_volume(docker, name, force).await;
+        }
+        let _unused = (name, force);
+        runtime_unavailable()
+    }
+
+    pub async fn prune_docker_volumes(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::prune_docker_volumes(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn list_docker_networks(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::list_docker_networks(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn create_docker_network(
+        &self,
+        name: String,
+        driver: Option<String>,
+        internal: bool,
+        attachable: bool,
+        labels: BTreeMap<String, String>,
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::create_docker_network(
+                docker, name, driver, internal, attachable, labels,
+            )
+            .await;
+        }
+        let _unused = (name, driver, internal, attachable, labels);
+        runtime_unavailable()
+    }
+
+    pub async fn remove_docker_network(&self, id_or_name: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::remove_docker_network(docker, id_or_name).await;
+        }
+        let _unused = id_or_name;
+        runtime_unavailable()
+    }
+
+    pub async fn prune_docker_networks(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_resources::prune_docker_networks(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn list_docker_images(&self) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_images::list_docker_images(docker).await;
+        }
+        runtime_unavailable()
+    }
+
+    pub async fn pull_docker_image(
+        &self,
+        image: &str,
+        registry: Option<EphemeralRegistryAuth>,
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_images::pull_docker_image(docker, &self.op_sem, image, registry)
+                .await;
+        }
+        let _unused = (image, registry);
+        runtime_unavailable()
+    }
+
+    pub async fn remove_docker_image(&self, image_id: &str, force: bool) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_images::remove_docker_image(docker, image_id, force).await;
+        }
+        let _unused = (image_id, force);
+        runtime_unavailable()
+    }
+
+    pub async fn prune_docker_images(&self, dangling_only: bool) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_images::prune_docker_images(docker, dangling_only).await;
+        }
+        let _unused = dangling_only;
+        runtime_unavailable()
+    }
+}
+
+/// Rejects empty DNS result sets or any resolved IP blocked by `common::is_ssrf_blocked_ip`.
+pub fn check_resolved_registry_ips(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!(
+            "DNS resolution returned no addresses for registry '{host}'"
+        ));
+    }
+    for addr in addrs {
+        if common::is_ssrf_blocked_ip(addr.ip(), &[]) {
+            return Err(format!(
+                "SSRF guard blocked resolved registry IP {} for '{host}'",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an [`EphemeralRegistryAuth`] (`tls_verify` vs `http://` and registry host SSRF rules).
+pub async fn validate_registry_auth(reg: &EphemeralRegistryAuth) -> Result<(), Box<AgentResponse>> {
+    let lower = reg.server_address.trim().to_ascii_lowercase();
+    if reg.tls_verify && lower.starts_with("http://") {
+        return Err(invalid_input(
+            "http:// registry server_address requires tls_verify=false",
+        ));
+    }
+    validate_registry_ssrf(&reg.server_address).await
+}
+
+/// Validates a registry `server_address` host against SSRF rules (and resolves DNS in production).
+pub async fn validate_registry_ssrf(server_address: &str) -> Result<(), Box<AgentResponse>> {
+    let trimmed = server_address.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid_input("invalid registry server_address"));
+    }
+    let normalized = if trimmed.contains("://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err(invalid_input(
+                "registry server_address scheme must be https:// or http://",
+            ));
+        }
+        trimmed.to_owned()
+    } else {
+        if trimmed.contains('@')
+            || trimmed.contains('/')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
+            return Err(invalid_input(
+                "registry server_address must be host[:port] without userinfo, path, query, or fragment",
+            ));
+        }
+        format!("https://{trimmed}")
+    };
+
+    let after_scheme = normalized
+        .split_once("://")
+        .map_or(normalized.as_str(), |(_, rest)| rest);
+    if after_scheme.ends_with(':') {
+        return Err(invalid_input(
+            "registry server_address missing port after ':'",
+        ));
+    }
+
+    let parsed = Url::parse(&normalized)
+        .map_err(|err| invalid_input(format!("invalid registry server_address: {err}")))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+    {
+        return Err(invalid_input(
+            "registry server_address must not contain userinfo, path, query, fragment, or port 0",
+        ));
+    }
+    let host_raw = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid_input("registry server_address missing host"))?;
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    if common::is_blocked_domain(host) {
+        return Err(invalid_input(format!(
+            "SSRF guard blocked internal registry hostname '{host}'"
+        )));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && common::is_ssrf_blocked_ip(ip, &[])
+    {
+        return Err(invalid_input(format!(
+            "SSRF guard blocked registry IP {ip}"
+        )));
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| invalid_input("registry DNS lookup timed out"))?
+        .map_err(|err| invalid_input(format!("registry DNS lookup failed: {err}")))?
+        .collect();
+        check_resolved_registry_ips(host, &addrs).map_err(invalid_input)?;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let _ = port;
+    }
+
+    Ok(())
+}
+
+fn invalid_input(msg: impl Into<String>) -> Box<AgentResponse> {
+    Box::new(AgentResponse::Error {
+        code: ErrorCode::InvalidInput,
+        message: msg.into(),
+    })
 }
 
 pub(crate) fn runtime_unavailable() -> AgentResponse {

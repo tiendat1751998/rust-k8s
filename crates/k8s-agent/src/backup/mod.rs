@@ -35,8 +35,9 @@ use crypto_stream::{
     BackupCryptoError, decrypt_stream, encrypt_stream, parse_x25519_private_key,
     parse_x25519_public_key,
 };
+use exec_transport::AbortOnDrop;
 pub use pg_driver::{PgCommandSpec, build_pg_dump_spec, build_pg_restore_spec};
-use pg_driver::{execute_postgres_backup, execute_postgres_restore};
+use pg_driver::{PostgresRestoreStream, execute_postgres_backup, execute_postgres_restore};
 use s3_writer::{
     LocalNfsFileWriter, ParsedS3Uri, S3WriteOnlyClient, S3WriterConfig, S3WriterError,
     upload_s3_from_receiver, validate_local_nfs_dir,
@@ -293,20 +294,17 @@ impl Read for BlockingChannelReader {
     }
 }
 
-struct TaskAbortGuard(Option<tokio::task::AbortHandle>);
-
-impl TaskAbortGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
+pub(crate) fn remaining_budget(
+    deadline: tokio::time::Instant,
+    op: &str,
+) -> Result<Duration, BackupExecError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(BackupExecError::Timeout(format!(
+            "{op} skipped: backup/restore deadline already expired"
+        )));
     }
-}
-
-impl Drop for TaskAbortGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
+    Ok(remaining)
 }
 
 /// Executes a streaming zero-knowledge backup with default options (`BackupExecOptions::default()`).
@@ -379,6 +377,7 @@ pub async fn execute_run_backup_with_options(
     let timeout = Duration::from_secs(u64::from(
         opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
     ));
+    let deadline = tokio::time::Instant::now() + timeout;
     let exec_fut = async {
         match req.driver {
             BackupDriver::VolumeDir => {
@@ -388,7 +387,7 @@ pub async fn execute_run_backup_with_options(
                 execute_volume_backup(cfg, &req, &opts, src_dir, pub_key, &emitter).await
             }
             BackupDriver::Postgres => {
-                execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter).await
+                execute_postgres_backup(cfg, &req, &opts, pub_key, &emitter, deadline).await
             }
             BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
                 Err(BackupExecError::InvalidInput(
@@ -398,7 +397,7 @@ pub async fn execute_run_backup_with_options(
         }
     };
 
-    match tokio::time::timeout(timeout, exec_fut).await {
+    match tokio::time::timeout_at(deadline, exec_fut).await {
         Ok(Ok(manifest)) => {
             emitter.set_phase(BackupJobPhase::Completed, None);
             Ok(manifest)
@@ -428,9 +427,9 @@ async fn execute_volume_backup(
 ) -> Result<BackupManifestInfo, BackupExecError> {
     emitter.set_phase(BackupJobPhase::Dumping, None);
     let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let tar_task = tokio::task::spawn_blocking(move || {
+    let tar_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         pack_volume_dir(&src_dir, BlockingChannelWriter(tx)).map_err(BackupExecError::from)
-    });
+    }));
     let producer_check = async move {
         tar_task
             .await
@@ -466,20 +465,20 @@ where
                 "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
             )?;
             let enc_emitter = emitter.clone();
-            let enc_task = tokio::task::spawn_blocking(move || {
+            let enc_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
                 let mut sink = LocalNfsFileWriter::create(&dir, policy_id, run_id)?;
                 let limited_reader =
                     BwLimitedReader::new(BlockingChannelReader::new(rx_plain), bwlimit_kbps)?
                         .with_progress(enc_emitter);
                 let enc = encrypt_stream(limited_reader, &mut sink, ws_id, run_id, &pub_key)?;
                 Ok::<_, BackupExecError>((enc, sink))
-            });
+            }));
             let (prod_res, enc_join) = tokio::join!(producer_check, enc_task);
             let (enc, sink) = enc_join
                 .map_err(|e| BackupExecError::Process(format!("encrypt join failed: {e}")))??;
             prod_res?;
             emitter.set_phase(BackupJobPhase::Uploading, None);
-            let final_path = tokio::task::spawn_blocking(move || sink.finish())
+            let final_path = AbortOnDrop::new(tokio::task::spawn_blocking(move || sink.finish()))
                 .await
                 .map_err(|e| BackupExecError::Process(format!("nfs finish join failed: {e}")))??;
             Ok(BackupManifestInfo {
@@ -500,20 +499,20 @@ where
             let (commit_tx, commit_rx) = oneshot::channel::<bool>();
             let upload_bucket = parsed.bucket.clone();
             let upload_key = key.clone();
-            let upload_task = tokio::spawn(async move {
+            let upload_task = AbortOnDrop::new(tokio::spawn(async move {
                 upload_s3_from_receiver(client, upload_bucket, upload_key, rx_cipher, commit_rx)
                     .await
-            });
+            }));
 
             let enc_emitter = emitter.clone();
-            let enc_task = tokio::task::spawn_blocking(move || {
+            let enc_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
                 let mut writer = BlockingChannelWriter(tx_cipher);
                 let limited_reader =
                     BwLimitedReader::new(BlockingChannelReader::new(rx_plain), bwlimit_kbps)?
                         .with_progress(enc_emitter);
                 encrypt_stream(limited_reader, &mut writer, ws_id, run_id, &pub_key)
                     .map_err(BackupExecError::from)
-            });
+            }));
 
             let (prod_res, enc_join) = tokio::join!(producer_check, enc_task);
             let enc_res = enc_join
@@ -624,35 +623,37 @@ pub async fn execute_run_restore_with_options(
     #[cfg(not(feature = "test-support"))]
     let allow_http_loopback = false;
 
+    let timeout = Duration::from_secs(u64::from(
+        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
+
     let source_emitter = emitter.clone();
     let source_bw = opts.bwlimit_kbps;
-    let source_task = tokio::spawn(async move {
-        path_jail::stream_source_artifact(
-            path_jail::SourceArtifactRequest {
-                dest_kind,
-                artifact_uri: &artifact_uri,
-                presigned_get_url,
-                allowed_nfs_roots: &allowed_nfs_roots,
-                allow_http_loopback_for_test: allow_http_loopback,
-                bwlimit_kbps: source_bw,
-                emitter: source_emitter,
-            },
-            tx_in,
-        )
-        .await
-    });
-    let mut source_abort = TaskAbortGuard(Some(source_task.abort_handle()));
 
     let ws_id = cfg.workspace_id;
     let run_id = req.run_id;
     let source_run_id = req.source_run_id;
     let dry_run = req.dry_run;
     let min_free_bytes = opts.min_free_bytes;
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
 
     let restore_fut = async {
+        let source_task = AbortOnDrop::new(tokio::spawn(async move {
+            path_jail::stream_source_artifact(
+                path_jail::SourceArtifactRequest {
+                    dest_kind,
+                    artifact_uri: &artifact_uri,
+                    presigned_get_url,
+                    allowed_nfs_roots: &allowed_nfs_roots,
+                    allow_http_loopback_for_test: allow_http_loopback,
+                    bwlimit_kbps: source_bw,
+                    emitter: source_emitter,
+                },
+                tx_in,
+            )
+            .await
+        }));
+
         let restore_res = match req.driver {
             BackupDriver::VolumeDir => {
                 let target_dir = validated_vol_target.ok_or_else(|| {
@@ -661,7 +662,7 @@ pub async fn execute_run_restore_with_options(
                 let allowed_vol_roots = cfg.allowed_volume_roots.clone();
                 let swap_emitter = emitter.clone();
                 emitter.set_phase(BackupJobPhase::Restoring, None);
-                let join_res = tokio::task::spawn_blocking(move || {
+                let join_res = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
                     let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
                     let dec_handle = std::thread::spawn(move || {
                         decrypt_stream(
@@ -713,7 +714,7 @@ pub async fn execute_run_restore_with_options(
                         }
                     }
                     Ok::<u64, BackupExecError>(count)
-                })
+                }))
                 .await;
                 match join_res {
                     Ok(Ok(entries)) => Ok(format!(
@@ -730,9 +731,12 @@ pub async fn execute_run_restore_with_options(
                     cfg,
                     &req,
                     &opts,
-                    rx_in,
-                    priv_key,
-                    expected_manifest,
+                    PostgresRestoreStream {
+                        rx_in,
+                        priv_key,
+                        expected_manifest,
+                        deadline,
+                    },
                     &emitter,
                 )
                 .await
@@ -744,7 +748,6 @@ pub async fn execute_run_restore_with_options(
             }
         };
 
-        source_abort.disarm();
         let source_res = source_task
             .await
             .map_err(|e| BackupExecError::Process(format!("artifact source task failed: {e}")))?;
@@ -752,7 +755,7 @@ pub async fn execute_run_restore_with_options(
         restore_res
     };
 
-    match tokio::time::timeout(timeout, restore_fut).await {
+    match tokio::time::timeout_at(deadline, restore_fut).await {
         Ok(Ok(msg)) => {
             emitter.set_phase(BackupJobPhase::Completed, None);
             Ok(msg)

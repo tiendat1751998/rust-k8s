@@ -1,12 +1,14 @@
 //! Shell-free `pg_dump`, `pg_restore`, and `psql` standby lag drivers (`Host` + `docker:<container>/<db>`).
 
 use core::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{BackupJobPhase, BackupManifestInfo, DEFAULT_BACKUP_TIMEOUT_SECS};
+use common::{BackupJobPhase, BackupManifestInfo};
 use reqwest::Url;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -14,13 +16,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::crypto_stream::decrypt_stream;
 use super::exec_transport::{
-    ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
+    AbortOnDrop, ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
 };
 use super::path_jail::verify_manifest_constant_time;
 use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    RestoreExecRequest, execute_backup_sink_pipeline, resolve_agent_secret,
+    RestoreExecRequest, execute_backup_sink_pipeline, remaining_budget, resolve_agent_secret,
 };
 
 const PG_REPLICA_QUERY: &str = "SELECT pg_is_in_recovery(), EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp()))::bigint";
@@ -39,14 +41,7 @@ impl fmt::Debug for PgCommandSpec {
         let redacted_env: Vec<(&str, &str)> = self
             .env
             .iter()
-            .map(|(k, v)| {
-                let upper = k.to_ascii_uppercase();
-                if upper.contains("PASS") || upper.contains("SECRET") || upper.contains("TOKEN") {
-                    (k.as_str(), "[REDACTED]")
-                } else {
-                    (k.as_str(), v.as_str())
-                }
-            })
+            .map(|(k, _)| (k.as_str(), "[REDACTED]"))
             .collect();
         f.debug_struct("PgCommandSpec")
             .field("program", &self.program)
@@ -151,13 +146,14 @@ pub fn build_pg_restore_spec(
     let (_loc, db_name) = parse_pg_target(target_db)?;
     let env = extract_pg_env(&db_name, dsn)?;
     let args = if dry_run {
-        vec!["--list".to_owned()]
+        vec!["--list".to_owned(), "--no-password".to_owned()]
     } else {
         vec![
             "--single-transaction".to_owned(),
             "--clean".to_owned(),
             "--if-exists".to_owned(),
             "--no-owner".to_owned(),
+            "--no-password".to_owned(),
             format!("--dbname={db_name}"),
         ]
     };
@@ -239,6 +235,7 @@ pub fn build_pg_replica_check_spec(
             "-t".to_owned(),
             "-F".to_owned(),
             "|".to_owned(),
+            "--no-password".to_owned(),
             "-v".to_owned(),
             "ON_ERROR_STOP=1".to_owned(),
             "-c".to_owned(),
@@ -306,6 +303,7 @@ pub(crate) async fn execute_postgres_backup(
     opts: &BackupExecOptions,
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
+    deadline: tokio::time::Instant,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     let dsn = resolve_agent_secret(
         &req.secret_ref,
@@ -323,13 +321,10 @@ pub(crate) async fn execute_postgres_backup(
             &dsn,
             opts.docker_sock_path.clone(),
         )?;
-        let out = run_captured_exec(
-            replica_spec,
-            opts.docker.as_ref(),
-            None,
-            PG_REPLICA_QUERY_TIMEOUT,
-        )
-        .await?;
+        let replica_timeout =
+            PG_REPLICA_QUERY_TIMEOUT.min(remaining_budget(deadline, "postgres replica preflight")?);
+        let out =
+            run_captured_exec(replica_spec, opts.docker.as_ref(), None, replica_timeout).await?;
         let stdout_str = String::from_utf8_lossy(&out.stdout);
         let lag_secs =
             parse_pg_replica_status(&stdout_str, opts.driver_options.max_replica_lag_secs)?;
@@ -341,9 +336,7 @@ pub(crate) async fn execute_postgres_backup(
 
     let spec =
         build_pg_dump_exec_spec(&req.target_path_or_db, &dsn, opts.docker_sock_path.clone())?;
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
+    let timeout = remaining_budget(deadline, "pg_dump")?;
 
     emitter.set_phase(BackupJobPhase::Dumping, None);
     let handle = spawn_streaming_exec(spec, opts.docker.as_ref(), None, timeout).await?;
@@ -382,15 +375,34 @@ impl Drop for StagedPgFileGuard {
     }
 }
 
+struct FeedCancelGuard(Arc<AtomicBool>);
+
+impl Drop for FeedCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct PostgresRestoreStream {
+    pub(crate) rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    pub(crate) priv_key: Zeroizing<[u8; 32]>,
+    pub(crate) expected_manifest: [u8; 32],
+    pub(crate) deadline: tokio::time::Instant,
+}
+
 pub(crate) async fn execute_postgres_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: PostgresRestoreStream,
     emitter: &BackupProgressEmitter,
 ) -> Result<String, BackupExecError> {
+    let PostgresRestoreStream {
+        rx_in,
+        priv_key,
+        expected_manifest,
+        deadline,
+    } = stream;
     let staging_dir = std::env::temp_dir().join("agent_restore_staging");
     let staged_path = staging_dir.join(format!(
         ".k8s-pg-restore-{}-{}.dump",
@@ -402,16 +414,21 @@ pub(crate) async fn execute_postgres_restore(
     let ws_id = cfg.workspace_id;
     let source_run_id = req.source_run_id;
     let stage_write_path = staged_path.clone();
-    let dec_res = tokio::task::spawn_blocking(move || {
+    let dec_res = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         prepare_private_pg_staging_dir(&staging_dir)?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            open_opts.mode(0o600);
         }
-        let file = opts.open(&stage_write_path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            open_opts.share_mode(0b111);
+        }
+        let file = open_opts.open(&stage_write_path)?;
         let mut writer = BufWriter::with_capacity(PG_RESTORE_CHUNK_BYTES, file);
         decrypt_stream(
             BlockingChannelReader::new(rx_in),
@@ -421,7 +438,7 @@ pub(crate) async fn execute_postgres_restore(
             &priv_key,
         )
         .map_err(BackupExecError::from)
-    })
+    }))
     .await
     .map_err(|e| BackupExecError::Process(format!("decrypt task failed: {e}")))??;
 
@@ -439,21 +456,35 @@ pub(crate) async fn execute_postgres_restore(
         req.dry_run,
         opts.docker_sock_path.clone(),
     )?;
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
+    let remaining = remaining_budget(deadline, "pg_restore")?;
 
     emitter.set_phase(BackupJobPhase::Restoring, None);
     let (stdin_tx, stdin_rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let read_path = staged_path.clone();
     let emitter_clone = emitter.clone();
-    let feed_task = tokio::task::spawn_blocking(move || {
-        let file = File::open(&read_path)?;
+    let feed_cancelled = Arc::new(AtomicBool::new(false));
+    let _feed_cancel_guard = FeedCancelGuard(Arc::clone(&feed_cancelled));
+    let feed_cancel_flag = Arc::clone(&feed_cancelled);
+    let feed_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
+        if feed_cancel_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            open_opts.share_mode(0b111);
+        }
+        let file = open_opts.open(&read_path)?;
         let mut reader = BufReader::with_capacity(PG_RESTORE_CHUNK_BYTES, file);
         let mut buf = Zeroizing::new(vec![0u8; PG_RESTORE_CHUNK_BYTES]);
         loop {
+            if feed_cancel_flag.load(Ordering::Acquire) {
+                break;
+            }
             let n = reader.read(&mut buf)?;
-            if n == 0 {
+            if n == 0 || feed_cancel_flag.load(Ordering::Acquire) {
                 break;
             }
             emitter_clone.record_bytes(n as u64);
@@ -466,19 +497,31 @@ pub(crate) async fn execute_postgres_restore(
         }
         buf.zeroize();
         Ok::<(), io::Error>(())
-    });
+    }));
 
-    let mut handle =
-        spawn_streaming_exec(spec, opts.docker.as_ref(), Some(stdin_rx), timeout).await?;
-    while handle.stdout_rx.recv().await.is_some() {}
-    let wait_res = handle
-        .wait_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("pg_restore wait join failed: {e}")))?;
+    let exec_res: Result<(), BackupExecError> = match tokio::time::timeout_at(deadline, async {
+        let mut handle =
+            spawn_streaming_exec(spec, opts.docker.as_ref(), Some(stdin_rx), remaining).await?;
+        while handle.stdout_rx.recv().await.is_some() {}
+        handle
+            .wait_task
+            .await
+            .map_err(|e| BackupExecError::Process(format!("pg_restore wait join failed: {e}")))?
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(BackupExecError::Timeout(
+            "pg_restore execution exceeded backup timeout deadline".to_owned(),
+        )),
+    };
+
+    // Signal `feed_task` and join BEFORE `_staged_guard` drops so zero open handles race cleanup.
+    feed_cancelled.store(true, Ordering::Release);
     let feed_res = feed_task
         .await
         .map_err(|e| BackupExecError::Process(format!("pg_restore stdin feed failed: {e}")))?;
-    wait_res?;
+    exec_res?;
     feed_res?;
 
     Ok(format!(
@@ -535,4 +578,263 @@ fn verify_private_staging_dir(dir: &Path, meta: &fs::Metadata) -> io::Result<()>
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::remaining_budget;
+    use common::ErrorCode;
+
+    #[test]
+    fn remaining_budget_fails_closed_when_expired() {
+        let expired = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        assert!(matches!(
+            remaining_budget(expired, "pg_restore"),
+            Err(ref err) if err.error_code() == ErrorCode::UpstreamTimeout
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn shared_deadline_propagates_across_pg_preflight_dump_and_restore_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::backup::crypto_stream::encrypt_stream;
+        use crate::docker_ops::DockerOps;
+        use common::{
+            BackupDestKind, BackupDriver, BackupDriverOptions, BackupRunId, PolicyId,
+            SecretRefName, WorkspaceId,
+        };
+        use rand::rngs::OsRng;
+        use secrecy::SecretString;
+        use std::collections::HashMap;
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::watch;
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nfs_guard =
+            CleanupDir(std::env::temp_dir().join(format!("pg_deadline_nfs_{}", Uuid::new_v4())));
+        fs::create_dir_all(&nfs_guard.0)?;
+        let (dropped_tx, mut dropped_rx) = watch::channel(false);
+        let exec_counter = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv_counter = Arc::clone(&exec_counter);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let srv_counter = Arc::clone(&srv_counter);
+                let srv_dropped_tx = dropped_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let route = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+
+                    if method == "POST" && route.ends_with("/containers/pg-unit/exec") {
+                        let id = srv_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = serde_json::json!({"Id": format!("ex-{id}")}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && route.ends_with("/exec/ex-1/start") {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                            .await;
+                        let payload = b"t|1\n";
+                        let mut frame = vec![1u8, 0, 0, 0];
+                        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(payload);
+                        let _ = sock.write_all(&frame).await;
+                        let _ = sock.flush().await;
+                    } else if method == "POST" && route.ends_with("/exec/ex-2/start") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let payload = b"PGDMP_SHOULD_EXPIRE";
+                        let mut frame = vec![1u8, 0, 0, 0];
+                        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(payload);
+                        let _ = sock.write_all(&frame).await;
+                        let _ = sock.flush().await;
+                    } else if method == "POST" && route.ends_with("/exec/ex-3/start") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                            .await;
+                        let heartbeat = [1u8, 0, 0, 0, 0, 0, 0, 1, b'\n'];
+                        for _ in 0..80 {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            if sock.write_all(&heartbeat).await.is_err()
+                                || sock.flush().await.is_err()
+                            {
+                                let _ = srv_dropped_tx.send(true);
+                                break;
+                            }
+                        }
+                    } else if method == "GET" && route.ends_with("/json") {
+                        let body = serde_json::json!({"Running": false, "ExitCode": 0}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let sk = StaticSecret::random_from_rng(OsRng);
+        let pk = PublicKey::from(&sk);
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "PG_DSN".to_owned(),
+            SecretString::from("postgres://bk:UnitPass@127.0.0.1:5432/unitdb"),
+        );
+        let ws_id = WorkspaceId::new_v4();
+        let cfg = BackupRuntimeConfig {
+            workspace_id: ws_id,
+            secrets_env_path: None,
+            s3_writer: None,
+            aws_creds: None,
+            secret_overrides: overrides,
+            allowed_volume_roots: Vec::new(),
+            allowed_local_nfs_roots: vec![nfs_guard.0.clone()],
+        };
+        let docker =
+            DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(5))?;
+
+        // 1. Replica check takes 400ms + pg_dump sleeps 500ms => exceeds shared 650ms deadline.
+        let run_id = BackupRunId::new_v4();
+        let emitter = BackupProgressEmitter::new(run_id, None);
+        let shared_deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+        let backup_res = execute_postgres_backup(
+            &cfg,
+            &BackupRequest {
+                run_id,
+                policy_id: PolicyId::new_v4(),
+                driver: BackupDriver::Postgres,
+                target_path_or_db: "docker:pg-unit/unitdb".to_owned(),
+                secret_ref: SecretRefName::parse("env:PG_DSN")?,
+                x25519_public_key: hex::encode(pk.as_bytes()),
+                dest_kind: BackupDestKind::LocalNfs,
+                dest_uri: nfs_guard.0.to_string_lossy().into_owned(),
+            },
+            &BackupExecOptions {
+                docker: Some(docker.clone()),
+                driver_options: BackupDriverOptions {
+                    prefer_replica: true,
+                    max_replica_lag_secs: Some(60),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            *pk.as_bytes(),
+            &emitter,
+            shared_deadline,
+        )
+        .await;
+        assert!(matches!(backup_res, Err(BackupExecError::Timeout(_))));
+
+        // 2. Internal `execute_postgres_restore` timeout drops Docker exec stream & cleans staging.
+        let source_run_id = BackupRunId::new_v4();
+        let mut ciphertext = Vec::new();
+        let enc_stats = encrypt_stream(
+            Cursor::new(vec![0x33u8; 96 * 1024]),
+            &mut ciphertext,
+            ws_id,
+            source_run_id,
+            pk.as_bytes(),
+        )?;
+        let (tx_in, rx_in) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
+        tokio::spawn(async move {
+            for chunk in ciphertext.chunks(16 * 1024) {
+                if tx_in.send(Zeroizing::new(chunk.to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let restore_run_id = BackupRunId::new_v4();
+        let restore_emitter = BackupProgressEmitter::new(restore_run_id, None);
+        let restore_res = execute_postgres_restore(
+            &cfg,
+            &RestoreExecRequest {
+                run_id: restore_run_id,
+                source_run_id,
+                driver: BackupDriver::Postgres,
+                target_path_or_db: "docker:pg-unit/unitdb".to_owned(),
+                secret_ref: SecretRefName::parse("env:PG_DSN")?,
+                x25519_private_key: SecretString::from(hex::encode(sk.to_bytes())),
+                dest_kind: BackupDestKind::LocalNfs,
+                artifact_uri: nfs_guard.0.to_string_lossy().into_owned(),
+                presigned_get_url: None,
+                expected_sha256_manifest: Some(enc_stats.sha256_manifest.clone()),
+                dry_run: false,
+            },
+            &BackupExecOptions {
+                docker: Some(docker),
+                ..Default::default()
+            },
+            PostgresRestoreStream {
+                rx_in,
+                priv_key: Zeroizing::new(sk.to_bytes()),
+                expected_manifest: crate::backup::path_jail::parse_required_expected_manifest(
+                    Some(&enc_stats.sha256_manifest),
+                )?,
+                deadline: tokio::time::Instant::now() + Duration::from_millis(500),
+            },
+            &restore_emitter,
+        )
+        .await;
+        assert!(matches!(restore_res, Err(BackupExecError::Timeout(_))));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            dropped_rx.wait_for(|&dropped| dropped),
+        )
+        .await??;
+
+        let pg_staging = std::env::temp_dir().join("agent_restore_staging");
+        if let Ok(rd) = fs::read_dir(&pg_staging) {
+            let prefix = format!(".k8s-pg-restore-{restore_run_id}-");
+            assert!(
+                !rd.filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            );
+        }
+
+        srv.abort();
+        Ok(())
+    }
 }

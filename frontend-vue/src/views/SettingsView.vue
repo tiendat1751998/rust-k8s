@@ -49,6 +49,14 @@ const loading = ref(false);
 const errorMessage = ref<string | null>(null);
 
 let controller: AbortController | null = null;
+let auditController: AbortController | null = null;
+
+interface RailItem {
+  id: SettingsTab;
+  label: string;
+  icon: string;
+  count?: number;
+}
 
 const tabs = computed(() => [
   { id: 'general', label: 'General & Security' },
@@ -56,6 +64,22 @@ const tabs = computed(() => [
   { id: 'channels', label: 'Notification Channels' },
   { id: 'audit', label: 'Audit Ledger' },
 ]);
+
+const railItems = computed<RailItem[]>(() => [
+  { id: 'general', label: 'General & Security', icon: 'settings' },
+  { id: 'access', label: 'Users & RBAC', icon: 'users', count: members.value.length },
+  { id: 'channels', label: 'Notification Channels', icon: 'webhook' },
+  { id: 'audit', label: 'Audit Ledger', icon: 'file-text' },
+]);
+
+async function selectTab(tabId: SettingsTab): Promise<void> {
+  activeTab.value = tabId;
+  if (route.query.tab !== tabId) {
+    await router.replace({
+      query: { ...route.query, tab: tabId },
+    });
+  }
+}
 
 watch(
   () => route.query.tab,
@@ -105,18 +129,24 @@ async function loadAdminData(): Promise<void> {
 
 async function reloadAudit(): Promise<void> {
   if (!auth.isAdmin) return;
+  auditController?.abort();
+  auditController = new AbortController();
   loading.value = true;
   errorMessage.value = null;
   try {
-    const res = await listAuditEvents({
-      limit: 50,
-      ...(auditStepUpOnly.value ? { step_up: true } : {}),
-      ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
-    });
+    const res = await listAuditEvents(
+      {
+        limit: 50,
+        ...(auditStepUpOnly.value ? { step_up: true } : {}),
+        ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+      },
+      auditController.signal,
+    );
     auditEvents.value = Array.isArray(res.data) ? res.data : [];
     auditCursor.value = res.meta.next_cursor ?? null;
     auditHasMore.value = Boolean(res.meta.has_more);
   } catch (err) {
+    if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load audit events.';
   } finally {
     loading.value = false;
@@ -127,16 +157,20 @@ async function loadMoreAudit(): Promise<void> {
   if (!auth.isAdmin || !auditCursor.value) return;
   loading.value = true;
   try {
-    const res = await listAuditEvents({
-      cursor: auditCursor.value,
-      limit: 50,
-      ...(auditStepUpOnly.value ? { step_up: true } : {}),
-      ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
-    });
+    const res = await listAuditEvents(
+      {
+        cursor: auditCursor.value,
+        limit: 50,
+        ...(auditStepUpOnly.value ? { step_up: true } : {}),
+        ...(auditSearch.value.trim() ? { q: auditSearch.value.trim() } : {}),
+      },
+      auditController?.signal,
+    );
     auditEvents.value = [...auditEvents.value, ...(res.data ?? [])];
     auditCursor.value = res.meta.next_cursor ?? null;
     auditHasMore.value = Boolean(res.meta.has_more);
   } catch (err) {
+    if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load more audit events.';
   } finally {
     loading.value = false;
@@ -164,7 +198,10 @@ onMounted(() => {
   void loadAdminData();
 });
 
-onUnmounted(() => controller?.abort());
+onUnmounted(() => {
+  controller?.abort();
+  auditController?.abort();
+});
 </script>
 
 <template>
@@ -190,56 +227,83 @@ onUnmounted(() => controller?.abort());
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAdminData">Retry</button>
     </div>
 
-    <template v-if="auth.isAdmin">
-      <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+    <div v-if="auth.isAdmin" class="settings-layout">
+      <nav class="settings-rail" aria-label="Settings Categories">
+        <button
+          v-for="item in railItems"
+          :key="item.id"
+          type="button"
+          class="settings-rail-item"
+          :class="{ 'is-active': activeTab === item.id }"
+          :aria-current="activeTab === item.id ? 'page' : undefined"
+          :data-testid="`settings-rail-${item.id}`"
+          @click="selectTab(item.id)"
+        >
+          <BaseIcon :name="item.icon" :size="16" />
+          <span class="rail-label">{{ item.label }}</span>
+          <span
+            v-if="item.count !== undefined"
+            class="badge badge-neutral font-mono rail-badge"
+          >
+            {{ item.count }}
+          </span>
+        </button>
+      </nav>
 
+      <div class="settings-content">
+        <div class="settings-tabs-mobile">
+          <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+        </div>
+
+        <GeneralSecurityTab
+          v-if="activeTab === 'general'"
+          :is-admin="true"
+          :settings="settings"
+          @updated="handleSettingsUpdated"
+          @open-enroll="totpEnrollOpen = true"
+        />
+
+        <RbacAccessTab
+          v-else-if="activeTab === 'access'"
+          :members="members"
+          :api-keys="apiKeys"
+          :loading="loading"
+          :error="errorMessage"
+          @reload="loadAdminData"
+        />
+
+        <ChannelsTab
+          v-else-if="activeTab === 'channels'"
+          :settings="settings"
+          @updated="handleSettingsUpdated"
+        />
+
+        <AuditLedgerTab
+          v-else
+          :events="auditEvents"
+          :loading="loading"
+          :error="errorMessage"
+          :has-more="auditHasMore"
+          :search="auditSearch"
+          :step-up-only="auditStepUpOnly"
+          @update:search="auditSearch = $event"
+          @update:step-up-only="auditStepUpOnly = $event"
+          @inspect="inspectAudit = $event"
+          @retry="reloadAudit"
+          @load-more="loadMoreAudit"
+        />
+
+        <AuditDiffDrawer :open="Boolean(inspectAudit)" :event="inspectAudit" @close="inspectAudit = null" />
+      </div>
+    </div>
+
+    <div v-else-if="route.query.tab === 'security'" class="settings-nonadmin">
       <GeneralSecurityTab
-        v-if="activeTab === 'general'"
-        :is-admin="true"
-        :settings="settings"
-        @updated="handleSettingsUpdated"
+        :is-admin="false"
+        :settings="null"
         @open-enroll="totpEnrollOpen = true"
       />
-
-      <RbacAccessTab
-        v-else-if="activeTab === 'access'"
-        :members="members"
-        :api-keys="apiKeys"
-        :loading="loading"
-        :error="errorMessage"
-        @reload="loadAdminData"
-      />
-
-      <ChannelsTab
-        v-else-if="activeTab === 'channels'"
-        :settings="settings"
-        @updated="handleSettingsUpdated"
-      />
-
-      <AuditLedgerTab
-        v-else
-        :events="auditEvents"
-        :loading="loading"
-        :error="errorMessage"
-        :has-more="auditHasMore"
-        :search="auditSearch"
-        :step-up-only="auditStepUpOnly"
-        @update:search="auditSearch = $event"
-        @update:step-up-only="auditStepUpOnly = $event"
-        @inspect="inspectAudit = $event"
-        @retry="reloadAudit"
-        @load-more="loadMoreAudit"
-      />
-
-      <AuditDiffDrawer :open="Boolean(inspectAudit)" :event="inspectAudit" @close="inspectAudit = null" />
-    </template>
-
-    <GeneralSecurityTab
-      v-else-if="route.query.tab === 'security'"
-      :is-admin="false"
-      :settings="null"
-      @open-enroll="totpEnrollOpen = true"
-    />
+    </div>
 
     <TotpEnrollModal :open="totpEnrollOpen" @close="totpEnrollOpen = false" />
   </div>
@@ -247,4 +311,95 @@ onUnmounted(() => controller?.abort());
 
 <style scoped>
 .err-copy { flex: 1; }
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  min-width: 0;
+}
+
+.settings-rail {
+  position: sticky;
+  top: calc(var(--topbar-height) + 20px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-lg);
+}
+
+.settings-rail-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--rounded-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.settings-rail-item:hover {
+  background-color: var(--bg-card-hover);
+  color: var(--text-primary);
+}
+
+.settings-rail-item.is-active {
+  background-color: var(--color-primary-subtle);
+  color: var(--text-primary);
+  box-shadow: inset 2px 0 0 var(--color-primary);
+}
+
+.rail-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.rail-badge {
+  flex-shrink: 0;
+}
+
+.settings-content {
+  min-width: 0;
+  max-width: 960px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.settings-tabs-mobile {
+  display: none;
+  min-width: 0;
+}
+
+.settings-nonadmin {
+  width: 100%;
+  max-width: 720px;
+  min-width: 0;
+}
+
+@media (max-width: 1023.98px) {
+  .settings-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-rail {
+    display: none;
+  }
+
+  .settings-tabs-mobile {
+    display: block;
+  }
+}
 </style>

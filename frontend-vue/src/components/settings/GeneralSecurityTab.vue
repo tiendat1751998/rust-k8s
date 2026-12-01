@@ -352,20 +352,22 @@ onUnmounted(() => {
       <div v-if="wsError" class="alert-banner" role="alert">{{ wsError }}</div>
 
       <form class="setting-form" @submit.prevent="saveGeneralSettings">
-        <div class="setting-row">
-          <span class="field-label">Workspace ID (RLS Scope)</span>
-          <div class="copy-row">
-            <code class="input input-sm font-mono readonly-box">{{ settings.workspace_id }}</code>
-            <button type="button" class="btn btn-secondary btn-sm" @click="copyWorkspaceId">
-              <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
-              <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
-            </button>
+        <div class="identity-grid">
+          <div class="setting-row">
+            <span class="field-label">Workspace ID (RLS Scope)</span>
+            <div class="copy-row">
+              <code class="input input-sm font-mono readonly-box">{{ settings.workspace_id }}</code>
+              <button type="button" class="btn btn-secondary btn-sm" @click="copyWorkspaceId">
+                <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
+                <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div class="setting-row">
-          <label :for="wsNameId" class="field-label">Workspace Name</label>
-          <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
+          <div class="setting-row">
+            <label :for="wsNameId" class="field-label">Workspace Name</label>
+            <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
+          </div>
         </div>
 
         <div class="setting-row">
@@ -559,13 +561,15 @@ onUnmounted(() => {
           Disable 2FA
         </button>
         <form v-else class="setting-form" @submit.prevent="submitDisableTotp">
-          <div class="setting-row">
-            <label :for="disPwId" class="field-label">Current Password</label>
-            <input :id="disPwId" v-model="disablePassword" :name="disPwId" type="password" class="input" autocomplete="current-password" required />
-          </div>
-          <div class="setting-row">
-            <label :for="disCodeId" class="field-label">Current 6-Digit Authenticator Code</label>
-            <input :id="disCodeId" v-model="disableCode" :name="disCodeId" type="text" inputmode="numeric" maxlength="6" class="input font-mono" required />
+          <div class="totp-disable-grid">
+            <div class="setting-row">
+              <label :for="disPwId" class="field-label">Current Password</label>
+              <input :id="disPwId" v-model="disablePassword" :name="disPwId" type="password" class="input" autocomplete="current-password" required />
+            </div>
+            <div class="setting-row">
+              <label :for="disCodeId" class="field-label">Current 6-Digit Authenticator Code</label>
+              <input :id="disCodeId" v-model="disableCode" :name="disCodeId" type="text" inputmode="numeric" maxlength="6" class="input font-mono" required />
+            </div>
           </div>
           <div class="form-actions">
             <button type="button" class="btn btn-secondary btn-sm" @click="disableOpen = false">Cancel</button>
@@ -580,13 +584,15 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.gen-stack { display: flex; flex-direction: column; gap: 16px; max-width: 780px; width: 100%; min-width: 0; }
+.gen-stack { display: flex; flex-direction: column; gap: 16px; max-width: 100%; width: 100%; min-width: 0; }
 .settings-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .card-title { font-size: var(--text-title-sm); font-weight: 600; }
 .setting-form { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .setting-row { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.identity-grid,
 .slo-grid,
-.policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.policy-grid,
+.totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .setting-fieldset {
   min-width: 0;
   width: 100%;
@@ -626,7 +632,9 @@ onUnmounted(() => {
 }
 .disable-wrap { display: flex; flex-direction: column; gap: 10px; }
 @media (max-width: 767.98px) {
+  .identity-grid,
   .slo-grid,
-  .policy-grid { grid-template-columns: 1fr; }
+  .policy-grid,
+  .totp-disable-grid { grid-template-columns: 1fr; }
 }
 </style>

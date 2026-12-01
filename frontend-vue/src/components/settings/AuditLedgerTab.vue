@@ -116,11 +116,11 @@ const columns: TableColumn[] = [
 </template>
 
 <style scoped>
-.audit-stack { display: flex; flex-direction: column; gap: 12px; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; }
-.sub-copy { font-size: 11px; color: var(--text-muted); }
+.audit-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .action-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; word-break: break-word; }
 .row-actions { display: flex; justify-content: flex-end; }
 .load-more-row { display: flex; justify-content: center; }
 </style>

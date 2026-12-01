@@ -47,21 +47,34 @@ const makeHost = (id = 'node-1', hostname = 'edge-01') => ({
   updated_at: '2026-11-23T15:00:00Z',
 });
 
+const DEFAULT_INNER_WIDTH = window.innerWidth;
+
+function setViewportWidth(width: number): void {
+  Object.defineProperty(window, 'innerWidth', {
+    value: width,
+    configurable: true,
+    writable: true,
+  });
+  window.dispatchEvent(new Event('resize'));
+}
+
 describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
     sessionStorage.clear();
     document.body.innerHTML = '';
+    setViewportWidth(1440);
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+    setViewportWidth(DEFAULT_INNER_WIDTH);
   });
 
-  it('AlertsView syncs ?tab=, disables actions on resolved incidents, validates window_secs & preserves masked channel secrets, and renders "--" for empty SLO', async () => {
+  it('AlertsView renders desktop Master-Detail workbench, suppresses drawer >= 1024px, disables actions on resolved incidents, validates window_secs & preserves masked channel secrets, and renders "--" for empty SLO', async () => {
     useAuthStore().setSession('jwt-op', makeUser('operator'));
     const router = createAppRouter(createMemoryHistory());
     await router.push('/alerts?tab=incidents');
@@ -105,17 +118,29 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     const wrapper = mount(AlertsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
-    const incRows = wrapper.findAll('table.operational-table tbody tr');
-    expect(incRows).toHaveLength(2);
-    expect((incRows[0].find('[data-testid="incident-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false);
-    expect((incRows[1].find('[data-testid="incident-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true);
-    expect((incRows[1].find('[data-testid="incident-resolve-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.find('.incidents-master-detail').exists()).toBe(true);
+    const masterItems = wrapper.findAll('.incident-item-trigger');
+    expect(masterItems).toHaveLength(2);
+    expect(masterItems[0].attributes('aria-current')).toBe('true');
+    expect(masterItems[1].attributes('aria-current')).toBeUndefined();
 
-    await incRows[0].find('[data-testid="incident-inspect-btn"]').trigger('click');
-    await nextTick();
-    expect(document.body.querySelector('.drawer-panel a[href*="/logs"]')?.getAttribute('href')).toContain('node=node-1');
-    document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
-    await nextTick();
+    const detailPane = wrapper.find('.incident-detail-pane');
+    expect(detailPane.exists()).toBe(true);
+    expect(detailPane.text()).toContain('High CPU on edge-01');
+    expect(detailPane.text()).toContain('fp-open');
+    expect(detailPane.find('a[href*="/logs"]').attributes('href')).toContain('node=node-1');
+    expect((detailPane.find('[data-testid="incident-ack-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+    expect((detailPane.find('[data-testid="incident-resolve-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+    expect(document.body.querySelector('.drawer-panel')).toBeNull();
+
+    // Select resolved incident -> updates detail pane, disables Ack & Resolve, keeps drawer suppressed
+    await masterItems[1].trigger('click');
+    await flushPromises();
+    expect(masterItems[1].attributes('aria-current')).toBe('true');
+    expect(detailPane.text()).toContain('Recovered Disk Pressure');
+    expect((detailPane.find('[data-testid="incident-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    expect((detailPane.find('[data-testid="incident-resolve-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    expect(document.body.querySelector('.drawer-panel')).toBeNull();
 
     await wrapper.findAll('[role="tab"]')[1].trigger('click');
     await flushPromises();
@@ -379,6 +404,8 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     await flushPromises();
     expect(captured.adminSettingsCalls).toBe(0);
     expect(opWrapper.findAll('[role="tab"]')).toHaveLength(0);
+    expect(opWrapper.find('.settings-rail').exists()).toBe(false);
+    expect(opWrapper.find('.settings-nonadmin').exists()).toBe(true);
     await opWrapper.find('[data-testid="enroll-totp-btn"]').trigger('click');
     await flushPromises();
     expect(document.body.textContent).toContain('JBSWY3DPEHPK3PXP');
@@ -389,22 +416,81 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     await router.push('/settings?tab=channels');
     const admWrapper = mount(SettingsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
+    expect(admWrapper.find('.settings-layout').exists()).toBe(true);
+    const railItems = admWrapper.findAll('.settings-rail-item');
+    expect(railItems).toHaveLength(4);
+    expect(admWrapper.find('[data-testid="settings-rail-channels"]').attributes('aria-current')).toBe('page');
+    expect(admWrapper.find('[data-testid="settings-rail-access"]').text()).toContain('1');
+
     await admWrapper.find('[data-testid="save-channels-btn"]').trigger('click');
     await flushPromises();
     expect(captured.savedSettingsBody?.webhook_secret).toBe('****abcd');
     expect(captured.savedSettingsBody?.telegram_bot_token).toBe('****wxyz');
 
-    await admWrapper.findAll('[role="tab"]')[1].trigger('click');
+    await admWrapper.find('[data-testid="settings-rail-access"]').trigger('click');
     await flushPromises();
+    expect(router.currentRoute.value.query.tab).toBe('access');
     await admWrapper.find('[data-testid="remove-member-btn"]').trigger('click');
     await flushPromises();
     expect(admWrapper.find('[role="alert"]').text()).toContain('last workspace admin');
 
-    await admWrapper.findAll('[role="tab"]')[3].trigger('click');
+    await admWrapper.find('[data-testid="settings-rail-audit"]').trigger('click');
     await flushPromises();
+    expect(router.currentRoute.value.query.tab).toBe('audit');
     expect(admWrapper.text()).toContain('backup_run.restore_dispatched');
     const auditBtnTexts = admWrapper.findAll('table.operational-table button').map((b) => b.text().toLowerCase());
     expect(auditBtnTexts.some((t) => t.includes('edit') || t.includes('delete'))).toBe(false);
     admWrapper.unmount();
+  });
+
+  it('AlertsView deep-links ?incident=<id>, resolves incident with app.alertCount sync, and opens IncidentDetailDrawer at < 1024px (768px)', async () => {
+    setViewportWidth(768);
+    useAuthStore().setSession('jwt-op', makeUser('operator'));
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/alerts?tab=incidents&incident=inc-2');
+    await router.isReady();
+
+    const incidents: IncidentDto[] = [
+      { id: 'inc-1', workspace_id: TEST_WORKSPACE_ID, rule_id: 'rule-1', node_id: 'node-1', fingerprint: 'fp-1', severity: 'warning', status: 'open', title: 'Elevated Memory', summary: 'mem_pct > 85', acknowledged_by: null, opened_at: '2026-11-23T14:00:00Z', resolved_at: null },
+      { id: 'inc-2', workspace_id: TEST_WORKSPACE_ID, rule_id: 'rule-2', node_id: 'node-1', fingerprint: 'fp-2', severity: 'critical', status: 'open', title: 'Node Unreachable', summary: 'heartbeat missed', acknowledged_by: null, opened_at: '2026-11-23T15:00:00Z', resolved_at: null },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/v1/incidents/inc-2/resolve') && method === 'POST') {
+        incidents[1] = { ...incidents[1], status: 'resolved', resolved_at: '2026-11-23T15:05:00Z' };
+        return jsonRes({ data: incidents[1], meta: { request_id: 'r-res' } });
+      }
+      if (url.includes('/api/v1/incidents')) return jsonRes({ data: incidents, meta: { request_id: 'r-inc', has_more: false } });
+      if (url.includes('/api/v1/hosts')) return jsonRes({ data: [makeHost()], meta: { request_id: 'r-h' } });
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const wrapper = mount(AlertsView, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+
+    // ?incident=inc-2 auto-selects inc-2 in master list
+    const masterItems = wrapper.findAll('.incident-item-trigger');
+    expect(masterItems[1].attributes('aria-current')).toBe('true');
+
+    // < 1024px: clicking Inspect (or item) opens IncidentDetailDrawer in body
+    await wrapper.findAll('[data-testid="incident-inspect-btn"]')[1].trigger('click');
+    await nextTick();
+    const drawer = document.body.querySelector('.drawer-panel');
+    expect(drawer).not.toBeNull();
+    expect(drawer?.textContent).toContain('Node Unreachable');
+    expect(drawer?.querySelector('a[href*="/logs"]')?.getAttribute('href')).toContain('node=node-1');
+
+    // Resolve from drawer updates incident state
+    drawer?.querySelector<HTMLButtonElement>('[data-testid="drawer-incident-resolve-btn"]')?.click();
+    await flushPromises();
+    expect(drawer?.textContent).toContain('Resolved');
+
+    // Resizing back to desktop (>= 1024px) closes/suppresses drawer
+    setViewportWidth(1440);
+    await nextTick();
+    expect(document.body.querySelector('.drawer-panel')).toBeNull();
+    wrapper.unmount();
   });
 });

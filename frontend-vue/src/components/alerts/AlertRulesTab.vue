@@ -192,12 +192,32 @@ function severityBadgeClass(sev: AlertSeverity): string {
         <div class="sub-copy font-mono">
           {{ asRule(row).metric_name }} {{ asRule(row).operator }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
         </div>
-        <div v-if="isOperatorOrHigher" class="row-actions">
-          <button type="button" class="btn btn-secondary btn-xs" @click="emit('toggle-silence', asRule(row))">
+        <div v-if="isOperatorOrHigher" class="row-actions mobile-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :disabled="busyId === asRule(row).id"
+            @click="emit('toggle-enabled', asRule(row))"
+          >
+            {{ asRule(row).enabled ? 'Disable' : 'Enable' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :disabled="busyId === asRule(row).id"
+            @click="emit('toggle-silence', asRule(row))"
+          >
             {{ isSilencedNow(asRule(row).silenced_until) ? 'Unmute' : 'Silence 1h' }}
           </button>
           <button type="button" class="btn btn-secondary btn-xs" @click="emit('edit', asRule(row))">Edit</button>
-          <button type="button" class="btn btn-danger btn-xs" @click="emit('delete', asRule(row))">Delete</button>
+          <button
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="busyId === asRule(row).id"
+            @click="emit('delete', asRule(row))"
+          >
+            Delete
+          </button>
         </div>
       </template>
     </OperationalTable>
@@ -211,11 +231,12 @@ function severityBadgeClass(sev: AlertSeverity): string {
 </template>
 
 <style scoped>
-.tab-stack { display: flex; flex-direction: column; gap: 12px; }
-.sev-sel { width: auto; min-width: 130px; }
+.tab-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.sev-sel { width: auto; min-width: 130px; max-width: 100%; }
 .channel-list { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-.sub-copy { font-size: var(--text-caption); color: var(--text-muted); }
+.sub-copy { font-size: var(--text-caption); color: var(--text-muted); overflow-wrap: anywhere; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .load-more-row { display: flex; justify-content: center; }
 
@@ -231,6 +252,11 @@ function severityBadgeClass(sev: AlertSeverity): string {
   transition: background-color 0.14s ease, border-color 0.14s ease;
 }
 
+.switch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .switch-btn.is-on {
   background-color: var(--color-primary);
   border-color: var(--color-primary);
@@ -242,5 +268,11 @@ function severityBadgeClass(sev: AlertSeverity): string {
   height: 14px;
   border-radius: 50%;
   background-color: var(--color-primary-contrast);
+}
+
+@media (max-width: 767.98px) {
+  .mobile-actions .btn {
+    min-height: 36px;
+  }
 }
 </style>

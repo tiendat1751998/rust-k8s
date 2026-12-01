@@ -113,9 +113,9 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
 </template>
 
 <style scoped>
-.target-cell { display: flex; flex-direction: column; gap: 2px; }
+.target-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.budget-wrap { display: inline-flex; align-items: center; gap: 10px; min-width: 150px; }
+.budget-wrap { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; flex-wrap: wrap; }
 .budget-track {
   width: 96px;
   height: 6px;
@@ -123,6 +123,7 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
   background-color: var(--color-surface-inset);
   border: 1px solid var(--color-border-subtle);
   overflow: hidden;
+  flex-shrink: 0;
 }
 .budget-fill { height: 100%; background-color: var(--color-status-online); }
 .budget-fill.is-warn { background-color: var(--color-status-warning); }

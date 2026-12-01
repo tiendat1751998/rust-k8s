@@ -842,7 +842,7 @@ defineExpose({
 
         <template #mobile-card="{ row }">
           <div class="m-head">
-            <span class="font-semibold font-mono truncate">{{ asImage(row).repo_tags[0] ?? '&lt;none&gt;' }}</span>
+            <span class="font-semibold font-mono truncate">{{ asImage(row).repo_tags[0] ?? '<none>' }}</span>
             <span class="font-mono helper-copy">{{ formatBytes(asImage(row).size_bytes) }}</span>
           </div>
           <div class="m-meta font-mono">

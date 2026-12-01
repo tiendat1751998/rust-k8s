@@ -2,7 +2,9 @@
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   buildApprovalHelper,
+  computeCanonicalSha256Hex,
   deleteDockerStack,
+  normalizeSortedRegistryIds,
   reconcileDockerStack,
   stackHasBindMounts,
   validateOptionalApprovalUuid,
@@ -72,11 +74,16 @@ const deleteSubmitting = ref(false);
 const deleteModalError = ref<string | null>(null);
 
 const reconcileTarget = ref<DockerStackDto | null>(null);
+const reconcileRegistryIds = ref<string[]>([]);
 const reconcileApprovalId = ref('');
+const reconcileHelperSha = ref<string | null>(null);
+const reconcileHelperExpanded = ref(false);
+const copiedRecField = ref<'json' | 'sha' | null>(null);
 const reconcileSubmitting = ref(false);
 const reconcileModalError = ref<string | null>(null);
 
 let awaitingStepUp = false;
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 const asStack = (row: Record<string, unknown>): DockerStackDto => row as unknown as DockerStackDto;
 
@@ -127,6 +134,61 @@ const reconcileApprovalError = computed(() =>
   reconcileTarget.value ? validateOptionalApprovalUuid(reconcileApprovalId.value) : null,
 );
 
+const sortedReconcileRegistryIds = computed(() =>
+  normalizeSortedRegistryIds(reconcileRegistryIds.value),
+);
+
+const reconcileApprovalHelper = computed(() => {
+  const stk = reconcileTarget.value;
+  if (!stk) return null;
+  return buildApprovalHelper('docker.stack.bind_mount', stk.id, {
+    stack_id: stk.id,
+    spec_sha256: stk.spec_sha256,
+    registry_ids: sortedReconcileRegistryIds.value,
+  });
+});
+
+watch(
+  () => reconcileApprovalHelper.value?.canonical_json,
+  async (jsonStr) => {
+    const stk = reconcileTarget.value;
+    if (!jsonStr || !stk) {
+      reconcileHelperSha.value = null;
+      return;
+    }
+    const digest = await computeCanonicalSha256Hex({
+      stack_id: stk.id,
+      spec_sha256: stk.spec_sha256,
+      registry_ids: sortedReconcileRegistryIds.value,
+    });
+    if (reconcileApprovalHelper.value?.canonical_json === jsonStr) {
+      reconcileHelperSha.value = digest;
+    }
+  },
+);
+
+function toggleReconcileRegistry(id: string): void {
+  if (reconcileRegistryIds.value.includes(id)) {
+    reconcileRegistryIds.value = reconcileRegistryIds.value.filter((item) => item !== id);
+  } else {
+    reconcileRegistryIds.value = [...reconcileRegistryIds.value, id];
+  }
+}
+
+async function copyReconcileHelper(kind: 'json' | 'sha', text: string | null | undefined): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    copiedRecField.value = kind;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedRecField.value = null;
+    }, 2000);
+  } catch {
+    reconcileModalError.value = 'Clipboard copy unavailable in this browser context.';
+  }
+}
+
 function toggleErrorDetail(stackId: string): void {
   expandedErrors.value = {
     ...expandedErrors.value,
@@ -157,13 +219,19 @@ function closeDeleteModal(): void {
 
 function openBindReconcileModal(stk: DockerStackDto): void {
   reconcileTarget.value = stk;
+  reconcileRegistryIds.value = [];
   reconcileApprovalId.value = '';
+  reconcileHelperExpanded.value = false;
+  copiedRecField.value = null;
   reconcileModalError.value = null;
 }
 
 function closeBindReconcileModal(): void {
   if (reconcileSubmitting.value) return;
   reconcileTarget.value = null;
+  reconcileRegistryIds.value = [];
+  reconcileHelperExpanded.value = false;
+  copiedRecField.value = null;
   reconcileModalError.value = null;
 }
 
@@ -214,7 +282,12 @@ async function submitBindReconcile(): Promise<void> {
       reconcileModalError.value = 'Step-up TOTP verification was cancelled.';
       return;
     }
-    const res = await reconcileDockerStack(stk.id, { registry_ids: [] }, token, cleanApproval);
+    const res = await reconcileDockerStack(
+      stk.id,
+      { registry_ids: sortedReconcileRegistryIds.value },
+      token,
+      cleanApproval,
+    );
     emit('stack-updated', res.data.stack);
     emit('notice', `Reconciled Compose stack "${stk.name}".`);
     reconcileTarget.value = null;
@@ -311,6 +384,9 @@ watch(
     inspectTarget.value = null;
     deleteTarget.value = null;
     reconcileTarget.value = null;
+    reconcileRegistryIds.value = [];
+    reconcileHelperExpanded.value = false;
+    copiedRecField.value = null;
     busyStackId.value = null;
     if (awaitingStepUp) {
       awaitingStepUp = false;
@@ -320,6 +396,7 @@ watch(
 );
 
 onUnmounted(() => {
+  if (copyTimer) clearTimeout(copyTimer);
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -666,7 +743,28 @@ onUnmounted(() => {
             <span>{{ reconcileModalError }}</span>
           </div>
 
-          <form class="confirm-form" @submit.prevent="submitBindReconcile">
+          <form class="confirm-form" data-testid="stack-bind-reconcile-form" @submit.prevent="submitBindReconcile">
+            <div class="field-group">
+              <span class="field-label">Private Container Registries (Optional Ephemeral Auth)</span>
+              <p v-if="registries.length === 0" class="helper-copy">
+                No workspace registries configured — public registries only.
+              </p>
+              <div v-else class="reg-checklist">
+                <label v-for="reg in registries" :key="reg.id" class="reg-check-item">
+                  <input
+                    type="checkbox"
+                    :data-testid="`reconcile-registry-${reg.id}`"
+                    :checked="reconcileRegistryIds.includes(reg.id)"
+                    :disabled="reconcileSubmitting"
+                    @change="toggleReconcileRegistry(reg.id)"
+                  />
+                  <span class="font-semibold">{{ reg.name }}</span>
+                  <span class="font-mono helper-copy">{{ reg.server_address }}</span>
+                  <span v-if="!reg.tls_verify" class="badge badge-amber">TLS Off</span>
+                </label>
+              </div>
+            </div>
+
             <div class="field-group">
               <label :for="recAprId" class="field-label">
                 4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
@@ -674,6 +772,7 @@ onUnmounted(() => {
               <input
                 :id="recAprId"
                 v-model="reconcileApprovalId"
+                data-testid="reconcile-approval-id-input"
                 type="text"
                 class="input input-sm font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
@@ -682,6 +781,41 @@ onUnmounted(() => {
                 :aria-invalid="Boolean(reconcileApprovalError)"
               />
               <span v-if="reconcileApprovalError" class="field-err">{{ reconcileApprovalError }}</span>
+            </div>
+
+            <div v-if="reconcileApprovalHelper" class="helper-wrap">
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                data-testid="toggle-reconcile-approval-helper-btn"
+                @click="reconcileHelperExpanded = !reconcileHelperExpanded"
+              >
+                <span>{{ reconcileHelperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper</span>
+              </button>
+              <div v-if="reconcileHelperExpanded" class="helper-payload" data-testid="reconcile-approval-helper">
+                <div class="helper-row">
+                  <span>Action: <code>{{ reconcileApprovalHelper.action_kind }}</code></span>
+                  <span>Target: <code>{{ reconcileApprovalHelper.target_id }}</code></span>
+                </div>
+                <pre class="helper-json font-mono">{{ reconcileApprovalHelper.canonical_json }}</pre>
+                <div class="helper-actions">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    @click="copyReconcileHelper('json', reconcileApprovalHelper.canonical_json)"
+                  >
+                    {{ copiedRecField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
+                  </button>
+                  <button
+                    v-if="reconcileHelperSha"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    @click="copyReconcileHelper('sha', reconcileHelperSha)"
+                  >
+                    {{ copiedRecField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(reconcileHelperSha, 10)})` }}
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div class="modal-actions">
@@ -696,6 +830,7 @@ onUnmounted(() => {
               <button
                 type="submit"
                 class="btn btn-primary"
+                data-testid="stack-bind-reconcile-submit-btn"
                 :disabled="reconcileSubmitting || Boolean(reconcileApprovalError)"
               >
                 <span v-if="reconcileSubmitting" class="spinner" aria-hidden="true" />
@@ -751,5 +886,31 @@ onUnmounted(() => {
 }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .helper-copy { font-size: 11px; color: var(--text-muted); word-break: break-all; }
+.reg-checklist {
+  max-height: 110px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--color-border-subtle);
+}
+.reg-check-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); cursor: pointer; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.helper-payload {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-terminal);
+  border: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
+.helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>

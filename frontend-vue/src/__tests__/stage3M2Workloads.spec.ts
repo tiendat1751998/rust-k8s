@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
+import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import AppShell from '@/components/layout/AppShell.vue';
 import WorkloadsView from '@/views/WorkloadsView.vue';
@@ -492,6 +493,15 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('already reconciling');
     expect(document.body.querySelector<HTMLInputElement>('[data-testid="stack-name-input"]')?.value).toBe('web-bind');
 
+    // Closing modal while Step-Up prompt is active cancels orphaned Step-Up state
+    const appStore = useAppStore();
+    document.body.querySelector<HTMLFormElement>('[data-testid="stack-deploy-form"]')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await nextTick();
+    expect(appStore.stepUpPrompt).not.toBeNull();
+    await bindWrap.setProps({ open: false });
+    await flushPromises();
+    expect(appStore.stepUpPrompt).toBeNull();
+
     bindWrap.unmount();
     shell.unmount();
   });
@@ -823,6 +833,7 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
             node_id: NODE_1,
             items: [
               { id: 'sha256:abcdef1234567890', repo_tags: ['nginx:1.27-alpine'], size_bytes: 42 * 1024 * 1024, created_at: 1733054400 },
+              { id: 'sha256:0000111122223333', repo_tags: [], size_bytes: 1024, created_at: 1733054400 },
             ],
           },
           meta: { request_id: 'r-img' },
@@ -878,11 +889,13 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     expect(stepUpPayloads[1]).toEqual({ totp_code: '888999', action: 'registry.delete', target_id: REG_1 });
     expect((deleteRegHeaders as Headers | null)?.get('X-Step-Up-Token')).toBe('sup-registry.delete');
 
-    // Node Images tab displays image size and truncated digest
+    // Node Images tab displays image size, truncated digest, and untagged <none> cleanly
     await shell.find('[data-testid="img-toggle-images"]').trigger('click');
     await flushPromises();
     expect(shell.text()).toContain('nginx:1.27-alpine');
     expect(shell.text()).toContain('42.0 MiB');
+    expect(shell.text()).toContain('<none>');
+    expect(shell.text()).not.toContain('&lt;none&gt;');
 
     // Workspace switch clears stale images & registries
     auth.setWorkspaceId(WS_B);
@@ -1031,6 +1044,100 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     await shell.find('[data-testid="wl-section-stacks"]').trigger('click');
     await flushPromises();
     expect(shell.findAll('.btn-primary')).toHaveLength(0);
+
+    shell.unmount();
+  });
+
+  it('Class 2: StacksTab bind-mount reconcile selects optional registry_ids and exposes canonical 4-Eyes helper', async () => {
+    useAuthStore().setSession('jwt-adm', makeUser('admin'));
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/workloads?section=stacks');
+    await router.isReady();
+
+    const bindStack = makeStack({
+      id: STACK_1,
+      name: 'priv-bind-stack',
+      normalized_spec: {
+        services: {
+          app: {
+            image: 'ghcr.io/org/priv:1.0',
+            command: [],
+            environment: {},
+            ports: [],
+            volumes: [{ kind: 'bind', source: '/srv/data', target: '/data', read_only: true }],
+            networks: [],
+            restart_policy: null,
+            replicas: 1,
+            labels: {},
+            memory_limit_bytes: null,
+            nano_cpus: null,
+          },
+        },
+        volumes: {},
+        networks: {},
+      },
+    });
+
+    let recHeaders: Headers | null = null;
+    let recBody: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/auth/step-up') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return jsonRes({ data: { step_up_token: `sup-${body.action}` }, meta: { request_id: 'r-su' } });
+      }
+      if (url.includes(`/api/v1/workloads/docker/stacks/${STACK_1}/reconcile`) && method === 'POST') {
+        recHeaders = headers;
+        recBody = JSON.parse(String(init?.body ?? '{}'));
+        return jsonRes({
+          data: {
+            stack: bindStack,
+            report: { stack_name: 'priv-bind-stack', spec_sha256: bindStack.spec_sha256, services: [], status: 'running' },
+          },
+          meta: { request_id: 'r-rec' },
+        });
+      }
+      if (url.includes('/api/v1/workloads/docker/stacks')) {
+        return jsonRes({ data: [bindStack], meta: { request_id: 'r-stk', has_more: false } });
+      }
+      if (url.includes('/api/v1/workloads/registries')) {
+        return jsonRes({ data: [makeRegistry()], meta: { request_id: 'r-reg', has_more: false } });
+      }
+      if (url.includes('/api/v1/hosts')) {
+        return jsonRes({ data: [makeHost(NODE_1, 'docker-01', 'docker', 'online')], meta: { request_id: 'r-h' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const shell = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+
+    await shell.find('[data-testid="stack-reconcile-btn"]').trigger('click');
+    await nextTick();
+
+    setCheck(`[data-testid="reconcile-registry-${REG_1}"]`, true);
+    setField('[data-testid="reconcile-approval-id-input"]', APPROVAL_UUID);
+    await nextTick();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="toggle-reconcile-approval-helper-btn"]')?.click();
+    await nextTick();
+    const helperText = document.body.querySelector('[data-testid="reconcile-approval-helper"]')?.textContent ?? '';
+    expect(helperText).toContain('docker.stack.bind_mount');
+    expect(helperText).toContain(STACK_1);
+    expect(helperText).toContain(
+      `{"registry_ids":["${REG_1}"],"spec_sha256":"${bindStack.spec_sha256}","stack_id":"${STACK_1}"}`,
+    );
+
+    document.body.querySelector<HTMLFormElement>('[data-testid="stack-bind-reconcile-form"]')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    await submitStepUpOtp('334455');
+
+    expect(recBody).toEqual({ registry_ids: [REG_1] });
+    expect((recHeaders as Headers | null)?.get('X-Step-Up-Token')).toBe('sup-stack.deploy_bind_mounts');
+    expect((recHeaders as Headers | null)?.get('X-Approval-Request-Id')).toBe(APPROVAL_UUID);
 
     shell.unmount();
   });

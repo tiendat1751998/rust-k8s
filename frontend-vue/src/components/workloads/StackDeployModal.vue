@@ -227,6 +227,10 @@ watch(
     } else {
       previewController?.abort();
       window.removeEventListener('keydown', onKeydown);
+      if (awaitingStepUp) {
+        awaitingStepUp = false;
+        app.cancelStepUp();
+      }
       previousFocused?.focus();
       previousFocused = null;
     }

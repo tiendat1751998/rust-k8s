@@ -368,36 +368,42 @@ async function loadAllWorkloads(): Promise<void> {
 
 async function refreshRegistriesOnly(): Promise<void> {
   const wsAtStart = auth.workspaceId;
+  const epochAtStart = loadEpoch;
   registriesLoading.value = true;
   registriesError.value = null;
   try {
     const res = await listRegistries({ limit: 100 }, controller?.signal);
-    if (auth.workspaceId !== wsAtStart) return;
+    if (auth.workspaceId !== wsAtStart || loadEpoch !== epochAtStart) return;
     registries.value = Array.isArray(res.data) ? res.data : [];
   } catch (err) {
-    if (!isAbortError(err) && auth.workspaceId === wsAtStart) {
+    if (!isAbortError(err) && auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
       registriesError.value =
         err instanceof Error ? err.message : 'Failed to load container registries.';
     }
   } finally {
-    registriesLoading.value = false;
+    if (auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
+      registriesLoading.value = false;
+    }
   }
 }
 
 async function refreshStacksOnly(): Promise<void> {
   const wsAtStart = auth.workspaceId;
+  const epochAtStart = loadEpoch;
   stacksLoading.value = true;
   stacksError.value = null;
   try {
     const res = await listDockerStacks({ limit: 100 }, controller?.signal);
-    if (auth.workspaceId !== wsAtStart) return;
+    if (auth.workspaceId !== wsAtStart || loadEpoch !== epochAtStart) return;
     stacks.value = Array.isArray(res.data) ? res.data : [];
   } catch (err) {
-    if (!isAbortError(err) && auth.workspaceId === wsAtStart) {
+    if (!isAbortError(err) && auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
       stacksError.value = err instanceof Error ? err.message : 'Failed to load Compose stacks.';
     }
   } finally {
-    stacksLoading.value = false;
+    if (auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
+      stacksLoading.value = false;
+    }
   }
 }
 

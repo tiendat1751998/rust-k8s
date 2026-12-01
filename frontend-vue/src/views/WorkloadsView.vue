@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { apiClient, requireWorkspaceId } from '@/api/client';
 import {
+  extractRawWorkloadId,
   listWorkloads,
   restartWorkload,
   rollbackK8sWorkload,
@@ -9,6 +11,7 @@ import {
 } from '@/api/workloads';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
+import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
@@ -19,14 +22,14 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import ScaleModal from '@/components/workloads/ScaleModal.vue';
 import ApplyYamlModal from '@/components/workloads/ApplyYamlModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
-import ContainerExecDrawer from '@/components/workloads/ContainerExecDrawer.vue';
-import { formatRelativeTime, runtimeBadgeClass } from '@/utils/format';
+import { buildWsUrl, formatRelativeTime, runtimeBadgeClass } from '@/utils/format';
 
 type WorkloadsTab = 'deployments' | 'containers' | 'explorer';
 
 const route = useRoute();
 const auth = useAuthStore();
 const app = useAppStore();
+const terminalStore = useTerminalStore();
 
 const activeTab = ref<WorkloadsTab>(
   route.query.tab === 'containers' || route.query.tab === 'explorer' ? route.query.tab : 'deployments',
@@ -42,7 +45,7 @@ const explorerKind = ref<'all' | 'pod' | 'service' | 'configmap'>('all');
 const scaleTarget = ref<WorkloadSummary | null>(null);
 const applyOpen = ref(false);
 const inspectTarget = ref<WorkloadSummary | null>(null);
-const execTarget = ref<WorkloadSummary | null>(null);
+const openingExecId = ref<string | null>(null);
 
 let controller: AbortController | null = null;
 
@@ -195,6 +198,64 @@ async function handleRollback(w: WorkloadSummary): Promise<void> {
   }
 }
 
+function resolveExecTargetId(workload: WorkloadSummary, rawId: string): string {
+  if (workload.runtime !== 'k8s') return rawId;
+  const parts = rawId.split(':');
+  if (parts.length === 3) return `pod:${parts[1]}:${parts[2]}`;
+  if (parts.length === 2) return `pod:${rawId}`;
+  return `pod:${workload.namespace || 'default'}:${rawId}`;
+}
+
+async function handleOpenExec(workload: WorkloadSummary): Promise<void> {
+  if (!canExec(workload) || openingExecId.value === workload.id) return;
+  openingExecId.value = workload.id;
+  errorMessage.value = null;
+  try {
+    const rawId = extractRawWorkloadId(workload);
+    const execTargetId = resolveExecTargetId(workload, rawId);
+    const clusterAtOpen = app.selectedClusterId;
+
+    const buildConn = async (): Promise<ReconnectSessionResult> => {
+      const workspaceId = requireWorkspaceId(auth.workspaceId);
+      const ticket = await apiClient.getWsTicket('exec', execTargetId);
+      const params = new URLSearchParams({
+        workspace_id: workspaceId,
+        cmd: '/bin/sh -i',
+        cols: '120',
+        rows: '36',
+      });
+      if (workload.namespace) params.set('namespace', workload.namespace);
+      if (workload.node_id) params.set('node_id', workload.node_id);
+      if (clusterAtOpen && clusterAtOpen !== 'all') params.set('cluster_id', clusterAtOpen);
+      return {
+        wsUrl: buildWsUrl(
+          `/api/v1/workloads/${encodeURIComponent(workload.runtime)}/${encodeURIComponent(rawId)}/exec?${params.toString()}`,
+        ),
+        ticket,
+      };
+    };
+
+    const conn = await buildConn();
+    terminalStore.openSession({
+      id: `exec:${workload.id}`,
+      kind: 'exec',
+      title: `Exec ${workload.name}`,
+      subtitle: `${workload.runtime} · 15m idle`,
+      wsUrl: conn.wsUrl,
+      ticket: conn.ticket,
+      shellCmd: '/bin/sh',
+      defaultTimeoutSecs: 15 * 60,
+      idleResetOnActivity: true,
+      onReconnect: buildConn,
+    });
+  } catch (err) {
+    errorMessage.value =
+      err instanceof Error ? err.message : 'Unable to start container exec session.';
+  } finally {
+    openingExecId.value = null;
+  }
+}
+
 watch(() => app.selectedClusterId, () => void loadAllWorkloads());
 onMounted(() => void loadAllWorkloads());
 onUnmounted(() => controller?.abort());
@@ -271,7 +332,7 @@ onUnmounted(() => controller?.abort());
           <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" data-testid="wl-scale-btn" @click="scaleTarget = asWorkload(row)">Scale</button>
           <button v-if="canRestart(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRestart(asWorkload(row))">Restart</button>
           <button v-if="canRollback(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRollback(asWorkload(row))">Rollback</button>
-          <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="execTarget = asWorkload(row)">Exec WS</button>
+          <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec WS</button>
           <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
         </div>
       </template>
@@ -284,7 +345,7 @@ onUnmounted(() => controller?.abort());
         <div class="row-actions">
           <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
           <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
-          <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="execTarget = asWorkload(row)">Exec</button>
+          <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
           <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
         </div>
       </template>
@@ -293,7 +354,6 @@ onUnmounted(() => controller?.abort());
     <ScaleModal :open="Boolean(scaleTarget)" :workload="scaleTarget" :cluster-id="app.selectedClusterId" @close="scaleTarget = null" @scaled="actionNotice = 'Workload scale updated.'; loadAllWorkloads()" />
     <ApplyYamlModal :open="applyOpen" :default-namespace="app.selectedNamespace" :cluster-id="app.selectedClusterId" @close="applyOpen = false" @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()" />
     <WorkloadInspectorDrawer :open="Boolean(inspectTarget)" :workload="inspectTarget" :cluster-id="app.selectedClusterId" @close="inspectTarget = null" />
-    <ContainerExecDrawer :open="Boolean(execTarget)" :workload="execTarget" :cluster-id="app.selectedClusterId" @close="execTarget = null" />
   </div>
 </template>
 

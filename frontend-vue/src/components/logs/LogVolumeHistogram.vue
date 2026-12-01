@@ -29,7 +29,7 @@ function barHeightPct(count: number): string {
       <div class="hist-legend font-mono">
         <span class="legend-item"><span class="status-dot-6px dot-danger" /> Error</span>
         <span class="legend-item"><span class="status-dot-6px dot-warning" /> Warn</span>
-        <span class="legend-item"><span class="status-dot-6px dot-neutral" /> Info</span>
+        <span class="legend-item"><span class="status-dot-6px dot-info" /> Info</span>
       </div>
     </div>
 
@@ -101,7 +101,10 @@ function barHeightPct(count: number): string {
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  padding-top: 4px;
+  padding: 6px 6px 2px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--color-surface-inset);
+  border-bottom: 1px solid var(--chart-grid);
 }
 
 .hist-col {
@@ -118,7 +121,8 @@ function barHeightPct(count: number): string {
   min-height: 0;
 }
 
+.dot-info,
+.bar-info { background-color: var(--chart-cpu); }
 .bar-err { background-color: var(--color-status-offline); }
 .bar-warn { background-color: var(--color-status-warning); }
-.bar-info { background-color: var(--color-primary); opacity: 0.6; }
 </style>

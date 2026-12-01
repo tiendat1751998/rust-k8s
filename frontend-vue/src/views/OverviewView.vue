@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { listAlertRules } from '@/api/alerts';
+import { listBackupPolicies } from '@/api/backups';
+import { getWorkspaceSettings } from '@/api/settings';
 import {
   fetchNodeMetricsSeries,
   fetchOpenIncidentsCount,
@@ -12,6 +15,7 @@ import {
 } from '@/api/telemetry';
 import { listWorkloads, type WorkloadSummary } from '@/api/workloads';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, {
   type SummaryStripItem,
@@ -20,6 +24,7 @@ import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import NodeDiagnosticsDrawer from '@/components/overview/NodeDiagnosticsDrawer.vue';
 import {
@@ -36,11 +41,15 @@ type RuntimeFilter = 'all' | 'bare_metal' | 'docker' | 'docker_swarm' | 'kuberne
 type StatusFilter = 'all' | 'unhealthy' | 'online';
 
 const app = useAppStore();
+const auth = useAuthStore();
 const overview = ref<OverviewMetricsResponse | null>(null);
 const workloads = ref<WorkloadSummary[]>([]);
 const seriesPoints = ref<NodeMetricPoint[]>([]);
 const promSnap = ref<ControlPlaneMetricsSnapshot | null>(null);
 const openAlerts = ref<number>(0);
+const hasAlertRuleOrChannel = ref(false);
+const hasBackupPolicy = ref(false);
+const onboardingReady = ref(false);
 
 const loading = ref(true);
 const refreshing = ref(false);
@@ -147,11 +156,20 @@ async function syncOverview(isManual = false): Promise<void> {
   errorMessage.value = null;
 
   try {
-    const [ovRes, wlRes, alertCount, prom] = await Promise.all([
+    const [ovRes, wlRes, alertCount, prom, rulesRes, policiesRes, settingsRes] = await Promise.all([
       fetchOverviewMetrics(signal),
       listWorkloads({ limit: 100 }, signal).catch(() => null),
       fetchOpenIncidentsCount(signal).catch(() => 0),
       fetchReadinessSnapshot(signal),
+      auth.isOperatorOrHigher
+        ? listAlertRules({ limit: 1 }, signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.isOperatorOrHigher
+        ? listBackupPolicies({ limit: 1 }, signal).catch(() => null)
+        : Promise.resolve(null),
+      auth.isAdmin
+        ? getWorkspaceSettings(signal).catch(() => null)
+        : Promise.resolve(null),
     ]);
     overview.value = ovRes.data;
     if (wlRes?.data?.items) workloads.value = wlRes.data.items;
@@ -159,6 +177,20 @@ async function syncOverview(isManual = false): Promise<void> {
     app.alertCount = alertCount;
     promSnap.value = prom;
     lastSyncIso.value = ovRes.data.checked_at ?? new Date().toISOString();
+
+    const hasRules = Boolean(rulesRes && Array.isArray(rulesRes.data) && rulesRes.data.length > 0);
+    const settingsDto =
+      settingsRes?.data && typeof settingsRes.data === 'object' && !Array.isArray(settingsRes.data)
+        ? settingsRes.data
+        : null;
+    const hasChannel = Boolean(
+      settingsDto?.webhook_url?.trim() || settingsDto?.telegram_chat_id?.trim(),
+    );
+    hasAlertRuleOrChannel.value = hasRules || hasChannel;
+    hasBackupPolicy.value = Boolean(
+      policiesRes && Array.isArray(policiesRes.data) && policiesRes.data.length > 0,
+    );
+    onboardingReady.value = true;
 
     const firstOnline = ovRes.data.nodes.find((n) => n.status !== 'offline');
     if (firstOnline) {
@@ -212,6 +244,14 @@ onUnmounted(() => {
     </div>
 
     <CompactSummaryStrip :items="summaryItems" />
+
+    <OnboardingChecklistCard
+      v-if="auth.isOperatorOrHigher"
+      :total-nodes="overview?.total_nodes ?? 0"
+      :has-alert-rule-or-channel="hasAlertRuleOrChannel"
+      :has-backup-policy="hasBackupPolicy"
+      :ready="onboardingReady"
+    />
 
     <SaturationTrendsCanvas
       :points="seriesPoints"

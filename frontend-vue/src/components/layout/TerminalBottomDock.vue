@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, watch } from 'vue';
 import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import { CanvasAddon } from '@xterm/addon-canvas';
 import { FitAddon } from '@xterm/addon-fit';
@@ -28,7 +28,6 @@ const terminalStore = useTerminalStore();
 
 const containerRefs = new Map<string, HTMLElement>();
 const instances = new Map<string, XtermInstanceHandle>();
-const panelHeightLabel = ref<'minimized' | 'open' | 'maximized'>('open');
 
 const activeTab = computed(() => terminalStore.activeTab);
 const isExpanded = computed(
@@ -199,12 +198,17 @@ watch(
 watch(
   [() => terminalStore.activeTabId, () => terminalStore.dockMode],
   async ([id, mode]) => {
-    panelHeightLabel.value = mode === 'minimized' ? 'minimized' : mode === 'maximized' ? 'maximized' : 'open';
     if (!id || (mode !== 'open' && mode !== 'maximized')) return;
     await nextTick();
     const el = containerRefs.get(id);
-    if (el && !instances.has(id)) {
-      mountTerminalInstance(id, el);
+    if (el) {
+      const existing = instances.get(id);
+      if (existing && existing.term.element && !el.contains(existing.term.element)) {
+        disposeTerminalInstance(id);
+      }
+      if (!instances.has(id)) {
+        mountTerminalInstance(id, el);
+      }
     }
     scheduleFit(id);
   },
@@ -230,7 +234,8 @@ onUnmounted(() => {
 
 <template>
   <section
-    v-if="terminalStore.tabs.length > 0 && terminalStore.dockMode !== 'hidden'"
+    v-if="terminalStore.tabs.length > 0"
+    v-show="terminalStore.dockMode !== 'hidden'"
     class="terminal-dock"
     :class="dockClass"
     aria-label="Persistent Terminal Dock"
@@ -246,6 +251,7 @@ onUnmounted(() => {
           <div
             v-for="tab in terminalStore.tabs"
             :key="tab.id"
+            role="presentation"
             class="dock-tab-wrap"
             :class="{ 'is-active': tab.id === terminalStore.activeTabId }"
           >

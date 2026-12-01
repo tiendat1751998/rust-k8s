@@ -128,6 +128,7 @@ onUnmounted(() => {
         :tunnel-healthy="node.status === 'online'"
         :avg-rtt-ms="node.status === 'offline' ? null : node.tunnel_rtt_ms"
         :title="`Series (${selectedRange} · ${sourceTable})`"
+        :window-label="selectedRange"
         compact
       />
 

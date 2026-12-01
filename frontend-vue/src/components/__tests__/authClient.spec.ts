@@ -6,12 +6,13 @@ import { defineComponent, nextTick } from 'vue';
 import { apiClient, ApiError } from '@/api/client';
 import { streamPodLogsSse } from '@/api/workloads';
 import { useAuthStore } from '@/stores/authStore';
+import { useTerminalStore } from '@/stores/terminalStore';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import AppShell from '@/components/layout/AppShell.vue';
-import HostPtyDrawer from '@/components/hosts/HostPtyDrawer.vue';
-import ContainerExecDrawer from '@/components/workloads/ContainerExecDrawer.vue';
 import { useLogStream } from '@/composables/useLogStream';
 import LoginView from '@/views/LoginView.vue';
+import HostsView from '@/views/HostsView.vue';
+import WorkloadsView from '@/views/WorkloadsView.vue';
 
 const TEST_WORKSPACE_ID = 'aaaaaaaa-1111-2222-3333-444444444444';
 const SECOND_WORKSPACE_ID = 'bbbbbbbb-1111-2222-3333-444444444444';
@@ -472,17 +473,194 @@ describe('T013 Auth, API Client & Router Guards', () => {
     logWrapper.unmount();
 
     const host = { id: 'n-1', workspace_id: TEST_WORKSPACE_ID, cluster_id: null, hostname: 'edge-01', runtime_kind: 'bare_metal' as const, status: 'online' as const, agent_version: null, os_arch: null, host_shell_enabled: true, last_heartbeat_at: null, checked_at: null, metadata: {}, tunnel_connected: true, tunnel_rtt_ms: 2, dropped_logs_total: 0, created_at: '', updated_at: '' };
-    const ptyWrapper = mount(HostPtyDrawer, { props: { open: true, host, wsTicket: 't-pty' }, attachTo: document.body });
+    await expect(apiClient.getWsTicket('pty', host.id)).rejects.toMatchObject({ name: 'ApiError', status: 400, code: 'INVALID_INPUT' });
+    const hostsRouter = createAppRouter(createMemoryHistory());
+    await hostsRouter.push('/hosts');
+    await hostsRouter.isReady();
+    const hostsWrapper = mount(HostsView, { global: { plugins: [hostsRouter] }, attachTo: document.body });
     await flushPromises();
-    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('workspace');
-    ptyWrapper.unmount();
+    expect(hostsWrapper.find('[role="alert"]').text()).toContain('workspace');
+    expect(useTerminalStore().tabs).toHaveLength(0);
+    hostsWrapper.unmount();
 
     const workload = { id: 'c-1', runtime: 'docker', kind: 'container', name: 'api', namespace: null, node_id: 'n-1', node_name: 'edge-01', image: 'nginx', status: 'running', replicas_desired: null, replicas_ready: null, created_at: null };
-    const execWrapper = mount(ContainerExecDrawer, { props: { open: true, workload }, attachTo: document.body });
+    await expect(apiClient.getWsTicket('exec', workload.id)).rejects.toMatchObject({ name: 'ApiError', status: 400, code: 'INVALID_INPUT' });
+    const wlRouter = createAppRouter(createMemoryHistory());
+    await wlRouter.push('/workloads');
+    await wlRouter.isReady();
+    const wlWrapper = mount(WorkloadsView, { global: { plugins: [wlRouter] }, attachTo: document.body });
     await flushPromises();
-    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain('workspace');
+    expect(wlWrapper.find('[role="alert"]').text()).toContain('workspace');
     expect(createdWs).toHaveLength(0);
-    execWrapper.unmount();
+    wlWrapper.unmount();
     vi.unstubAllGlobals();
+  });
+
+  it('renders OIDC SSO buttons with safe redirect href and handles provider discovery errors gracefully', async () => {
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/login?redirect=%2Fworkloads%3Ftab%3Dcontainers');
+    await router.isReady();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/oidc/providers')) {
+        return jsonResponse({
+          data: [
+            { slug: 'okta prod', display_name: 'Okta SSO', issuer_url: 'https://idp.example.com', scopes: ['openid', 'email'] },
+            { slug: 'azure-ad', display_name: 'Microsoft Entra', issuer_url: 'https://login.microsoftonline.com', scopes: ['openid'] },
+          ],
+          meta: { request_id: 'req-oidc' },
+        });
+      }
+      return jsonResponse({ data: {}, meta: { request_id: 'req-x' } });
+    });
+
+    const wrapper = mount(LoginView, { global: { plugins: [router] } });
+    await flushPromises();
+
+    const divider = wrapper.find('.sso-divider[role="separator"]');
+    expect(divider.exists()).toBe(true);
+    expect(divider.text()).toContain('Or continue with SSO');
+
+    const buttons = wrapper.findAll('a[data-testid="oidc-sso-btn"]');
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0].text()).toContain('Continue with Okta SSO');
+    expect(buttons[0].attributes('href')).toBe(
+      '/api/v1/auth/oidc/okta%20prod/start?mode=browser&redirect=%2Fworkloads%3Ftab%3Dcontainers',
+    );
+    expect(buttons[1].attributes('href')).toBe(
+      '/api/v1/auth/oidc/azure-ad/start?mode=browser&redirect=%2Fworkloads%3Ftab%3Dcontainers',
+    );
+    wrapper.unmount();
+
+    // Unsafe redirect falls back to '/' and failed provider discovery renders 0 buttons without alert
+    const unsafeRouter = createAppRouter(createMemoryHistory());
+    await unsafeRouter.push('/login?redirect=//evil.example');
+    await unsafeRouter.isReady();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/oidc/providers')) {
+        return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'db down', request_id: 'r' } }, 500);
+      }
+      return jsonResponse({ data: {}, meta: { request_id: 'r' } });
+    });
+
+    const unsafeWrapper = mount(LoginView, { global: { plugins: [unsafeRouter] } });
+    await flushPromises();
+    expect(unsafeWrapper.findAll('a[data-testid="oidc-sso-btn"]')).toHaveLength(0);
+    expect(unsafeWrapper.find('#login-error-alert').exists()).toBe(false);
+    unsafeWrapper.unmount();
+  });
+
+  it('handles DEC-016 ?oidc_error=, #oidc_mfa= fragment scrubbing, and #oidc_enroll= inline TOTP enrollment', async () => {
+    // 1. ?oidc_error= renders safe static alert banner
+    const errRouter = createAppRouter(createMemoryHistory());
+    await errRouter.push('/login?oidc_error=access_denied');
+    await errRouter.isReady();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/oidc/providers')) return jsonResponse({ data: [], meta: { request_id: 'r' } });
+      return jsonResponse({ data: {}, meta: { request_id: 'r' } });
+    });
+    const errWrapper = mount(LoginView, { global: { plugins: [errRouter] } });
+    await flushPromises();
+    const errBanner = errWrapper.find('#login-error-alert[role="alert"]');
+    expect(errBanner.exists()).toBe(true);
+    expect(errBanner.text()).toContain('Single sign-on authentication failed or expired. Please try again.');
+    expect(errBanner.text()).not.toContain('access_denied');
+    errWrapper.unmount();
+
+    // 2. #oidc_mfa=<jwt> scrubs hash immediately and submits loginMfa
+    window.history.replaceState(null, '', '/login#oidc_mfa=eyJ.oidc.mfa99');
+    const mfaRouter = createAppRouter(createMemoryHistory());
+    await mfaRouter.push('/login');
+    await mfaRouter.isReady();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/oidc/providers')) return jsonResponse({ data: [], meta: { request_id: 'r' } });
+      if (url.endsWith('/api/v1/auth/login/mfa')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        expect(body).toEqual({ mfa_challenge_token: 'eyJ.oidc.mfa99', code: '654321' });
+        return jsonResponse({ data: { access_token: 'jwt-oidc-mfa' }, meta: { request_id: 'r-mfa' } });
+      }
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse({ data: makeUser('operator'), meta: { request_id: 'r-me' } });
+      }
+      return jsonResponse({ data: {}, meta: { request_id: 'r' } });
+    });
+    const mfaWrapper = mount(LoginView, { global: { plugins: [mfaRouter] } });
+    await flushPromises();
+    expect(window.location.hash).toBe('');
+    expect(mfaWrapper.find('#mfa-code').exists()).toBe(true);
+    expect(mfaWrapper.findAll('a[data-testid="oidc-sso-btn"]')).toHaveLength(0);
+    await mfaWrapper.find('#mfa-code').setValue('654321');
+    await mfaWrapper.find('form').trigger('submit');
+    await flushPromises();
+    expect(useAuthStore().accessToken).toBe('jwt-oidc-mfa');
+    mfaWrapper.unmount();
+
+    // 3. #oidc_enroll=<jwt> scrubs hash, enrolls & verifies TOTP with Bearer mfa_token and no X-Workspace-Id
+    useAuthStore().clearSession();
+    window.history.replaceState(null, '', '/login#oidc_enroll=eyJ.oidc.enroll77');
+    const enrRouter = createAppRouter(createMemoryHistory());
+    await enrRouter.push('/login');
+    await enrRouter.isReady();
+    const enrollHeaders: { auth: string | null; ws: string | null }[] = [];
+    let verifyCalls = 0;
+    const verifyGate: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const hdrs = new Headers(init?.headers);
+      if (url.endsWith('/healthz')) return Promise.resolve(jsonResponse({ status: 'ok' }));
+      if (url.endsWith('/api/v1/auth/oidc/providers')) {
+        return Promise.resolve(jsonResponse({
+          data: [{ slug: 'okta', display_name: 'Okta', issuer_url: 'https://idp.example.com', scopes: ['openid'] }],
+          meta: { request_id: 'r-p' },
+        }));
+      }
+      if (url.endsWith('/api/v1/auth/totp/enroll')) {
+        enrollHeaders.push({ auth: hdrs.get('Authorization'), ws: hdrs.get('X-Workspace-Id') });
+        return Promise.resolve(jsonResponse({
+          data: {
+            secret_base32: 'JBSWY3DPEHPK3PXP',
+            otpauth_uri: 'otpauth://totp/k8sagents:user@local?secret=JBSWY3DPEHPK3PXP',
+            recovery_codes: ['aaaa-bbbb', 'cccc-dddd'],
+          },
+          meta: { request_id: 'r-enr' },
+        }));
+      }
+      if (url.endsWith('/api/v1/auth/totp/verify')) {
+        verifyCalls += 1;
+        enrollHeaders.push({ auth: hdrs.get('Authorization'), ws: hdrs.get('X-Workspace-Id') });
+        expect(JSON.parse(String(init?.body ?? '{}'))).toEqual({ code: '246810' });
+        return new Promise<Response>((resolve) => {
+          verifyGate.resolve = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ data: {}, meta: { request_id: 'r' } }));
+    });
+    const enrWrapper = mount(LoginView, { global: { plugins: [enrRouter] } });
+    await flushPromises();
+    expect(window.location.hash).toBe('');
+    expect(enrWrapper.text()).toContain('JBSWY3DPEHPK3PXP');
+    expect(enrWrapper.text()).toContain('aaaa-bbbb');
+    await enrWrapper.find('#enroll-totp-code').setValue('246810');
+    // Double submit while verifying stays single-flight
+    await enrWrapper.find('form').trigger('submit');
+    await enrWrapper.find('form').trigger('submit');
+    expect(verifyCalls).toBe(1);
+    verifyGate.resolve?.(jsonResponse({ data: { totp_enabled: true }, meta: { request_id: 'r-ver' } }));
+    await flushPromises();
+    expect(enrollHeaders).toEqual([
+      { auth: 'Bearer eyJ.oidc.enroll77', ws: null },
+      { auth: 'Bearer eyJ.oidc.enroll77', ws: null },
+    ]);
+    expect(enrWrapper.find('[role="status"]').text()).toContain('Two-factor authentication');
+    expect(enrWrapper.find('a[data-testid="oidc-sso-btn"]').exists()).toBe(true);
+    enrWrapper.unmount();
   });
 });

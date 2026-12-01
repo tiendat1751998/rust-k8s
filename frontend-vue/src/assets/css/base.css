@@ -62,6 +62,10 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
+.text-right {
+  text-align: right;
+}
+
 .font-semibold {
   font-weight: 600;
 }

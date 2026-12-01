@@ -12,12 +12,14 @@ import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import {
+  capitalizeLabel,
   computeRatioPct,
   formatMemoryPair,
   formatPct,
   formatRateBytes,
   formatRelativeTime,
   formatRttMs,
+  runtimeLabel,
 } from '@/utils/format';
 
 const props = defineProps<{
@@ -36,7 +38,6 @@ const selectedRange = ref<MetricsRange>('15m');
 const loading = ref(false);
 const seriesError = ref<string | null>(null);
 const points = ref<NodeMetricPoint[]>([]);
-const sourceTable = ref<string>('node_metrics_raw');
 const hostInfo = ref<HostSummaryDto | null>(null);
 
 let controller: AbortController | null = null;
@@ -67,7 +68,6 @@ async function loadDetails(): Promise<void> {
       getHost(props.node.node_id, controller.signal).catch(() => null),
     ]);
     points.value = seriesRes.data.points ?? [];
-    sourceTable.value = seriesRes.data.source_table;
     hostInfo.value = hostRes ? hostRes.data : null;
   } catch (err) {
     if ((err as { name?: string }).name === 'AbortError') return;
@@ -98,7 +98,7 @@ onUnmounted(() => {
   <SlideOverDrawer
     :open="open"
     :title="node ? node.hostname : 'Node Diagnostics'"
-    :subtitle="node ? `${node.runtime_kind} · ${sourceTable}` : undefined"
+    :subtitle="node ? `${runtimeLabel(node.runtime_kind)} · ${node.node_id.slice(0, 8)}` : undefined"
     @close="emit('close')"
   >
     <div v-if="node" class="diag-stack">
@@ -127,7 +127,7 @@ onUnmounted(() => {
         :connected-agents="node.status === 'offline' ? 0 : 1"
         :tunnel-healthy="node.status === 'online'"
         :avg-rtt-ms="node.status === 'offline' ? null : node.tunnel_rtt_ms"
-        :title="`Series (${selectedRange} · ${sourceTable})`"
+        :title="`${selectedRange.toUpperCase()} Node Saturation`"
         :window-label="selectedRange"
         compact
       />
@@ -189,7 +189,7 @@ onUnmounted(() => {
         <ul v-else class="wl-list">
           <li v-for="w in nodeWorkloads.slice(0, 8)" :key="w.id" class="wl-row">
             <span class="truncate font-semibold">{{ w.name }}</span>
-            <span class="badge badge-neutral font-mono">{{ w.runtime }} · {{ w.status }}</span>
+            <span class="badge badge-neutral">{{ runtimeLabel(w.runtime) }} · {{ capitalizeLabel(w.status) }}</span>
           </li>
         </ul>
       </div>

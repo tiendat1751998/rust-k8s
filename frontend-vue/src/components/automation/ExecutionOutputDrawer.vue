@@ -2,7 +2,7 @@
 import type { ExecutionHistoryEntry } from '@/api/automation';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
-import { formatUtcTimestamp } from '@/utils/format';
+import { formatUtcTimestamp, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 defineProps<{
   open: boolean;
@@ -18,13 +18,13 @@ const emit = defineEmits<{
   <SlideOverDrawer
     :open="open"
     :title="entry ? entry.playbookName : 'Execution Output'"
-    :subtitle="entry ? `${entry.commandKind} · ${entry.id}` : undefined"
+    :subtitle="entry ? `${playbookCommandLabel(entry.commandKind)} · ${entry.id.slice(0, 8)}` : undefined"
     @close="emit('close')"
   >
     <div v-if="entry" class="exec-stack">
       <div class="badge-row">
         <StatusDot :status="entry.status" />
-        <span class="badge badge-neutral font-mono">{{ entry.triggerSource }}</span>
+        <span class="badge badge-neutral">{{ triggerKindLabel(entry.triggerSource) }}</span>
         <span v-if="entry.durationMs !== null" class="badge badge-neutral font-mono">{{ entry.durationMs }} ms</span>
       </div>
 

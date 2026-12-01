@@ -230,17 +230,24 @@ onUnmounted(() => {
 .log-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   padding: 0 12px;
   white-space: nowrap;
   cursor: pointer;
   color: var(--text-primary);
+  border-left: 2px solid transparent;
+  transition: background-color 0.1s ease, border-color 0.1s ease;
 }
 
-.log-row:hover,
+.log-row:hover {
+  background-color: var(--bg-card-hover);
+}
+
 .log-row:focus-visible {
   background-color: var(--bg-card-hover);
-  outline: none;
+  border-left-color: var(--focus-ring);
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .log-row.is-wrapped {
@@ -254,14 +261,17 @@ onUnmounted(() => {
 }
 
 .log-ts {
+  min-width: 82px;
   color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .log-level {
-  min-width: 44px;
+  min-width: 46px;
   font-weight: 600;
   font-size: 11px;
+  letter-spacing: 0.02em;
   flex-shrink: 0;
 }
 

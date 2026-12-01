@@ -333,44 +333,72 @@ onUnmounted(() => {
 
 <template>
   <div class="login-page" @keydown.esc="handleEscape">
-    <div class="login-mobile-bar">
-      <span class="font-semibold">Enterprise Access</span>
-      <span class="badge badge-neutral font-mono">TLS 1.3</span>
-    </div>
+    <aside class="login-status-panel" aria-label="Control plane architecture and health">
+      <div class="panel-top-row">
+        <div class="login-wordmark">
+          <span class="brand-icon-badge" aria-hidden="true">
+            <BaseIcon name="shield" :size="15" />
+          </span>
+          <span class="font-mono font-semibold">k8sagents-rust</span>
+        </div>
 
-    <div class="login-container">
-      <aside class="login-status-panel">
-        <div class="panel-top-row">
-          <div class="login-wordmark">
-            <BaseIcon name="shield" :size="20" class="brand-icon" />
-            <span class="font-mono font-semibold">k8sagents-rust</span>
+        <div class="panel-top-controls">
+          <div class="health-pill">
+            <StatusDot :status="healthStatus" :label="healthLabel" />
           </div>
           <button
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs theme-toggle-btn"
             :aria-label="app.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
             @click="app.toggleTheme()"
           >
             <BaseIcon :name="app.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
           </button>
         </div>
+      </div>
 
+      <div class="panel-body">
+        <span class="panel-eyebrow font-mono">Infrastructure Control Plane</span>
         <h1 class="panel-heading">Zero-SSH Infrastructure Control Plane</h1>
         <p class="panel-summary">
-          Unified Linux, Docker, Swarm, and Kubernetes operations backed by PostgreSQL 16 RLS.
+          Unified Linux, Docker, Swarm, and Kubernetes operations backed by PostgreSQL 16 workspace isolation.
         </p>
 
         <ul class="capability-list">
-          <li>Outbound WSS Agents (zero edge ports)</li>
-          <li>RLS Multi-Workspace Isolation</li>
-          <li>30s Step-Up TOTP Governance</li>
+          <li class="capability-row">
+            <span class="cap-icon" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
+            <div class="cap-copy">
+              <strong class="cap-title">Zero-SSH Outbound mTLS</strong>
+              <span class="cap-desc">Persistent outbound WSS &amp; mTLS agent tunnels with zero exposed edge ports.</span>
+            </div>
+          </li>
+          <li class="capability-row">
+            <span class="cap-icon" aria-hidden="true"><BaseIcon name="key-round" :size="15" /></span>
+            <div class="cap-copy">
+              <strong class="cap-title">EdDSA + TOTP/4-Eyes Governance</strong>
+              <span class="cap-desc">Asymmetric session tokens, 30s Step-Up TOTP, and dual-admin approvals.</span>
+            </div>
+          </li>
+          <li class="capability-row">
+            <span class="cap-icon" aria-hidden="true"><BaseIcon name="backups" :size="15" /></span>
+            <div class="cap-copy">
+              <strong class="cap-title">Encrypted Streaming DR</strong>
+              <span class="cap-desc">Client-side X25519 + AES-256-GCM snapshots to Write-Only S3 WORM.</span>
+            </div>
+          </li>
         </ul>
+      </div>
 
-        <div class="health-row">
-          <StatusDot :status="healthStatus" :label="healthLabel" />
-        </div>
-      </aside>
+      <footer class="panel-footer font-mono">
+        <span>TLS 1.3</span>
+        <span aria-hidden="true">·</span>
+        <span>PostgreSQL 16 RLS</span>
+        <span aria-hidden="true">·</span>
+        <span>Pure-Rust Zero-C</span>
+      </footer>
+    </aside>
 
+    <div class="login-stage">
       <main class="card login-card">
         <header>
           <h2 class="card-title">
@@ -627,24 +655,178 @@ onUnmounted(() => {
 .login-page {
   min-height: 100dvh;
   background-color: var(--bg-canvas);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 24px 16px;
+  display: grid;
+  grid-template-columns: minmax(380px, 44%) minmax(0, 1fr);
 }
 
-.login-mobile-bar { display: none; }
-.login-container { width: 100%; max-width: 920px; display: flex; align-items: stretch; justify-content: center; gap: 32px; }
-.login-status-panel { width: 380px; display: flex; flex-direction: column; justify-content: center; gap: 14px; }
-.panel-top-row { display: flex; align-items: center; justify-content: space-between; }
-.login-wordmark { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-title-sm); }
-.brand-icon { color: var(--color-primary); }
-.panel-heading { font-size: var(--text-title-md); font-weight: 600; line-height: 1.3; }
-.panel-summary { font-size: var(--text-body-sm); color: var(--text-secondary); }
-.capability-list { margin: 0; padding-left: 18px; color: var(--text-secondary); font-size: var(--text-body-sm); display: flex; flex-direction: column; gap: 6px; }
-.health-row { padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
-.login-card { width: 420px; max-width: 100%; padding: 28px; }
+.login-status-panel {
+  background-color: var(--surface-1);
+  border-right: 1px solid var(--color-border-subtle);
+  padding: 28px 36px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 24px;
+  min-width: 0;
+}
+
+.panel-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.login-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: var(--text-title-sm);
+  color: var(--text-primary);
+}
+
+.brand-icon-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--rounded-md);
+  background-color: var(--color-primary-subtle);
+  color: var(--focus-ring);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.panel-top-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+
+.theme-toggle-btn {
+  width: 28px;
+  padding: 0;
+}
+
+.panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 460px;
+  margin: auto 0;
+}
+
+.panel-eyebrow {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--focus-ring);
+}
+
+.panel-heading {
+  font-size: clamp(22px, 2.4vw, 28px);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+.panel-summary {
+  font-size: var(--text-body-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.capability-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.capability-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+}
+
+.cap-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--color-primary-subtle);
+  color: var(--focus-ring);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.cap-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cap-title {
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cap-desc {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.panel-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.login-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  min-width: 0;
+}
+
+.login-card {
+  width: 420px;
+  max-width: 100%;
+  padding: 28px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: var(--shadow-elevated);
+}
 .card-title { font-size: var(--text-title-sm); font-weight: 600; }
 .card-subtitle { margin-top: 4px; font-size: var(--text-caption); color: var(--text-muted); }
 .login-alert { margin-top: 14px; }
@@ -713,36 +895,46 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-@media (max-width: 1023.98px) {
-  .login-container { flex-direction: column; align-items: center; gap: 16px; }
-  .login-status-panel {
-    width: 420px;
-    max-width: 100%;
-    padding: 12px 16px;
-    background-color: var(--bg-card);
-    border: 1px solid var(--color-border-subtle);
-    border-radius: var(--rounded-lg);
+@media (max-width: 959.98px) {
+  .login-page {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
   }
-  .panel-heading, .panel-summary, .capability-list { display: none; }
-  .health-row { border-top: 0; padding-top: 0; }
+
+  .login-status-panel {
+    width: 100%;
+    padding: 10px 16px;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-subtle);
+    gap: 0;
+  }
+
+  .panel-body,
+  .panel-footer {
+    display: none;
+  }
+
+  .login-stage {
+    flex: 1;
+    padding: 24px 16px;
+  }
 }
 
 @media (max-width: 767.98px) {
-  .login-page { justify-content: flex-start; padding: 0 0 24px; }
-  .login-mobile-bar {
-    position: sticky;
-    top: 0;
-    width: 100%;
-    height: 44px;
-    padding: 0 16px;
-    background-color: var(--bg-card);
-    border-bottom: 1px solid var(--color-border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: var(--text-body-sm);
+  .login-status-panel {
+    padding: 10px 12px;
   }
-  .login-container { padding: 16px 12px 0; }
-  .login-card { width: 100%; padding: 20px; }
+
+  .login-stage {
+    align-items: flex-start;
+    padding: 16px 12px 24px;
+  }
+
+  .login-card {
+    width: 100%;
+    padding: 20px;
+  }
 }
 </style>

@@ -33,7 +33,7 @@ const ptyDisabledReason = computed(() => {
   <SlideOverDrawer
     :open="open"
     :title="host ? host.hostname : 'Host Details'"
-    :subtitle="host ? `${host.runtime_kind} · ${host.id}` : undefined"
+    :subtitle="host ? `${runtimeLabel(host.runtime_kind)} · ${host.id.slice(0, 8)}` : undefined"
     @close="emit('close')"
   >
     <div v-if="host" class="host-detail-stack">

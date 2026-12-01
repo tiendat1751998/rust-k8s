@@ -133,9 +133,15 @@ describe('ADR-010 Tier-3 Workspace Settings (GeneralSecurityTab)', () => {
 
     const seenIds = new Set<string>();
     const seenNames = new Set<string>();
+    expect(wrapper.findAll('.setting-row-h').length).toBeGreaterThanOrEqual(12);
+    expect(wrapper.text()).not.toContain('node_metrics_raw');
+    expect(wrapper.text()).not.toContain('node_metrics_1m');
+    expect(wrapper.text()).not.toContain('audit_events:');
     for (const key of TIER3_KEYS) {
       const input = wrapper.find<HTMLInputElement>(`[data-testid="setting-${key}"]`);
       expect(input.exists()).toBe(true);
+      expect(input.classes()).toContain('tier3-num-input');
+      expect(input.classes()).toContain('text-right');
       expect(input.element.value).toBe(String(baseline[key]));
 
       const id = input.attributes('id') ?? '';

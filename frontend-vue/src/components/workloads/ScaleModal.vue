@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import { scaleWorkload, type WorkloadSummary } from '@/api/workloads';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { runtimeLabel } from '@/utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -89,7 +90,7 @@ async function submitScale(): Promise<void> {
         </header>
 
         <p class="modal-sub font-mono">
-          {{ workload.runtime }} · {{ workload.namespace ? `${workload.namespace}/` : '' }}{{ workload.name }}
+          {{ runtimeLabel(workload.runtime) }} · {{ workload.namespace ? `${workload.namespace}/` : '' }}{{ workload.name }}
         </p>
 
         <div v-if="errorMessage" class="alert-banner modal-alert" role="alert">

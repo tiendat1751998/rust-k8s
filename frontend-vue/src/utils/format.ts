@@ -164,6 +164,180 @@ export function runtimeLabel(runtimeKind: string): string {
   }
 }
 
+export function clusterKindLabel(kind: string): string {
+  switch (kind.trim().toLowerCase()) {
+    case 'kubernetes':
+    case 'k8s':
+      return 'Kubernetes';
+    case 'docker_swarm':
+    case 'swarm':
+      return 'Swarm';
+    default:
+      return runtimeLabel(kind);
+  }
+}
+
+export function workloadKindLabel(kind: string): string {
+  switch (kind.trim().toLowerCase()) {
+    case 'deployment':
+      return 'Deployment';
+    case 'pod':
+      return 'Pod';
+    case 'service':
+      return 'Service';
+    case 'configmap':
+      return 'ConfigMap';
+    case 'container':
+      return 'Container';
+    default:
+      return capitalizeLabel(kind);
+  }
+}
+
+export function capitalizeLabel(raw: string | null | undefined): string {
+  if (!raw) return '--';
+  const trimmed = raw.trim();
+  if (!trimmed) return '--';
+  return trimmed
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function triggerKindLabel(kind: string): string {
+  switch (kind.trim().toLowerCase()) {
+    case 'incident':
+      return 'Incident';
+    case 'node_offline':
+      return 'Node Offline';
+    case 'cron':
+      return 'Cron';
+    case 'manual':
+      return 'Manual';
+    case 'restore':
+      return 'Restore';
+    case 'pre_restore':
+      return 'Pre-Restore';
+    default:
+      return capitalizeLabel(kind);
+  }
+}
+
+export function playbookCommandLabel(kind: string): string {
+  switch (kind.trim().toLowerCase()) {
+    case 'restart_container':
+      return 'Restart Container';
+    case 'scale_swarm_service':
+      return 'Scale Swarm Service';
+    case 'run_backup':
+      return 'Run Backup';
+    case 'inspect_host':
+      return 'Inspect Host';
+    case 'read_journal':
+      return 'Read Journal';
+    default:
+      return capitalizeLabel(kind);
+  }
+}
+
+export function backupDriverLabel(driver: string | null | undefined): string {
+  if (!driver) return '--';
+  switch (driver.trim().toLowerCase()) {
+    case 'postgres':
+      return 'PostgreSQL';
+    case 'volume_dir':
+      return 'Volume Dir';
+    case 'mysql':
+      return 'MySQL';
+    case 'mongodb':
+      return 'MongoDB';
+    case 'valkey':
+      return 'Valkey';
+    default:
+      return capitalizeLabel(driver);
+  }
+}
+
+export function backupDestLabel(destKind: string | null | undefined): string {
+  if (!destKind) return '--';
+  switch (destKind.trim().toLowerCase()) {
+    case 's3_worm':
+      return 'S3 WORM';
+    case 'local_nfs':
+      return 'Local NFS';
+    default:
+      return capitalizeLabel(destKind);
+  }
+}
+
+export function alertMetricLabel(metric: string): string {
+  switch (metric.trim().toLowerCase()) {
+    case 'cpu_pct':
+      return 'CPU %';
+    case 'mem_pct':
+      return 'Memory %';
+    case 'disk_pct':
+      return 'Disk %';
+    case 'load_1m':
+      return 'Load 1m';
+    case 'node_offline':
+      return 'Node Offline';
+    default:
+      return capitalizeLabel(metric);
+  }
+}
+
+export function alertOperatorSymbol(op: string): string {
+  switch (op.trim().toLowerCase()) {
+    case 'gt':
+      return '>';
+    case 'gte':
+      return '>=';
+    case 'lt':
+      return '<';
+    case 'lte':
+      return '<=';
+    case 'eq':
+      return '=';
+    default:
+      return op;
+  }
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ActorDisplay {
+  text: string;
+  title?: string;
+  isShortBadge: boolean;
+}
+
+export function formatActorReference(
+  actorId: string | null | undefined,
+  currentUser?: { id?: string; email?: string } | null,
+): ActorDisplay {
+  if (!actorId || !actorId.trim()) {
+    return { text: '--', isShortBadge: false };
+  }
+  const clean = actorId.trim();
+  if (currentUser?.id && clean === currentUser.id && currentUser.email) {
+    return {
+      text: `${currentUser.email} (${clean.slice(0, 8)})`,
+      title: clean,
+      isShortBadge: false,
+    };
+  }
+  if (UUID_REGEX.test(clean)) {
+    return {
+      text: `op:${clean.slice(0, 8)}`,
+      title: clean,
+      isShortBadge: true,
+    };
+  }
+  return { text: clean, title: clean, isShortBadge: false };
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
     return '--';

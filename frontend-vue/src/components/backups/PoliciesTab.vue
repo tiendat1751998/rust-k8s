@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import type { BackupPolicyDto } from '@/api/backups';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
+import { backupDestLabel, backupDriverLabel } from '@/utils/format';
 
 const props = defineProps<{
   policies: BackupPolicyDto[];
@@ -71,7 +72,7 @@ const filteredPolicies = computed(() => {
       @retry="emit('retry')"
     >
       <template #empty-actions>
-        <button v-if="isAdmin" type="button" class="btn btn-primary btn-sm" @click="emit('create')">
+        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
           New Backup Policy
         </button>
       </template>
@@ -83,7 +84,7 @@ const filteredPolicies = computed(() => {
         </div>
       </template>
       <template #cell-node="{ row }">{{ hostNames.get(asPolicy(row).node_id) ?? asPolicy(row).node_id.slice(0, 8) }}</template>
-      <template #cell-driver="{ row }">{{ asPolicy(row).driver }}</template>
+      <template #cell-driver="{ row }">{{ backupDriverLabel(asPolicy(row).driver) }}</template>
       <template #cell-secret_ref="{ row }">
         <span class="badge badge-neutral font-mono">{{ asPolicy(row).secret_ref }}</span>
       </template>
@@ -91,7 +92,7 @@ const filteredPolicies = computed(() => {
       <template #cell-retention="{ row }">{{ asPolicy(row).retention_count }}</template>
       <template #cell-dest="{ row }">
         <div class="cell-col">
-          <span>{{ asPolicy(row).dest_kind }}</span>
+          <span>{{ backupDestLabel(asPolicy(row).dest_kind) }}</span>
           <span class="sub-copy">{{ asPolicy(row).dest_uri }}</span>
         </div>
       </template>
@@ -144,7 +145,7 @@ const filteredPolicies = computed(() => {
           <span class="font-semibold">{{ asPolicy(row).name }}</span>
           <span class="badge badge-neutral font-mono">{{ asPolicy(row).secret_ref }}</span>
         </div>
-        <div class="sub-copy font-mono">{{ asPolicy(row).driver }} · {{ asPolicy(row).dest_kind }} · {{ asPolicy(row).cron_expr }}</div>
+        <div class="sub-copy font-mono">{{ backupDriverLabel(asPolicy(row).driver) }} · {{ backupDestLabel(asPolicy(row).dest_kind) }} · {{ asPolicy(row).cron_expr }}</div>
         <div class="row-actions">
           <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="emit('trigger', asPolicy(row))">
             Trigger Now

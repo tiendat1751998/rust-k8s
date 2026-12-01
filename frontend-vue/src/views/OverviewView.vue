@@ -314,7 +314,7 @@ onUnmounted(() => {
       @retry="syncOverview(true)"
     >
       <template #empty-actions>
-        <router-link to="/hosts" class="btn btn-primary btn-sm">Enroll First Host</router-link>
+        <router-link to="/hosts" class="btn btn-secondary btn-sm">Enroll First Host</router-link>
       </template>
 
       <template #cell-node="{ row }">
@@ -359,10 +359,15 @@ onUnmounted(() => {
 
       <template #mobile-card="{ row }">
         <div class="m-card-head">
-          <span class="font-semibold truncate">{{ asNode(row).hostname }}</span>
+          <div class="m-card-identity">
+            <span class="font-semibold truncate">{{ asNode(row).hostname }}</span>
+            <span class="badge font-mono" :class="runtimeBadgeClass(asNode(row).runtime_kind)">
+              {{ runtimeLabel(asNode(row).runtime_kind) }}
+            </span>
+          </div>
           <StatusDot :status="asNode(row).status" />
         </div>
-        <div class="m-card-metrics font-mono">
+        <div class="m-card-metrics font-mono tabular-nums">
           <span>CPU {{ asNode(row).status === 'offline' ? '--' : formatPct(asNode(row).cpu_pct) }}</span>
           <span>Mem {{ asNode(row).status === 'offline' ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}</span>
           <span>RTT {{ asNode(row).status === 'offline' ? '--' : formatRttMs(asNode(row).tunnel_rtt_ms) }}</span>
@@ -388,5 +393,6 @@ onUnmounted(() => {
 .meter-fill { height: 100%; background-color: var(--color-primary); }
 .row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
 .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-card-metrics { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: var(--text-caption); color: var(--text-secondary); }
+.m-card-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.m-card-metrics { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
 </style>

@@ -56,10 +56,10 @@ function barHeightPct(count: number): string {
 
 <style scoped>
 .histogram-card {
-  padding: 10px 12px;
+  padding: 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .hist-header {
@@ -71,8 +71,9 @@ function barHeightPct(count: number): string {
 }
 
 .hist-title {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
+  letter-spacing: 0.05em;
   color: var(--text-muted);
 }
 
@@ -91,19 +92,17 @@ function barHeightPct(count: number): string {
 }
 
 .hist-empty {
-  padding: 10px 0;
+  padding: 8px 0;
   font-size: var(--text-caption);
   color: var(--text-muted);
 }
 
 .hist-bars {
-  height: 64px;
+  height: 56px;
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  padding: 6px 6px 2px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--color-surface-inset);
+  padding: 4px 2px 0;
   border-bottom: 1px solid var(--chart-grid);
 }
 

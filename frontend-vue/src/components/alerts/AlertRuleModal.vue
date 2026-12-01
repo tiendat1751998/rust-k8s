@@ -16,6 +16,7 @@ import {
 } from '@/api/alerts';
 import type { HostSummaryDto } from '@/api/hosts';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { alertMetricLabel, alertOperatorSymbol, capitalizeLabel } from '@/utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -238,14 +239,14 @@ async function submitRule(): Promise<void> {
           <div class="form-grid-2">
             <div class="field-group">
               <label :for="metricId" class="field-label">Metric</label>
-              <select :id="metricId" v-model="metricName" class="select font-mono">
-                <option v-for="m in ALERT_METRICS" :key="m" :value="m">{{ m }}</option>
+              <select :id="metricId" v-model="metricName" class="select">
+                <option v-for="m in ALERT_METRICS" :key="m" :value="m">{{ alertMetricLabel(m) }}</option>
               </select>
             </div>
             <div class="field-group">
               <label :for="opId" class="field-label">Operator</label>
               <select :id="opId" v-model="operator" class="select font-mono">
-                <option v-for="op in ALERT_OPERATORS" :key="op" :value="op">{{ op }}</option>
+                <option v-for="op in ALERT_OPERATORS" :key="op" :value="op">{{ alertOperatorSymbol(op) }} ({{ op }})</option>
               </select>
             </div>
           </div>
@@ -272,7 +273,7 @@ async function submitRule(): Promise<void> {
             <div class="field-group">
               <label :for="sevId" class="field-label">Severity</label>
               <select :id="sevId" v-model="severity" class="select">
-                <option v-for="s in ALERT_SEVERITIES" :key="s" :value="s">{{ s }}</option>
+                <option v-for="s in ALERT_SEVERITIES" :key="s" :value="s">{{ capitalizeLabel(s) }}</option>
               </select>
             </div>
           </div>

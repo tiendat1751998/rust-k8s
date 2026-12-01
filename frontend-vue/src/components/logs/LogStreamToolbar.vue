@@ -2,6 +2,7 @@
 import { onUnmounted, ref, useId, watch } from 'vue';
 import type { HostSummaryDto } from '@/api/hosts';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { capitalizeLabel } from '@/utils/format';
 
 export type LogStreamMode = 'live' | 'history';
 export type LogLevelFilter = 'ALL' | 'ERROR' | 'WARN' | 'INFO';
@@ -60,11 +61,16 @@ onUnmounted(() => {
   if (debounceTimer) clearTimeout(debounceTimer);
 });
 
-const LEVELS: LogLevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO'];
+const LEVELS: { value: LogLevelFilter; label: string; dotClass?: string }[] = [
+  { value: 'ALL', label: 'All' },
+  { value: 'INFO', label: 'Info' },
+  { value: 'WARN', label: 'Warn', dotClass: 'dot-warning' },
+  { value: 'ERROR', label: 'Error', dotClass: 'dot-danger' },
+];
 </script>
 
 <template>
-  <div class="log-toolbar card">
+  <div class="log-toolbar">
     <div class="toolbar-row">
       <div class="segmented-control" role="group" aria-label="Log stream mode">
         <button
@@ -97,7 +103,7 @@ const LEVELS: LogLevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO'];
         >
           <option value="all">All Nodes</option>
           <option v-for="h in hosts" :key="h.id" :value="h.id">
-            {{ h.hostname }} ({{ h.status }})
+            {{ h.hostname }} ({{ capitalizeLabel(h.status) }})
           </option>
         </select>
       </div>
@@ -112,7 +118,7 @@ const LEVELS: LogLevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO'];
           @change="emit('update:source', ($event.target as HTMLSelectElement).value)"
         >
           <option value="all">All Sources</option>
-          <option value="journalctl">journalctl (systemd)</option>
+          <option value="journalctl">Systemd Journal</option>
           <option v-for="s in sources" :key="s" :value="s">{{ s }}</option>
         </select>
       </div>
@@ -120,13 +126,14 @@ const LEVELS: LogLevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO'];
       <div class="segmented-control" role="group" aria-label="Log level filter">
         <button
           v-for="lvl in LEVELS"
-          :key="lvl"
+          :key="lvl.value"
           type="button"
-          class="segmented-btn font-mono"
-          :class="{ 'is-active': level === lvl }"
-          @click="emit('update:level', lvl)"
+          class="segmented-btn lvl-pill"
+          :class="{ 'is-active': level === lvl.value }"
+          @click="emit('update:level', lvl.value)"
         >
-          {{ lvl }}
+          <span v-if="lvl.dotClass" class="status-dot-6px" :class="lvl.dotClass" aria-hidden="true" />
+          <span>{{ lvl.label }}</span>
         </button>
       </div>
     </div>
@@ -184,12 +191,19 @@ const LEVELS: LogLevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO'];
 
 <style scoped>
 .log-toolbar {
-  padding: 8px 10px;
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--color-border-subtle);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.lvl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .toolbar-row {

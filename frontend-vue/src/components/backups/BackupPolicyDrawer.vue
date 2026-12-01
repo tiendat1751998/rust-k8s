@@ -165,9 +165,9 @@ async function submitPolicy(): Promise<void> {
         </div>
         <div class="field-group">
           <label :for="driverId" class="field-label">Driver</label>
-          <select :id="driverId" v-model="driver" class="select font-mono">
-            <option value="postgres">postgres (pg_dump)</option>
-            <option value="volume_dir">volume_dir (.tar.zst)</option>
+          <select :id="driverId" v-model="driver" class="select">
+            <option value="postgres">PostgreSQL (pg_dump)</option>
+            <option value="volume_dir">Volume Directory (.tar.zst)</option>
           </select>
         </div>
       </div>
@@ -198,9 +198,9 @@ async function submitPolicy(): Promise<void> {
       <div class="form-grid-2">
         <div class="field-group">
           <label :for="destKindId" class="field-label">Destination Kind</label>
-          <select :id="destKindId" v-model="destKind" class="select font-mono">
-            <option value="s3_worm">s3_worm</option>
-            <option value="local_nfs">local_nfs</option>
+          <select :id="destKindId" v-model="destKind" class="select">
+            <option value="s3_worm">S3 Object Lock (WORM)</option>
+            <option value="local_nfs">Local NFS Storage</option>
           </select>
         </div>
         <div class="field-group">

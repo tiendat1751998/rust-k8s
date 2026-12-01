@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import type { AlertRuleDto, AlertSeverity, NotifyChannelConfig } from '@/api/alerts';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import { formatRelativeTime } from '@/utils/format';
+import { alertMetricLabel, alertOperatorSymbol, capitalizeLabel, formatRelativeTime } from '@/utils/format';
 
 const props = defineProps<{
   rules: AlertRuleDto[];
@@ -55,7 +55,7 @@ const filteredRules = computed(() => {
 
 function channelLabels(channels: NotifyChannelConfig[]): string[] {
   if (!Array.isArray(channels) || channels.length === 0) return ['None'];
-  return channels.map((entry) => (typeof entry === 'string' ? entry : entry.kind));
+  return channels.map((entry) => capitalizeLabel(typeof entry === 'string' ? entry : entry.kind));
 }
 
 function isSilencedNow(silencedUntil: string | null): boolean {
@@ -86,9 +86,9 @@ function severityBadgeClass(sev: AlertSeverity): string {
           @change="emit('update:severityFilter', ($event.target as HTMLSelectElement).value as 'all' | AlertSeverity)"
         >
           <option value="all">All Severities</option>
-          <option value="critical">critical</option>
-          <option value="warning">warning</option>
-          <option value="info">info</option>
+          <option value="critical">Critical</option>
+          <option value="warning">Warning</option>
+          <option value="info">Info</option>
         </select>
       </template>
     </FilterToolbar>
@@ -103,7 +103,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
       @retry="emit('retry')"
     >
       <template #empty-actions>
-        <button v-if="isOperatorOrHigher" type="button" class="btn btn-primary btn-sm" @click="emit('create')">
+        <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
           Create First Rule
         </button>
       </template>
@@ -113,12 +113,12 @@ function severityBadgeClass(sev: AlertSeverity): string {
       </template>
 
       <template #cell-condition="{ row }">
-        {{ asRule(row).metric_name }} {{ asRule(row).operator }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+        {{ alertMetricLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
       </template>
 
       <template #cell-severity="{ row }">
-        <span class="badge font-mono" :class="severityBadgeClass(asRule(row).severity)">
-          {{ asRule(row).severity }}
+        <span class="badge" :class="severityBadgeClass(asRule(row).severity)">
+          {{ capitalizeLabel(asRule(row).severity) }}
         </span>
       </template>
 
@@ -131,7 +131,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
 
       <template #cell-channels="{ row }">
         <div class="channel-list">
-          <span v-for="ch in channelLabels(asRule(row).notify_channels)" :key="ch" class="badge badge-neutral font-mono">
+          <span v-for="ch in channelLabels(asRule(row).notify_channels)" :key="ch" class="badge badge-neutral">
             {{ ch }}
           </span>
         </div>
@@ -185,12 +185,12 @@ function severityBadgeClass(sev: AlertSeverity): string {
       <template #mobile-card="{ row }">
         <div class="m-head">
           <span class="font-semibold">{{ asRule(row).name }}</span>
-          <span class="badge font-mono" :class="severityBadgeClass(asRule(row).severity)">
-            {{ asRule(row).severity }}
+          <span class="badge" :class="severityBadgeClass(asRule(row).severity)">
+            {{ capitalizeLabel(asRule(row).severity) }}
           </span>
         </div>
         <div class="sub-copy font-mono">
-          {{ asRule(row).metric_name }} {{ asRule(row).operator }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
+          {{ alertMetricLabel(asRule(row).metric_name) }} {{ alertOperatorSymbol(asRule(row).operator) }} {{ asRule(row).threshold }} / {{ asRule(row).window_secs }}s
         </div>
         <div v-if="isOperatorOrHigher" class="row-actions mobile-actions">
           <button

@@ -183,8 +183,8 @@ async function runChannelTest(channel: 'webhook' | 'telegram'): Promise<void> {
 <style scoped>
 .ch-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .channels-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; min-width: 0; }
-.ch-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.ch-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ch-card { padding: 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.ch-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--color-border-subtle); }
 .card-title { font-size: var(--text-title-sm); font-weight: 600; }
 .helper-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .test-banner { padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }

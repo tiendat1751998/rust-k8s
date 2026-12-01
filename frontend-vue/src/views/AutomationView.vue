@@ -24,7 +24,7 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import PlaybookEditorDrawer from '@/components/automation/PlaybookEditorDrawer.vue';
 import ExecutionOutputDrawer from '@/components/automation/ExecutionOutputDrawer.vue';
-import { formatRelativeTime, isAbortError } from '@/utils/format';
+import { capitalizeLabel, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 type AutomationTab = 'playbooks' | 'history';
 
@@ -121,17 +121,25 @@ const tabs = computed(() => [
 
 function commandTargetSummary(pb: PlaybookDto): string {
   const cmd = pb.compiled_command;
-  if ('node_id' in cmd) return `${cmd.kind} · ${hostNames.value.get(cmd.node_id) ?? cmd.node_id.slice(0, 8)}`;
-  return `${cmd.kind} · ${cmd.policy_id.slice(0, 8)}`;
+  const label = playbookCommandLabel(cmd.kind);
+  if ('node_id' in cmd) return `${label} · ${hostNames.value.get(cmd.node_id) ?? cmd.node_id.slice(0, 8)}`;
+  return `${label} · ${cmd.policy_id.slice(0, 8)}`;
 }
 
 function triggerFilterSummary(pb: PlaybookDto): string {
   const parts: string[] = [];
-  if (pb.trigger_filter?.severity) parts.push(`sev=${pb.trigger_filter.severity}`);
+  if (pb.trigger_filter?.severity) parts.push(`${capitalizeLabel(pb.trigger_filter.severity)} severity`);
   if (pb.trigger_filter?.cron_expr) parts.push(pb.trigger_filter.cron_expr);
-  if (pb.trigger_filter?.cooldown_secs) parts.push(`${pb.trigger_filter.cooldown_secs}s cd`);
-  return parts.join(' · ') || 'default';
+  if (pb.trigger_filter?.cooldown_secs) parts.push(`${pb.trigger_filter.cooldown_secs}s cooldown`);
+  return parts.join(' · ') || 'Any match';
 }
+
+const TRIGGER_FILTER_OPTIONS: { value: 'all' | PlaybookTriggerKind; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'incident', label: 'Incident' },
+  { value: 'node_offline', label: 'Node Offline' },
+  { value: 'cron', label: 'Cron Schedule' },
+];
 
 async function loadAll(): Promise<void> {
   controller?.abort();
@@ -250,8 +258,15 @@ onUnmounted(() => controller?.abort());
     <FilterToolbar v-model:search="search" :search-placeholder="activeTab === 'playbooks' ? 'Search playbooks or commands...' : 'Search execution history...'">
       <template v-if="activeTab === 'playbooks'" #filters>
         <div class="segmented-control" role="group" aria-label="Trigger filter">
-          <button v-for="tk in (['all', 'incident', 'node_offline', 'cron'] as const)" :key="tk" type="button" class="segmented-btn" :class="{ 'is-active': triggerFilter === tk }" @click="triggerFilter = tk">
-            {{ tk === 'all' ? 'All' : tk }}
+          <button
+            v-for="tk in TRIGGER_FILTER_OPTIONS"
+            :key="tk.value"
+            type="button"
+            class="segmented-btn"
+            :class="{ 'is-active': triggerFilter === tk.value }"
+            @click="triggerFilter = tk.value"
+          >
+            {{ tk.label }}
           </button>
         </div>
       </template>
@@ -259,17 +274,17 @@ onUnmounted(() => controller?.abort());
 
     <OperationalTable v-if="activeTab === 'playbooks'" :columns="playbookColumns" :rows="(filteredPlaybooks as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No typed playbooks yet" empty-description="Create an allowlisted AgentCommand playbook (no raw shell scripts)." @retry="loadAll">
       <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="editingPlaybook = null; editorOpen = true">Create First Typed Playbook</button>
+        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="editingPlaybook = null; editorOpen = true">Create First Typed Playbook</button>
       </template>
       <template #cell-name="{ row }">
         <div class="cell-col">
           <span class="font-semibold">{{ asPlaybook(row).name }}</span>
-          <span v-if="asPlaybook(row).pre_approved" class="badge badge-neutral font-mono">pre_approved</span>
+          <span v-if="asPlaybook(row).pre_approved" class="badge badge-neutral">Pre-Approved</span>
         </div>
       </template>
       <template #cell-trigger="{ row }">
         <div class="cell-col">
-          <span class="badge badge-neutral font-mono">{{ asPlaybook(row).trigger_kind }}</span>
+          <span class="badge badge-neutral">{{ triggerKindLabel(asPlaybook(row).trigger_kind) }}</span>
           <span class="sub-copy font-mono">{{ triggerFilterSummary(asPlaybook(row)) }}</span>
         </div>
       </template>
@@ -289,7 +304,7 @@ onUnmounted(() => controller?.abort());
         </div>
       </template>
       <template #mobile-card="{ row }">
-        <div class="m-head"><span class="font-semibold">{{ asPlaybook(row).name }}</span><span class="badge badge-neutral font-mono">{{ asPlaybook(row).trigger_kind }}</span></div>
+        <div class="m-head"><span class="font-semibold">{{ asPlaybook(row).name }}</span><span class="badge badge-neutral">{{ triggerKindLabel(asPlaybook(row).trigger_kind) }}</span></div>
         <div class="sub-copy font-mono">{{ commandTargetSummary(asPlaybook(row)) }}</div>
         <div class="row-actions">
           <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleTrigger(asPlaybook(row))">Trigger</button>
@@ -305,10 +320,10 @@ onUnmounted(() => controller?.abort());
       <OperationalTable :columns="historyColumns" :rows="(filteredHistory as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No automation executions recorded" empty-description="Trigger a typed playbook or wait for an incident/cron schedule." @retry="loadAll">
         <template #cell-id="{ row }">{{ asExec(row).id.slice(0, 8) }}</template>
         <template #cell-playbook="{ row }">
-          <div class="cell-col"><span class="font-semibold">{{ asExec(row).playbookName }}</span><span class="sub-copy font-mono">{{ asExec(row).commandKind }}</span></div>
+          <div class="cell-col"><span class="font-semibold">{{ asExec(row).playbookName }}</span><span class="sub-copy">{{ playbookCommandLabel(asExec(row).commandKind) }}</span></div>
         </template>
         <template #cell-node="{ row }">{{ asExec(row).nodeLabel }}</template>
-        <template #cell-source="{ row }"><span class="badge badge-neutral font-mono">{{ asExec(row).triggerSource }}</span></template>
+        <template #cell-source="{ row }"><span class="badge badge-neutral">{{ triggerKindLabel(asExec(row).triggerSource) }}</span></template>
         <template #cell-duration="{ row }">{{ asExec(row).durationMs !== null ? `${asExec(row).durationMs} ms` : '--' }}</template>
         <template #cell-status="{ row }"><StatusDot :status="asExec(row).status" /></template>
         <template #cell-actions="{ row }">

@@ -457,20 +457,6 @@ pub async fn create_registry(
         None => None,
     };
 
-    let step_up_used = if !req.tls_verify {
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
-            Some(("registry.create_insecure", &name)),
-        )
-        .await?;
-        true
-    } else {
-        false
-    };
-
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let key_version = sealed.as_ref().map_or(1_i16, |s| s.key_version);
     let enc_bytes = sealed.as_ref().map(|s| s.ciphertext.as_slice());
@@ -481,7 +467,7 @@ pub async fn create_registry(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          RETURNING {REGISTRY_COLS}"
     );
-    let row = sqlx::query(&insert_sql)
+    let row = match sqlx::query(&insert_sql)
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .bind(&name)
@@ -491,16 +477,24 @@ pub async fn create_registry(
         .bind(key_version)
         .bind(req.tls_verify)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
     let dto = row_to_registry_dto(&row)?;
 
-    let approval_audit = if !req.tls_verify {
+    let (step_up_used, approval_audit) = if !req.tls_verify {
         let approval_sha = canonical_payload_sha256(&json!({
             "name": name,
             "server_address": server_address,
+            "username": username,
             "tls_verify": false,
         }));
-        consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx(
             &mut tx,
             &state,
             ctx.ws.workspace_id,
@@ -511,11 +505,31 @@ pub async fn create_registry(
             ACTION_REGISTRY_MUTATE,
             &name,
             &approval_sha,
-            step_up_used,
+            true,
         )
-        .await?
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &ctx.headers,
+            ctx.auth.user_id,
+            ctx.ws.workspace_id,
+            Some(("registry.create_insecure", &name)),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        (true, audit)
     } else {
-        None
+        (false, None)
     };
 
     record_audit_event(
@@ -602,11 +616,14 @@ pub async fn update_registry(
     };
     let final_user = match req.username {
         Some(ref raw) => validate_optional_username(Some(raw))?,
-        None => cur_user,
+        None => cur_user.clone(),
     };
 
-    let requires_privileged_gate =
-        req.secret.is_some() || req.clear_credentials || req.tls_verify == Some(false);
+    let requires_privileged_gate = !final_tls
+        || final_addr != cur_addr
+        || final_user != cur_user
+        || req.secret.is_some()
+        || req.clear_credentials;
     let target_binding = id.to_string();
 
     if requires_privileged_gate {
@@ -636,20 +653,6 @@ pub async fn update_registry(
         (cur_enc, cur_ver)
     };
 
-    let step_up_used = if requires_privileged_gate {
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
-            Some(("registry.rotate", &target_binding)),
-        )
-        .await?;
-        true
-    } else {
-        false
-    };
-
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let update_sql = format!(
         "UPDATE container_registries \
@@ -658,7 +661,7 @@ pub async fn update_registry(
          WHERE id = $1 AND workspace_id = $2 \
          RETURNING {REGISTRY_COLS}"
     );
-    let row = sqlx::query(&update_sql)
+    let row = match sqlx::query(&update_sql)
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .bind(&final_name)
@@ -668,18 +671,33 @@ pub async fn update_registry(
         .bind(final_ver)
         .bind(final_tls)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "container registry not found"))?;
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tx.rollback().await?;
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "container registry not found",
+            ));
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
     let dto = row_to_registry_dto(&row)?;
 
-    let approval_audit = if requires_privileged_gate {
+    let (step_up_used, approval_audit) = if requires_privileged_gate {
         let approval_sha = canonical_payload_sha256(&json!({
             "registry_id": id,
+            "server_address": final_addr,
+            "username": final_user,
             "tls_verify": final_tls,
             "rotated_secret": req.secret.is_some(),
             "cleared_credentials": req.clear_credentials,
         }));
-        consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx(
             &mut tx,
             &state,
             ctx.ws.workspace_id,
@@ -690,11 +708,31 @@ pub async fn update_registry(
             ACTION_REGISTRY_MUTATE,
             &target_binding,
             &approval_sha,
-            step_up_used,
+            true,
         )
-        .await?
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &ctx.headers,
+            ctx.auth.user_id,
+            ctx.ws.workspace_id,
+            Some(("registry.rotate", &target_binding)),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        (true, audit)
     } else {
-        None
+        (false, None)
     };
 
     record_audit_event(
@@ -747,44 +785,24 @@ pub async fn delete_registry(
     )
     .await?;
 
-    let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let name: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM container_registries WHERE id = $1 AND workspace_id = $2",
+        "DELETE FROM container_registries WHERE id = $1 AND workspace_id = $2 RETURNING name",
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *read_tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    read_tx.commit().await?;
-    let name =
-        name.ok_or_else(|| AppError::new(ErrorCode::NotFound, "container registry not found"))?;
-
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("registry.delete", &target_binding)),
-    )
-    .await?;
-
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let deleted =
-        sqlx::query("DELETE FROM container_registries WHERE id = $1 AND workspace_id = $2")
-            .bind(id)
-            .bind(ctx.ws.workspace_id.as_uuid())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-    if deleted == 0 {
+    let Some(name) = name else {
+        tx.rollback().await?;
         return Err(AppError::new(
             ErrorCode::NotFound,
             "container registry not found",
         ));
-    }
+    };
 
     let approval_sha = canonical_payload_sha256(&json!({ "registry_id": id }));
-    let approval_audit = consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
         &mut tx,
         &state,
         ctx.ws.workspace_id,
@@ -797,7 +815,26 @@ pub async fn delete_registry(
         &approval_sha,
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(audit) => audit,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some(("registry.delete", &target_binding)),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
 
     record_audit_event(
         &mut tx,

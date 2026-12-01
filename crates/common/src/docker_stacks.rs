@@ -39,6 +39,68 @@ fn validate_container_target_path(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+const FORBIDDEN_BIND_PREFIXES: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/etc",
+    "/dev",
+    "/run",
+    "/var",
+    "/var/run",
+    "/var/lib",
+    "/var/lib/docker",
+    "/var/lib/containerd",
+    "/var/lib/kubelet",
+    "/root",
+    "/boot",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+];
+
+const FORBIDDEN_SOCKET_SUFFIXES: &[&str] = &[
+    "/docker.sock",
+    "/containerd.sock",
+    "/crio.sock",
+    "/podman.sock",
+];
+
+/// Returns `true` for reserved Docker built-in network names (`host`, `bridge`, `none`).
+pub fn is_reserved_network_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "bridge" | "host" | "none"
+    )
+}
+
+/// Restricts Docker volume drivers strictly to `None` or `Some("local")`.
+pub fn validate_volume_driver(driver: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = driver {
+        let trimmed = raw.trim();
+        if trimmed != "local" {
+            return Err(format!(
+                "unsupported Docker volume driver '{raw}'; only 'local' is permitted"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Restricts Docker network drivers strictly to `None`, `Some("bridge")`, or `Some("overlay")`.
+pub fn validate_network_driver(driver: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = driver {
+        let trimmed = raw.trim();
+        if !matches!(trimmed, "bridge" | "overlay") {
+            return Err(format!(
+                "unsupported Docker network driver '{raw}'; only 'bridge' and 'overlay' are permitted"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates host bind-mount source paths fail-closed against daemon sockets, system trees, and non-normalized paths.
 pub fn validate_safe_bind_source(source: &str) -> Result<(), String> {
     if source.is_empty() || source.len() > 1024 {
@@ -66,17 +128,16 @@ pub fn validate_safe_bind_source(source: &str) -> Result<(), String> {
         ));
     }
     let lower = source.to_ascii_lowercase();
-    if lower == "/docker.sock"
-        || lower.ends_with("/docker.sock")
-        || lower == "/containerd.sock"
-        || lower.ends_with("/containerd.sock")
+    if FORBIDDEN_SOCKET_SUFFIXES
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(suffix))
     {
         return Err(format!(
             "bind mounting container runtime socket '{source}' is forbidden"
         ));
     }
-    for prefix in ["/proc", "/sys", "/etc", "/dev"] {
-        if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
+    for prefix in FORBIDDEN_BIND_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
             return Err(format!(
                 "bind mounting protected host tree '{prefix}' ('{source}') is forbidden"
             ));
@@ -215,27 +276,38 @@ impl DockerStackSpec {
                 self.networks.len()
             ));
         }
-        for vol_name in self.volumes.keys() {
+        for (vol_name, vol_spec) in &self.volumes {
             if !is_valid_docker_name(vol_name) {
                 return Err(format!("invalid volume name '{vol_name}'"));
             }
-        }
-        for net_name in self.networks.keys() {
-            if !is_valid_docker_name(net_name) {
-                return Err(format!("invalid network name '{net_name}'"));
+            validate_volume_driver(vol_spec.driver.as_deref())?;
+            if !vol_spec.driver_opts.is_empty() {
+                return Err(format!(
+                    "volume '{vol_name}' forbids driver_opts to prevent bind-mount smuggling"
+                ));
             }
+        }
+        for (net_name, net_spec) in &self.networks {
+            if !is_valid_docker_name(net_name) || is_reserved_network_name(net_name) {
+                return Err(format!("invalid or reserved network name '{net_name}'"));
+            }
+            validate_network_driver(net_spec.driver.as_deref())?;
         }
         for (svc_name, svc) in &self.services {
             if !is_valid_docker_name(svc_name) {
                 return Err(format!("invalid service name '{svc_name}'"));
             }
-            validate_service_spec(svc_name, svc)?;
+            validate_service_spec(svc_name, svc, &self.networks)?;
         }
         Ok(())
     }
 }
 
-fn validate_service_spec(svc_name: &str, svc: &DockerStackServiceSpec) -> Result<(), String> {
+fn validate_service_spec(
+    svc_name: &str,
+    svc: &DockerStackServiceSpec,
+    declared_networks: &BTreeMap<String, DockerStackNetworkSpec>,
+) -> Result<(), String> {
     if svc.image.trim().is_empty()
         || svc.image.len() > 512
         || svc.image.chars().any(char::is_control)
@@ -323,9 +395,14 @@ fn validate_service_spec(svc_name: &str, svc: &DockerStackServiceSpec) -> Result
         ));
     }
     for net in &svc.networks {
-        if !is_valid_docker_name(net) {
+        if !is_valid_docker_name(net) || is_reserved_network_name(net) {
             return Err(format!(
-                "service '{svc_name}' references invalid network '{net}'"
+                "service '{svc_name}' references invalid or reserved network '{net}'"
+            ));
+        }
+        if net != "default" && !declared_networks.contains_key(net) {
+            return Err(format!(
+                "service '{svc_name}' references undeclared network '{net}'"
             ));
         }
     }
@@ -562,6 +639,25 @@ mod tests {
             "/",
             "/var/run/docker.sock",
             "/run/containerd/containerd.sock",
+            "/run/crio/crio.sock",
+            "/run/podman/podman.sock",
+            "/run",
+            "/run/secrets",
+            "/var",
+            "/var/run",
+            "/var/lib",
+            "/var/lib/docker",
+            "/var/lib/docker/volumes",
+            "/var/lib/containerd",
+            "/var/lib/kubelet",
+            "/root",
+            "/root/.ssh",
+            "/boot",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
             "/etc",
             "/etc/passwd",
             "/proc/self",
@@ -579,12 +675,60 @@ mod tests {
                 target: "/mnt".to_owned(),
                 read_only: false,
             }];
+            svc.networks.clear();
             spec.services.insert("bad".to_owned(), svc);
             assert!(
                 spec.validate_bounds().is_err(),
                 "bind path '{bad_bind}' must be rejected"
             );
         }
+
+        // driver_opts bind-mount smuggling & non-local volume driver rejected
+        let mut smuggled_vol = DockerStackSpec::default();
+        smuggled_vol.volumes.insert(
+            "host_bind".to_owned(),
+            DockerStackVolumeSpec {
+                driver: Some("local".to_owned()),
+                driver_opts: BTreeMap::from([
+                    ("type".to_owned(), "none".to_owned()),
+                    ("o".to_owned(), "bind".to_owned()),
+                    ("device".to_owned(), "/var/run/docker.sock".to_owned()),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert!(smuggled_vol.validate_bounds().is_err());
+
+        let mut bad_vol_drv = DockerStackSpec::default();
+        bad_vol_drv.volumes.insert(
+            "nfs_vol".to_owned(),
+            DockerStackVolumeSpec {
+                driver: Some("nfs".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(bad_vol_drv.validate_bounds().is_err());
+
+        // Reserved or undeclared service networks & unsupported network driver rejected
+        for bad_net in ["host", "bridge", "none", "undeclared_net"] {
+            let mut net_spec = DockerStackSpec::default();
+            let mut svc = sample_service("nginx");
+            svc.networks = vec![bad_net.to_owned()];
+            net_spec.services.insert("web".to_owned(), svc);
+            assert!(
+                net_spec.validate_bounds().is_err(),
+                "service network '{bad_net}' must be rejected"
+            );
+        }
+        let mut bad_net_drv = DockerStackSpec::default();
+        bad_net_drv.networks.insert(
+            "macv".to_owned(),
+            DockerStackNetworkSpec {
+                driver: Some("macvlan".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(bad_net_drv.validate_bounds().is_err());
 
         let mut bad_port = DockerStackSpec::default();
         bad_port
@@ -621,6 +765,8 @@ mod tests {
         use uuid::Uuid;
 
         let mut spec = DockerStackSpec::default();
+        spec.networks
+            .insert("backend".to_owned(), DockerStackNetworkSpec::default());
         spec.services.insert(
             "api".to_owned(),
             sample_service("registry.example.com/api:1.0"),

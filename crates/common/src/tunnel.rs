@@ -14,7 +14,8 @@ use crate::backup_contracts::{
 };
 use crate::docker_stacks::{
     DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerStackSpec,
-    DockerVolumeDto, EphemeralRegistryAuth, is_valid_docker_name,
+    DockerVolumeDto, EphemeralRegistryAuth, is_reserved_network_name, is_valid_docker_name,
+    validate_network_driver, validate_volume_driver,
 };
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
@@ -851,12 +852,7 @@ impl AgentCommand {
                 if !is_valid_docker_name(name) {
                     return Err(bad_in("invalid volume name"));
                 }
-                if driver
-                    .as_deref()
-                    .is_some_and(|d| d.trim().is_empty() || d.len() > 64)
-                {
-                    return Err(bad_in("invalid volume driver"));
-                }
+                validate_volume_driver(driver.as_deref()).map_err(DomainError::InvalidInput)?;
                 if labels.len() > 64 {
                     return Err(bad_in("too many volume labels"));
                 }
@@ -874,12 +870,7 @@ impl AgentCommand {
                 if !is_valid_docker_name(name) || is_reserved_network_name(name) {
                     return Err(bad_in("invalid or reserved network name"));
                 }
-                if driver
-                    .as_deref()
-                    .is_some_and(|d| d.trim().is_empty() || d.len() > 64)
-                {
-                    return Err(bad_in("invalid network driver"));
-                }
+                validate_network_driver(driver.as_deref()).map_err(DomainError::InvalidInput)?;
                 if labels.len() > 64 {
                     return Err(bad_in("too many network labels"));
                 }
@@ -916,13 +907,6 @@ impl AgentCommand {
         };
         Err(bad_in(msg))
     }
-}
-
-fn is_reserved_network_name(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "bridge" | "host" | "none"
-    )
 }
 
 fn validate_ephemeral_registry_auth(reg: &EphemeralRegistryAuth) -> Result<(), DomainError> {

@@ -1,6 +1,7 @@
 //! Control-plane Docker Compose stack lifecycle (`/api/v1/workloads/docker/stacks/*`).
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -9,8 +10,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DockerStackInspectReport, DockerStackSpec, DomainError, ErrorCode, NodeId, PageCursor,
-    WorkspaceId, clamp_limit,
+    DockerStackInspectReport, DockerStackSpec, DomainError, ErrorCode, InStreamRedactor, NodeId,
+    PageCursor, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx, consume_four_eyes_if_enabled,
+    consume_four_eyes_defer_audit_in_tx,
 };
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -37,7 +38,7 @@ use crate::http::{ok_json, paginated_json};
 
 const STACK_COLS: &str = "id, workspace_id, node_id, name, compose_yaml, normalized_spec, \
                           spec_sha256, status, services_count, last_error, last_reconciled_at, \
-                          created_at, updated_at";
+                          locked_until, created_at, updated_at";
 
 const VALID_STACK_STATUSES: &[&str] = &[
     "pending",
@@ -62,6 +63,7 @@ pub struct DockerStackDto {
     pub services_count: i32,
     pub last_error: Option<String>,
     pub last_reconciled_at: Option<DateTime<Utc>>,
+    pub locked_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -153,11 +155,15 @@ pub struct DeployStackResponse {
     pub report: DockerStackInspectReport,
 }
 
-struct FinalizeStackArgs<'a> {
+struct FinalizeStackArgs {
+    workspace_id: WorkspaceId,
+    actor_user_id: common::UserId,
+    req_id_uuid: Option<Uuid>,
+    ip_addr: Option<IpAddr>,
     stack_id: Uuid,
-    stack_name: &'a str,
+    stack_name: String,
     node_id: NodeId,
-    spec_sha256: &'a str,
+    spec_sha256: String,
     has_bind_mounts: bool,
     step_up_used: bool,
 }
@@ -182,6 +188,7 @@ fn row_to_stack_dto(row: &sqlx::postgres::PgRow) -> Result<DockerStackDto, AppEr
         services_count: row.try_get("services_count")?,
         last_error: row.try_get("last_error")?,
         last_reconciled_at: row.try_get("last_reconciled_at")?,
+        locked_until: row.try_get("locked_until")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -467,8 +474,8 @@ pub async fn deploy_stack(
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let stack_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO docker_stacks \
-         (workspace_id, node_id, name, compose_yaml, normalized_spec, spec_sha256, status, services_count) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'reconciling', $7) \
+         (workspace_id, node_id, name, compose_yaml, normalized_spec, spec_sha256, status, services_count, locked_until) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'reconciling', $7, now() + interval '300 seconds') \
          ON CONFLICT (workspace_id, node_id, name) DO UPDATE \
            SET compose_yaml = EXCLUDED.compose_yaml, \
                normalized_spec = EXCLUDED.normalized_spec, \
@@ -476,8 +483,11 @@ pub async fn deploy_stack(
                status = 'reconciling', \
                services_count = EXCLUDED.services_count, \
                last_error = NULL, \
+               locked_until = now() + interval '300 seconds', \
                updated_at = now() \
            WHERE docker_stacks.status <> 'reconciling' \
+              OR docker_stacks.locked_until IS NULL \
+              OR docker_stacks.locked_until < now() \
          RETURNING id",
     )
     .bind(ctx.ws.workspace_id.as_uuid())
@@ -503,8 +513,9 @@ pub async fn deploy_stack(
             "node_id": req.node_id,
             "name": stack_name,
             "spec_sha256": parsed.spec_sha256,
+            "registry_ids": reg_ids,
         }));
-        let audit = consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
@@ -517,15 +528,26 @@ pub async fn deploy_stack(
             &approval_sha,
             true,
         )
-        .await?;
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
             &state.ephemeral_tokens,
             &ctx.headers,
             ctx.auth.user_id,
             ctx.ws.workspace_id,
             Some(("stack.deploy_bind_mounts", &bind_target)),
         )
-        .await?;
+        .await
+        {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
         (true, audit)
     } else {
         (false, None)
@@ -537,52 +559,66 @@ pub async fn deploy_stack(
     }
     tx1.commit().await?;
 
-    let rpc_res = DockerWorkloadsAdapter::new(state.clone())
-        .deploy_docker_stack(
-            ctx.ws.workspace_id,
-            req.node_id,
-            stack_name.clone(),
-            parsed.spec_sha256.clone(),
-            parsed.spec,
-            registries,
-        )
-        .await;
+    let spawn_state = state.clone();
+    let ws_id = ctx.ws.workspace_id;
+    let node_id = req.node_id;
+    let spawn_stack_name = stack_name.clone();
+    let spawn_sha = parsed.spec_sha256.clone();
+    let spawn_spec = parsed.spec;
+    let fin_args = FinalizeStackArgs {
+        workspace_id: ctx.ws.workspace_id,
+        actor_user_id: ctx.auth.user_id,
+        req_id_uuid: ctx.req_id.as_uuid(),
+        ip_addr: ctx.ip_addr,
+        stack_id,
+        stack_name,
+        node_id,
+        spec_sha256: parsed.spec_sha256,
+        has_bind_mounts,
+        step_up_used,
+    };
 
-    finalize_stack_reconcile(
-        &state,
-        &ctx,
-        FinalizeStackArgs {
-            stack_id,
-            stack_name: &stack_name,
-            node_id: req.node_id,
-            spec_sha256: &parsed.spec_sha256,
-            has_bind_mounts,
-            step_up_used,
-        },
-        rpc_res,
-    )
-    .await
+    let handle = tokio::spawn(async move {
+        let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
+            .deploy_docker_stack(
+                ws_id,
+                node_id,
+                spawn_stack_name,
+                spawn_sha,
+                spawn_spec,
+                registries,
+            )
+            .await;
+        finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await
+    });
+
+    let (stack, report) = handle.await.map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("stack deploy task interrupted: {err}"),
+        )
+    })??;
+    Ok(ok_json(&ctx.req_id, DeployStackResponse { stack, report }).into_response())
 }
 
 async fn finalize_stack_reconcile(
     state: &AppState,
-    ctx: &RequestAuditCtx,
-    args: FinalizeStackArgs<'_>,
+    args: FinalizeStackArgs,
     rpc_res: Result<DockerStackInspectReport, AppError>,
-) -> Result<axum::response::Response, AppError> {
-    let mut tx2 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+) -> Result<(DockerStackDto, DockerStackInspectReport), AppError> {
+    let mut tx2 = begin_workspace_tx(&state.pool, args.workspace_id).await?;
     match rpc_res {
         Ok(report) => {
             let final_status = map_terminal_stack_status(&report);
             let q = format!(
                 "UPDATE docker_stacks \
-                 SET status = $3, last_error = NULL, last_reconciled_at = now(), updated_at = now() \
+                 SET status = $3, locked_until = NULL, last_error = NULL, last_reconciled_at = now(), updated_at = now() \
                  WHERE id = $1 AND workspace_id = $2 \
                  RETURNING {STACK_COLS}"
             );
             let row = sqlx::query(&q)
                 .bind(args.stack_id)
-                .bind(ctx.ws.workspace_id.as_uuid())
+                .bind(args.workspace_id.as_uuid())
                 .bind(final_status)
                 .fetch_one(&mut *tx2)
                 .await?;
@@ -591,9 +627,9 @@ async fn finalize_stack_reconcile(
                 &mut tx2,
                 state.audit_chain_key.as_bytes(),
                 AuditEventInsert {
-                    workspace_id: ctx.ws.workspace_id,
-                    actor_user_id: Some(ctx.auth.user_id),
-                    request_id: ctx.req_id.as_uuid(),
+                    workspace_id: args.workspace_id,
+                    actor_user_id: Some(args.actor_user_id),
+                    request_id: args.req_id_uuid,
                     step_up: args.step_up_used,
                     action: "docker.stack.deployed",
                     target_type: "docker_stack",
@@ -605,22 +641,23 @@ async fn finalize_stack_reconcile(
                         "status": final_status,
                         "has_bind_mounts": args.has_bind_mounts,
                     }),
-                    ip_addr: ctx.ip_addr,
+                    ip_addr: args.ip_addr,
                 },
             )
             .await?;
             tx2.commit().await?;
-            Ok(ok_json(&ctx.req_id, DeployStackResponse { stack, report }).into_response())
+            Ok((stack, report))
         }
         Err(err) => {
-            let err_summary = truncate_error_msg(err.message());
+            let scrubbed = InStreamRedactor::redact_str(err.message());
+            let err_summary = truncate_error_msg(&scrubbed);
             sqlx::query(
                 "UPDATE docker_stacks \
-                 SET status = 'failed', last_error = $3, updated_at = now() \
+                 SET status = 'failed', locked_until = NULL, last_error = $3, updated_at = now() \
                  WHERE id = $1 AND workspace_id = $2",
             )
             .bind(args.stack_id)
-            .bind(ctx.ws.workspace_id.as_uuid())
+            .bind(args.workspace_id.as_uuid())
             .bind(&err_summary)
             .execute(&mut *tx2)
             .await?;
@@ -628,9 +665,9 @@ async fn finalize_stack_reconcile(
                 &mut tx2,
                 state.audit_chain_key.as_bytes(),
                 AuditEventInsert {
-                    workspace_id: ctx.ws.workspace_id,
-                    actor_user_id: Some(ctx.auth.user_id),
-                    request_id: ctx.req_id.as_uuid(),
+                    workspace_id: args.workspace_id,
+                    actor_user_id: Some(args.actor_user_id),
+                    request_id: args.req_id_uuid,
                     step_up: args.step_up_used,
                     action: "docker.stack.deploy_failed",
                     target_type: "docker_stack",
@@ -642,7 +679,7 @@ async fn finalize_stack_reconcile(
                         "error_code": err.code(),
                         "error": err_summary,
                     }),
-                    ip_addr: ctx.ip_addr,
+                    ip_addr: args.ip_addr,
                 },
             )
             .await?;
@@ -737,14 +774,21 @@ pub async fn reconcile_stack(
         .await?;
     }
 
-    let registries =
-        decrypt_registries_outside_tx(&state, ctx.ws.workspace_id, &req.registry_ids).await?;
+    let reg_ids: Vec<Uuid> = req
+        .registry_ids
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let registries = decrypt_registries_outside_tx(&state, ctx.ws.workspace_id, &reg_ids).await?;
 
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let cas_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE docker_stacks \
-         SET status = 'reconciling', last_error = NULL, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2 AND status <> 'reconciling' \
+         SET status = 'reconciling', locked_until = now() + interval '300 seconds', \
+             last_error = NULL, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 \
+           AND (status <> 'reconciling' OR locked_until IS NULL OR locked_until < now()) \
          RETURNING id",
     )
     .bind(id)
@@ -763,8 +807,9 @@ pub async fn reconcile_stack(
         let approval_sha = canonical_payload_sha256(&json!({
             "stack_id": id,
             "spec_sha256": existing.spec_sha256,
+            "registry_ids": reg_ids,
         }));
-        let audit = consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
@@ -777,15 +822,26 @@ pub async fn reconcile_stack(
             &approval_sha,
             true,
         )
-        .await?;
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
             &state.ephemeral_tokens,
             &ctx.headers,
             ctx.auth.user_id,
             ctx.ws.workspace_id,
             Some(("stack.deploy_bind_mounts", &target_binding)),
         )
-        .await?;
+        .await
+        {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
         (true, audit)
     } else {
         (false, None)
@@ -797,31 +853,39 @@ pub async fn reconcile_stack(
     }
     tx1.commit().await?;
 
-    let rpc_res = DockerWorkloadsAdapter::new(state.clone())
-        .deploy_docker_stack(
-            ctx.ws.workspace_id,
-            existing.node_id,
-            existing.name.clone(),
-            existing.spec_sha256.clone(),
-            existing.normalized_spec,
-            registries,
-        )
-        .await;
+    let spawn_state = state.clone();
+    let ws_id = ctx.ws.workspace_id;
+    let node_id = existing.node_id;
+    let stack_name = existing.name.clone();
+    let spec_sha = existing.spec_sha256.clone();
+    let spec = existing.normalized_spec;
+    let fin_args = FinalizeStackArgs {
+        workspace_id: ctx.ws.workspace_id,
+        actor_user_id: ctx.auth.user_id,
+        req_id_uuid: ctx.req_id.as_uuid(),
+        ip_addr: ctx.ip_addr,
+        stack_id: id,
+        stack_name: existing.name,
+        node_id,
+        spec_sha256: existing.spec_sha256,
+        has_bind_mounts,
+        step_up_used,
+    };
 
-    finalize_stack_reconcile(
-        &state,
-        &ctx,
-        FinalizeStackArgs {
-            stack_id: id,
-            stack_name: &existing.name,
-            node_id: existing.node_id,
-            spec_sha256: &existing.spec_sha256,
-            has_bind_mounts,
-            step_up_used,
-        },
-        rpc_res,
-    )
-    .await
+    let handle = tokio::spawn(async move {
+        let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
+            .deploy_docker_stack(ws_id, node_id, stack_name, spec_sha, spec, registries)
+            .await;
+        finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await
+    });
+
+    let (stack, report) = handle.await.map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("stack reconcile task interrupted: {err}"),
+        )
+    })??;
+    Ok(ok_json(&ctx.req_id, DeployStackResponse { stack, report }).into_response())
 }
 
 /// `DELETE /api/v1/workloads/docker/stacks/{id}` (`operator+`, or `admin` + Step-Up + 4-Eyes when `remove_volumes=true`).
@@ -839,30 +903,22 @@ pub async fn delete_stack(
     }
 
     let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let row = sqlx::query(
-        "SELECT node_id, name, status FROM docker_stacks WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(id)
-    .bind(ctx.ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *read_tx)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+    let row =
+        sqlx::query("SELECT node_id, name FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
+            .bind(id)
+            .bind(ctx.ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *read_tx)
+            .await?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
     read_tx.commit().await?;
 
     let node_id = NodeId::from_uuid(row.try_get("node_id")?);
     let name: String = row.try_get("name")?;
-    let status: String = row.try_get("status")?;
-    if status == "reconciling" {
-        return Err(AppError::new(
-            ErrorCode::Conflict,
-            format!("stack '{name}' is currently reconciling"),
-        ));
-    }
 
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let target_binding = id.to_string();
-    let step_up_used = if query.remove_volumes {
+    if query.remove_volumes {
         StepUpVerified::peek_for_action_from_headers(
             &state.ephemeral_tokens,
             &ctx.headers,
@@ -871,11 +927,36 @@ pub async fn delete_stack(
             Some(("stack.remove_volumes", &target_binding)),
         )
         .await?;
+    }
+
+    let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let cas_id: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE docker_stacks \
+         SET status = 'reconciling', locked_until = now() + interval '60 seconds', \
+             last_error = NULL, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 \
+           AND (status <> 'reconciling' OR locked_until IS NULL OR locked_until < now()) \
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx1)
+    .await?;
+    if cas_id.is_none() {
+        tx1.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("stack '{name}' is currently reconciling"),
+        ));
+    }
+
+    let (step_up_used, approval_audit) = if query.remove_volumes {
         let approval_sha = canonical_payload_sha256(&json!({
             "stack_id": id,
             "remove_volumes": true,
         }));
-        consume_four_eyes_if_enabled(
+        let audit = match consume_four_eyes_defer_audit_in_tx(
+            &mut tx1,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
@@ -887,57 +968,127 @@ pub async fn delete_stack(
             &approval_sha,
             true,
         )
-        .await?;
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
+        .await
+        {
+            Ok(audit) => audit,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
             &state.ephemeral_tokens,
             &ctx.headers,
             ctx.auth.user_id,
             ctx.ws.workspace_id,
             Some(("stack.remove_volumes", &target_binding)),
         )
-        .await?;
-        true
+        .await
+        {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
+        (true, audit)
     } else {
-        false
+        (false, None)
     };
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx1, state.audit_chain_key.as_bytes())
+            .await?;
+    }
+    tx1.commit().await?;
 
-    let removed = DockerWorkloadsAdapter::new(state.clone())
-        .remove_docker_stack(
-            ctx.ws.workspace_id,
-            node_id,
-            name.clone(),
-            query.remove_volumes,
+    let spawn_state = state.clone();
+    let ws_id = ctx.ws.workspace_id;
+    let actor_user_id = ctx.auth.user_id;
+    let req_id_uuid = ctx.req_id.as_uuid();
+    let ip_addr = ctx.ip_addr;
+    let remove_volumes = query.remove_volumes;
+    let del_name = name.clone();
+
+    let handle = tokio::spawn(async move {
+        let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
+            .remove_docker_stack(ws_id, node_id, del_name.clone(), remove_volumes)
+            .await;
+        let mut tx2 = begin_workspace_tx(&spawn_state.pool, ws_id).await?;
+        match rpc_res {
+            Ok(removed) => {
+                sqlx::query("DELETE FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
+                    .bind(id)
+                    .bind(ws_id.as_uuid())
+                    .execute(&mut *tx2)
+                    .await?;
+                record_audit_event(
+                    &mut tx2,
+                    spawn_state.audit_chain_key.as_bytes(),
+                    AuditEventInsert {
+                        workspace_id: ws_id,
+                        actor_user_id: Some(actor_user_id),
+                        request_id: req_id_uuid,
+                        step_up: step_up_used,
+                        action: "docker.stack.removed",
+                        target_type: "docker_stack",
+                        target_id: &target_binding,
+                        metadata: json!({
+                            "node_id": node_id,
+                            "name": del_name,
+                            "remove_volumes": remove_volumes,
+                            "removed": removed,
+                        }),
+                        ip_addr,
+                    },
+                )
+                .await?;
+                tx2.commit().await?;
+                Ok(removed)
+            }
+            Err(err) => {
+                let scrubbed = InStreamRedactor::redact_str(err.message());
+                let err_summary = truncate_error_msg(&scrubbed);
+                sqlx::query(
+                    "UPDATE docker_stacks \
+                     SET status = 'failed', locked_until = NULL, last_error = $3, updated_at = now() \
+                     WHERE id = $1 AND workspace_id = $2",
+                )
+                .bind(id)
+                .bind(ws_id.as_uuid())
+                .bind(&err_summary)
+                .execute(&mut *tx2)
+                .await?;
+                record_audit_event(
+                    &mut tx2,
+                    spawn_state.audit_chain_key.as_bytes(),
+                    AuditEventInsert {
+                        workspace_id: ws_id,
+                        actor_user_id: Some(actor_user_id),
+                        request_id: req_id_uuid,
+                        step_up: step_up_used,
+                        action: "docker.stack.remove_failed",
+                        target_type: "docker_stack",
+                        target_id: &target_binding,
+                        metadata: json!({
+                            "node_id": node_id,
+                            "name": del_name,
+                            "remove_volumes": remove_volumes,
+                            "error_code": err.code(),
+                            "error": err_summary,
+                        }),
+                        ip_addr,
+                    },
+                )
+                .await?;
+                tx2.commit().await?;
+                Err(err)
+            }
+        }
+    });
+
+    let removed = handle.await.map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("stack delete task interrupted: {err}"),
         )
-        .await?;
-
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    sqlx::query("DELETE FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
-        .bind(id)
-        .bind(ctx.ws.workspace_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-    record_audit_event(
-        &mut tx,
-        state.audit_chain_key.as_bytes(),
-        AuditEventInsert {
-            workspace_id: ctx.ws.workspace_id,
-            actor_user_id: Some(ctx.auth.user_id),
-            request_id: ctx.req_id.as_uuid(),
-            step_up: step_up_used,
-            action: "docker.stack.removed",
-            target_type: "docker_stack",
-            target_id: &target_binding,
-            metadata: json!({
-                "node_id": node_id,
-                "name": name,
-                "remove_volumes": query.remove_volumes,
-                "removed": removed,
-            }),
-            ip_addr: ctx.ip_addr,
-        },
-    )
-    .await?;
-    tx.commit().await?;
-
+    })??;
     Ok(ok_json(&ctx.req_id, removed))
 }

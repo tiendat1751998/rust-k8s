@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS docker_stacks (
   services_count     INTEGER NOT NULL DEFAULT 0 CHECK (services_count BETWEEN 0 AND 32),
   last_error         TEXT,
   last_reconciled_at TIMESTAMPTZ,
+  locked_until       TIMESTAMPTZ,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (workspace_id, node_id, name)

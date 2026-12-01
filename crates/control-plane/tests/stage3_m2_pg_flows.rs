@@ -920,7 +920,7 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             assert_eq!(st_rot_no_su, StatusCode::FORBIDDEN);
             assert_eq!(b_rot_no_su["error"]["code"], "STEP_UP_REQUIRED");
 
-            let su_rot_bad =
+            let su_rot_reusable =
                 mint_bound_step_up(&state, admin_1, ws, "registry.rotate", &reg_id.to_string())
                     .await;
             let (st_rot_no_4e, _) = http_json(
@@ -928,11 +928,42 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                 reqwest::Method::PUT,
                 &format!("/api/v1/workloads/registries/{reg_id}"),
                 &jwt_adm1,
-                vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_rot_bad)],
+                vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_rot_reusable.clone())],
                 Some(json!({ "secret": "rotated_secret_v2" })),
             )
             .await;
             assert_eq!(st_rot_no_4e, StatusCode::FORBIDDEN);
+
+            // Mismatched 4-Eyes payload (wrong server_address) must return 403 and MUST NOT burn Step-Up
+            let appr_rot_mismatch = approve_four_eyes_http(
+                &tc,
+                &jwt_adm1,
+                &jwt_adm2,
+                ACTION_REGISTRY_MUTATE,
+                &reg_id.to_string(),
+                json!({
+                    "registry_id": reg_id,
+                    "server_address": "evil.example.com",
+                    "username": "ci-pull",
+                    "tls_verify": true,
+                    "rotated_secret": true,
+                    "cleared_credentials": false,
+                }),
+            )
+            .await;
+            let (st_rot_mismatch, _) = http_json(
+                &tc,
+                reqwest::Method::PUT,
+                &format!("/api/v1/workloads/registries/{reg_id}"),
+                &jwt_adm1,
+                vec![
+                    (X_STEP_UP_TOKEN_HEADER.as_str(), su_rot_reusable.clone()),
+                    (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_rot_mismatch),
+                ],
+                Some(json!({ "secret": "rotated_secret_v2" })),
+            )
+            .await;
+            assert_eq!(st_rot_mismatch, StatusCode::FORBIDDEN);
 
             let appr_rot = approve_four_eyes_http(
                 &tc,
@@ -942,28 +973,85 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                 &reg_id.to_string(),
                 json!({
                     "registry_id": reg_id,
+                    "server_address": "ghcr.io",
+                    "username": "ci-pull",
                     "tls_verify": true,
                     "rotated_secret": true,
                     "cleared_credentials": false,
                 }),
             )
             .await;
-            let su_rot =
-                mint_bound_step_up(&state, admin_1, ws, "registry.rotate", &reg_id.to_string())
-                    .await;
             let (st_rot_ok, _) = http_json(
                 &tc,
                 reqwest::Method::PUT,
                 &format!("/api/v1/workloads/registries/{reg_id}"),
                 &jwt_adm1,
                 vec![
-                    (X_STEP_UP_TOKEN_HEADER.as_str(), su_rot),
+                    (X_STEP_UP_TOKEN_HEADER.as_str(), su_rot_reusable),
                     (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_rot),
                 ],
                 Some(json!({ "secret": "rotated_secret_v2" })),
             )
             .await;
             assert_eq!(st_rot_ok, StatusCode::OK);
+
+            // Changing server_address when credentials exist requires Step-Up + 4-Eyes (anti-exfil)
+            let (st_addr_no_su, b_addr_no_su) = http_json(
+                &tc,
+                reqwest::Method::PUT,
+                &format!("/api/v1/workloads/registries/{reg_id}"),
+                &jwt_adm1,
+                vec![],
+                Some(json!({ "server_address": "quay.io" })),
+            )
+            .await;
+            assert_eq!(st_addr_no_su, StatusCode::FORBIDDEN);
+            assert_eq!(b_addr_no_su["error"]["code"], "STEP_UP_REQUIRED");
+
+            let su_addr =
+                mint_bound_step_up(&state, admin_1, ws, "registry.rotate", &reg_id.to_string())
+                    .await;
+            let (st_addr_no_4e, _) = http_json(
+                &tc,
+                reqwest::Method::PUT,
+                &format!("/api/v1/workloads/registries/{reg_id}"),
+                &jwt_adm1,
+                vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_addr.clone())],
+                Some(json!({ "server_address": "quay.io" })),
+            )
+            .await;
+            assert_eq!(st_addr_no_4e, StatusCode::FORBIDDEN);
+
+            let appr_addr = approve_four_eyes_http(
+                &tc,
+                &jwt_adm1,
+                &jwt_adm2,
+                ACTION_REGISTRY_MUTATE,
+                &reg_id.to_string(),
+                json!({
+                    "registry_id": reg_id,
+                    "server_address": "quay.io",
+                    "username": "ci-pull",
+                    "tls_verify": true,
+                    "rotated_secret": false,
+                    "cleared_credentials": false,
+                }),
+            )
+            .await;
+            let (st_addr_ok, addr_body) = http_json(
+                &tc,
+                reqwest::Method::PUT,
+                &format!("/api/v1/workloads/registries/{reg_id}"),
+                &jwt_adm1,
+                vec![
+                    (X_STEP_UP_TOKEN_HEADER.as_str(), su_addr),
+                    (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_addr),
+                ],
+                Some(json!({ "server_address": "quay.io" })),
+            )
+            .await;
+            assert_eq!(st_addr_ok, StatusCode::OK);
+            assert_eq!(addr_body["data"]["server_address"], "quay.io");
 
             // 2. Non-bind Compose preview + deploy + inspect + image pull deliver decrypted EphemeralRegistryAuth over WSS
             let simple_yaml = "services:\n  api:\n    image: ghcr.io/acme/api:1.0\n    ports:\n      - \"8080:80\"\n    volumes:\n      - app_vol:/data\nvolumes:\n  app_vol:\n";
@@ -1101,6 +1189,46 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             .await;
             let bm_sha = prev_bm["data"]["spec_sha256"].as_str().unwrap().to_owned();
             let bm_target = format!("{node_id}:bind-stack");
+            let su_bm = mint_bound_step_up(
+                &state,
+                admin_1,
+                ws,
+                "stack.deploy_bind_mounts",
+                &bm_target,
+            )
+            .await;
+            let appr_bm_wrong_reg = approve_four_eyes_http(
+                &tc,
+                &jwt_adm1,
+                &jwt_adm2,
+                ACTION_DOCKER_STACK_BIND_MOUNT,
+                &bm_target,
+                json!({
+                    "node_id": node_id,
+                    "name": "bind-stack",
+                    "spec_sha256": bm_sha,
+                    "registry_ids": [reg_id],
+                }),
+            )
+            .await;
+            let (st_bm_wrong_reg, _) = http_json(
+                &tc,
+                reqwest::Method::POST,
+                "/api/v1/workloads/docker/stacks",
+                &jwt_adm1,
+                vec![
+                    (X_STEP_UP_TOKEN_HEADER.as_str(), su_bm.clone()),
+                    (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_bm_wrong_reg),
+                ],
+                Some(json!({
+                    "node_id": node_id,
+                    "name": "bind-stack",
+                    "compose_yaml": bind_yaml,
+                })),
+            )
+            .await;
+            assert_eq!(st_bm_wrong_reg, StatusCode::FORBIDDEN);
+
             let appr_bm = approve_four_eyes_http(
                 &tc,
                 &jwt_adm1,
@@ -1111,15 +1239,8 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                     "node_id": node_id,
                     "name": "bind-stack",
                     "spec_sha256": bm_sha,
+                    "registry_ids": [],
                 }),
-            )
-            .await;
-            let su_bm = mint_bound_step_up(
-                &state,
-                admin_1,
-                ws,
-                "stack.deploy_bind_mounts",
-                &bm_target,
             )
             .await;
             let (st_bm_ok, bm_body) = http_json(
@@ -1141,7 +1262,7 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             assert_eq!(st_bm_ok, StatusCode::OK, "bind stack deploy: {bm_body}");
             assert_eq!(bm_body["data"]["stack"]["status"], "running");
 
-            // 4. Failed RPC sets status = 'failed' cleanly (never stuck in 'reconciling')
+            // 4. Failed RPC sets status = 'failed' cleanly (never stuck in 'reconciling') and clears locked_until
             *agent_state.fail_stack_name.lock().await = Some("failing-stack".to_owned());
             let (st_fail, _) = http_json(
                 &tc,
@@ -1157,10 +1278,10 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             )
             .await;
             assert_eq!(st_fail, StatusCode::GATEWAY_TIMEOUT);
-            let fail_status: String = {
+            let (failing_stack_id, fail_status, fail_locked_null): (Uuid, String, bool) = {
                 let mut tx_fail = begin_workspace_tx(&app_pool, ws).await.unwrap();
-                let s: String = sqlx::query_scalar(
-                    "SELECT status FROM docker_stacks WHERE workspace_id = $1 AND node_id = $2 AND name = 'failing-stack'",
+                let row: (Uuid, String, bool) = sqlx::query_as(
+                    "SELECT id, status, locked_until IS NULL FROM docker_stacks WHERE workspace_id = $1 AND node_id = $2 AND name = 'failing-stack'",
                 )
                 .bind(ws.as_uuid())
                 .bind(node_id.as_uuid())
@@ -1168,10 +1289,130 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                 .await
                 .unwrap();
                 tx_fail.commit().await.unwrap();
-                s
+                row
             };
             assert_eq!(fail_status, "failed");
+            assert!(fail_locked_null, "failed stack must release locked_until");
             *agent_state.fail_stack_name.lock().await = None;
+
+            // 4b. Stale 'reconciling' lease (expired locked_until) is reclaimed by reconcile & delete
+            {
+                let mut tx_stale = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                sqlx::query(
+                    "UPDATE docker_stacks SET status = 'reconciling', locked_until = now() - interval '10 seconds' WHERE id = $1",
+                )
+                .bind(failing_stack_id)
+                .execute(&mut *tx_stale)
+                .await
+                .unwrap();
+                tx_stale.commit().await.unwrap();
+            }
+            let (st_reclaim_rec, rec_body) = http_json(
+                &tc,
+                reqwest::Method::POST,
+                &format!("/api/v1/workloads/docker/stacks/{failing_stack_id}/reconcile"),
+                &jwt_op,
+                vec![],
+                None,
+            )
+            .await;
+            assert_eq!(
+                st_reclaim_rec, StatusCode::OK,
+                "stale reconciling lease must be reclaimed by reconcile: {rec_body}"
+            );
+            assert_eq!(rec_body["data"]["stack"]["status"], "running");
+            assert!(rec_body["data"]["stack"]["locked_until"].is_null());
+
+            {
+                let mut tx_stale2 = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                let rec_locked_null: bool = sqlx::query_scalar(
+                    "SELECT locked_until IS NULL FROM docker_stacks WHERE id = $1",
+                )
+                .bind(failing_stack_id)
+                .fetch_one(&mut *tx_stale2)
+                .await
+                .unwrap();
+                assert!(rec_locked_null);
+                sqlx::query(
+                    "UPDATE docker_stacks SET status = 'reconciling', locked_until = now() - interval '10 seconds' WHERE id = $1",
+                )
+                .bind(failing_stack_id)
+                .execute(&mut *tx_stale2)
+                .await
+                .unwrap();
+                tx_stale2.commit().await.unwrap();
+            }
+            let (st_reclaim_del, del_body) = http_json(
+                &tc,
+                reqwest::Method::DELETE,
+                &format!("/api/v1/workloads/docker/stacks/{failing_stack_id}"),
+                &jwt_op,
+                vec![],
+                None,
+            )
+            .await;
+            assert_eq!(
+                st_reclaim_del, StatusCode::OK,
+                "stale reconciling lease must be reclaimed by delete: {del_body}"
+            );
+            {
+                let mut tx_gone = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                let left: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM docker_stacks WHERE id = $1")
+                        .bind(failing_stack_id)
+                        .fetch_one(&mut *tx_gone)
+                        .await
+                        .unwrap();
+                tx_gone.commit().await.unwrap();
+                assert_eq!(left, 0);
+            }
+
+            // 4c. driver_opts bind bypass, host/bridge networks, forbidden bind prefixes, and invalid volume/network drivers return 400
+            for bad_compose in [
+                "services:\n  app:\n    image: nginx:1.27\n    volumes:\n      - data:/mnt\nvolumes:\n  data:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: /var/run/docker.sock\n",
+                "services:\n  app:\n    image: nginx:1.27\n    volumes:\n      - /var/run:/run\n",
+                "services:\n  app:\n    image: nginx:1.27\n    volumes:\n      - /var/lib/docker:/docker\n",
+                "services:\n  app:\n    image: nginx:1.27\n    networks:\n      - host\n",
+                "services:\n  app:\n    image: nginx:1.27\n    volumes:\n      - data:/data\nvolumes:\n  data:\n    driver: nfs\n",
+            ] {
+                let (st_bad_prev, b_bad_prev) = http_json(
+                    &tc,
+                    reqwest::Method::POST,
+                    "/api/v1/workloads/docker/stacks/preview",
+                    &jwt_op,
+                    vec![],
+                    Some(json!({
+                        "node_id": node_id,
+                        "name": "bad-policy",
+                        "compose_yaml": bad_compose,
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    st_bad_prev, StatusCode::BAD_REQUEST,
+                    "expected 400 for bad compose: {b_bad_prev}"
+                );
+            }
+            let (st_bad_vol_drv, _) = http_json(
+                &tc,
+                reqwest::Method::POST,
+                "/api/v1/workloads/docker/volumes",
+                &jwt_op,
+                vec![],
+                Some(json!({ "node_id": node_id, "name": "nfs-vol", "driver": "nfs" })),
+            )
+            .await;
+            assert_eq!(st_bad_vol_drv, StatusCode::BAD_REQUEST);
+            let (st_bad_net_drv, _) = http_json(
+                &tc,
+                reqwest::Method::POST,
+                "/api/v1/workloads/docker/networks",
+                &jwt_op,
+                vec![],
+                Some(json!({ "node_id": node_id, "name": "macvlan-net", "driver": "macvlan" })),
+            )
+            .await;
+            assert_eq!(st_bad_net_drv, StatusCode::BAD_REQUEST);
 
             // 5. Concurrent CAS 'reconciling' rejects overlapping deploy with 409 CONFLICT
             let barrier = Arc::new(StackBarrier {
@@ -1280,6 +1521,17 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             )
             .await;
             assert_eq!(st_vol_no_su, StatusCode::FORBIDDEN);
+            let su_vol = mint_bound_step_up(&state, admin_1, ws, "volume.remove", &vol_target).await;
+            let (st_vol_no_4e, _) = http_json(
+                &tc,
+                reqwest::Method::DELETE,
+                &format!("/api/v1/workloads/docker/volumes/data-vol?node_id={node_id}"),
+                &jwt_adm1,
+                vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_vol.clone())],
+                None,
+            )
+            .await;
+            assert_eq!(st_vol_no_4e, StatusCode::FORBIDDEN);
             let appr_vol = approve_four_eyes_http(
                 &tc,
                 &jwt_adm1,
@@ -1289,7 +1541,6 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                 json!({ "node_id": node_id, "name": "data-vol", "force": false }),
             )
             .await;
-            let su_vol = mint_bound_step_up(&state, admin_1, ws, "volume.remove", &vol_target).await;
             let (st_vol_ok, _) = http_json(
                 &tc,
                 reqwest::Method::DELETE,

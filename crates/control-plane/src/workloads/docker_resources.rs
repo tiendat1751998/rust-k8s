@@ -8,7 +8,10 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use common::{ErrorCode, NodeId, is_valid_docker_name};
+use common::{
+    ErrorCode, NodeId, is_reserved_network_name, is_valid_docker_name, validate_network_driver,
+    validate_volume_driver,
+};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -21,7 +24,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_DOCKER_IMAGE_PRUNE, ACTION_DOCKER_IMAGE_REMOVE, ACTION_DOCKER_NETWORK_PRUNE,
     ACTION_DOCKER_VOLUME_PRUNE, ACTION_DOCKER_VOLUME_REMOVE, canonical_payload_sha256,
-    consume_four_eyes_if_enabled,
+    consume_four_eyes_defer_audit_in_tx,
 };
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -99,13 +102,6 @@ pub struct PruneImagesBody {
     pub dangling_only: bool,
 }
 
-fn is_reserved_docker_network(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "bridge" | "host" | "none"
-    )
-}
-
 fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
     bytes: &[u8],
 ) -> Result<T, AppError> {
@@ -118,6 +114,69 @@ fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
             format!("invalid JSON request body: {err}"),
         )
     })
+}
+
+async fn authorize_and_consume_destructive_gates(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    step_up_action: &str,
+    four_eyes_action: &str,
+    target_binding: &str,
+    approval_payload: &serde_json::Value,
+) -> Result<(), AppError> {
+    StepUpVerified::peek_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((step_up_action, target_binding)),
+    )
+    .await?;
+
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let approval_sha = canonical_payload_sha256(approval_payload);
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+        &mut tx,
+        state,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        four_eyes_action,
+        target_binding,
+        &approval_sha,
+        true,
+    )
+    .await
+    {
+        Ok(audit) => audit,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((step_up_action, target_binding)),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn write_resource_audit(
@@ -186,6 +245,9 @@ pub async fn create_volume(
             "volume name must match ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$",
         ));
     }
+    let driver = req.driver.as_deref().map(|d| d.trim().to_owned());
+    validate_volume_driver(driver.as_deref())
+        .map_err(|e| AppError::new(ErrorCode::InvalidInput, e))?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
     let node_id = resolve_scoped_single_docker_node(
@@ -201,7 +263,7 @@ pub async fn create_volume(
             ctx.ws.workspace_id,
             node_id,
             vol_name.clone(),
-            req.driver,
+            driver,
             req.labels,
         )
         .await?;
@@ -246,40 +308,17 @@ pub async fn remove_volume(
     )
     .await?;
     let target_binding = format!("{node_id}:{vol_name}");
-
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("volume.remove", &target_binding)),
-    )
-    .await?;
-
-    let approval_sha = canonical_payload_sha256(&json!({
-        "node_id": node_id,
-        "name": vol_name,
-        "force": query.force,
-    }));
-    consume_four_eyes_if_enabled(
+    authorize_and_consume_destructive_gates(
         &state,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
+        &ctx,
+        "volume.remove",
         ACTION_DOCKER_VOLUME_REMOVE,
         &target_binding,
-        &approval_sha,
-        true,
-    )
-    .await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("volume.remove", &target_binding)),
+        &json!({
+            "node_id": node_id,
+            "name": vol_name,
+            "force": query.force,
+        }),
     )
     .await?;
 
@@ -325,36 +364,13 @@ pub async fn prune_volumes(
     )
     .await?;
     let target_binding = node_id.to_string();
-
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("volume.prune", &target_binding)),
-    )
-    .await?;
-
-    let approval_sha = canonical_payload_sha256(&json!({ "node_id": node_id }));
-    consume_four_eyes_if_enabled(
+    authorize_and_consume_destructive_gates(
         &state,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
+        &ctx,
+        "volume.prune",
         ACTION_DOCKER_VOLUME_PRUNE,
         &target_binding,
-        &approval_sha,
-        true,
-    )
-    .await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("volume.prune", &target_binding)),
+        &json!({ "node_id": node_id }),
     )
     .await?;
 
@@ -403,12 +419,15 @@ pub async fn create_network(
     ctx.ws.require(WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let net_name = req.name.trim().to_owned();
-    if !is_valid_docker_name(&net_name) || is_reserved_docker_network(&net_name) {
+    if !is_valid_docker_name(&net_name) || is_reserved_network_name(&net_name) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "invalid or reserved docker network name (bridge/host/none are forbidden)",
         ));
     }
+    let driver = req.driver.as_deref().map(|d| d.trim().to_owned());
+    validate_network_driver(driver.as_deref())
+        .map_err(|e| AppError::new(ErrorCode::InvalidInput, e))?;
 
     let adapter = DockerWorkloadsAdapter::new(state.clone());
     let node_id = resolve_scoped_single_docker_node(
@@ -425,7 +444,7 @@ pub async fn create_network(
             node_id,
             CreateDockerNetworkOpts {
                 name: net_name.clone(),
-                driver: req.driver,
+                driver,
                 internal: req.internal,
                 attachable: req.attachable,
                 labels: req.labels,
@@ -456,7 +475,7 @@ pub async fn remove_network(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
     let trimmed = id.trim().to_owned();
-    if trimmed.is_empty() || trimmed.len() > 128 || is_reserved_docker_network(&trimmed) {
+    if trimmed.is_empty() || trimmed.len() > 128 || is_reserved_network_name(&trimmed) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "invalid or reserved docker network id_or_name (bridge/host/none cannot be deleted)",
@@ -514,36 +533,13 @@ pub async fn prune_networks(
     )
     .await?;
     let target_binding = node_id.to_string();
-
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("network.prune", &target_binding)),
-    )
-    .await?;
-
-    let approval_sha = canonical_payload_sha256(&json!({ "node_id": node_id }));
-    consume_four_eyes_if_enabled(
+    authorize_and_consume_destructive_gates(
         &state,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
+        &ctx,
+        "network.prune",
         ACTION_DOCKER_NETWORK_PRUNE,
         &target_binding,
-        &approval_sha,
-        true,
-    )
-    .await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("network.prune", &target_binding)),
+        &json!({ "node_id": node_id }),
     )
     .await?;
 
@@ -661,40 +657,17 @@ pub async fn remove_image(
     )
     .await?;
     let target_binding = format!("{node_id}:{img_id}");
-
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("image.remove", &target_binding)),
-    )
-    .await?;
-
-    let approval_sha = canonical_payload_sha256(&json!({
-        "node_id": node_id,
-        "image_id": img_id,
-        "force": query.force,
-    }));
-    consume_four_eyes_if_enabled(
+    authorize_and_consume_destructive_gates(
         &state,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
+        &ctx,
+        "image.remove",
         ACTION_DOCKER_IMAGE_REMOVE,
         &target_binding,
-        &approval_sha,
-        true,
-    )
-    .await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("image.remove", &target_binding)),
+        &json!({
+            "node_id": node_id,
+            "image_id": img_id,
+            "force": query.force,
+        }),
     )
     .await?;
 
@@ -740,39 +713,16 @@ pub async fn prune_images(
     )
     .await?;
     let target_binding = node_id.to_string();
-
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("image.prune", &target_binding)),
-    )
-    .await?;
-
-    let approval_sha = canonical_payload_sha256(&json!({
-        "node_id": node_id,
-        "dangling_only": body_req.dangling_only,
-    }));
-    consume_four_eyes_if_enabled(
+    authorize_and_consume_destructive_gates(
         &state,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
+        &ctx,
+        "image.prune",
         ACTION_DOCKER_IMAGE_PRUNE,
         &target_binding,
-        &approval_sha,
-        true,
-    )
-    .await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some(("image.prune", &target_binding)),
+        &json!({
+            "node_id": node_id,
+            "dangling_only": body_req.dangling_only,
+        }),
     )
     .await?;
 

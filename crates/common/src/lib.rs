@@ -24,7 +24,8 @@ pub use docker_stacks::{
     DockerPruneReport, DockerStackInspectReport, DockerStackNetworkSpec, DockerStackServiceSpec,
     DockerStackServiceStatus, DockerStackSpec, DockerStackVolumeSpec, DockerVolumeDto,
     EphemeralRegistryAuth, MAX_COMPOSE_YAML_BYTES, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS,
-    MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_valid_docker_name, validate_safe_bind_source,
+    MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name,
+    validate_network_driver, validate_safe_bind_source, validate_volume_driver,
 };
 
 pub use error::{

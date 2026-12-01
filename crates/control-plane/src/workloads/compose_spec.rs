@@ -6,7 +6,8 @@ use common::{
     DockerMountKind, DockerMountSpec, DockerPortPublishSpec, DockerStackNetworkSpec,
     DockerStackServiceSpec, DockerStackSpec, DockerStackVolumeSpec, ErrorCode,
     MAX_COMPOSE_YAML_BYTES, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS, MAX_STACK_SERVICES,
-    MAX_STACK_VOLUMES, is_valid_docker_name, validate_safe_bind_source,
+    MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name, validate_network_driver,
+    validate_safe_bind_source, validate_volume_driver,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -164,8 +165,15 @@ fn parse_top_level_volumes(
                 .get("driver")
                 .filter(|x| !x.is_null())
                 .map(|x| scalar_to_string(x, "volume.driver"))
-                .transpose()?;
+                .transpose()?
+                .map(|d| d.trim().to_owned());
+            validate_volume_driver(driver.as_deref()).map_err(invalid_in)?;
             let driver_opts = parse_kv_opt(map.get("driver_opts"), "volume.driver_opts")?;
+            if !driver_opts.is_empty() {
+                return Err(invalid_in(format!(
+                    "volume '{valid_name}' forbids driver_opts to prevent bind-mount smuggling"
+                )));
+            }
             let labels = parse_kv_opt(map.get("labels"), "volume.labels")?;
             let external = parse_external_flag(map.get("external"))?;
             DockerStackVolumeSpec {
@@ -198,8 +206,10 @@ fn parse_top_level_networks(
     }
     for (name, entry) in obj {
         let valid_name = validate_compose_identifier("network name", name)?;
-        if valid_name.eq_ignore_ascii_case("host") {
-            return Err(invalid_in("network name 'host' is forbidden"));
+        if is_reserved_network_name(&valid_name) {
+            return Err(invalid_in(format!(
+                "reserved network name '{valid_name}' is forbidden"
+            )));
         }
         let spec = if entry.is_null() {
             DockerStackNetworkSpec::default()
@@ -211,7 +221,9 @@ fn parse_top_level_networks(
                 .get("driver")
                 .filter(|x| !x.is_null())
                 .map(|x| scalar_to_string(x, "network.driver"))
-                .transpose()?;
+                .transpose()?
+                .map(|d| d.trim().to_owned());
+            validate_network_driver(driver.as_deref()).map_err(invalid_in)?;
             let internal =
                 parse_bool_opt(map.get("internal"), "network.internal")?.unwrap_or(false);
             let attachable =
@@ -781,18 +793,24 @@ fn parse_service_networks(val: Option<&Value>) -> Result<Vec<String>, AppError> 
     let Some(v) = val.filter(|x| !x.is_null()) else {
         return Ok(Vec::new());
     };
+    let validate_net = |raw: &str| -> Result<String, AppError> {
+        let name = validate_compose_identifier("network name", raw)?;
+        if is_reserved_network_name(&name) {
+            return Err(invalid_in(format!(
+                "service network '{name}' is reserved/forbidden"
+            )));
+        }
+        Ok(name)
+    };
     match v {
         Value::Array(items) => items
             .iter()
             .map(|item| {
                 let s = scalar_to_string(item, "service.networks")?;
-                validate_compose_identifier("network name", &s)
+                validate_net(&s)
             })
             .collect(),
-        Value::Object(map) => map
-            .keys()
-            .map(|k| validate_compose_identifier("network name", k))
-            .collect(),
+        Value::Object(map) => map.keys().map(|k| validate_net(k)).collect(),
         _ => Err(invalid_in("service 'networks' must be a list or mapping")),
     }
 }
@@ -1008,6 +1026,10 @@ services:
             "services:\n  web:\n    image: nginx\n    cap_add:\n      - DAC_READ_SEARCH\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /run/containerd/containerd.sock:/c.sock\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - /run/podman/podman.sock:/p.sock\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - /var/run:/var_run\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - /var/lib/docker:/docker_data\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - /root/.ssh:/keys\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /proc/1:/host_proc\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /sys:/host_sys\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /etc/shadow:/shadow\n",
@@ -1015,6 +1037,12 @@ services:
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /:/rootfs\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - ./rel:/app\n",
             "services:\n  web:\n    image: nginx\n    volumes:\n      - /opt/app/../etc:/bad\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - smuggled:/mnt\nvolumes:\n  smuggled:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: /var/run/docker.sock\n",
+            "services:\n  web:\n    image: nginx\n    volumes:\n      - nfsvol:/mnt\nvolumes:\n  nfsvol:\n    driver: nfs\n",
+            "services:\n  web:\n    image: nginx\n    networks:\n      - host\n",
+            "services:\n  web:\n    image: nginx\n    networks:\n      - bridge\n",
+            "services:\n  web:\n    image: nginx\n    networks:\n      - undeclared\n",
+            "services:\n  web:\n    image: nginx\n    networks:\n      - badnet\nnetworks:\n  badnet:\n    driver: macvlan\n",
             "services:\n  web:\n    image: nginx\n    ports:\n      - \"70000:80\"\n",
             "services:\n  web:\n    image: nginx\n    ports:\n      - \"0:80\"\n",
             "services:\n  \"bad name!\":\n    image: nginx\n",

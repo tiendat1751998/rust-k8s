@@ -82,6 +82,17 @@ impl EphemeralTokenPayload {
         nonce: &str,
         redirect_uri: &str,
     ) -> Self {
+        Self::oidc_state_with_mode(provider, code_verifier, nonce, redirect_uri, false, "/")
+    }
+
+    pub fn oidc_state_with_mode(
+        provider: &str,
+        code_verifier: &str,
+        nonce: &str,
+        redirect_uri: &str,
+        browser_mode: bool,
+        return_to: &str,
+    ) -> Self {
         Self {
             kind: EphemeralTokenKind::OidcState,
             user_id: UserId::from_uuid(Uuid::nil()),
@@ -92,6 +103,8 @@ impl EphemeralTokenPayload {
                 "code_verifier": code_verifier,
                 "nonce": nonce,
                 "redirect_uri": redirect_uri,
+                "browser_mode": browser_mode,
+                "return_to": return_to,
             }),
         }
     }
@@ -272,5 +285,25 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&payload).unwrap()).unwrap();
         assert_eq!(roundtrip, payload);
         assert_eq!(payload.kind, EphemeralTokenKind::StepUp);
+
+        let oidc_default = EphemeralTokenPayload::oidc_state(
+            "corp",
+            "verifier-1",
+            "nonce-1",
+            "https://cp.example.com/callback",
+        );
+        assert_eq!(oidc_default.metadata["browser_mode"], false);
+        assert_eq!(oidc_default.metadata["return_to"], "/");
+
+        let oidc_browser = EphemeralTokenPayload::oidc_state_with_mode(
+            "corp",
+            "verifier-2",
+            "nonce-2",
+            "https://cp.example.com/callback",
+            true,
+            "/hosts",
+        );
+        assert_eq!(oidc_browser.metadata["browser_mode"], true);
+        assert_eq!(oidc_browser.metadata["return_to"], "/hosts");
     }
 }

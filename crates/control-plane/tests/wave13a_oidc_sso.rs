@@ -16,22 +16,25 @@ use common::{UserId, WorkspaceId};
 use control_plane::auth::oidc_jwks::{JwkKey, JwkSet, verify_oidc_id_token};
 use control_plane::auth::password::hash_password;
 use control_plane::config::{AppConfig, RetentionConfig};
-use control_plane::db::ensure_upcoming_partitions;
+use control_plane::db::{begin_workspace_tx, ensure_upcoming_partitions};
 use control_plane::http::probes::ReadinessSnapshot;
 use control_plane::{AppState, build_router};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pg_test_helpers::{
     live_db_urls, live_pg_pools, run_with_lifo_cleanup, setup_ws_and_user, teardown_lifo,
 };
+use reqwest::Client;
 use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::signature::SignatureEncoding;
 use rsa::traits::PublicKeyParts;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use totp_rs::{Algorithm, Secret, TOTP};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -621,4 +624,1170 @@ async fn pg16_oidc_hardening_guards_host_linking_superadmin_cross_ws_lockout_and
             }
         },
     ).await;
+}
+
+fn spawn_test_idp(issuer_port_key: &RsaPrivateKey) -> (MockIdpState, TcpListener, Router) {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(std_listener).unwrap();
+    let idp_addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{idp_addr}");
+    let jwks_json = json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "rsa-k1",
+            "alg": "RS256",
+            "use": "sig",
+            "n": URL_SAFE_NO_PAD.encode(issuer_port_key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(issuer_port_key.e().to_bytes_be())
+        }]
+    });
+    let idp = MockIdpState {
+        issuer: issuer.clone(),
+        jwks_json,
+        next_id_token: Arc::new(tokio::sync::Mutex::new(String::new())),
+        expected_challenge: Arc::new(tokio::sync::Mutex::new(None)),
+    };
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|AxumState(s): AxumState<MockIdpState>| async move {
+                Json(json!({
+                    "issuer": s.issuer,
+                    "authorization_endpoint": format!("{}/authorize", s.issuer),
+                    "token_endpoint": format!("{}/token", s.issuer),
+                    "jwks_uri": format!("{}/jwks", s.issuer)
+                }))
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|AxumState(s): AxumState<MockIdpState>| async move { Json(s.jwks_json) }),
+        )
+        .route(
+            "/token",
+            post(
+                |AxumState(s): AxumState<MockIdpState>,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    if let Some(expected) = s.expected_challenge.lock().await.as_deref() {
+                        let verifier = form.get("code_verifier").unwrap();
+                        let got = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                        assert_eq!(got, expected);
+                    }
+                    Json(json!({
+                        "id_token": s.next_id_token.lock().await.clone(),
+                        "token_type": "Bearer"
+                    }))
+                },
+            ),
+        )
+        .with_state(idp.clone());
+    (idp, listener, router)
+}
+
+fn has_cleared_oidc_state_cookie(hdrs: &HeaderMap) -> bool {
+    hdrs.get_all(header::SET_COOKIE).iter().any(|c| {
+        let s = c.to_str().unwrap_or("");
+        s.contains("k8sagents_oidc_state=;") && s.contains("Max-Age=0")
+    })
+}
+
+fn has_refresh_cookie(hdrs: &HeaderMap) -> bool {
+    hdrs.get_all(header::SET_COOKIE)
+        .iter()
+        .any(|c| c.to_str().unwrap_or("").contains("k8sagents_refresh="))
+}
+
+async fn begin_oidc_flow_http(
+    client: &Client,
+    cp_addr: SocketAddr,
+    test_ip: &str,
+    slug: &str,
+    query: &str,
+) -> (String, HashMap<String, String>) {
+    let url = if query.is_empty() {
+        format!("http://{cp_addr}/api/v1/auth/oidc/{slug}/start")
+    } else {
+        format!("http://{cp_addr}/api/v1/auth/oidc/{slug}/start?{query}")
+    };
+    let resp = client
+        .get(url)
+        .header("x-forwarded-for", test_ip)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let cookie = extract_cookie_pair(resp.headers(), "k8sagents_oidc_state");
+    let loc = url::Url::parse(
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let qp = loc.query_pairs().into_owned().collect();
+    (cookie, qp)
+}
+
+#[tokio::test]
+async fn pg16_oidc_browser_flow_redirect_mfa_enroll_and_refresh_contract() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+
+    let (suffix, ws) = (Uuid::new_v4(), WorkspaceId::new_v4());
+    let oidc_email = format!("browser-oidc-{suffix}@corp.test");
+    let rsa_priv = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let (idp, idp_listener, idp_router) = spawn_test_idp(&rsa_priv);
+    let idp_srv = tokio::spawn(async move {
+        let _ = axum::serve(idp_listener, idp_router).await;
+    });
+
+    let test_ip = "198.51.100.11";
+    let cleanup_email = oidc_email.clone();
+    let cleanup_pool = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(&migrator_pool, ws, &format!("boidc-{suffix}"), None).await?;
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("partitions: {e}"))?;
+            sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&app_pool)
+                .await
+                .unwrap();
+
+            let providers_json = json!([{
+                "slug": "corp",
+                "display_name": "Corp OIDC",
+                "issuer_url": idp.issuer,
+                "client_id": "cp-oidc-client",
+                "client_secret": "oidc-browser-secret",
+                "scopes": ["profile", "email"],
+                "auto_provision_workspace_id": ws
+            }])
+            .to_string();
+            let cfg = Arc::new(
+                AppConfig::from_vars([
+                    ("DATABASE_URL", app_url.as_str()),
+                    ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                    (
+                        "MASTER_ENCRYPTION_KEY",
+                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    ),
+                    ("TRUSTED_PROXY_CIDRS", "127.0.0.1/32"),
+                    ("PUBLIC_CONTROL_PLANE_URL", "https://cp.example.com"),
+                    ("AUTH_RATE_LIMIT_LOGIN_IP_MAX", "100"),
+                    ("OIDC_PROVIDERS_JSON", providers_json.as_str()),
+                ])
+                .unwrap(),
+            );
+            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+            let state = AppState::try_new(
+                app_pool.clone(),
+                cfg,
+                readiness,
+                Arc::new(AtomicBool::new(true)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+            let app = build_router(state.clone());
+
+            let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cp_addr = cp_listener.local_addr().unwrap();
+            let sh = state.shutdown.child_token();
+            let cp_srv = tokio::spawn(async move {
+                let _ = axum::serve(
+                    cp_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(sh.cancelled_owned())
+                .await;
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+
+            // 1. Browser mode full login with redirect=/hosts
+            let (oidc_cookie, qp) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=%2Fhosts",
+            )
+            .await;
+            let state_tok = qp.get("state").unwrap().clone();
+            *idp.expected_challenge.lock().await = qp.get("code_challenge").cloned();
+
+            let stored = state
+                .ephemeral_tokens
+                .peek_async(&state_tok, control_plane::EphemeralTokenKind::OidcState)
+                .await
+                .unwrap();
+            assert_eq!(stored.metadata["browser_mode"], true);
+            assert_eq!(stored.metadata["return_to"], "/hosts");
+
+            let sub = format!("browser-sub-{suffix}");
+            let now = Utc::now().timestamp();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": &sub, "aud": "cp-oidc-client",
+                    "nonce": qp.get("nonce").unwrap(), "exp": now + 300,
+                    "email": &oidc_email, "email_verified": true, "name": "Browser Alice"
+                }),
+            );
+
+            let cb_resp = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c1&state={state_tok}"
+                ))
+                .header("cookie", &oidc_cookie)
+                .header("accept", "text/html,application/xhtml+xml")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                cb_resp.headers().get(header::LOCATION).unwrap(),
+                "/hosts"
+            );
+            assert_eq!(
+                cb_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(has_refresh_cookie(cb_resp.headers()));
+            assert!(has_cleared_oidc_state_cookie(cb_resp.headers()));
+            let refresh_cookie = extract_cookie_pair(cb_resp.headers(), "k8sagents_refresh");
+
+            let mut audit_tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            let audit_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'auth.oidc.login'",
+            )
+            .bind(ws.as_uuid())
+            .fetch_one(&mut *audit_tx)
+            .await
+            .unwrap();
+            audit_tx.commit().await.unwrap();
+            assert_eq!(audit_cnt, 1);
+
+            // Issued refresh cookie exchanges cleanly via POST /api/v1/auth/refresh
+            let ref_resp = client
+                .post(format!("http://{cp_addr}/api/v1/auth/refresh"))
+                .header("cookie", &refresh_cookie)
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ref_resp.status(), StatusCode::OK);
+            let ref_json: Value = ref_resp.json().await.unwrap();
+            let access_token = ref_json["data"]["access_token"].as_str().unwrap().to_owned();
+
+            let user_uuid: Uuid = sqlx::query_scalar(
+                "SELECT user_id FROM user_identities WHERE issuer = $1 AND subject = $2",
+            )
+            .bind(&idp.issuer)
+            .bind(&sub)
+            .fetch_one(&migrator_pool)
+            .await
+            .unwrap();
+
+            // 2. Omitted redirect defaults to "/"
+            let (cookie_def, qp_def) =
+                begin_oidc_flow_http(&client, cp_addr, test_ip, "corp", "mode=browser").await;
+            *idp.expected_challenge.lock().await = qp_def.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": &sub, "aud": "cp-oidc-client",
+                    "nonce": qp_def.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300
+                }),
+            );
+            let cb_def = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c2&state={}",
+                    qp_def.get("state").unwrap()
+                ))
+                .header("cookie", &cookie_def)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_def.status(), StatusCode::SEE_OTHER);
+            assert_eq!(cb_def.headers().get(header::LOCATION).unwrap(), "/");
+            assert_eq!(
+                cb_def.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(has_refresh_cookie(cb_def.headers()));
+            assert!(has_cleared_oidc_state_cookie(cb_def.headers()));
+
+            // 3. Enroll real TOTP, then verify browser callback -> 303 /login#oidc_mfa=<jwt>
+            let enr_setup: Value = client
+                .post(format!("http://{cp_addr}/api/v1/auth/totp/enroll"))
+                .header("authorization", format!("Bearer {access_token}"))
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let secret_b32 = enr_setup["data"]["secret_base32"].as_str().unwrap();
+            let totp = TOTP::new(
+                Algorithm::SHA1,
+                6,
+                1,
+                30,
+                Secret::Encoded(secret_b32.to_owned()).to_bytes().unwrap(),
+                None,
+                String::new(),
+            )
+            .unwrap();
+            let code_init = totp.generate_current().unwrap();
+            let ver_st = client
+                .post(format!("http://{cp_addr}/api/v1/auth/totp/verify"))
+                .header("authorization", format!("Bearer {access_token}"))
+                .header("x-workspace-id", ws.to_string())
+                .header("x-forwarded-for", test_ip)
+                .json(&json!({ "code": code_init }))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(ver_st, StatusCode::OK);
+
+            let (cookie_mfa, qp_mfa) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=%2Fworkloads",
+            )
+            .await;
+            *idp.expected_challenge.lock().await = qp_mfa.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": &sub, "aud": "cp-oidc-client",
+                    "nonce": qp_mfa.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300
+                }),
+            );
+            let cb_mfa = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c3&state={}",
+                    qp_mfa.get("state").unwrap()
+                ))
+                .header("cookie", &cookie_mfa)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_mfa.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                cb_mfa.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(!has_refresh_cookie(cb_mfa.headers()));
+            assert!(has_cleared_oidc_state_cookie(cb_mfa.headers()));
+            let mfa_loc = cb_mfa
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let mfa_challenge = mfa_loc
+                .strip_prefix("/login#oidc_mfa=")
+                .expect("expected /login#oidc_mfa= redirect");
+
+            // Move totp_last_step back 1 step so the challenge completes immediately without sleeping 30s
+            sqlx::query("UPDATE users SET totp_last_step = totp_last_step - 1 WHERE id = $1")
+                .bind(user_uuid)
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+            let code_mfa = totp.generate_current().unwrap();
+            let mfa_complete = client
+                .post(format!("http://{cp_addr}/api/v1/auth/login/mfa"))
+                .header("x-forwarded-for", test_ip)
+                .json(&json!({ "mfa_challenge_token": mfa_challenge, "code": code_mfa }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mfa_complete.status(), StatusCode::OK);
+
+            // 4. require_mfa -> 303 /login#oidc_enroll=<jwt>
+            sqlx::query("UPDATE users SET totp_enabled = false WHERE id = $1")
+                .bind(user_uuid)
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE workspaces SET settings = jsonb_set(settings, '{require_mfa}', 'true'::jsonb) WHERE id = $1",
+            )
+            .bind(ws.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+
+            let (cookie_enr, qp_enr) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=%2Fsettings",
+            )
+            .await;
+            *idp.expected_challenge.lock().await = qp_enr.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": &sub, "aud": "cp-oidc-client",
+                    "nonce": qp_enr.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300
+                }),
+            );
+            let cb_enr = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c4&state={}",
+                    qp_enr.get("state").unwrap()
+                ))
+                .header("cookie", &cookie_enr)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_enr.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                cb_enr.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(!has_refresh_cookie(cb_enr.headers()));
+            assert!(has_cleared_oidc_state_cookie(cb_enr.headers()));
+            let enr_loc = cb_enr
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let enroll_tok = enr_loc
+                .strip_prefix("/login#oidc_enroll=")
+                .expect("expected /login#oidc_enroll= redirect");
+            let enr_api = client
+                .post(format!("http://{cp_addr}/api/v1/auth/totp/enroll"))
+                .header("authorization", format!("Bearer {enroll_tok}"))
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(enr_api.status(), StatusCode::OK);
+
+            // 5. Explicit mode=json preserves JSON response even when redirect param is provided
+            sqlx::query(
+                "UPDATE workspaces SET settings = jsonb_set(settings, '{require_mfa}', 'false'::jsonb) WHERE id = $1",
+            )
+            .bind(ws.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+            let (cookie_json, qp_json) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=json&redirect=%2Fhosts",
+            )
+            .await;
+            *idp.expected_challenge.lock().await = qp_json.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": &sub, "aud": "cp-oidc-client",
+                    "nonce": qp_json.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300
+                }),
+            );
+            let cb_json = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c5&state={}",
+                    qp_json.get("state").unwrap()
+                ))
+                .header("cookie", &cookie_json)
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_json.status(), StatusCode::OK);
+            let body_json: Value = cb_json.json().await.unwrap();
+            assert!(body_json["data"]["access_token"].as_str().is_some());
+
+            state.shutdown.cancel();
+            let _ = cp_srv.await;
+            idp_srv.abort();
+            Ok(())
+        },
+        || async move {
+            let _ = sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&cleanup_pool)
+                .await;
+            let uids =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE lower(email) = $1")
+                    .bind(cleanup_email.to_ascii_lowercase())
+                    .fetch_all(&cleanup_pool)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(UserId::from_uuid)
+                    .collect();
+            teardown_lifo(cleanup_pool, vec![ws], uids).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pg16_oidc_browser_adversarial_redirects_csrf_errors_and_tamper_fallback() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+
+    let (suffix, ws, existing_uid) = (Uuid::new_v4(), WorkspaceId::new_v4(), UserId::new_v4());
+    let existing_email = format!("unlinked-adv-{suffix}@corp.test");
+    let browser_email = format!("browser-adv-{suffix}@corp.test");
+    let rsa_priv = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let (idp, idp_listener, idp_router) = spawn_test_idp(&rsa_priv);
+    let idp_srv = tokio::spawn(async move {
+        let _ = axum::serve(idp_listener, idp_router).await;
+    });
+
+    let test_ip = "198.51.100.22";
+    let cleanup_email = browser_email.clone();
+    let cleanup_pool = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("badv-{suffix}"),
+                Some((existing_uid, &existing_email)),
+            )
+            .await?;
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("partitions: {e}"))?;
+            sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&app_pool)
+                .await
+                .unwrap();
+
+            let providers_json = json!([
+                {
+                    "slug": "corp",
+                    "display_name": "Corp",
+                    "issuer_url": idp.issuer,
+                    "client_id": "cp-oidc-client",
+                    "client_secret": "oidc-adv-secret",
+                    "auto_provision_workspace_id": ws
+                },
+                {
+                    "slug": "strict",
+                    "display_name": "Strict",
+                    "issuer_url": idp.issuer,
+                    "client_id": "cp-strict-client",
+                    "client_secret": "oidc-strict-secret",
+                    "auto_provision_workspace_id": ws,
+                    "allow_email_linking": false
+                }
+            ])
+            .to_string();
+            let cfg = Arc::new(
+                AppConfig::from_vars([
+                    ("DATABASE_URL", app_url.as_str()),
+                    ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                    (
+                        "MASTER_ENCRYPTION_KEY",
+                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    ),
+                    ("TRUSTED_PROXY_CIDRS", "127.0.0.1/32"),
+                    ("PUBLIC_CONTROL_PLANE_URL", "https://cp.example.com"),
+                    ("AUTH_RATE_LIMIT_LOGIN_IP_MAX", "200"),
+                    ("OIDC_PROVIDERS_JSON", providers_json.as_str()),
+                ])
+                .unwrap(),
+            );
+            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+            let state = AppState::try_new(
+                app_pool.clone(),
+                cfg,
+                readiness,
+                Arc::new(AtomicBool::new(true)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+            let app = build_router(state.clone());
+
+            let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cp_addr = cp_listener.local_addr().unwrap();
+            let sh = state.shutdown.child_token();
+            let cp_srv = tokio::spawn(async move {
+                let _ = axum::serve(
+                    cp_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(sh.cancelled_owned())
+                .await;
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+
+            // 1. Mode & open-redirect validation probes -> 400 INVALID_INPUT
+            let over_len = format!("/{}", "a".repeat(256));
+            let bad_starts = [
+                "mode=bogus".to_owned(),
+                "mode=".to_owned(),
+                "mode=BROWSER".to_owned(),
+                "mode=browser&redirect=//evil.example".to_owned(),
+                "mode=browser&redirect=https://evil.example".to_owned(),
+                "mode=browser&redirect=/%5cevil.example".to_owned(),
+                "mode=browser&redirect=/api".to_owned(),
+                "mode=browser&redirect=/api/v1/auth/me".to_owned(),
+                "mode=browser&redirect=/api%3Fx=1".to_owned(),
+                "mode=browser&redirect=/ws".to_owned(),
+                "mode=browser&redirect=/ws/stream".to_owned(),
+                "mode=browser&redirect=/login".to_owned(),
+                "mode=browser&redirect=/login%3Fnext=/hosts".to_owned(),
+                "mode=browser&redirect=/login%23frag".to_owned(),
+                "mode=browser&redirect=".to_owned(),
+                "mode=browser&redirect=/hosts%0d%0aSet-Cookie:%20x=1".to_owned(),
+                "mode=browser&redirect=/hosts/%C3%A9".to_owned(),
+                format!("mode=browser&redirect={over_len}"),
+            ];
+            for qs in bad_starts {
+                let resp = client
+                    .get(format!("http://{cp_addr}/api/v1/auth/oidc/corp/start?{qs}"))
+                    .header("x-forwarded-for", test_ip)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "qs={qs}");
+                let body: Value = resp.json().await.unwrap();
+                assert_eq!(body["error"]["code"], "INVALID_INPUT", "qs={qs}");
+            }
+
+            // Boundary: exact 256-byte relative redirect succeeds
+            let exact_256 = format!("/{}", "a".repeat(255));
+            let ok_256 = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/start?mode=browser&redirect={exact_256}"
+                ))
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_256.status(), StatusCode::SEE_OTHER);
+
+            // 2. Forged/missing cookie with Accept: text/html -> 303 /login?oidc_error=auth_failed WITHOUT burning OidcState
+            let (real_cookie, qp_csrf) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=/hosts",
+            )
+            .await;
+            let state_csrf = qp_csrf.get("state").unwrap().clone();
+            *idp.expected_challenge.lock().await = qp_csrf.get("code_challenge").cloned();
+
+            let missing_cookie_html = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c1&state={state_csrf}"
+                ))
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing_cookie_html.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                missing_cookie_html.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+            assert_eq!(
+                missing_cookie_html
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap(),
+                "no-store"
+            );
+            assert!(has_cleared_oidc_state_cookie(missing_cookie_html.headers()));
+
+            let forged_cookie_html = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c1&state={state_csrf}"
+                ))
+                .header("cookie", "k8sagents_oidc_state=forged_val")
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(forged_cookie_html.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                forged_cookie_html.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+
+            // query.error WITHOUT matching cookie must also NOT burn OidcState
+            let forged_err_html = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?error=access_denied&state={state_csrf}"
+                ))
+                .header("cookie", "k8sagents_oidc_state=forged_val")
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(forged_err_html.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                forged_err_html.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+
+            // Missing code with Accept: text/html redirects cleanly without burning OidcState
+            let missing_code_html = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?state={state_csrf}"
+                ))
+                .header("cookie", &real_cookie)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing_code_html.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                missing_code_html.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+
+            // Unknown/expired OidcState with Accept: text/html -> 303 /login?oidc_error=auth_failed
+            let unknown_state_html = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c1&state=oidcs_nonexistent"
+                ))
+                .header("cookie", "k8sagents_oidc_state=oidcs_nonexistent")
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unknown_state_html.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                unknown_state_html.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+            assert_eq!(
+                unknown_state_html
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap(),
+                "no-store"
+            );
+            assert!(has_cleared_oidc_state_cookie(unknown_state_html.headers()));
+
+            // Real callback still succeeds -> 303 /hosts
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": format!("adv-sub-{suffix}"), "aud": "cp-oidc-client",
+                    "nonce": qp_csrf.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300,
+                    "email": &browser_email, "email_verified": true
+                }),
+            );
+            let real_cb = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c1&state={state_csrf}"
+                ))
+                .header("cookie", &real_cookie)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(real_cb.status(), StatusCode::SEE_OTHER);
+            assert_eq!(real_cb.headers().get(header::LOCATION).unwrap(), "/hosts");
+            assert!(has_refresh_cookie(real_cb.headers()));
+
+            // 3. query.error WITH matching cookie consumes OidcState, redirects in browser mode, and blocks replay
+            let (err_cookie, qp_err) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=/hosts",
+            )
+            .await;
+            let err_state = qp_err.get("state").unwrap().clone();
+
+            let cb_err = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?error=access_denied&state={err_state}"
+                ))
+                .header("cookie", &err_cookie)
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_err.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                cb_err.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+            assert_eq!(
+                cb_err.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(has_cleared_oidc_state_cookie(cb_err.headers()));
+            assert!(
+                state
+                    .ephemeral_tokens
+                    .peek_async(&err_state, control_plane::EphemeralTokenKind::OidcState)
+                    .await
+                    .is_none()
+            );
+
+            // JSON mode query.error with matching cookie returns 401 JSON and consumes OidcState
+            let (jerr_cookie, qp_jerr) =
+                begin_oidc_flow_http(&client, cp_addr, test_ip, "corp", "").await;
+            let jerr_state = qp_jerr.get("state").unwrap().clone();
+            let cb_jerr = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?error=access_denied&state={jerr_state}"
+                ))
+                .header("cookie", &jerr_cookie)
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_jerr.status(), StatusCode::UNAUTHORIZED);
+            assert!(
+                state
+                    .ephemeral_tokens
+                    .peek_async(&jerr_state, control_plane::EphemeralTokenKind::OidcState)
+                    .await
+                    .is_none()
+            );
+
+            // 4. Post-consume identity error in browser_mode -> 303 /login?oidc_error=auth_failed
+            let (post_cookie, qp_post) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "strict",
+                "mode=browser&redirect=/hosts",
+            )
+            .await;
+            *idp.expected_challenge.lock().await = qp_post.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": format!("unlinked-sub-{suffix}"), "aud": "cp-strict-client",
+                    "nonce": qp_post.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300,
+                    "email": &existing_email, "email_verified": true
+                }),
+            );
+            let cb_post = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/strict/callback?code=c-bad&state={}",
+                    qp_post.get("state").unwrap()
+                ))
+                .header("cookie", &post_cookie)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_post.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                cb_post.headers().get(header::LOCATION).unwrap(),
+                "/login?oidc_error=auth_failed"
+            );
+            assert_eq!(
+                cb_post.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(has_cleared_oidc_state_cookie(cb_post.headers()));
+            assert!(!has_refresh_cookie(cb_post.headers()));
+
+            // 5. Tampered return_to in ephemeral_tokens falls back safely to "/"
+            let (tamper_cookie, qp_tamper) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=/hosts",
+            )
+            .await;
+            let tamper_state = qp_tamper.get("state").unwrap().clone();
+            let tamper_hash = Sha256::digest(tamper_state.as_bytes());
+            sqlx::query(
+                "UPDATE ephemeral_tokens SET payload = jsonb_set(payload, '{metadata,return_to}', '\"//evil.example\"'::jsonb) WHERE token_hash = $1",
+            )
+            .bind(&tamper_hash[..])
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+            *idp.expected_challenge.lock().await = qp_tamper.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": format!("adv-sub-{suffix}"), "aud": "cp-oidc-client",
+                    "nonce": qp_tamper.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300
+                }),
+            );
+            let cb_tamper = client
+                .get(format!(
+                    "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c-tamper&state={tamper_state}"
+                ))
+                .header("cookie", &tamper_cookie)
+                .header("accept", "text/html")
+                .header("x-forwarded-for", test_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb_tamper.status(), StatusCode::SEE_OTHER);
+            assert_eq!(cb_tamper.headers().get(header::LOCATION).unwrap(), "/");
+            assert!(has_refresh_cookie(cb_tamper.headers()));
+
+            state.shutdown.cancel();
+            let _ = cp_srv.await;
+            idp_srv.abort();
+            Ok(())
+        },
+        || async move {
+            let _ = sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&cleanup_pool)
+                .await;
+            let mut uids =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE lower(email) = $1")
+                    .bind(cleanup_email.to_ascii_lowercase())
+                    .fetch_all(&cleanup_pool)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(UserId::from_uuid)
+                    .collect::<Vec<_>>();
+            uids.push(existing_uid);
+            teardown_lifo(cleanup_pool, vec![ws], uids).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pg16_oidc_browser_concurrent_replay_single_winner() {
+    let (_, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools().await;
+
+    let (suffix, ws) = (Uuid::new_v4(), WorkspaceId::new_v4());
+    let oidc_email = format!("race-browser-{suffix}@corp.test");
+    let rsa_priv = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let (idp, idp_listener, idp_router) = spawn_test_idp(&rsa_priv);
+    let idp_srv = tokio::spawn(async move {
+        let _ = axum::serve(idp_listener, idp_router).await;
+    });
+
+    let test_ip = "198.51.100.33";
+    let cleanup_email = oidc_email.clone();
+    let cleanup_pool = migrator_pool.clone();
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(&migrator_pool, ws, &format!("brace-{suffix}"), None).await?;
+            ensure_upcoming_partitions(&migrator_pool, Utc::now(), &RetentionConfig::for_test())
+                .await
+                .map_err(|e| format!("partitions: {e}"))?;
+            sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&app_pool)
+                .await
+                .unwrap();
+
+            let providers_json = json!([{
+                "slug": "corp",
+                "display_name": "Corp OIDC",
+                "issuer_url": idp.issuer,
+                "client_id": "cp-oidc-client",
+                "client_secret": "oidc-race-secret",
+                "auto_provision_workspace_id": ws
+            }])
+            .to_string();
+            let cfg = Arc::new(
+                AppConfig::from_vars([
+                    ("DATABASE_URL", app_url.as_str()),
+                    ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+                    (
+                        "MASTER_ENCRYPTION_KEY",
+                        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    ),
+                    ("TRUSTED_PROXY_CIDRS", "127.0.0.1/32"),
+                    ("PUBLIC_CONTROL_PLANE_URL", "https://cp.example.com"),
+                    ("AUTH_RATE_LIMIT_LOGIN_IP_MAX", "100"),
+                    ("OIDC_PROVIDERS_JSON", providers_json.as_str()),
+                ])
+                .unwrap(),
+            );
+            let (_rtx, readiness) = watch::channel(ReadinessSnapshot::initial());
+            let state = AppState::try_new(
+                app_pool.clone(),
+                cfg,
+                readiness,
+                Arc::new(AtomicBool::new(true)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+            let app = build_router(state.clone());
+
+            let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cp_addr = cp_listener.local_addr().unwrap();
+            let sh = state.shutdown.child_token();
+            let cp_srv = tokio::spawn(async move {
+                let _ = axum::serve(
+                    cp_listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(sh.cancelled_owned())
+                .await;
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+
+            let (oidc_cookie, qp) = begin_oidc_flow_http(
+                &client,
+                cp_addr,
+                test_ip,
+                "corp",
+                "mode=browser&redirect=/hosts",
+            )
+            .await;
+            *idp.expected_challenge.lock().await = qp.get("code_challenge").cloned();
+            *idp.next_id_token.lock().await = sign_rs256_id_token(
+                &rsa_priv,
+                "rsa-k1",
+                &json!({
+                    "iss": idp.issuer, "sub": format!("race-sub-{suffix}"), "aud": "cp-oidc-client",
+                    "nonce": qp.get("nonce").unwrap(), "exp": Utc::now().timestamp() + 300,
+                    "email": &oidc_email, "email_verified": true
+                }),
+            );
+
+            let cb_url = format!(
+                "http://{cp_addr}/api/v1/auth/oidc/corp/callback?code=c-race&state={}",
+                qp.get("state").unwrap()
+            );
+            let (r1, r2) = tokio::join!(
+                client
+                    .get(&cb_url)
+                    .header("cookie", &oidc_cookie)
+                    .header("accept", "text/html")
+                    .header("x-forwarded-for", test_ip)
+                    .send(),
+                client
+                    .get(&cb_url)
+                    .header("cookie", &oidc_cookie)
+                    .header("accept", "text/html")
+                    .header("x-forwarded-for", test_ip)
+                    .send(),
+            );
+            let resp1 = r1.unwrap();
+            let resp2 = r2.unwrap();
+            assert_eq!(resp1.status(), StatusCode::SEE_OTHER);
+            assert_eq!(resp2.status(), StatusCode::SEE_OTHER);
+            assert!(has_cleared_oidc_state_cookie(resp1.headers()));
+            assert!(has_cleared_oidc_state_cookie(resp2.headers()));
+            assert_eq!(
+                resp1.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(
+                resp2.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+
+            let mut locs = [
+                resp1
+                    .headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                resp2
+                    .headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ];
+            locs.sort();
+            assert_eq!(locs, ["/hosts", "/login?oidc_error=auth_failed"]);
+
+            let refresh_cnt = usize::from(has_refresh_cookie(resp1.headers()))
+                + usize::from(has_refresh_cookie(resp2.headers()));
+            assert_eq!(refresh_cnt, 1);
+
+            let sess_cnt: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM auth_sessions WHERE workspace_id = $1")
+                    .bind(ws.as_uuid())
+                    .fetch_one(&migrator_pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sess_cnt, 1);
+
+            state.shutdown.cancel();
+            let _ = cp_srv.await;
+            idp_srv.abort();
+            Ok(())
+        },
+        || async move {
+            let _ = sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = $1")
+                .bind(format!("ip:{test_ip}"))
+                .execute(&cleanup_pool)
+                .await;
+            let uids =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE lower(email) = $1")
+                    .bind(cleanup_email.to_ascii_lowercase())
+                    .fetch_all(&cleanup_pool)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(UserId::from_uuid)
+                    .collect();
+            teardown_lifo(cleanup_pool, vec![ws], uids).await;
+        },
+    )
+    .await;
 }

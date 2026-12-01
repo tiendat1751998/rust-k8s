@@ -5,7 +5,13 @@
 pub mod backup;
 pub mod config;
 pub mod dispatcher;
+#[cfg(any(unix, test, feature = "test-support"))]
+pub mod docker_images;
 pub mod docker_ops;
+#[cfg(any(unix, test, feature = "test-support"))]
+pub mod docker_resources;
+#[cfg(any(unix, test, feature = "test-support"))]
+pub mod docker_stacks;
 pub mod health;
 pub mod host_ops;
 pub mod logs_coalesce;

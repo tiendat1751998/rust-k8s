@@ -637,25 +637,69 @@ impl CommandHandler for AgentDispatcher {
                 )
                 .await
             }
-            AgentCommand::DeployDockerStack { .. }
-            | AgentCommand::InspectDockerStack { .. }
-            | AgentCommand::RemoveDockerStack { .. }
-            | AgentCommand::ListDockerVolumes
-            | AgentCommand::CreateDockerVolume { .. }
-            | AgentCommand::RemoveDockerVolume { .. }
-            | AgentCommand::PruneDockerVolumes
-            | AgentCommand::ListDockerNetworks
-            | AgentCommand::CreateDockerNetwork { .. }
-            | AgentCommand::RemoveDockerNetwork { .. }
-            | AgentCommand::PruneDockerNetworks
-            | AgentCommand::ListDockerImages
-            | AgentCommand::PullDockerImage { .. }
-            | AgentCommand::RemoveDockerImage { .. }
-            | AgentCommand::PruneDockerImages { .. } => AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: "docker stack/resource command pending M2-B agent implementation"
-                    .to_owned(),
-            },
+            AgentCommand::DeployDockerStack {
+                stack_name,
+                spec_sha256,
+                spec,
+                registries,
+            } => {
+                self.docker
+                    .deploy_docker_stack(
+                        &stack_name,
+                        &spec_sha256,
+                        spec,
+                        registries,
+                        &self.backup_cfg.allowed_volume_roots,
+                    )
+                    .await
+            }
+            AgentCommand::InspectDockerStack { stack_name } => {
+                self.docker.inspect_docker_stack(&stack_name).await
+            }
+            AgentCommand::RemoveDockerStack {
+                stack_name,
+                remove_volumes,
+            } => {
+                self.docker
+                    .remove_docker_stack(&stack_name, remove_volumes)
+                    .await
+            }
+            AgentCommand::ListDockerVolumes => self.docker.list_docker_volumes().await,
+            AgentCommand::CreateDockerVolume {
+                name,
+                driver,
+                labels,
+            } => self.docker.create_docker_volume(name, driver, labels).await,
+            AgentCommand::RemoveDockerVolume { name, force } => {
+                self.docker.remove_docker_volume(&name, force).await
+            }
+            AgentCommand::PruneDockerVolumes => self.docker.prune_docker_volumes().await,
+            AgentCommand::ListDockerNetworks => self.docker.list_docker_networks().await,
+            AgentCommand::CreateDockerNetwork {
+                name,
+                driver,
+                internal,
+                attachable,
+                labels,
+            } => {
+                self.docker
+                    .create_docker_network(name, driver, internal, attachable, labels)
+                    .await
+            }
+            AgentCommand::RemoveDockerNetwork { id_or_name } => {
+                self.docker.remove_docker_network(&id_or_name).await
+            }
+            AgentCommand::PruneDockerNetworks => self.docker.prune_docker_networks().await,
+            AgentCommand::ListDockerImages => self.docker.list_docker_images().await,
+            AgentCommand::PullDockerImage { image, registry } => {
+                self.docker.pull_docker_image(&image, registry).await
+            }
+            AgentCommand::RemoveDockerImage { image_id, force } => {
+                self.docker.remove_docker_image(&image_id, force).await
+            }
+            AgentCommand::PruneDockerImages { dangling_only } => {
+                self.docker.prune_docker_images(dangling_only).await
+            }
         }
     }
 

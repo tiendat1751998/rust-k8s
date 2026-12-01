@@ -29,7 +29,7 @@ use crate::docker_ops::DockerOps;
 use crate::docker_ops::{DockerRuntimeFlags, scrub_docker_env};
 use crate::pty_session::{send_stream_close, send_terminal_bytes, send_terminal_exit};
 
-pub(super) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 pub(super) async fn connect_unix(
@@ -77,13 +77,13 @@ pub(super) async fn connect_unix(
                 .and_then(|s| s.local_node_state)
                 .is_some_and(|st| st == LocalNodeState::ACTIVE);
             flags.set(true, swarm_active);
-            DockerOps {
-                client: Some(docker),
-                sock_path: sock_path.to_path_buf(),
+            DockerOps::from_unix_client(
+                docker,
+                sock_path.to_path_buf(),
                 exec_idle_timeout,
                 custom_exec_idle_timeout,
                 flags,
-            }
+            )
         }
         Ok(Err(err)) => {
             tracing::info!(error = %err, "docker socket unreachable; running in bare-metal mode");
@@ -386,7 +386,7 @@ pub(super) async fn exec_container(
     AgentResponse::StreamOpened { stream_id }
 }
 
-pub(super) fn map_bollard_err(op: &str, err: bollard::errors::Error) -> AgentResponse {
+pub(crate) fn map_bollard_err(op: &str, err: bollard::errors::Error) -> AgentResponse {
     match err {
         bollard::errors::Error::DockerResponseServerError {
             status_code: 404,
@@ -402,6 +402,45 @@ pub(super) fn map_bollard_err(op: &str, err: bollard::errors::Error) -> AgentRes
             code: ErrorCode::InvalidInput,
             message: InStreamRedactor::redact_str(&message),
         },
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 401,
+            message,
+        } => AgentResponse::Error {
+            code: ErrorCode::Unauthorized,
+            message: InStreamRedactor::redact_str(&message),
+        },
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 403,
+            message,
+        } => AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: InStreamRedactor::redact_str(&message),
+        },
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 409,
+            message,
+        } => AgentResponse::Error {
+            code: ErrorCode::Conflict,
+            message: InStreamRedactor::redact_str(&message),
+        },
+        bollard::errors::Error::DockerStreamError { error } => {
+            let scrubbed = InStreamRedactor::redact_str(&error);
+            let lower = scrubbed.to_ascii_lowercase();
+            let code = if lower.contains("unauthorized")
+                || lower.contains("authentication required")
+                || lower.contains("denied")
+            {
+                ErrorCode::Unauthorized
+            } else if lower.contains("not found") || lower.contains("manifest unknown") {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::InvalidInput
+            };
+            AgentResponse::Error {
+                code,
+                message: format!("{op}: {scrubbed}"),
+            }
+        }
         other => AgentResponse::Error {
             code: ErrorCode::AgentUnreachable,
             message: InStreamRedactor::redact_str(&format!("{op}: {other}")),
@@ -409,7 +448,7 @@ pub(super) fn map_bollard_err(op: &str, err: bollard::errors::Error) -> AgentRes
     }
 }
 
-pub(super) fn timeout_err(op: &str) -> AgentResponse {
+pub(crate) fn timeout_err(op: &str) -> AgentResponse {
     AgentResponse::Error {
         code: ErrorCode::UpstreamTimeout,
         message: format!("docker {op} timed out"),

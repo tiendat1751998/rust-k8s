@@ -60,7 +60,9 @@ pub fn build_router(state: AppState) -> Router {
             delete(crate::auth::session_handlers::terminate_ws_stream),
         );
     let long_ops_routes = apply_rest_timeout_with(
-        crate::backups::long_ops_router().merge(crate::automation::long_ops_router()),
+        crate::backups::long_ops_router()
+            .merge(crate::automation::long_ops_router())
+            .merge(crate::workloads::long_ops_router()),
         state.config.timings.http_long_ops_timeout,
     );
     let stream_routes = crate::inventory::stream_router()

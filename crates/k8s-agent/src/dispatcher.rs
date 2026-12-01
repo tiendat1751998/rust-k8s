@@ -637,6 +637,25 @@ impl CommandHandler for AgentDispatcher {
                 )
                 .await
             }
+            AgentCommand::DeployDockerStack { .. }
+            | AgentCommand::InspectDockerStack { .. }
+            | AgentCommand::RemoveDockerStack { .. }
+            | AgentCommand::ListDockerVolumes
+            | AgentCommand::CreateDockerVolume { .. }
+            | AgentCommand::RemoveDockerVolume { .. }
+            | AgentCommand::PruneDockerVolumes
+            | AgentCommand::ListDockerNetworks
+            | AgentCommand::CreateDockerNetwork { .. }
+            | AgentCommand::RemoveDockerNetwork { .. }
+            | AgentCommand::PruneDockerNetworks
+            | AgentCommand::ListDockerImages
+            | AgentCommand::PullDockerImage { .. }
+            | AgentCommand::RemoveDockerImage { .. }
+            | AgentCommand::PruneDockerImages { .. } => AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "docker stack/resource command pending M2-B agent implementation"
+                    .to_owned(),
+            },
         }
     }
 

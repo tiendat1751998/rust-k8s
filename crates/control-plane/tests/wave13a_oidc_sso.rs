@@ -604,9 +604,27 @@ async fn pg16_oidc_hardening_guards_host_linking_superadmin_cross_ws_lockout_and
             let rl_state = AppState::try_new(app_pool.clone(), rl_cfg, readiness2, Arc::new(AtomicBool::new(true)), CancellationToken::new()).unwrap();
             let rl_app = build_router(rl_state.clone());
             sqlx::query("DELETE FROM auth_rate_limits WHERE bucket_key = 'ip:0.0.0.0'").execute(&app_pool).await.unwrap();
-            assert_eq!(req_http(&rl_app, "/api/v1/auth/oidc/linked/start", vec![]).await.0, StatusCode::SEE_OTHER);
+            let (st_rl1, hdr_rl1, _) =
+                req_http(&rl_app, "/api/v1/auth/oidc/linked/start", vec![]).await;
+            assert_eq!(st_rl1, StatusCode::SEE_OTHER);
+            let rl_loc = url::Url::parse(
+                hdr_rl1.get(header::LOCATION).unwrap().to_str().unwrap(),
+            )
+            .unwrap();
+            let rl_state_tok = rl_loc
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
             assert_eq!(req_http(&rl_app, "/api/v1/auth/oidc/linked/callback", vec![]).await.0, StatusCode::UNAUTHORIZED);
             assert_eq!(req_http(&rl_app, "/api/v1/auth/oidc/linked/start", vec![]).await.0, StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                rl_state
+                    .ephemeral_tokens
+                    .consume_async(&rl_state_tok, control_plane::EphemeralTokenKind::OidcState)
+                    .await
+                    .is_some()
+            );
 
             rl_state.shutdown.cancel();
             state.shutdown.cancel();
@@ -1300,6 +1318,27 @@ async fn pg16_oidc_browser_adversarial_redirects_csrf_errors_and_tamper_fallback
                 .await
                 .unwrap();
             assert_eq!(ok_256.status(), StatusCode::SEE_OTHER);
+            let ok_256_loc = url::Url::parse(
+                ok_256
+                    .headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let ok_256_state = ok_256_loc
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            assert!(
+                state
+                    .ephemeral_tokens
+                    .consume_async(&ok_256_state, control_plane::EphemeralTokenKind::OidcState)
+                    .await
+                    .is_some()
+            );
 
             // 2. Forged/missing cookie with Accept: text/html -> 303 /login?oidc_error=auth_failed WITHOUT burning OidcState
             let (real_cookie, qp_csrf) = begin_oidc_flow_http(

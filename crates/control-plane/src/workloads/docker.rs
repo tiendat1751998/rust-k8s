@@ -1,11 +1,13 @@
 //! Control-plane Docker & Swarm adapter (`DockerWorkloadsAdapter`) dispatching over `TunnelHub`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use common::{
-    AgentCommand, AgentResponse, DockerContainerInspect, DockerContainerSummary, ErrorCode, NodeId,
-    SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary, WorkspaceId,
+    AgentCommand, AgentResponse, DockerContainerInspect, DockerContainerSummary, DockerImageDto,
+    DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerStackSpec,
+    DockerVolumeDto, EphemeralRegistryAuth, ErrorCode, NodeId, SwarmNodeSummary,
+    SwarmServiceInspect, SwarmServiceSummary, WorkspaceId,
 };
 use serde::Serialize;
 
@@ -21,6 +23,24 @@ pub use super::docker_exec::{
 use super::docker_exec::{map_command_ok, unexpected_resp_err};
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LONG_OPS_RPC_TIMEOUT: Duration = Duration::from_secs(250);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DockerStackRemovedReport {
+    pub stack_name: String,
+    pub removed_containers: u32,
+    pub removed_networks: u32,
+    pub removed_volumes: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateDockerNetworkOpts {
+    pub name: String,
+    pub driver: Option<String>,
+    pub internal: bool,
+    pub attachable: bool,
+    pub labels: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeDockerContainerItem {
@@ -469,5 +489,366 @@ impl DockerWorkloadsAdapter {
                 .await?;
         tx.commit().await?;
         hostname.ok_or_else(|| AppError::new(ErrorCode::NotFound, "host not found in workspace"))
+    }
+
+    async fn dispatch_rpc(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        cmd: AgentCommand,
+        timeout: Duration,
+    ) -> Result<AgentResponse, AppError> {
+        cmd.validate()?;
+        self.state
+            .tunnel_hub
+            .dispatch_rpc_in_workspace(workspace_id, node_id, cmd, timeout)
+            .await
+    }
+
+    pub async fn deploy_docker_stack(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        stack_name: String,
+        spec_sha256: String,
+        spec: DockerStackSpec,
+        registries: Vec<EphemeralRegistryAuth>,
+    ) -> Result<DockerStackInspectReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::DeployDockerStack {
+                    stack_name,
+                    spec_sha256,
+                    spec,
+                    registries,
+                },
+                LONG_OPS_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerStackDeployed(report) => Ok(report),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn inspect_docker_stack(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        stack_name: String,
+    ) -> Result<DockerStackInspectReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::InspectDockerStack { stack_name },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerStackInspected(report) => Ok(report),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn remove_docker_stack(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        stack_name: String,
+        remove_volumes: bool,
+    ) -> Result<DockerStackRemovedReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::RemoveDockerStack {
+                    stack_name,
+                    remove_volumes,
+                },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerStackRemoved {
+                stack_name,
+                removed_containers,
+                removed_networks,
+                removed_volumes,
+            } => Ok(DockerStackRemovedReport {
+                stack_name,
+                removed_containers,
+                removed_networks,
+                removed_volumes,
+            }),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn list_volumes(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<Vec<DockerVolumeDto>, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::ListDockerVolumes,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerVolumes(items) => Ok(items),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn create_volume(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        name: String,
+        driver: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> Result<DockerVolumeDto, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::CreateDockerVolume {
+                    name,
+                    driver,
+                    labels,
+                },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerVolumeCreated(vol) => Ok(vol),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn remove_volume(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        name: String,
+        force: bool,
+    ) -> Result<String, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::RemoveDockerVolume { name, force },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerVolumeRemoved { name } => Ok(name),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn prune_volumes(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<DockerPruneReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::PruneDockerVolumes,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerPruned(report) => Ok(report),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn list_networks(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<Vec<DockerNetworkDto>, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::ListDockerNetworks,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerNetworks(items) => Ok(items),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn create_network(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        opts: CreateDockerNetworkOpts,
+    ) -> Result<DockerNetworkDto, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::CreateDockerNetwork {
+                    name: opts.name,
+                    driver: opts.driver,
+                    internal: opts.internal,
+                    attachable: opts.attachable,
+                    labels: opts.labels,
+                },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerNetworkCreated(net) => Ok(net),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn remove_network(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        id_or_name: String,
+    ) -> Result<String, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::RemoveDockerNetwork { id_or_name },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerNetworkRemoved { id_or_name } => Ok(id_or_name),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn prune_networks(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<DockerPruneReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::PruneDockerNetworks,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerPruned(report) => Ok(report),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn list_images(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+    ) -> Result<Vec<DockerImageDto>, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::ListDockerImages,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerImages(items) => Ok(items),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn pull_image(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        image: String,
+        registry: Option<EphemeralRegistryAuth>,
+    ) -> Result<DockerImageDto, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::PullDockerImage { image, registry },
+                LONG_OPS_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerImagePulled(img) => Ok(img),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn remove_image(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        image_id: String,
+        force: bool,
+    ) -> Result<String, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::RemoveDockerImage { image_id, force },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerImageRemoved { image_id } => Ok(image_id),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
+    }
+
+    pub async fn prune_images(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        dangling_only: bool,
+    ) -> Result<DockerPruneReport, AppError> {
+        match self
+            .dispatch_rpc(
+                workspace_id,
+                node_id,
+                AgentCommand::PruneDockerImages { dangling_only },
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            AgentResponse::DockerPruned(report) => Ok(report),
+            AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
+            other => Err(unexpected_resp_err(other)),
+        }
     }
 }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backup_contracts;
+pub mod docker_stacks;
 pub mod error;
 pub mod ids;
 pub mod pki;
@@ -17,6 +18,14 @@ pub use backup_contracts::{
     MAX_GFS_RETENTION_COUNT, MAX_MIN_FREE_BYTES, MAX_PROGRESS_LOG_LINE_BYTES, MAX_REPLICA_LAG_SECS,
     MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, RetentionPolicySpec,
     validate_backup_exec_params,
+};
+pub use docker_stacks::{
+    DockerImageDto, DockerMountKind, DockerMountSpec, DockerNetworkDto, DockerPortPublishSpec,
+    DockerPruneReport, DockerStackInspectReport, DockerStackNetworkSpec, DockerStackServiceSpec,
+    DockerStackServiceStatus, DockerStackSpec, DockerStackVolumeSpec, DockerVolumeDto,
+    EphemeralRegistryAuth, MAX_COMPOSE_YAML_BYTES, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS,
+    MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name,
+    validate_network_driver, validate_safe_bind_source, validate_volume_driver,
 };
 
 pub use error::{

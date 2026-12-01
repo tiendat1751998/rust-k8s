@@ -170,6 +170,10 @@ name = "tunnel_lifecycle_and_rbac"
 required-features = ["test-support"]
 
 [[test]]
+name = "stage3_m2_pg_flows"
+required-features = ["test-support"]
+
+[[test]]
 name = "tunnel_pg_flows"
 required-features = ["test-support"]
 

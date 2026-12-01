@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 
-pub use clusters::spawn_cluster_probe_worker;
+pub use clusters::{ClusterAuthMode, ClusterConnectionMode, spawn_cluster_probe_worker};
 pub use mtls_auth::AgentMtlsPeer;
 pub use node_state::{
     ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, StreamChunk, TunnelPushEvent,
@@ -144,7 +144,9 @@ pub fn rest_router() -> Router<AppState> {
         )
         .route(
             "/api/v1/clusters/{id}",
-            get(clusters::get_cluster).delete(clusters::delete_cluster),
+            get(clusters::get_cluster)
+                .put(clusters::update_cluster)
+                .delete(clusters::delete_cluster),
         )
         .route("/api/v1/clusters/{id}/test", post(clusters::test_cluster))
 }

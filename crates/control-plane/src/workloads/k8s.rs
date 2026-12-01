@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::inventory::cluster_eks::{
-    ClusterAuthMode, ClusterClientParams, build_pooled_k8s_client,
+    ClusterAuthMode, ClusterClientParams, ClusterConnectionMode, build_pooled_k8s_client,
 };
 use crate::inventory::clusters::decrypt_kubeconfig_with_cipher;
 use crate::workloads::k8s_client::{K8sClient, K8sEndpointPolicy};
@@ -170,7 +170,7 @@ pub async fn resolve_workspace_k8s_client_pg(
         Some(cid) => {
             sqlx::query(
                 "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
-                        aws_region, eks_assume_role_arn, eks_external_id \
+                        aws_region, eks_assume_role_arn, eks_external_id, connection_mode, relay_node_id \
                  FROM clusters \
                  WHERE id = $1 AND workspace_id = $2 AND kind = 'kubernetes'",
             )
@@ -182,7 +182,7 @@ pub async fn resolve_workspace_k8s_client_pg(
         None => {
             sqlx::query(
                 "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
-                        aws_region, eks_assume_role_arn, eks_external_id \
+                        aws_region, eks_assume_role_arn, eks_external_id, connection_mode, relay_node_id \
                  FROM clusters \
                  WHERE workspace_id = $1 AND kind = 'kubernetes' \
                  ORDER BY (status = 'healthy') DESC, created_at ASC LIMIT 1",
@@ -208,6 +208,11 @@ pub async fn resolve_workspace_k8s_client_pg(
     let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
     let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
     let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+    let connection_mode: ClusterConnectionMode =
+        row.try_get::<String, _>("connection_mode")?.parse()?;
+    let relay_node_id = row
+        .try_get::<Option<Uuid>, _>("relay_node_id")?
+        .map(NodeId::from_uuid);
     let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
     let aws_region: Option<String> = row.try_get("aws_region")?;
     let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
@@ -225,6 +230,8 @@ pub async fn resolve_workspace_k8s_client_pg(
             cluster_id: cid,
             api_endpoint: api_endpoint.as_deref(),
             auth_mode,
+            connection_mode,
+            relay_node_id,
             eks_cluster_name: eks_cluster_name.as_deref(),
             aws_region: aws_region.as_deref(),
             eks_assume_role_arn: eks_assume_role_arn.as_deref(),
@@ -245,6 +252,7 @@ pub async fn resolve_workspace_k8s_client_pg(
                 }
             },
             aws_provider: &state.aws_provider,
+            tunnel_hub: Some(&state.tunnel_hub),
         },
         &state.config.k8s,
         &state.config.aws,
@@ -463,6 +471,13 @@ pub fn is_sensitive_k8s_key(name: &str) -> bool {
 
 /// Masks Kubernetes `Secret` `.data`/`.stringData` and `*SECRET*|*TOKEN*|*PASSWORD*|*KEY*` env values as `"***"`.
 pub fn mask_k8s_resource_secrets(val: &mut Value) {
+    mask_k8s_resource_secrets_depth(val, 0);
+}
+
+fn mask_k8s_resource_secrets_depth(val: &mut Value, depth: usize) {
+    if depth > 4 {
+        return;
+    }
     if let Some(anns) = val
         .pointer_mut("/metadata/annotations")
         .and_then(Value::as_object_mut)
@@ -474,6 +489,15 @@ pub fn mask_k8s_resource_secrets(val: &mut Value) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
+
+    if kind == "list" {
+        if let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                mask_k8s_resource_secrets_depth(item, depth + 1);
+            }
+        }
+        return;
+    }
 
     if kind == "secret" {
         for field in ["data", "stringData"] {
@@ -495,7 +519,11 @@ pub fn mask_k8s_resource_secrets(val: &mut Value) {
         }
     }
 
-    for ptr in ["/spec", "/spec/template/spec"] {
+    for ptr in [
+        "/spec",
+        "/spec/template/spec",
+        "/spec/jobTemplate/spec/template/spec",
+    ] {
         if let Some(pod_spec) = val.pointer_mut(ptr) {
             mask_pod_spec_env(pod_spec);
         }
@@ -531,7 +559,11 @@ fn mask_pod_spec_env(pod_spec: &mut Value) {
 
 pub fn collect_masked_env(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for ptr in ["/spec", "/spec/template/spec"] {
+    for ptr in [
+        "/spec",
+        "/spec/template/spec",
+        "/spec/jobTemplate/spec/template/spec",
+    ] {
         let Some(pod_spec) = val.pointer(ptr) else {
             continue;
         };

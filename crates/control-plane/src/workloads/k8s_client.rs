@@ -1,6 +1,7 @@
 //! Direct LAN / EKS Kubernetes HTTP/WS client enforcing SSRF pinning, TLS policy, pooled connections, and `5s` RPC deadlines.
 
 use core::fmt;
+use std::io::{Cursor, Read as _};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,8 +11,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
-use common::ErrorCode;
-use common::ssrf::{IpCidr, is_blocked_domain};
+use common::ssrf::{IpCidr, is_blocked_domain, is_in_cluster_k8s_host};
+use common::{
+    AgentCommand, AgentResponse, ErrorCode, K8sApiProxyRequest, MAX_K8S_PROXY_REQUEST_BODY_BYTES,
+    NodeId, WorkspaceId,
+};
+use flate2::read::GzDecoder;
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -26,12 +31,46 @@ use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
+use crate::inventory::TunnelHub;
 use crate::workloads::k8s_pool::{EksStsAuth, PooledHttpTransport, PooledSendParams};
 use crate::workloads::yaml_subset::parse_yaml_or_json;
 
 pub const K8S_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub const K8S_RELAY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub const K8S_RELAY_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_K8S_RELAY_INFLATED_BYTES: usize = 4 * 1024 * 1024;
 
-/// DNS-pinned Kubernetes API client supporting pooled HTTP/1+HTTP/2 TLS reuse and live EKS STS auth.
+#[derive(Clone)]
+enum K8sTransportMode {
+    Direct(Arc<PooledHttpTransport>),
+    TunnelRelay {
+        tunnel_hub: Arc<TunnelHub>,
+        workspace_id: WorkspaceId,
+        relay_node_id: NodeId,
+        use_in_cluster_sa: bool,
+    },
+}
+
+impl fmt::Debug for K8sTransportMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct(_) => f.write_str("Direct"),
+            Self::TunnelRelay {
+                workspace_id,
+                relay_node_id,
+                use_in_cluster_sa,
+                ..
+            } => f
+                .debug_struct("TunnelRelay")
+                .field("workspace_id", workspace_id)
+                .field("relay_node_id", relay_node_id)
+                .field("use_in_cluster_sa", use_in_cluster_sa)
+                .finish(),
+        }
+    }
+}
+
+/// DNS-pinned Kubernetes API client supporting pooled HTTP/1+HTTP/2 TLS reuse, live EKS STS auth, and agent tunnel NAT relay.
 #[derive(Clone, Debug)]
 pub struct K8sClient {
     endpoint: ValidatedEndpoint,
@@ -40,7 +79,7 @@ pub struct K8sClient {
     creds: Arc<KubeconfigCredentials>,
     allow_insecure_tls: bool,
     eks_auth: Option<Arc<EksStsAuth>>,
-    transport: Arc<PooledHttpTransport>,
+    transport_mode: K8sTransportMode,
     connect_timeout: Duration,
     rpc_timeout: Duration,
 }
@@ -99,9 +138,70 @@ impl K8sClient {
             creds: Arc::new(creds),
             allow_insecure_tls,
             eks_auth,
-            transport: pooled_transport.unwrap_or_else(|| Arc::new(PooledHttpTransport::new())),
+            transport_mode: K8sTransportMode::Direct(
+                pooled_transport.unwrap_or_else(|| Arc::new(PooledHttpTransport::new())),
+            ),
             connect_timeout: K8S_CONNECT_TIMEOUT,
             rpc_timeout: K8S_RPC_TIMEOUT,
+        })
+    }
+
+    /// Constructs a tunnel NAT-relayed Kubernetes API client forwarding requests over `AgentCommand::K8sApiProxy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tunnel_relay_spec(
+        api_endpoint: Option<&str>,
+        kubeconfig_bytes: Option<&[u8]>,
+        policy: K8sEndpointPolicy,
+        allowed_private_cidrs: &[IpCidr],
+        eks_auth: Option<Arc<EksStsAuth>>,
+        tunnel_hub: Arc<TunnelHub>,
+        workspace_id: WorkspaceId,
+        relay_node_id: NodeId,
+        use_in_cluster_sa: bool,
+    ) -> Result<Self, AppError> {
+        let creds = match kubeconfig_bytes {
+            Some(bytes) if !bytes.is_empty() => KubeconfigCredentials::parse_bytes(bytes)?,
+            _ => KubeconfigCredentials::default(),
+        };
+        if creds.insecure_skip_tls_verify {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "kubeconfig insecure-skip-tls-verify is disallowed in agent_tunnel mode",
+            ));
+        }
+        let default_in_cluster = if use_in_cluster_sa {
+            Some("https://kubernetes.default.svc")
+        } else {
+            None
+        };
+        let raw_ep = api_endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(creds.parsed_server.as_deref())
+            .or(default_in_cluster)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Kubernetes cluster requires api_endpoint or kubeconfig server",
+                )
+            })?;
+        let endpoint =
+            validate_api_endpoint_for_mode(raw_ep, policy, allowed_private_cidrs, 6443, true)?;
+        Ok(Self {
+            endpoint,
+            policy,
+            allowed_private_cidrs: Arc::from(allowed_private_cidrs),
+            creds: Arc::new(creds),
+            allow_insecure_tls: false,
+            eks_auth,
+            transport_mode: K8sTransportMode::TunnelRelay {
+                tunnel_hub,
+                workspace_id,
+                relay_node_id,
+                use_in_cluster_sa,
+            },
+            connect_timeout: K8S_CONNECT_TIMEOUT,
+            rpc_timeout: K8S_RELAY_RPC_TIMEOUT,
         })
     }
 
@@ -124,7 +224,7 @@ impl K8sClient {
             creds: Arc::new(creds),
             allow_insecure_tls: false,
             eks_auth: None,
-            transport: Arc::new(PooledHttpTransport::new()),
+            transport_mode: K8sTransportMode::Direct(Arc::new(PooledHttpTransport::new())),
             connect_timeout: K8S_CONNECT_TIMEOUT,
             rpc_timeout: K8S_RPC_TIMEOUT,
         })
@@ -135,6 +235,16 @@ impl K8sClient {
         self.connect_timeout = connect_timeout;
         self.rpc_timeout = rpc_timeout;
         self
+    }
+
+    #[must_use]
+    pub fn with_mutation_timeout(mut self) -> Self {
+        self.rpc_timeout = self.rpc_timeout.max(K8S_RELAY_MUTATION_TIMEOUT);
+        self
+    }
+
+    pub const fn is_tunnel_relay(&self) -> bool {
+        matches!(self.transport_mode, K8sTransportMode::TunnelRelay { .. })
     }
 
     async fn resolve_auth_header(&self) -> Result<Option<HeaderValue>, AppError> {
@@ -188,23 +298,198 @@ impl K8sClient {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<(StatusCode, Value), AppError> {
-        let req = self
-            .build_http_request(method, path_and_query, content_type, body)
-            .await?;
-        self.transport
-            .send_json_request(
-                PooledSendParams {
-                    endpoint: &self.endpoint,
-                    policy: self.policy,
-                    allowed_private: &self.allowed_private_cidrs,
-                    creds: &self.creds,
-                    allow_insecure_tls: self.allow_insecure_tls,
-                    connect_timeout: self.connect_timeout,
-                    rpc_timeout: self.rpc_timeout,
-                },
-                req,
+        match &self.transport_mode {
+            K8sTransportMode::Direct(transport) => {
+                let req = self
+                    .build_http_request(method, path_and_query, content_type, body)
+                    .await?;
+                transport
+                    .send_json_request(
+                        PooledSendParams {
+                            endpoint: &self.endpoint,
+                            policy: self.policy,
+                            allowed_private: &self.allowed_private_cidrs,
+                            creds: &self.creds,
+                            allow_insecure_tls: self.allow_insecure_tls,
+                            connect_timeout: self.connect_timeout,
+                            rpc_timeout: self.rpc_timeout,
+                        },
+                        req,
+                    )
+                    .await
+            }
+            K8sTransportMode::TunnelRelay {
+                tunnel_hub,
+                workspace_id,
+                relay_node_id,
+                use_in_cluster_sa,
+            } => {
+                self.send_tunnel_relay_request(
+                    tunnel_hub,
+                    *workspace_id,
+                    *relay_node_id,
+                    *use_in_cluster_sa,
+                    method,
+                    path_and_query,
+                    content_type,
+                    body,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_tunnel_relay_request(
+        &self,
+        tunnel_hub: &TunnelHub,
+        workspace_id: WorkspaceId,
+        relay_node_id: NodeId,
+        use_in_cluster_sa: bool,
+        method: Method,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, Value), AppError> {
+        let full_path = format!("{}{}", self.endpoint.base_path, path_and_query);
+        let body_b64 = match body {
+            Some(bytes) if !bytes.is_empty() => {
+                if bytes.len() > MAX_K8S_PROXY_REQUEST_BODY_BYTES {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Kubernetes API request body exceeds 512 KiB tunnel proxy limit",
+                    ));
+                }
+                Some(B64.encode(&bytes))
+            }
+            _ => None,
+        };
+        let ca_pem = self
+            .creds
+            .ca_pem
+            .as_deref()
+            .map(|b| std::str::from_utf8(b))
+            .transpose()
+            .map_err(|_| AppError::new(ErrorCode::InvalidInput, "ca_pem is not valid UTF-8"))?
+            .map(str::to_owned);
+        let (bearer_token, client_cert_pem, client_key_pem) = if use_in_cluster_sa {
+            (None, None, None)
+        } else {
+            let token = if let Some(ref eks) = self.eks_auth {
+                Some(Zeroizing::new(
+                    eks.bearer_token().await?.expose_secret().to_owned(),
+                ))
+            } else {
+                self.creds
+                    .bearer_token
+                    .as_ref()
+                    .map(|t| Zeroizing::new(t.expose_secret().to_owned()))
+            };
+            let cert = self
+                .creds
+                .client_cert_pem
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "client_cert_pem is not valid UTF-8",
+                    )
+                })?
+                .map(str::to_owned);
+            let key = self
+                .creds
+                .client_key_pem
+                .as_ref()
+                .map(|k| std::str::from_utf8(k.as_slice()))
+                .transpose()
+                .map_err(|_| {
+                    AppError::new(ErrorCode::InvalidInput, "client_key_pem is not valid UTF-8")
+                })?
+                .map(|s| Zeroizing::new(s.to_owned()));
+            (token, cert, key)
+        };
+        let api_server_url = format!(
+            "{}://{}",
+            if self.endpoint.scheme_https {
+                "https"
+            } else {
+                "http"
+            },
+            self.endpoint.authority
+        );
+        let proxy_req = K8sApiProxyRequest {
+            method: method.as_str().to_owned(),
+            path_and_query: full_path,
+            content_type: content_type.map(str::to_owned),
+            accept: Some("application/json".to_owned()),
+            body_b64,
+            api_server_url,
+            ca_pem,
+            bearer_token,
+            client_cert_pem,
+            client_key_pem,
+            use_in_cluster_sa,
+        };
+        let resp = tunnel_hub
+            .dispatch_rpc_in_workspace(
+                workspace_id,
+                relay_node_id,
+                AgentCommand::K8sApiProxy(proxy_req),
+                self.rpc_timeout,
             )
-            .await
+            .await?;
+        let proxy_resp = match resp {
+            AgentResponse::K8sApiProxied(p) => p,
+            AgentResponse::Error { code, message } => return Err(AppError::new(code, message)),
+            other => {
+                tracing::warn!(?other, "unexpected agent response variant for K8sApiProxy");
+                return Err(AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "agent returned unexpected response for Kubernetes API proxy",
+                ));
+            }
+        };
+        proxy_resp.validate().map_err(AppError::from)?;
+        let decoded = if proxy_resp.body_b64.is_empty() {
+            Vec::new()
+        } else {
+            B64.decode(&proxy_resp.body_b64).map_err(|_| {
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "invalid base64 payload from Kubernetes tunnel relay",
+                )
+            })?
+        };
+        let raw_json_bytes = if proxy_resp.is_gzip && !decoded.is_empty() {
+            let mut decoder =
+                GzDecoder::new(Cursor::new(decoded)).take(MAX_K8S_RELAY_INFLATED_BYTES as u64 + 1);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).map_err(|err| {
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    format!("failed to inflate gzipped Kubernetes proxy response: {err}"),
+                )
+            })?;
+            if out.len() > MAX_K8S_RELAY_INFLATED_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "Kubernetes tunnel relay gzip response exceeded 4 MiB safety limit",
+                ));
+            }
+            out
+        } else {
+            decoded
+        };
+        let status = StatusCode::from_u16(proxy_resp.status).map_err(|_| {
+            AppError::new(
+                ErrorCode::AgentUnreachable,
+                "invalid HTTP status from Kubernetes tunnel relay",
+            )
+        })?;
+        let val = serde_json::from_slice(&raw_json_bytes).unwrap_or(Value::Null);
+        Ok((status, val))
     }
 
     pub async fn probe_version(&self) -> Result<String, AppError> {
@@ -233,6 +518,12 @@ impl K8sClient {
         follow: bool,
         cancel: CancellationToken,
     ) -> Result<Incoming, AppError> {
+        if self.is_tunnel_relay() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "pod log streaming over agent_tunnel is not yet available for this cluster",
+            ));
+        }
         let mut pq = format!(
             "/api/v1/namespaces/{ns}/pods/{pod}/log?follow={follow}&tailLines={tail_lines}&timestamps=true"
         );
@@ -309,6 +600,12 @@ impl K8sClient {
         container: Option<&str>,
         cmd: &[String],
     ) -> Result<WebSocketStream<PinnedStream>, AppError> {
+        if self.is_tunnel_relay() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "pod exec streaming over agent_tunnel is not yet available for this cluster",
+            ));
+        }
         let ws_scheme = if self.endpoint.scheme_https {
             "wss"
         } else {
@@ -461,6 +758,17 @@ pub fn validate_api_endpoint_with_default_port(
     allowed_private: &[IpCidr],
     default_https_port: u16,
 ) -> Result<ValidatedEndpoint, AppError> {
+    validate_api_endpoint_for_mode(raw, policy, allowed_private, default_https_port, false)
+}
+
+/// Validates a Kubernetes cluster API URL, allowing `https://kubernetes.default.svc(.cluster.local)` (`:443`/`:6443`) ONLY when `allow_in_cluster_k8s` is `true` (`agent_tunnel` mode).
+pub fn validate_api_endpoint_for_mode(
+    raw: &str,
+    policy: K8sEndpointPolicy,
+    allowed_private: &[IpCidr],
+    default_https_port: u16,
+    allow_in_cluster_k8s: bool,
+) -> Result<ValidatedEndpoint, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 {
         return Err(AppError::new(
@@ -498,9 +806,19 @@ pub fn validate_api_endpoint_with_default_port(
             "api_endpoint missing host",
         ));
     };
-    let port = parsed
-        .port()
-        .unwrap_or(if scheme_https { default_https_port } else { 80 });
+    let in_cluster_k8s_dom = match &host_parsed {
+        Host::Domain(dom) => allow_in_cluster_k8s && is_in_cluster_k8s_host(dom),
+        _ => false,
+    };
+    let port = parsed.port().unwrap_or(if scheme_https {
+        if in_cluster_k8s_dom {
+            443
+        } else {
+            default_https_port
+        }
+    } else {
+        80
+    });
     if port == 0 {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -515,7 +833,16 @@ pub fn validate_api_endpoint_with_default_port(
         Host::Ipv4(v4) => v4.is_loopback(),
         Host::Ipv6(v6) => v6.is_loopback(),
     };
-    if !(policy.allow_loopback() && is_loopback_target) && !ALLOWED_K8S_API_PORTS.contains(&port) {
+    if in_cluster_k8s_dom {
+        if port != 443 && port != 6443 {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "in-cluster Kubernetes endpoint port must be 443 or 6443",
+            ));
+        }
+    } else if !(policy.allow_loopback() && is_loopback_target)
+        && !ALLOWED_K8S_API_PORTS.contains(&port)
+    {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "api_endpoint port must be one of 443, 6443, 8443, or 10443",
@@ -523,7 +850,10 @@ pub fn validate_api_endpoint_with_default_port(
     }
     let host = match host_parsed {
         Host::Domain(dom) => {
-            if !(policy.allow_loopback() && is_loopback_target) && is_blocked_domain(dom) {
+            if !(policy.allow_loopback() && is_loopback_target)
+                && !in_cluster_k8s_dom
+                && is_blocked_domain(dom)
+            {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "api_endpoint host is blocked by SSRF policy",

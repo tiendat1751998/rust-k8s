@@ -19,6 +19,7 @@ use crate::docker_stacks::{
 };
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
+use crate::k8s_relay::{K8sApiProxyRequest, K8sApiProxyResponse};
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
@@ -527,6 +528,8 @@ pub enum AgentCommand {
         #[serde(default)]
         dangling_only: bool,
     },
+    /// Proxies an authenticated Kubernetes API request over the agent's outbound tunnel (`M3`).
+    K8sApiProxy(K8sApiProxyRequest),
 }
 
 #[derive(Deserialize)]
@@ -694,6 +697,8 @@ enum AgentCommandDef {
         #[serde(default)]
         dangling_only: bool,
     },
+    /// Proxies an authenticated Kubernetes API request over the agent's outbound tunnel (`M3`).
+    K8sApiProxy(K8sApiProxyRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
@@ -903,6 +908,7 @@ impl AgentCommand {
             {
                 "invalid image_id"
             }
+            Self::K8sApiProxy(req) => return req.validate(),
             _ => return Ok(()),
         };
         Err(bad_in(msg))
@@ -991,6 +997,7 @@ pub enum AgentResponse {
         image_id: String,
     },
     DockerPruned(DockerPruneReport),
+    K8sApiProxied(K8sApiProxyResponse),
     Error {
         code: ErrorCode,
         message: String,

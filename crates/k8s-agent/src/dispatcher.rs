@@ -700,6 +700,10 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::PruneDockerImages { dangling_only } => {
                 self.docker.prune_docker_images(dangling_only).await
             }
+            AgentCommand::K8sApiProxy(_) => AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "k8s api proxy pending M3-B agent implementation".to_owned(),
+            },
         }
     }
 

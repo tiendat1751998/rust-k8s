@@ -17,14 +17,14 @@ use control_plane::inventory::RuntimeKind;
 async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_archived() {
     let (migrator_pool, app_pool) = live_pg_pools().await;
 
-    // 1. Verify exact 10 applied SQLx migrations and exact 26 logical PostgreSQL 16 tables.
+    // 1. Verify exact 11 applied SQLx migrations and exact 26 logical PostgreSQL 16 tables.
     let applied_versions: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM _sqlx_migrations WHERE success = true ORDER BY version",
     )
     .fetch_all(&migrator_pool)
     .await
     .expect("query _sqlx_migrations");
-    assert_eq!(applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
     let table_names: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text \

@@ -279,7 +279,6 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
     // Apply manifest kind allowlist & privileged / CAP_SYS_ADMIN rejection
     for forbidden_yaml in [
         "apiVersion: v1\nkind: Secret\nmetadata:\n  name: bad\n",
-        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: bad-crb\n",
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: priv\nspec:\n  template:\n    spec:\n      hostNetwork: true\n      containers:\n      - name: c\n        image: alpine\n",
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: priv2\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        image: alpine\n        securityContext:\n          privileged: true\n",
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: cap\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        image: alpine\n        securityContext:\n          capabilities:\n            add:\n            - CAP_SYS_ADMIN\n",
@@ -297,6 +296,21 @@ async fn unconfigured_k8s_mock_6443_workloads_masking_apply_scale_rollback_drain
             (StatusCode::BAD_REQUEST, Some("INVALID_INPUT"))
         );
     }
+    // Stage 3 M3-A: cluster-scoped RBAC kinds require Admin + StepUpVerified + 4-Eyes (Operators get 403 FORBIDDEN).
+    let (st_crb_op, b_crb_op) = req_json(
+        op_app.clone(),
+        Method::POST,
+        "/api/v1/workloads/k8s/apply",
+        Some(json!({
+            "manifest": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: bad-crb\n"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st_crb_op, b_crb_op["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("FORBIDDEN"))
+    );
 
     let valid_cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\n  namespace: default\ndata:\n  LOG_FORMAT: json\n";
     let (st_ok_apply, _) = req_json(

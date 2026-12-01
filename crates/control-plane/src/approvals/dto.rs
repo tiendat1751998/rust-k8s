@@ -36,6 +36,9 @@ pub const ACTION_DOCKER_IMAGE_REMOVE: &str = "docker.image.remove";
 pub const ACTION_DOCKER_IMAGE_PRUNE: &str = "docker.image.prune";
 pub const ACTION_REGISTRY_MUTATE: &str = "registry.mutate";
 pub const ACTION_REGISTRY_DELETE: &str = "registry.delete";
+pub const ACTION_CLUSTER_MUTATE: &str = "cluster.mutate";
+pub const ACTION_HELM_ROLLBACK: &str = "helm.rollback";
+pub const ACTION_HELM_UNINSTALL: &str = "helm.uninstall";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

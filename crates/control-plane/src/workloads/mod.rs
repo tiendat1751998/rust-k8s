@@ -7,11 +7,14 @@ pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
 mod k8s_exec_relay;
+pub mod k8s_helm;
 pub mod k8s_ops;
 pub mod k8s_pod_logs;
 pub mod k8s_pool;
-mod k8s_pss;
+pub(crate) mod k8s_pss;
+pub mod k8s_rbac;
 pub mod k8s_streams;
+pub mod k8s_topology;
 pub mod rbac_scope;
 pub mod registries;
 pub mod stacks;
@@ -33,7 +36,7 @@ use crate::http::{middleware::RequestId, ok_json};
 use docker::DockerWorkloadsAdapter;
 use k8s_streams::pod_logs_sse;
 use unified::{
-    apply_k8s_workload, drain_host, exec_unified_ws, inspect_unified_workload,
+    apply_k8s_workload, diff_k8s_workload, drain_host, exec_unified_ws, inspect_unified_workload,
     list_unified_workloads, restart_unified_workload, rollback_k8s_workload,
     scale_unified_workload,
 };
@@ -256,8 +259,29 @@ pub fn rest_router() -> Router<AppState> {
             post(rollback_k8s_workload),
         )
         .route(
-            "/api/v1/workloads/k8s/apply",
-            post(apply_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+            "/api/v1/workloads/k8s/diff",
+            post(diff_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/k8s/topology",
+            get(k8s_topology::get_k8s_topology),
+        )
+        .route("/api/v1/workloads/k8s/rbac", get(k8s_rbac::get_k8s_rbac))
+        .route(
+            "/api/v1/workloads/k8s/rbac/check",
+            post(k8s_rbac::check_k8s_rbac_sar),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases",
+            get(k8s_helm::list_helm_releases),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/{namespace}/{name}",
+            get(k8s_helm::inspect_helm_release),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/{namespace}/{name}/diff",
+            post(k8s_helm::diff_helm_release),
         )
         .route("/api/v1/hosts/{id}/drain", post(drain_host))
         .route(
@@ -337,9 +361,21 @@ pub fn rest_router() -> Router<AppState> {
         )
 }
 
-/// Long-running (`300s`-timeout) Docker Compose stack deploy/reconcile and image pull routes.
+/// Long-running (`300s`-timeout) Kubernetes apply, Helm lifecycle, Docker Compose stack deploy/reconcile, and image pull routes.
 pub fn long_ops_router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/workloads/k8s/apply",
+            post(apply_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/{namespace}/{name}/rollback",
+            post(k8s_helm::rollback_helm_release),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/{namespace}/{name}",
+            axum::routing::delete(k8s_helm::uninstall_helm_release),
+        )
         .route(
             "/api/v1/workloads/docker/stacks",
             post(stacks::deploy_stack).layer(DefaultBodyLimit::max(384 * 1024)),

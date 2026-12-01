@@ -796,3 +796,146 @@ fn run_backup_restore_and_manifest_validate_stage3_bounds_and_preserve_legacy_co
     .unwrap();
     assert!(legacy_manifest.run_metadata.is_null());
 }
+
+#[test]
+fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
+    use common::{
+        AgentCommand, AgentResponse, K8sApiProxyRequest, K8sApiProxyResponse,
+        validate_k8s_https_url,
+    };
+    use zeroize::Zeroizing;
+
+    let req = K8sApiProxyRequest {
+        method: "GET".into(),
+        path_and_query: "/api/v1/pods?limit=100".into(),
+        content_type: None,
+        accept: Some("application/json".into()),
+        body_b64: None,
+        api_server_url: "https://kubernetes.default.svc:443".into(),
+        ca_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into()),
+        bearer_token: Some(Zeroizing::new("secret-sa-token-xyz".to_owned())),
+        client_cert_pem: None,
+        client_key_pem: Some(Zeroizing::new(
+            "-----BEGIN EC PRIVATE KEY-----\nSECRET\n-----END EC PRIVATE KEY-----".to_owned(),
+        )),
+        use_in_cluster_sa: false,
+    };
+    // Mismatched cert/key must fail validation.
+    assert!(req.validate().is_err());
+
+    let valid_req = K8sApiProxyRequest {
+        client_key_pem: None,
+        ..req.clone()
+    };
+    valid_req.validate().unwrap();
+
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("secret-sa-token-xyz"));
+    assert!(!dbg.contains("SECRET"));
+
+    let cmd = AgentCommand::K8sApiProxy(valid_req);
+    let rpc = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd,
+    };
+    let wire = TunnelFrame::encode_rpc_request(&rpc)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = TunnelFrame::decode(&wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    match decoded.cmd {
+        AgentCommand::K8sApiProxy(inner) => {
+            assert_eq!(inner.method, "GET");
+            assert_eq!(
+                inner.bearer_token.as_ref().map(|s| s.as_str()),
+                Some("secret-sa-token-xyz")
+            );
+        }
+        _ => panic!("expected K8sApiProxy"),
+    }
+
+    // Invalid paths & oversized body rejected.
+    let mut bad_path = K8sApiProxyRequest {
+        method: "POST".into(),
+        path_and_query: "/api/../secrets".into(),
+        content_type: Some("application/json".into()),
+        accept: None,
+        body_b64: None,
+        api_server_url: "https://kubernetes.default.svc.cluster.local:6443".into(),
+        ca_pem: None,
+        bearer_token: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        use_in_cluster_sa: true,
+    };
+    assert!(bad_path.validate().is_err());
+    bad_path.path_and_query = "api/v1/pods".into();
+    assert!(bad_path.validate().is_err());
+    bad_path.path_and_query = "/api/v1/pods\r\n".into();
+    assert!(bad_path.validate().is_err());
+
+    // Response roundtrip & size bound (<= 700 KiB decoded, leaving headroom inside 1 MiB TunnelFrame).
+    assert_eq!(common::MAX_K8S_PROXY_RESPONSE_BODY_BYTES, 700 * 1024);
+    let max_body_b64 = format!("{}{}", "AAAA".repeat(716_800 / 3), "AA==");
+    let max_resp = K8sApiProxyResponse {
+        status: 200,
+        content_type: Some("application/json".into()),
+        body_b64: max_body_b64,
+        is_gzip: false,
+    };
+    max_resp.validate().unwrap();
+    let max_rpc_resp = RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::K8sApiProxied(max_resp.clone()),
+    };
+    let wire_resp = TunnelFrame::encode_rpc_response(&max_rpc_resp)
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert!(
+        wire_resp.len() <= MAX_TUNNEL_FRAME_BYTES,
+        "wire len {} exceeded MAX_TUNNEL_FRAME_BYTES {}",
+        wire_resp.len(),
+        MAX_TUNNEL_FRAME_BYTES
+    );
+    let decoded_resp = TunnelFrame::decode(&wire_resp)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(decoded_resp.resp, AgentResponse::K8sApiProxied(max_resp));
+
+    let over_max_resp = K8sApiProxyResponse {
+        status: 200,
+        content_type: Some("application/json".into()),
+        body_b64: format!("{}{}", "AAAA".repeat(716_800 / 3), "AAA="),
+        is_gzip: false,
+    };
+    assert!(over_max_resp.validate().is_err());
+
+    // SSRF rule: kubernetes.default.svc(.cluster.local) allowed ONLY when allow_in_cluster_k8s == true.
+    assert!(validate_k8s_https_url("https://kubernetes.default.svc:443", false, &[]).is_err());
+    assert!(
+        validate_k8s_https_url(
+            "https://kubernetes.default.svc.cluster.local:6443",
+            false,
+            &[]
+        )
+        .is_err()
+    );
+    assert!(validate_k8s_https_url("https://kubernetes.default.svc", true, &[]).is_ok());
+    assert!(
+        validate_k8s_https_url(
+            "https://kubernetes.default.svc.cluster.local:6443",
+            true,
+            &[]
+        )
+        .is_ok()
+    );
+    // Disallow wrong port on in-cluster service.
+    assert!(validate_k8s_https_url("https://kubernetes.default.svc:8080", true, &[]).is_err());
+    assert!(validate_k8s_https_url("https://169.254.169.254:443", true, &[]).is_err());
+}

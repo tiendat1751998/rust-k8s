@@ -60,6 +60,8 @@ fn kubeconfig_aes_gcm_aad_roundtrip_tamper_and_cluster_summary_masking() {
         name: "lan-prod".into(),
         kind: ClusterKind::Kubernetes,
         auth_mode: ClusterAuthMode::Kubeconfig,
+        connection_mode: Default::default(),
+        relay_node_id: None,
         eks_cluster_name: None,
         aws_region: None,
         api_endpoint: Some("https://192.168.1.10:6443".into()),

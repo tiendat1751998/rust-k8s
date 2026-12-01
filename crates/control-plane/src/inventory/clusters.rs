@@ -7,22 +7,29 @@ use std::sync::Arc;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    ClusterId, DomainError, ErrorCode, InStreamRedactor, PageCursor, WorkspaceId, clamp_limit,
+    ClusterId, DomainError, ErrorCode, InStreamRedactor, NodeId, PageCursor, WorkspaceId,
+    clamp_limit,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
+use crate::alerts::rules::map_json_rejection;
+use crate::approvals::{
+    ACTION_CLUSTER_MUTATE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::aws::AwsCredentialProvider;
@@ -32,16 +39,24 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
-use crate::inventory::RuntimeKind;
 use crate::inventory::cluster_eks::{
     ClusterClientParams, build_pooled_k8s_client, prepare_create_cluster,
 };
+use crate::inventory::{RuntimeKind, TunnelHub};
 use crate::workloads::k8s_client::K8sEndpointPolicy;
+use crate::workloads::k8s_client::KubeconfigCredentials;
 use crate::workloads::k8s_pool::K8sClientPool;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
-pub use crate::inventory::cluster_eks::{ClusterAuthMode, spawn_cluster_probe_worker};
+pub use crate::inventory::cluster_eks::{
+    ClusterAuthMode, ClusterConnectionMode, spawn_cluster_probe_worker,
+};
 
 const MAX_CLUSTER_NAME_LEN: usize = 128;
+const CLUSTER_RETURN_COLS: &str = "id, name, kind, auth_mode, connection_mode, relay_node_id, \
+    eks_cluster_name, aws_region, api_endpoint, \
+    (kubeconfig_enc IS NOT NULL OR auth_mode IN ('eks_sts', 'in_cluster_sa')) AS has_credentials, \
+    status, checked_at, last_error, created_at, updated_at";
 
 fn effective_k8s_policy(state: &AppState) -> K8sEndpointPolicy {
     #[cfg(any(test, feature = "test-support"))]
@@ -58,6 +73,10 @@ fn map_cluster_row(row: &sqlx::postgres::PgRow) -> Result<ClusterSummary, AppErr
         name: row.try_get("name")?,
         kind: row.try_get::<String, _>("kind")?.parse()?,
         auth_mode: row.try_get::<String, _>("auth_mode")?.parse()?,
+        connection_mode: row.try_get::<String, _>("connection_mode")?.parse()?,
+        relay_node_id: row
+            .try_get::<Option<Uuid>, _>("relay_node_id")?
+            .map(NodeId::from_uuid),
         eks_cluster_name: row.try_get("eks_cluster_name")?,
         aws_region: row.try_get("aws_region")?,
         api_endpoint: row.try_get("api_endpoint")?,
@@ -92,12 +111,9 @@ pub async fn list_clusters(
         None => None,
     };
 
-    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-        "SELECT id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
-                (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
-                status, checked_at, last_error, created_at, updated_at \
-         FROM clusters WHERE workspace_id = ",
-    );
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+        "SELECT {CLUSTER_RETURN_COLS} FROM clusters WHERE workspace_id = "
+    ));
     qb.push_bind(ws.workspace_id.as_uuid());
     if let Some((ref cur_name, cur_id)) = cursor {
         qb.push(" AND (name > ");
@@ -151,16 +167,13 @@ pub async fn get_cluster(
     let cluster_id: ClusterId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let row = sqlx::query(
-        "SELECT id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
-                (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
-                status, checked_at, last_error, created_at, updated_at \
-         FROM clusters WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(cluster_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *tx)
-    .await?;
+    let get_sql =
+        format!("SELECT {CLUSTER_RETURN_COLS} FROM clusters WHERE id = $1 AND workspace_id = $2");
+    let row = sqlx::query(&get_sql)
+        .bind(cluster_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     let Some(row) = row else {
@@ -169,17 +182,19 @@ pub async fn get_cluster(
     Ok(ok_json(&req_id, map_cluster_row(&row)?))
 }
 
-/// `POST /api/v1/clusters` (`admin`) — Validates endpoint SSRF policy, encrypts credentials (`AES-256-GCM`), inserts `'unknown'`.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, name = %payload.name))]
+/// `POST /api/v1/clusters` (`admin`; requires `StepUpVerified` + 4-Eyes when `connection_mode='agent_tunnel'`) — Validates endpoint SSRF policy, encrypts credentials (`AES-256-GCM`), inserts `'unknown'`.
+#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn create_cluster(
     State(state): State<AppState>,
     req_id: RequestId,
     ClientIp(ip_addr): ClientIp,
     auth: AuthUser,
     ws: WorkspaceContext,
-    Json(payload): Json<CreateClusterRequest>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateClusterRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
+    let payload = map_json_rejection(payload)?;
     let name = payload.name.trim();
     if name.is_empty() || name.len() > MAX_CLUSTER_NAME_LEN {
         return Err(AppError::new(
@@ -190,6 +205,17 @@ pub async fn create_cluster(
 
     let prepared =
         prepare_create_cluster(&payload, &state.config.k8s, effective_k8s_policy(&state))?;
+    let is_tunnel = payload.connection_mode == ClusterConnectionMode::AgentTunnel;
+    if is_tunnel {
+        StepUpVerified::peek_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_CLUSTER_MUTATE, name)),
+        )
+        .await?;
+    }
 
     let cluster_id = ClusterId::new_v4();
     let (enc_blob, enc_key_ver) = match prepared.raw_creds {
@@ -203,29 +229,100 @@ pub async fn create_cluster(
     };
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let row = sqlx::query(
+    if let Some(relay_id) = payload.relay_node_id {
+        let relay_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM nodes WHERE id = $1 AND workspace_id = $2")
+                .bind(relay_id.as_uuid())
+                .bind(ws.workspace_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if relay_exists.is_none() {
+            let _ = tx.rollback().await;
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "relay node not found in workspace",
+            ));
+        }
+    }
+
+    let insert_sql = format!(
         "INSERT INTO clusters \
          (id, workspace_id, name, kind, api_endpoint, kubeconfig_enc, kubeconfig_key_version, \
-          auth_mode, eks_cluster_name, aws_region, eks_assume_role_arn, eks_external_id, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'unknown') \
-         RETURNING id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
-                   (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
-                   status, checked_at, last_error, created_at, updated_at",
-    )
-    .bind(cluster_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .bind(name)
-    .bind(payload.kind.as_str())
-    .bind(&prepared.normalized_ep)
-    .bind(enc_blob.as_deref())
-    .bind(enc_key_ver)
-    .bind(prepared.auth_mode.as_str())
-    .bind(prepared.eks_cluster_name.as_deref())
-    .bind(prepared.aws_region.as_deref())
-    .bind(prepared.eks_assume_role_arn.as_deref())
-    .bind(prepared.eks_external_id.as_deref())
-    .fetch_one(&mut *tx)
-    .await?;
+          auth_mode, connection_mode, relay_node_id, eks_cluster_name, aws_region, \
+          eks_assume_role_arn, eks_external_id, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'unknown') \
+         RETURNING {CLUSTER_RETURN_COLS}"
+    );
+    let row = match sqlx::query(&insert_sql)
+        .bind(cluster_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .bind(name)
+        .bind(payload.kind.as_str())
+        .bind(&prepared.normalized_ep)
+        .bind(enc_blob.as_deref())
+        .bind(enc_key_ver)
+        .bind(prepared.auth_mode.as_str())
+        .bind(payload.connection_mode.as_str())
+        .bind(payload.relay_node_id.map(|id| id.as_uuid()))
+        .bind(prepared.eks_cluster_name.as_deref())
+        .bind(prepared.aws_region.as_deref())
+        .bind(prepared.eks_assume_role_arn.as_deref())
+        .bind(prepared.eks_external_id.as_deref())
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+
+    let approval_audit = if is_tunnel {
+        let approval_sha = canonical_payload_sha256(&json!({
+            "name": name,
+            "connection_mode": payload.connection_mode.as_str(),
+            "relay_node_id": payload.relay_node_id,
+            "auth_mode": prepared.auth_mode.as_str(),
+            "api_endpoint": prepared.normalized_ep,
+        }));
+        let audit = match consume_four_eyes_defer_audit_in_tx(
+            &mut tx,
+            &state,
+            ws.workspace_id,
+            auth.user_id,
+            req_id.as_uuid(),
+            ip_addr,
+            &headers,
+            ACTION_CLUSTER_MUTATE,
+            name,
+            &approval_sha,
+            true,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+            &state.ephemeral_tokens,
+            &headers,
+            auth.user_id,
+            ws.workspace_id,
+            Some((ACTION_CLUSTER_MUTATE, name)),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        audit
+    } else {
+        None
+    };
 
     record_audit_event(
         &mut tx,
@@ -234,21 +331,357 @@ pub async fn create_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: is_tunnel,
             action: "cluster.created",
             target_type: "cluster",
             target_id: &cluster_id.to_string(),
-            metadata: serde_json::json!({ "name": name, "kind": payload.kind.as_str() }),
+            metadata: json!({
+                "name": name,
+                "kind": payload.kind.as_str(),
+                "connection_mode": payload.connection_mode.as_str(),
+                "relay_node_id": payload.relay_node_id,
+            }),
             ip_addr,
         },
     )
     .await?;
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,
         ok_json(&req_id, map_cluster_row(&row)?),
     ))
+}
+
+/// `PUT /api/v1/clusters/{id}` (`admin` + `StepUpVerified` + 4-Eyes) — Updates cluster connection topology, relay node, endpoint, or credentials and evicts cached clients.
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, cluster_id = %raw_id))]
+pub async fn update_cluster(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<UpdateClusterRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.ws.require(WorkspaceRole::Admin)?;
+    let cluster_id: ClusterId = raw_id.parse()?;
+    let payload = map_json_rejection(payload)?;
+    let cluster_target = cluster_id.to_string();
+
+    if let Some(ref raw_name) = payload.name {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_CLUSTER_NAME_LEN {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "cluster name must be between 1 and 128 characters",
+            ));
+        }
+    }
+
+    StepUpVerified::peek_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_CLUSTER_MUTATE, &cluster_target)),
+    )
+    .await?;
+
+    let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let cur_row = sqlx::query(
+        "SELECT id, name, kind, auth_mode, connection_mode, relay_node_id, api_endpoint, \
+                kubeconfig_enc, kubeconfig_key_version, eks_cluster_name, aws_region, \
+                eks_assume_role_arn, eks_external_id \
+         FROM clusters WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(cluster_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *read_tx)
+    .await?;
+    read_tx.commit().await?;
+
+    let Some(cur_row) = cur_row else {
+        return Err(AppError::new(ErrorCode::NotFound, "cluster not found"));
+    };
+    let cur_name: String = cur_row.try_get("name")?;
+    let cur_kind: ClusterKind = cur_row.try_get::<String, _>("kind")?.parse()?;
+    let cur_auth_mode: ClusterAuthMode = cur_row.try_get::<String, _>("auth_mode")?.parse()?;
+    let cur_conn_mode: ClusterConnectionMode =
+        cur_row.try_get::<String, _>("connection_mode")?.parse()?;
+    let cur_relay_node_id = cur_row
+        .try_get::<Option<Uuid>, _>("relay_node_id")?
+        .map(NodeId::from_uuid);
+    let cur_endpoint: Option<String> = cur_row.try_get("api_endpoint")?;
+    let cur_enc: Option<Vec<u8>> = cur_row.try_get("kubeconfig_enc")?;
+    let cur_key_ver: i16 = cur_row.try_get("kubeconfig_key_version")?;
+    let cur_eks_name: Option<String> = cur_row.try_get("eks_cluster_name")?;
+    let cur_aws_region: Option<String> = cur_row.try_get("aws_region")?;
+    let cur_eks_role: Option<String> = cur_row.try_get("eks_assume_role_arn")?;
+    let cur_eks_ext: Option<String> = cur_row.try_get("eks_external_id")?;
+
+    let final_name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(cur_name.as_str())
+        .to_owned();
+    let final_conn_mode = payload.connection_mode.unwrap_or(cur_conn_mode);
+    let final_auth_mode = payload.auth_mode.unwrap_or(cur_auth_mode);
+    let final_relay_node_id = match final_conn_mode {
+        ClusterConnectionMode::Direct => {
+            if payload.relay_node_id.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "relay_node_id is only allowed when connection_mode='agent_tunnel'",
+                ));
+            }
+            None
+        }
+        ClusterConnectionMode::AgentTunnel => payload.relay_node_id.or(cur_relay_node_id),
+    };
+
+    let has_new_creds = payload.kubeconfig.is_some()
+        || payload.bearer_token.is_some()
+        || payload.ca_cert_pem.is_some();
+    let keep_existing_creds =
+        !payload.clear_credentials && !has_new_creds && final_auth_mode == cur_auth_mode;
+    let preserved_kc: Option<SecretString> = if keep_existing_creds {
+        match cur_enc.as_deref() {
+            Some(enc) => {
+                let dec = decrypt_kubeconfig_with_cipher(
+                    &state.crypto,
+                    ctx.ws.workspace_id,
+                    cluster_id,
+                    enc,
+                )
+                .await?;
+                let dec_str = std::str::from_utf8(dec.as_slice()).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::InternalError,
+                        "stored cluster credentials are not valid UTF-8",
+                    )
+                })?;
+                if final_auth_mode == ClusterAuthMode::Kubeconfig {
+                    Some(SecretString::from(dec_str.to_owned()))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let new_kc_has_server = payload
+        .kubeconfig
+        .as_ref()
+        .and_then(|kc| {
+            KubeconfigCredentials::parse_bytes(kc.expose_secret().trim().as_bytes()).ok()
+        })
+        .and_then(|parsed| parsed.parsed_server)
+        .is_some();
+
+    let req_for_validation = CreateClusterRequest {
+        name: final_name.clone(),
+        kind: cur_kind,
+        auth_mode: final_auth_mode,
+        connection_mode: final_conn_mode,
+        relay_node_id: final_relay_node_id,
+        api_endpoint: payload.api_endpoint.clone().or_else(|| {
+            if payload.endpoint_url.is_none() && !new_kc_has_server {
+                cur_endpoint.clone()
+            } else {
+                None
+            }
+        }),
+        endpoint_url: payload.endpoint_url.clone(),
+        kubeconfig: payload.kubeconfig.clone().or(preserved_kc),
+        bearer_token: payload.bearer_token.clone(),
+        eks_cluster_name: if final_auth_mode == ClusterAuthMode::EksSts {
+            payload.eks_cluster_name.clone().or(cur_eks_name)
+        } else {
+            None
+        },
+        aws_region: if final_auth_mode == ClusterAuthMode::EksSts {
+            payload.aws_region.clone().or(cur_aws_region)
+        } else {
+            None
+        },
+        eks_assume_role_arn: if final_auth_mode == ClusterAuthMode::EksSts {
+            payload.eks_assume_role_arn.clone().or(cur_eks_role)
+        } else {
+            None
+        },
+        eks_external_id: if final_auth_mode == ClusterAuthMode::EksSts {
+            payload.eks_external_id.clone().or(cur_eks_ext)
+        } else {
+            None
+        },
+        ca_cert_pem: payload.ca_cert_pem.clone(),
+    };
+
+    let prepared = prepare_create_cluster(
+        &req_for_validation,
+        &state.config.k8s,
+        effective_k8s_policy(&state),
+    )?;
+
+    let (enc_blob, enc_key_ver) = if keep_existing_creds {
+        (cur_enc, cur_key_ver)
+    } else {
+        match prepared.raw_creds {
+            Some(bytes) => {
+                let sealed = encrypt_kubeconfig_with_cipher(
+                    &state.crypto,
+                    ctx.ws.workspace_id,
+                    cluster_id,
+                    &bytes,
+                )
+                .await?;
+                (Some(sealed.ciphertext), sealed.key_version)
+            }
+            None => (None, state.crypto.active_key_version()),
+        }
+    };
+
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM clusters WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    )
+    .bind(cluster_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        let _ = tx.rollback().await;
+        return Err(AppError::new(ErrorCode::NotFound, "cluster not found"));
+    }
+    if let Some(relay_id) = final_relay_node_id {
+        let relay_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM nodes WHERE id = $1 AND workspace_id = $2")
+                .bind(relay_id.as_uuid())
+                .bind(ctx.ws.workspace_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if relay_exists.is_none() {
+            let _ = tx.rollback().await;
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "relay node not found in workspace",
+            ));
+        }
+    }
+
+    let update_sql = format!(
+        "UPDATE clusters \
+         SET name = $3, auth_mode = $4, connection_mode = $5, relay_node_id = $6, \
+             api_endpoint = $7, kubeconfig_enc = $8, kubeconfig_key_version = $9, \
+             eks_cluster_name = $10, aws_region = $11, eks_assume_role_arn = $12, \
+             eks_external_id = $13, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 \
+         RETURNING {CLUSTER_RETURN_COLS}"
+    );
+    let updated_row = match sqlx::query(&update_sql)
+        .bind(cluster_id.as_uuid())
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(&final_name)
+        .bind(prepared.auth_mode.as_str())
+        .bind(final_conn_mode.as_str())
+        .bind(final_relay_node_id.map(|id| id.as_uuid()))
+        .bind(&prepared.normalized_ep)
+        .bind(enc_blob.as_deref())
+        .bind(enc_key_ver)
+        .bind(prepared.eks_cluster_name.as_deref())
+        .bind(prepared.aws_region.as_deref())
+        .bind(prepared.eks_assume_role_arn.as_deref())
+        .bind(prepared.eks_external_id.as_deref())
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
+    };
+
+    let approval_sha = canonical_payload_sha256(&json!({
+        "cluster_id": cluster_id,
+        "name": final_name,
+        "connection_mode": final_conn_mode.as_str(),
+        "relay_node_id": final_relay_node_id,
+        "auth_mode": prepared.auth_mode.as_str(),
+        "api_endpoint": prepared.normalized_ep,
+    }));
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+        &mut tx,
+        &state,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        ACTION_CLUSTER_MUTATE,
+        &cluster_target,
+        &approval_sha,
+        true,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_CLUSTER_MUTATE, &cluster_target)),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: true,
+            action: "cluster.updated",
+            target_type: "cluster",
+            target_id: &cluster_target,
+            metadata: json!({
+                "name": final_name,
+                "connection_mode": final_conn_mode.as_str(),
+                "relay_node_id": final_relay_node_id,
+                "auth_mode": prepared.auth_mode.as_str(),
+            }),
+            ip_addr: ctx.ip_addr,
+        },
+    )
+    .await?;
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
+    tx.commit().await?;
+    state.k8s_pool.evict_cluster(cluster_id);
+
+    Ok(ok_json(&ctx.req_id, map_cluster_row(&updated_row)?))
 }
 
 /// `POST /api/v1/clusters/{id}/test` (`operator+`) — Probes `:6443` outside open DB TX (`800 ms` dial), updates `checked_at`.
@@ -265,8 +698,8 @@ pub async fn test_cluster(
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let row = sqlx::query(
-        "SELECT id, kind, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
-                aws_region, eks_assume_role_arn, eks_external_id \
+        "SELECT id, kind, api_endpoint, kubeconfig_enc, auth_mode, connection_mode, relay_node_id, \
+                eks_cluster_name, aws_region, eks_assume_role_arn, eks_external_id \
          FROM clusters WHERE id = $1 AND workspace_id = $2",
     )
     .bind(cluster_id.as_uuid())
@@ -282,6 +715,11 @@ pub async fn test_cluster(
     let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
     let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
     let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+    let connection_mode: ClusterConnectionMode =
+        row.try_get::<String, _>("connection_mode")?.parse()?;
+    let relay_node_id = row
+        .try_get::<Option<Uuid>, _>("relay_node_id")?
+        .map(NodeId::from_uuid);
     let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
     let aws_region: Option<String> = row.try_get("aws_region")?;
     let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
@@ -310,6 +748,8 @@ pub async fn test_cluster(
                 cluster_id,
                 kind,
                 auth_mode,
+                connection_mode,
+                relay_node_id,
                 api_endpoint: api_endpoint.as_deref(),
                 eks_cluster_name: eks_cluster_name.as_deref(),
                 aws_region: aws_region.as_deref(),
@@ -318,6 +758,7 @@ pub async fn test_cluster(
                 kubeconfig_enc: kubeconfig_enc.as_deref(),
                 policy: effective_k8s_policy(&state),
                 aws_provider: &state.aws_provider,
+                tunnel_hub: Some(&state.tunnel_hub),
             },
             &state.config.k8s,
             &state.config.aws,
@@ -336,20 +777,19 @@ pub async fn test_cluster(
     };
 
     let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let updated_row = sqlx::query(
+    let update_probe_sql = format!(
         "UPDATE clusters \
          SET status = $3, checked_at = now(), last_error = $4, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
-         RETURNING id, name, kind, auth_mode, eks_cluster_name, aws_region, api_endpoint, \
-                   (kubeconfig_enc IS NOT NULL OR auth_mode = 'eks_sts') AS has_credentials, \
-                   status, checked_at, last_error, created_at, updated_at",
-    )
-    .bind(cluster_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .bind(next_status.as_str())
-    .bind(sanitized_err.as_deref())
-    .fetch_one(&mut *tx2)
-    .await?;
+         RETURNING {CLUSTER_RETURN_COLS}"
+    );
+    let updated_row = sqlx::query(&update_probe_sql)
+        .bind(cluster_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .bind(next_status.as_str())
+        .bind(sanitized_err.as_deref())
+        .fetch_one(&mut *tx2)
+        .await?;
     tx2.commit().await?;
 
     if let Some(err) = return_err {
@@ -506,6 +946,10 @@ pub struct ClusterSummary {
     #[serde(default)]
     pub auth_mode: ClusterAuthMode,
     #[serde(default)]
+    pub connection_mode: ClusterConnectionMode,
+    #[serde(default)]
+    pub relay_node_id: Option<NodeId>,
+    #[serde(default)]
     pub eks_cluster_name: Option<String>,
     #[serde(default)]
     pub aws_region: Option<String>,
@@ -534,6 +978,10 @@ pub struct CreateClusterRequest {
     #[serde(default)]
     pub auth_mode: ClusterAuthMode,
     #[serde(default)]
+    pub connection_mode: ClusterConnectionMode,
+    #[serde(default)]
+    pub relay_node_id: Option<NodeId>,
+    #[serde(default)]
     pub api_endpoint: Option<String>,
     #[serde(default)]
     pub endpoint_url: Option<String>,
@@ -559,10 +1007,62 @@ impl fmt::Debug for CreateClusterRequest {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("auth_mode", &self.auth_mode)
+            .field("connection_mode", &self.connection_mode)
+            .field("relay_node_id", &self.relay_node_id)
             .field("api_endpoint", &self.api_endpoint)
             .field("endpoint_url", &self.endpoint_url)
             .field("eks_cluster_name", &self.eks_cluster_name)
             .field("aws_region", &self.aws_region)
+            .field("has_kubeconfig", &self.kubeconfig.is_some())
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_ca_cert_pem", &self.ca_cert_pem.is_some())
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateClusterRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub auth_mode: Option<ClusterAuthMode>,
+    #[serde(default)]
+    pub connection_mode: Option<ClusterConnectionMode>,
+    #[serde(default)]
+    pub relay_node_id: Option<NodeId>,
+    #[serde(default)]
+    pub api_endpoint: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub kubeconfig: Option<SecretString>,
+    #[serde(default)]
+    pub bearer_token: Option<SecretString>,
+    #[serde(default)]
+    pub eks_cluster_name: Option<String>,
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    #[serde(default)]
+    pub eks_assume_role_arn: Option<String>,
+    #[serde(default)]
+    pub eks_external_id: Option<String>,
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    pub clear_credentials: bool,
+}
+
+impl fmt::Debug for UpdateClusterRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateClusterRequest")
+            .field("name", &self.name)
+            .field("auth_mode", &self.auth_mode)
+            .field("connection_mode", &self.connection_mode)
+            .field("relay_node_id", &self.relay_node_id)
+            .field("api_endpoint", &self.api_endpoint)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("clear_credentials", &self.clear_credentials)
             .field("has_kubeconfig", &self.kubeconfig.is_some())
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("has_ca_cert_pem", &self.ca_cert_pem.is_some())
@@ -702,6 +1202,8 @@ pub(crate) struct ProbeClusterParams<'a> {
     pub cluster_id: ClusterId,
     pub kind: ClusterKind,
     pub auth_mode: ClusterAuthMode,
+    pub connection_mode: ClusterConnectionMode,
+    pub relay_node_id: Option<NodeId>,
     pub api_endpoint: Option<&'a str>,
     pub eks_cluster_name: Option<&'a str>,
     pub aws_region: Option<&'a str>,
@@ -710,6 +1212,7 @@ pub(crate) struct ProbeClusterParams<'a> {
     pub kubeconfig_enc: Option<&'a [u8]>,
     pub policy: K8sEndpointPolicy,
     pub aws_provider: &'a Arc<AwsCredentialProvider>,
+    pub tunnel_hub: Option<&'a Arc<TunnelHub>>,
 }
 
 pub(crate) async fn probe_cluster_outside_tx_with_config(
@@ -735,6 +1238,8 @@ pub(crate) async fn probe_cluster_outside_tx_with_config(
             cluster_id: params.cluster_id,
             api_endpoint: params.api_endpoint,
             auth_mode: params.auth_mode,
+            connection_mode: params.connection_mode,
+            relay_node_id: params.relay_node_id,
             eks_cluster_name: params.eks_cluster_name,
             aws_region: params.aws_region,
             eks_assume_role_arn: params.eks_assume_role_arn,
@@ -742,6 +1247,7 @@ pub(crate) async fn probe_cluster_outside_tx_with_config(
             kubeconfig_bytes: dec.as_deref().map(Vec::as_slice),
             policy: params.policy,
             aws_provider: params.aws_provider,
+            tunnel_hub: params.tunnel_hub,
         },
         k8s_cfg,
         aws_cfg,
@@ -784,10 +1290,12 @@ pub async fn probe_kubernetes_clusters_once(
         &aws_cfg,
         &aws_provider,
         &empty_pool,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_kubernetes_clusters_once_with_config(
     pool: &PgPool,
     cipher: &EnvelopeCipher,
@@ -796,6 +1304,7 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
     aws_cfg: &AwsEnvConfig,
     aws_provider: &Arc<AwsCredentialProvider>,
     k8s_pool: &K8sClientPool,
+    tunnel_hub: Option<&Arc<TunnelHub>>,
 ) -> Result<u64, AppError> {
     let policy = override_policy.unwrap_or(K8sEndpointPolicy::StrictProduction);
     let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
@@ -807,10 +1316,11 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
         let ws = WorkspaceId::from_uuid(ws_uuid);
         let mut tx = begin_workspace_tx(pool, ws).await?;
         let rows = sqlx::query(
-            "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, eks_cluster_name, \
-                    aws_region, eks_assume_role_arn, eks_external_id \
+            "SELECT id, api_endpoint, kubeconfig_enc, auth_mode, connection_mode, relay_node_id, \
+                    eks_cluster_name, aws_region, eks_assume_role_arn, eks_external_id \
              FROM clusters \
-             WHERE workspace_id = $1 AND kind = 'kubernetes' AND api_endpoint IS NOT NULL",
+             WHERE workspace_id = $1 AND kind = 'kubernetes' \
+               AND (api_endpoint IS NOT NULL OR (connection_mode = 'agent_tunnel' AND auth_mode = 'in_cluster_sa'))",
         )
         .bind(ws.as_uuid())
         .fetch_all(&mut *tx)
@@ -822,6 +1332,11 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
             let api_endpoint: Option<String> = row.try_get("api_endpoint")?;
             let kubeconfig_enc: Option<Vec<u8>> = row.try_get("kubeconfig_enc")?;
             let auth_mode: ClusterAuthMode = row.try_get::<String, _>("auth_mode")?.parse()?;
+            let connection_mode: ClusterConnectionMode =
+                row.try_get::<String, _>("connection_mode")?.parse()?;
+            let relay_node_id = row
+                .try_get::<Option<Uuid>, _>("relay_node_id")?
+                .map(NodeId::from_uuid);
             let eks_cluster_name: Option<String> = row.try_get("eks_cluster_name")?;
             let aws_region: Option<String> = row.try_get("aws_region")?;
             let eks_assume_role_arn: Option<String> = row.try_get("eks_assume_role_arn")?;
@@ -834,6 +1349,8 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
                     cluster_id: cid,
                     kind: ClusterKind::Kubernetes,
                     auth_mode,
+                    connection_mode,
+                    relay_node_id,
                     api_endpoint: api_endpoint.as_deref(),
                     eks_cluster_name: eks_cluster_name.as_deref(),
                     aws_region: aws_region.as_deref(),
@@ -842,6 +1359,7 @@ pub(crate) async fn probe_kubernetes_clusters_once_with_config(
                     kubeconfig_enc: kubeconfig_enc.as_deref(),
                     policy,
                     aws_provider,
+                    tunnel_hub,
                 },
                 k8s_cfg,
                 aws_cfg,

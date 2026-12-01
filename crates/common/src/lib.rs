@@ -6,6 +6,7 @@ pub mod backup_contracts;
 pub mod docker_stacks;
 pub mod error;
 pub mod ids;
+pub mod k8s_relay;
 pub mod pki;
 pub mod redactor;
 pub mod s3;
@@ -35,6 +36,10 @@ pub use error::{
 pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
 };
+pub use k8s_relay::{
+    K8sApiProxyRequest, K8sApiProxyResponse, MAX_K8S_PROXY_PATH_AND_QUERY_BYTES,
+    MAX_K8S_PROXY_REQUEST_BODY_BYTES, MAX_K8S_PROXY_RESPONSE_BODY_BYTES,
+};
 pub use pki::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,
     GeneratedCa, P256PublicKey, P256SigningKey, PkiError, VerifiedCsr, extract_cert_metadata,
@@ -50,9 +55,9 @@ pub use s3::{
     sign_sigv4_presigned_get_url, validate_s3_bucket, validate_s3_key,
 };
 pub use ssrf::{
-    IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_ssrf_blocked_ip,
-    validate_http_or_https_url_with_allowed_private, validate_https_url_and_port,
-    validate_https_url_with_allowed_private,
+    IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_in_cluster_k8s_host,
+    is_ssrf_blocked_ip, validate_http_or_https_url_with_allowed_private,
+    validate_https_url_and_port, validate_https_url_with_allowed_private, validate_k8s_https_url,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use ssrf::{

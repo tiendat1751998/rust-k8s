@@ -62,8 +62,11 @@ function handleRowActivate(row: Record<string, unknown>): void {
       <div v-for="n in 4" :key="n" class="skeleton-row" />
     </div>
 
-    <div v-else-if="rows.length === 0" class="card empty-panel">
+    <div v-else-if="rows.length === 0" class="empty-panel">
       <slot name="empty">
+        <div class="empty-icon-badge" aria-hidden="true">
+          <BaseIcon name="inbox" :size="16" />
+        </div>
         <p class="empty-title">{{ emptyTitle }}</p>
         <p class="empty-desc">{{ emptyDescription }}</p>
         <div v-if="$slots['empty-actions']" class="empty-actions">
@@ -172,18 +175,40 @@ function handleRowActivate(row: Record<string, unknown>): void {
 }
 
 .empty-panel {
-  padding: 28px 16px;
+  padding: 32px 20px;
   text-align: center;
+  background-color: var(--surface-1);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--rounded-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.empty-icon-badge {
+  width: 34px;
+  height: 34px;
+  margin-bottom: 10px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-xs);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .empty-title {
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .empty-desc {
   margin-top: 4px;
-  font-size: var(--text-body-sm);
+  max-width: 44ch;
+  font-size: 12.5px;
   color: var(--text-muted);
 }
 

@@ -15,11 +15,13 @@ import {
   CircleCheck,
   Copy,
   Database,
+  Ellipsis,
   ExternalLink,
   Eye,
   EyeOff,
   FileText,
   Funnel,
+  Inbox,
   Info,
   KeyRound,
   Layers,
@@ -87,7 +89,10 @@ export type IconName =
   | 'external-link'
   | 'info'
   | 'bell'
-  | 'activity';
+  | 'activity'
+  | 'more-horizontal'
+  | 'inbox'
+  | 'layers';
 
 const ICON_MAP: Record<string, Component> = {
   overview: LayoutDashboard,
@@ -133,6 +138,9 @@ const ICON_MAP: Record<string, Component> = {
   info: Info,
   bell: Bell,
   activity: Activity,
+  'more-horizontal': Ellipsis,
+  inbox: Inbox,
+  layers: Layers,
 };
 
 const props = withDefaults(

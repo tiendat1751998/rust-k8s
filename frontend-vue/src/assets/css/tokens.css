@@ -1,11 +1,11 @@
 :root {
   color-scheme: dark;
 
-  /* 4-Tier Surface ladder (WCAG 2.2 AA Dark default) */
-  --surface-0: #0b0f17;
-  --surface-1: #111827;
-  --surface-2: #161f30;
-  --surface-3: #222f46;
+  /* 4-Tier Obsidian/Zinc Surface Ladder (WCAG 2.2 AA Dark default) */
+  --surface-0: #09090b;
+  --surface-1: #101013;
+  --surface-2: #141418;
+  --surface-3: #1c1c22;
 
   --bg-app: var(--surface-0);
   --bg-canvas: var(--surface-0);
@@ -15,62 +15,64 @@
   --color-surface-inset: var(--surface-1);
   --bg-card: var(--surface-2);
   --bg-elevated: var(--surface-3);
-  --bg-card-hover: #222f46;
-  --color-surface-active: #2a3952;
-  --bg-backdrop: rgba(11, 15, 23, 0.72);
+  --bg-card-hover: #19191f;
+  --color-surface-active: #23232b;
+  --bg-backdrop: rgba(0, 0, 0, 0.72);
 
-  /* Borders */
-  --color-border-subtle: rgba(255, 255, 255, 0.08);
-  --border-interactive: #6379a3;
-  --color-border-strong: var(--border-interactive);
+  /* Hairline & Interactive Borders */
+  --color-border-subtle: rgba(255, 255, 255, 0.07);
+  --color-border-strong: rgba(255, 255, 255, 0.13);
+  --border-interactive: rgba(255, 255, 255, 0.14);
+  --border-interactive-hover: rgba(255, 255, 255, 0.24);
 
-  /* Brand & interactive */
-  --color-primary: #326ce5;
-  --color-primary-hover: #2563eb;
+  /* Brand & Interactive */
+  --color-primary: #4f46e5;
+  --color-primary-hover: #4338ca;
   --color-primary-contrast: #ffffff;
-  --color-primary-subtle: rgba(50, 108, 229, 0.16);
-  --focus-ring: #60a5fa;
+  --color-primary-subtle: rgba(99, 102, 241, 0.14);
+  --focus-ring: #818cf8;
   --focus-ring-width: 2px;
 
-  /* Typography colors */
-  --text-primary: #f8fafc;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
+  /* Typography Colors (>= 4.5:1 WCAG AA) */
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b95;
 
-  /* Canonical semantic statuses ONLY (online, warning, offline) */
-  --color-status-online: #3fb950;
-  --color-status-online-bg: rgba(63, 185, 80, 0.12);
-  --color-status-warning: #f59e0b;
-  --color-status-warning-bg: rgba(245, 158, 11, 0.14);
-  --color-status-warning-border: rgba(245, 158, 11, 0.35);
-  --color-status-offline: #fb6a63;
-  --color-status-offline-bg: rgba(251, 106, 99, 0.14);
-  --color-status-offline-border: rgba(251, 106, 99, 0.35);
+  /* Canonical Semantic Statuses ONLY (online, warning, offline) */
+  --color-status-online: #34d399;
+  --color-status-online-bg: rgba(52, 211, 153, 0.12);
+  --color-status-warning: #fbbf24;
+  --color-status-warning-bg: rgba(251, 191, 36, 0.12);
+  --color-status-warning-border: rgba(251, 191, 36, 0.28);
+  --color-status-offline: #f87171;
+  --color-status-offline-bg: rgba(248, 113, 113, 0.12);
+  --color-status-offline-border: rgba(248, 113, 113, 0.28);
 
-  /* Chart telemetry series */
-  --chart-cpu: #60a5fa;
-  --chart-mem: #3fb950;
-  --chart-disk: #f59e0b;
+  /* Chart Telemetry Series */
+  --chart-cpu: #818cf8;
+  --chart-mem: #34d399;
+  --chart-disk: #fbbf24;
   --chart-net: #38bdf8;
-  --chart-grid: rgba(255, 255, 255, 0.10);
-  --chart-axis: #94a3b8;
+  --chart-grid: rgba(255, 255, 255, 0.07);
+  --chart-axis: #8b8b95;
 
-  /* Runtime classification tokens */
-  --color-badge-k8s-fg: #58a6ff;
-  --color-badge-k8s-bg: rgba(88, 166, 255, 0.12);
-  --color-badge-k8s-border: rgba(88, 166, 255, 0.3);
-  --color-badge-agent-fg: #0284c7;
-  --color-badge-agent-text: #38bdf8;
-  --color-badge-agent-bg: rgba(2, 132, 199, 0.14);
-  --color-badge-agent-border: rgba(2, 132, 199, 0.35);
-  --color-badge-docker-fg: #60a5fa;
-  --color-badge-docker-bg: rgba(96, 165, 250, 0.12);
-  --color-badge-docker-border: rgba(96, 165, 250, 0.3);
+  /* Runtime Classification Tokens */
+  --color-badge-k8s-fg: #818cf8;
+  --color-badge-k8s-bg: rgba(129, 140, 248, 0.12);
+  --color-badge-k8s-border: rgba(129, 140, 248, 0.26);
+  --color-badge-agent-fg: #34d399;
+  --color-badge-agent-text: #34d399;
+  --color-badge-agent-bg: rgba(52, 211, 153, 0.1);
+  --color-badge-agent-border: rgba(52, 211, 153, 0.24);
+  --color-badge-docker-fg: #38bdf8;
+  --color-badge-docker-bg: rgba(56, 189, 248, 0.1);
+  --color-badge-docker-border: rgba(56, 189, 248, 0.24);
 
-  /* Elevation shadows */
-  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.45);
+  /* Elevation Shadows */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-elevated: 0 16px 40px rgba(0, 0, 0, 0.62);
 
-  /* Typography families & scale */
+  /* Typography Families & Scale */
   --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'Segoe UI Mono', Consolas, Menlo, monospace;
   --font-number: var(--font-mono);
@@ -84,14 +86,14 @@
   --text-desc-fluid: clamp(11.5px, 2.5vw, 13px);
   --text-tag-fluid: clamp(9.5px, 2vw, 11px);
 
-  /* Geometry, layout & layering */
-  --sidebar-width: 240px;
+  /* Geometry, Layout & Layering */
+  --sidebar-width: 232px;
   --sidebar-collapsed-width: 64px;
-  --topbar-height: 56px;
-  --mobile-bar-height: 60px;
+  --topbar-height: 50px;
+  --mobile-bar-height: 56px;
   --dock-header-height: 36px;
 
-  --rounded-sm: 4px;
+  --rounded-sm: 5px;
   --rounded-md: 6px;
   --rounded-lg: 8px;
 
@@ -105,9 +107,9 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  /* 4-Tier Surface ladder (WCAG 2.2 AA Light parity) */
-  --surface-0: #f8fafc;
-  --surface-1: #f1f5f9;
+  /* 4-Tier Crisp Zinc Surface Ladder (WCAG 2.2 AA Light parity) */
+  --surface-0: #fafafa;
+  --surface-1: #f4f4f5;
   --surface-2: #ffffff;
   --surface-3: #ffffff;
 
@@ -119,56 +121,59 @@
   --color-surface-inset: var(--surface-1);
   --bg-card: var(--surface-2);
   --bg-elevated: var(--surface-3);
-  --bg-card-hover: #f8fafc;
-  --color-surface-active: #e2e8f0;
-  --bg-backdrop: rgba(15, 23, 42, 0.45);
+  --bg-card-hover: #f4f4f5;
+  --color-surface-active: #e4e4e7;
+  --bg-backdrop: rgba(9, 9, 11, 0.45);
 
-  /* Borders */
-  --color-border-subtle: rgba(15, 23, 42, 0.12);
-  --border-interactive: #758499;
-  --color-border-strong: var(--border-interactive);
+  /* Hairline & Interactive Borders */
+  --color-border-subtle: #e4e4e7;
+  --color-border-strong: #d4d4d8;
+  --border-interactive: #d4d4d8;
+  --border-interactive-hover: #a1a1aa;
 
-  /* Brand & interactive */
-  --color-primary: #1d4ed8;
-  --color-primary-hover: #2563eb;
+  /* Brand & Interactive (>= 8:1 white text contrast) */
+  --color-primary: #4338ca;
+  --color-primary-hover: #3730a3;
   --color-primary-contrast: #ffffff;
-  --color-primary-subtle: rgba(29, 78, 216, 0.1);
-  --focus-ring: #1d4ed8;
+  --color-primary-subtle: rgba(67, 56, 202, 0.08);
+  --focus-ring: #4f46e5;
 
-  /* Typography colors */
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #475569;
+  /* Typography Colors (>= 4.5:1 WCAG AA) */
+  --text-primary: #09090b;
+  --text-secondary: #3f3f46;
+  --text-muted: #52525b;
 
-  /* Canonical semantic statuses ONLY (online, warning, offline) */
-  --color-status-online: #166534;
-  --color-status-online-bg: rgba(22, 101, 52, 0.1);
-  --color-status-warning: #9a4207;
-  --color-status-warning-bg: rgba(154, 66, 7, 0.1);
-  --color-status-warning-border: rgba(154, 66, 7, 0.3);
-  --color-status-offline: #b91c1c;
-  --color-status-offline-bg: rgba(185, 28, 28, 0.1);
-  --color-status-offline-border: rgba(185, 28, 28, 0.3);
+  /* Canonical Semantic Statuses (>= 4.5:1 AA on white/zinc) */
+  --color-status-online: #047857;
+  --color-status-online-bg: rgba(4, 120, 87, 0.08);
+  --color-status-warning: #b45309;
+  --color-status-warning-bg: rgba(180, 83, 9, 0.08);
+  --color-status-warning-border: rgba(180, 83, 9, 0.24);
+  --color-status-offline: #be123c;
+  --color-status-offline-bg: rgba(190, 18, 60, 0.08);
+  --color-status-offline-border: rgba(190, 18, 60, 0.24);
 
-  /* Chart telemetry series */
-  --chart-cpu: #1d4ed8;
-  --chart-mem: #15803d;
-  --chart-disk: #b45309;
-  --chart-net: #0369a1;
-  --chart-grid: rgba(15, 23, 42, 0.10);
-  --chart-axis: #475569;
+  /* Chart Telemetry Series */
+  --chart-cpu: #4f46e5;
+  --chart-mem: #059669;
+  --chart-disk: #d97706;
+  --chart-net: #0284c7;
+  --chart-grid: rgba(9, 9, 11, 0.06);
+  --chart-axis: #52525b;
 
-  /* Runtime classification tokens */
-  --color-badge-k8s-fg: #1d4ed8;
-  --color-badge-k8s-bg: rgba(29, 78, 216, 0.1);
-  --color-badge-k8s-border: rgba(29, 78, 216, 0.25);
-  --color-badge-agent-fg: #0284c7;
-  --color-badge-agent-text: #0369a1;
-  --color-badge-agent-bg: rgba(2, 132, 199, 0.1);
-  --color-badge-agent-border: rgba(2, 132, 199, 0.25);
+  /* Runtime Classification Tokens */
+  --color-badge-k8s-fg: #4338ca;
+  --color-badge-k8s-bg: rgba(67, 56, 202, 0.08);
+  --color-badge-k8s-border: rgba(67, 56, 202, 0.22);
+  --color-badge-agent-fg: #047857;
+  --color-badge-agent-text: #047857;
+  --color-badge-agent-bg: rgba(4, 120, 87, 0.08);
+  --color-badge-agent-border: rgba(4, 120, 87, 0.22);
   --color-badge-docker-fg: #0369a1;
-  --color-badge-docker-bg: rgba(3, 105, 161, 0.1);
-  --color-badge-docker-border: rgba(3, 105, 161, 0.25);
+  --color-badge-docker-bg: rgba(3, 105, 161, 0.08);
+  --color-badge-docker-border: rgba(3, 105, 161, 0.22);
 
-  --shadow-elevated: 0 12px 32px rgba(15, 23, 42, 0.14);
+  /* Elevation Shadows */
+  --shadow-xs: 0 1px 2px rgba(9, 9, 11, 0.04);
+  --shadow-elevated: 0 16px 36px rgba(9, 9, 11, 0.12);
 }

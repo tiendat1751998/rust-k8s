@@ -347,6 +347,9 @@ onUnmounted(() => {
 }
 
 .alert-bell-btn {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 6px;
   gap: 5px;
 }
 
@@ -471,6 +474,11 @@ onUnmounted(() => {
   border-radius: var(--rounded-md);
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
+  transition: border-color 0.12s ease;
+}
+
+.notif-item:hover {
+  border-color: var(--color-border-strong);
 }
 
 .notif-item-main {

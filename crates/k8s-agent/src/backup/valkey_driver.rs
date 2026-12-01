@@ -6,18 +6,20 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, test, feature = "test-support"))]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[cfg(any(test, feature = "test-support"))]
+use common::DEFAULT_BACKUP_TIMEOUT_SECS;
 #[cfg(any(unix, test, feature = "test-support"))]
 use common::InStreamRedactor;
-use common::{BackupJobPhase, BackupManifestInfo, DEFAULT_BACKUP_TIMEOUT_SECS, ValidatedUnitName};
+use common::{BackupJobPhase, BackupManifestInfo, ValidatedUnitName};
 use reqwest::Url;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::crypto_stream::decrypt_stream;
 use super::exec_transport::{
-    ExecLocation, ExecSpec, ValkeyTarget, run_captured_exec, spawn_streaming_exec,
+    AbortOnDrop, ExecLocation, ExecSpec, ValkeyTarget, run_captured_exec, spawn_streaming_exec,
 };
 use super::path_jail::{validate_contained_path, verify_manifest_constant_time};
 #[cfg(any(unix, test, feature = "test-support"))]
@@ -25,8 +27,8 @@ use super::resolve_bollard_client_shared;
 use super::storage_guard::{BackupProgressEmitter, check_disk_headroom};
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    BlockingChannelWriter, ProgressReader, ProgressWriter, RestoreExecRequest,
-    execute_backup_sink_pipeline, is_missing_binary_error, resolve_agent_secret,
+    BlockingChannelWriter, DriverRestoreStream, ProgressReader, ProgressWriter, RestoreExecRequest,
+    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget, resolve_agent_secret,
 };
 use crate::docker_ops::DockerOps;
 use crate::host_ops::{systemd_op_with_allowlist, validate_systemd_unit_policy};
@@ -41,7 +43,6 @@ const VALKEY_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const VALKEY_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const VALKEY_PING_TIMEOUT: Duration = Duration::from_secs(15);
 const VALKEY_PING_INTERVAL: Duration = Duration::from_millis(250);
-#[cfg(any(unix, test, feature = "test-support"))]
 const DOCKER_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 const CRC64_JONES_TABLE: [u64; 256] = build_crc64_jones_table();
@@ -363,14 +364,15 @@ async fn run_valkey_cli_with_fallback(
     secret: &str,
     extra_args: &[&str],
     docker: Option<&DockerOps>,
+    timeout: Duration,
 ) -> Result<super::exec_transport::ExecOutput, BackupExecError> {
     let primary = build_valkey_cli_exec_spec(location.clone(), secret, "valkey-cli", extra_args)?;
-    match run_captured_exec(primary, docker, None, VALKEY_CLI_TIMEOUT).await {
+    match run_captured_exec(primary, docker, None, timeout).await {
         Ok(out) => Ok(out),
         Err(err) if is_missing_binary_error(&err) => {
             let fallback =
                 build_valkey_cli_exec_spec(location.clone(), secret, "redis-cli", extra_args)?;
-            run_captured_exec(fallback, docker, None, VALKEY_CLI_TIMEOUT).await
+            run_captured_exec(fallback, docker, None, timeout).await
         }
         Err(err) => Err(err),
     }
@@ -385,7 +387,7 @@ async fn spawn_valkey_rdb_dump_with_fallback(
     (
         Option<Zeroizing<Vec<u8>>>,
         mpsc::Receiver<Zeroizing<Vec<u8>>>,
-        tokio::task::JoinHandle<Result<(), BackupExecError>>,
+        AbortOnDrop<Result<(), BackupExecError>>,
     ),
     BackupExecError,
 > {
@@ -468,6 +470,7 @@ pub(crate) async fn execute_valkey_backup(
     opts: &BackupExecOptions,
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
+    deadline: tokio::time::Instant,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts, false)?;
     let location = match target {
@@ -484,9 +487,7 @@ pub(crate) async fn execute_valkey_backup(
     )?;
     parse_valkey_secret(&secret)?;
 
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
+    let timeout = remaining_budget(deadline, "valkey RDB dump")?;
     emitter.set_phase(BackupJobPhase::Dumping, None);
 
     let (first_chunk, mut stdout_rx, wait_task) =
@@ -494,7 +495,7 @@ pub(crate) async fn execute_valkey_backup(
             .await?;
 
     let (tx_rdb, rx_rdb) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let verify_task = tokio::spawn(async move {
+    let verify_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut verifier = RdbStreamVerifier::new();
         if let Some(first) = first_chunk {
             verifier.feed(&first)?;
@@ -509,7 +510,7 @@ pub(crate) async fn execute_valkey_backup(
             }
         }
         verifier.finish()
-    });
+    }));
 
     let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
     let producer_check = async move {
@@ -595,10 +596,11 @@ impl ServiceControl<'_> {
     async fn cli_exec(
         &self,
         args: &[&str],
+        timeout: Duration,
     ) -> Result<super::exec_transport::ExecOutput, BackupExecError> {
         match self {
             Self::RealHost { secret, .. } => {
-                run_valkey_cli_with_fallback(&ExecLocation::Host, secret, args, None).await
+                run_valkey_cli_with_fallback(&ExecLocation::Host, secret, args, None, timeout).await
             }
             #[cfg(any(unix, test, feature = "test-support"))]
             Self::RealDocker {
@@ -611,7 +613,7 @@ impl ServiceControl<'_> {
                     container: (*container).to_owned(),
                     socket_path: docker_sock_path.map(Path::to_path_buf),
                 };
-                run_valkey_cli_with_fallback(&loc, secret, args, *docker).await
+                run_valkey_cli_with_fallback(&loc, secret, args, *docker, timeout).await
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::TestHooks { .. } => Err(BackupExecError::Process(
@@ -620,16 +622,21 @@ impl ServiceControl<'_> {
         }
     }
 
-    async fn stop(&self) -> Result<(), BackupExecError> {
+    async fn stop(&self, timeout: Duration) -> Result<(), BackupExecError> {
         match self {
             Self::RealHost {
                 unit: Some(u),
                 allowed_units,
                 ..
-            } => map_agent_response_ok(
-                systemd_op_with_allowlist(u, common::SystemdAction::Stop, allowed_units).await,
-                "systemctl stop",
-            ),
+            } => {
+                let resp = tokio::time::timeout(
+                    timeout,
+                    systemd_op_with_allowlist(u, common::SystemdAction::Stop, allowed_units),
+                )
+                .await
+                .map_err(|_| BackupExecError::Timeout("systemctl stop timed out".to_owned()))?;
+                map_agent_response_ok(resp, "systemctl stop")
+            }
             Self::RealHost { unit: None, .. } => Ok(()),
             #[cfg(any(unix, test, feature = "test-support"))]
             Self::RealDocker {
@@ -641,7 +648,7 @@ impl ServiceControl<'_> {
                 use bollard::container::StopContainerOptions;
                 let client = resolve_bollard_client_shared(*docker, *docker_sock_path)?;
                 tokio::time::timeout(
-                    DOCKER_LIFECYCLE_TIMEOUT,
+                    timeout,
                     client.stop_container(container, Some(StopContainerOptions { t: 10 })),
                 )
                 .await
@@ -659,16 +666,21 @@ impl ServiceControl<'_> {
         }
     }
 
-    async fn start(&self) -> Result<(), BackupExecError> {
+    async fn start(&self, timeout: Duration) -> Result<(), BackupExecError> {
         match self {
             Self::RealHost {
                 unit: Some(u),
                 allowed_units,
                 ..
-            } => map_agent_response_ok(
-                systemd_op_with_allowlist(u, common::SystemdAction::Start, allowed_units).await,
-                "systemctl start",
-            ),
+            } => {
+                let resp = tokio::time::timeout(
+                    timeout,
+                    systemd_op_with_allowlist(u, common::SystemdAction::Start, allowed_units),
+                )
+                .await
+                .map_err(|_| BackupExecError::Timeout("systemctl start timed out".to_owned()))?;
+                map_agent_response_ok(resp, "systemctl start")
+            }
             Self::RealHost { unit: None, .. } => Ok(()),
             #[cfg(any(unix, test, feature = "test-support"))]
             Self::RealDocker {
@@ -680,7 +692,7 @@ impl ServiceControl<'_> {
                 use bollard::container::StartContainerOptions;
                 let client = resolve_bollard_client_shared(*docker, *docker_sock_path)?;
                 tokio::time::timeout(
-                    DOCKER_LIFECYCLE_TIMEOUT,
+                    timeout,
                     client.start_container(container, None::<StartContainerOptions<String>>),
                 )
                 .await
@@ -698,25 +710,25 @@ impl ServiceControl<'_> {
         }
     }
 
-    async fn ping_once(&self) -> Result<bool, BackupExecError> {
+    async fn ping_once(&self, timeout: Duration) -> Result<bool, BackupExecError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Self::TestHooks { hooks, .. } = self {
             return (hooks.ping)();
         }
-        Ok(self.cli_exec(&["PING"]).await.is_ok_and(|out| {
+        Ok(self.cli_exec(&["PING"], timeout).await.is_ok_and(|out| {
             String::from_utf8_lossy(&out.stdout)
                 .trim()
                 .eq_ignore_ascii_case("PONG")
         }))
     }
 
-    async fn is_aof_active(&self) -> Result<bool, BackupExecError> {
+    async fn is_aof_active(&self, timeout: Duration) -> Result<bool, BackupExecError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Self::TestHooks { hooks, .. } = self {
             return (hooks.is_aof_active)();
         }
         Ok(self
-            .cli_exec(&["--raw", "CONFIG", "GET", "appendonly"])
+            .cli_exec(&["--raw", "CONFIG", "GET", "appendonly"], timeout)
             .await
             .is_ok_and(|out| {
                 String::from_utf8_lossy(&out.stdout)
@@ -725,12 +737,12 @@ impl ServiceControl<'_> {
             }))
     }
 
-    async fn bgrewriteaof(&self) -> Result<(), BackupExecError> {
+    async fn bgrewriteaof(&self, timeout: Duration) -> Result<(), BackupExecError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Self::TestHooks { hooks, .. } = self {
             return (hooks.bgrewriteaof)();
         }
-        self.cli_exec(&["BGREWRITEAOF"]).await?;
+        self.cli_exec(&["BGREWRITEAOF"], timeout).await?;
         Ok(())
     }
 }
@@ -754,20 +766,31 @@ fn map_agent_response_ok(
     }
 }
 
-async fn poll_ping_until_pong(ctrl: &ServiceControl<'_>) -> Result<(), BackupExecError> {
-    let deadline = Instant::now() + ctrl.ping_timeout();
+async fn poll_ping_until_pong(
+    ctrl: &ServiceControl<'_>,
+    op_deadline: tokio::time::Instant,
+) -> Result<(), BackupExecError> {
+    let remaining = remaining_budget(op_deadline, "valkey PING readiness")?;
+    let rollback_reserve = Duration::from_secs(2).min(remaining / 4);
+    let effective = ctrl
+        .ping_timeout()
+        .min(remaining.saturating_sub(rollback_reserve));
+    let ping_deadline = tokio::time::Instant::now() + effective;
     let interval = ctrl.ping_interval();
     loop {
-        if ctrl.ping_once().await? {
+        let call_timeout = VALKEY_CLI_TIMEOUT
+            .min(ping_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if !call_timeout.is_zero() && ctrl.ping_once(call_timeout).await? {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= ping_deadline {
             return Err(BackupExecError::Timeout(format!(
                 "valkey PING did not return PONG within {}s",
-                ctrl.ping_timeout().as_secs()
+                effective.as_secs()
             )));
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(interval.min(ping_deadline.saturating_duration_since(now))).await;
     }
 }
 
@@ -946,22 +969,10 @@ pub(crate) async fn execute_valkey_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
 ) -> Result<String, BackupExecError> {
-    execute_valkey_restore_core(
-        cfg,
-        req,
-        opts,
-        rx_in,
-        priv_key,
-        expected_manifest,
-        emitter,
-        None,
-    )
-    .await
+    execute_valkey_restore_core(cfg, req, opts, stream, emitter, None).await
 }
 
 /// Test-support entrypoint exercising the full real-filesystem Valkey AOF stop-swap auto-rollback state machine.
@@ -993,69 +1004,78 @@ pub async fn execute_valkey_restore_with_hooks_for_test(
         emitter.clone(),
         opts.bwlimit_kbps,
     );
+    let timeout = Duration::from_secs(u64::from(
+        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
 
-    let source_task = tokio::spawn(async move {
-        super::path_jail::stream_source_artifact(
-            super::path_jail::SourceArtifactRequest {
-                dest_kind,
-                artifact_uri: &artifact_uri,
-                presigned_get_url,
-                allowed_nfs_roots: &allowed_nfs_roots,
-                allow_http_loopback_for_test: true,
-                bwlimit_kbps: source_bw,
-                emitter: source_emitter,
-            },
-            tx_in,
-        )
-        .await
+    let res = tokio::time::timeout_at(deadline, async {
+        let source_task = AbortOnDrop::new(tokio::spawn(async move {
+            super::path_jail::stream_source_artifact(
+                super::path_jail::SourceArtifactRequest {
+                    dest_kind,
+                    artifact_uri: &artifact_uri,
+                    presigned_get_url,
+                    allowed_nfs_roots: &allowed_nfs_roots,
+                    allow_http_loopback_for_test: true,
+                    bwlimit_kbps: source_bw,
+                    emitter: source_emitter,
+                },
+                tx_in,
+            )
+            .await
+        }));
+        let restore_stream = DriverRestoreStream {
+            rx_in,
+            priv_key,
+            expected_manifest,
+            deadline,
+        };
+        let restore_res =
+            execute_valkey_restore_core(cfg, &req, &opts, restore_stream, &emitter, Some(&hooks))
+                .await;
+        source_task
+            .await
+            .map_err(|e| BackupExecError::Process(format!("source task failed: {e}")))??;
+        restore_res
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(BackupExecError::Timeout(format!(
+            "valkey restore execution exceeded timeout of {}s",
+            timeout.as_secs()
+        )))
     });
-
-    let res = execute_valkey_restore_core(
-        cfg,
-        &req,
-        &opts,
-        rx_in,
-        priv_key,
-        expected_manifest,
-        &emitter,
-        Some(&hooks),
-    )
-    .await;
-    source_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("source task failed: {e}")))??;
     match &res {
         Ok(_) => emitter.set_phase(BackupJobPhase::Completed, None),
-        Err(err) => {
-            if emitter.current_phase() != BackupJobPhase::RolledBack {
-                emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
-            }
+        Err(err) if emitter.current_phase() != BackupJobPhase::RolledBack => {
+            emitter.set_phase(BackupJobPhase::Failed, Some(&err.to_string()));
         }
+        Err(_) => {}
     }
     res
 }
 
-struct DecryptStageRequest<'a> {
-    stage_dir: &'a Path,
-    staged_rdb: &'a Path,
+async fn decrypt_and_verify_rdb_file(
+    stage_dir: &Path,
+    staged_rdb: &Path,
     ws_id: common::WorkspaceId,
     source_run_id: common::BackupRunId,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
-    emitter: &'a BackupProgressEmitter,
-}
-
-async fn decrypt_and_verify_rdb_file(
-    req: DecryptStageRequest<'_>,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
+    stream: DriverRestoreStream,
+    emitter: &BackupProgressEmitter,
 ) -> Result<RdbVerifyInfo, BackupExecError> {
-    let stage_dir = req.stage_dir.to_path_buf();
-    let staged_rdb = req.staged_rdb.to_path_buf();
+    let DriverRestoreStream {
+        rx_in,
+        priv_key,
+        expected_manifest,
+        deadline,
+    } = stream;
+    remaining_budget(deadline, "valkey stage decrypt")?;
+    let (stage_dir, staged_rdb) = (stage_dir.to_path_buf(), staged_rdb.to_path_buf());
     let verify_path = staged_rdb.clone();
-    let prog_emitter = req.emitter.clone();
-    let (ws_id, source_run_id, priv_key) = (req.ws_id, req.source_run_id, req.priv_key);
+    let prog_emitter = emitter.clone();
 
-    let dec_stats = tokio::task::spawn_blocking(move || {
+    let dec_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         fs::create_dir_all(&stage_dir)?;
         let mut opts_file = OpenOptions::new();
         opts_file.write(true).create_new(true);
@@ -1064,9 +1084,11 @@ async fn decrypt_and_verify_rdb_file(
             use std::os::unix::fs::OpenOptionsExt;
             opts_file.mode(0o600);
         }
-        let file = opts_file.open(&staged_rdb)?;
         let mut writer = ProgressWriter {
-            inner: BufWriter::with_capacity(VALKEY_STREAM_CHUNK_BYTES, file),
+            inner: BufWriter::with_capacity(
+                VALKEY_STREAM_CHUNK_BYTES,
+                opts_file.open(&staged_rdb)?,
+            ),
             emitter: prog_emitter,
         };
         let res = decrypt_stream(
@@ -1084,35 +1106,46 @@ async fn decrypt_and_verify_rdb_file(
             .map_err(|e| BackupExecError::Io(e.into_error()))?
             .sync_all()?;
         Ok::<_, BackupExecError>(res)
-    })
-    .await
-    .map_err(|e| BackupExecError::Process(format!("valkey stage decrypt failed: {e}")))??;
-
-    verify_manifest_constant_time(&dec_stats.sha256_manifest, &req.expected_manifest)?;
-    tokio::task::spawn_blocking(move || verify_rdb_file(&verify_path))
+    }));
+    let dec_stats = tokio::time::timeout_at(deadline, dec_task)
         .await
+        .map_err(|_| BackupExecError::Timeout("valkey stage decrypt timed out".to_owned()))?
+        .map_err(|e| BackupExecError::Process(format!("valkey stage decrypt failed: {e}")))??;
+
+    verify_manifest_constant_time(&dec_stats.sha256_manifest, &expected_manifest)?;
+    remaining_budget(deadline, "valkey RDB verify")?;
+    let val_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
+        verify_rdb_file(&verify_path)
+    }));
+    tokio::time::timeout_at(deadline, val_task)
+        .await
+        .map_err(|_| BackupExecError::Timeout("valkey RDB verify timed out".to_owned()))?
         .map_err(|e| BackupExecError::Process(format!("valkey RDB verify join failed: {e}")))?
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_valkey_restore_core(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
     #[cfg(any(test, feature = "test-support"))] test_hooks: Option<&ValkeyServiceHooks>,
     #[cfg(not(any(test, feature = "test-support")))] _test_hooks: Option<()>,
 ) -> Result<String, BackupExecError> {
     let target = validate_valkey_target_for_op(cfg, &req.target_path_or_db, opts, !req.dry_run)?;
-    let (ws_id, source_run_id) = (cfg.workspace_id, req.source_run_id);
+    let (ws_id, source_run_id, deadline) = (cfg.workspace_id, req.source_run_id, stream.deadline);
 
     if req.dry_run {
+        remaining_budget(deadline, "valkey dry_run restore")?;
+        let DriverRestoreStream {
+            rx_in,
+            priv_key,
+            expected_manifest,
+            ..
+        } = stream;
         emitter.set_phase(BackupJobPhase::Verifying, None);
         let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-        let dec_task = tokio::task::spawn_blocking(move || {
+        let dec_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
             let mut writer = BlockingChannelWriter(tx_plain);
             decrypt_stream(
                 BlockingChannelReader::new(rx_in),
@@ -1122,15 +1155,20 @@ async fn execute_valkey_restore_core(
                 &priv_key,
             )
             .map_err(BackupExecError::from)
-        });
+        }));
         let val_emitter = emitter.clone();
-        let val_task = tokio::task::spawn_blocking(move || {
+        let val_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
             verify_rdb_stream(ProgressReader {
                 inner: BlockingChannelReader::new(rx_plain),
                 emitter: val_emitter,
             })
-        });
-        let (dec_join, val_join) = tokio::join!(dec_task, val_task);
+        }));
+        let (dec_join, val_join) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(dec_task, val_task) })
+                .await
+                .map_err(|_| {
+                    BackupExecError::Timeout("valkey dry_run verification timed out".to_owned())
+                })?;
         let dec_stats = dec_join
             .map_err(|e| BackupExecError::Process(format!("valkey decrypt join failed: {e}")))??;
         let rdb_info = val_join.map_err(|e| {
@@ -1178,16 +1216,12 @@ async fn execute_valkey_restore_core(
             let staged_path = data_dir.join(format!(".restore.tmp.{}", req.run_id));
             let mut staged_guard = StagedRdbFileGuard(Some(staged_path.clone()));
             let rdb_info = decrypt_and_verify_rdb_file(
-                DecryptStageRequest {
-                    stage_dir: &data_dir,
-                    staged_rdb: &staged_path,
-                    ws_id,
-                    source_run_id,
-                    priv_key,
-                    expected_manifest,
-                    emitter,
-                },
-                rx_in,
+                &data_dir,
+                &staged_path,
+                ws_id,
+                source_run_id,
+                stream,
+                emitter,
             )
             .await?;
 
@@ -1212,11 +1246,13 @@ async fn execute_valkey_restore_core(
 
             // Step 2: Stop target service ONLY after online staging + CRC-64/Jones succeeded.
             emitter.set_phase(BackupJobPhase::Swapping, None);
-            ctrl.stop().await?;
+            let stop_timeout =
+                DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey stop")?);
+            ctrl.stop(stop_timeout).await?;
 
             // Step 3: Quarantine dump.rdb + appendonlydir/ + appendonly.aof* into <dir>/.pre-restore.<run_id>/
             let pre_restore_dir = data_dir.join(format!(".pre-restore.{}", req.run_id));
-            let quarantine = match tokio::task::spawn_blocking({
+            let quarantine = match AbortOnDrop::new(tokio::task::spawn_blocking({
                 let (d, r, fname, p) = (
                     data_dir.clone(),
                     rdb_path.clone(),
@@ -1224,13 +1260,13 @@ async fn execute_valkey_restore_core(
                     pre_restore_dir.clone(),
                 );
                 move || quarantine_host_valkey_files(&d, &r, &fname, &p)
-            })
+            }))
             .await
             .map_err(|e| BackupExecError::Process(format!("valkey quarantine join failed: {e}")))?
             {
                 Ok(q) => q,
                 Err(q_err) => {
-                    if let Err(st_err) = ctrl.start().await {
+                    if let Err(st_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
                         tracing::error!(error = %st_err, "failed restarting valkey after quarantine error");
                     }
                     return Err(q_err);
@@ -1238,7 +1274,7 @@ async fn execute_valkey_restore_core(
             };
 
             // Step 4: Atomically rename staged .rdb into target dump.rdb preserving mode.
-            let swap_res = tokio::task::spawn_blocking({
+            let swap_res = AbortOnDrop::new(tokio::task::spawn_blocking({
                 let (s, r, d, _mode) = (
                     staged_path.clone(),
                     rdb_path.clone(),
@@ -1255,7 +1291,7 @@ async fn execute_valkey_restore_core(
                     sync_dir_best_effort(&d)?;
                     Ok::<(), io::Error>(())
                 }
-            })
+            }))
             .await
             .map_err(|e| {
                 BackupExecError::Process(format!("valkey atomic swap join failed: {e}"))
@@ -1265,7 +1301,7 @@ async fn execute_valkey_restore_core(
                 if let Err(rb_err) = rollback_host_valkey_files(&data_dir, &rdb_path, &quarantine) {
                     tracing::error!(error = %rb_err, "valkey host rollback after rename failure failed");
                 }
-                if let Err(st_err) = ctrl.start().await {
+                if let Err(st_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
                     tracing::error!(error = %st_err, "valkey restart after rename rollback failed");
                 }
                 emitter.set_phase(BackupJobPhase::RolledBack, Some(&swap_err.to_string()));
@@ -1276,27 +1312,15 @@ async fn execute_valkey_restore_core(
             staged_guard.disarm();
 
             // Step 5 & 6: Start service, poll PING within 15s, trigger BGREWRITEAOF if AOF active; rollback on failure.
-            let verify_live_res: Result<(), BackupExecError> = async {
-                ctrl.start().await?;
-                poll_ping_until_pong(&ctrl).await?;
-                let aof_active = if quarantine.had_aof {
-                    true
-                } else {
-                    ctrl.is_aof_active().await.unwrap_or(false)
-                };
-                if aof_active {
-                    ctrl.bgrewriteaof().await?;
-                }
-                Ok(())
-            }
-            .await;
+            let verify_live_res =
+                verify_valkey_live_and_aof(&ctrl, quarantine.had_aof, deadline).await;
 
             if let Err(live_err) = verify_live_res {
-                if let Err(stop_err) = ctrl.stop().await {
+                if let Err(stop_err) = ctrl.stop(DOCKER_LIFECYCLE_TIMEOUT).await {
                     tracing::error!(error = %stop_err, "valkey stop before rollback failed");
                 }
                 rollback_host_valkey_files(&data_dir, &rdb_path, &quarantine)?;
-                ctrl.start().await.map_err(|restart_err| {
+                ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await.map_err(|restart_err| {
                     BackupExecError::Process(format!(
                         "valkey restore files rolled back after '{live_err}', but service restart failed: {restart_err}"
                     ))
@@ -1329,19 +1353,15 @@ async fn execute_valkey_restore_core(
                     cfg,
                     req,
                     opts,
-                    rx_in,
-                    priv_key,
-                    expected_manifest,
+                    stream,
                     emitter,
-                    &container,
-                    &container_rdb_path,
-                    &secret,
+                    (&container, &container_rdb_path, &secret),
                 )
                 .await
             }
             #[cfg(not(any(unix, test, feature = "test-support")))]
             {
-                drop((rx_in, priv_key, expected_manifest));
+                drop(stream);
                 Err(BackupExecError::InvalidInput(format!(
                     "valkey docker restore for '{container}:{container_rdb_path}' requires Unix Docker daemon"
                 )))
@@ -1350,23 +1370,37 @@ async fn execute_valkey_restore_core(
     }
 }
 
+async fn verify_valkey_live_and_aof(
+    ctrl: &ServiceControl<'_>,
+    had_aof: bool,
+    deadline: tokio::time::Instant,
+) -> Result<(), BackupExecError> {
+    let start_timeout = DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey start")?);
+    ctrl.start(start_timeout).await?;
+    poll_ping_until_pong(ctrl, deadline).await?;
+    let aof_timeout = VALKEY_CLI_TIMEOUT.min(remaining_budget(deadline, "valkey AOF check")?);
+    let aof_active = had_aof || ctrl.is_aof_active(aof_timeout).await.unwrap_or(false);
+    if aof_active {
+        let rw_timeout = VALKEY_CLI_TIMEOUT.min(remaining_budget(deadline, "valkey BGREWRITEAOF")?);
+        ctrl.bgrewriteaof(rw_timeout).await?;
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, test, feature = "test-support"))]
-#[allow(clippy::too_many_arguments)]
 async fn execute_valkey_docker_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
-    container: &str,
-    container_rdb_path: &str,
-    secret: &str,
+    target: (&str, &str, &str),
 ) -> Result<String, BackupExecError> {
     use bollard::container::{DownloadFromContainerOptions, UploadToContainerOptions};
     use futures_util::StreamExt;
 
+    let (container, container_rdb_path, secret) = target;
+    let deadline = stream.deadline;
     let stage_root = std::env::temp_dir().join(format!("k8s-valkey-docker-{}", req.run_id));
     check_disk_headroom(&std::env::temp_dir(), opts.min_free_bytes)?;
     emitter.set_phase(BackupJobPhase::Restoring, None);
@@ -1377,27 +1411,19 @@ async fn execute_valkey_docker_restore(
             if let Err(err) = fs::remove_dir_all(&self.0)
                 && err.kind() != io::ErrorKind::NotFound
             {
-                tracing::debug!(
-                    path = %self.0.display(),
-                    error = %err,
-                    "cleanup valkey docker stage dir failed"
-                );
+                tracing::debug!(path = %self.0.display(), error = %err, "cleanup valkey docker stage dir failed");
             }
         }
     }
     let _stage_cleanup = DirCleanupGuard(stage_root.clone());
     let staged_rdb = stage_root.join("dump.rdb.staged");
     let rdb_info = decrypt_and_verify_rdb_file(
-        DecryptStageRequest {
-            stage_dir: &stage_root,
-            staged_rdb: &staged_rdb,
-            ws_id: cfg.workspace_id,
-            source_run_id: req.source_run_id,
-            priv_key,
-            expected_manifest,
-            emitter,
-        },
-        rx_in,
+        &stage_root,
+        &staged_rdb,
+        cfg.workspace_id,
+        req.source_run_id,
+        stream,
+        emitter,
     )
     .await?;
 
@@ -1423,44 +1449,61 @@ async fn execute_valkey_docker_restore(
         })?;
 
     emitter.set_phase(BackupJobPhase::Swapping, None);
-    ctrl.stop().await?;
+    let stop_timeout =
+        DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker stop")?);
+    ctrl.stop(stop_timeout).await?;
 
     let pre_tar_path = stage_root.join("pre_restore.tar");
     let mut had_pre_rdb = false;
-    let mut stream = client.download_from_container(
-        container,
-        Some(DownloadFromContainerOptions {
-            path: container_rdb_path,
-        }),
-    );
+    let dl_timeout =
+        DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker download")?);
     let mut pre_file = File::create(&pre_tar_path)?;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(bytes) => {
-                had_pre_rdb = true;
-                pre_file.write_all(&bytes)?;
-            }
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                had_pre_rdb = false;
-                break;
-            }
-            Err(err) => {
-                if let Err(st_err) = ctrl.start().await {
-                    tracing::error!(error = %st_err, "valkey docker restart after download error failed");
+    let dl_res = tokio::time::timeout(dl_timeout, async {
+        let mut dl_stream = client.download_from_container(
+            container,
+            Some(DownloadFromContainerOptions {
+                path: container_rdb_path,
+            }),
+        );
+        while let Some(item) = dl_stream.next().await {
+            match item {
+                Ok(bytes) => {
+                    had_pre_rdb = true;
+                    pre_file.write_all(&bytes)?;
                 }
-                return Err(BackupExecError::Process(InStreamRedactor::redact_str(
-                    &format!("docker download pre-restore RDB failed: {err}"),
-                )));
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {
+                    had_pre_rdb = false;
+                    break;
+                }
+                Err(err) => {
+                    return Err(BackupExecError::Process(InStreamRedactor::redact_str(
+                        &format!("docker download pre-restore RDB failed: {err}"),
+                    )));
+                }
             }
         }
-    }
-    pre_file.flush()?;
+        pre_file.flush().map_err(BackupExecError::from)
+    })
+    .await;
     drop(pre_file);
+    let dl_err = match dl_res {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err),
+        Err(_) => Some(BackupExecError::Timeout(
+            "docker download pre-restore RDB timed out".to_owned(),
+        )),
+    };
+    if let Some(err) = dl_err {
+        if let Err(st_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
+            tracing::error!(error = %st_err, "valkey docker restart after download failure failed");
+        }
+        return Err(err);
+    }
 
     let (tx_tar, rx_tar) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let tar_task = tokio::task::spawn_blocking({
+    let mut tar_task = AbortOnDrop::new(tokio::task::spawn_blocking({
         let (sp, name) = (staged_rdb.clone(), rdb_name.to_owned());
         move || {
             let meta = fs::metadata(&sp)?;
@@ -1476,12 +1519,14 @@ async fn execute_valkey_docker_restore(
             builder.finish()?;
             Ok::<(), io::Error>(())
         }
-    });
+    }));
     let owned_stream = futures_util::stream::unfold(rx_tar, |mut rx| async move {
         rx.recv().await.map(|chunk| (chunk.to_vec().into(), rx))
     });
+    let upload_timeout =
+        DOCKER_LIFECYCLE_TIMEOUT.min(remaining_budget(deadline, "valkey docker RDB upload")?);
     let upload_res = tokio::time::timeout(
-        DOCKER_LIFECYCLE_TIMEOUT,
+        upload_timeout,
         client.upload_to_container_streaming(
             container,
             Some(UploadToContainerOptions {
@@ -1492,9 +1537,9 @@ async fn execute_valkey_docker_restore(
         ),
     )
     .await;
-    tar_task
-        .await
-        .map_err(|e| BackupExecError::Process(format!("tar stream join failed: {e}")))??;
+    if !matches!(upload_res, Ok(Ok(()))) {
+        tar_task.abort_now();
+    }
     upload_res
         .map_err(|_| BackupExecError::Timeout("docker upload RDB timed out".to_owned()))?
         .map_err(|err| {
@@ -1502,54 +1547,35 @@ async fn execute_valkey_docker_restore(
                 "docker upload RDB failed: {err}"
             )))
         })?;
+    tar_task
+        .await
+        .map_err(|e| BackupExecError::Process(format!("tar stream join failed: {e}")))??;
 
-    let verify_res: Result<(), BackupExecError> = async {
-        ctrl.start().await?;
-        poll_ping_until_pong(&ctrl).await?;
-        if ctrl.is_aof_active().await.unwrap_or(false) {
-            ctrl.bgrewriteaof().await?;
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(live_err) = verify_res {
-        if let Err(stop_err) = ctrl.stop().await {
+    if let Err(live_err) = verify_valkey_live_and_aof(&ctrl, false, deadline).await {
+        if let Err(stop_err) = ctrl.stop(DOCKER_LIFECYCLE_TIMEOUT).await {
             tracing::error!(error = %stop_err, "valkey docker stop before rollback failed");
         }
-        if had_pre_rdb {
-            match fs::read(&pre_tar_path) {
-                Ok(pre_bytes) => {
-                    match tokio::time::timeout(
-                        DOCKER_LIFECYCLE_TIMEOUT,
-                        client.upload_to_container(
-                            container,
-                            Some(UploadToContainerOptions {
-                                path: container_dir,
-                                ..Default::default()
-                            }),
-                            pre_bytes.into(),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            tracing::error!(error = %err, "valkey docker pre-restore RDB upload rollback failed");
-                        }
-                        Err(_) => {
-                            tracing::error!(
-                                "valkey docker pre-restore RDB upload rollback timed out"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "reading pre-restore tar for docker rollback failed");
-                }
+        if had_pre_rdb && let Ok(pre_bytes) = fs::read(&pre_tar_path) {
+            let rb_res = tokio::time::timeout(
+                DOCKER_LIFECYCLE_TIMEOUT,
+                client.upload_to_container(
+                    container,
+                    Some(UploadToContainerOptions {
+                        path: container_dir,
+                        ..Default::default()
+                    }),
+                    pre_bytes.into(),
+                ),
+            )
+            .await;
+            if !matches!(rb_res, Ok(Ok(()))) {
+                tracing::error!(
+                    ?rb_res,
+                    "valkey docker pre-restore RDB upload rollback failed"
+                );
             }
         }
-        if let Err(start_err) = ctrl.start().await {
+        if let Err(start_err) = ctrl.start(DOCKER_LIFECYCLE_TIMEOUT).await {
             tracing::error!(error = %start_err, "valkey docker start after rollback failed");
         }
         let msg = format!("valkey docker restore rolled back after readiness failure: {live_err}");

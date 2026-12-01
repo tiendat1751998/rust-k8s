@@ -6,21 +6,21 @@ use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{BackupJobPhase, BackupManifestInfo, DEFAULT_BACKUP_TIMEOUT_SECS};
+use common::{BackupJobPhase, BackupManifestInfo};
 use reqwest::Url;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::crypto_stream::decrypt_stream;
 use super::exec_transport::{
-    ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
+    AbortOnDrop, ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
 };
 use super::path_jail::verify_manifest_constant_time;
 use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    BlockingChannelWriter, ProgressReader, ProgressWriter, RestoreExecRequest,
-    execute_backup_sink_pipeline, is_missing_binary_error, resolve_agent_secret,
+    BlockingChannelWriter, DriverRestoreStream, ProgressReader, ProgressWriter, RestoreExecRequest,
+    execute_backup_sink_pipeline, is_missing_binary_error, remaining_budget, resolve_agent_secret,
 };
 use crate::docker_ops::DockerOps;
 
@@ -303,15 +303,19 @@ async fn run_mysql_query_with_fallback(
     query: &str,
     docker: Option<&DockerOps>,
     docker_sock_path: Option<PathBuf>,
+    deadline: tokio::time::Instant,
 ) -> Result<super::exec_transport::ExecOutput, BackupExecError> {
+    let timeout = MYSQL_META_TIMEOUT.min(remaining_budget(deadline, "mysql metadata query")?);
     let spec_mariadb =
         build_mysql_replica_check_spec(target_db, dsn, "mariadb", query, docker_sock_path.clone())?;
-    match run_captured_exec(spec_mariadb, docker, None, MYSQL_META_TIMEOUT).await {
+    match run_captured_exec(spec_mariadb, docker, None, timeout).await {
         Ok(out) => Ok(out),
         Err(err) if is_missing_binary_error(&err) => {
+            let fb_timeout =
+                MYSQL_META_TIMEOUT.min(remaining_budget(deadline, "mysql metadata query")?);
             let spec_mysql =
                 build_mysql_replica_check_spec(target_db, dsn, "mysql", query, docker_sock_path)?;
-            run_captured_exec(spec_mysql, docker, None, MYSQL_META_TIMEOUT).await
+            run_captured_exec(spec_mysql, docker, None, fb_timeout).await
         }
         Err(err) => Err(err),
     }
@@ -322,6 +326,7 @@ async fn resolve_mysql_client_binary(
     dsn: &str,
     docker: Option<&DockerOps>,
     docker_sock_path: Option<PathBuf>,
+    deadline: tokio::time::Instant,
 ) -> Result<&'static str, BackupExecError> {
     let (mut location, _) = parse_mysql_target(target_db)?;
     if let ExecLocation::Docker {
@@ -338,7 +343,8 @@ async fn resolve_mysql_client_binary(
         env: Vec::new(),
     };
     parse_mysql_dsn(dsn)?;
-    match run_captured_exec(spec_probe, docker, None, MYSQL_META_TIMEOUT).await {
+    let timeout = MYSQL_META_TIMEOUT.min(remaining_budget(deadline, "mysql client probe")?);
+    match run_captured_exec(spec_probe, docker, None, timeout).await {
         Ok(_) => Ok("mariadb"),
         Err(err) if is_missing_binary_error(&err) => Ok("mysql"),
         Err(err) => Err(err),
@@ -454,7 +460,7 @@ async fn spawn_dump_with_fallback(
     (
         Option<Zeroizing<Vec<u8>>>,
         mpsc::Receiver<Zeroizing<Vec<u8>>>,
-        tokio::task::JoinHandle<Result<(), BackupExecError>>,
+        AbortOnDrop<Result<(), BackupExecError>>,
     ),
     BackupExecError,
 > {
@@ -516,6 +522,7 @@ pub(crate) async fn execute_mysql_backup(
     opts: &BackupExecOptions,
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
+    deadline: tokio::time::Instant,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     let dsn = resolve_agent_secret(
         &req.secret_ref,
@@ -537,6 +544,7 @@ pub(crate) async fn execute_mysql_backup(
             "SHOW REPLICA STATUS\\G",
             opts.docker.as_ref(),
             opts.docker_sock_path.clone(),
+            deadline,
         )
         .await
         {
@@ -549,6 +557,7 @@ pub(crate) async fn execute_mysql_backup(
                     "SHOW SLAVE STATUS\\G",
                     opts.docker.as_ref(),
                     opts.docker_sock_path.clone(),
+                    deadline,
                 )
                 .await?
             }
@@ -563,9 +572,7 @@ pub(crate) async fn execute_mysql_backup(
         );
     }
 
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
+    let timeout = remaining_budget(deadline, "mysqldump")?;
     emitter.set_phase(BackupJobPhase::Dumping, None);
 
     let (first_chunk, mut stdout_rx, wait_task) = spawn_dump_with_fallback(
@@ -579,7 +586,7 @@ pub(crate) async fn execute_mysql_backup(
     .await?;
 
     let (tx_scan, rx_scan) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
-    let scan_task = tokio::spawn(async move {
+    let scan_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut scanner = MysqlDumpMetadataScanner::new();
         if let Some(first) = first_chunk {
             scanner.feed_chunk(&first);
@@ -594,7 +601,7 @@ pub(crate) async fn execute_mysql_backup(
             }
         }
         Ok(scanner.finish())
-    });
+    }));
 
     let producer_check = async move {
         wait_task
@@ -618,6 +625,7 @@ pub(crate) async fn execute_mysql_backup(
             "SHOW BINARY LOG STATUS\\G",
             opts.docker.as_ref(),
             opts.docker_sock_path.clone(),
+            deadline,
         )
         .await
         {
@@ -630,6 +638,7 @@ pub(crate) async fn execute_mysql_backup(
                     "SHOW MASTER STATUS\\G",
                     opts.docker.as_ref(),
                     opts.docker_sock_path.clone(),
+                    deadline,
                 )
                 .await
                 {
@@ -658,6 +667,7 @@ pub(crate) async fn execute_mysql_backup(
             "SELECT @@GLOBAL.gtid_executed;",
             opts.docker.as_ref(),
             opts.docker_sock_path.clone(),
+            deadline,
         )
         .await
         {
@@ -1366,19 +1376,24 @@ pub(crate) async fn execute_mysql_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
 ) -> Result<String, BackupExecError> {
+    let DriverRestoreStream {
+        rx_in,
+        priv_key,
+        expected_manifest,
+        deadline,
+    } = stream;
     let ws_id = cfg.workspace_id;
     let source_run_id = req.source_run_id;
 
     if req.dry_run {
+        let _ = remaining_budget(deadline, "mysql dry_run restore")?;
         emitter.set_phase(BackupJobPhase::Verifying, None);
         let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
         let val_emitter = emitter.clone();
-        let dec_task = tokio::task::spawn_blocking(move || {
+        let dec_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
             let mut writer = BlockingChannelWriter(tx_plain);
             decrypt_stream(
                 BlockingChannelReader::new(rx_in),
@@ -1388,15 +1403,22 @@ pub(crate) async fn execute_mysql_restore(
                 &priv_key,
             )
             .map_err(BackupExecError::from)
-        });
-        let val_task = tokio::task::spawn_blocking(move || {
+        }));
+        let val_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
             let rdr = ProgressReader {
                 inner: BlockingChannelReader::new(rx_plain),
                 emitter: val_emitter,
             };
             validate_mysql_dump_stream(rdr)
-        });
-        let (dec_join, val_join) = tokio::join!(dec_task, val_task);
+        }));
+        let (dec_join, val_join) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(dec_task, val_task) })
+                .await
+                .map_err(|_| {
+                    BackupExecError::Timeout(
+                        "mysql dry_run validation exceeded backup timeout deadline".to_owned(),
+                    )
+                })?;
         let dec_stats = dec_join
             .map_err(|e| BackupExecError::Process(format!("mysql decrypt join failed: {e}")))??;
         let dry_stats = val_join
@@ -1418,6 +1440,7 @@ pub(crate) async fn execute_mysql_restore(
         &dsn,
         opts.docker.as_ref(),
         opts.docker_sock_path.clone(),
+        deadline,
     )
     .await?;
     let spec = build_mysql_restore_exec_spec(
@@ -1426,9 +1449,7 @@ pub(crate) async fn execute_mysql_restore(
         binary,
         opts.docker_sock_path.clone(),
     )?;
-    let timeout = Duration::from_secs(u64::from(
-        opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-    ));
+    let remaining = remaining_budget(deadline, "mysql restore")?;
 
     emitter.set_phase(BackupJobPhase::Restoring, None);
     let (tx_plain, rx_plain) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
@@ -1437,7 +1458,7 @@ pub(crate) async fn execute_mysql_restore(
     let strip_definer = opts.driver_options.strip_definer;
     let rest_emitter = emitter.clone();
 
-    let dec_task = tokio::task::spawn_blocking(move || {
+    let mut dec_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         let mut writer = BlockingChannelWriter(tx_plain);
         decrypt_stream(
             BlockingChannelReader::new(rx_in),
@@ -1447,8 +1468,8 @@ pub(crate) async fn execute_mysql_restore(
             &priv_key,
         )
         .map_err(BackupExecError::from)
-    });
-    let filter_task = tokio::task::spawn_blocking(move || {
+    }));
+    let mut filter_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
         let w = ProgressWriter {
             inner: BufWriter::with_capacity(
                 MYSQL_STREAM_CHUNK_BYTES,
@@ -1462,20 +1483,37 @@ pub(crate) async fn execute_mysql_restore(
             strip_gtid,
             strip_definer,
         )
-    });
+    }));
 
-    let mut handle =
-        spawn_streaming_exec(spec, opts.docker.as_ref(), Some(rx_sql), timeout).await?;
-    while handle.stdout_rx.recv().await.is_some() {}
+    let exec_res: Result<(), BackupExecError> = match tokio::time::timeout_at(deadline, async {
+        let mut handle =
+            spawn_streaming_exec(spec, opts.docker.as_ref(), Some(rx_sql), remaining).await?;
+        while handle.stdout_rx.recv().await.is_some() {}
+        handle
+            .wait_task
+            .await
+            .map_err(|e| BackupExecError::Process(format!("mysql restore join failed: {e}")))?
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(BackupExecError::Timeout(
+            "mysql restore execution exceeded backup timeout deadline".to_owned(),
+        )),
+    };
 
-    let (wait_join, dec_join, filter_join) = tokio::join!(handle.wait_task, dec_task, filter_task);
+    if let Err(err) = exec_res {
+        filter_task.abort_now();
+        dec_task.abort_now();
+        return Err(err);
+    }
+
+    let (dec_join, filter_join) = tokio::join!(dec_task, filter_task);
     let dec_stats = dec_join
         .map_err(|e| BackupExecError::Process(format!("mysql decrypt join failed: {e}")))??;
     verify_manifest_constant_time(&dec_stats.sha256_manifest, &expected_manifest)?;
     filter_join
         .map_err(|e| BackupExecError::Process(format!("mysql filter join failed: {e}")))??;
-    wait_join
-        .map_err(|e| BackupExecError::Process(format!("mysql restore join failed: {e}")))??;
 
     Ok(format!("mysql live restore via {binary} completed"))
 }

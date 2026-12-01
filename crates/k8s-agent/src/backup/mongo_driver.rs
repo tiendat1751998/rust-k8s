@@ -8,7 +8,7 @@ use std::time::Duration;
 
 #[cfg(any(unix, test, feature = "test-support"))]
 use common::InStreamRedactor;
-use common::{BackupJobPhase, BackupManifestInfo, DEFAULT_BACKUP_TIMEOUT_SECS};
+use common::{BackupJobPhase, BackupManifestInfo};
 use reqwest::Url;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::crypto_stream::decrypt_stream;
 use super::exec_transport::{
-    ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
+    AbortOnDrop, ExecLocation, ExecSpec, ExecTarget, run_captured_exec, spawn_streaming_exec,
 };
 use super::path_jail::verify_manifest_constant_time;
 #[cfg(any(unix, test, feature = "test-support"))]
@@ -24,8 +24,8 @@ use super::resolve_bollard_client_shared;
 use super::storage_guard::BackupProgressEmitter;
 use super::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, BlockingChannelReader,
-    BlockingChannelWriter, ProgressWriter, RestoreExecRequest, execute_backup_sink_pipeline,
-    resolve_agent_secret,
+    BlockingChannelWriter, DriverRestoreStream, ProgressWriter, RestoreExecRequest,
+    execute_backup_sink_pipeline, remaining_budget, resolve_agent_secret,
 };
 use crate::docker_ops::DockerOps;
 
@@ -336,9 +336,12 @@ impl DockerMongoConfigGuard {
         docker: Option<DockerOps>,
         dsn: &str,
         run_id: common::BackupRunId,
+        deadline: tokio::time::Instant,
     ) -> Result<Self, BackupExecError> {
         use bollard::container::UploadToContainerOptions;
 
+        let upload_timeout =
+            DOCKER_ARCHIVE_TIMEOUT.min(remaining_budget(deadline, "mongo config upload")?);
         let filename = format!(".k8s-mongo-{run_id}-{}.yaml", Uuid::new_v4().simple());
         let container_cfg_path = format!("/tmp/{filename}");
         let yaml_bytes = build_mongo_config_yaml_bytes(dsn)?;
@@ -347,7 +350,7 @@ impl DockerMongoConfigGuard {
 
         let client = resolve_bollard_client_shared(docker.as_ref(), socket_path.as_deref())?;
         let upload_res = tokio::time::timeout(
-            DOCKER_ARCHIVE_TIMEOUT,
+            upload_timeout,
             client.upload_to_container(
                 &container,
                 Some(UploadToContainerOptions {
@@ -463,13 +466,15 @@ async fn prepare_mongo_config_handle(
     dsn: &str,
     docker: Option<&DockerOps>,
     run_id: common::BackupRunId,
+    deadline: tokio::time::Instant,
 ) -> Result<(MongoConfigHandle, String), BackupExecError> {
     match location {
         ExecLocation::Host => {
-            let guard = tokio::task::spawn_blocking({
+            remaining_budget(deadline, "mongo config prepare")?;
+            let guard = AbortOnDrop::new(tokio::task::spawn_blocking({
                 let uri = Zeroizing::new(dsn.to_owned());
                 move || MongoHostConfigGuard::create(&uri)
-            })
+            }))
             .await
             .map_err(|e| {
                 BackupExecError::Process(format!("mongo config guard join failed: {e}"))
@@ -489,6 +494,7 @@ async fn prepare_mongo_config_handle(
                     docker.cloned(),
                     dsn,
                     run_id,
+                    deadline,
                 )
                 .await?;
                 let path = guard.container_path().to_owned();
@@ -496,6 +502,7 @@ async fn prepare_mongo_config_handle(
             }
             #[cfg(not(any(unix, test, feature = "test-support")))]
             {
+                remaining_budget(deadline, "mongo docker config")?;
                 Err(BackupExecError::InvalidInput(format!(
                     "mongo docker target '{container}' (run={run_id}, custom_sock={}, docker_client={}) requires Unix Docker daemon",
                     socket_path.is_some(),
@@ -672,6 +679,7 @@ pub(crate) async fn execute_mongo_backup(
     opts: &BackupExecOptions,
     pub_key: [u8; 32],
     emitter: &BackupProgressEmitter,
+    deadline: tokio::time::Instant,
 ) -> Result<BackupManifestInfo, BackupExecError> {
     let mut dsn = resolve_agent_secret(
         &req.secret_ref,
@@ -699,11 +707,13 @@ pub(crate) async fn execute_mongo_backup(
             &dsn,
             opts.docker_sock_path.clone(),
         )?;
+        let lag_timeout =
+            MONGO_REPLICA_TIMEOUT.min(remaining_budget(deadline, "mongo replica preflight")?);
         let out = run_captured_exec(
             mongosh_spec,
             opts.docker.as_ref(),
             Some(js_stdin.as_bytes()),
-            MONGO_REPLICA_TIMEOUT,
+            lag_timeout,
         )
         .await?;
         let stdout_str = String::from_utf8_lossy(&out.stdout);
@@ -720,7 +730,8 @@ pub(crate) async fn execute_mongo_backup(
     }
 
     let (cfg_handle, cfg_path) =
-        prepare_mongo_config_handle(&location, &dsn, opts.docker.as_ref(), req.run_id).await?;
+        prepare_mongo_config_handle(&location, &dsn, opts.docker.as_ref(), req.run_id, deadline)
+            .await?;
     dsn.zeroize();
 
     let run_res = async {
@@ -731,9 +742,7 @@ pub(crate) async fn execute_mongo_backup(
             opts.docker_sock_path.clone(),
         )?;
 
-        let timeout = Duration::from_secs(u64::from(
-            opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-        ));
+        let timeout = remaining_budget(deadline, "mongodump")?;
         emitter.set_phase(BackupJobPhase::Dumping, None);
         let handle = spawn_streaming_exec(spec, opts.docker.as_ref(), None, timeout).await?;
         let wait_task = handle.wait_task;
@@ -768,11 +777,15 @@ pub(crate) async fn execute_mongo_restore(
     cfg: &BackupRuntimeConfig,
     req: &RestoreExecRequest,
     opts: &BackupExecOptions,
-    rx_in: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    priv_key: Zeroizing<[u8; 32]>,
-    expected_manifest: [u8; 32],
+    stream: DriverRestoreStream,
     emitter: &BackupProgressEmitter,
 ) -> Result<String, BackupExecError> {
+    let DriverRestoreStream {
+        rx_in,
+        priv_key,
+        expected_manifest,
+        deadline,
+    } = stream;
     let mut dsn = resolve_agent_secret(
         &req.secret_ref,
         cfg.secrets_env_path.as_deref(),
@@ -789,7 +802,8 @@ pub(crate) async fn execute_mongo_restore(
     }
 
     let (cfg_handle, cfg_path) =
-        prepare_mongo_config_handle(&location, &dsn, opts.docker.as_ref(), req.run_id).await?;
+        prepare_mongo_config_handle(&location, &dsn, opts.docker.as_ref(), req.run_id, deadline)
+            .await?;
     let spec_res = build_mongorestore_exec_spec(
         &req.target_path_or_db,
         &dsn,
@@ -802,9 +816,7 @@ pub(crate) async fn execute_mongo_restore(
 
     let run_res = async {
         let spec = spec_res?;
-        let timeout = Duration::from_secs(u64::from(
-            opts.timeout_secs.unwrap_or(DEFAULT_BACKUP_TIMEOUT_SECS),
-        ));
+        let remaining = remaining_budget(deadline, "mongorestore")?;
         if req.dry_run {
             emitter.set_phase(BackupJobPhase::Verifying, None);
         } else {
@@ -816,7 +828,7 @@ pub(crate) async fn execute_mongo_restore(
         let source_run_id = req.source_run_id;
         let prog_emitter = emitter.clone();
 
-        let dec_task = tokio::task::spawn_blocking(move || {
+        let mut dec_task = AbortOnDrop::new(tokio::task::spawn_blocking(move || {
             let mut writer = ProgressWriter {
                 inner: BlockingChannelWriter(tx_plain),
                 emitter: prog_emitter,
@@ -829,19 +841,33 @@ pub(crate) async fn execute_mongo_restore(
                 &priv_key,
             )
             .map_err(BackupExecError::from)
-        });
+        }));
 
-        let mut handle =
-            spawn_streaming_exec(spec, opts.docker.as_ref(), Some(rx_plain), timeout).await?;
-        while handle.stdout_rx.recv().await.is_some() {}
+        let exec_res: Result<(), BackupExecError> = match tokio::time::timeout_at(deadline, async {
+            let mut handle =
+                spawn_streaming_exec(spec, opts.docker.as_ref(), Some(rx_plain), remaining).await?;
+            while handle.stdout_rx.recv().await.is_some() {}
+            handle.wait_task.await.map_err(|e| {
+                BackupExecError::Process(format!("mongorestore wait join failed: {e}"))
+            })?
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(BackupExecError::Timeout(
+                "mongorestore execution exceeded backup timeout deadline".to_owned(),
+            )),
+        };
 
-        let (wait_join, dec_join) = tokio::join!(handle.wait_task, dec_task);
-        let dec_stats = dec_join
+        if let Err(err) = exec_res {
+            dec_task.abort_now();
+            return Err(err);
+        }
+
+        let dec_stats = dec_task
+            .await
             .map_err(|e| BackupExecError::Process(format!("mongo decrypt join failed: {e}")))??;
         verify_manifest_constant_time(&dec_stats.sha256_manifest, &expected_manifest)?;
-        wait_join.map_err(|e| {
-            BackupExecError::Process(format!("mongorestore wait join failed: {e}"))
-        })??;
 
         Ok(format!(
             "mongodb mongorestore completed (dry_run={})",

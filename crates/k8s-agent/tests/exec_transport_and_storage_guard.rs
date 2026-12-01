@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-support")]
 use std::sync::Arc;
+#[cfg(feature = "test-support")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,8 @@ use k8s_agent::backup::exec_transport::{
     spawn_streaming_exec, validate_container_name,
 };
 use k8s_agent::backup::pg_driver::{
-    build_pg_dump_exec_spec, build_pg_restore_exec_spec, parse_pg_replica_status,
+    build_pg_dump_exec_spec, build_pg_replica_check_spec, build_pg_restore_exec_spec,
+    parse_pg_replica_status,
 };
 use k8s_agent::backup::storage_guard::{
     BackupProgressEmitter, BwLimitedReader, BwLimitedWriter, DiskHeadroomStats,
@@ -31,6 +34,8 @@ use k8s_agent::backup::{
     BackupExecError, BackupExecOptions, BackupRequest, BackupRuntimeConfig, build_pg_dump_spec,
     build_pg_restore_spec, execute_run_backup_with_options,
 };
+#[cfg(feature = "test-support")]
+use k8s_agent::backup::{RestoreExecRequest, execute_run_restore_with_options};
 use k8s_agent::config::AgentConfig;
 use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler, StreamRegistry};
 #[cfg(feature = "test-support")]
@@ -1189,4 +1194,529 @@ async fn dispatcher_wires_progress_frames_bwlimit_and_timeout_end_to_end() {
         huge_floor_err,
         BackupExecError::InsufficientDiskSpace(_)
     ));
+}
+
+#[test]
+fn pg_command_spec_redacts_all_env_and_includes_no_password_flag() {
+    let dsn = "postgres://bk_user:SuperSecretPass99@db.internal:5432/prod_db?sslmode=require";
+
+    let dump = build_pg_dump_spec("prod_db", dsn).unwrap();
+    let live_restore = build_pg_restore_spec("prod_db", dsn, false).unwrap();
+    let dry_restore = build_pg_restore_spec("prod_db", dsn, true).unwrap();
+    let replica_check = build_pg_replica_check_spec("prod_db", dsn, None).unwrap();
+
+    for spec in [&dump, &live_restore, &dry_restore] {
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        for leaked in [
+            "SuperSecretPass99",
+            "bk_user",
+            "db.internal",
+            "5432",
+            "require",
+        ] {
+            assert!(
+                !dbg.contains(leaked),
+                "PgCommandSpec Debug output leaked `{leaked}`: {dbg}"
+            );
+        }
+        assert!(spec.args.contains(&"--no-password".to_owned()));
+    }
+    assert!(replica_check.args.contains(&"--no-password".to_owned()));
+    let replica_dbg = format!("{replica_check:?}");
+    for leaked in [
+        "SuperSecretPass99",
+        "bk_user",
+        "db.internal",
+        "prod_db",
+        "5432",
+    ] {
+        assert!(
+            !replica_dbg.contains(leaked),
+            "ExecSpec Debug output leaked `{leaked}`: {replica_dbg}"
+        );
+    }
+
+    assert!(ValkeyTarget::parse("docker:valkey-1:\\\\tmp\\\\dump.rdb").is_err());
+    assert!(ValkeyTarget::parse("docker:valkey-1://?/C:/dump.rdb").is_err());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn pg_restore_docker_exec_streams_stdin_with_single_transaction_and_cleans_staging() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex, watch};
+
+    let tmp = TempDirGuard::new("pg_restore_e2e");
+    let nfs_dir = tmp.path().join("nfs");
+    fs::create_dir_all(&nfs_dir).unwrap();
+
+    let payload: Vec<u8> = (0..(192 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected_payload = payload.clone();
+    let captured_create_cmd = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_stdin = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (restore_stdin_tx, restore_stdin_rx) = watch::channel(false);
+    let exec_counter = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_cmd = Arc::clone(&captured_create_cmd);
+    let srv_stdin = Arc::clone(&captured_stdin);
+    let srv_counter = Arc::clone(&exec_counter);
+    let srv_payload = Arc::new(payload);
+
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let srv_cmd = Arc::clone(&srv_cmd);
+            let srv_stdin = Arc::clone(&srv_stdin);
+            let srv_done_tx = restore_stdin_tx.clone();
+            let mut srv_done_rx = restore_stdin_rx.clone();
+            let srv_counter = Arc::clone(&srv_counter);
+            let srv_payload = Arc::clone(&srv_payload);
+
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let route = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("Content-Length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hdr_end + content_len {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+
+                if method == "POST" && route.ends_with("/containers/pg-restore-box/exec") {
+                    if let Ok(json_body) =
+                        serde_json::from_slice::<serde_json::Value>(&buf[hdr_end..])
+                    {
+                        srv_cmd.lock().await.push(json_body);
+                    }
+                    let id = srv_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = serde_json::json!({"Id": format!("ex-{id}")}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && route.ends_with("/exec/ex-1/start") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                        .await;
+                    let mut frame = vec![1u8, 0, 0, 0];
+                    frame.extend_from_slice(&(srv_payload.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&srv_payload);
+                    let _ = sock.write_all(&frame).await;
+                    let _ = sock.flush().await;
+                } else if method == "POST" && route.ends_with("/exec/ex-2/start") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                        .await;
+                    let mut received = buf[hdr_end + content_len..].to_vec();
+                    let mut rbuf = [0u8; 8192];
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut rbuf))
+                            .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                received.extend_from_slice(&rbuf[..n]);
+                                if received.len() >= srv_payload.len() {
+                                    break;
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    *srv_stdin.lock().await = received;
+                    let out = b"pg_restore: committed\n";
+                    let mut frame = vec![1u8, 0, 0, 0];
+                    frame.extend_from_slice(&(out.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(out);
+                    let _ = sock.write_all(&frame).await;
+                    let _ = sock.flush().await;
+                    let _ = srv_done_tx.send(true);
+                } else if method == "GET" && route.ends_with("/exec/ex-1/json") {
+                    let body = serde_json::json!({"Running": false, "ExitCode": 0}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && route.ends_with("/exec/ex-2/json") {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        srv_done_rx.wait_for(|&done| done),
+                    )
+                    .await;
+                    let body = serde_json::json!({"Running": false, "ExitCode": 0}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk);
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        "PG_DSN".to_owned(),
+        SecretString::from("postgres://bk:RestoreSecret88@127.0.0.1:5432/appdb"),
+    );
+
+    let cfg = BackupRuntimeConfig {
+        workspace_id: WorkspaceId::new_v4(),
+        secrets_env_path: None,
+        s3_writer: None,
+        aws_creds: None,
+        secret_overrides: overrides,
+        allowed_volume_roots: Vec::new(),
+        allowed_local_nfs_roots: vec![nfs_dir.clone()],
+    };
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(5))
+            .unwrap();
+
+    let backup_run_id = BackupRunId::new_v4();
+    let manifest = execute_run_backup_with_options(
+        &cfg,
+        BackupRequest {
+            run_id: backup_run_id,
+            policy_id: PolicyId::new_v4(),
+            driver: BackupDriver::Postgres,
+            target_path_or_db: "docker:pg-restore-box/appdb".to_owned(),
+            secret_ref: SecretRefName::parse("env:PG_DSN").unwrap(),
+            x25519_public_key: hex::encode(pk.as_bytes()),
+            dest_kind: BackupDestKind::LocalNfs,
+            dest_uri: nfs_dir.to_string_lossy().into_owned(),
+        },
+        BackupExecOptions {
+            docker: Some(docker.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let restore_run_id = BackupRunId::new_v4();
+    let (prog_tx, mut prog_rx) = mpsc::channel(64);
+    let restore_msg = execute_run_restore_with_options(
+        &cfg,
+        RestoreExecRequest {
+            run_id: restore_run_id,
+            source_run_id: backup_run_id,
+            driver: BackupDriver::Postgres,
+            target_path_or_db: "docker:pg-restore-box/appdb".to_owned(),
+            secret_ref: SecretRefName::parse("env:PG_DSN").unwrap(),
+            x25519_private_key: SecretString::from(hex::encode(sk.to_bytes())),
+            dest_kind: BackupDestKind::LocalNfs,
+            artifact_uri: manifest.artifact_uri.clone(),
+            presigned_get_url: None,
+            expected_sha256_manifest: Some(manifest.sha256_manifest),
+            dry_run: false,
+        },
+        BackupExecOptions {
+            docker: Some(docker),
+            progress_tx: Some(prog_tx),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(restore_msg.contains("dry_run=false"));
+    let got_stdin = captured_stdin.lock().await.clone();
+    assert_eq!(got_stdin.len(), expected_payload.len());
+    assert_eq!(got_stdin, expected_payload);
+
+    let cmds = captured_create_cmd.lock().await;
+    let restore_exec = &cmds[1];
+    assert_eq!(
+        restore_exec["Cmd"],
+        serde_json::json!([
+            "pg_restore",
+            "--single-transaction",
+            "--clean",
+            "--if-exists",
+            "--no-owner",
+            "--no-password",
+            "--dbname=appdb"
+        ])
+    );
+    assert_eq!(restore_exec["AttachStdin"], serde_json::json!(true));
+    let env_list = restore_exec["Env"].as_array().unwrap();
+    assert!(
+        env_list
+            .iter()
+            .any(|v| v.as_str() == Some("PGPASSWORD=RestoreSecret88"))
+    );
+
+    let mut phases = Vec::new();
+    while let Ok(frame) = prog_rx.try_recv() {
+        phases.push(frame.decode_backup_progress().unwrap().phase);
+    }
+    assert!(phases.contains(&BackupJobPhase::Preflight));
+    assert!(phases.contains(&BackupJobPhase::Restoring));
+    assert!(phases.contains(&BackupJobPhase::Completed));
+
+    let pg_staging = std::env::temp_dir().join("agent_restore_staging");
+    if pg_staging.exists() {
+        let prefix = format!(".k8s-pg-restore-{restore_run_id}-");
+        let leftovers: Vec<_> = fs::read_dir(&pg_staging)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected staged pg dump file cleanup, found {leftovers:?}"
+        );
+    }
+
+    srv_handle.abort();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn outer_timeout_cancels_pg_restore_aborts_stream_and_cleans_staging() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    let tmp = TempDirGuard::new("pg_timeout_cancel");
+    let nfs_dir = tmp.path().join("nfs");
+    fs::create_dir_all(&nfs_dir).unwrap();
+
+    let (dropped_tx, mut dropped_rx) = watch::channel(false);
+    let exec_counter = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_counter = Arc::clone(&exec_counter);
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let srv_counter = Arc::clone(&srv_counter);
+            let srv_dropped_tx = dropped_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let route = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+
+                if method == "POST" && route.ends_with("/containers/pg-slow/exec") {
+                    let id = srv_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = serde_json::json!({"Id": format!("ex-{id}")}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "POST" && route.ends_with("/exec/ex-1/start") {
+                    // Instant pg_dump producing a 128 KiB artifact.
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                        .await;
+                    let payload = vec![0x77u8; 128 * 1024];
+                    let mut frame = vec![1u8, 0, 0, 0];
+                    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&payload);
+                    let _ = sock.write_all(&frame).await;
+                    let _ = sock.flush().await;
+                } else if method == "POST" && route.ends_with("/exec/ex-2/start") {
+                    // pg_restore streams keepalive stdout until cancelled client drops stream.
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                        .await;
+                    let heartbeat = [1u8, 0, 0, 0, 0, 0, 0, 1, b'\n'];
+                    for _ in 0..100 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if sock.write_all(&heartbeat).await.is_err() || sock.flush().await.is_err()
+                        {
+                            let _ = srv_dropped_tx.send(true);
+                            break;
+                        }
+                    }
+                } else if method == "GET" && route.ends_with("/exec/ex-2/json") {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let body = serde_json::json!({"Running": true, "ExitCode": 0}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if method == "GET" && route.ends_with("/json") {
+                    let body = serde_json::json!({"Running": false, "ExitCode": 0}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk);
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        "PG_DSN".to_owned(),
+        SecretString::from("postgres://bk:SlowPass@127.0.0.1:5432/slowdb"),
+    );
+
+    let cfg = BackupRuntimeConfig {
+        workspace_id: WorkspaceId::new_v4(),
+        secrets_env_path: None,
+        s3_writer: None,
+        aws_creds: None,
+        secret_overrides: overrides,
+        allowed_volume_roots: Vec::new(),
+        allowed_local_nfs_roots: vec![nfs_dir.clone()],
+    };
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(5))
+            .unwrap();
+
+    let valid_run_id = BackupRunId::new_v4();
+    let manifest = execute_run_backup_with_options(
+        &cfg,
+        BackupRequest {
+            run_id: valid_run_id,
+            policy_id: PolicyId::new_v4(),
+            driver: BackupDriver::Postgres,
+            target_path_or_db: "docker:pg-slow/slowdb".to_owned(),
+            secret_ref: SecretRefName::parse("env:PG_DSN").unwrap(),
+            x25519_public_key: hex::encode(pk.as_bytes()),
+            dest_kind: BackupDestKind::LocalNfs,
+            dest_uri: nfs_dir.to_string_lossy().into_owned(),
+        },
+        BackupExecOptions {
+            docker: Some(docker.clone()),
+            timeout_secs: Some(60),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verify outer caller cancellation (`tokio::time::timeout`) drops pg_restore Docker stream
+    // immediately and cleans up `.k8s-pg-restore-*` staging files with zero leaked open handles.
+    let restore_run_id = BackupRunId::new_v4();
+    let started = Instant::now();
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(450),
+        execute_run_restore_with_options(
+            &cfg,
+            RestoreExecRequest {
+                run_id: restore_run_id,
+                source_run_id: valid_run_id,
+                driver: BackupDriver::Postgres,
+                target_path_or_db: "docker:pg-slow/slowdb".to_owned(),
+                secret_ref: SecretRefName::parse("env:PG_DSN").unwrap(),
+                x25519_private_key: SecretString::from(hex::encode(sk.to_bytes())),
+                dest_kind: BackupDestKind::LocalNfs,
+                artifact_uri: manifest.artifact_uri,
+                presigned_get_url: None,
+                expected_sha256_manifest: Some(manifest.sha256_manifest),
+                dry_run: false,
+            },
+            BackupExecOptions {
+                docker: Some(docker),
+                timeout_secs: Some(60),
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
+
+    assert!(
+        cancelled.is_err(),
+        "expected outer caller timeout to cancel long pg_restore"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "outer timeout took too long: {:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        dropped_rx.wait_for(|&dropped| dropped),
+    )
+    .await
+    .expect("cancelled pg_restore did not drop Docker exec stream")
+    .unwrap();
+
+    let pg_staging = std::env::temp_dir().join("agent_restore_staging");
+    if pg_staging.exists() {
+        let prefix = format!(".k8s-pg-restore-{restore_run_id}-");
+        let leftovers: Vec<_> = fs::read_dir(&pg_staging)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected staged pg dump cleanup after outer cancellation, found {leftovers:?}"
+        );
+    }
+
+    srv_handle.abort();
 }

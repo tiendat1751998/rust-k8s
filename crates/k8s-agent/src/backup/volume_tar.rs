@@ -446,8 +446,11 @@ where
         )
     })?;
     let pre_restore = parent.join(format!(".pre-restore.{run_id}"));
-    if fs::symlink_metadata(&pre_restore).is_ok() {
-        fs::remove_dir_all(&pre_restore)?;
+    if fs::symlink_metadata(&pre_restore).is_ok()
+        && let Err(err) = fs::remove_dir_all(&pre_restore)
+    {
+        guard.0 = Some(staging);
+        return Err(err);
     }
 
     match fs::symlink_metadata(target_dir) {

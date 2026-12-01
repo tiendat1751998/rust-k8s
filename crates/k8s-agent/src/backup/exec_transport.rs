@@ -1,6 +1,9 @@
 //! Unified shell-free Host CLI (`nice`/`ionice`) and `bollard` Docker Exec streaming transport.
 
 use core::fmt;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 #[cfg(any(unix, test, feature = "test-support"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -11,7 +14,7 @@ use common::{InStreamRedactor, ValidatedUnitName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::BackupExecError;
@@ -144,9 +147,14 @@ impl ValkeyTarget {
                 )
             })?;
             let container = validate_container_name(raw_container)?.to_owned();
-            if !raw_path.starts_with('/') || raw_path.split('/').any(|seg| seg == "..") {
+            if !raw_path.starts_with('/')
+                || raw_path.starts_with("//?/")
+                || raw_path.contains('\\')
+                || raw_path.split('/').any(|seg| seg == "..")
+            {
                 return Err(BackupExecError::InvalidInput(
-                    "docker valkey RDB path must be an absolute Unix path without '..'".to_owned(),
+                    "docker valkey RDB path must be an absolute Unix path without '..' or '\\'"
+                        .to_owned(),
                 ));
             }
             return Ok(Self::Docker {
@@ -247,10 +255,50 @@ pub struct ExecOutput {
     pub stderr_redacted: String,
 }
 
+/// `JoinHandle` wrapper that immediately aborts the spawned task if dropped before completion.
+pub struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    pub fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub fn abort_now(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(handle) = self.0.as_mut() else {
+            return Poll::Pending;
+        };
+        match Pin::new(handle).poll(cx) {
+            Poll::Ready(res) => {
+                self.0 = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Streaming command handle yielding bounded `64 KB` stdout chunks alongside completion status.
 pub struct StreamingExec {
     pub stdout_rx: mpsc::Receiver<Zeroizing<Vec<u8>>>,
-    pub wait_task: JoinHandle<Result<(), BackupExecError>>,
+    pub wait_task: AbortOnDrop<Result<(), BackupExecError>>,
 }
 
 /// Wraps host command argv with `nice -n 10` and optional `ionice -c 2 -n 7` without shell invocation.
@@ -346,16 +394,20 @@ pub async fn run_captured_exec(
     let stdin_rx = if let Some(bytes) = stdin_bytes {
         let (tx, rx) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
         let owned = Zeroizing::new(bytes.to_vec());
-        tokio::spawn(async move {
+        let feed_guard = AbortOnDrop::new(tokio::spawn(async move {
             for chunk in owned.chunks(EXEC_CHUNK_BYTES) {
                 if tx.send(Zeroizing::new(chunk.to_vec())).await.is_err() {
                     break;
                 }
             }
-        });
-        Some(rx)
+        }));
+        Some((rx, feed_guard))
     } else {
         None
+    };
+    let (stdin_rx, _stdin_feed_guard) = match stdin_rx {
+        Some((rx, guard)) => (Some(rx), Some(guard)),
+        None => (None, None),
     };
 
     let mut handle = spawn_streaming_exec(spec, docker, stdin_rx, timeout).await?;
@@ -432,11 +484,11 @@ fn spawn_host_streaming_exec(
     let (tx_out, rx_out) = mpsc::channel::<Zeroizing<Vec<u8>>>(4);
     let program_name = spec.program;
 
-    let wait_task = tokio::spawn(async move {
-        let stdout_task = tokio::spawn(pump_host_stdout(stdout_pipe, tx_out));
-        let stderr_task = tokio::spawn(read_bounded_stderr(stderr_pipe));
+    let wait_task = AbortOnDrop::new(tokio::spawn(async move {
+        let stdout_task = AbortOnDrop::new(tokio::spawn(pump_host_stdout(stdout_pipe, tx_out)));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded_stderr(stderr_pipe)));
         let mut stdin_task = stdin_rx.zip(stdin_pipe).map(|(mut rx, mut pipe)| {
-            tokio::spawn(async move {
+            AbortOnDrop::new(tokio::spawn(async move {
                 while let Some(chunk) = rx.recv().await {
                     if pipe.write_all(&chunk).await.is_err() {
                         break;
@@ -448,7 +500,7 @@ fn spawn_host_streaming_exec(
                 if let Err(err) = pipe.shutdown().await {
                     tracing::debug!(error = %err, "host exec stdin shutdown failed");
                 }
-            })
+            }))
         });
 
         let wait_fut = async {
@@ -472,8 +524,8 @@ fn spawn_host_streaming_exec(
         let (status, stderr_raw) = match tokio::time::timeout(timeout, wait_fut).await {
             Ok(res) => res?,
             Err(_) => {
-                if let Some(st) = stdin_task.take() {
-                    st.abort();
+                if let Some(mut st) = stdin_task.take() {
+                    st.abort_now();
                 }
                 if let Err(err) = child.kill().await {
                     tracing::debug!(program = %program_name, error = %err, "kill timed-out host process failed");
@@ -497,7 +549,7 @@ fn spawn_host_streaming_exec(
             )));
         }
         Ok(())
-    });
+    }));
 
     Ok(StreamingExec {
         stdout_rx: rx_out,
@@ -626,8 +678,8 @@ async fn spawn_docker_streaming_exec(
     let exec_id = created.id;
     let program_name = spec.program;
 
-    let wait_task = tokio::spawn(async move {
-        let mut stdin_task = tokio::spawn(async move {
+    let wait_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut stdin_task = AbortOnDrop::new(tokio::spawn(async move {
             if let Some(mut rx) = stdin_rx {
                 while let Some(chunk) = rx.recv().await {
                     if input.write_all(&chunk).await.is_err() {
@@ -641,16 +693,16 @@ async fn spawn_docker_streaming_exec(
             if let Err(err) = input.shutdown().await {
                 tracing::debug!(error = %err, "docker exec stdin shutdown failed");
             }
-        });
+        }));
 
         let mut stderr_buf = Zeroizing::new(Vec::new());
         let io_fut = async {
-            while let Some(item) = output.next().await {
+            'stream: while let Some(item) = output.next().await {
                 match item {
                     Ok(LogOutput::StdOut { message } | LogOutput::Console { message }) => {
                         for chunk in message.chunks(EXEC_CHUNK_BYTES) {
                             if tx_out.send(Zeroizing::new(chunk.to_vec())).await.is_err() {
-                                break;
+                                break 'stream;
                             }
                         }
                     }
@@ -674,14 +726,14 @@ async fn spawn_docker_streaming_exec(
         let io_res = match tokio::time::timeout(timeout, io_fut).await {
             Ok(res) => res,
             Err(_) => {
-                stdin_task.abort();
+                stdin_task.abort_now();
                 return Err(BackupExecError::Timeout(format!(
                     "docker exec {program_name} timed out after {}s",
                     timeout.as_secs()
                 )));
             }
         };
-        if let Err(err) = (&mut stdin_task).await {
+        if let Err(err) = stdin_task.await {
             tracing::debug!(error = %err, "docker exec stdin task join error");
         }
         io_res?;
@@ -696,7 +748,7 @@ async fn spawn_docker_streaming_exec(
             )));
         }
         Ok(())
-    });
+    }));
 
     Ok(StreamingExec {
         stdout_rx: rx_out,

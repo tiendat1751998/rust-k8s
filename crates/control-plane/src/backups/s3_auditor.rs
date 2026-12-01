@@ -298,6 +298,61 @@ impl S3AuditorClient {
             )
         })
     }
+
+    /// Streams an S3 object body into memory strictly capped at `max_bytes` (`InvalidInput` on overflow).
+    pub async fn get_object_bytes_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
+        let url = self.build_object_url(bucket, key)?;
+        let pinned_http = self.resolve_pinned_client(&url).await?;
+        let mut resp = self
+            .send_signed_with(&pinned_http, reqwest::Method::GET, &url, None)
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::new(
+                ErrorCode::NotFound,
+                "archive object was not found in S3",
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("S3 GET failed with status {}", resp.status()),
+            ));
+        }
+        if let Some(len) = resp.content_length()
+            && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("S3 archive object exceeds {max_bytes}-byte limit ({len} bytes)"),
+            ));
+        }
+
+        let cap_hint = resp
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(64 * 1024, |len| len.min(max_bytes));
+        let mut out = Vec::with_capacity(cap_hint);
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            AppError::new(
+                ErrorCode::Conflict,
+                format!("streaming S3 archive body failed: {err}"),
+            )
+        })? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("S3 archive object exceeds {max_bytes}-byte limit"),
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
 }
 
 fn base_client_builder() -> reqwest::ClientBuilder {

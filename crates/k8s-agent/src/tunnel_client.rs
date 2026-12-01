@@ -571,7 +571,8 @@ fn handle_inbound_frame<H>(
         | FrameKind::MetricsBatch
         | FrameKind::LogBatch
         | FrameKind::RpcResponse
-        | FrameKind::BackupProgress => {
+        | FrameKind::BackupProgress
+        | FrameKind::LogArchiveManifest => {
             let _unused = TUNNEL_PROTOCOL_VERSION;
         }
     }

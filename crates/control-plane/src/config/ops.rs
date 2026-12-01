@@ -51,6 +51,7 @@ pub struct RetentionConfig {
     pub raw_metrics_days: i64,
     pub metrics_1m_days: i64,
     pub audit_events_days: i64,
+    pub otel_spans_days: i64,
     pub raw_upcoming_days: u64,
     pub monthly_upcoming_months: u32,
 }
@@ -62,6 +63,7 @@ impl RetentionConfig {
             raw_metrics_days: 7,
             metrics_1m_days: 90,
             audit_events_days: 365,
+            otel_spans_days: 7,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }
@@ -289,6 +291,7 @@ pub(super) fn parse_retention(
         raw_metrics_days: parse_range(map, "METRICS_RAW_RETENTION_DAYS", 7_i64, 1, 3_650)?,
         metrics_1m_days: parse_range(map, "METRICS_1M_RETENTION_DAYS", 90_i64, 1, 3_650)?,
         audit_events_days: parse_range(map, "AUDIT_RETENTION_DAYS", 365_i64, 1, 3_650)?,
+        otel_spans_days: parse_range(map, "OTEL_SPAN_RETENTION_DAYS", 7_i64, 1, 90)?,
         raw_upcoming_days: parse_range(map, "PARTITION_RAW_UPCOMING_DAYS", 3_u64, 1, 90)?,
         monthly_upcoming_months: parse_range(
             map,
@@ -891,6 +894,20 @@ mod tests {
         ] {
             let mut m = HashMap::from([(k.to_owned(), v.to_owned())]);
             assert!(parse_workspace_defaults(&mut m).is_err(), "{k}={v}");
+        }
+
+        let ret_def = parse_retention(&mut HashMap::new()).unwrap();
+        assert_eq!(ret_def.otel_spans_days, 7);
+        let mut ret_custom =
+            HashMap::from([("OTEL_SPAN_RETENTION_DAYS".to_owned(), "30".to_owned())]);
+        assert_eq!(
+            parse_retention(&mut ret_custom).unwrap().otel_spans_days,
+            30
+        );
+        for bad_otel in ["0", "91", "-1"] {
+            let mut m =
+                HashMap::from([("OTEL_SPAN_RETENTION_DAYS".to_owned(), bad_otel.to_owned())]);
+            assert!(parse_retention(&mut m).is_err(), "bad_otel={bad_otel}");
         }
     }
 }

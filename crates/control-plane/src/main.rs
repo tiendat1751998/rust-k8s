@@ -26,8 +26,8 @@ use control_plane::ha::drain::{
 use control_plane::http::probes::spawn_readiness_probe_with_interval;
 use control_plane::telemetry::{spawn_ingest_worker, spawn_rollup_worker_only};
 use control_plane::{
-    AppConfig, AppState, OtlpExporter, ReadinessSnapshot, build_router, init_tracing,
-    init_tracing_parts, service_info,
+    AppConfig, AppState, OtelPgSink, OtlpExporter, ReadinessSnapshot, build_router,
+    init_tracing_parts, init_tracing_with_pg_sink, service_info,
 };
 
 #[tokio::main]
@@ -50,7 +50,8 @@ async fn main() -> anyhow::Result<()> {
             config.observability.allow_private_cidrs.clone(),
         ))
     });
-    init_tracing(&config, otlp_exporter.as_deref())?;
+    let otel_pg_sink = Arc::new(OtelPgSink::new());
+    init_tracing_with_pg_sink(&config, otlp_exporter.as_deref(), Some(&otel_pg_sink))?;
 
     if !config.security.cookie_secure {
         tracing::warn!("APP_COOKIE_SECURE is false; refresh cookies will NOT carry Secure flag");
@@ -87,13 +88,14 @@ async fn main() -> anyhow::Result<()> {
         config.timings.readiness_probe_interval,
     );
 
-    let state = AppState::try_new_with_otlp(
+    let state = AppState::try_new_with_telemetry(
         pool.clone(),
         config.clone(),
         readiness_rx,
         tunnel_liveness.clone(),
         shutdown.clone(),
         otlp_exporter.clone(),
+        otel_pg_sink.clone(),
     )
     .context("initializing control-plane runtime state")?;
 
@@ -144,6 +146,11 @@ async fn main() -> anyhow::Result<()> {
         && let Some(otlp_handle) = otlp.spawn_worker(worker_shutdown.child_token())
     {
         background_handles.push(otlp_handle);
+    }
+    if let Some(pg_trace_handle) =
+        otel_pg_sink.spawn_worker(pool.clone(), worker_shutdown.child_token())
+    {
+        background_handles.push(pg_trace_handle);
     }
     let mesh_handle = cluster_runtime.map(|rt| {
         background_handles.extend(rt.background_handles);
@@ -281,6 +288,7 @@ mod tests {
             raw_metrics_days: 7,
             metrics_1m_days: 90,
             audit_events_days: 365,
+            otel_spans_days: 7,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }

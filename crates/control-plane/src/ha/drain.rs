@@ -250,10 +250,11 @@ pub async fn execute_graceful_drain(handles: DrainHandles) {
         }
     }
 
-    // 7. Flush OTLP spans if enabled, then stop remaining background workers.
+    // 7. Flush OTLP/PG spans if enabled, then stop remaining background workers.
     if let Some(ref otlp) = state.otlp_exporter {
         otlp.flush().await;
     }
+    state.otel_pg_sink.flush().await;
     worker_shutdown.cancel();
     state.shutdown.cancel();
     for handle in background_handles {

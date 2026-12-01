@@ -452,6 +452,7 @@ name = "common"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "hex",
  "hmac",
  "memchr",
@@ -468,6 +469,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

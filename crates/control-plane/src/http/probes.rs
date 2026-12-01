@@ -216,6 +216,7 @@ pub async fn metrics(
     let pool_size = state.pool.size();
     let pool_idle = state.pool.num_idle();
     let ingest_dropped_total = state.telemetry_ingest.dropped_samples_total();
+    let otel_pg_dropped_total = state.otel_pg_sink.dropped_spans_total();
 
     let mut body = format!(
         "# HELP control_plane_up Process liveness gauge.\n\
@@ -248,6 +249,9 @@ pub async fn metrics(
          # HELP control_plane_telemetry_ingest_dropped_total Telemetry samples dropped due to bounded ingest channel saturation.\n\
          # TYPE control_plane_telemetry_ingest_dropped_total counter\n\
          control_plane_telemetry_ingest_dropped_total {ingest_dropped_total}\n\
+         # HELP control_plane_otel_pg_spans_dropped_total OTel trace spans dropped due to bounded PG sink channel saturation.\n\
+         # TYPE control_plane_otel_pg_spans_dropped_total counter\n\
+         control_plane_otel_pg_spans_dropped_total {otel_pg_dropped_total}\n\
          # HELP control_plane_http_requests_total Total HTTP requests processed.\n\
          # TYPE control_plane_http_requests_total counter\n\
          control_plane_http_requests_total {requests_total}\n\

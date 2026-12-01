@@ -377,6 +377,7 @@ mod tests {
                 (9, "stage3 m1 enterprise backups"),
                 (10, "stage3 m2 docker stacks and registries"),
                 (11, "stage3 m3 k8s nat relay and helm"),
+                (12, "stage3 m4 logs archive and otel spans"),
             ]
         );
     }

@@ -56,8 +56,10 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "audit_chain_state",
         "docker_stacks",
         "container_registries",
+        "log_archives",
+        "otel_spans",
     ];
-    assert_eq!(expected_tables.len(), 26);
+    assert_eq!(expected_tables.len(), 28);
     for table in expected_tables {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",
@@ -246,6 +248,14 @@ async fn partition_precreation_and_instant_drop_pruning() {
     let (suffix, ws, node_id) = (Uuid::new_v4(), WorkspaceId::new_v4(), NodeId::new_v4());
     let raw_expired = raw_part_name(now.date_naive() - Duration::days(10));
     let raw_boundary = raw_part_name(now.date_naive() - Duration::days(6));
+    let otel_expired = format!(
+        "otel_spans_{}",
+        (now.date_naive() - Duration::days(10)).format("%Y_%m_%d")
+    );
+    let otel_boundary = format!(
+        "otel_spans_{}",
+        (now.date_naive() - Duration::days(6)).format("%Y_%m_%d")
+    );
     let m1_expired = monthly_part_name(
         "node_metrics_1m",
         NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
@@ -257,6 +267,8 @@ async fn partition_precreation_and_instant_drop_pruning() {
     let extra_parts = vec![
         raw_expired.clone(),
         raw_boundary.clone(),
+        otel_expired.clone(),
+        otel_boundary.clone(),
         m1_expired.clone(),
         audit_expired.clone(),
     ];
@@ -273,8 +285,13 @@ async fn partition_precreation_and_instant_drop_pruning() {
                 .checked_add_months(Months::new(2))
                 .unwrap();
             let audit_future = monthly_part_name("audit_events", month_2);
+            let otel_future = format!(
+                "otel_spans_{}",
+                (now.date_naive() + Duration::days(3)).format("%Y_%m_%d")
+            );
             for part in [
                 raw_part_name(now.date_naive() + Duration::days(3)),
+                otel_future.clone(),
                 monthly_part_name("node_metrics_1m", month_2),
                 audit_future.clone(),
             ] {
@@ -287,6 +304,8 @@ async fn partition_precreation_and_instant_drop_pruning() {
             for stmt in [
                 format!("SELECT id FROM {audit_future}"),
                 format!("DELETE FROM {audit_future}"),
+                format!("SELECT trace_id FROM {otel_future}"),
+                format!("DELETE FROM {otel_future}"),
             ] {
                 let mut child_tx = begin_workspace_tx(&app_pool, ws)
                     .await
@@ -300,11 +319,15 @@ async fn partition_precreation_and_instant_drop_pruning() {
             let mut tx = begin_workspace_tx(&app_pool, ws).await.map_err(|e| format!("begin tx: {e}"))?;
             sqlx::query("INSERT INTO node_metrics_raw (workspace_id, node_id, recorded_at, checked_at, cpu_pct, mem_used_bytes, mem_total_bytes, disk_used_bytes, disk_total_bytes) VALUES ($1, $2, $3, $3, 42.5, 1024, 4096, 2048, 8192)")
                 .bind(ws.as_uuid()).bind(node_id.as_uuid()).bind(now).execute(&mut *tx).await.map_err(|e| format!("insert metrics: {e}"))?;
+            sqlx::query("INSERT INTO otel_spans (started_at, trace_id, span_id, workspace_id, service_name, span_name, status_code, duration_us) VALUES ($1, $2, $3, $4, 'control-plane', 'http_request', 'ok', 1200)")
+                .bind(now).bind("a".repeat(32)).bind("b".repeat(16)).bind(ws.as_uuid()).execute(&mut *tx).await.map_err(|e| format!("insert otel span: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
 
             for ddl in [
                 format!("CREATE TABLE IF NOT EXISTS {raw_expired} PARTITION OF node_metrics_raw FOR VALUES FROM ('2026-11-13T00:00:00Z') TO ('2026-11-14T00:00:00Z')"),
                 format!("CREATE TABLE IF NOT EXISTS {raw_boundary} PARTITION OF node_metrics_raw FOR VALUES FROM ('2026-11-17T00:00:00Z') TO ('2026-11-18T00:00:00Z')"),
+                format!("CREATE TABLE IF NOT EXISTS {otel_expired} PARTITION OF otel_spans FOR VALUES FROM ('2026-11-13T00:00:00Z') TO ('2026-11-14T00:00:00Z')"),
+                format!("CREATE TABLE IF NOT EXISTS {otel_boundary} PARTITION OF otel_spans FOR VALUES FROM ('2026-11-17T00:00:00Z') TO ('2026-11-18T00:00:00Z')"),
                 format!("CREATE TABLE IF NOT EXISTS {m1_expired} PARTITION OF node_metrics_1m FOR VALUES FROM ('2026-07-01T00:00:00Z') TO ('2026-08-01T00:00:00Z')"),
                 format!("CREATE TABLE IF NOT EXISTS {audit_expired} PARTITION OF audit_events FOR VALUES FROM ('2025-10-01T00:00:00Z') TO ('2025-11-01T00:00:00Z')"),
             ] {
@@ -314,15 +337,17 @@ async fn partition_precreation_and_instant_drop_pruning() {
             let dropped = prune_expired_partitions(&migrator_pool, now, &RetentionConfig::for_test())
                 .await
                 .map_err(|e| format!("prune: {e}"))?;
-            if dropped < 3 {
-                return Err(format!("expected >= 3 dropped partitions, got {dropped}"));
+            if dropped < 4 {
+                return Err(format!("expected >= 4 dropped partitions, got {dropped}"));
             }
-            for expired in [&raw_expired, &m1_expired, &audit_expired] {
+            for expired in [&raw_expired, &otel_expired, &m1_expired, &audit_expired] {
                 if regclass_exists(&migrator_pool, expired).await? {
                     return Err(format!("expected `{expired}` to be dropped"));
                 }
             }
-            if !regclass_exists(&migrator_pool, &raw_boundary).await? {
+            if !regclass_exists(&migrator_pool, &raw_boundary).await?
+                || !regclass_exists(&migrator_pool, &otel_boundary).await?
+            {
                 return Err("boundary partition within 7d retention was wrongly dropped".to_owned());
             }
             Ok(())

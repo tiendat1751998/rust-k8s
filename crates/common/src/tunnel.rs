@@ -20,6 +20,7 @@ use crate::docker_stacks::{
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
 use crate::k8s_relay::{K8sApiProxyRequest, K8sApiProxyResponse};
+use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
@@ -38,6 +39,7 @@ pub enum FrameKind {
     StreamData = 6,
     StreamClose = 7,
     BackupProgress = 8,
+    LogArchiveManifest = 9,
 }
 
 impl FrameKind {
@@ -51,6 +53,7 @@ impl FrameKind {
             6 => Self::StreamData,
             7 => Self::StreamClose,
             8 => Self::BackupProgress,
+            9 => Self::LogArchiveManifest,
             _ => return Err(bad_frame(&format!("unknown frame kind: {byte}"))),
         })
     }
@@ -380,13 +383,27 @@ pub enum AgentCommand {
         source: Option<String>,
         query: Option<String>,
         limit: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+        #[serde(default)]
+        include_rotated: bool,
     },
     QueryLogHistogram {
         source: Option<String>,
         query: Option<String>,
         window_secs: u32,
         bucket_secs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+        #[serde(default)]
+        include_rotated: bool,
     },
+    ListLogSources,
+    ShipLogArchives,
     RestartContainer {
         container_id: String,
     },
@@ -554,13 +571,27 @@ enum AgentCommandDef {
         source: Option<String>,
         query: Option<String>,
         limit: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+        #[serde(default)]
+        include_rotated: bool,
     },
     QueryLogHistogram {
         source: Option<String>,
         query: Option<String>,
         window_secs: u32,
         bucket_secs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+        #[serde(default)]
+        include_rotated: bool,
     },
+    ListLogSources,
+    ShipLogArchives,
     RestartContainer {
         container_id: String,
     },
@@ -740,12 +771,39 @@ impl AgentCommand {
         let msg = match self {
             Self::ReadJournal { lines: n, .. } if !(1..=200).contains(n) => "lines 1..=200",
             Self::StreamLogs { tail_lines: n, .. } if *n > 1000 => "tail_lines <= 1000",
-            Self::QueryLogs { limit: n, .. } if !(1..=max_lim).contains(n) => "limit 1..=100",
+            Self::QueryLogs {
+                limit: n,
+                since,
+                until,
+                ..
+            } => {
+                if !(1..=max_lim).contains(n) {
+                    return Err(bad_in("limit 1..=100"));
+                }
+                if let (Some(s), Some(u)) = (since, until)
+                    && u < s
+                {
+                    return Err(bad_in("until must be >= since"));
+                }
+                return Ok(());
+            }
             Self::QueryLogHistogram {
                 window_secs: w,
                 bucket_secs: b,
+                since,
+                until,
                 ..
-            } if *w == 0 || *b == 0 || w.div_ceil(*b) > 240 => "bad histogram window",
+            } => {
+                if *w == 0 || *b == 0 || w.div_ceil(*b) > 240 {
+                    return Err(bad_in("bad histogram window"));
+                }
+                if let (Some(s), Some(u)) = (since, until)
+                    && u < s
+                {
+                    return Err(bad_in("until must be >= since"));
+                }
+                return Ok(());
+            }
             Self::RestartContainer { container_id: id }
             | Self::InspectContainer { container_id: id }
                 if !valid_docker_ident(id) =>
@@ -949,6 +1007,12 @@ pub enum AgentResponse {
     },
     LogHistogramResult {
         buckets: Vec<LogHistogramBucket>,
+    },
+    LogSources {
+        sources: Vec<LogSourceInfoDto>,
+    },
+    LogArchivesShipped {
+        manifests: Vec<LogArchiveManifestFrame>,
     },
     DisksList {
         disks: Vec<HostDiskInfo>,
@@ -1304,5 +1368,36 @@ impl TunnelFrame {
             .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
         progress.validate()?;
         Ok(progress)
+    }
+
+    /// Encodes a validated [`LogArchiveManifestFrame`] into a `LogArchiveManifest` tunnel frame (`kind = 9`).
+    pub fn encode_log_archive_manifest(
+        manifest: &LogArchiveManifestFrame,
+    ) -> Result<Self, DomainError> {
+        manifest.validate()?;
+        let payload = serde_json::to_vec(manifest)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        let _len = frame_len_u32(payload.len())?;
+        Ok(Self {
+            version: TUNNEL_PROTOCOL_VERSION,
+            stream_id: 0,
+            kind: FrameKind::LogArchiveManifest,
+            payload,
+        })
+    }
+
+    /// Decodes and validates a [`LogArchiveManifestFrame`] from a `LogArchiveManifest` tunnel frame (`kind = 9`).
+    pub fn decode_log_archive_manifest(&self) -> Result<LogArchiveManifestFrame, DomainError> {
+        if self.version != TUNNEL_PROTOCOL_VERSION {
+            return Err(bad_frame(&format!("unsupported version {}", self.version)));
+        }
+        if self.kind != FrameKind::LogArchiveManifest {
+            return Err(bad_frame("expected LogArchiveManifest frame kind"));
+        }
+        let _len = frame_len_u32(self.payload.len())?;
+        let manifest: LogArchiveManifestFrame = serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
     }
 }

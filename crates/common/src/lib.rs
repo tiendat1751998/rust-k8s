@@ -7,6 +7,7 @@ pub mod docker_stacks;
 pub mod error;
 pub mod ids;
 pub mod k8s_relay;
+pub mod log_archive;
 pub mod pki;
 pub mod redactor;
 pub mod s3;
@@ -39,6 +40,12 @@ pub use ids::{
 pub use k8s_relay::{
     K8sApiProxyRequest, K8sApiProxyResponse, MAX_K8S_PROXY_PATH_AND_QUERY_BYTES,
     MAX_K8S_PROXY_REQUEST_BODY_BYTES, MAX_K8S_PROXY_RESPONSE_BODY_BYTES,
+};
+pub use log_archive::{
+    LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, MAX_ARCHIVE_INFLATE_BYTES,
+    MAX_ARCHIVE_OBJECT_KEY_BYTES, MAX_LOG_SOURCE_BYTES, compress_log_archive_gzip,
+    compress_log_archive_zstd_rle, decompress_log_archive_bounded,
+    validate_archive_object_key_for_node,
 };
 pub use pki::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,

@@ -62,6 +62,7 @@ pub fn build_router(state: AppState) -> Router {
     let long_ops_routes = apply_rest_timeout_with(
         crate::backups::long_ops_router()
             .merge(crate::automation::long_ops_router())
+            .merge(crate::logs::long_ops_router())
             .merge(crate::workloads::long_ops_router()),
         state.config.timings.http_long_ops_timeout,
     );

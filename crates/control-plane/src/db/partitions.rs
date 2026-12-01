@@ -8,17 +8,23 @@ use crate::config::RetentionConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartitionTable {
     NodeMetricsRaw,
+    OtelSpans,
     NodeMetrics1m,
     AuditEvents,
 }
 
 impl PartitionTable {
-    pub(crate) const ALL: [Self; 3] =
-        [Self::NodeMetricsRaw, Self::NodeMetrics1m, Self::AuditEvents];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::NodeMetricsRaw,
+        Self::OtelSpans,
+        Self::NodeMetrics1m,
+        Self::AuditEvents,
+    ];
 
     pub(crate) const fn table_name(self) -> &'static str {
         match self {
             Self::NodeMetricsRaw => "node_metrics_raw",
+            Self::OtelSpans => "otel_spans",
             Self::NodeMetrics1m => "node_metrics_1m",
             Self::AuditEvents => "audit_events",
         }
@@ -27,13 +33,14 @@ impl PartitionTable {
     pub(crate) const fn retention_days(self, retention: &RetentionConfig) -> i64 {
         match self {
             Self::NodeMetricsRaw => retention.raw_metrics_days,
+            Self::OtelSpans => retention.otel_spans_days,
             Self::NodeMetrics1m => retention.metrics_1m_days,
             Self::AuditEvents => retention.audit_events_days,
         }
     }
 
     const fn is_daily(self) -> bool {
-        matches!(self, Self::NodeMetricsRaw)
+        matches!(self, Self::NodeMetricsRaw | Self::OtelSpans)
     }
 }
 
@@ -72,28 +79,31 @@ pub(crate) fn build_upcoming_partitions(
         .ok_or_else(|| date_err("invalid UTC base month"))?;
 
     let mut specs = Vec::with_capacity(
-        usize::try_from(retention.raw_upcoming_days + 1).unwrap_or(4)
+        (usize::try_from(retention.raw_upcoming_days + 1).unwrap_or(4) * 2)
             + (usize::try_from(retention.monthly_upcoming_months + 1).unwrap_or(3) * 2),
     );
 
-    for offset in 0..=retention.raw_upcoming_days {
-        let day = today
-            .checked_add_days(Days::new(offset))
-            .ok_or_else(|| date_err("daily partition date overflow"))?;
-        let next_day = day
-            .checked_add_days(Days::new(1))
-            .ok_or_else(|| date_err("daily partition end date overflow"))?;
-        specs.push(PartitionSpec {
-            parent: PartitionTable::NodeMetricsRaw,
-            child_name: format!(
-                "node_metrics_raw_{:04}_{:02}_{:02}",
-                day.year(),
-                day.month(),
-                day.day()
-            ),
-            from_utc: format_utc_midnight(day),
-            to_utc: format_utc_midnight(next_day),
-        });
+    for table in [PartitionTable::NodeMetricsRaw, PartitionTable::OtelSpans] {
+        for offset in 0..=retention.raw_upcoming_days {
+            let day = today
+                .checked_add_days(Days::new(offset))
+                .ok_or_else(|| date_err("daily partition date overflow"))?;
+            let next_day = day
+                .checked_add_days(Days::new(1))
+                .ok_or_else(|| date_err("daily partition end date overflow"))?;
+            specs.push(PartitionSpec {
+                parent: table,
+                child_name: format!(
+                    "{}_{:04}_{:02}_{:02}",
+                    table.table_name(),
+                    day.year(),
+                    day.month(),
+                    day.day()
+                ),
+                from_utc: format_utc_midnight(day),
+                to_utc: format_utc_midnight(next_day),
+            });
+        }
     }
 
     for table in [PartitionTable::NodeMetrics1m, PartitionTable::AuditEvents] {
@@ -355,6 +365,7 @@ mod tests {
             raw_metrics_days: 7,
             metrics_1m_days: 90,
             audit_events_days: 365,
+            otel_spans_days: 7,
             raw_upcoming_days: 3,
             monthly_upcoming_months: 2,
         }
@@ -365,7 +376,22 @@ mod tests {
         let retention = test_retention();
         let nye = Utc.with_ymd_and_hms(2026, 12, 30, 23, 30, 0).unwrap();
         let specs = build_upcoming_partitions(nye, &retention).unwrap();
-        assert_eq!(specs.len(), 10);
+        assert_eq!(specs.len(), 14);
+
+        let otel_names: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.parent == PartitionTable::OtelSpans)
+            .map(|s| s.child_name.as_str())
+            .collect();
+        assert_eq!(
+            otel_names,
+            vec![
+                "otel_spans_2026_12_30",
+                "otel_spans_2026_12_31",
+                "otel_spans_2027_01_01",
+                "otel_spans_2027_01_02",
+            ]
+        );
 
         let raw_names: Vec<&str> = specs
             .iter()
@@ -502,6 +528,7 @@ mod tests {
 
         let custom = RetentionConfig {
             raw_metrics_days: 1,
+            otel_spans_days: 1,
             ..retention
         };
         assert_eq!(
@@ -513,6 +540,25 @@ mod tests {
             )
             .as_deref(),
             Some("node_metrics_raw_2026_11_21")
+        );
+        assert_eq!(
+            parse_expired_partition_ident(
+                PartitionTable::OtelSpans,
+                "otel_spans_2026_11_21",
+                now_midnight,
+                &custom,
+            )
+            .as_deref(),
+            Some("otel_spans_2026_11_21")
+        );
+        assert_eq!(
+            parse_expired_partition_ident(
+                PartitionTable::OtelSpans,
+                "otel_spans_2026_11_22",
+                now_midnight,
+                &custom,
+            ),
+            None
         );
     }
 

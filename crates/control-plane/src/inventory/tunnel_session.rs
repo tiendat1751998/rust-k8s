@@ -525,6 +525,31 @@ async fn handle_agent_binary_frame(
                 );
             }
         },
+        FrameKind::LogArchiveManifest => match frame.decode_log_archive_manifest() {
+            Ok(manifest) => {
+                if let Err(err) = crate::logs::archive::handle_log_archive_manifest_frame(
+                    state,
+                    session.workspace_id,
+                    session.node_id,
+                    manifest,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        node_id = %session.node_id,
+                        error = ?err,
+                        "failed persisting LogArchiveManifest frame"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    node_id = %session.node_id,
+                    error = %err,
+                    "invalid LogArchiveManifest frame received from edge agent"
+                );
+            }
+        },
     }
     Ok(())
 }

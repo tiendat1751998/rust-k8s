@@ -299,7 +299,7 @@ mod tests {
         let event = SystemEvent::IncidentFired(IncidentEventPayload {
             workspace_id: WorkspaceId::new_v4(),
             incident_id: IncidentId::new_v4(),
-            rule_id: RuleId::new_v4(),
+            rule_id: Some(RuleId::new_v4()),
             node_id: Some(NodeId::new_v4()),
             severity: AlertSeverity::Critical,
             fingerprint: "very-long-fingerprint-".repeat(25),

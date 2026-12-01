@@ -502,13 +502,20 @@ async fn handle_agent_binary_frame(
         }
         FrameKind::BackupProgress => match frame.decode_backup_progress() {
             Ok(progress) => {
-                tracing::debug!(
-                    node_id = %session.node_id,
-                    run_id = %progress.run_id,
-                    phase = %progress.phase,
-                    bytes_processed = progress.bytes_processed,
-                    "received BackupProgress frame (persistence pending Wave 6D)"
-                );
+                if let Err(err) = crate::backups::progress::handle_backup_progress_frame(
+                    state,
+                    session.workspace_id,
+                    session.node_id,
+                    progress,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        node_id = %session.node_id,
+                        error = ?err,
+                        "failed persisting BackupProgress frame"
+                    );
+                }
             }
             Err(err) => {
                 tracing::warn!(

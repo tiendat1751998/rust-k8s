@@ -525,7 +525,7 @@ async fn readiness_probe_and_server_shut_down_cleanly_on_cancellation_token() {
     let incident = SystemEvent::IncidentFired(IncidentEventPayload {
         workspace_id: WorkspaceId::new_v4(),
         incident_id: IncidentId::new_v4(),
-        rule_id: RuleId::new_v4(),
+        rule_id: Some(RuleId::new_v4()),
         node_id: Some(NodeId::new_v4()),
         severity: AlertSeverity::Critical,
         fingerprint: "fp-1".to_owned(),

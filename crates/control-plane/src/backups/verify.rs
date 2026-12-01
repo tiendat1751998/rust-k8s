@@ -140,6 +140,32 @@ pub async fn execute_verify_run(
     source_run_id: BackupRunId,
     s3_auditor: Option<&S3AuditorClient>,
 ) -> Result<VerifyRunResponse, AppError> {
+    execute_verify_run_with_mode(
+        pool,
+        audit_chain_key,
+        workspace_id,
+        actor_user_id,
+        request_id,
+        ip_addr,
+        source_run_id,
+        s3_auditor,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_verify_run_with_mode(
+    pool: &PgPool,
+    audit_chain_key: [u8; 32],
+    workspace_id: WorkspaceId,
+    actor_user_id: Option<UserId>,
+    request_id: Option<Uuid>,
+    ip_addr: Option<IpAddr>,
+    source_run_id: BackupRunId,
+    s3_auditor: Option<&S3AuditorClient>,
+    allow_auto_verify_in_progress: bool,
+) -> Result<VerifyRunResponse, AppError> {
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
     let source_sql =
         format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
@@ -151,7 +177,11 @@ pub async fn execute_verify_run(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "backup run not found"))?;
     let source_run = row_to_run_dto(&source_row)?;
 
-    if source_run.status != BackupRunStatus::Succeeded {
+    let status_ok = source_run.status == BackupRunStatus::Succeeded
+        || (allow_auto_verify_in_progress
+            && source_run.status == BackupRunStatus::Running
+            && source_run.artifact_uri.is_some());
+    if !status_ok {
         return Err(AppError::new(
             ErrorCode::Conflict,
             "only succeeded backup runs can be verified",
@@ -183,9 +213,9 @@ pub async fn execute_verify_run(
     let verify_run_id = BackupRunId::new_v4();
     sqlx::query(
         "INSERT INTO backup_runs \
-         (id, workspace_id, policy_id, node_id, trigger_kind, status, artifact_uri, \
-          sha256_manifest, bytes_uncompressed, bytes_compressed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, artifact_uri, \
+          sha256_manifest, bytes_uncompressed, bytes_compressed, source_run_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'verifying', $7, $8, $9, $10, $11)",
     )
     .bind(verify_run_id.as_uuid())
     .bind(workspace_id.as_uuid())
@@ -197,6 +227,7 @@ pub async fn execute_verify_run(
     .bind(&expected_sha)
     .bind(source_run.bytes_uncompressed)
     .bind(source_run.bytes_compressed)
+    .bind(source_run_id.as_uuid())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -230,8 +261,16 @@ pub async fn execute_verify_run(
         let mut tx2 = begin_workspace_tx(&pool_bg, workspace_id).await?;
         match verify_res {
             Ok(report) => {
+                sqlx::query(
+                    "UPDATE backup_runs SET verified_at = now() \
+                     WHERE id = $1 AND workspace_id = $2",
+                )
+                .bind(source_run_id.as_uuid())
+                .bind(workspace_id.as_uuid())
+                .execute(&mut *tx2)
+                .await?;
                 let row = sqlx::query(&format!(
-                    "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
+                    "UPDATE backup_runs SET status = 'succeeded', phase = 'completed', verified_at = now(), finished_at = now() \
                      WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
                 ))
                 .bind(verify_run_id.as_uuid())
@@ -270,7 +309,7 @@ pub async fn execute_verify_run(
             Err(err) => {
                 let msg = format!("verification failed ({})", err.code());
                 sqlx::query(
-                    "UPDATE backup_runs SET status = 'failed', error_message = $3, finished_at = now() \
+                    "UPDATE backup_runs SET status = 'failed', phase = 'failed', error_message = $3, finished_at = now() \
                      WHERE id = $1 AND workspace_id = $2",
                 )
                 .bind(verify_run_id.as_uuid())

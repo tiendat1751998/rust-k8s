@@ -379,8 +379,8 @@ impl NotifierClient {
 pub(crate) fn build_incident_notifications(
     ws_id: WorkspaceId,
     incident_id: IncidentId,
-    rule_id: RuleId,
-    node_id: NodeId,
+    rule_id: Option<RuleId>,
+    node_id: Option<NodeId>,
     fingerprint: &str,
     severity: AlertSeverity,
     title: &str,

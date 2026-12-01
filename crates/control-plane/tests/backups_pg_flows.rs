@@ -384,8 +384,38 @@ async fn pg16_backups_policy_skip_locked_retention_verify_and_restore_audit() {
                 )
                 .await
                 .unwrap();
-            // Tunnel isn't connected in this HTTP test (502 AGENT_UNREACHABLE), but restore_dispatched audit row MUST exist!
-            assert_eq!(restore_resp.status(), StatusCode::BAD_GATEWAY);
+            // Tunnel isn't connected in this HTTP test -> 202 Accepted queued immediately, then transitions to failed while restore_dispatched audit row exists!
+            assert_eq!(restore_resp.status(), StatusCode::ACCEPTED);
+            let rst_json: Value =
+                serde_json::from_slice(&to_bytes(restore_resp.into_body(), 65_536).await.unwrap())
+                    .unwrap();
+            let rst_run_id = rst_json["data"]["run"]["id"].as_str().unwrap();
+            let mut rst_terminal = None;
+            for _ in 0..40 {
+                let st_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("/api/v1/backups/runs/{rst_run_id}"))
+                            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                            .header("x-workspace-id", ws.to_string())
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(st_resp.into_body(), 65_536).await.unwrap())
+                        .unwrap();
+                let st = body["data"]["status"].as_str().unwrap().to_owned();
+                if st == "failed" || st == "succeeded" {
+                    rst_terminal = Some(st);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(rst_terminal.as_deref(), Some("failed"));
 
             let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
             let audit = sqlx::query(

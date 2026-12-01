@@ -1,11 +1,16 @@
 //! Zero-Knowledge `X25519` backups domain module (`Group 8`: `/api/v1/backups/*`, scheduler, S3 auditor verify & step-up restore).
 
+pub mod backup_alerts;
+pub mod gfs_retention;
 pub mod net_guard;
 pub mod policies;
+pub mod progress;
 pub mod restore;
+pub mod rollback;
 pub mod runs;
 pub mod s3_auditor;
 pub mod scheduler;
+pub mod storage_summary;
 pub mod verify;
 
 use core::fmt;
@@ -14,7 +19,10 @@ use core::str::FromStr;
 use axum::Router;
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
-use common::{BackupDestKind, BackupDriver, BackupRunId, ErrorCode, NodeId, PolicyId, WorkspaceId};
+use common::{
+    BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupRunId, ErrorCode,
+    NodeId, PolicyId, RetentionPolicySpec, WorkspaceId,
+};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
@@ -26,6 +34,7 @@ pub use policies::{
     validate_create_policy_request, validate_cron_expr, validate_dest_uri, validate_policy_name,
     validate_target_path_or_db, validate_x25519_public_key,
 };
+pub use progress::BackupJobRuntime;
 pub use runs::dispatch_backup_policy;
 
 /// Trigger origin persisted in `backup_runs.trigger_kind`.
@@ -36,6 +45,7 @@ pub enum BackupTriggerKind {
     Manual,
     Verify,
     Restore,
+    PreRestore,
 }
 
 impl BackupTriggerKind {
@@ -45,6 +55,7 @@ impl BackupTriggerKind {
             Self::Manual => "manual",
             Self::Verify => "verify",
             Self::Restore => "restore",
+            Self::PreRestore => "pre_restore",
         }
     }
 }
@@ -64,6 +75,7 @@ impl FromStr for BackupTriggerKind {
             "manual" => Ok(Self::Manual),
             "verify" => Ok(Self::Verify),
             "restore" => Ok(Self::Restore),
+            "pre_restore" => Ok(Self::PreRestore),
             other => Err(AppError::new(
                 ErrorCode::InvalidInput,
                 format!("invalid backup trigger_kind '{other}'"),
@@ -163,6 +175,11 @@ pub struct BackupPolicyDto {
     pub enabled: bool,
     pub next_run_at: DateTime<Utc>,
     pub locked_until: Option<DateTime<Utc>>,
+    pub timeout_secs: i32,
+    pub bwlimit_kbps: Option<i32>,
+    pub auto_verify: bool,
+    pub retention_policy: RetentionPolicySpec,
+    pub driver_options: BackupDriverOptions,
     pub created_at: DateTime<Utc>,
 }
 
@@ -175,6 +192,9 @@ pub struct BackupRunDto {
     pub node_id: NodeId,
     pub trigger_kind: BackupTriggerKind,
     pub status: BackupRunStatus,
+    pub phase: BackupJobPhase,
+    pub progress_bytes: i64,
+    pub throughput_bps: Option<i64>,
     pub artifact_uri: Option<String>,
     pub sha256_manifest: Option<String>,
     pub bytes_uncompressed: Option<i64>,
@@ -182,6 +202,10 @@ pub struct BackupRunDto {
     pub error_message: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub verified_at: Option<DateTime<Utc>>,
+    pub source_run_id: Option<BackupRunId>,
+    pub pre_restore_run_id: Option<BackupRunId>,
+    pub run_metadata: serde_json::Value,
 }
 
 /// Timeout-protected (`15s`) Group 8 policy CRUD and run ledger REST routes.
@@ -199,6 +223,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/backups/runs", get(runs::list_runs))
         .route("/api/v1/backups/runs/{id}", get(runs::get_run))
+        .route(
+            "/api/v1/backups/storage/summary",
+            get(storage_summary::get_storage_summary),
+        )
 }
 
 /// Long-running (`300s`-timeout) Group 8 backup/verify/restore trigger routes.
@@ -212,6 +240,10 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/backups/runs/{id}/restore",
             post(restore::restore_run),
+        )
+        .route(
+            "/api/v1/backups/runs/{id}/rollback",
+            post(rollback::rollback_run),
         )
 }
 

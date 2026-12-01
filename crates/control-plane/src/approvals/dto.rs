@@ -18,6 +18,7 @@ pub const X_APPROVAL_REQUEST_ID_HEADER: HeaderName =
 pub const ACTION_HOST_PTY: &str = "host.pty";
 pub const ACTION_HOST_SHELL_APPROVAL: &str = "host.shell_approval";
 pub const ACTION_BACKUP_RESTORE: &str = "backup.restore";
+pub const ACTION_BACKUP_ROLLBACK: &str = "backup.rollback";
 pub const ACTION_HOST_DRAIN: &str = "host.drain";
 pub const ACTION_BACKUP_POLICY_DELETE: &str = "backup_policy.delete";
 pub const ACTION_MEMBER_PROMOTE_ADMIN: &str = "member.promote_admin";

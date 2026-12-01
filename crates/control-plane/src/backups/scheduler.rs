@@ -1,11 +1,10 @@
-//! `FOR UPDATE SKIP LOCKED` backup cron scheduler & safe retention pruner (`>= 1` `succeeded` kept).
+//! `FOR UPDATE SKIP LOCKED` backup cron scheduler, stale-lease recovery & WORM-safe GFS pruner.
 
-use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use common::{BackupDestKind, BackupRunId, PolicyId, WorkspaceId};
+use common::{BackupRunId, NodeId, PolicyId, RetentionPolicySpec, WorkspaceId};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use tokio::sync::Semaphore;
@@ -14,18 +13,22 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::backups::policies::row_to_policy_dto;
-use crate::backups::runs::{BACKUP_RPC_TIMEOUT, execute_dispatched_backup_run};
-use crate::backups::{
-    BackupPolicyDto, BackupRunStatus, BackupTriggerKind, next_cron_after, parse_dest_kind,
+use crate::alerts::notifiers::NotifierClient;
+use crate::backups::backup_alerts::{
+    dispatch_prepared_failure_incident, upsert_failure_incident_in_tx,
 };
+use crate::backups::gfs_retention::apply_gfs_retention_for_policy;
+use crate::backups::policies::{POLICY_COLUMNS, row_to_policy_dto};
+use crate::backups::runs::{
+    execute_dispatched_backup_run, policy_rpc_timeout, release_idle_policy_lock_in_tx,
+};
+use crate::backups::{BackupPolicyDto, BackupRunStatus, BackupTriggerKind, next_cron_after};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 
 pub const CLAIM_LEASE_SECS: i64 = 300;
-const POLICY_SELECT_COLUMNS: &str = "id, workspace_id, node_id, name, driver, target_path_or_db, \
-    secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, \
-    enabled, next_run_at, locked_until, created_at";
+const STALE_RUN_ERROR_MSG: &str =
+    "backup run lease expired before completion (recovered after replica interruption)";
 
 /// Claimed policy execution unit produced inside a short `FOR UPDATE SKIP LOCKED` transaction.
 #[derive(Debug, Clone)]
@@ -35,34 +38,24 @@ pub struct ClaimedPolicyRun {
     pub run_id: BackupRunId,
 }
 
-/// Spawns the background backup scheduler & retention worker listening to `shutdown`.
+/// Spawns the background backup scheduler, stale-lease recovery & GFS retention worker listening to `shutdown`.
 pub fn spawn_scheduler_worker(
     state: AppState,
     interval: Duration,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume immediate initial tick so startup binds :8080 cleanly before first poll.
-        ticker.tick().await;
-
+        let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(5)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                () = shutdown.cancelled() => {
-                    tracing::info!("backup scheduler worker shutting down");
+                _ = shutdown.cancelled() => {
+                    tracing::info!("backup scheduler shutting down");
                     break;
                 }
                 _ = ticker.tick() => {
-                    match scheduler_cycle_once(&state, Utc::now()).await {
-                        Ok(dispatched) => {
-                            if dispatched > 0 {
-                                tracing::info!(dispatched, "backup scheduler cycle completed");
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = ?err, "backup scheduler cycle failed");
-                        }
+                    if let Err(err) = scheduler_cycle_once(&state, Utc::now()).await {
+                        tracing::warn!(error = ?err, "backup scheduler cycle failed");
                     }
                 }
             }
@@ -70,7 +63,7 @@ pub fn spawn_scheduler_worker(
     })
 }
 
-/// Runs one multi-workspace claim -> outside-TX RPC dispatch -> lease-clear + retention cycle.
+/// Recovers orphaned leases, claims due cron policies, dispatches outside TX, and applies GFS retention.
 pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Result<usize, AppError> {
     let ws_ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
         .fetch_all(&state.pool)
@@ -79,6 +72,9 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
     let mut claimed_all = Vec::new();
     for raw_ws in ws_ids {
         let ws_id = WorkspaceId::from(raw_ws);
+        if let Err(err) = recover_stale_backup_runs_for_workspace(state, ws_id, now).await {
+            tracing::warn!(workspace_id = %ws_id, error = ?err, "recovering stale backup leases failed");
+        }
         match claim_due_policies_for_workspace(
             &state.pool,
             state.audit_chain_key.as_bytes(),
@@ -105,12 +101,13 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
             let Ok(_permit) = sem_run.acquire_owned().await else {
                 return;
             };
+            let rpc_timeout = policy_rpc_timeout(&claimed.policy);
             let dispatch_res = execute_dispatched_backup_run(
                 &state_run,
                 claimed.workspace_id,
                 &claimed.policy,
                 claimed.run_id,
-                BACKUP_RPC_TIMEOUT,
+                rpc_timeout,
             )
             .await;
             if let Err(err) = dispatch_res {
@@ -134,11 +131,12 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
                 );
             }
 
-            if let Err(err) = prune_policy_retention(
+            if let Err(err) = apply_gfs_retention_for_policy(
                 &state_run.pool,
                 claimed.workspace_id,
                 claimed.policy.id,
                 claimed.policy.retention_count,
+                &claimed.policy.retention_policy,
             )
             .await
             {
@@ -146,7 +144,7 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
                     workspace_id = %claimed.workspace_id,
                     policy_id = %claimed.policy.id,
                     error = ?err,
-                    "backup retention pruning failed"
+                    "backup GFS retention pruning failed"
                 );
             }
         });
@@ -160,8 +158,103 @@ pub async fn scheduler_cycle_once(state: &AppState, now: DateTime<Utc>) -> Resul
     Ok(total)
 }
 
+/// Recovers orphaned `queued|running` runs whose policy `locked_until` expired and clears stale leases.
+pub async fn recover_stale_backup_runs_for_workspace(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    now: DateTime<Utc>,
+) -> Result<u64, AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    let policy_rows = sqlx::query(
+        "SELECT p.id, p.node_id, p.name, p.locked_until, p.timeout_secs \
+         FROM backup_policies p \
+         WHERE p.workspace_id = $1 \
+           AND EXISTS ( \
+               SELECT 1 FROM backup_runs r \
+               WHERE r.policy_id = p.id \
+                 AND r.workspace_id = p.workspace_id \
+                 AND r.status IN ('queued', 'running') \
+                 AND ( \
+                     (p.locked_until IS NOT NULL AND p.locked_until < $2) \
+                     OR (p.locked_until IS NULL AND r.started_at < $2 - make_interval(secs => p.timeout_secs)) \
+                 ) \
+           ) \
+         ORDER BY p.id ASC \
+         FOR UPDATE OF p SKIP LOCKED",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut recovered_count: u64 = 0;
+    let mut pending_alerts = Vec::new();
+    for prow in policy_rows {
+        let policy_id = PolicyId::from(prow.try_get::<Uuid, _>("id")?);
+        let node_id = NodeId::from_uuid(prow.try_get::<Uuid, _>("node_id")?);
+        let policy_name: String = prow.try_get("name")?;
+        let locked_until: Option<DateTime<Utc>> = prow.try_get("locked_until")?;
+        let timeout_secs: i32 = prow.try_get("timeout_secs")?;
+
+        let expired_runs = sqlx::query(
+            "UPDATE backup_runs \
+             SET status = 'failed', \
+                 phase = CASE WHEN phase = 'rolled_back' THEN 'rolled_back' ELSE 'failed' END, \
+                 error_message = $4, \
+                 finished_at = $2 \
+             WHERE policy_id = $1 \
+               AND workspace_id = $3 \
+               AND status IN ('queued', 'running') \
+               AND ($5::boolean OR started_at < $2 - make_interval(secs => $6)) \
+             RETURNING id, trigger_kind",
+        )
+        .bind(policy_id.as_uuid())
+        .bind(now)
+        .bind(workspace_id.as_uuid())
+        .bind(STALE_RUN_ERROR_MSG)
+        .bind(locked_until.is_some_and(|l| l < now))
+        .bind(timeout_secs)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        recovered_count =
+            recovered_count.saturating_add(u64::try_from(expired_runs.len()).unwrap_or(0));
+        release_idle_policy_lock_in_tx(&mut tx, workspace_id, policy_id).await?;
+
+        for rrow in expired_runs {
+            let tk_raw: String = rrow.try_get("trigger_kind")?;
+            if let Ok(tk) = tk_raw.parse::<BackupTriggerKind>()
+                && let Some(prep) = upsert_failure_incident_in_tx(
+                    &mut tx,
+                    workspace_id,
+                    policy_id,
+                    node_id,
+                    &policy_name,
+                    tk,
+                    STALE_RUN_ERROR_MSG,
+                )
+                .await?
+            {
+                pending_alerts.push(prep);
+            }
+        }
+    }
+    tx.commit().await?;
+
+    if !pending_alerts.is_empty() {
+        let notifier = NotifierClient::from_config(&state.config);
+        for prep in pending_alerts {
+            if let Err(err) = dispatch_prepared_failure_incident(state, &notifier, prep).await {
+                tracing::warn!(error = ?err, "failed dispatching stale-lease recovery incident");
+            }
+        }
+    }
+
+    Ok(recovered_count)
+}
+
 /// Atomically claims due policies for `workspace_id` using `FOR UPDATE SKIP LOCKED` and commits before RPC.
-#[tracing::instrument(skip(pool, audit_chain_key), fields(workspace_id = %workspace_id))]
+#[tracing::instrument(skip(pool, audit_chain_key), fields(workspace_id = %workspace_id, now = %now, limit))]
 pub async fn claim_due_policies_for_workspace(
     pool: &PgPool,
     audit_chain_key: &[u8; 32],
@@ -170,11 +263,10 @@ pub async fn claim_due_policies_for_workspace(
     limit: i64,
 ) -> Result<Vec<ClaimedPolicyRun>, AppError> {
     let batch_limit = limit.clamp(1, 100);
-    let lease_until = now + ChronoDuration::seconds(CLAIM_LEASE_SECS);
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
 
     let select_sql = format!(
-        "SELECT {POLICY_SELECT_COLUMNS} FROM backup_policies \
+        "SELECT {POLICY_COLUMNS} FROM backup_policies \
          WHERE workspace_id = $1 \
            AND enabled = true \
            AND next_run_at <= $2 \
@@ -194,6 +286,8 @@ pub async fn claim_due_policies_for_workspace(
     for row in rows {
         let mut policy = row_to_policy_dto(&row)?;
         let next_run_at = next_cron_after(&policy.cron_expr, now)?;
+        let lease_secs = i64::from(policy.timeout_secs.max(60));
+        let lease_until = now + ChronoDuration::seconds(lease_secs);
         let run_id = BackupRunId::new_v4();
 
         sqlx::query(
@@ -209,8 +303,8 @@ pub async fn claim_due_policies_for_workspace(
 
         sqlx::query(
             "INSERT INTO backup_runs \
-             (id, workspace_id, policy_id, node_id, trigger_kind, status) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             (id, workspace_id, policy_id, node_id, trigger_kind, status, phase) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'queued')",
         )
         .bind(run_id.as_uuid())
         .bind(workspace_id.as_uuid())
@@ -236,6 +330,7 @@ pub async fn claim_due_policies_for_workspace(
                     "policy_id": policy.id,
                     "node_id": policy.node_id,
                     "next_run_at": next_run_at,
+                    "lease_secs": lease_secs,
                 }),
                 ip_addr: None,
             },
@@ -261,18 +356,12 @@ async fn release_policy_lock(
     policy_id: PolicyId,
 ) -> Result<(), AppError> {
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-    sqlx::query(
-        "UPDATE backup_policies SET locked_until = NULL WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(policy_id.as_uuid())
-    .bind(workspace_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
+    release_idle_policy_lock_in_tx(&mut tx, workspace_id, policy_id).await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// Prunes older succeeded snapshots beyond `retention_count.max(1)` while ALWAYS keeping `>= 1` `succeeded` snapshot.
+/// Applies WORM-safe GFS (or `retention_count` fallback) retention for `policy_id` keeping `>= 1` `succeeded` snapshot.
 #[tracing::instrument(skip(pool), fields(workspace_id = %workspace_id, policy_id = %policy_id, retention_count))]
 pub async fn prune_policy_retention(
     pool: &PgPool,
@@ -280,108 +369,23 @@ pub async fn prune_policy_retention(
     policy_id: PolicyId,
     retention_count: i32,
 ) -> Result<u64, AppError> {
-    let keep_count = usize::try_from(retention_count).unwrap_or(1).max(1);
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
-
-    let policy_meta = sqlx::query(
-        "SELECT dest_kind, dest_uri FROM backup_policies WHERE id = $1 AND workspace_id = $2",
+    let ret_val: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT retention_policy FROM backup_policies WHERE id = $1 AND workspace_id = $2",
     )
     .bind(policy_id.as_uuid())
     .bind(workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(policy_row) = policy_meta else {
-        tx.commit().await?;
-        return Ok(0);
-    };
-    let dest_kind_raw: String = policy_row.try_get("dest_kind")?;
-    let dest_kind = parse_dest_kind(&dest_kind_raw)?;
-    let dest_uri: String = policy_row.try_get("dest_uri")?;
-
-    let rows = sqlx::query(
-        "SELECT id, artifact_uri FROM backup_runs \
-         WHERE workspace_id = $1 \
-           AND policy_id = $2 \
-           AND status = 'succeeded' \
-           AND trigger_kind IN ('cron', 'manual') \
-         ORDER BY started_at DESC, id DESC",
-    )
-    .bind(workspace_id.as_uuid())
-    .bind(policy_id.as_uuid())
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if rows.len() <= keep_count {
-        tx.commit().await?;
-        return Ok(0);
-    }
-
-    let mut expired_ids = Vec::with_capacity(rows.len() - keep_count);
-    let mut expired_paths = Vec::new();
-    for row in rows.into_iter().skip(keep_count) {
-        let id: Uuid = row.try_get("id")?;
-        let artifact_uri: Option<String> = row.try_get("artifact_uri")?;
-        expired_ids.push(id);
-        if dest_kind == BackupDestKind::LocalNfs
-            && let Some(path) = artifact_uri
-        {
-            expired_paths.push(path);
-        }
-    }
-
-    let res = match dest_kind {
-        BackupDestKind::S3Worm => {
-            sqlx::query(
-                "UPDATE backup_runs SET status = 'archived' \
-                 WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status = 'succeeded'",
-            )
-            .bind(workspace_id.as_uuid())
-            .bind(&expired_ids)
-            .execute(&mut *tx)
-            .await?
-        }
-        BackupDestKind::LocalNfs => {
-            sqlx::query("DELETE FROM backup_runs WHERE workspace_id = $1 AND id = ANY($2::uuid[])")
-                .bind(workspace_id.as_uuid())
-                .bind(&expired_ids)
-                .execute(&mut *tx)
-                .await?
-        }
-    };
     tx.commit().await?;
 
-    if dest_kind == BackupDestKind::LocalNfs && !expired_paths.is_empty() {
-        cleanup_local_nfs_artifacts(dest_uri, expired_paths).await;
-    }
-
-    Ok(res.rows_affected())
+    let spec = ret_val
+        .and_then(|v| serde_json::from_value::<RetentionPolicySpec>(v).ok())
+        .unwrap_or_default();
+    apply_gfs_retention_for_policy(pool, workspace_id, policy_id, retention_count, &spec).await
 }
 
 /// Evaluates whether an HTTP S3 retention delete failure is an immutable WORM Object Lock `403` error to ignore cleanly.
 pub const fn should_ignore_s3_retention_status(status_code: u16) -> bool {
     status_code == 403
-}
-
-async fn cleanup_local_nfs_artifacts(dest_dir: String, paths: Vec<String>) {
-    let join_res = tokio::task::spawn_blocking(move || {
-        let Ok(base) = std::fs::canonicalize(FsPath::new(&dest_dir)) else {
-            return;
-        };
-        for raw in paths {
-            let p = FsPath::new(&raw);
-            if p.components().any(|c| matches!(c, Component::ParentDir)) {
-                continue;
-            }
-            if let Ok(canon) = std::fs::canonicalize(p)
-                && canon.starts_with(&base)
-                && let Err(err) = std::fs::remove_file(&canon)
-            {
-                tracing::warn!(path = %canon.display(), error = %err, "ignoring local_nfs retention delete error");
-            }
-        }
-    })
-    .await;
-    if let Err(err) = join_res {
-        tracing::warn!(error = %err, "local_nfs cleanup task join error");
-    }
 }

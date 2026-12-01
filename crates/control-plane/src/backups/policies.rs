@@ -8,10 +8,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use common::{
-    BackupDestKind, BackupDriver, BackupRunId, DomainError, ErrorCode, NodeId, PageCursor,
-    PolicyId, SecretRefName, WorkspaceId, clamp_limit,
+    BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase, BackupRunId,
+    DEFAULT_BACKUP_TIMEOUT_SECS, DomainError, ErrorCode, MAX_BACKUP_BWLIMIT_KBPS,
+    MAX_BACKUP_TIMEOUT_SECS, MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, NodeId, PageCursor,
+    PolicyId, RetentionPolicySpec, SecretRefName, WorkspaceId, clamp_limit,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder, Row};
 use subtle::ConstantTimeEq;
@@ -168,12 +170,26 @@ pub async fn create_policy(
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     ensure_node_in_workspace(&mut tx, ws.workspace_id, valid.node_id).await?;
 
+    let retention_json = serde_json::to_value(&valid.retention_policy).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed encoding retention_policy: {err}"),
+        )
+    })?;
+    let options_json = serde_json::to_value(&valid.driver_options).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed encoding driver_options: {err}"),
+        )
+    })?;
+
     let policy_id = PolicyId::new_v4();
     let sql = format!(
         "INSERT INTO backup_policies \
          (id, workspace_id, node_id, name, driver, target_path_or_db, secret_ref, \
-          x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, enabled, next_run_at) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) \
+          x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, enabled, \
+          next_run_at, timeout_secs, bwlimit_kbps, auto_verify, retention_policy, driver_options) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
          RETURNING {POLICY_COLUMNS}"
     );
     let row = sqlx::query(&sql)
@@ -191,6 +207,11 @@ pub async fn create_policy(
         .bind(valid.retention_count)
         .bind(valid.enabled)
         .bind(valid.next_run_at)
+        .bind(valid.timeout_secs)
+        .bind(valid.bwlimit_kbps)
+        .bind(valid.auto_verify)
+        .bind(retention_json)
+        .bind(options_json)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -264,6 +285,17 @@ pub async fn update_policy(
         cron_expr: req.cron_expr.unwrap_or_else(|| existing.cron_expr.clone()),
         retention_count: Some(req.retention_count.unwrap_or(existing.retention_count)),
         enabled: Some(req.enabled.unwrap_or(existing.enabled)),
+        timeout_secs: Some(req.timeout_secs.unwrap_or(existing.timeout_secs)),
+        bwlimit_kbps: req.bwlimit_kbps.unwrap_or(existing.bwlimit_kbps),
+        auto_verify: Some(req.auto_verify.unwrap_or(existing.auto_verify)),
+        retention_policy: Some(
+            req.retention_policy
+                .unwrap_or_else(|| existing.retention_policy.clone()),
+        ),
+        driver_options: Some(
+            req.driver_options
+                .unwrap_or_else(|| existing.driver_options.clone()),
+        ),
     };
     let valid = validate_create_policy_request(&merged)?;
     ensure_node_in_workspace(&mut tx, ws.workspace_id, valid.node_id).await?;
@@ -274,12 +306,26 @@ pub async fn update_policy(
         } else {
             existing.next_run_at
         };
+    let retention_json = serde_json::to_value(&valid.retention_policy).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed encoding retention_policy: {err}"),
+        )
+    })?;
+    let options_json = serde_json::to_value(&valid.driver_options).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed encoding driver_options: {err}"),
+        )
+    })?;
 
     let update_sql = format!(
         "UPDATE backup_policies SET \
             node_id = $3, name = $4, driver = $5, target_path_or_db = $6, secret_ref = $7, \
             x25519_public_key = $8, dest_kind = $9, dest_uri = $10, cron_expr = $11, \
-            retention_count = $12, enabled = $13, next_run_at = $14 \
+            retention_count = $12, enabled = $13, next_run_at = $14, \
+            timeout_secs = $15, bwlimit_kbps = $16, auto_verify = $17, \
+            retention_policy = $18, driver_options = $19 \
          WHERE id = $1 AND workspace_id = $2 RETURNING {POLICY_COLUMNS}"
     );
     let updated = row_to_policy_dto(
@@ -298,6 +344,11 @@ pub async fn update_policy(
             .bind(valid.retention_count)
             .bind(valid.enabled)
             .bind(next_run_at)
+            .bind(valid.timeout_secs)
+            .bind(valid.bwlimit_kbps)
+            .bind(valid.auto_verify)
+            .bind(retention_json)
+            .bind(options_json)
             .fetch_one(&mut *tx)
             .await?,
     )?;
@@ -478,14 +529,22 @@ pub async fn trigger_policy(
         BackupTriggerKind::Manual,
     )
     .await?;
-    Ok(ok_json(&req_id, run))
+    Ok((StatusCode::ACCEPTED, ok_json(&req_id, run)))
 }
 
 const DEFAULT_RETENTION_COUNT: i32 = 14;
 const MAX_RETENTION_COUNT: i32 = 10_000;
 pub(crate) const POLICY_COLUMNS: &str = "id, workspace_id, node_id, name, driver, target_path_or_db, \
     secret_ref, x25519_public_key, dest_kind, dest_uri, cron_expr, retention_count, \
-    enabled, next_run_at, locked_until, created_at";
+    enabled, next_run_at, locked_until, timeout_secs, bwlimit_kbps, auto_verify, \
+    retention_policy, driver_options, created_at";
+
+fn deserialize_double_option_i32<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<i32>::deserialize(deserializer).map(Some)
+}
 
 /// Request payload for `POST /api/v1/backups/policies`.
 #[derive(Debug, Clone, Deserialize)]
@@ -503,6 +562,16 @@ pub struct CreateBackupPolicyRequest {
     pub retention_count: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub timeout_secs: Option<i32>,
+    #[serde(default)]
+    pub bwlimit_kbps: Option<i32>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub retention_policy: Option<RetentionPolicySpec>,
+    #[serde(default)]
+    pub driver_options: Option<BackupDriverOptions>,
 }
 
 /// Request payload for `PUT /api/v1/backups/policies/{id}`.
@@ -530,6 +599,16 @@ pub struct UpdateBackupPolicyRequest {
     pub retention_count: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub timeout_secs: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option_i32")]
+    pub bwlimit_kbps: Option<Option<i32>>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub retention_policy: Option<RetentionPolicySpec>,
+    #[serde(default)]
+    pub driver_options: Option<BackupDriverOptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -546,6 +625,11 @@ pub struct ValidatedPolicyInput {
     pub retention_count: i32,
     pub enabled: bool,
     pub next_run_at: DateTime<Utc>,
+    pub timeout_secs: i32,
+    pub bwlimit_kbps: Option<i32>,
+    pub auto_verify: bool,
+    pub retention_policy: RetentionPolicySpec,
+    pub driver_options: BackupDriverOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -566,7 +650,7 @@ pub struct DeletedPolicyResponse {
     pub id: PolicyId,
 }
 
-/// Validates every policy invariant at API boundary (`^env:[A-Z0-9_]+$`, non-PEM pubkey, `retention >= 1`, cron).
+/// Validates every policy invariant at API boundary (`^env:[A-Z0-9_]+$`, non-PEM pubkey, `retention >= 1`, cron, Stage 3 M1 bounds).
 pub fn validate_create_policy_request(
     req: &CreateBackupPolicyRequest,
 ) -> Result<ValidatedPolicyInput, AppError> {
@@ -585,6 +669,35 @@ pub fn validate_create_policy_request(
         ));
     }
 
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or_else(|| i32::try_from(DEFAULT_BACKUP_TIMEOUT_SECS).unwrap_or(1_800));
+    let min_to = i32::try_from(MIN_BACKUP_TIMEOUT_SECS).unwrap_or(60);
+    let max_to = i32::try_from(MAX_BACKUP_TIMEOUT_SECS).unwrap_or(14_400);
+    if !(min_to..=max_to).contains(&timeout_secs) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("timeout_secs must be between {min_to} and {max_to}"),
+        ));
+    }
+
+    let bwlimit_kbps = req.bwlimit_kbps;
+    if let Some(bw) = bwlimit_kbps {
+        let min_bw = i32::try_from(MIN_BACKUP_BWLIMIT_KBPS).unwrap_or(256);
+        let max_bw = i32::try_from(MAX_BACKUP_BWLIMIT_KBPS).unwrap_or(10_485_760);
+        if !(min_bw..=max_bw).contains(&bw) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("bwlimit_kbps must be between {min_bw} and {max_bw}"),
+            ));
+        }
+    }
+
+    let retention_policy = req.retention_policy.clone().unwrap_or_default();
+    retention_policy.validate()?;
+    let driver_options = req.driver_options.clone().unwrap_or_default();
+    driver_options.validate(req.driver)?;
+
     Ok(ValidatedPolicyInput {
         node_id: req.node_id,
         name,
@@ -598,12 +711,34 @@ pub fn validate_create_policy_request(
         retention_count,
         enabled: req.enabled.unwrap_or(true),
         next_run_at,
+        timeout_secs,
+        bwlimit_kbps,
+        auto_verify: req.auto_verify.unwrap_or(true),
+        retention_policy,
+        driver_options,
     })
 }
 
 pub(crate) fn row_to_policy_dto(row: &sqlx::postgres::PgRow) -> Result<BackupPolicyDto, AppError> {
     let driver_raw: String = row.try_get("driver")?;
     let dest_raw: String = row.try_get("dest_kind")?;
+    let retention_val: serde_json::Value = row.try_get("retention_policy")?;
+    let options_val: serde_json::Value = row.try_get("driver_options")?;
+    let retention_policy: RetentionPolicySpec =
+        serde_json::from_value(retention_val).map_err(|err| {
+            AppError::new(
+                ErrorCode::InternalError,
+                format!("invalid stored retention_policy: {err}"),
+            )
+        })?;
+    let driver_options: BackupDriverOptions =
+        serde_json::from_value(options_val).map_err(|err| {
+            AppError::new(
+                ErrorCode::InternalError,
+                format!("invalid stored driver_options: {err}"),
+            )
+        })?;
+
     Ok(BackupPolicyDto {
         id: PolicyId::from(row.try_get::<Uuid, _>("id")?),
         workspace_id: WorkspaceId::from(row.try_get::<Uuid, _>("workspace_id")?),
@@ -620,6 +755,11 @@ pub(crate) fn row_to_policy_dto(row: &sqlx::postgres::PgRow) -> Result<BackupPol
         enabled: row.try_get("enabled")?,
         next_run_at: row.try_get("next_run_at")?,
         locked_until: row.try_get("locked_until")?,
+        timeout_secs: row.try_get("timeout_secs")?,
+        bwlimit_kbps: row.try_get("bwlimit_kbps")?,
+        auto_verify: row.try_get("auto_verify")?,
+        retention_policy,
+        driver_options,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -627,6 +767,8 @@ pub(crate) fn row_to_policy_dto(row: &sqlx::postgres::PgRow) -> Result<BackupPol
 pub(crate) fn row_to_run_dto(row: &sqlx::postgres::PgRow) -> Result<BackupRunDto, AppError> {
     let trigger_raw: String = row.try_get("trigger_kind")?;
     let status_raw: String = row.try_get("status")?;
+    let phase_raw: String = row.try_get("phase")?;
+    let phase: BackupJobPhase = phase_raw.parse().map_err(AppError::from)?;
     Ok(BackupRunDto {
         id: BackupRunId::from(row.try_get::<Uuid, _>("id")?),
         workspace_id: WorkspaceId::from(row.try_get::<Uuid, _>("workspace_id")?),
@@ -634,6 +776,9 @@ pub(crate) fn row_to_run_dto(row: &sqlx::postgres::PgRow) -> Result<BackupRunDto
         node_id: NodeId::from(row.try_get::<Uuid, _>("node_id")?),
         trigger_kind: trigger_raw.parse()?,
         status: status_raw.parse()?,
+        phase,
+        progress_bytes: row.try_get("progress_bytes")?,
+        throughput_bps: row.try_get("throughput_bps")?,
         artifact_uri: row.try_get("artifact_uri")?,
         sha256_manifest: row.try_get("sha256_manifest")?,
         bytes_uncompressed: row.try_get("bytes_uncompressed")?,
@@ -641,6 +786,14 @@ pub(crate) fn row_to_run_dto(row: &sqlx::postgres::PgRow) -> Result<BackupRunDto
         error_message: row.try_get("error_message")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
+        verified_at: row.try_get("verified_at")?,
+        source_run_id: row
+            .try_get::<Option<Uuid>, _>("source_run_id")?
+            .map(BackupRunId::from),
+        pre_restore_run_id: row
+            .try_get::<Option<Uuid>, _>("pre_restore_run_id")?
+            .map(BackupRunId::from),
+        run_metadata: row.try_get("run_metadata")?,
     })
 }
 
@@ -655,33 +808,139 @@ pub fn validate_policy_name(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
+fn has_shell_metacharacters(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&'
+                | '|'
+                | '$'
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '*'
+                | '?'
+                | '\''
+                | '"'
+        )
+    })
+}
+
+fn is_valid_host_abs_path(path: &str) -> bool {
+    if path.starts_with('/') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if std::path::Path::new(path).is_absolute() {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_container_name(container: &str) -> Result<(), AppError> {
+    if container.is_empty()
+        || container.len() > 128
+        || container.starts_with('-')
+        || container.starts_with('.')
+        || container.contains("..")
+        || !container
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "docker container name must be 1..=128 valid identifier characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_systemd_unit(unit: &str) -> Result<(), AppError> {
+    if unit.is_empty()
+        || unit.len() > 128
+        || unit.starts_with('-')
+        || unit.starts_with('.')
+        || unit.contains("..")
+        || !unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "systemd unit name must be 1..=128 valid unit characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_db_identifier(driver: BackupDriver, db: &str) -> Result<(), AppError> {
+    if db.is_empty()
+        || db.len() > 256
+        || db.starts_with('-')
+        || db.contains("://")
+        || db.contains("..")
+        || !db
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "{} database target must be a valid database name or docker:<container>/<db> (use secret_ref env:VAR for DSN)",
+                driver.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 512
         || trimmed.contains('\0')
         || trimmed.chars().any(char::is_control)
+        || has_shell_metacharacters(trimmed)
     {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
-            "target_path_or_db must be a non-empty valid identifier or path",
+            "target_path_or_db must be a non-empty valid identifier or path without shell metacharacters",
         ));
     }
     match driver {
-        BackupDriver::Postgres => {
-            if trimmed.starts_with('-')
-                || trimmed.contains("://")
-                || trimmed
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "postgres target_path_or_db must be a database name (use secret_ref env:VAR for DSN)",
-                ));
+        BackupDriver::Postgres | BackupDriver::Mysql | BackupDriver::Mongodb => {
+            if let Some(rest) = trimmed.strip_prefix("docker:") {
+                let (container, db) = rest.split_once('/').ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "docker target must use format docker:<container>/<database>",
+                    )
+                })?;
+                validate_container_name(container)?;
+                validate_db_identifier(driver, db)?;
+            } else {
+                validate_db_identifier(driver, trimmed)?;
             }
         }
         BackupDriver::VolumeDir => {
+            if trimmed.starts_with("docker:") || trimmed.contains("://") {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "volume_dir target_path_or_db must be an absolute host directory path",
+                ));
+            }
+            if !is_valid_host_abs_path(trimmed) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "volume_dir target_path_or_db must be an absolute directory path",
+                ));
+            }
             if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
@@ -695,11 +954,56 @@ pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<Str
                 ));
             }
         }
-        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "driver implementation pending Wave 6B/6C",
-            ));
+        BackupDriver::Valkey => {
+            if trimmed.contains("://")
+                || trimmed.chars().any(char::is_whitespace)
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "valkey target_path_or_db must not contain URLs, whitespace, or '..' traversal",
+                ));
+            }
+            if let Some(rest) = trimmed.strip_prefix("docker:") {
+                let (container, rdb_path) = rest.split_once(':').ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "valkey docker target must use format docker:<container>:</abs/dump.rdb>",
+                    )
+                })?;
+                validate_container_name(container)?;
+                if !rdb_path.starts_with('/') || rdb_path.contains('\\') {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "valkey docker RDB path must start with '/'",
+                    ));
+                }
+                if is_forbidden_system_dir(rdb_path) {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "valkey docker RDB path must not target protected system directories",
+                    ));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("systemd:") {
+                let (unit, host_path) = rest.split_once(':').ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "valkey systemd target must use format systemd:<unit>:<abs_path>",
+                    )
+                })?;
+                validate_systemd_unit(unit)?;
+                if !is_valid_host_abs_path(host_path) || is_forbidden_system_dir(host_path) {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "valkey systemd target path must be an allowed absolute RDB path",
+                    ));
+                }
+            } else if !is_valid_host_abs_path(trimmed) || is_forbidden_system_dir(trimmed) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "valkey target_path_or_db must be an allowed absolute RDB path",
+                ));
+            }
         }
     }
     Ok(trimmed.to_owned())
@@ -822,24 +1126,24 @@ pub fn parse_x25519_key_b32(raw: &str, field_name: &str) -> Result<Zeroizing<[u8
         ));
     }
 
-    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(trimmed).map_err(|_| {
-            AppError::new(ErrorCode::InvalidInput, format!("invalid hex {field_name}"))
-        })?
-    } else if let Ok(bytes) = B64_STD.decode(trimmed) {
-        bytes
-    } else {
-        B64_URL.decode(trimmed).map_err(|_| {
-            AppError::new(
-                ErrorCode::InvalidInput,
-                format!("{field_name} must be 32-byte hex or base64"),
-            )
-        })?
-    };
+    let decoded = Zeroizing::new(
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hex::decode(trimmed).map_err(|_| {
+                AppError::new(ErrorCode::InvalidInput, format!("invalid hex {field_name}"))
+            })?
+        } else if let Ok(bytes) = B64_STD.decode(trimmed) {
+            bytes
+        } else {
+            B64_URL.decode(trimmed).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("{field_name} must be 32-byte hex or base64"),
+                )
+            })?
+        },
+    );
 
     if decoded.len() != 32 {
-        let mut wiped = decoded;
-        wiped.iter_mut().for_each(|b| *b = 0);
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             format!("{field_name} must decode to exactly 32 bytes"),
@@ -1063,6 +1367,9 @@ mod tests {
             "/proc/1",
             "/sys/kernel",
             "/var/lib/../etc/passwd",
+            "docker:app-ctr/var/data",
+            "/var/lib/app;rm -rf /",
+            "relative/path",
         ] {
             assert!(
                 validate_target_path_or_db(BackupDriver::VolumeDir, bad).is_err(),
@@ -1072,17 +1379,141 @@ mod tests {
         assert!(
             validate_target_path_or_db(BackupDriver::VolumeDir, "/var/lib/postgresql/data").is_ok()
         );
-        for pending in [
-            BackupDriver::Mysql,
-            BackupDriver::Mongodb,
-            BackupDriver::Valkey,
-        ] {
-            let res = validate_target_path_or_db(pending, "app_db");
-            assert_eq!(
-                res.err()
-                    .map(|e| (e.code(), e.message().contains("Wave 6B/6C"))),
-                Some((common::ErrorCode::InvalidInput, true))
+        #[cfg(windows)]
+        {
+            let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+            assert!(
+                validate_target_path_or_db(BackupDriver::VolumeDir, &tmp).is_ok(),
+                "Windows temp_dir absolute path should be accepted for volume_dir"
             );
         }
+    }
+
+    #[test]
+    fn multi_db_and_docker_targets_validate_strictly() {
+        for db_driver in [
+            BackupDriver::Postgres,
+            BackupDriver::Mysql,
+            BackupDriver::Mongodb,
+        ] {
+            assert!(validate_target_path_or_db(db_driver, "app_db").is_ok());
+            assert!(validate_target_path_or_db(db_driver, "docker:pg_ctr-1/orders_db").is_ok());
+            for bad in [
+                "",
+                "-flag",
+                "app;drop",
+                "docker:/missing_container",
+                "docker:ctr/",
+                "docker:../ctr/db",
+                "docker:ctr/db;whoami",
+                "postgres://user:pass@localhost/db",
+            ] {
+                assert!(
+                    validate_target_path_or_db(db_driver, bad).is_err(),
+                    "expected {db_driver:?} to reject {bad}"
+                );
+            }
+        }
+
+        for good_valkey in [
+            "/var/lib/valkey/dump.rdb",
+            "systemd:valkey-server:/var/lib/valkey/dump.rdb",
+            "docker:valkey_1:/data/dump.rdb",
+        ] {
+            assert!(
+                validate_target_path_or_db(BackupDriver::Valkey, good_valkey).is_ok(),
+                "expected valkey to accept {good_valkey}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let tmp_rdb = std::env::temp_dir()
+                .join("valkey-dump.rdb")
+                .to_string_lossy()
+                .into_owned();
+            assert!(validate_target_path_or_db(BackupDriver::Valkey, &tmp_rdb).is_ok());
+        }
+        for bad_valkey in [
+            "dump.rdb",
+            "systemd:../bad:/var/lib/valkey/dump.rdb",
+            "systemd:bad;unit:/var/lib/valkey/dump.rdb",
+            "systemd:valkey:/etc/passwd",
+            "docker:valkey_1/data/dump.rdb",
+            "docker:valkey_1:/etc/shadow",
+            "docker:valkey_1:/data/../etc/passwd",
+            "redis://127.0.0.1:6379/0",
+        ] {
+            assert!(
+                validate_target_path_or_db(BackupDriver::Valkey, bad_valkey).is_err(),
+                "expected valkey to reject {bad_valkey}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage3_policy_bounds_and_update_bwlimit_clear_validate_strictly() -> anyhow::Result<()> {
+        let base = super::CreateBackupPolicyRequest {
+            node_id: common::NodeId::new_v4(),
+            name: "mysql-repl".to_owned(),
+            driver: BackupDriver::Mysql,
+            target_path_or_db: "docker:mysql-ctr/orders".to_owned(),
+            secret_ref: "env:MYSQL_DSN".to_owned(),
+            x25519_public_key: "1111111111111111111111111111111111111111111111111111111111111111"
+                .to_owned(),
+            dest_kind: common::BackupDestKind::S3Worm,
+            dest_uri: "s3://prod-backups/mysql".to_owned(),
+            cron_expr: "0 3 * * *".to_owned(),
+            retention_count: Some(14),
+            enabled: Some(true),
+            timeout_secs: Some(14_400),
+            bwlimit_kbps: Some(256),
+            auto_verify: Some(false),
+            retention_policy: Some(common::RetentionPolicySpec {
+                daily: Some(7),
+                weekly: Some(4),
+                monthly: Some(12),
+                min_free_bytes: Some(1_073_741_824),
+            }),
+            driver_options: Some(common::BackupDriverOptions {
+                prefer_replica: true,
+                max_replica_lag_secs: Some(30),
+                mongo_oplog: false,
+                mysql_gtid_purged_off: true,
+                strip_definer: true,
+                create_pre_restore_snapshot: Some(true),
+            }),
+        };
+        assert!(super::validate_create_policy_request(&base).is_ok());
+
+        for bad_to in [59, 14_401] {
+            let mut r = base.clone();
+            r.timeout_secs = Some(bad_to);
+            assert!(super::validate_create_policy_request(&r).is_err());
+        }
+        for bad_bw in [255, 10_485_761] {
+            let mut r = base.clone();
+            r.bwlimit_kbps = Some(bad_bw);
+            assert!(super::validate_create_policy_request(&r).is_err());
+        }
+        let mut bad_opts = base.clone();
+        bad_opts.driver_options = Some(common::BackupDriverOptions {
+            mongo_oplog: true,
+            ..Default::default()
+        });
+        assert!(super::validate_create_policy_request(&bad_opts).is_err());
+
+        let mut bad_gfs = base;
+        bad_gfs.retention_policy = Some(common::RetentionPolicySpec {
+            daily: Some(0),
+            ..Default::default()
+        });
+        assert!(super::validate_create_policy_request(&bad_gfs).is_err());
+
+        let upd_clear: super::UpdateBackupPolicyRequest =
+            serde_json::from_str(r#"{"bwlimit_kbps":null}"#)?;
+        assert_eq!(upd_clear.bwlimit_kbps, Some(None));
+        let upd_omit: super::UpdateBackupPolicyRequest = serde_json::from_str(r#"{}"#)?;
+        assert_eq!(upd_omit.bwlimit_kbps, None);
+        Ok(())
     }
 }

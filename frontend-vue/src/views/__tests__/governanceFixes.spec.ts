@@ -12,6 +12,7 @@ import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import GeneralSecurityTab from '@/components/settings/GeneralSecurityTab.vue';
 import SloTab from '@/components/alerts/SloTab.vue';
 import AlertsView from '@/views/AlertsView.vue';
+import AutomationView from '@/views/AutomationView.vue';
 import BackupsView from '@/views/BackupsView.vue';
 import SettingsView from '@/views/SettingsView.vue';
 
@@ -549,5 +550,86 @@ describe('T015 Round 1 Review Fixes', () => {
     }
 
     wrapper.unmount();
+  });
+
+  it('Wave 2.4B eliminates raw snake_case leaks, raw UUID dumps, SQL table names, and duplicate primary CTAs across Automation, Alerts, and Backups', async () => {
+    const SELF_UUID = '11111111-2222-4333-8444-555555555555';
+    const OTHER_UUID = '99999999-8888-4777-8666-555555555555';
+    useAuthStore().setSession('jwt-adm', { ...adminUser, id: SELF_UUID });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/automation/playbooks')) {
+        return jsonRes({ data: [], meta: { request_id: 'r-pb', has_more: false } });
+      }
+      if (url.includes('/api/v1/incidents')) {
+        return jsonRes({
+          data: [
+            { id: 'inc-self', workspace_id: TEST_WORKSPACE_ID, rule_id: 'r-1', node_id: 'node-1', fingerprint: 'fp-1', severity: 'critical', status: 'acknowledged', title: 'High CPU', summary: 'cpu > 90', acknowledged_by: SELF_UUID, opened_at: '2026-12-01T00:00:00Z', resolved_at: null },
+            { id: 'inc-other', workspace_id: TEST_WORKSPACE_ID, rule_id: 'r-1', node_id: 'node-1', fingerprint: 'fp-2', severity: 'warning', status: 'acknowledged', title: 'Disk Pressure', summary: 'disk > 85', acknowledged_by: OTHER_UUID, opened_at: '2026-12-01T01:00:00Z', resolved_at: null },
+          ],
+          meta: { request_id: 'r-inc', has_more: false },
+        });
+      }
+      if (url.includes('/api/v1/backups/runs')) {
+        return jsonRes({
+          data: [{ id: 'run-1', workspace_id: TEST_WORKSPACE_ID, policy_id: 'pol-1', node_id: 'node-1', trigger_kind: 'cron', status: 'succeeded', artifact_uri: 's3://bk/1', sha256_manifest: 'aa'.repeat(32), bytes_uncompressed: 1024, bytes_compressed: 512, error_message: null, started_at: '2026-12-01T00:00:00Z', finished_at: '2026-12-01T00:01:00Z' }],
+          meta: { request_id: 'r-run', has_more: false },
+        });
+      }
+      if (url.includes('/api/v1/backups/policies')) {
+        return jsonRes({
+          data: [{ id: 'pol-1', workspace_id: TEST_WORKSPACE_ID, node_id: 'node-1', name: 'pg-main', driver: 'postgres', target_path_or_db: 'app_prod', secret_ref: 'env:PG_DSN', x25519_public_key: '11'.repeat(32), dest_kind: 's3_worm', dest_uri: 's3://bk', cron_expr: '0 2 * * *', retention_count: 14, enabled: true, next_run_at: '2026-12-02T02:00:00Z', locked_until: null, created_at: '2026-12-01T00:00:00Z' }],
+          meta: { request_id: 'r-pol', has_more: false },
+        });
+      }
+      if (url.includes('/api/v1/hosts')) return jsonRes({ data: [hostFixture], meta: { request_id: 'r-h' } });
+      return jsonRes({ data: [], meta: { request_id: 'r-x', has_more: false } });
+    });
+
+    // 1. AutomationView: human filter labels and single primary CTA
+    const autoRouter = createAppRouter(createMemoryHistory());
+    await autoRouter.push('/automation?tab=playbooks');
+    await autoRouter.isReady();
+    const autoWrap = mount(AutomationView, { global: { plugins: [autoRouter] } });
+    await flushPromises();
+    const trigLabels = autoWrap.findAll('[aria-label="Trigger filter"] button').map((b) => b.text());
+    expect(trigLabels).toEqual(['All', 'Incident', 'Node Offline', 'Cron Schedule']);
+    expect(autoWrap.findAll('.btn-primary')).toHaveLength(1);
+    autoWrap.unmount();
+
+    // 2. AlertsView: capitalized status filters and clean acknowledged_by formatting
+    const alertsRouter = createAppRouter(createMemoryHistory());
+    await alertsRouter.push('/alerts?tab=incidents');
+    await alertsRouter.isReady();
+    const alertsWrap = mount(AlertsView, { global: { plugins: [alertsRouter] } });
+    await flushPromises();
+    const incFilters = alertsWrap.findAll('[aria-label="Incident status filter"] button').map((b) => b.text());
+    expect(incFilters).toEqual(['All', 'Open', 'Acknowledged', 'Resolved']);
+    expect(alertsWrap.find('.incident-detail-pane').text()).toContain('admin@local (11111111)');
+    expect(alertsWrap.find('.incident-detail-pane').text()).not.toContain(SELF_UUID);
+
+    await alertsWrap.findAll('.incident-item-trigger')[1].trigger('click');
+    await flushPromises();
+    expect(alertsWrap.find('.incident-detail-pane').text()).toContain('op:99999999');
+    expect(alertsWrap.find('.incident-detail-pane').text()).not.toContain(OTHER_UUID);
+    alertsWrap.unmount();
+
+    // 3. BackupsView: human driver/dest/status labels, zero workspaces.settings leak
+    const bkRouter = createAppRouter(createMemoryHistory());
+    await bkRouter.push('/backups?tab=snapshots');
+    await bkRouter.isReady();
+    const bkWrap = mount(BackupsView, { global: { plugins: [bkRouter] } });
+    await flushPromises();
+    const bkStatusPills = bkWrap.findAll('[aria-label="Backup status filter"] button').map((b) => b.text());
+    expect(bkStatusPills).toEqual(['All', 'Succeeded', 'Running', 'Queued', 'Failed']);
+    expect(bkWrap.text()).toContain('PostgreSQL');
+    expect(bkWrap.text()).toContain('S3 WORM');
+    expect(bkWrap.findAll('.btn-primary')).toHaveLength(0);
+
+    await bkWrap.findAll('[role="tab"]')[2].trigger('click');
+    await flushPromises();
+    expect(bkWrap.text()).not.toContain('workspaces.settings');
+    bkWrap.unmount();
   });
 });

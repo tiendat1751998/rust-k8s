@@ -22,7 +22,7 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import ScaleModal from '@/components/workloads/ScaleModal.vue';
 import ApplyYamlModal from '@/components/workloads/ApplyYamlModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
-import { buildWsUrl, formatRelativeTime, runtimeBadgeClass } from '@/utils/format';
+import { buildWsUrl, formatRelativeTime, runtimeBadgeClass, runtimeLabel, workloadKindLabel } from '@/utils/format';
 
 type WorkloadsTab = 'deployments' | 'containers' | 'explorer';
 
@@ -290,8 +290,8 @@ onUnmounted(() => controller?.abort());
     <FilterToolbar v-model:search="search" search-placeholder="Search workloads, images, namespaces...">
       <template #filters>
         <select v-if="activeTab !== 'containers'" v-model="app.selectedNamespace" class="select select-sm filter-sel font-mono" aria-label="Namespace filter">
-          <option value="all">ns: all</option>
-          <option v-for="ns in availableNamespaces" :key="ns" :value="ns">ns: {{ ns }}</option>
+          <option value="all">All Namespaces</option>
+          <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
         </select>
         <select v-if="activeTab === 'explorer'" v-model="explorerKind" class="select select-sm filter-sel" aria-label="Resource kind filter">
           <option value="all">All Kinds</option><option value="pod">Pods</option><option value="service">Services</option><option value="configmap">ConfigMaps</option>
@@ -318,8 +318,8 @@ onUnmounted(() => controller?.abort());
           <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
         </div>
       </template>
-      <template #cell-kind="{ row }"><span class="badge badge-k8s font-mono">{{ asWorkload(row).kind }}</span></template>
-      <template #cell-runtime="{ row }"><span class="badge font-mono" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ asWorkload(row).runtime }}</span></template>
+      <template #cell-kind="{ row }"><span class="badge badge-k8s">{{ workloadKindLabel(asWorkload(row).kind) }}</span></template>
+      <template #cell-runtime="{ row }"><span class="badge" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ runtimeLabel(asWorkload(row).runtime) }}</span></template>
       <template #cell-ready="{ row }">
         {{ asWorkload(row).replicas_desired !== null ? `${asWorkload(row).replicas_ready ?? 0} / ${asWorkload(row).replicas_desired}` : '--' }}
       </template>
@@ -339,7 +339,7 @@ onUnmounted(() => controller?.abort());
       <template #mobile-card="{ row }">
         <div class="m-head"><span class="font-semibold truncate">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
         <div class="m-meta font-mono">
-          <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || asWorkload(row).runtime }}</span>
+          <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
           <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
         </div>
         <div class="row-actions">

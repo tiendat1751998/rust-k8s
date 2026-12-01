@@ -319,6 +319,30 @@ describe('T013 Auth, API Client & Router Guards', () => {
     wrapper.unmount();
   });
 
+  it('renders architectural split-screen security capabilities, health status, and theme toggle on /login', async () => {
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/login');
+    await router.isReady();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) return jsonResponse({ status: 'ok' });
+      if (url.endsWith('/api/v1/auth/oidc/providers')) return jsonResponse({ data: [], meta: { request_id: 'r' } });
+      return jsonResponse({ data: {}, meta: { request_id: 'r' } });
+    });
+
+    const wrapper = mount(LoginView, { global: { plugins: [router] } });
+    await flushPromises();
+
+    const text = wrapper.text();
+    expect(text).toContain('Zero-SSH Outbound mTLS');
+    expect(text).toContain('EdDSA + TOTP/4-Eyes Governance');
+    expect(text).toContain('Encrypted Streaming DR');
+    expect(text).toContain('Control Plane Online');
+    expect(wrapper.find('button[aria-label="Switch to light theme"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
   it('enforces all 9 canonical routes, unauthenticated redirects, and admin /settings guard', async () => {
     expect(CANONICAL_ROUTES).toEqual([
       '/login',

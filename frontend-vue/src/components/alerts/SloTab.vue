@@ -78,7 +78,7 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
   >
     <template #cell-target_id="{ row }">
       <div class="target-cell">
-        <span class="font-semibold">{{ asSlo(row).target_id }}</span>
+        <span class="font-semibold">{{ asSlo(row).target_id === 'workspace' ? 'Workspace Fleet' : asSlo(row).target_id }}</span>
         <span class="sub-copy">{{ asSlo(row).measured_samples }} samples</span>
       </div>
     </template>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { AuditEventDto } from '@/api/settings';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
-import { formatUtcTimestamp } from '@/utils/format';
+import { formatActorReference, formatUtcTimestamp } from '@/utils/format';
 
 defineProps<{
   open: boolean;
@@ -39,7 +39,9 @@ const emit = defineEmits<{
         </div>
         <div class="kv-row">
           <dt>Actor</dt>
-          <dd class="font-mono">{{ event.actor_email ?? event.actor_user_id ?? 'System' }}</dd>
+          <dd class="font-mono" :title="event.actor_email ?? event.actor_user_id ?? undefined">
+            {{ event.actor_email ?? (event.actor_user_id ? formatActorReference(event.actor_user_id).text : 'System') }}
+          </dd>
         </div>
         <div class="kv-row">
           <dt>Request ID</dt>

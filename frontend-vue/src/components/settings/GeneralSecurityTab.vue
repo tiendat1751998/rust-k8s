@@ -352,168 +352,205 @@ onUnmounted(() => {
       <div v-if="wsError" class="alert-banner" role="alert">{{ wsError }}</div>
 
       <form class="setting-form" @submit.prevent="saveGeneralSettings">
-        <div class="identity-grid">
-          <div class="setting-row">
-            <span class="field-label">Workspace ID (RLS Scope)</span>
-            <div class="copy-row">
-              <code class="input input-sm font-mono readonly-box">{{ settings.workspace_id }}</code>
-              <button type="button" class="btn btn-secondary btn-sm" @click="copyWorkspaceId">
-                <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
-                <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
-              </button>
+        <div class="setting-section">
+          <div class="setting-row-h is-wide">
+            <div class="setting-row-info">
+              <span class="setting-row-label">Workspace ID</span>
+              <span class="helper-copy">Row-level isolation scope injected on tenant API calls.</span>
+            </div>
+            <div class="setting-row-control is-wide">
+              <div class="copy-row">
+                <code class="input input-sm font-mono readonly-box">{{ settings.workspace_id }}</code>
+                <button type="button" class="btn btn-secondary btn-sm" @click="copyWorkspaceId">
+                  <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
+                  <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div class="setting-row">
-            <label :for="wsNameId" class="field-label">Workspace Name</label>
-            <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <span class="field-label">Partition Retention Summary</span>
-          <div class="retention-pills font-mono">
-            <span class="badge badge-neutral">node_metrics_raw: {{ settings.retention.raw_metrics_days }}d</span>
-            <span class="badge badge-neutral">node_metrics_1m: {{ settings.retention.metrics_1m_days }}d</span>
-            <span class="badge badge-neutral">audit_events: {{ settings.retention.audit_events_days }}d</span>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <label :for="pubKeyId" class="field-label">Workspace X25519 Backup Public Key (32-byte hex or base64)</label>
-          <input
-            :id="pubKeyId"
-            v-model="x25519PublicKey"
-            :name="pubKeyId"
-            type="text"
-            class="input font-mono"
-            autocomplete="off"
-            :aria-invalid="Boolean(keyError)"
-            :aria-describedby="keyError ? pubKeyErrId : undefined"
-          />
-          <span class="helper-copy">Only the public key is stored here; the X25519 private key stays strictly offline.</span>
-          <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
-        </div>
-
-        <div class="slo-grid">
-          <div class="setting-row">
-            <label :for="sloTargetId" class="field-label">SLO Availability Target (%)</label>
-            <input
-              :id="sloTargetId"
-              v-model="sloTargetPct"
-              :name="sloTargetId"
-              type="number"
-              step="any"
-              min="0.001"
-              max="100"
-              required
-              class="input font-mono"
-              data-testid="slo-target-input"
-              :aria-invalid="Boolean(sloTargetError)"
-              :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
-            />
-            <span class="helper-copy">Effective availability objective (&gt; 0 to 100%).</span>
-            <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+          <div class="setting-row-h is-wide">
+            <div class="setting-row-info">
+              <label :for="wsNameId" class="setting-row-label">Workspace Name</label>
+              <span class="helper-copy">Displayed in the sidebar workspace switcher across sessions.</span>
+            </div>
+            <div class="setting-row-control is-wide">
+              <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input input-sm" maxlength="120" required />
+            </div>
           </div>
 
-          <div class="setting-row">
-            <label :for="sloWindowId" class="field-label">SLO Rolling Window (days)</label>
-            <input
-              :id="sloWindowId"
-              v-model="sloWindowDays"
-              :name="sloWindowId"
-              type="number"
-              step="1"
-              min="1"
-              max="365"
-              required
-              class="input font-mono"
-              data-testid="slo-window-input"
-              :aria-invalid="Boolean(sloWindowError)"
-              :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
-            />
-            <span class="helper-copy">Evaluation horizon in days (1–365).</span>
-            <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+          <div class="setting-row-h is-wide">
+            <div class="setting-row-info">
+              <span class="setting-row-label">Partition Retention Summary</span>
+              <span class="helper-copy">Active database retention horizons for telemetry and audit records.</span>
+            </div>
+            <div class="setting-row-control is-wide">
+              <div class="retention-pills font-mono">
+                <span class="badge badge-neutral">Raw Telemetry: {{ settings.retention.raw_metrics_days }}d</span>
+                <span class="badge badge-neutral">1m Rollups: {{ settings.retention.metrics_1m_days }}d</span>
+                <span class="badge badge-neutral">Audit Ledger: {{ settings.retention.audit_events_days }}d</span>
+              </div>
+            </div>
           </div>
-        </div>
 
-        <div class="guard-checks">
-          <div class="guard-check">
-            <input
-              :id="requireMfaId"
-              v-model="requireMfa"
-              :name="requireMfaId"
-              type="checkbox"
-              data-testid="require-mfa-checkbox"
-            />
-            <label :for="requireMfaId" class="guard-label">Require Workspace MFA (TOTP) for all members</label>
-          </div>
-          <div class="guard-check">
-            <input
-              :id="requireFourEyesId"
-              v-model="requireFourEyes"
-              :name="requireFourEyesId"
-              type="checkbox"
-              data-testid="require-four-eyes-checkbox"
-            />
-            <label :for="requireFourEyesId" class="guard-label">Require 4-Eyes Dual-Admin Approval on high-risk actions</label>
-          </div>
-        </div>
-
-        <fieldset v-for="group in tier3Fieldsets" :key="group.id" class="setting-fieldset">
-          <legend class="fieldset-legend">{{ group.legend }}</legend>
-          <div class="policy-grid">
-            <div v-for="spec in group.specs" :key="spec.key" class="setting-row">
-              <label :for="tier3Ids[spec.key].inputId" class="field-label">{{ spec.label }}</label>
+          <div class="setting-row-h is-wide">
+            <div class="setting-row-info">
+              <label :for="pubKeyId" class="setting-row-label">Workspace X25519 Backup Public Key</label>
+              <span class="helper-copy">32-byte hex or base64 public key; the private recovery key stays strictly offline.</span>
+              <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
+            </div>
+            <div class="setting-row-control is-wide">
               <input
-                :id="tier3Ids[spec.key].inputId"
-                v-model="tier3Values[spec.key]"
-                :name="tier3Ids[spec.key].inputId"
+                :id="pubKeyId"
+                v-model="x25519PublicKey"
+                :name="pubKeyId"
+                type="text"
+                class="input input-sm font-mono"
+                autocomplete="off"
+                :aria-invalid="Boolean(keyError)"
+                :aria-describedby="keyError ? pubKeyErrId : undefined"
+              />
+            </div>
+          </div>
+        </div>
+
+        <fieldset class="setting-fieldset">
+          <legend class="fieldset-legend">SLO &amp; Governance Controls</legend>
+
+          <div class="setting-row-h">
+            <div class="setting-row-info">
+              <label :for="sloTargetId" class="setting-row-label">SLO Availability Target (%)</label>
+              <span class="helper-copy">Effective availability objective (&gt; 0 to 100%).</span>
+              <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+            </div>
+            <div class="setting-row-control">
+              <input
+                :id="sloTargetId"
+                v-model="sloTargetPct"
+                :name="sloTargetId"
+                type="number"
+                step="any"
+                min="0.001"
+                max="100"
+                required
+                class="input input-sm font-mono text-right tier3-num-input"
+                data-testid="slo-target-input"
+                :aria-invalid="Boolean(sloTargetError)"
+                :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
+              />
+            </div>
+          </div>
+
+          <div class="setting-row-h">
+            <div class="setting-row-info">
+              <label :for="sloWindowId" class="setting-row-label">SLO Rolling Window (days)</label>
+              <span class="helper-copy">Evaluation horizon in days (1–365).</span>
+              <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+            </div>
+            <div class="setting-row-control">
+              <input
+                :id="sloWindowId"
+                v-model="sloWindowDays"
+                :name="sloWindowId"
                 type="number"
                 step="1"
-                :min="spec.min"
-                :max="spec.max"
+                min="1"
+                max="365"
                 required
-                class="input font-mono"
-                :data-testid="`setting-${spec.key}`"
-                :aria-invalid="Boolean(tier3Errors[spec.key])"
-                :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
+                class="input input-sm font-mono text-right tier3-num-input"
+                data-testid="slo-window-input"
+                :aria-invalid="Boolean(sloWindowError)"
+                :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
               />
-              <span class="helper-copy">{{ spec.hint }}</span>
-              <span
-                v-if="tier3Errors[spec.key]"
-                :id="tier3Ids[spec.key].errId"
-                class="field-err"
-                role="alert"
-              >
-                {{ tier3Errors[spec.key] }}
-              </span>
+            </div>
+          </div>
+
+          <div class="guard-checks">
+            <div class="guard-check">
+              <input
+                :id="requireMfaId"
+                v-model="requireMfa"
+                :name="requireMfaId"
+                type="checkbox"
+                data-testid="require-mfa-checkbox"
+              />
+              <label :for="requireMfaId" class="guard-label">Require Workspace MFA (TOTP) for all members</label>
+            </div>
+            <div class="guard-check">
+              <input
+                :id="requireFourEyesId"
+                v-model="requireFourEyes"
+                :name="requireFourEyesId"
+                type="checkbox"
+                data-testid="require-four-eyes-checkbox"
+              />
+              <label :for="requireFourEyesId" class="guard-label">Require 4-Eyes Dual-Admin Approval on high-risk actions</label>
             </div>
           </div>
         </fieldset>
 
-        <div v-if="settings.require_four_eyes" class="setting-row">
-          <label :for="approvalReqId" class="field-label">
-            4-Eyes Approval Request ID (optional UUID for security downgrade)
-          </label>
-          <input
-            :id="approvalReqId"
-            v-model="approvalRequestId"
-            :name="approvalReqId"
-            type="text"
-            class="input font-mono"
-            placeholder="01935a7b-4f10-7000-8000-000000000042"
-            autocomplete="off"
-            data-testid="approval-request-id-input"
-            :aria-invalid="Boolean(approvalReqError)"
-            :aria-describedby="approvalReqError ? approvalReqErrId : undefined"
-          />
-          <span class="helper-copy">
-            Sent as <code>X-Approval-Request-Id</code> when relaxing security policies under 4-Eyes governance; leave blank for operational or tightening edits.
-          </span>
-          <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
-            {{ approvalReqError }}
-          </span>
+        <fieldset v-for="group in tier3Fieldsets" :key="group.id" class="setting-fieldset">
+          <legend class="fieldset-legend">{{ group.legend }}</legend>
+          <div class="policy-rows">
+            <div v-for="spec in group.specs" :key="spec.key" class="setting-row-h">
+              <div class="setting-row-info">
+                <label :for="tier3Ids[spec.key].inputId" class="setting-row-label">{{ spec.label }}</label>
+                <span class="helper-copy">{{ spec.hint }}</span>
+                <span
+                  v-if="tier3Errors[spec.key]"
+                  :id="tier3Ids[spec.key].errId"
+                  class="field-err"
+                  role="alert"
+                >
+                  {{ tier3Errors[spec.key] }}
+                </span>
+              </div>
+              <div class="setting-row-control">
+                <input
+                  :id="tier3Ids[spec.key].inputId"
+                  v-model="tier3Values[spec.key]"
+                  :name="tier3Ids[spec.key].inputId"
+                  type="number"
+                  step="1"
+                  :min="spec.min"
+                  :max="spec.max"
+                  required
+                  class="input input-sm font-mono text-right tier3-num-input"
+                  :data-testid="`setting-${spec.key}`"
+                  :aria-invalid="Boolean(tier3Errors[spec.key])"
+                  :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
+                />
+              </div>
+            </div>
+          </div>
+        </fieldset>
+
+        <div v-if="settings.require_four_eyes" class="setting-row-h is-wide">
+          <div class="setting-row-info">
+            <label :for="approvalReqId" class="setting-row-label">
+              4-Eyes Approval Request ID (optional UUID)
+            </label>
+            <span class="helper-copy">
+              Sent as <code>X-Approval-Request-Id</code> when relaxing security policies under 4-Eyes governance; leave blank for operational edits.
+            </span>
+            <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
+              {{ approvalReqError }}
+            </span>
+          </div>
+          <div class="setting-row-control is-wide">
+            <input
+              :id="approvalReqId"
+              v-model="approvalRequestId"
+              :name="approvalReqId"
+              type="text"
+              class="input input-sm font-mono"
+              placeholder="01935a7b-4f10-7000-8000-000000000042"
+              autocomplete="off"
+              data-testid="approval-request-id-input"
+              :aria-invalid="Boolean(approvalReqError)"
+              :aria-describedby="approvalReqError ? approvalReqErrId : undefined"
+            />
+          </div>
         </div>
 
         <div v-if="isSecurityDowngrade" class="downgrade-hint" role="status">
@@ -585,42 +622,61 @@ onUnmounted(() => {
 
 <style scoped>
 .gen-stack { display: flex; flex-direction: column; gap: 16px; max-width: 100%; width: 100%; min-width: 0; }
-.settings-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.settings-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .card-title { font-size: var(--text-title-sm); font-weight: 600; }
-.setting-form { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.setting-form { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.setting-section,
+.policy-rows { display: flex; flex-direction: column; min-width: 0; }
 .setting-row { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.identity-grid,
-.slo-grid,
-.policy-grid,
+.setting-row-h {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px;
+  align-items: start;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--color-border-subtle);
+  min-width: 0;
+}
+.setting-row-h:last-child { border-bottom: 0; }
+.setting-row-h.is-wide { grid-template-columns: minmax(0, 1fr) minmax(240px, 340px); }
+.setting-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
+.setting-row-control { display: flex; justify-content: flex-end; min-width: 0; }
+.setting-row-control.is-wide { display: block; width: 100%; }
+.tier3-num-input { width: 150px; max-width: 100%; text-align: right; }
 .totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .setting-fieldset {
   min-width: 0;
   width: 100%;
   margin: 0;
-  padding: 14px;
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-md);
-  background-color: var(--color-surface-inset);
+  padding: 0;
+  border: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 4px;
 }
 .fieldset-legend {
-  padding: 0 6px;
-  font-size: var(--text-body-sm);
+  width: 100%;
+  padding: 0 0 8px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--color-border-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: 600;
-  color: var(--text-primary);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
 }
-.guard-checks { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-body-sm); }
+.guard-checks { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 4px; font-size: var(--text-body-sm); }
 .guard-check { display: inline-flex; align-items: center; gap: 8px; }
-.guard-label { cursor: pointer; }
+.guard-label { cursor: pointer; color: var(--text-primary); }
 .copy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .readonly-box { display: flex; align-items: center; overflow-x: auto; min-width: 0; }
-.retention-pills { display: flex; gap: 6px; flex-wrap: wrap; }
-.helper-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
-.field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
+.retention-pills { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.helper-copy { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.field-err { font-size: var(--text-caption); color: var(--color-status-offline); margin-top: 2px; }
 .sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.form-actions { display: flex; justify-content: flex-start; gap: 8px; }
+.form-actions { display: flex; justify-content: flex-start; gap: 8px; padding-top: 4px; }
 .notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .downgrade-hint {
   padding: 8px 12px;
@@ -632,9 +688,13 @@ onUnmounted(() => {
 }
 .disable-wrap { display: flex; flex-direction: column; gap: 10px; }
 @media (max-width: 767.98px) {
-  .identity-grid,
-  .slo-grid,
-  .policy-grid,
+  .setting-row-h.is-wide { grid-template-columns: 1fr; gap: 8px; }
+  .retention-pills { justify-content: flex-start; }
   .totp-disable-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 639.98px) {
+  .setting-row-h { grid-template-columns: 1fr; gap: 8px; }
+  .setting-row-control { justify-content: flex-start; }
+  .tier3-num-input { width: 100%; text-align: left; }
 }
 </style>

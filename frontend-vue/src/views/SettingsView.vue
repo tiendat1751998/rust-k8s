@@ -314,8 +314,8 @@ onUnmounted(() => {
 
 .settings-layout {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 24px;
   align-items: start;
   min-width: 0;
 }
@@ -325,19 +325,18 @@ onUnmounted(() => {
   top: calc(var(--topbar-height) + 20px);
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px;
-  background-color: var(--bg-card);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
+  gap: 2px;
+  padding: 0;
+  background-color: transparent;
+  border: 0;
 }
 
 .settings-rail-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   width: 100%;
-  min-height: 36px;
+  min-height: 34px;
   padding: 6px 10px;
   border: 0;
   border-radius: var(--rounded-md);
@@ -355,8 +354,9 @@ onUnmounted(() => {
 }
 
 .settings-rail-item.is-active {
-  background-color: var(--color-primary-subtle);
+  background-color: var(--color-surface-active);
   color: var(--text-primary);
+  font-weight: 600;
   box-shadow: inset 2px 0 0 var(--color-primary);
 }
 

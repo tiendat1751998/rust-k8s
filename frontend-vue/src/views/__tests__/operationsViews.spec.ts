@@ -156,6 +156,8 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(trends.props('tunnelHealthy')).toBe(true);
     expect(trends.props('connectedAgents')).toBe(1);
     expect(trends.text()).toContain('Healthy');
+    expect(trends.text()).toContain('15-Minute Fleet Saturation');
+    expect(trends.text()).not.toContain('node_metrics_raw');
 
     const searchInput = wrapper.find('input[type="search"]');
     expect(searchInput.attributes('id')).toBeTruthy();
@@ -171,7 +173,9 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
 
     await rows[1].find('button[data-testid="inspect-node"]').trigger('click');
     await flushPromises();
-    expect(document.body.querySelector('.drawer-panel')?.textContent).toContain('edge-online-01');
+    const drawerText = document.body.querySelector('.drawer-panel')?.textContent ?? '';
+    expect(drawerText).toContain('edge-online-01');
+    expect(drawerText).not.toContain('node_metrics_raw');
     wrapper.unmount();
   });
 
@@ -645,17 +649,20 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(wrapper.text()).toContain('No telemetry samples in the last 15m window.');
     expect(wrapper.find('.uplot').exists()).toBe(false);
 
-    // >= 2 points (and > 720 points capped cleanly) mounts real uPlot canvas
+    // >= 2 points (and > 720 points capped cleanly) mounts real uPlot canvas without duplicate u-legend table
     const largeSeries = Array.from({ length: 800 }, (_, i) => makePoint(i));
     await wrapper.setProps({ points: largeSeries });
     await flushPromises();
     expect(wrapper.find('.uplot').exists()).toBe(true);
     expect(wrapper.find('.uplot canvas').exists()).toBe(true);
+    expect(wrapper.find('.u-legend').exists()).toBe(false);
+    expect(wrapper.find('.trends-legend').text()).toContain('%');
 
     // Theme switch rebuilds uPlot cleanly without errors
     app.toggleTheme();
     await flushPromises();
     expect(wrapper.find('.uplot canvas').exists()).toBe(true);
+    expect(wrapper.find('.u-legend').exists()).toBe(false);
 
     // Dropping back to < 2 points destroys uPlot cleanly
     await wrapper.setProps({ points: [] });
@@ -664,6 +671,33 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(wrapper.text()).toContain('No telemetry samples in the last 15m window.');
 
     wrapper.unmount();
+  });
+
+  it('HostsView, WorkloadsView, and LogsView render humanized labels and avoid duplicate primary CTAs', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-adm', makeUser('admin'));
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonRes({ data: [], meta: { request_id: 'r' } }));
+
+    const hostsRouter = createAppRouter(createMemoryHistory());
+    await hostsRouter.push('/hosts?tab=hosts');
+    await hostsRouter.isReady();
+    const hostsWrap = mount(HostsView, { global: { plugins: [hostsRouter] } });
+    await flushPromises();
+    const rtOptions = hostsWrap.findAll('select[aria-label="Runtime filter"] option').map((o) => o.text());
+    expect(rtOptions).toEqual(['All Runtimes', 'Linux', 'Docker', 'Swarm', 'Kubernetes']);
+    const stOptions = hostsWrap.findAll('select[aria-label="Status filter"] option').map((o) => o.text());
+    expect(stOptions).toEqual(['All Statuses', 'Online', 'Degraded', 'Offline']);
+    expect(hostsWrap.findAll('.btn-primary')).toHaveLength(1);
+    hostsWrap.unmount();
+
+    const logsRouter = createAppRouter(createMemoryHistory());
+    await logsRouter.push('/logs');
+    await logsRouter.isReady();
+    const logsWrap = mount(LogsView, { global: { plugins: [logsRouter] } });
+    await flushPromises();
+    const lvlButtons = logsWrap.findAll('[aria-label="Log level filter"] button').map((b) => b.text());
+    expect(lvlButtons).toEqual(['All', 'Info', 'Warn', 'Error']);
+    logsWrap.unmount();
   });
 
   it('HostsView opens EnrollAgentModal from ?enroll=1 only for admin users', async () => {

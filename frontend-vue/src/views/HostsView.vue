@@ -32,6 +32,7 @@ import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
 import {
   buildWsUrl,
+  clusterKindLabel,
   computeRatioPct,
   formatMemoryPair,
   formatPct,
@@ -310,17 +311,24 @@ onUnmounted(() => controller?.abort());
     <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === 'hosts' ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === 'hosts'">
       <template v-if="activeTab === 'hosts'" #filters>
         <select v-model="runtimeFilter" class="select select-sm filter-sel" aria-label="Runtime filter">
-          <option value="all">All Runtimes</option><option value="bare_metal">bare_metal</option><option value="docker">docker</option><option value="docker_swarm">docker_swarm</option><option value="kubernetes">kubernetes</option>
+          <option value="all">All Runtimes</option>
+          <option value="bare_metal">Linux</option>
+          <option value="docker">Docker</option>
+          <option value="docker_swarm">Swarm</option>
+          <option value="kubernetes">Kubernetes</option>
         </select>
         <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
-          <option value="all">All Statuses</option><option value="online">online</option><option value="degraded">degraded</option><option value="offline">offline</option>
+          <option value="all">All Statuses</option>
+          <option value="online">Online</option>
+          <option value="degraded">Degraded</option>
+          <option value="offline">Offline</option>
         </select>
       </template>
     </FilterToolbar>
 
     <OperationalTable v-if="activeTab === 'hosts'" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an agent enrollment token to connect an outbound WSS node." @retry="loadInventory">
       <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
+        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
         <button v-if="search || runtimeFilter !== 'all' || statusFilter !== 'all'" type="button" class="btn btn-secondary btn-sm" @click="search = ''; runtimeFilter = 'all'; statusFilter = 'all'">Clear Filters</button>
       </template>
       <template #cell-host="{ row }">
@@ -361,11 +369,11 @@ onUnmounted(() => controller?.abort());
 
     <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a LAN Kubernetes (:6443) or Docker Swarm cluster." @retry="loadInventory">
       <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="clusterModalOpen = true">Register Cluster</button>
+        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="clusterModalOpen = true">Register Cluster</button>
       </template>
       <template #cell-name="{ row }"><span class="font-semibold">{{ asCluster(row).name }}</span></template>
       <template #cell-kind="{ row }">
-        <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ asCluster(row).kind }}</span>
+        <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
       </template>
       <template #cell-api_endpoint="{ row }">{{ asCluster(row).api_endpoint ?? '--' }}</template>
       <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>

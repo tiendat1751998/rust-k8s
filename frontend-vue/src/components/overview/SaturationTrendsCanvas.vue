@@ -28,7 +28,7 @@ const props = withDefaults(
     compact?: boolean;
   }>(),
   {
-    title: '15-Minute Saturation Trends (node_metrics_raw)',
+    title: '15-Minute Fleet Saturation',
     windowLabel: '15m',
     compact: false,
   },
@@ -39,7 +39,7 @@ const chartHostRef = ref<HTMLElement | null>(null);
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
-const chartHeight = computed(() => (props.compact ? 110 : 148));
+const chartHeight = computed(() => (props.compact ? 110 : 140));
 
 const normalizedPoints = computed<NormalizedPoint[]>(() => {
   const parsed: NormalizedPoint[] = [];
@@ -74,6 +74,14 @@ const latestMemPct = computed(() =>
 const latestDiskPct = computed(() =>
   computeRatioPct(latestPoint.value?.disk_used_bytes, latestPoint.value?.disk_total_bytes),
 );
+const latestNetRate = computed(() => {
+  const pt = latestPoint.value;
+  if (!pt) return null;
+  const rx = pt.net_rx_bytes_sec !== null && Number.isFinite(pt.net_rx_bytes_sec) ? pt.net_rx_bytes_sec : null;
+  const tx = pt.net_tx_bytes_sec !== null && Number.isFinite(pt.net_tx_bytes_sec) ? pt.net_tx_bytes_sec : null;
+  if (rx === null && tx === null) return null;
+  return Math.max(0, (rx ?? 0) + (tx ?? 0));
+});
 
 function readCssToken(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
   if (!styles) return fallback;
@@ -153,7 +161,7 @@ function syncChart(forceRebuild = false): void {
   const opts: uPlot.Options = {
     width,
     height: chartHeight.value,
-    legend: { show: !props.compact },
+    legend: { show: false },
     cursor: { show: true, x: true, y: true, drag: { x: false, y: false } },
     scales: {
       x: { time: true },
@@ -265,31 +273,53 @@ onUnmounted(() => {
 <template>
   <section class="card trends-card" aria-label="Saturation Trends">
     <header class="trends-head">
-      <div>
+      <div class="trends-title-group">
         <h2 class="trends-title">{{ title }}</h2>
-        <div class="trends-legend font-mono">
-          <span class="leg-item"><span class="swatch-cpu status-dot-6px" /> CPU %</span>
-          <span class="leg-item"><span class="swatch-mem status-dot-6px" /> Memory %</span>
-          <span class="leg-item"><span class="swatch-disk status-dot-6px" /> Disk %</span>
-          <span class="leg-item"><span class="swatch-net status-dot-6px" /> Net Rx/Tx</span>
+        <div class="trends-stats font-mono">
+          <div class="stat-pill">
+            <span class="stat-k">Connected Agents</span>
+            <span class="stat-v">{{ connectedAgents ?? '--' }}</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-k">Tunnel Health</span>
+            <span
+              class="stat-v"
+              :class="{
+                'is-ok': tunnelHealthy === true,
+                'is-warn': tunnelHealthy === false,
+              }"
+            >
+              {{ tunnelHealthy === null ? '--' : tunnelHealthy ? 'Healthy' : 'Degraded' }}
+            </span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-k">Avg RTT</span>
+            <span class="stat-v">{{ formatRttMs(avgRttMs) }}</span>
+          </div>
         </div>
       </div>
 
-      <div class="trends-stats font-mono">
-        <div class="stat-pill">
-          <span class="stat-k">Connected Agents</span>
-          <span class="stat-v">{{ connectedAgents ?? '--' }}</span>
-        </div>
-        <div class="stat-pill">
-          <span class="stat-k">Tunnel Health</span>
-          <span class="stat-v">
-            {{ tunnelHealthy === null ? '--' : tunnelHealthy ? 'Healthy' : 'Degraded' }}
-          </span>
-        </div>
-        <div class="stat-pill">
-          <span class="stat-k">Avg Tunnel RTT</span>
-          <span class="stat-v">{{ formatRttMs(avgRttMs) }}</span>
-        </div>
+      <div class="trends-legend font-mono" aria-label="Series latest telemetry">
+        <span class="leg-item">
+          <span class="swatch-cpu status-dot-6px" />
+          <span class="leg-k">CPU</span>
+          <strong class="leg-v">{{ formatPct(latestPoint?.cpu_pct) }}</strong>
+        </span>
+        <span class="leg-item">
+          <span class="swatch-mem status-dot-6px" />
+          <span class="leg-k">Mem</span>
+          <strong class="leg-v">{{ formatPct(latestMemPct) }}</strong>
+        </span>
+        <span class="leg-item">
+          <span class="swatch-disk status-dot-6px" />
+          <span class="leg-k">Disk</span>
+          <strong class="leg-v">{{ formatPct(latestDiskPct) }}</strong>
+        </span>
+        <span class="leg-item">
+          <span class="swatch-net status-dot-6px" />
+          <span class="leg-k">Net</span>
+          <strong class="leg-v">{{ formatRateBytes(latestNetRate) }}</strong>
+        </span>
       </div>
     </header>
 
@@ -309,7 +339,7 @@ onUnmounted(() => {
         <div class="spark-item"><span>CPU</span><strong>{{ formatPct(latestPoint?.cpu_pct) }}</strong></div>
         <div class="spark-item"><span>Mem</span><strong>{{ formatPct(latestMemPct) }}</strong></div>
         <div class="spark-item"><span>Disk</span><strong>{{ formatPct(latestDiskPct) }}</strong></div>
-        <div class="spark-item"><span>Net</span><strong>{{ formatRateBytes(latestPoint?.net_rx_bytes_sec) }}</strong></div>
+        <div class="spark-item"><span>Net</span><strong>{{ formatRateBytes(latestNetRate) }}</strong></div>
       </div>
     </template>
   </section>
@@ -317,30 +347,57 @@ onUnmounted(() => {
 
 <style scoped>
 .trends-card { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-.trends-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.trends-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.trends-title-group {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
 .trends-title { font-size: var(--text-body-sm); font-weight: 600; color: var(--text-primary); }
-.trends-legend { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
-.leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.trends-legend { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--text-secondary); }
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+}
+.leg-k { color: var(--text-muted); }
+.leg-v { color: var(--text-primary); font-weight: 600; }
 .swatch-cpu { background-color: var(--chart-cpu); }
 .swatch-mem { background-color: var(--chart-mem); }
 .swatch-disk { background-color: var(--chart-disk); }
 .swatch-net { background-color: var(--chart-net); }
 
-.trends-stats { display: flex; flex-wrap: wrap; gap: 12px; font-size: var(--text-caption); }
-.stat-pill { display: flex; flex-direction: column; gap: 2px; }
-.stat-k { font-size: 10.5px; text-transform: uppercase; color: var(--text-muted); }
+.trends-stats { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 11px; }
+.stat-pill { display: inline-flex; align-items: center; gap: 5px; }
+.stat-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .stat-v { color: var(--text-primary); font-weight: 600; }
+.stat-v.is-ok { color: var(--color-status-online); }
+.stat-v.is-warn { color: var(--color-status-warning); }
 
-.trends-empty { padding: 20px 8px; text-align: center; font-size: var(--text-caption); color: var(--text-muted); }
+.trends-empty { padding: 18px 8px; text-align: center; font-size: var(--text-caption); color: var(--text-muted); }
 .desktop-chart { width: 100%; min-width: 0; overflow: hidden; }
-.trends-uplot-host { width: 100%; min-height: 148px; }
+.trends-uplot-host { width: 100%; min-height: 140px; }
 .trends-uplot-host.is-compact { min-height: 110px; }
 .trends-uplot-host :deep(.uplot) { width: 100%; font-family: var(--font-mono); color: var(--text-secondary); }
-.trends-uplot-host :deep(.u-legend) { font-size: 11px; color: var(--text-secondary); }
 .mobile-spark-grid { display: none; }
 
 @media (max-width: 767.98px) {
-  .desktop-chart { display: none; }
+  .desktop-chart,
+  .trends-legend { display: none; }
   .mobile-spark-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -351,7 +408,8 @@ onUnmounted(() => {
     justify-content: space-between;
     padding: 8px 10px;
     border-radius: var(--rounded-md);
-    background-color: var(--color-surface-inset);
+    background-color: var(--surface-1);
+    border: 1px solid var(--color-border-subtle);
     font-size: var(--text-caption);
   }
 }

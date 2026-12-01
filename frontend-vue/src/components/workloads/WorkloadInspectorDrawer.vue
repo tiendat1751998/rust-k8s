@@ -8,6 +8,7 @@ import {
 } from '@/api/workloads';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import { runtimeLabel, workloadKindLabel } from '@/utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -127,7 +128,7 @@ onUnmounted(() => {
   <SlideOverDrawer
     :open="open"
     :title="workload ? workload.name : 'Workload Inspector'"
-    :subtitle="workload ? `${workload.runtime} · ${workload.kind}` : undefined"
+    :subtitle="workload ? `${runtimeLabel(workload.runtime)} · ${workloadKindLabel(workload.kind)}` : undefined"
     @close="stopSse(); emit('close')"
   >
     <div v-if="workload" class="insp-stack">

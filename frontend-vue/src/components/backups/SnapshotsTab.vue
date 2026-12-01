@@ -5,7 +5,15 @@ import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import { formatBytes, formatUtcTimestamp, truncateDigest } from '@/utils/format';
+import { backupDestLabel, backupDriverLabel, formatBytes, formatUtcTimestamp, triggerKindLabel, truncateDigest } from '@/utils/format';
+
+const STATUS_FILTER_OPTIONS: { value: 'all' | BackupRunStatus; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'succeeded', label: 'Succeeded' },
+  { value: 'running', label: 'Running' },
+  { value: 'queued', label: 'Queued' },
+  { value: 'failed', label: 'Failed' },
+];
 
 const props = defineProps<{
   runs: BackupRunDto[];
@@ -102,14 +110,14 @@ onUnmounted(() => {
       <template #filters>
         <div class="segmented-control" role="group" aria-label="Backup status filter">
           <button
-            v-for="st in (['all', 'succeeded', 'running', 'queued', 'failed'] as const)"
-            :key="st"
+            v-for="st in STATUS_FILTER_OPTIONS"
+            :key="st.value"
             type="button"
             class="segmented-btn"
-            :class="{ 'is-active': statusFilter === st }"
-            @click="emit('update:statusFilter', st)"
+            :class="{ 'is-active': statusFilter === st.value }"
+            @click="emit('update:statusFilter', st.value)"
           >
-            {{ st === 'all' ? 'All' : st }}
+            {{ st.label }}
           </button>
         </div>
       </template>
@@ -125,14 +133,14 @@ onUnmounted(() => {
       @retry="emit('retry')"
     >
       <template #empty-actions>
-        <button v-if="isAdmin" type="button" class="btn btn-primary btn-sm" @click="emit('open-policies')">
+        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" @click="emit('open-policies')">
           Create First Backup Policy
         </button>
       </template>
 
       <template #cell-started_at="{ row }">
         <div class="cell-col">
-          <span>{{ asRun(row).id.slice(0, 8) }} · {{ asRun(row).trigger_kind }}</span>
+          <span>{{ asRun(row).id.slice(0, 8) }} · {{ triggerKindLabel(asRun(row).trigger_kind) }}</span>
           <span class="sub-copy">{{ formatUtcTimestamp(asRun(row).started_at) }}</span>
         </div>
       </template>
@@ -151,10 +159,13 @@ onUnmounted(() => {
 
       <template #cell-driver="{ row }">
         <div class="cell-col">
-          <span class="font-mono">
-            {{ policiesById.get(asRun(row).policy_id)?.driver ?? '--' }} · {{ policiesById.get(asRun(row).policy_id)?.dest_kind ?? '--' }}
+          <span>
+            {{ backupDriverLabel(policiesById.get(asRun(row).policy_id)?.driver) }} · {{ backupDestLabel(policiesById.get(asRun(row).policy_id)?.dest_kind) }}
           </span>
-          <span class="sub-copy font-mono">zstd+X25519+AES-256-GCM</span>
+          <span class="sub-copy enc-tag font-mono">
+            <BaseIcon name="shield" :size="11" />
+            <span>Zstd · X25519 + AES-256-GCM</span>
+          </span>
         </div>
       </template>
 
@@ -197,7 +208,7 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            class="btn btn-primary btn-xs"
+            class="btn btn-secondary btn-xs"
             data-testid="backup-restore-btn"
             :disabled="!canRestore(asRun(row)) || busyRunId === asRun(row).id"
             @click="emit('restore', asRun(row))"
@@ -213,7 +224,7 @@ onUnmounted(() => {
           <StatusDot :status="asRun(row).status" />
         </div>
         <div class="sub-copy font-mono">
-          {{ asRun(row).trigger_kind }} · {{ formatBytes(asRun(row).bytes_compressed) }} · {{ truncateDigest(asRun(row).sha256_manifest) }}
+          {{ triggerKindLabel(asRun(row).trigger_kind) }} · {{ formatBytes(asRun(row).bytes_compressed) }} · {{ truncateDigest(asRun(row).sha256_manifest) }}
         </div>
         <div class="row-actions">
           <button
@@ -234,7 +245,7 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            class="btn btn-primary btn-xs"
+            class="btn btn-secondary btn-xs"
             :disabled="!canRestore(asRun(row)) || busyRunId === asRun(row).id"
             @click="emit('restore', asRun(row))"
           >
@@ -257,6 +268,7 @@ onUnmounted(() => {
 .cell-col { display: flex; flex-direction: column; gap: 2px; }
 .meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
+.enc-tag { display: inline-flex; align-items: center; gap: 4px; color: var(--color-status-online); }
 .err-hint { font-size: 11px; color: var(--color-status-offline); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sha-cell { display: inline-flex; align-items: center; gap: 4px; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }

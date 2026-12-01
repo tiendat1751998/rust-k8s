@@ -2,7 +2,9 @@
 import { computed } from 'vue';
 import type { BackupPolicyDto } from '@/api/backups';
 import type { WorkspaceSettingsDto } from '@/api/settings';
+import BaseIcon from '@/components/common/BaseIcon.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import { backupDestLabel } from '@/utils/format';
 
 const props = defineProps<{
   policies: BackupPolicyDto[];
@@ -15,14 +17,14 @@ const keyFingerprints = computed(() => {
     list.push({
       label: 'Workspace Default Public Key',
       key: props.settings.x25519_public_key,
-      dest: 'workspaces.settings',
+      dest: 'Workspace Policy Default',
     });
   }
   for (const p of props.policies) {
     list.push({
       label: `Policy: ${p.name}`,
       key: p.x25519_public_key,
-      dest: `${p.dest_kind} (${p.dest_uri})`,
+      dest: `${backupDestLabel(p.dest_kind)} (${p.dest_uri})`,
     });
   }
   return list;
@@ -58,7 +60,10 @@ function formatFingerprint(pubKey: string): string {
     <section class="card storage-card full-span">
       <header class="card-head">
         <h2 class="card-title">Configured X25519 Public Keys</h2>
-        <span class="badge badge-neutral font-mono">Private Keys Stay Offline</span>
+        <span class="badge badge-neutral">
+          <BaseIcon name="key-round" :size="12" />
+          <span>Private Keys Stay Offline</span>
+        </span>
       </header>
       <p v-if="keyFingerprints.length === 0" class="card-desc">
         No X25519 public keys configured yet. Add a policy or set a workspace default key in Settings.

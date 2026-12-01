@@ -225,9 +225,9 @@ onUnmounted(() => {
       <template #filters>
         <select v-model="roleFilter" class="select select-sm role-sel" aria-label="Filter by role">
           <option value="all">All Roles</option>
-          <option value="admin">admin</option>
-          <option value="operator">operator</option>
-          <option value="viewer">viewer</option>
+          <option value="admin">Admin</option>
+          <option value="operator">Operator</option>
+          <option value="viewer">Viewer</option>
         </select>
       </template>
       <template #actions>
@@ -251,9 +251,9 @@ onUnmounted(() => {
       <div class="field-group">
         <label :for="inviteRoleId" class="field-label">Role</label>
         <select :id="inviteRoleId" v-model="inviteRole" data-testid="member-role-select" class="select select-sm">
-          <option value="viewer">viewer</option>
-          <option value="operator">operator</option>
-          <option value="admin">admin</option>
+          <option value="viewer">Viewer</option>
+          <option value="operator">Operator</option>
+          <option value="admin">Admin</option>
         </select>
       </div>
       <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'invite'">
@@ -309,14 +309,14 @@ onUnmounted(() => {
       <template #cell-role="{ row }">
         <select
           :value="asMember(row).role"
-          class="select select-sm role-sel font-mono"
+          class="select select-sm role-sel"
           :aria-label="`Role for ${asMember(row).email}`"
           :disabled="busyId === asMember(row).user_id"
           @change="onRoleChange(asMember(row), $event)"
         >
-          <option value="admin">admin</option>
-          <option value="operator">operator</option>
-          <option value="viewer">viewer</option>
+          <option value="admin">Admin</option>
+          <option value="operator">Operator</option>
+          <option value="viewer">Viewer</option>
         </select>
       </template>
       <template #cell-totp="{ row }">
@@ -333,7 +333,7 @@ onUnmounted(() => {
           :disabled="busyId === asMember(row).user_id"
           @click="handleRemoveMember(asMember(row))"
         >
-          Remove Member
+          Remove
         </button>
       </template>
     </OperationalTable>

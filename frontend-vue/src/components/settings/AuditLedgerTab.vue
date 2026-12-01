@@ -84,7 +84,11 @@ const columns: TableColumn[] = [
           <span v-if="asEvent(row).step_up" class="badge badge-amber font-mono">Step-Up</span>
         </div>
       </template>
-      <template #cell-target="{ row }">{{ asEvent(row).target_type }}:{{ asEvent(row).target_id }}</template>
+      <template #cell-target="{ row }">
+        <span :title="`${asEvent(row).target_type}:${asEvent(row).target_id}`">
+          {{ asEvent(row).target_type }}:{{ asEvent(row).target_id.length > 16 ? asEvent(row).target_id.slice(0, 8) : asEvent(row).target_id }}
+        </span>
+      </template>
       <template #cell-ip_addr="{ row }">{{ asEvent(row).ip_addr ?? '--' }}</template>
       <template #cell-actions="{ row }">
         <button type="button" class="btn btn-secondary btn-xs" @click="emit('inspect', asEvent(row))">

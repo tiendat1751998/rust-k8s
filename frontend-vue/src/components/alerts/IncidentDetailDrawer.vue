@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import type { IncidentDto } from '@/api/alerts';
+import { useAuthStore } from '@/stores/authStore';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
-import { formatUtcTimestamp } from '@/utils/format';
+import { capitalizeLabel, formatActorReference, formatUtcTimestamp } from '@/utils/format';
+
+const auth = useAuthStore();
 
 defineProps<{
   open: boolean;
@@ -17,23 +20,27 @@ const emit = defineEmits<{
   ack: [incident: IncidentDto];
   resolve: [incident: IncidentDto];
 }>();
+
+function ackActor(actorId: string | null) {
+  return formatActorReference(actorId, auth.user);
+}
 </script>
 
 <template>
   <SlideOverDrawer
     :open="open"
     :title="incident ? incident.title : 'Incident Details'"
-    :subtitle="incident ? `${incident.severity.toUpperCase()} · ${incident.id}` : undefined"
+    :subtitle="incident ? `${capitalizeLabel(incident.severity)} · ${incident.id.slice(0, 8)}` : undefined"
     @close="emit('close')"
   >
     <div v-if="incident" class="detail-stack">
       <div class="badge-row">
         <StatusDot :status="incident.status" />
         <span
-          class="badge font-mono"
+          class="badge"
           :class="incident.severity === 'critical' ? 'badge-rose' : incident.severity === 'warning' ? 'badge-amber' : 'badge-neutral'"
         >
-          {{ incident.severity }}
+          {{ capitalizeLabel(incident.severity) }}
         </span>
       </div>
 
@@ -65,7 +72,12 @@ const emit = defineEmits<{
         </div>
         <div class="kv-row">
           <dt>Acknowledged By</dt>
-          <dd class="font-mono">{{ incident.acknowledged_by ?? '--' }}</dd>
+          <dd class="font-mono" :title="ackActor(incident.acknowledged_by).title">
+            <span v-if="ackActor(incident.acknowledged_by).isShortBadge" class="badge badge-neutral font-mono">
+              {{ ackActor(incident.acknowledged_by).text }}
+            </span>
+            <template v-else>{{ ackActor(incident.acknowledged_by).text }}</template>
+          </dd>
         </div>
         <div class="kv-row">
           <dt>Resolved At</dt>

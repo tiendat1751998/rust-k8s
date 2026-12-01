@@ -18,6 +18,7 @@ import { validateCronFiveFields, type BackupPolicyDto } from '@/api/backups';
 import type { HostSummaryDto } from '@/api/hosts';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { playbookCommandLabel } from '@/utils/format';
 
 const props = defineProps<{
   open: boolean;
@@ -213,10 +214,10 @@ async function submitPlaybook(): Promise<void> {
       <div class="form-grid-2">
         <div class="field-group">
           <label :for="trigKindId" class="field-label">Trigger Kind</label>
-          <select :id="trigKindId" v-model="triggerKind" class="select font-mono">
-            <option value="incident">incident</option>
-            <option value="node_offline">node_offline</option>
-            <option value="cron">cron</option>
+          <select :id="trigKindId" v-model="triggerKind" class="select">
+            <option value="incident">Incident</option>
+            <option value="node_offline">Node Offline</option>
+            <option value="cron">Cron Schedule</option>
           </select>
         </div>
         <div class="field-group">
@@ -235,9 +236,9 @@ async function submitPlaybook(): Promise<void> {
           <label :for="sevId" class="field-label">Incident Severity Filter</label>
           <select :id="sevId" v-model="filterSeverity" class="select">
             <option value="">Any Severity</option>
-            <option value="critical">critical</option>
-            <option value="warning">warning</option>
-            <option value="info">info</option>
+            <option value="critical">Critical</option>
+            <option value="warning">Warning</option>
+            <option value="info">Info</option>
           </select>
         </div>
         <div class="field-group">
@@ -256,9 +257,9 @@ async function submitPlaybook(): Promise<void> {
             :id="cmdKindId"
             v-model="commandKind"
             data-testid="playbook-command-select"
-            class="select font-mono"
+            class="select"
           >
-            <option v-for="cmd in ALLOWED_PLAYBOOK_COMMANDS" :key="cmd" :value="cmd">{{ cmd }}</option>
+            <option v-for="cmd in ALLOWED_PLAYBOOK_COMMANDS" :key="cmd" :value="cmd">{{ playbookCommandLabel(cmd) }}</option>
           </select>
         </div>
 

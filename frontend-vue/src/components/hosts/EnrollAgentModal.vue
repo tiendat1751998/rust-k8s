@@ -149,10 +149,10 @@ async function copySnippet(): Promise<void> {
           <div class="field-group">
             <label :for="runtimeId" class="field-label">Runtime Kind</label>
             <select :id="runtimeId" v-model="runtimeKind" class="select" :disabled="submitting">
-              <option value="bare_metal">Bare-Metal Linux (bare_metal)</option>
-              <option value="docker">Standalone Docker (docker)</option>
-              <option value="docker_swarm">Docker Swarm (docker_swarm)</option>
-              <option value="kubernetes">Kubernetes Node (kubernetes)</option>
+              <option value="bare_metal">Bare-Metal Linux</option>
+              <option value="docker">Standalone Docker</option>
+              <option value="docker_swarm">Docker Swarm</option>
+              <option value="kubernetes">Kubernetes Node</option>
             </select>
           </div>
 

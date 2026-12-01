@@ -1,10 +1,20 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { AlertSeverity, IncidentDto, IncidentStatus } from '@/api/alerts';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
-import { formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
+import { capitalizeLabel, formatActorReference, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
+
+const auth = useAuthStore();
+
+const STATUS_FILTER_OPTIONS: { value: 'all' | IncidentStatus; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'open', label: 'Open' },
+  { value: 'acknowledged', label: 'Acknowledged' },
+  { value: 'resolved', label: 'Resolved' },
+];
 
 const props = withDefaults(
   defineProps<{
@@ -92,6 +102,10 @@ function isAckDisabled(inc: IncidentDto): boolean {
 function isResolveDisabled(inc: IncidentDto): boolean {
   return !props.isOperatorOrHigher || inc.status === 'resolved' || props.busyId === inc.id;
 }
+
+function ackActor(actorId: string | null) {
+  return formatActorReference(actorId, auth.user);
+}
 </script>
 
 <template>
@@ -104,14 +118,14 @@ function isResolveDisabled(inc: IncidentDto): boolean {
       <template #filters>
         <div class="segmented-control" role="group" aria-label="Incident status filter">
           <button
-            v-for="st in (['all', 'open', 'acknowledged', 'resolved'] as const)"
-            :key="st"
+            v-for="st in STATUS_FILTER_OPTIONS"
+            :key="st.value"
             type="button"
             class="segmented-btn"
-            :class="{ 'is-active': statusFilter === st }"
-            @click="emit('update:statusFilter', st)"
+            :class="{ 'is-active': statusFilter === st.value }"
+            @click="emit('update:statusFilter', st.value)"
           >
-            {{ st === 'all' ? 'All' : st }}
+            {{ st.label }}
           </button>
         </div>
 
@@ -122,9 +136,9 @@ function isResolveDisabled(inc: IncidentDto): boolean {
           @change="emit('update:severityFilter', ($event.target as HTMLSelectElement).value as 'all' | AlertSeverity)"
         >
           <option value="all">All Severities</option>
-          <option value="critical">critical</option>
-          <option value="warning">warning</option>
-          <option value="info">info</option>
+          <option value="critical">Critical</option>
+          <option value="warning">Warning</option>
+          <option value="info">Info</option>
         </select>
       </template>
     </FilterToolbar>
@@ -162,7 +176,7 @@ function isResolveDisabled(inc: IncidentDto): boolean {
 
     <div v-else class="incidents-master-detail">
       <div class="incidents-master-column">
-        <section class="card incidents-master-pane" aria-label="Incidents master list">
+        <section class="incidents-master-pane" aria-label="Incidents master list">
           <ul class="incidents-master-list">
             <li
               v-for="inc in filteredIncidents"
@@ -178,8 +192,8 @@ function isResolveDisabled(inc: IncidentDto): boolean {
                 @click="emit('select', inc)"
               >
                 <div class="item-top-row">
-                  <span class="badge font-mono" :class="severityBadgeClass(inc.severity)">
-                    {{ inc.severity }}
+                  <span class="badge" :class="severityBadgeClass(inc.severity)">
+                    {{ capitalizeLabel(inc.severity) }}
                   </span>
                   <StatusDot :status="inc.status" />
                 </div>
@@ -211,13 +225,13 @@ function isResolveDisabled(inc: IncidentDto): boolean {
 
       <article
         v-if="selectedIncident"
-        class="card incident-detail-pane"
+        class="incident-detail-pane"
         aria-label="Selected incident details"
       >
         <header class="detail-header">
           <div class="detail-badges">
-            <span class="badge font-mono" :class="severityBadgeClass(selectedIncident.severity)">
-              {{ selectedIncident.severity }}
+            <span class="badge" :class="severityBadgeClass(selectedIncident.severity)">
+              {{ capitalizeLabel(selectedIncident.severity) }}
             </span>
             <StatusDot :status="selectedIncident.status" />
           </div>
@@ -261,11 +275,11 @@ function isResolveDisabled(inc: IncidentDto): boolean {
         <dl class="kv-grid">
           <div class="kv-row">
             <dt>Incident ID</dt>
-            <dd class="font-mono">{{ selectedIncident.id }}</dd>
+            <dd class="font-mono" :title="selectedIncident.id">{{ selectedIncident.id }}</dd>
           </div>
           <div class="kv-row">
             <dt>Rule ID</dt>
-            <dd class="font-mono">{{ selectedIncident.rule_id ?? '--' }}</dd>
+            <dd class="font-mono" :title="selectedIncident.rule_id ?? undefined">{{ selectedIncident.rule_id ?? '--' }}</dd>
           </div>
           <div class="kv-row">
             <dt>Target Node</dt>
@@ -281,7 +295,12 @@ function isResolveDisabled(inc: IncidentDto): boolean {
           </div>
           <div class="kv-row">
             <dt>Acknowledged By</dt>
-            <dd class="font-mono">{{ selectedIncident.acknowledged_by ?? '--' }}</dd>
+            <dd class="font-mono" :title="ackActor(selectedIncident.acknowledged_by).title">
+              <span v-if="ackActor(selectedIncident.acknowledged_by).isShortBadge" class="badge badge-neutral font-mono">
+                {{ ackActor(selectedIncident.acknowledged_by).text }}
+              </span>
+              <template v-else>{{ ackActor(selectedIncident.acknowledged_by).text }}</template>
+            </dd>
           </div>
           <div class="kv-row">
             <dt>Resolved At</dt>
@@ -305,17 +324,23 @@ function isResolveDisabled(inc: IncidentDto): boolean {
 
 .incidents-master-detail {
   display: grid;
-  grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
+  grid-template-columns: minmax(320px, 390px) minmax(0, 1fr);
+  align-items: stretch;
   min-width: 0;
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-lg);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
 }
 
 .incidents-master-column {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  background-color: var(--surface-1);
+  border-right: 1px solid var(--color-border-subtle);
 }
 
 .incidents-master-pane {
@@ -512,6 +537,11 @@ function isResolveDisabled(inc: IncidentDto): boolean {
 @media (max-width: 1023.98px) {
   .incidents-master-detail {
     grid-template-columns: 1fr;
+  }
+
+  .incidents-master-column {
+    border-right: 0;
+    background-color: var(--bg-card);
   }
 
   .incidents-master-pane {

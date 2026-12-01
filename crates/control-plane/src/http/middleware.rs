@@ -87,12 +87,17 @@ pub async fn request_context_middleware(
         method = %method,
         path = %path,
         request_id = %request_id,
+        workspace_id = tracing::field::Empty,
+        http_method = %method,
+        http_route = %path,
+        http_status = tracing::field::Empty,
     );
 
     let started = Instant::now();
     let mut response = CURRENT_REQUEST_ID
-        .scope(request_id.clone(), next.run(req).instrument(span))
+        .scope(request_id.clone(), next.run(req).instrument(span.clone()))
         .await;
+    span.record("http_status", response.status().as_u16());
 
     metrics.record_response_with_latency(response.status(), started.elapsed());
 

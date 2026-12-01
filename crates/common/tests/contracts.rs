@@ -648,9 +648,8 @@ fn backup_progress_frame_redacts_secrets_truncates_utf8_and_roundtrips_wire_8() 
     assert_eq!(decoded_frame.kind, FrameKind::BackupProgress);
     assert_eq!(decoded_frame.decode_backup_progress().unwrap(), frame_dto);
 
-    // Reject unknown frame kind 9 and oversize > 1 MiB.
     let mut bad_kind = wire_bytes.clone();
-    bad_kind[1] = 9;
+    bad_kind[1] = 10;
     assert!(TunnelFrame::decode(&bad_kind).is_err());
 
     let wrong_kind = TunnelFrame {
@@ -938,4 +937,221 @@ fn k8s_api_proxy_contracts_validate_redact_zeroize_and_ssrf_in_cluster() {
     // Disallow wrong port on in-cluster service.
     assert!(validate_k8s_https_url("https://kubernetes.default.svc:8080", true, &[]).is_err());
     assert!(validate_k8s_https_url("https://169.254.169.254:443", true, &[]).is_err());
+}
+
+#[test]
+fn log_archive_manifest_frame_9_query_params_and_prefix_validation() {
+    use chrono::Duration as ChronoDuration;
+    use common::{
+        LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, WorkspaceId,
+        validate_archive_object_key_for_node, validate_archive_object_key_for_node_with_prefix,
+    };
+
+    assert_eq!(FrameKind::LogArchiveManifest as u8, 9);
+
+    let ws_id = WorkspaceId::new_v4();
+    let other_ws = WorkspaceId::new_v4();
+    let node_id = NodeId::new_v4();
+    let other_node = NodeId::new_v4();
+    let now = Utc::now();
+
+    let valid_key = format!("{ws_id}/{node_id}/docker-api/2026-12-01T10-00-00Z.log.zst");
+    validate_archive_object_key_for_node(ws_id, node_id, &valid_key).unwrap();
+
+    for spoofed in [
+        format!("{other_ws}/{node_id}/docker-api/a.log.zst"),
+        format!("{ws_id}/{other_node}/docker-api/a.log.zst"),
+        format!("{ws_id}/{node_id}/"),
+        format!("{ws_id}/{node_id}/../escape.log.zst"),
+        format!("{ws_id}/{node_id}/pct%2fencode.log.zst"),
+        format!("{ws_id}/{node_id}//double-slash.log.zst"),
+        "unscoped/a.log.zst".to_owned(),
+    ] {
+        assert!(
+            validate_archive_object_key_for_node(ws_id, node_id, &spoofed).is_err(),
+            "spoofed key must fail prefix validation: {spoofed}"
+        );
+    }
+
+    let prefixed_ok = format!("prod-logs/{ws_id}/{node_id}/syslog.log.gz");
+    validate_archive_object_key_for_node_with_prefix(ws_id, node_id, "prod-logs/", &prefixed_ok)
+        .unwrap();
+    assert!(
+        validate_archive_object_key_for_node_with_prefix(
+            ws_id,
+            node_id,
+            "prod-logs",
+            &format!("{ws_id}/{node_id}/syslog.log.gz"),
+        )
+        .is_err()
+    );
+
+    let manifest = LogArchiveManifestFrame {
+        source: "docker:api".to_owned(),
+        bucket: "k8sagents-logs".to_owned(),
+        object_key: valid_key,
+        codec: LogArchiveCodec::Zstd,
+        min_ts: now - ChronoDuration::minutes(10),
+        max_ts: now,
+        line_count: 150,
+        raw_bytes: 32_768,
+        compressed_bytes: 4_096,
+        sha256_hex: "ab".repeat(32),
+    };
+    let wire_frame = TunnelFrame::encode_log_archive_manifest(&manifest).unwrap();
+    assert_eq!(wire_frame.kind, FrameKind::LogArchiveManifest);
+    let wire_bytes = wire_frame.encode().unwrap();
+    let decoded = TunnelFrame::decode(&wire_bytes)
+        .unwrap()
+        .decode_log_archive_manifest()
+        .unwrap();
+    assert_eq!(decoded, manifest);
+
+    // Reject invalid sha256 or inverted timestamps.
+    let mut bad_manifest = manifest.clone();
+    bad_manifest.max_ts = bad_manifest.min_ts - ChronoDuration::seconds(1);
+    assert!(TunnelFrame::encode_log_archive_manifest(&bad_manifest).is_err());
+
+    let mut bad_sha = manifest;
+    bad_sha.sha256_hex = "not-hex".to_owned();
+    assert!(TunnelFrame::encode_log_archive_manifest(&bad_sha).is_err());
+
+    // Backward-compatible QueryLogs / QueryLogHistogram + ListLogSources / ShipLogArchives serde.
+    let legacy_query = serde_json::json!({
+        "kind": "query_logs",
+        "source": "docker:api",
+        "query": "timeout",
+        "limit": 50
+    });
+    let parsed_legacy: AgentCommand = serde_json::from_value(legacy_query).unwrap();
+    assert!(matches!(
+        parsed_legacy,
+        AgentCommand::QueryLogs {
+            since: None,
+            until: None,
+            include_rotated: false,
+            ..
+        }
+    ));
+
+    let bad_window_query = serde_json::json!({
+        "kind": "query_logs",
+        "source": null,
+        "query": null,
+        "limit": 20,
+        "since": now,
+        "until": now - ChronoDuration::seconds(5),
+        "include_rotated": true
+    });
+    assert!(serde_json::from_value::<AgentCommand>(bad_window_query).is_err());
+
+    let list_sources_cmd: AgentCommand =
+        serde_json::from_value(serde_json::json!({"kind": "list_log_sources"})).unwrap();
+    assert!(matches!(list_sources_cmd, AgentCommand::ListLogSources));
+    let ship_cmd: AgentCommand = serde_json::from_value(serde_json::json!({
+        "kind": "ship_log_archives",
+        "s3_uri": "s3://k8sagents-logs/archives"
+    }))
+    .unwrap();
+    assert!(matches!(
+        ship_cmd,
+        AgentCommand::ShipLogArchives { ref s3_uri } if s3_uri == "s3://k8sagents-logs/archives"
+    ));
+    assert!(
+        serde_json::from_value::<AgentCommand>(serde_json::json!({
+            "kind": "ship_log_archives",
+            "s3_uri": "https://not-s3/bucket"
+        }))
+        .is_err()
+    );
+
+    let resp = AgentResponse::LogSources {
+        sources: vec![LogSourceInfoDto {
+            path: "/var/log/syslog".to_owned(),
+            active_bytes: 4096,
+            rotated_segments: 2,
+            rotated_bytes: 8192,
+        }],
+    };
+    let rpc = RpcResponse {
+        id: Uuid::new_v4(),
+        resp: resp.clone(),
+    };
+    let roundtrip: RpcResponse =
+        serde_json::from_str(&serde_json::to_string(&rpc).unwrap()).unwrap();
+    assert_eq!(roundtrip.resp, resp);
+}
+
+#[test]
+fn decompress_log_archive_bounded_roundtrips_gzip_and_zstd_and_blocks_16mib_bombs() {
+    use common::{
+        LogArchiveCodec, MAX_ARCHIVE_INFLATE_BYTES, compress_log_archive_gzip,
+        compress_log_archive_zstd_rle, decompress_log_archive_bounded,
+    };
+
+    let sample = format!(
+        "{}\n{}\n",
+        "2026-12-01T10:00:00Z INFO hello world ".repeat(100),
+        "2026-12-01T10:00:01Z ERROR spike detected ".repeat(80),
+    );
+    let gz = compress_log_archive_gzip(sample.as_bytes()).unwrap();
+    let gz_out =
+        decompress_log_archive_bounded(&gz, LogArchiveCodec::Gzip, MAX_ARCHIVE_INFLATE_BYTES)
+            .unwrap();
+    assert_eq!(gz_out, sample.as_bytes());
+
+    let zst = compress_log_archive_zstd_rle(sample.as_bytes()).unwrap();
+    let zst_out =
+        decompress_log_archive_bounded(&zst, LogArchiveCodec::Zstd, MAX_ARCHIVE_INFLATE_BYTES)
+            .unwrap();
+    assert_eq!(zst_out, sample.as_bytes());
+
+    // > 16 MiB gzip bomb MUST abort cleanly before exceeding cap.
+    let bomb_plain = vec![b'A'; MAX_ARCHIVE_INFLATE_BYTES + 65_536];
+    let gz_bomb = compress_log_archive_gzip(&bomb_plain).unwrap();
+    assert!(gz_bomb.len() < 128 * 1024);
+    assert!(
+        decompress_log_archive_bounded(&gz_bomb, LogArchiveCodec::Gzip, MAX_ARCHIVE_INFLATE_BYTES)
+            .is_err()
+    );
+
+    // > 16 MiB zstd RLE bomb (both header-declared FCS and headerless stream) MUST abort.
+    let zst_bomb = compress_log_archive_zstd_rle(&bomb_plain).unwrap();
+    assert!(zst_bomb.len() < 16 * 1024);
+    assert!(
+        decompress_log_archive_bounded(&zst_bomb, LogArchiveCodec::Zstd, MAX_ARCHIVE_INFLATE_BYTES)
+            .is_err()
+    );
+
+    // Headerless RFC 8878 RLE stream exceeding 16 MiB (tests incremental block bound guard).
+    let mut headerless_zst_bomb = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00]; // magic + FHD(0) + Window(0)
+    let blocks = 130_usize; // 130 * 128 KiB = 16.25 MiB > 16 MiB
+    for idx in 0..blocks {
+        let last = u32::from(idx + 1 == blocks);
+        let blk_size = 131_072_u32; // 128 KiB RLE block
+        let hdr = last | (1_u32 << 1) | (blk_size << 3);
+        headerless_zst_bomb.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        headerless_zst_bomb.push(b'Z');
+    }
+    assert!(
+        decompress_log_archive_bounded(
+            &headerless_zst_bomb,
+            LogArchiveCodec::Zstd,
+            MAX_ARCHIVE_INFLATE_BYTES
+        )
+        .is_err()
+    );
+
+    // Pure-Rust zstd decoder cleanly rejects unsupported compressed block type 2 on all platforms.
+    let mut zst_type2_frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    let type2_hdr = 1_u32 | (2_u32 << 1) | (4_u32 << 3);
+    zst_type2_frame.extend_from_slice(&type2_hdr.to_le_bytes()[..3]);
+    zst_type2_frame.extend_from_slice(&[0u8; 4]);
+    let type2_err = decompress_log_archive_bounded(
+        &zst_type2_frame,
+        LogArchiveCodec::Zstd,
+        MAX_ARCHIVE_INFLATE_BYTES,
+    )
+    .unwrap_err();
+    assert!(type2_err.to_string().contains("pure-Rust archive decoder"));
 }

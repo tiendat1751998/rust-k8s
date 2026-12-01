@@ -27,6 +27,7 @@ use tracing_subscriber::{EnvFilter, Layer};
 use url::Url;
 use uuid::Uuid;
 
+use super::traces::{OtelPgMsg, OtelPgSink, OtelSpanRow};
 use crate::config::{AppConfig, LogFormat};
 
 const OTLP_CHANNEL_CAPACITY: usize = 1024;
@@ -96,8 +97,10 @@ impl OtlpExporter {
 
     pub fn layer(&self) -> OtlpTraceLayer {
         OtlpTraceLayer {
-            tx: self.tx.clone(),
-            dropped_spans_total: Arc::clone(&self.dropped_spans_total),
+            tx: Some(self.tx.clone()),
+            dropped_spans_total: Some(Arc::clone(&self.dropped_spans_total)),
+            pg_tx: None,
+            pg_dropped_spans_total: None,
         }
     }
 
@@ -155,11 +158,42 @@ impl OtlpExporter {
     }
 }
 
-/// Non-blocking `tracing_subscriber::Layer` enqueuing closed spans into [`OtlpExporter`].
+/// Non-blocking `tracing_subscriber::Layer` enqueuing closed spans into [`OtlpExporter`] and/or [`OtelPgSink`].
 #[derive(Clone)]
 pub struct OtlpTraceLayer {
-    tx: mpsc::Sender<OtlpMsg>,
-    dropped_spans_total: Arc<AtomicU64>,
+    tx: Option<mpsc::Sender<OtlpMsg>>,
+    dropped_spans_total: Option<Arc<AtomicU64>>,
+    pg_tx: Option<mpsc::Sender<OtelPgMsg>>,
+    pg_dropped_spans_total: Option<Arc<AtomicU64>>,
+}
+
+impl OtlpTraceLayer {
+    pub fn with_pg_sink(mut self, pg_sink: &OtelPgSink) -> Self {
+        self.pg_tx = Some(pg_sink.sender());
+        self.pg_dropped_spans_total = Some(pg_sink.dropped_counter());
+        self
+    }
+}
+
+pub(super) fn build_pg_only_trace_layer(pg_sink: &OtelPgSink) -> OtlpTraceLayer {
+    OtlpTraceLayer {
+        tx: None,
+        dropped_spans_total: None,
+        pg_tx: Some(pg_sink.sender()),
+        pg_dropped_spans_total: Some(pg_sink.dropped_counter()),
+    }
+}
+
+pub(super) fn build_trace_layer(
+    otlp: Option<&OtlpExporter>,
+    pg_sink: Option<&OtelPgSink>,
+) -> Option<OtlpTraceLayer> {
+    match (otlp, pg_sink) {
+        (Some(exp), Some(pg)) => Some(exp.layer().with_pg_sink(pg)),
+        (Some(exp), None) => Some(exp.layer()),
+        (None, Some(pg)) => Some(pg.layer()),
+        (None, None) => None,
+    }
 }
 
 struct AttrVisitor<'a>(&'a mut BTreeMap<String, String>);
@@ -170,7 +204,7 @@ impl Visit for AttrVisitor<'_> {
         if is_sensitive_field(name) {
             self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
         } else {
-            let formatted = InStreamRedactor::redact_str(&format!("{value:?}"));
+            let formatted = InStreamRedactor::redact_str(&format!("{value:?}")).replace('\0', "");
             self.0.insert(name.to_owned(), formatted);
         }
     }
@@ -180,8 +214,37 @@ impl Visit for AttrVisitor<'_> {
         if is_sensitive_field(name) {
             self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
         } else {
-            self.0
-                .insert(name.to_owned(), InStreamRedactor::redact_str(value));
+            self.0.insert(
+                name.to_owned(),
+                InStreamRedactor::redact_str(value).replace('\0', ""),
+            );
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        let name = field.name();
+        if is_sensitive_field(name) {
+            self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
+        } else {
+            self.0.insert(name.to_owned(), value.to_string());
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        let name = field.name();
+        if is_sensitive_field(name) {
+            self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
+        } else {
+            self.0.insert(name.to_owned(), value.to_string());
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        let name = field.name();
+        if is_sensitive_field(name) {
+            self.0.insert(name.to_owned(), "[REDACTED]".to_owned());
+        } else {
+            self.0.insert(name.to_owned(), value.to_string());
         }
     }
 }
@@ -206,20 +269,29 @@ where
         let Some(span) = ctx.span(id) else {
             return;
         };
-        let (trace_id, parent_span_id) = match span.parent() {
+        let (trace_id, parent_span_id, inherited_ws) = match span.parent() {
             Some(parent) => parent
                 .extensions()
                 .get::<ActiveSpanExt>()
                 .map(|ext| {
                     let g = ext.0.lock().unwrap_or_else(|p| p.into_inner());
-                    (g.trace_id.clone(), Some(g.span_id.clone()))
+                    (
+                        g.trace_id.clone(),
+                        Some(g.span_id.clone()),
+                        g.attrs.get("workspace_id").cloned(),
+                    )
                 })
-                .unwrap_or_else(|| (hex::encode(Uuid::now_v7().as_bytes()), None)),
-            None => (hex::encode(Uuid::now_v7().as_bytes()), None),
+                .unwrap_or_else(|| (hex::encode(Uuid::now_v7().as_bytes()), None, None)),
+            None => (hex::encode(Uuid::now_v7().as_bytes()), None, None),
         };
         let span_id = format!("{:016x}", id.into_u64());
         let mut collected = BTreeMap::new();
         attrs.record(&mut AttrVisitor(&mut collected));
+        if !collected.contains_key("workspace_id")
+            && let Some(ws) = inherited_ws
+        {
+            collected.insert("workspace_id".to_owned(), ws);
+        }
         let data = ActiveSpanData {
             trace_id,
             span_id,
@@ -234,11 +306,34 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id)
-            && let Some(ext) = span.extensions().get::<ActiveSpanExt>()
-        {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let recorded_ws = {
+            let exts = span.extensions();
+            let Some(ext) = exts.get::<ActiveSpanExt>() else {
+                return;
+            };
             let mut g = ext.0.lock().unwrap_or_else(|p| p.into_inner());
+            let had_ws = g.attrs.contains_key("workspace_id");
             values.record(&mut AttrVisitor(&mut g.attrs));
+            if !had_ws {
+                g.attrs.get("workspace_id").cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(ws) = recorded_ws {
+            let mut next_parent = span.parent();
+            while let Some(parent) = next_parent {
+                if let Some(ext) = parent.extensions().get::<ActiveSpanExt>() {
+                    let mut pg = ext.0.lock().unwrap_or_else(|p| p.into_inner());
+                    pg.attrs
+                        .entry("workspace_id".to_owned())
+                        .or_insert_with(|| ws.clone());
+                }
+                next_parent = parent.parent();
+            }
         }
     }
 
@@ -273,8 +368,18 @@ where
                 error_status: g.error_status,
             }
         };
-        if self.tx.try_send(OtlpMsg::Span(finished)).is_err() {
-            self.dropped_spans_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref pg_tx) = self.pg_tx
+            && let Some(row) = OtelSpanRow::from_finished(&finished)
+            && pg_tx.try_send(OtelPgMsg::Span(Box::new(row))).is_err()
+            && let Some(ref counter) = self.pg_dropped_spans_total
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(ref tx) = self.tx
+            && tx.try_send(OtlpMsg::Span(finished)).is_err()
+            && let Some(ref counter) = self.dropped_spans_total
+        {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -285,9 +390,19 @@ pub fn init_tracing_parts(
     log_format: LogFormat,
     otlp: Option<&OtlpExporter>,
 ) -> anyhow::Result<()> {
+    init_tracing_parts_with_pg_sink(log_filter, log_format, otlp, None)
+}
+
+/// Initializes process tracing with optional OTLP HTTP exporter and optional PG16 trace sink.
+pub fn init_tracing_parts_with_pg_sink(
+    log_filter: &str,
+    log_format: LogFormat,
+    otlp: Option<&OtlpExporter>,
+    pg_sink: Option<&OtelPgSink>,
+) -> anyhow::Result<()> {
     let filter = EnvFilter::try_new(log_filter)
         .with_context(|| format!("invalid RUST_LOG filter '{log_filter}'"))?;
-    let otlp_layer = otlp.map(OtlpExporter::layer);
+    let otlp_layer = build_trace_layer(otlp, pg_sink);
     let init_res = match log_format {
         LogFormat::Text => tracing_subscriber::registry()
             .with(filter)
@@ -309,6 +424,20 @@ pub fn init_tracing_parts(
 /// Initializes process tracing supporting `LOG_FORMAT=text|json` and optional OTLP span layer.
 pub fn init_tracing(config: &AppConfig, otlp: Option<&OtlpExporter>) -> anyhow::Result<()> {
     init_tracing_parts(&config.log_filter, config.observability.log_format, otlp)
+}
+
+/// Initializes process tracing supporting `LOG_FORMAT=text|json`, optional OTLP exporter, and PG16 span sink.
+pub fn init_tracing_with_pg_sink(
+    config: &AppConfig,
+    otlp: Option<&OtlpExporter>,
+    pg_sink: Option<&OtelPgSink>,
+) -> anyhow::Result<()> {
+    init_tracing_parts_with_pg_sink(
+        &config.log_filter,
+        config.observability.log_format,
+        otlp,
+        pg_sink,
+    )
 }
 
 fn normalize_traces_url(raw: &str) -> String {

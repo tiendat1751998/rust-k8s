@@ -516,6 +516,9 @@ impl CommandHandler for AgentDispatcher {
                 source,
                 query,
                 limit,
+                since: _,
+                until: _,
+                include_rotated: _,
             } => {
                 execute_query_logs(
                     self.slab.as_ref(),
@@ -532,6 +535,9 @@ impl CommandHandler for AgentDispatcher {
                 query,
                 window_secs,
                 bucket_secs,
+                since: _,
+                until: _,
+                include_rotated: _,
             } => {
                 let buckets = match self.slab {
                     Some(ref slab) => {
@@ -711,6 +717,12 @@ impl CommandHandler for AgentDispatcher {
                 self.docker.prune_docker_images(dangling_only).await
             }
             AgentCommand::K8sApiProxy(req) => self.k8s_relay.execute(req).await,
+            AgentCommand::ListLogSources | AgentCommand::ShipLogArchives { .. } => {
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "pending M4-B".to_owned(),
+                }
+            }
         }
     }
 
@@ -828,6 +840,9 @@ mod tests {
                     source: None,
                     query: None,
                     limit: 10,
+                    since: None,
+                    until: None,
+                    include_rotated: false,
                 },
                 tx.clone(),
             )

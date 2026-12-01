@@ -51,7 +51,10 @@ pub use http::build_router;
 pub use http::build_router_with;
 pub use http::probes::{HttpMetrics, ReadinessChecks, ReadinessSnapshot};
 pub use inventory::TunnelHub;
-pub use observability::{OtlpExporter, init_tracing, init_tracing_parts};
+pub use observability::{
+    OtelPgSink, OtlpExporter, init_tracing, init_tracing_parts, init_tracing_parts_with_pg_sink,
+    init_tracing_with_pg_sink,
+};
 pub use telemetry::TelemetryIngestBuffer;
 pub use workloads::k8s_pool::K8sClientPool;
 pub use ws_registry::{ActiveWsEntrySnapshot, ActiveWsGuard, ActiveWsRegistry};
@@ -178,6 +181,7 @@ pub struct AppState {
     pub k8s_pool: Arc<K8sClientPool>,
     pub http_metrics: Arc<HttpMetrics>,
     pub otlp_exporter: Option<Arc<OtlpExporter>>,
+    pub otel_pg_sink: Arc<OtelPgSink>,
     pub backup_runtime: Arc<backups::BackupJobRuntime>,
 }
 
@@ -212,6 +216,26 @@ impl AppState {
         tunnel_liveness: Arc<AtomicBool>,
         shutdown: CancellationToken,
         otlp_exporter: Option<Arc<OtlpExporter>>,
+    ) -> anyhow::Result<Self> {
+        Self::try_new_with_telemetry(
+            pool,
+            config,
+            readiness,
+            tunnel_liveness,
+            shutdown,
+            otlp_exporter,
+            Arc::new(OtelPgSink::new()),
+        )
+    }
+
+    pub fn try_new_with_telemetry(
+        pool: PgPool,
+        config: Arc<AppConfig>,
+        readiness: watch::Receiver<ReadinessSnapshot>,
+        tunnel_liveness: Arc<AtomicBool>,
+        shutdown: CancellationToken,
+        otlp_exporter: Option<Arc<OtlpExporter>>,
+        otel_pg_sink: Arc<OtelPgSink>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
 
@@ -260,6 +284,7 @@ impl AppState {
             k8s_pool: Arc::new(K8sClientPool::new()),
             http_metrics: Arc::new(HttpMetrics::new()),
             otlp_exporter,
+            otel_pg_sink,
             backup_runtime: Arc::new(backups::BackupJobRuntime::new()),
         })
     }

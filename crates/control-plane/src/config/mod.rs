@@ -144,6 +144,7 @@ pub struct AppConfig {
     pub s3_auditor_secret_access_key: Option<SecretString>,
     pub s3_auditor_endpoint_url: Option<String>,
     pub s3_auditor_region: Option<String>,
+    pub log_archive_s3_uri: Option<String>,
     pub require_four_eyes_default: bool,
     pub metrics_scrape_token: Option<SecretString>,
     pub metrics_public_allow: bool,
@@ -340,6 +341,7 @@ impl fmt::Debug for AppConfig {
             )
             .field("s3_auditor_endpoint_url", &self.s3_auditor_endpoint_url)
             .field("s3_auditor_region", &self.s3_auditor_region)
+            .field("log_archive_s3_uri", &self.log_archive_s3_uri)
             .field("require_four_eyes_default", &self.require_four_eyes_default)
             .field(
                 "metrics_scrape_token",
@@ -393,6 +395,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         parse_bool_default(map, "APP_REQUIRE_FOUR_EYES_DEFAULT", false)?;
     let (audit_siem_s3_uri, audit_siem_endpoint_url) =
         ops::parse_audit_siem(map, aws.region.as_deref())?;
+    let log_archive_s3_uri = ops::parse_log_archive_s3_uri(map)?;
     let audit_siem_flush_interval = parse_secs(map, "AUDIT_SIEM_FLUSH_INTERVAL_SECS", 10, 3_600)?;
     let audit_chain_hmac_key = parse_optional_hex_key(map.remove("AUDIT_CHAIN_HMAC_KEY"))?;
     let agent_pki = ops::parse_agent_pki(map)?;
@@ -442,6 +445,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         s3_auditor_secret_access_key: secret,
         s3_auditor_endpoint_url: endpoint,
         s3_auditor_region: region,
+        log_archive_s3_uri,
         require_four_eyes_default,
         metrics_scrape_token,
         metrics_public_allow,
@@ -1083,12 +1087,14 @@ mod tests {
         assert!(!base_cfg.metrics_public_allow);
         assert!(base_cfg.metrics_scrape_token().is_none());
         assert!(base_cfg.audit_siem_s3_uri.is_none());
+        assert!(base_cfg.log_archive_s3_uri.is_none());
 
         let mut gov_vars = valid_env();
         gov_vars.push(("APP_REQUIRE_FOUR_EYES_DEFAULT", "true"));
         gov_vars.push(("METRICS_SCRAPE_TOKEN", "prom-scrape-secret-9981"));
         gov_vars.push(("METRICS_PUBLIC_ALLOW", "false"));
         gov_vars.push(("AUDIT_SIEM_S3_URI", "s3://audit-worm-bucket/prefix/"));
+        gov_vars.push(("LOG_ARCHIVE_S3_URI", "s3://logs-archive-bucket/prod/"));
         gov_vars.push(("AWS_REGION", "ap-southeast-1"));
         gov_vars.push(("AUDIT_SIEM_FLUSH_INTERVAL_SECS", "30"));
         let gov_cfg = AppConfig::from_vars(gov_vars).unwrap();
@@ -1102,8 +1108,16 @@ mod tests {
             gov_cfg.audit_siem_s3_uri.as_deref(),
             Some("s3://audit-worm-bucket/prefix")
         );
+        assert_eq!(
+            gov_cfg.log_archive_s3_uri.as_deref(),
+            Some("s3://logs-archive-bucket/prod")
+        );
         assert_eq!(gov_cfg.audit_siem_flush_interval.as_secs(), 30);
         assert!(!format!("{gov_cfg:?}").contains("prom-scrape-secret-9981"));
+
+        let mut bad_archive_uri = valid_env();
+        bad_archive_uri.push(("LOG_ARCHIVE_S3_URI", "https://not-s3/bucket"));
+        assert!(AppConfig::from_vars(bad_archive_uri).is_err());
 
         let mut bad_siem = valid_env();
         bad_siem.push(("AUDIT_SIEM_S3_URI", "https://not-s3-uri/bucket"));

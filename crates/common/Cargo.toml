@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 memchr = { workspace = true }
 secrecy = { workspace = true }
 hmac = { workspace = true }

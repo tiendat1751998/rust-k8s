@@ -1,10 +1,11 @@
-//! `GET /api/v1/logs/query` (`limit <= 100`) and `GET /api/v1/logs/histogram` (`<= 240` buckets).
+//! `GET /api/v1/logs/{query,histogram,sources}` — multi-source live & rotated edge log querying.
 
 use std::time::Duration;
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
+use chrono::{DateTime, Utc};
 use common::{AgentCommand, AgentResponse, ErrorCode, NodeId, clamp_limit};
 use serde::Deserialize;
 
@@ -29,6 +30,12 @@ pub struct LogsQueryParams {
     pub q: Option<String>,
     #[serde(default)]
     pub limit: Option<u16>,
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub include_rotated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +50,18 @@ pub struct LogsHistogramParams {
     pub window_secs: Option<u32>,
     #[serde(default)]
     pub bucket_secs: Option<u32>,
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub include_rotated: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LogsSourcesParams {
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 fn parse_required_node_id(raw: Option<&str>) -> Result<NodeId, AppError> {
@@ -57,7 +76,22 @@ fn normalize_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// `GET /api/v1/logs/query` (`viewer+`) — Queries agent `4 MiB` slab & `8 KB` rotated log files (`limit <= 100`).
+pub(crate) fn validate_time_window(
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> Result<(), AppError> {
+    if let (Some(s), Some(u)) = (since, until)
+        && u < s
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "until must be >= since",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/logs/query` (`viewer+`) — Queries agent `4 MiB` slab & rotated log segments (`limit <= 100`).
 #[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
 pub async fn query_logs(
     State(state): State<AppState>,
@@ -70,6 +104,7 @@ pub async fn query_logs(
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log query params"))?;
     let node_id = parse_required_node_id(params.node_id.as_deref())?;
+    validate_time_window(params.since, params.until)?;
     let limit = clamp_limit(params.limit)?;
     crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
         .await?;
@@ -77,6 +112,9 @@ pub async fn query_logs(
         source: normalize_opt(params.source),
         query: normalize_opt(params.q),
         limit,
+        since: params.since,
+        until: params.until,
+        include_rotated: params.include_rotated.unwrap_or(false),
     };
 
     let resp = state
@@ -113,6 +151,7 @@ pub async fn log_histogram(
         )
     })?;
     let node_id = parse_required_node_id(params.node_id.as_deref())?;
+    validate_time_window(params.since, params.until)?;
     let window_secs = params.window_secs.unwrap_or(DEFAULT_HISTOGRAM_WINDOW_SECS);
     let bucket_secs = params.bucket_secs.unwrap_or(DEFAULT_HISTOGRAM_BUCKET_SECS);
     if window_secs == 0
@@ -132,6 +171,9 @@ pub async fn log_histogram(
         query: normalize_opt(params.q),
         window_secs,
         bucket_secs,
+        since: params.since,
+        until: params.until,
+        include_rotated: params.include_rotated.unwrap_or(false),
     };
 
     let resp = state
@@ -145,6 +187,42 @@ pub async fn log_histogram(
         _ => Err(AppError::new(
             ErrorCode::InternalError,
             "agent returned unexpected response for log histogram",
+        )),
+    }
+}
+
+/// `GET /api/v1/logs/sources` (`viewer+`) — Lists active and rotated log sources tracked by the edge agent.
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn get_log_sources(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    query_res: Result<Query<LogsSourcesParams>, QueryRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let Query(params) = query_res
+        .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log sources query params"))?;
+    let node_id = parse_required_node_id(params.node_id.as_deref())?;
+    crate::workloads::rbac_scope::check_docker_node_scope(&state, ws.workspace_id, &auth, node_id)
+        .await?;
+
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(
+            ws.workspace_id,
+            node_id,
+            AgentCommand::ListLogSources,
+            LOG_RPC_TIMEOUT,
+        )
+        .await?;
+
+    match resp {
+        AgentResponse::LogSources { sources } => Ok(ok_json(&req_id, sources)),
+        AgentResponse::Error { code, message } => Err(AppError::new(code, message)),
+        _ => Err(AppError::new(
+            ErrorCode::InternalError,
+            "agent returned unexpected response for list log sources",
         )),
     }
 }

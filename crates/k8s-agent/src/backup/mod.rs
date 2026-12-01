@@ -280,6 +280,9 @@ pub async fn execute_run_backup(
     match req.driver {
         BackupDriver::VolumeDir => execute_volume_backup(cfg, &req, pub_key).await,
         BackupDriver::Postgres => execute_postgres_backup(cfg, &req, pub_key).await,
+        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => Err(
+            BackupExecError::InvalidInput("driver implementation pending Wave 6B/6C".to_owned()),
+        ),
     }
 }
 
@@ -352,6 +355,7 @@ where
                 sha256_manifest: enc.sha256_manifest,
                 bytes_uncompressed: enc.bytes_uncompressed,
                 bytes_compressed: enc.bytes_compressed,
+                run_metadata: serde_json::Value::Null,
             })
         }
         BackupDestKind::S3Worm => {
@@ -402,6 +406,7 @@ where
                 sha256_manifest: enc.sha256_manifest,
                 bytes_uncompressed: enc.bytes_uncompressed,
                 bytes_compressed: enc.bytes_compressed,
+                run_metadata: serde_json::Value::Null,
             })
         }
     }
@@ -520,6 +525,9 @@ pub async fn execute_run_restore(
         BackupDriver::Postgres => {
             execute_postgres_restore(cfg, &req, rx_in, priv_key, expected_manifest).await
         }
+        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => Err(
+            BackupExecError::InvalidInput("driver implementation pending Wave 6B/6C".to_owned()),
+        ),
     };
 
     let source_res = source_task

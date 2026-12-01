@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_contracts;
 pub mod error;
 pub mod ids;
 pub mod pki;
@@ -9,6 +10,14 @@ pub mod redactor;
 pub mod s3;
 pub mod ssrf;
 pub mod tunnel;
+
+pub use backup_contracts::{
+    BackupDriver, BackupDriverOptions, BackupJobPhase, BackupProgressFrame,
+    DEFAULT_BACKUP_TIMEOUT_SECS, MAX_BACKUP_BWLIMIT_KBPS, MAX_BACKUP_TIMEOUT_SECS,
+    MAX_GFS_RETENTION_COUNT, MAX_MIN_FREE_BYTES, MAX_PROGRESS_LOG_LINE_BYTES, MAX_REPLICA_LAG_SECS,
+    MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, RetentionPolicySpec,
+    validate_backup_exec_params,
+};
 
 pub use error::{
     ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,
@@ -41,11 +50,10 @@ pub use ssrf::{
     is_ssrf_blocked_ip_allowing_loopback_for_test, validate_url_allowing_http_loopback_for_test,
 };
 pub use tunnel::{
-    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo,
-    DockerContainerInspect, DockerContainerSummary, FrameKind, HostDiskInfo, HostInspectInfo,
-    HostProcessInfo, LogBatchItem, LogHistogramBucket, LogLevel, LogStreamChunk,
-    MAX_TERMINAL_STDIN_B64_LEN, MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample,
-    RpcRequest, RpcResponse, SecretRefName, SwarmNodeSummary, SwarmServiceInspect,
-    SwarmServiceSummary, SystemdAction, TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame,
-    TunnelHeartbeat, ValidatedUnitName,
+    AgentCommand, AgentResponse, BackupDestKind, BackupManifestInfo, DockerContainerInspect,
+    DockerContainerSummary, FrameKind, HostDiskInfo, HostInspectInfo, HostProcessInfo,
+    LogBatchItem, LogHistogramBucket, LogLevel, LogStreamChunk, MAX_TERMINAL_STDIN_B64_LEN,
+    MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample, RpcRequest, RpcResponse,
+    SecretRefName, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary, SystemdAction,
+    TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame, TunnelHeartbeat, ValidatedUnitName,
 };

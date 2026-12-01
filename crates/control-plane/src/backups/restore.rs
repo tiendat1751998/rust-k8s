@@ -288,6 +288,9 @@ pub async fn restore_run(
         x25519_private_key: wire_private_key,
         presigned_get_url,
         expected_sha256_manifest: Some(expected_sha256_manifest),
+        bwlimit_kbps: None,
+        timeout_secs: None,
+        driver_options: Default::default(),
     };
 
     let state_bg = state.clone();

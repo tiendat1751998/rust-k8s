@@ -2,10 +2,11 @@
 
 use chrono::Utc;
 use common::{
-    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupManifestInfo, BackupRunId,
-    DomainError, ErrorCode, FrameKind, HostDiskInfo, HostInspectInfo, HostProcessInfo,
-    InStreamRedactor, LogBatchItem, LogHistogramBucket, LogLevel, MAX_TUNNEL_FRAME_BYTES, NodeId,
-    REDACTOR_TAIL_CAPACITY, RpcRequest, RpcResponse, SecretRefName, TUNNEL_PROTOCOL_VERSION,
+    AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupDriverOptions, BackupJobPhase,
+    BackupManifestInfo, BackupProgressFrame, BackupRunId, DomainError, ErrorCode, FrameKind,
+    HostDiskInfo, HostInspectInfo, HostProcessInfo, InStreamRedactor, LogBatchItem,
+    LogHistogramBucket, LogLevel, MAX_TUNNEL_FRAME_BYTES, NodeId, REDACTOR_TAIL_CAPACITY,
+    RetentionPolicySpec, RpcRequest, RpcResponse, SecretRefName, TUNNEL_PROTOCOL_VERSION,
     TunnelFrame, ValidatedUnitName,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -104,6 +105,9 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         x25519_private_key: SecretString::from(raw_key),
         presigned_get_url: Some(SecretString::from(raw_url)),
         expected_sha256_manifest: Some(expected_sha.clone()),
+        bwlimit_kbps: None,
+        timeout_secs: None,
+        driver_options: BackupDriverOptions::default(),
     };
     let dbg = format!("{cmd:?}");
     assert!(dbg.contains("[REDACTED]") && !dbg.contains(raw_key) && !dbg.contains("deadbeef999"));
@@ -251,6 +255,7 @@ fn all_agent_response_variants_roundtrip_serde() {
             sha256_manifest: "deadbeef".into(),
             bytes_uncompressed: 1024,
             bytes_compressed: 512,
+            run_metadata: serde_json::Value::Null,
         }),
         AgentResponse::StreamOpened { stream_id: 3 },
         AgentResponse::LogQueryResult {
@@ -458,4 +463,336 @@ fn metrics_batch_frame_roundtrips_and_rejects_wrong_kind_or_oversize() {
         ..decoded
     };
     assert!(wrong_kind.decode_metrics_batch().is_err());
+}
+
+#[test]
+fn backup_driver_and_phase_enums_cover_all_stage3_m1_variants() {
+    let drivers = [
+        (BackupDriver::Postgres, "postgres"),
+        (BackupDriver::VolumeDir, "volume_dir"),
+        (BackupDriver::Mysql, "mysql"),
+        (BackupDriver::Mongodb, "mongodb"),
+        (BackupDriver::Valkey, "valkey"),
+    ];
+    for (variant, expected) in drivers {
+        assert_eq!(variant.as_str(), expected);
+        assert_eq!(variant.to_string(), expected);
+        assert_eq!(expected.parse::<BackupDriver>().unwrap(), variant);
+        assert_eq!(BackupDriver::try_from(expected).unwrap(), variant);
+        assert_eq!(
+            serde_json::to_string(&variant).unwrap(),
+            format!("\"{expected}\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<BackupDriver>(&format!("\"{expected}\"")).unwrap(),
+            variant
+        );
+    }
+    assert!("sqlite".parse::<BackupDriver>().is_err());
+
+    let phases = [
+        (BackupJobPhase::Queued, "queued"),
+        (BackupJobPhase::Preflight, "preflight"),
+        (BackupJobPhase::Dumping, "dumping"),
+        (BackupJobPhase::Encrypting, "encrypting"),
+        (BackupJobPhase::Uploading, "uploading"),
+        (BackupJobPhase::Verifying, "verifying"),
+        (BackupJobPhase::Restoring, "restoring"),
+        (BackupJobPhase::Swapping, "swapping"),
+        (BackupJobPhase::RolledBack, "rolled_back"),
+        (BackupJobPhase::Completed, "completed"),
+        (BackupJobPhase::Failed, "failed"),
+    ];
+    for (phase, expected) in phases {
+        assert_eq!(phase.as_str(), expected);
+        assert_eq!(phase.to_string(), expected);
+        assert_eq!(expected.parse::<BackupJobPhase>().unwrap(), phase);
+        assert_eq!(
+            serde_json::to_string(&phase).unwrap(),
+            format!("\"{expected}\"")
+        );
+    }
+    assert!("unknown_phase".parse::<BackupJobPhase>().is_err());
+}
+
+#[test]
+fn backup_driver_options_and_retention_policy_reject_unknown_fields_and_invalid_bounds() {
+    assert!(
+        serde_json::from_str::<BackupDriverOptions>(r#"{"unknown_flag":true}"#).is_err(),
+        "BackupDriverOptions must deny_unknown_fields"
+    );
+    assert!(
+        serde_json::from_str::<RetentionPolicySpec>(r#"{"yearly":5}"#).is_err(),
+        "RetentionPolicySpec must deny_unknown_fields"
+    );
+
+    let pg_ok = BackupDriverOptions {
+        prefer_replica: true,
+        max_replica_lag_secs: Some(30),
+        create_pre_restore_snapshot: Some(true),
+        ..Default::default()
+    };
+    assert!(pg_ok.validate(BackupDriver::Postgres).is_ok());
+
+    let mysql_ok = BackupDriverOptions {
+        prefer_replica: true,
+        max_replica_lag_secs: Some(60),
+        mysql_gtid_purged_off: true,
+        strip_definer: true,
+        ..Default::default()
+    };
+    assert!(mysql_ok.validate(BackupDriver::Mysql).is_ok());
+    assert!(mysql_ok.validate(BackupDriver::Postgres).is_err());
+
+    let mongo_ok = BackupDriverOptions {
+        prefer_replica: true,
+        max_replica_lag_secs: Some(15),
+        mongo_oplog: true,
+        ..Default::default()
+    };
+    assert!(mongo_ok.validate(BackupDriver::Mongodb).is_ok());
+    assert!(mongo_ok.validate(BackupDriver::Valkey).is_err());
+
+    let vol_bad = BackupDriverOptions {
+        prefer_replica: true,
+        ..Default::default()
+    };
+    assert!(vol_bad.validate(BackupDriver::VolumeDir).is_err());
+
+    let lag_zero = BackupDriverOptions {
+        prefer_replica: true,
+        max_replica_lag_secs: Some(0),
+        ..Default::default()
+    };
+    assert!(lag_zero.validate(BackupDriver::Postgres).is_err());
+
+    let lag_huge = BackupDriverOptions {
+        prefer_replica: true,
+        max_replica_lag_secs: Some(86_401),
+        ..Default::default()
+    };
+    assert!(lag_huge.validate(BackupDriver::Postgres).is_err());
+
+    let ret_ok = RetentionPolicySpec {
+        daily: Some(7),
+        weekly: Some(4),
+        monthly: Some(12),
+        min_free_bytes: Some(1_073_741_824),
+    };
+    assert!(ret_ok.validate().is_ok());
+
+    for bad_ret in [
+        RetentionPolicySpec {
+            daily: Some(0),
+            ..Default::default()
+        },
+        RetentionPolicySpec {
+            weekly: Some(3_651),
+            ..Default::default()
+        },
+        RetentionPolicySpec {
+            monthly: Some(3_651),
+            ..Default::default()
+        },
+        RetentionPolicySpec {
+            min_free_bytes: Some(0),
+            ..Default::default()
+        },
+        RetentionPolicySpec {
+            min_free_bytes: Some(u64::MAX),
+            ..Default::default()
+        },
+    ] {
+        assert!(bad_ret.validate().is_err(), "expected invalid {bad_ret:?}");
+    }
+}
+
+#[test]
+fn backup_progress_frame_redacts_secrets_truncates_utf8_and_roundtrips_wire_8() {
+    assert_eq!(FrameKind::BackupProgress as u8, 8);
+
+    let run_id = Uuid::new_v4();
+    let secret_line = "dumping postgres://backup_user:TopSecretPass99!@10.0.0.8:5432/prod Authorization: Bearer jwt_secret_token_xyz";
+    let frame_dto = BackupProgressFrame::new_redacted(
+        run_id,
+        BackupJobPhase::Dumping,
+        65_536,
+        Some(1_048_576),
+        Some(secret_line),
+    );
+    let log_out = frame_dto.log_line.as_deref().unwrap();
+    assert!(!log_out.contains("TopSecretPass99!"));
+    assert!(!log_out.contains("jwt_secret_token_xyz"));
+    assert!(log_out.contains("postgres://backup_user:[REDACTED]@10.0.0.8:5432/prod"));
+    assert!(log_out.contains("Authorization: Bearer [REDACTED]"));
+
+    let mut long_utf8 = "x".repeat(2046);
+    long_utf8.push('🚀'); // 4 bytes: straddles 2048-byte boundary
+    long_utf8.push_str("tail password=must_not_leak");
+    let truncated = BackupProgressFrame::new_redacted(
+        run_id,
+        BackupJobPhase::Encrypting,
+        128_000,
+        None,
+        Some(&long_utf8),
+    );
+    let trunc_line = truncated.log_line.as_deref().unwrap();
+    assert!(trunc_line.len() <= 2048);
+    assert!(!trunc_line.contains("must_not_leak"));
+    assert!(std::str::from_utf8(trunc_line.as_bytes()).is_ok());
+
+    let wire_frame = TunnelFrame::backup_progress(&frame_dto).unwrap();
+    assert_eq!(wire_frame.kind, FrameKind::BackupProgress);
+    let wire_bytes = wire_frame.encode().unwrap();
+    let decoded_frame = TunnelFrame::decode(&wire_bytes).unwrap();
+    assert_eq!(decoded_frame.kind, FrameKind::BackupProgress);
+    assert_eq!(decoded_frame.decode_backup_progress().unwrap(), frame_dto);
+
+    // Reject unknown frame kind 9 and oversize > 1 MiB.
+    let mut bad_kind = wire_bytes.clone();
+    bad_kind[1] = 9;
+    assert!(TunnelFrame::decode(&bad_kind).is_err());
+
+    let wrong_kind = TunnelFrame {
+        kind: FrameKind::Heartbeat,
+        ..decoded_frame
+    };
+    assert!(wrong_kind.decode_backup_progress().is_err());
+
+    let oversize_dto = BackupProgressFrame {
+        run_id,
+        phase: BackupJobPhase::Uploading,
+        bytes_processed: 0,
+        throughput_bps: None,
+        log_line: Some("a".repeat(2049)),
+    };
+    assert!(TunnelFrame::backup_progress(&oversize_dto).is_err());
+
+    let mut forged_oversize = vec![1, FrameKind::BackupProgress as u8, 0, 0, 0, 0, 0, 0, 0, 0];
+    forged_oversize.extend_from_slice(&(MAX_TUNNEL_FRAME_BYTES as u32 + 1).to_be_bytes());
+    assert!(matches!(
+        TunnelFrame::decode(&forged_oversize).unwrap_err(),
+        DomainError::FrameTooLarge { .. }
+    ));
+}
+
+#[test]
+fn run_backup_restore_and_manifest_validate_stage3_bounds_and_preserve_legacy_compat() {
+    let run_id = BackupRunId::new_v4();
+    let policy_id = common::PolicyId::new_v4();
+    let source_run_id = BackupRunId::new_v4();
+
+    // Legacy RunBackup JSON omitting bwlimit_kbps / timeout_secs / driver_options must deserialize.
+    let legacy_backup_json = serde_json::json!({
+        "kind": "run_backup",
+        "run_id": run_id,
+        "policy_id": policy_id,
+        "driver": "mysql",
+        "target_path_or_db": "orders_db",
+        "secret_ref": "env:MYSQL_DSN",
+        "x25519_public_key": "deadbeef",
+        "dest_kind": "s3_worm",
+        "dest_uri": "s3://backups/mysql"
+    });
+    let decoded_legacy: AgentCommand = serde_json::from_value(legacy_backup_json).unwrap();
+    assert!(decoded_legacy.validate().is_ok());
+
+    // Out-of-range timeout_secs and bwlimit_kbps must fail validation & deserialize.
+    for (timeout, bw) in [
+        (Some(59), None),
+        (Some(14_401), None),
+        (None, Some(255)),
+        (None, Some(10_485_761)),
+    ] {
+        let bad_cmd = AgentCommand::RunBackup {
+            run_id,
+            policy_id,
+            driver: BackupDriver::Mysql,
+            target_path_or_db: "orders_db".into(),
+            secret_ref: SecretRefName::parse("env:MYSQL_DSN").unwrap(),
+            x25519_public_key: "deadbeef".into(),
+            dest_kind: BackupDestKind::S3Worm,
+            dest_uri: "s3://backups/mysql".into(),
+            bwlimit_kbps: bw,
+            timeout_secs: timeout,
+            driver_options: BackupDriverOptions::default(),
+        };
+        assert!(bad_cmd.validate().is_err());
+
+        let bad_json = serde_json::json!({
+            "kind": "run_backup",
+            "run_id": run_id,
+            "policy_id": policy_id,
+            "driver": "mysql",
+            "target_path_or_db": "orders_db",
+            "secret_ref": "env:MYSQL_DSN",
+            "x25519_public_key": "deadbeef",
+            "dest_kind": "s3_worm",
+            "dest_uri": "s3://backups/mysql",
+            "bwlimit_kbps": bw,
+            "timeout_secs": timeout
+        });
+        assert!(serde_json::from_value::<AgentCommand>(bad_json).is_err());
+    }
+
+    // Extended RunRestore roundtrips bwlimit_kbps, timeout_secs, driver_options via WireRunRestore.
+    let restore_cmd = AgentCommand::RunRestore {
+        run_id,
+        source_run_id,
+        driver: BackupDriver::Mysql,
+        target_path_or_db: "orders_clone".into(),
+        secret_ref: SecretRefName::parse("env:MYSQL_DSN").unwrap(),
+        dest_kind: BackupDestKind::S3Worm,
+        artifact_uri: "s3://backups/mysql/run.k8sbk".into(),
+        dry_run: false,
+        x25519_private_key: SecretString::from("AGE-SECRET-KEY-1TESTPRIVATEKEY"),
+        presigned_get_url: Some(SecretString::from("https://s3.example.com/obj?sig=1")),
+        expected_sha256_manifest: Some("a".repeat(64)),
+        bwlimit_kbps: Some(102_400),
+        timeout_secs: Some(7_200),
+        driver_options: BackupDriverOptions {
+            mysql_gtid_purged_off: true,
+            strip_definer: true,
+            create_pre_restore_snapshot: Some(true),
+            ..Default::default()
+        },
+    };
+    let req = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: restore_cmd,
+    };
+    let wire = TunnelFrame::encode_rpc_request(&req)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = TunnelFrame::decode(&wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    match decoded.cmd {
+        AgentCommand::RunRestore {
+            bwlimit_kbps,
+            timeout_secs,
+            driver_options,
+            ..
+        } => {
+            assert_eq!(bwlimit_kbps, Some(102_400));
+            assert_eq!(timeout_secs, Some(7_200));
+            assert!(driver_options.mysql_gtid_purged_off);
+            assert!(driver_options.strip_definer);
+            assert_eq!(driver_options.create_pre_restore_snapshot, Some(true));
+        }
+        _ => panic!("expected RunRestore"),
+    }
+
+    // Legacy BackupManifestInfo without run_metadata defaults to Value::Null.
+    let legacy_manifest: BackupManifestInfo = serde_json::from_value(serde_json::json!({
+        "run_id": run_id,
+        "artifact_uri": "s3://b/k",
+        "sha256_manifest": "a".repeat(64),
+        "bytes_uncompressed": 100,
+        "bytes_compressed": 50
+    }))
+    .unwrap();
+    assert!(legacy_manifest.run_metadata.is_null());
 }

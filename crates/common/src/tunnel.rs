@@ -8,6 +8,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::backup_contracts::{BackupDriver, BackupJobPhase, RetentionPolicySpec};
+use crate::backup_contracts::{
+    BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
+};
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
 
@@ -27,6 +31,7 @@ pub enum FrameKind {
     RpcResponse = 5,
     StreamData = 6,
     StreamClose = 7,
+    BackupProgress = 8,
 }
 
 impl FrameKind {
@@ -39,6 +44,7 @@ impl FrameKind {
             5 => Self::RpcResponse,
             6 => Self::StreamData,
             7 => Self::StreamClose,
+            8 => Self::BackupProgress,
             _ => return Err(bad_frame(&format!("unknown frame kind: {byte}"))),
         })
     }
@@ -97,6 +103,8 @@ pub struct BackupManifestInfo {
     pub sha256_manifest: String,
     pub bytes_uncompressed: u64,
     pub bytes_compressed: u64,
+    #[serde(default)]
+    pub run_metadata: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,13 +338,6 @@ pub enum SystemdAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BackupDriver {
-    Postgres,
-    VolumeDir,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum BackupDestKind {
     S3Worm,
     LocalNfs,
@@ -405,6 +406,12 @@ pub enum AgentCommand {
         x25519_public_key: String,
         dest_kind: BackupDestKind,
         dest_uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bwlimit_kbps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        driver_options: BackupDriverOptions,
     },
     RunRestore {
         run_id: BackupRunId,
@@ -425,6 +432,12 @@ pub enum AgentCommand {
         presigned_get_url: Option<SecretString>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_sha256_manifest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bwlimit_kbps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        driver_options: BackupDriverOptions,
     },
     OpenHostPty {
         cols: u16,
@@ -505,6 +518,12 @@ enum AgentCommandDef {
         x25519_public_key: String,
         dest_kind: BackupDestKind,
         dest_uri: String,
+        #[serde(default)]
+        bwlimit_kbps: Option<u32>,
+        #[serde(default)]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        driver_options: BackupDriverOptions,
     },
     RunRestore {
         run_id: BackupRunId,
@@ -520,6 +539,12 @@ enum AgentCommandDef {
         presigned_get_url: Option<SecretString>,
         #[serde(default)]
         expected_sha256_manifest: Option<String>,
+        #[serde(default)]
+        bwlimit_kbps: Option<u32>,
+        #[serde(default)]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        driver_options: BackupDriverOptions,
     },
     OpenHostPty {
         cols: u16,
@@ -614,30 +639,56 @@ impl AgentCommand {
                 "bad exec params"
             }
             Self::RunBackup {
+                driver,
                 target_path_or_db: t,
                 x25519_public_key: k,
                 dest_uri: u,
+                bwlimit_kbps,
+                timeout_secs,
+                driver_options,
                 ..
-            } if blank(t) || blank(k) || blank(u) => "backup fields empty",
+            } => {
+                if blank(t) || blank(k) || blank(u) {
+                    return Err(bad_in("backup fields empty"));
+                }
+                return validate_backup_exec_params(
+                    *driver,
+                    *bwlimit_kbps,
+                    *timeout_secs,
+                    driver_options,
+                );
+            }
             Self::RunRestore {
+                driver,
                 target_path_or_db: t,
                 artifact_uri: u,
                 x25519_private_key: k,
                 presigned_get_url: p,
                 expected_sha256_manifest: sha,
+                bwlimit_kbps,
+                timeout_secs,
+                driver_options,
                 ..
-            } if blank(t)
-                || blank(u)
-                || blank(k.expose_secret())
-                || p.as_ref().is_some_and(|s| {
-                    let v = s.expose_secret().trim();
-                    v.is_empty() || (!v.starts_with("https://") && !v.starts_with("http://"))
-                })
-                || sha.as_ref().is_some_and(|h| {
-                    h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())
-                }) =>
-            {
-                "restore fields empty or invalid"
+            } => {
+                if blank(t)
+                    || blank(u)
+                    || blank(k.expose_secret())
+                    || p.as_ref().is_some_and(|s| {
+                        let v = s.expose_secret().trim();
+                        v.is_empty() || (!v.starts_with("https://") && !v.starts_with("http://"))
+                    })
+                    || sha
+                        .as_ref()
+                        .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(bad_in("restore fields empty or invalid"));
+                }
+                return validate_backup_exec_params(
+                    *driver,
+                    *bwlimit_kbps,
+                    *timeout_secs,
+                    driver_options,
+                );
             }
             Self::OpenHostPty { cols: c, rows: r } if !valid_pty(*c, *r) => "invalid pty dims",
             Self::ListHostProcesses { limit: n } if !(1..=200).contains(n) => "limit 1..=200",
@@ -749,6 +800,11 @@ enum WireRunRestore<'a> {
         presigned_get_url: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         expected_sha256_manifest: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bwlimit_kbps: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+        driver_options: &'a BackupDriverOptions,
     },
 }
 
@@ -767,6 +823,9 @@ impl serde::Serialize for WireCmd<'_> {
                 x25519_private_key,
                 presigned_get_url,
                 expected_sha256_manifest,
+                bwlimit_kbps,
+                timeout_secs,
+                driver_options,
             } => WireRunRestore::RunRestore {
                 run_id: *run_id,
                 source_run_id: *source_run_id,
@@ -779,6 +838,9 @@ impl serde::Serialize for WireCmd<'_> {
                 x25519_private_key: x25519_private_key.expose_secret(),
                 presigned_get_url: presigned_get_url.as_ref().map(ExposeSecret::expose_secret),
                 expected_sha256_manifest: expected_sha256_manifest.as_deref(),
+                bwlimit_kbps: *bwlimit_kbps,
+                timeout_secs: *timeout_secs,
+                driver_options,
             }
             .serialize(serializer),
             other => other.serialize(serializer),
@@ -942,5 +1004,47 @@ impl TunnelFrame {
             return Err(bad_frame("metrics batch exceeds 1024 samples"));
         }
         Ok(batch)
+    }
+
+    /// Encodes a validated [`BackupProgressFrame`] into a `BackupProgress` tunnel frame (`kind = 8`).
+    pub fn backup_progress(progress: &BackupProgressFrame) -> Result<Self, DomainError> {
+        Self::encode_backup_progress(progress)
+    }
+
+    /// Encodes a validated [`BackupProgressFrame`] into a `BackupProgress` tunnel frame within `MAX_TUNNEL_FRAME_BYTES`.
+    pub fn encode_backup_progress(progress: &BackupProgressFrame) -> Result<Self, DomainError> {
+        progress.validate()?;
+        let scrubbed = BackupProgressFrame::new_redacted(
+            progress.run_id,
+            progress.phase,
+            progress.bytes_processed,
+            progress.throughput_bps,
+            progress.log_line.as_deref(),
+        );
+        scrubbed.validate()?;
+        let payload = serde_json::to_vec(&scrubbed)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        let _len = frame_len_u32(payload.len())?;
+        Ok(Self {
+            version: TUNNEL_PROTOCOL_VERSION,
+            stream_id: 0,
+            kind: FrameKind::BackupProgress,
+            payload,
+        })
+    }
+
+    /// Decodes and validates a [`BackupProgressFrame`] from a `BackupProgress` tunnel frame.
+    pub fn decode_backup_progress(&self) -> Result<BackupProgressFrame, DomainError> {
+        if self.version != TUNNEL_PROTOCOL_VERSION {
+            return Err(bad_frame(&format!("unsupported version {}", self.version)));
+        }
+        if self.kind != FrameKind::BackupProgress {
+            return Err(bad_frame("expected BackupProgress frame kind"));
+        }
+        let _len = frame_len_u32(self.payload.len())?;
+        let progress: BackupProgressFrame = serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        progress.validate()?;
+        Ok(progress)
     }
 }

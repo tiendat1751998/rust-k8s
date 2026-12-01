@@ -120,21 +120,11 @@ impl FromStr for BackupRunStatus {
 }
 
 pub(crate) const fn driver_as_str(driver: BackupDriver) -> &'static str {
-    match driver {
-        BackupDriver::Postgres => "postgres",
-        BackupDriver::VolumeDir => "volume_dir",
-    }
+    driver.as_str()
 }
 
 pub(crate) fn parse_driver(raw: &str) -> Result<BackupDriver, AppError> {
-    match raw.trim() {
-        "postgres" => Ok(BackupDriver::Postgres),
-        "volume_dir" => Ok(BackupDriver::VolumeDir),
-        other => Err(AppError::new(
-            ErrorCode::InvalidInput,
-            format!("invalid backup driver '{other}'"),
-        )),
-    }
+    raw.parse::<BackupDriver>().map_err(AppError::from)
 }
 
 pub(crate) const fn dest_kind_as_str(kind: BackupDestKind) -> &'static str {

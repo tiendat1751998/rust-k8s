@@ -695,6 +695,12 @@ pub fn validate_target_path_or_db(driver: BackupDriver, raw: &str) -> Result<Str
                 ));
             }
         }
+        BackupDriver::Mysql | BackupDriver::Mongodb | BackupDriver::Valkey => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "driver implementation pending Wave 6B/6C",
+            ));
+        }
     }
     Ok(trimmed.to_owned())
 }
@@ -1066,5 +1072,17 @@ mod tests {
         assert!(
             validate_target_path_or_db(BackupDriver::VolumeDir, "/var/lib/postgresql/data").is_ok()
         );
+        for pending in [
+            BackupDriver::Mysql,
+            BackupDriver::Mongodb,
+            BackupDriver::Valkey,
+        ] {
+            let res = validate_target_path_or_db(pending, "app_db");
+            assert_eq!(
+                res.err()
+                    .map(|e| (e.code(), e.message().contains("Wave 6B/6C"))),
+                Some((common::ErrorCode::InvalidInput, true))
+            );
+        }
     }
 }

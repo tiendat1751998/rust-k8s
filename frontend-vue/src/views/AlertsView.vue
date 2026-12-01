@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import {
   ackIncident,
   deleteAlertRule,
@@ -32,7 +32,12 @@ import { isAbortError } from '@/utils/format';
 
 type AlertsTab = 'incidents' | 'rules' | 'slo';
 
+function detectCompactViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < 1024;
+}
+
 const route = useRoute();
+const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
@@ -56,16 +61,37 @@ const actionNotice = ref<string | null>(null);
 const search = ref('');
 const statusFilter = ref<'all' | IncidentStatus>('all');
 const severityFilter = ref<'all' | AlertSeverity>('all');
+const selectedIncidentId = ref<string | null>(
+  typeof route.query.incident === 'string' && route.query.incident.trim() ? route.query.incident : null,
+);
 const inspectIncident = ref<IncidentDto | null>(null);
+const isCompactViewport = ref(detectCompactViewport());
 const ruleModalOpen = ref(false);
 const editingRule = ref<AlertRuleDto | null>(null);
 
 let controller: AbortController | null = null;
 
+function handleResize(): void {
+  const compact = detectCompactViewport();
+  isCompactViewport.value = compact;
+  if (!compact) {
+    inspectIncident.value = null;
+  }
+}
+
 watch(
   () => route.query.tab,
   (q) => {
     if (q === 'incidents' || q === 'rules' || q === 'slo') activeTab.value = q;
+  },
+);
+
+watch(
+  () => route.query.incident,
+  (q) => {
+    if (typeof q === 'string' && q.trim()) {
+      selectedIncidentId.value = q;
+    }
   },
 );
 
@@ -192,7 +218,7 @@ async function loadMoreRules(): Promise<void> {
 }
 
 async function handleAck(inc: IncidentDto): Promise<void> {
-  if (inc.status !== 'open') return;
+  if (inc.status !== 'open' || busyId.value === inc.id) return;
   busyId.value = inc.id;
   errorMessage.value = null;
   try {
@@ -209,7 +235,7 @@ async function handleAck(inc: IncidentDto): Promise<void> {
 }
 
 async function handleResolve(inc: IncidentDto): Promise<void> {
-  if (inc.status === 'resolved') return;
+  if (inc.status === 'resolved' || busyId.value === inc.id) return;
   busyId.value = inc.id;
   errorMessage.value = null;
   try {
@@ -223,6 +249,31 @@ async function handleResolve(inc: IncidentDto): Promise<void> {
   } finally {
     busyId.value = null;
   }
+}
+
+function handleSelectIncident(inc: IncidentDto): void {
+  selectedIncidentId.value = inc.id;
+  if (activeTab.value === 'incidents' && route.query.incident !== inc.id) {
+    void router.replace({
+      query: { ...route.query, tab: 'incidents', incident: inc.id },
+    });
+  }
+  const compact = detectCompactViewport();
+  isCompactViewport.value = compact;
+  if (compact) {
+    inspectIncident.value = inc;
+  }
+}
+
+function handleInspectIncident(inc: IncidentDto): void {
+  selectedIncidentId.value = inc.id;
+  const compact = detectCompactViewport();
+  isCompactViewport.value = compact;
+  if (!compact) {
+    inspectIncident.value = null;
+    return;
+  }
+  inspectIncident.value = inc;
 }
 
 async function handleToggleRuleEnabled(rule: AlertRuleDto): Promise<void> {
@@ -278,8 +329,20 @@ function openEditRule(rule: AlertRuleDto): void {
   ruleModalOpen.value = true;
 }
 
-onMounted(() => void loadAll());
-onUnmounted(() => controller?.abort());
+onMounted(() => {
+  handleResize();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', handleResize);
+  }
+  void loadAll();
+});
+
+onUnmounted(() => {
+  controller?.abort();
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', handleResize);
+  }
+});
 </script>
 
 <template>
@@ -330,12 +393,14 @@ onUnmounted(() => controller?.abort());
       :search="search"
       :status-filter="statusFilter"
       :severity-filter="severityFilter"
+      :selected-id="selectedIncidentId"
       @update:search="search = $event"
       @update:status-filter="statusFilter = $event"
       @update:severity-filter="severityFilter = $event"
+      @select="handleSelectIncident"
       @ack="handleAck"
       @resolve="handleResolve"
-      @inspect="inspectIncident = $event"
+      @inspect="handleInspectIncident"
       @retry="loadAll"
       @load-more="loadMoreIncidents"
     />
@@ -364,7 +429,7 @@ onUnmounted(() => controller?.abort());
     <SloTab v-else :slos="slos" :window-days="effectiveSloWindowDays" :loading="loading" :error="errorMessage" @retry="loadAll" />
 
     <IncidentDetailDrawer
-      :open="Boolean(inspectIncident)"
+      :open="isCompactViewport && Boolean(inspectIncident)"
       :incident="inspectIncident"
       :node-name="inspectIncident?.node_id ? hostNames.get(inspectIncident.node_id) : undefined"
       :is-operator-or-higher="auth.isOperatorOrHigher"

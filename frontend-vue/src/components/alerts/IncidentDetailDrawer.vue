@@ -44,6 +44,10 @@ const emit = defineEmits<{
 
       <dl class="kv-grid">
         <div class="kv-row">
+          <dt>Incident ID</dt>
+          <dd class="font-mono">{{ incident.id }}</dd>
+        </div>
+        <div class="kv-row">
           <dt>Target Node</dt>
           <dd class="font-mono">{{ nodeName ?? incident.node_id ?? 'workspace' }}</dd>
         </div>
@@ -56,7 +60,7 @@ const emit = defineEmits<{
           <dd class="font-mono">{{ incident.fingerprint }}</dd>
         </div>
         <div class="kv-row">
-          <dt>Opened At</dt>
+          <dt>Fired At</dt>
           <dd class="font-mono">{{ formatUtcTimestamp(incident.opened_at) }}</dd>
         </div>
         <div class="kv-row">
@@ -80,6 +84,7 @@ const emit = defineEmits<{
       <button
         type="button"
         class="btn btn-secondary btn-sm"
+        data-testid="drawer-incident-ack-btn"
         :disabled="!isOperatorOrHigher || incident.status !== 'open' || busy"
         @click="emit('ack', incident)"
       >
@@ -88,6 +93,7 @@ const emit = defineEmits<{
       <button
         type="button"
         class="btn btn-primary btn-sm"
+        data-testid="drawer-incident-resolve-btn"
         :disabled="!isOperatorOrHigher || incident.status === 'resolved' || busy"
         @click="emit('resolve', incident)"
       >

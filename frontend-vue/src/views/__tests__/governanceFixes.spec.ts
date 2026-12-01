@@ -49,17 +49,30 @@ const hostFixture = {
   updated_at: '2026-11-23T15:00:00Z',
 };
 
+const DEFAULT_INNER_WIDTH = window.innerWidth;
+
+function setViewportWidth(width: number): void {
+  Object.defineProperty(window, 'innerWidth', {
+    value: width,
+    configurable: true,
+    writable: true,
+  });
+  window.dispatchEvent(new Event('resize'));
+}
+
 describe('T015 Round 1 Review Fixes', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
     sessionStorage.clear();
     document.body.innerHTML = '';
+    setViewportWidth(1440);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+    setViewportWidth(DEFAULT_INNER_WIDTH);
   });
 
   it('AlertsView refreshes app.alertCount on ack, shows "in ..." for muted rule, and preserves existing target_scope on edit', async () => {
@@ -377,5 +390,164 @@ describe('T015 Round 1 Review Fixes', () => {
     expect(sloEmpty.text()).toContain('rolling');
     expect(sloEmpty.text()).not.toContain('30-day');
     sloEmpty.unmount();
+  });
+
+  it('AlertsView Master-Detail handles ?incident deep-linking, role guards, 500 Retry recovery, nominal empty state, double-submit idempotency, and AbortController cleanup', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-view', { ...adminUser, role: 'viewer' });
+    const app = useAppStore();
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/alerts?tab=incidents&incident=inc-missing');
+    await router.isReady();
+
+    let failIncidents = true;
+    let ackCalls = 0;
+    const ackGate: { resolve: ((r: Response) => void) | null } = { resolve: null };
+    let capturedAbortSignal: AbortSignal | undefined;
+    let holdAbortFetch = false;
+
+    const incidents: IncidentDto[] = [
+      { id: 'inc-1', workspace_id: TEST_WORKSPACE_ID, rule_id: 'rule-1', node_id: 'node-1', fingerprint: 'fp-1', severity: 'warning', status: 'open', title: 'High Memory', summary: 'mem > 85', acknowledged_by: null, opened_at: '2026-11-23T14:00:00Z', resolved_at: null },
+      { id: 'inc-2', workspace_id: TEST_WORKSPACE_ID, rule_id: 'rule-2', node_id: null, fingerprint: 'fp-2', severity: 'critical', status: 'open', title: 'Cluster Quorum Degraded', summary: 'etcd leader election slow', acknowledged_by: null, opened_at: '2026-11-23T15:00:00Z', resolved_at: null },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (holdAbortFetch && url.includes('/api/v1/incidents')) {
+        capturedAbortSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes('/api/v1/incidents/inc-2/ack') && method === 'POST') {
+        ackCalls += 1;
+        return new Promise<Response>((resolve) => {
+          ackGate.resolve = resolve;
+        });
+      }
+      if (url.includes('/api/v1/incidents/inc-2/resolve') && method === 'POST') {
+        incidents[1] = { ...incidents[1], status: 'resolved', resolved_at: '2026-11-23T15:10:00Z' };
+        return Promise.resolve(jsonRes({ data: incidents[1], meta: { request_id: 'r-res' } }));
+      }
+      if (url.includes('/api/v1/incidents')) {
+        if (failIncidents) {
+          return Promise.resolve(jsonRes({ error: { code: 'INTERNAL', message: 'Upstream PG timeout', request_id: 'r-500' } }, 500));
+        }
+        return Promise.resolve(jsonRes({ data: incidents, meta: { request_id: 'r-inc', has_more: false } }));
+      }
+      if (url.includes('/api/v1/hosts')) return Promise.resolve(jsonRes({ data: [hostFixture], meta: { request_id: 'r-h' } }));
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-x' } }));
+    });
+
+    // 1. 500 failure shows Retry error card and recovers on Retry
+    const viewWrapper = mount(AlertsView, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+    expect(viewWrapper.find('[role="alert"]').text()).toContain('Upstream PG timeout');
+
+    failIncidents = false;
+    await viewWrapper.find('[role="alert"] button').trigger('click');
+    await flushPromises();
+
+    // Missing ?incident falls back to first item; viewer role disables Ack & Resolve
+    const masterItems = viewWrapper.findAll('.incident-item-trigger');
+    expect(masterItems[0].attributes('aria-current')).toBe('true');
+    expect((viewWrapper.find('[data-testid="incident-ack-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    expect((viewWrapper.find('[data-testid="incident-resolve-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    viewWrapper.unmount();
+
+    // 2. Operator: click item -> syncs ?incident=inc-2, rapid double-click Ack sends 1 POST, then Resolve updates app.alertCount
+    auth.setSession('jwt-op', { ...adminUser, role: 'operator' });
+    await router.push('/alerts?tab=incidents');
+    const opWrapper = mount(AlertsView, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+    expect(app.alertCount).toBe(2);
+
+    await opWrapper.findAll('.incident-item-trigger')[1].trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.query.incident).toBe('inc-2');
+    expect(opWrapper.find('.incident-detail-pane').text()).toContain('Cluster Quorum Degraded');
+
+    const ackBtn = opWrapper.find('[data-testid="incident-ack-btn"]');
+    await ackBtn.trigger('click');
+    await ackBtn.trigger('click');
+    expect(ackCalls).toBe(1);
+
+    incidents[1] = { ...incidents[1], status: 'acknowledged', acknowledged_by: 'u-admin' };
+    ackGate.resolve?.(jsonRes({ data: incidents[1], meta: { request_id: 'r-ack' } }));
+    await flushPromises();
+    expect(app.alertCount).toBe(1);
+
+    await opWrapper.find('[data-testid="incident-resolve-btn"]').trigger('click');
+    await flushPromises();
+    expect(app.alertCount).toBe(1);
+    expect((opWrapper.find('[data-testid="incident-resolve-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // 3. Filtering to 0 matches renders nominal empty state
+    await opWrapper.find('input[type="search"]').setValue('nonexistent-needle');
+    await new Promise((r) => setTimeout(r, 220));
+    await flushPromises();
+    expect(opWrapper.text()).toContain('All systems nominal — 0 active incidents');
+    opWrapper.unmount();
+
+    // 4. Unmounting mid-flight aborts AbortController
+    holdAbortFetch = true;
+    const abortWrapper = mount(AlertsView, { global: { plugins: [router] }, attachTo: document.body });
+    await nextTick();
+    expect(capturedAbortSignal?.aborted).toBe(false);
+    abortWrapper.unmount();
+    expect(capturedAbortSignal?.aborted).toBe(true);
+  });
+
+  it('SettingsView 2-column .settings-rail switches all 4 categories synced with ?tab= and keeps UnderlineTabs synced', async () => {
+    useAuthStore().setSession('jwt-adm', adminUser);
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/settings?tab=general');
+    await router.isReady();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/settings')) {
+        return jsonRes({
+          data: {
+            workspace_id: TEST_WORKSPACE_ID,
+            name: 'Ops Core',
+            x25519_public_key: null,
+            webhook_url: null,
+            webhook_secret_masked: null,
+            telegram_bot_token_masked: null,
+            telegram_chat_id: null,
+            retention: { raw_metrics_days: 7, metrics_1m_days: 90, audit_events_days: 365 },
+          },
+          meta: { request_id: 'r-set' },
+        });
+      }
+      if (url.includes('/api/v1/workspaces/members')) {
+        return jsonRes({
+          data: [
+            { workspace_id: TEST_WORKSPACE_ID, user_id: 'u-admin', email: 'admin@local', display_name: 'Admin', role: 'admin', totp_enabled: true, is_active: true, created_at: '2026-11-23T00:00:00Z' },
+            { workspace_id: TEST_WORKSPACE_ID, user_id: 'u-op', email: 'op@local', display_name: 'Op', role: 'operator', totp_enabled: false, is_active: true, created_at: '2026-11-23T00:00:00Z' },
+          ],
+          meta: { request_id: 'r-mem', has_more: false },
+        });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x', has_more: false } });
+    });
+
+    const wrapper = mount(SettingsView, { global: { plugins: [router] }, attachTo: document.body });
+    await flushPromises();
+
+    expect(wrapper.find('.settings-layout').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-rail-general"]').attributes('aria-current')).toBe('page');
+    expect(wrapper.find('[data-testid="settings-rail-access"]').text()).toContain('2');
+
+    for (const [idx, tab] of (['access', 'channels', 'audit', 'general'] as const).entries()) {
+      const tabIdx = [1, 2, 3, 0][idx];
+      await wrapper.find(`[data-testid="settings-rail-${tab}"]`).trigger('click');
+      await flushPromises();
+      expect(router.currentRoute.value.query.tab).toBe(tab);
+      expect(wrapper.find(`[data-testid="settings-rail-${tab}"]`).attributes('aria-current')).toBe('page');
+      expect(wrapper.findAll('[role="tab"]')[tabIdx].attributes('aria-selected')).toBe('true');
+    }
+
+    wrapper.unmount();
   });
 });

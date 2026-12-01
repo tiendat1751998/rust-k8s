@@ -371,16 +371,23 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.rbac-stack { display: flex; flex-direction: column; gap: 14px; }
-.role-sel { width: auto; min-width: 112px; }
-.inline-form { padding: 12px; display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.rbac-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.role-sel { width: auto; min-width: 112px; max-width: 100%; }
+.inline-form { padding: 12px; display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .inline-grow { flex: 1; min-width: 220px; }
-.reveal-box { padding: 12px; display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); }
-.reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.key-plain { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; }
-.sub-copy { font-size: 11px; color: var(--text-muted); }
-.keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.reveal-box { padding: 12px; display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); min-width: 0; }
+.reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.key-plain { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; word-break: break-all; }
+.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
+.keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; min-width: 0; }
 .section-heading { font-size: var(--text-title-sm); font-weight: 600; }
+
+@media (max-width: 767.98px) {
+  .inline-grow {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+}
 </style>

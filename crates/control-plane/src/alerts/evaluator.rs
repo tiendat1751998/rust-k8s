@@ -369,7 +369,7 @@ pub async fn evaluate_workspace_alerts_at(
             events.push(SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id,
                 incident_id,
-                rule_id: cand.rule_id,
+                rule_id: Some(cand.rule_id),
                 node_id: Some(cand.node_id),
                 severity: cand.severity,
                 fingerprint: cand.fingerprint.clone(),
@@ -377,8 +377,8 @@ pub async fn evaluate_workspace_alerts_at(
             pending_notifications.extend(build_incident_notifications(
                 workspace_id,
                 incident_id,
-                cand.rule_id,
-                cand.node_id,
+                Some(cand.rule_id),
+                Some(cand.node_id),
                 &cand.fingerprint,
                 cand.severity,
                 &cand.title,

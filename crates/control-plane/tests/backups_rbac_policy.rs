@@ -107,6 +107,11 @@ async fn policy_validation_cron_and_restore_rbac_step_up_enforce_boundaries() {
         cron_expr: "0 2 * * *".into(),
         retention_count: Some(14),
         enabled: Some(true),
+        timeout_secs: Some(3600),
+        bwlimit_kbps: Some(65536),
+        auto_verify: Some(true),
+        retention_policy: None,
+        driver_options: None,
     };
     assert!(validate_create_policy_request(&valid_req).is_ok());
     assert!(next_cron_after("*/15 * * * *", Utc::now()).is_ok());

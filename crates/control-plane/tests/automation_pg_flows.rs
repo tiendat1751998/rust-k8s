@@ -184,7 +184,7 @@ async fn pg16_playbook_pre_approved_gate_cooldown_and_skip_locked_cron() {
             let ev = SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id: ws,
                 incident_id: IncidentId::new_v4(),
-                rule_id: RuleId::new_v4(),
+                rule_id: Some(RuleId::new_v4()),
                 node_id: Some(node_id),
                 severity: AlertSeverity::Critical,
                 fingerprint: format!("fp-{suffix}"),

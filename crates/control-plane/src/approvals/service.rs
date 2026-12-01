@@ -15,11 +15,12 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 
 pub use super::dto::{
-    ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN, ACTION_HOST_PTY,
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_INVITE_ADMIN,
-    ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER, ACTION_SETTINGS_SECURITY_DOWNGRADE,
-    ApprovalActionStatus, ChangeRequestDto, CreateApprovalRequest, RejectApprovalRequest,
-    X_APPROVAL_REQUEST_ID_HEADER, canonical_payload_sha256,
+    ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_BACKUP_ROLLBACK, ACTION_HOST_DRAIN,
+    ACTION_HOST_PTY, ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_ADD_ADMIN,
+    ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER,
+    ACTION_SETTINGS_SECURITY_DOWNGRADE, ApprovalActionStatus, ChangeRequestDto,
+    CreateApprovalRequest, RejectApprovalRequest, X_APPROVAL_REQUEST_ID_HEADER,
+    canonical_payload_sha256,
 };
 pub(crate) use super::dto::{
     compute_expiry, decode_or_compute_payload_sha256, map_change_request_row, map_domain_err,

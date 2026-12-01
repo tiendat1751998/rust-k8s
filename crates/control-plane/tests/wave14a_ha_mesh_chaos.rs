@@ -452,7 +452,7 @@ async fn wave14a_cross_replica_event_bus_and_automation_xact_dedup() {
             let ev = SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id: ws,
                 incident_id: IncidentId::new_v4(),
-                rule_id: RuleId::new_v4(),
+                rule_id: Some(RuleId::new_v4()),
                 node_id: Some(node_id),
                 severity: AlertSeverity::Critical,
                 fingerprint: format!("ha-fp-{suffix}"),

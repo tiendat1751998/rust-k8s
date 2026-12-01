@@ -109,7 +109,7 @@ impl core::str::FromStr for AlertSeverity {
 pub struct IncidentEventPayload {
     pub workspace_id: WorkspaceId,
     pub incident_id: IncidentId,
-    pub rule_id: RuleId,
+    pub rule_id: Option<RuleId>,
     pub node_id: Option<NodeId>,
     pub severity: AlertSeverity,
     pub fingerprint: String,
@@ -178,6 +178,7 @@ pub struct AppState {
     pub k8s_pool: Arc<K8sClientPool>,
     pub http_metrics: Arc<HttpMetrics>,
     pub otlp_exporter: Option<Arc<OtlpExporter>>,
+    pub backup_runtime: Arc<backups::BackupJobRuntime>,
 }
 
 impl AppState {
@@ -259,6 +260,7 @@ impl AppState {
             k8s_pool: Arc::new(K8sClientPool::new()),
             http_metrics: Arc::new(HttpMetrics::new()),
             otlp_exporter,
+            backup_runtime: Arc::new(backups::BackupJobRuntime::new()),
         })
     }
 }

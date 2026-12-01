@@ -178,11 +178,38 @@ async fn pg16_live_http_trigger_verify_and_presigned_restore_over_tunnel() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(trig_resp.status(), StatusCode::OK);
+            assert_eq!(trig_resp.status(), StatusCode::ACCEPTED);
             let trig_json: Value =
                 serde_json::from_slice(&to_bytes(trig_resp.into_body(), 65_536).await.unwrap())
                     .unwrap();
             let run_id = trig_json["data"]["id"].as_str().unwrap();
+            let mut trig_done = false;
+            for _ in 0..80 {
+                let st_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("/api/v1/backups/runs/{run_id}"))
+                            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                            .header("x-workspace-id", ws.to_string())
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st_json: Value =
+                    serde_json::from_slice(&to_bytes(st_resp.into_body(), 65_536).await.unwrap())
+                        .unwrap();
+                let status = st_json["data"]["status"].as_str().unwrap();
+                if status == "succeeded" {
+                    trig_done = true;
+                    break;
+                }
+                assert_ne!(status, "failed", "trigger run failed unexpectedly: {st_json}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(trig_done, "timed out waiting for async backup trigger completion");
 
             let ver_resp = app
                 .clone()
@@ -241,7 +268,38 @@ async fn pg16_live_http_trigger_verify_and_presigned_restore_over_tunnel() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(rest_resp.status(), StatusCode::OK);
+            assert_eq!(rest_resp.status(), StatusCode::ACCEPTED);
+            let rest_json: Value =
+                serde_json::from_slice(&to_bytes(rest_resp.into_body(), 65_536).await.unwrap())
+                    .unwrap();
+            let rst_id = rest_json["data"]["run"]["id"].as_str().unwrap();
+            let mut rst_done = false;
+            for _ in 0..80 {
+                let st_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(format!("/api/v1/backups/runs/{rst_id}"))
+                            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                            .header("x-workspace-id", ws.to_string())
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st_json: Value =
+                    serde_json::from_slice(&to_bytes(st_resp.into_body(), 65_536).await.unwrap())
+                        .unwrap();
+                let status = st_json["data"]["status"].as_str().unwrap();
+                if status == "succeeded" {
+                    rst_done = true;
+                    break;
+                }
+                assert_ne!(status, "failed", "restore run failed unexpectedly: {st_json}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(rst_done, "timed out waiting for async restore completion");
             assert_eq!(s3_store.presigned_gets.load(Ordering::Relaxed), 1);
             assert_eq!(
                 fs::read(src_dir.join("e2e.txt")).unwrap(),
@@ -326,6 +384,7 @@ async fn cleanup_pg(pool: &PgPool, ws: WorkspaceId, admin: UserId) {
             "DELETE FROM audit_events WHERE workspace_id = $1",
             "DELETE FROM backup_runs WHERE workspace_id = $1",
             "DELETE FROM backup_policies WHERE workspace_id = $1",
+            "DELETE FROM incidents WHERE workspace_id = $1",
             "DELETE FROM nodes WHERE workspace_id = $1",
         ] {
             let _ = sqlx::query(q).bind(ws.as_uuid()).execute(&mut *tx).await;

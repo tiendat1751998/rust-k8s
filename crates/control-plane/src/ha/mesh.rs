@@ -385,7 +385,7 @@ pub(crate) fn compute_hmac_tag(
 const MESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_TERMINATE_MESH_TIMEOUT: Duration = Duration::from_secs(2);
 const MESH_STREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const MESH_RPC_MAX_TIMEOUT_MS: u64 = 600_000;
+const MESH_RPC_MAX_TIMEOUT_MS: u64 = 14_400_000;
 const MESH_STREAM_CHANNEL_CAP: usize = 64;
 const MAX_INTERNAL_RPC_BODY_BYTES: usize = 1024 * 1024;
 const MAX_INTERNAL_STREAM_INIT_BYTES: usize = 64 * 1024;
@@ -1433,10 +1433,11 @@ mod tests {
     }
 
     #[test]
-    fn rpc_timeout_allows_600s_ceiling_for_300s_backups() {
+    fn rpc_timeout_allows_4h_ceiling_for_multi_hour_backups() {
         assert_eq!(clamp_rpc_timeout(1), Duration::from_millis(100));
         assert_eq!(clamp_rpc_timeout(300_000), Duration::from_secs(300));
-        assert_eq!(clamp_rpc_timeout(900_000), Duration::from_secs(600));
+        assert_eq!(clamp_rpc_timeout(14_400_000), Duration::from_secs(14_400));
+        assert_eq!(clamp_rpc_timeout(99_999_999), Duration::from_secs(14_400));
     }
 
     #[test]

@@ -551,7 +551,7 @@ pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemE
                 return false;
             }
             if let Some(rid) = obj.get("rule_id").and_then(|v| v.as_str())
-                && p.rule_id.to_string() != rid
+                && p.rule_id.is_none_or(|ev_rid| ev_rid.to_string() != rid)
             {
                 return false;
             }
@@ -601,7 +601,7 @@ async fn reconcile_missed_automation_events(state: &AppState) -> Result<usize, A
         let inc_rows = sqlx::query(
             "SELECT id, rule_id, node_id, severity, fingerprint \
              FROM incidents \
-             WHERE workspace_id = $1 AND status = 'open' AND rule_id IS NOT NULL \
+             WHERE workspace_id = $1 AND status = 'open' \
              ORDER BY opened_at DESC LIMIT 50",
         )
         .bind(workspace_id.as_uuid())
@@ -615,7 +615,9 @@ async fn reconcile_missed_automation_events(state: &AppState) -> Result<usize, A
             events.push(SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id,
                 incident_id: IncidentId::from_uuid(row.try_get::<Uuid, _>("id")?),
-                rule_id: RuleId::from_uuid(row.try_get::<Uuid, _>("rule_id")?),
+                rule_id: row
+                    .try_get::<Option<Uuid>, _>("rule_id")?
+                    .map(RuleId::from_uuid),
                 node_id: row
                     .try_get::<Option<Uuid>, _>("node_id")?
                     .map(NodeId::from_uuid),

@@ -509,7 +509,7 @@ async fn wave14a_forged_pg_notify_rejected_planned_drain_no_offline_and_skipped_
             let ev = SystemEvent::IncidentFired(IncidentEventPayload {
                 workspace_id: ws,
                 incident_id: inc_id,
-                rule_id: RuleId::new_v4(),
+                rule_id: Some(RuleId::new_v4()),
                 node_id: Some(node_id),
                 severity: AlertSeverity::Critical,
                 fingerprint: format!("fp-skip-{suffix}"),

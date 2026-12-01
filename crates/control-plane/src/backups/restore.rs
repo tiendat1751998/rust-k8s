@@ -1,18 +1,18 @@
-//! Step-Up TOTP disaster recovery (`POST /api/v1/backups/runs/{id}/restore`) with zeroized transient `X25519` key.
+//! Async `202 Accepted` Step-Up TOTP disaster recovery (`POST /api/v1/backups/runs/{id}/restore`) with `pre_restore` & zeroized `X25519` key.
+
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use common::{
     AgentCommand, AgentResponse, BackupDestKind, BackupDriver, BackupRunId, ErrorCode, NodeId,
-    PolicyId, SecretRefName,
+    SecretRefName, WorkspaceId,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sqlx::Row;
-use uuid::Uuid;
+use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::AppState;
@@ -22,12 +22,16 @@ use crate::approvals::{
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::backups::net_guard::validate_contained_artifact_uri;
-use crate::backups::policies::row_to_run_dto;
-use crate::backups::runs::{BACKUP_RPC_TIMEOUT, RUN_COLUMNS, mark_run_failed};
+use crate::backups::policies::{
+    POLICY_COLUMNS, row_to_policy_dto, row_to_run_dto, validate_target_path_or_db,
+};
+use crate::backups::runs::{
+    RUN_COLUMNS, dispatch_ad_hoc_backup, mark_run_failed_with_logs, merge_run_metadata,
+    policy_rpc_timeout, release_idle_policy_lock_in_tx,
+};
 use crate::backups::verify::build_s3_auditor_from_config;
 use crate::backups::{
-    BackupRunDto, BackupRunStatus, BackupTriggerKind, parse_dest_kind, parse_driver,
-    parse_x25519_key_b32,
+    BackupPolicyDto, BackupRunDto, BackupRunStatus, BackupTriggerKind, parse_x25519_key_b32,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -42,6 +46,12 @@ pub struct RestoreRequest {
     pub secret_ref: Option<String>,
     /// Transient `X25519` private key (`hex` or `base64`); zeroized immediately after wire dispatch and never persisted.
     pub x25519_private_key: SecretString,
+    #[serde(default)]
+    pub target_node_id: Option<NodeId>,
+    #[serde(default)]
+    pub target_path_or_db_override: Option<String>,
+    #[serde(default)]
+    pub create_pre_restore_snapshot: Option<bool>,
 }
 
 impl core::fmt::Debug for RestoreRequest {
@@ -49,21 +59,49 @@ impl core::fmt::Debug for RestoreRequest {
         f.debug_struct("RestoreRequest")
             .field("dry_run", &self.dry_run)
             .field("secret_ref", &self.secret_ref)
+            .field("target_node_id", &self.target_node_id)
+            .field(
+                "target_path_or_db_override",
+                &self.target_path_or_db_override,
+            )
+            .field(
+                "create_pre_restore_snapshot",
+                &self.create_pre_restore_snapshot,
+            )
             .field("x25519_private_key", &"[REDACTED]")
             .finish()
     }
 }
 
-/// Response returned after dispatching a dry-run or live backup restore to the node agent.
+/// Response returned after queueing a dry-run, live restore, or rollback (`202 Accepted`).
 #[derive(Debug, Clone, Serialize)]
 pub struct RestoreRunResponse {
     pub run: BackupRunDto,
     pub dry_run: bool,
     pub message: Option<String>,
-    pub detail: Option<serde_json::Value>,
+    pub detail: Option<Value>,
 }
 
-/// `POST /api/v1/backups/runs/{id}/restore` (`admin` + `30s` `StepUpVerified`).
+pub(crate) fn decode_wire_private_key(raw: &SecretString) -> Result<SecretString, AppError> {
+    let priv_bytes = parse_x25519_key_b32(raw.expose_secret(), "x25519_private_key")?;
+    let transient_hex = Zeroizing::new(hex::encode(*priv_bytes));
+    drop(priv_bytes);
+    let wire_private_key = SecretString::from(transient_hex.as_str());
+    drop(transient_hex);
+    Ok(wire_private_key)
+}
+
+pub(crate) fn normalize_optional_secret_ref(
+    raw: Option<&str>,
+) -> Result<Option<SecretRefName>, AppError> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(SecretRefName::parse)
+        .transpose()
+        .map_err(AppError::from)
+}
+
+/// `POST /api/v1/backups/runs/{id}/restore` (`admin` + `30s` `StepUpVerified` + 4-Eyes).
 #[tracing::instrument(skip(state, headers, req), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, run_id = %source_run_id, dry_run = req.dry_run))]
 pub async fn restore_run(
     State(state): State<AppState>,
@@ -73,22 +111,15 @@ pub async fn restore_run(
     Path(source_run_id): Path<BackupRunId>,
     Json(req): Json<RestoreRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    // Enforce Workspace Admin RBAC and validate inputs + peek Step-Up BEFORE TX/consumption so bad target preserves Step-Up.
     ws.require(WorkspaceRole::Admin)?;
-
-    // Decode & validate X25519 private key strictly in zeroizing memory; never log or store it.
-    let priv_bytes =
-        parse_x25519_key_b32(req.x25519_private_key.expose_secret(), "x25519_private_key")?;
-    let transient_hex = Zeroizing::new(hex::encode(*priv_bytes));
-    drop(priv_bytes);
-    let wire_private_key = SecretString::from(transient_hex.as_str());
-    drop(transient_hex);
-
-    let override_secret_ref = req
-        .secret_ref
+    let wire_private_key = decode_wire_private_key(&req.x25519_private_key)?;
+    let override_secret_ref = normalize_optional_secret_ref(req.secret_ref.as_deref())?;
+    let clean_target_override = req
+        .target_path_or_db_override
         .as_deref()
-        .map(SecretRefName::parse)
-        .transpose()?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let restore_target = source_run_id.to_string();
     StepUpVerified::peek_for_action_from_headers(
@@ -100,7 +131,7 @@ pub async fn restore_run(
     )
     .await?;
 
-    // Phase 1 (TX1): Validate source snapshot run + policy containment, then release PG TX before external I/O.
+    // Phase 1 (TX1): Validate source run, policy containment, target_node_id, and target override.
     let mut tx1 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let source_sql =
         format!("SELECT {RUN_COLUMNS} FROM backup_runs WHERE id = $1 AND workspace_id = $2");
@@ -138,47 +169,75 @@ pub async fn restore_run(
             )
         })?;
 
-    let policy_row = sqlx::query(
-        "SELECT id, node_id, driver, target_path_or_db, secret_ref, dest_kind, dest_uri \
-         FROM backup_policies WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(source_run.policy_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .fetch_one(&mut *tx1)
-    .await?;
+    let policy_sql =
+        format!("SELECT {POLICY_COLUMNS} FROM backup_policies WHERE id = $1 AND workspace_id = $2");
+    let policy_row = sqlx::query(&policy_sql)
+        .bind(source_run.policy_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .fetch_one(&mut *tx1)
+        .await?;
+    let policy = row_to_policy_dto(&policy_row)?;
+    validate_contained_artifact_uri(policy.dest_kind, &policy.dest_uri, &artifact_uri)?;
 
-    let policy_id = PolicyId::from(policy_row.try_get::<Uuid, _>("id")?);
-    let node_id = NodeId::from(policy_row.try_get::<Uuid, _>("node_id")?);
-    let driver_raw: String = policy_row.try_get("driver")?;
-    let driver: BackupDriver = parse_driver(&driver_raw)?;
-    let target_path_or_db: String = policy_row.try_get("target_path_or_db")?;
-    let policy_secret_ref: String = policy_row.try_get("secret_ref")?;
-    let dest_raw: String = policy_row.try_get("dest_kind")?;
-    let dest_kind: BackupDestKind = parse_dest_kind(&dest_raw)?;
-    let dest_uri: String = policy_row.try_get("dest_uri")?;
-    validate_contained_artifact_uri(dest_kind, &dest_uri, &artifact_uri)?;
-    let secret_ref = match override_secret_ref {
-        Some(s) => s,
-        None => SecretRefName::parse(&policy_secret_ref)?,
+    let effective_node_id = match req.target_node_id {
+        Some(target_nid) => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND workspace_id = $2)",
+            )
+            .bind(target_nid.as_uuid())
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_one(&mut *tx1)
+            .await?;
+            if !exists {
+                tx1.rollback().await?;
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "target_node_id does not exist in active workspace",
+                ));
+            }
+            target_nid
+        }
+        None => policy.node_id,
+    };
+
+    let effective_target = match clean_target_override.as_deref() {
+        Some(ovr) => validate_target_path_or_db(policy.driver, ovr)?,
+        None => policy.target_path_or_db.clone(),
+    };
+    let effective_secret_ref = match override_secret_ref.as_ref() {
+        Some(sr) => sr.clone(),
+        None => SecretRefName::parse(&policy.secret_ref)?,
+    };
+    let create_pre_restore = if req.dry_run {
+        false
+    } else {
+        req.create_pre_restore_snapshot.unwrap_or(matches!(
+            policy.driver,
+            BackupDriver::Postgres | BackupDriver::Mysql | BackupDriver::Mongodb
+        ))
     };
     tx1.commit().await?;
 
-    // External AWS IMDS/STS credential fetch + SigV4 presign strictly outside any PG transaction.
-    let presigned_get_url = match dest_kind {
-        BackupDestKind::S3Worm => {
-            let auditor = build_s3_auditor_from_config(&state)?.ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::InternalError,
-                    "S3 auditor credentials not configured on control-plane",
-                )
-            })?;
-            Some(auditor.presign_get_url_async(&artifact_uri, 300).await?)
-        }
-        BackupDestKind::LocalNfs => None,
-    };
+    if policy.dest_kind == BackupDestKind::S3Worm && build_s3_auditor_from_config(&state)?.is_none()
+    {
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "S3 auditor credentials not configured on control-plane",
+        ));
+    }
 
-    // Phase 2 (TX2): Lock source run FOR SHARE -> consume 4-Eyes -> consume Step-Up -> insert restore -> audit LAST.
+    // Phase 2 (TX2): Lock policy -> lock source run FOR SHARE -> consume 4-Eyes -> consume Step-Up -> queue restore -> audit LAST.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    sqlx::query(
+        "UPDATE backup_policies \
+         SET locked_until = GREATEST(COALESCE(locked_until, now()), now() + make_interval(secs => timeout_secs)) \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(policy.id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .execute(&mut *tx)
+    .await?;
+
     let locked_status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM backup_runs WHERE id = $1 AND workspace_id = $2 FOR SHARE",
     )
@@ -195,29 +254,43 @@ pub async fn restore_run(
     }
 
     let restore_run_id = BackupRunId::new_v4();
-    sqlx::query(
+    let seed_meta = json!({
+        "dry_run": req.dry_run,
+        "effective_target_path_or_db": effective_target,
+        "effective_secret_ref": effective_secret_ref.as_str(),
+        "create_pre_restore_snapshot": create_pre_restore,
+    });
+    let insert_sql = format!(
         "INSERT INTO backup_runs \
-         (id, workspace_id, policy_id, node_id, trigger_kind, status, artifact_uri, \
-          sha256_manifest, bytes_uncompressed, bytes_compressed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    )
-    .bind(restore_run_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
-    .bind(policy_id.as_uuid())
-    .bind(node_id.as_uuid())
-    .bind(BackupTriggerKind::Restore.as_str())
-    .bind(BackupRunStatus::Running.as_str())
-    .bind(&artifact_uri)
-    .bind(&source_run.sha256_manifest)
-    .bind(source_run.bytes_uncompressed)
-    .bind(source_run.bytes_compressed)
-    .execute(&mut *tx)
-    .await?;
+         (id, workspace_id, policy_id, node_id, trigger_kind, status, phase, artifact_uri, \
+          sha256_manifest, bytes_uncompressed, bytes_compressed, source_run_id, run_metadata) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, $10, $11, $12) \
+         RETURNING {RUN_COLUMNS}"
+    );
+    let restore_row = sqlx::query(&insert_sql)
+        .bind(restore_run_id.as_uuid())
+        .bind(ws.workspace_id.as_uuid())
+        .bind(policy.id.as_uuid())
+        .bind(effective_node_id.as_uuid())
+        .bind(BackupTriggerKind::Restore.as_str())
+        .bind(BackupRunStatus::Queued.as_str())
+        .bind(&artifact_uri)
+        .bind(&source_run.sha256_manifest)
+        .bind(source_run.bytes_uncompressed)
+        .bind(source_run.bytes_compressed)
+        .bind(source_run_id.as_uuid())
+        .bind(seed_meta)
+        .fetch_one(&mut *tx)
+        .await?;
+    let queued_dto = row_to_run_dto(&restore_row)?;
 
     let four_eyes_audit = if !req.dry_run {
         let payload_sha256 = canonical_payload_sha256(&json!({
             "dry_run": false,
-            "secret_ref": req.secret_ref,
+            "secret_ref": override_secret_ref.as_ref().map(SecretRefName::as_str),
+            "target_node_id": req.target_node_id,
+            "target_path_or_db_override": clean_target_override,
+            "create_pre_restore_snapshot": create_pre_restore,
         }));
         consume_four_eyes_defer_audit_in_tx(
             &mut tx,
@@ -264,11 +337,12 @@ pub async fn restore_run(
             target_id: &restore_run_id.to_string(),
             metadata: json!({
                 "source_run_id": source_run_id,
-                "policy_id": policy_id,
-                "node_id": node_id,
+                "policy_id": policy.id,
+                "node_id": effective_node_id,
                 "dry_run": req.dry_run,
-                "driver": driver,
-                "dest_kind": dest_kind,
+                "driver": policy.driver,
+                "dest_kind": policy.dest_kind,
+                "create_pre_restore_snapshot": create_pre_restore,
             }),
             ip_addr,
         },
@@ -276,75 +350,341 @@ pub async fn restore_run(
     .await?;
     tx.commit().await?;
 
+    spawn_restore_job(
+        &state,
+        RestoreJobSpec {
+            workspace_id: ws.workspace_id,
+            policy,
+            restore_run_id,
+            source_run_id,
+            effective_node_id,
+            effective_target,
+            effective_secret_ref,
+            artifact_uri,
+            expected_sha256_manifest,
+            dry_run: req.dry_run,
+            create_pre_restore,
+            wire_private_key,
+        },
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        ok_json(
+            &req_id,
+            RestoreRunResponse {
+                run: queued_dto,
+                dry_run: req.dry_run,
+                message: None,
+                detail: None,
+            },
+        ),
+    ))
+}
+
+pub(crate) struct RestoreJobSpec {
+    pub workspace_id: WorkspaceId,
+    pub policy: BackupPolicyDto,
+    pub restore_run_id: BackupRunId,
+    pub source_run_id: BackupRunId,
+    pub effective_node_id: NodeId,
+    pub effective_target: String,
+    pub effective_secret_ref: SecretRefName,
+    pub artifact_uri: String,
+    pub expected_sha256_manifest: String,
+    pub dry_run: bool,
+    pub create_pre_restore: bool,
+    pub wire_private_key: SecretString,
+}
+
+pub(crate) fn spawn_restore_job(state: &AppState, spec: RestoreJobSpec) {
+    let state_bg = state.clone();
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = mark_restore_failed_and_release(
+                    &state_bg,
+                    spec.workspace_id,
+                    spec.policy.id,
+                    spec.effective_node_id,
+                    spec.restore_run_id,
+                    "restore job cancelled due to server shutdown",
+                )
+                .await;
+                return;
+            }
+            res = state_bg.backup_runtime.semaphore.acquire() => match res {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = mark_restore_failed_and_release(
+                        &state_bg,
+                        spec.workspace_id,
+                        spec.policy.id,
+                        spec.effective_node_id,
+                        spec.restore_run_id,
+                        "backup runtime semaphore closed",
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        let _permit = permit;
+        let _ = execute_restore_job(&state_bg, spec).await;
+    });
+}
+
+async fn execute_restore_job(state: &AppState, spec: RestoreJobSpec) -> Result<(), AppError> {
+    let RestoreJobSpec {
+        workspace_id,
+        policy,
+        restore_run_id,
+        source_run_id,
+        effective_node_id,
+        effective_target,
+        effective_secret_ref,
+        artifact_uri,
+        expected_sha256_manifest,
+        dry_run,
+        create_pre_restore,
+        wire_private_key,
+    } = spec;
+
+    let mut start_tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    sqlx::query(
+        "UPDATE backup_policies \
+         SET locked_until = GREATEST(COALESCE(locked_until, now()), now() + make_interval(secs => timeout_secs)) \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(policy.id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .execute(&mut *start_tx)
+    .await?;
+    sqlx::query(
+        "UPDATE backup_runs \
+         SET status = 'running', phase = 'preflight' \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(restore_run_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .execute(&mut *start_tx)
+    .await?;
+    start_tx.commit().await?;
+
+    if create_pre_restore && !dry_run {
+        match dispatch_ad_hoc_backup(
+            state,
+            workspace_id,
+            &policy,
+            effective_node_id,
+            &effective_target,
+            &effective_secret_ref,
+            BackupTriggerKind::PreRestore,
+            Some(restore_run_id),
+        )
+        .await
+        {
+            Ok(pre_run) if pre_run.status == BackupRunStatus::Succeeded => {}
+            Ok(pre_run) => {
+                let msg = format!(
+                    "pre_restore safety snapshot did not succeed (status: {})",
+                    pre_run.status
+                );
+                let _ = mark_restore_failed_and_release(
+                    state,
+                    workspace_id,
+                    policy.id,
+                    effective_node_id,
+                    restore_run_id,
+                    &msg,
+                )
+                .await;
+                return Err(AppError::new(ErrorCode::Conflict, msg));
+            }
+            Err(err) => {
+                let msg = format!("pre_restore safety snapshot failed ({})", err.code());
+                let _ = mark_restore_failed_and_release(
+                    state,
+                    workspace_id,
+                    policy.id,
+                    effective_node_id,
+                    restore_run_id,
+                    &msg,
+                )
+                .await;
+                return Err(err);
+            }
+        }
+    }
+
+    // Presign GET URL ONLY AFTER pre_restore safety snapshot succeeds (scaled to 300..=3600s).
+    let presign_ttl = u64::try_from(policy.timeout_secs)
+        .unwrap_or(1_800)
+        .clamp(300, 3_600);
+    let presigned_get_url = match policy.dest_kind {
+        BackupDestKind::S3Worm => {
+            let Some(auditor) = build_s3_auditor_from_config(state)? else {
+                let msg = "S3 auditor credentials not configured on control-plane";
+                let _ = mark_restore_failed_and_release(
+                    state,
+                    workspace_id,
+                    policy.id,
+                    effective_node_id,
+                    restore_run_id,
+                    msg,
+                )
+                .await;
+                return Err(AppError::new(ErrorCode::InternalError, msg));
+            };
+            match auditor
+                .presign_get_url_async(&artifact_uri, presign_ttl)
+                .await
+            {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    let msg = format!("S3 presign failed ({})", err.code());
+                    let _ = mark_restore_failed_and_release(
+                        state,
+                        workspace_id,
+                        policy.id,
+                        effective_node_id,
+                        restore_run_id,
+                        &msg,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+        BackupDestKind::LocalNfs => None,
+    };
+
+    let rpc_timeout: Duration = policy_rpc_timeout(&policy);
     let cmd = AgentCommand::RunRestore {
         run_id: restore_run_id,
         source_run_id,
-        driver,
-        target_path_or_db,
-        secret_ref,
-        dest_kind,
+        driver: policy.driver,
+        target_path_or_db: effective_target,
+        secret_ref: effective_secret_ref,
+        dest_kind: policy.dest_kind,
         artifact_uri,
-        dry_run: req.dry_run,
+        dry_run,
         x25519_private_key: wire_private_key,
         presigned_get_url,
         expected_sha256_manifest: Some(expected_sha256_manifest),
-        bwlimit_kbps: None,
-        timeout_secs: None,
-        driver_options: Default::default(),
+        bwlimit_kbps: policy.bwlimit_kbps.and_then(|v| u32::try_from(v).ok()),
+        timeout_secs: u32::try_from(policy.timeout_secs).ok(),
+        driver_options: policy.driver_options.clone(),
     };
 
-    let state_bg = state.clone();
-    let ws_id = ws.workspace_id;
-    let dry_run = req.dry_run;
-    let resp = tokio::spawn(async move {
-        let rpc_res = state_bg
-            .tunnel_hub
-            .dispatch_rpc_in_workspace(ws_id, node_id, cmd, BACKUP_RPC_TIMEOUT)
-            .await;
-
-        match rpc_res {
-            Ok(AgentResponse::CommandOk { message, detail }) => {
-                let mut tx2 = begin_workspace_tx(&state_bg.pool, ws_id).await?;
-                let row = sqlx::query(&format!(
-                    "UPDATE backup_runs SET status = 'succeeded', finished_at = now() \
-                     WHERE id = $1 AND workspace_id = $2 RETURNING {RUN_COLUMNS}"
-                ))
-                .bind(restore_run_id.as_uuid())
-                .bind(ws_id.as_uuid())
-                .fetch_one(&mut *tx2)
-                .await?;
-                tx2.commit().await?;
-                Ok(RestoreRunResponse {
-                    run: row_to_run_dto(&row)?,
-                    dry_run,
-                    message,
-                    detail,
-                })
-            }
-            Ok(AgentResponse::Error { code, message }) => {
-                let truncated: String = message.chars().take(500).collect();
-                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, &truncated).await?;
-                Err(AppError::new(code, truncated))
-            }
-            Ok(_) => {
-                let msg = "agent returned unexpected response variant for RunRestore";
-                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, msg).await?;
-                Err(AppError::new(ErrorCode::InternalError, msg))
-            }
-            Err(err) => {
-                let safe_msg = format!("restore dispatch failed ({})", err.code());
-                mark_run_failed(&state_bg.pool, ws_id, restore_run_id, &safe_msg).await?;
-                Err(err)
-            }
+    let rpc_res = tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => {
+            Err(AppError::new(ErrorCode::InternalError, "restore job cancelled due to server shutdown"))
         }
-    })
-    .await
-    .map_err(|err| {
-        AppError::new(
-            ErrorCode::InternalError,
-            format!("restore task join failed: {err}"),
-        )
-    })??;
+        res = state.tunnel_hub.dispatch_rpc_in_workspace(workspace_id, effective_node_id, cmd, rpc_timeout) => res,
+    };
 
-    Ok(ok_json(&req_id, resp))
+    match rpc_res {
+        Ok(AgentResponse::CommandOk { message, detail }) => {
+            let drained_logs = state.backup_runtime.coalescer.finish_run(
+                workspace_id,
+                effective_node_id,
+                restore_run_id.as_uuid(),
+            );
+            let mut extra = Map::new();
+            if let Some(m) = message {
+                extra.insert("restore_message".to_owned(), Value::String(m));
+            }
+            if let Some(d) = detail {
+                extra.insert("restore_detail".to_owned(), d);
+            }
+            let extra_val = Value::Object(extra);
+
+            let mut tx2 = begin_workspace_tx(&state.pool, workspace_id).await?;
+            let existing_meta: Value = sqlx::query_scalar(
+                "SELECT COALESCE(run_metadata, '{}'::jsonb) FROM backup_runs WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(restore_run_id.as_uuid())
+            .bind(workspace_id.as_uuid())
+            .fetch_optional(&mut *tx2)
+            .await?
+            .unwrap_or_else(|| json!({}));
+
+            let merged = merge_run_metadata(&existing_meta, &json!({}), &extra_val, &drained_logs);
+            sqlx::query(
+                "UPDATE backup_runs \
+                 SET status = 'succeeded', phase = 'completed', run_metadata = $3, finished_at = now() \
+                 WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(restore_run_id.as_uuid())
+            .bind(workspace_id.as_uuid())
+            .bind(merged)
+            .execute(&mut *tx2)
+            .await?;
+            release_idle_policy_lock_in_tx(&mut tx2, workspace_id, policy.id).await?;
+            tx2.commit().await?;
+            Ok(())
+        }
+        Ok(AgentResponse::Error { code, message }) => {
+            let truncated: String = message.chars().take(500).collect();
+            let _ = mark_restore_failed_and_release(
+                state,
+                workspace_id,
+                policy.id,
+                effective_node_id,
+                restore_run_id,
+                &truncated,
+            )
+            .await;
+            Err(AppError::new(code, truncated))
+        }
+        Ok(_) => {
+            let msg = "agent returned unexpected response variant for RunRestore";
+            let _ = mark_restore_failed_and_release(
+                state,
+                workspace_id,
+                policy.id,
+                effective_node_id,
+                restore_run_id,
+                msg,
+            )
+            .await;
+            Err(AppError::new(ErrorCode::InternalError, msg))
+        }
+        Err(err) => {
+            let safe_msg = format!("restore dispatch failed ({})", err.code());
+            let _ = mark_restore_failed_and_release(
+                state,
+                workspace_id,
+                policy.id,
+                effective_node_id,
+                restore_run_id,
+                &safe_msg,
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn mark_restore_failed_and_release(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    policy_id: common::PolicyId,
+    exec_node_id: NodeId,
+    run_id: BackupRunId,
+    message: &str,
+) -> Result<(), AppError> {
+    let drained_logs =
+        state
+            .backup_runtime
+            .coalescer
+            .finish_run(workspace_id, exec_node_id, run_id.as_uuid());
+    mark_run_failed_with_logs(&state.pool, workspace_id, run_id, message, &drained_logs).await?;
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
+    release_idle_policy_lock_in_tx(&mut tx, workspace_id, policy_id).await?;
+    tx.commit().await?;
+    Ok(())
 }

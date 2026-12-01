@@ -118,6 +118,10 @@ name = "backups_rbac_policy"
 required-features = ["test-support"]
 
 [[test]]
+name = "backups_t020_flows"
+required-features = ["test-support"]
+
+[[test]]
 name = "backups_s3_mock"
 required-features = ["test-support"]
 

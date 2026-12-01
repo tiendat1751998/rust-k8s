@@ -1,6 +1,6 @@
-# PostgreSQL 16 Database Schema (26 Tables across Migrations `0001..0010` LIVE on `HEAD`)
+# PostgreSQL 16 Database Schema (26 Tables across Migrations `0001..0011` LIVE on `HEAD`)
 
-> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`), **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`), **Stage 3 `M1` migration `0009_stage3_m1_enterprise_backups.sql`** (extending `backup_policies` + `backup_runs` while preserving `24` tables), and **Stage 3 `M2` migration `0010_stage3_m2_docker_stacks_and_registries.sql`** (adding `docker_stacks` + `container_registries` -> **`26` tables**, **`17` `FORCE`-RLS tables**; upcoming `M3` `0011` preserves `26`) across **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, and **9 frontend routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
+> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`), **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`), **Stage 3 `M1` migration `0009_stage3_m1_enterprise_backups.sql`** (extending `backup_policies` + `backup_runs` while preserving `24` tables), **Stage 3 `M2` migration `0010_stage3_m2_docker_stacks_and_registries.sql`** (adding `docker_stacks` + `container_registries` -> **`26` tables**, **`17` `FORCE`-RLS tables**), and **Stage 3 `M3` migration `0011_stage3_m3_k8s_nat_relay_and_helm.sql`** (extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa` while preserving `26` tables; upcoming `M4` `0012` expands `26 -> 28` tables / `19` `FORCE`-RLS) across **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, and **9 frontend routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
 
 ## 1. Global Identity & RBAC Tables (1–4)
 
@@ -365,9 +365,29 @@ CREATE INDEX IF NOT EXISTS idx_container_registries_ws_created
   ON container_registries (workspace_id, created_at DESC);
 ```
 
+### 5.5 Stage 3 `M3` Kubernetes NAT Relay & `in_cluster_sa` Extensions (`0011` LIVE on `HEAD`, Preserving 26 Tables)
+
+Migration `0011_stage3_m3_k8s_nat_relay_and_helm.sql` extends `clusters` while preserving **26 PG16 tables** and **17 `FORCE`-RLS tables**:
+
+```sql
+ALTER TABLE clusters DROP CONSTRAINT IF EXISTS clusters_auth_mode_check;
+ALTER TABLE clusters
+  ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'direct'
+    CHECK (connection_mode IN ('direct', 'agent_tunnel')),
+  ADD COLUMN relay_node_id UUID REFERENCES nodes(id) ON DELETE SET NULL,
+  ADD CONSTRAINT clusters_auth_mode_check
+    CHECK (auth_mode IN ('kubeconfig', 'eks_sts', 'in_cluster_sa')),
+  ADD CONSTRAINT clusters_relay_mode_chk CHECK (
+    (connection_mode = 'direct' AND relay_node_id IS NULL AND auth_mode <> 'in_cluster_sa')
+    OR (connection_mode = 'agent_tunnel' AND kind = 'kubernetes')
+  );
+CREATE INDEX idx_clusters_ws_relay_node
+  ON clusters (workspace_id, relay_node_id) WHERE relay_node_id IS NOT NULL;
+```
+
 ## 6. Row-Level Security (RLS) & Partition Retention Policy
 
-DDL migrations run as schema owner `k8sagents_migrator` (`--migrate-only` or startup), while `control-plane` connects at runtime as least-privilege role `app_user` (`NOBYPASSRLS`) so `app_user` cannot bypass RLS or re-grant revoked permissions. `ENABLE` + `FORCE ROW LEVEL SECURITY` protects all **17 workspace-scoped tables**: the **10 Phase-1 tables** (`clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **5 Stage-1 tables** (`workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`), and **2 Stage 3 `M2` tables** (`docker_stacks`, `container_registries`). Wrapping `current_setting` in `SELECT` ensures PostgreSQL evaluates the workspace ID once per query instead of per row:
+DDL migrations run as schema owner `k8sagents_migrator` (`--migrate-only` or startup), while `control-plane` connects at runtime as least-privilege role `app_user` (`NOBYPASSRLS`) so `app_user` cannot bypass RLS or re-grant revoked permissions. `ENABLE` + `FORCE ROW LEVEL SECURITY` protects all **17 workspace-scoped tables** (`0001..0011` LIVE): the **10 Phase-1 tables** (`clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **5 Stage-1 tables** (`workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`), and **2 Stage 3 `M2` tables** (`docker_stacks`, `container_registries`; `0011` `M3` preserves `17` RLS tables, and upcoming `0012` `M4` expands to **`19` RLS tables** via `log_archives` + daily-partitioned `otel_spans`). Wrapping `current_setting` in `SELECT` ensures PostgreSQL evaluates the workspace ID once per query instead of per row:
 
 ```sql
 -- Example applied uniformly across all 17 workspace-scoped RLS tables (owned by k8sagents_migrator; queried by app_user NOBYPASSRLS)
@@ -392,6 +412,6 @@ REVOKE DELETE, TRUNCATE ON audit_chain_state FROM app_user;
 
 The `control-plane` maintenance loop (and EKS `partition-cronjob` via `--migrate-only`) pre-creates partitions 3 days/2 months ahead; background workers claim due `backup_policies` / `automation_playbooks` rows via `FOR UPDATE SKIP LOCKED` (gated by advisory leadership in `HA_MODE=cluster`).
 
-## 7. Stage 3 Schema Evolution (`0009` & `0010` LIVE on `HEAD` -> `0011` Next for `M3`)
+## 7. Stage 3 Schema Evolution (`0009`–`0011` LIVE on `HEAD` -> `0012` Next for `M4`)
 
-On `HEAD`, **10 SQLx migrations (`0001..0010`) and `26` PostgreSQL 16 tables** (`17` `FORCE`-RLS tables) are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables + `2` Stage 3 `M2` tables [`docker_stacks`, `container_registries`], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` [table 11] and `backup_runs` [table 12] while preserving `24` tables and `0010_stage3_m2_docker_stacks_and_registries.sql` expanding `24 -> 26` tables). Next in **Stage 3 `M3`** (`DEC-019`), migration **`0011_stage3_m3_k8s_nat_relay_and_helm.sql`** will extend **`clusters.{connection_mode,relay_node_id}`** while preserving **`26` tables** and all **`17` `FORCE`-RLS** policies.
+On `HEAD`, **11 SQLx migrations (`0001..0011`) and `26` PostgreSQL 16 tables** (`17` `FORCE`-RLS tables) are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables + `2` Stage 3 `M2` tables [`docker_stacks`, `container_registries`], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` [table 11] and `backup_runs` [table 12], `0010_stage3_m2_docker_stacks_and_registries.sql` expanding `24 -> 26` tables, and `0011_stage3_m3_k8s_nat_relay_and_helm.sql` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa` while preserving `26` tables). Next in **Stage 3 `M4`** (`DEC-020`), migration **`0012_stage3_m4_logs_archive_and_otel_spans.sql`** will add **`log_archives`** and daily-partitioned **`otel_spans`**, expanding **`26 -> 28` PG16 tables** and **`17 -> 19` `FORCE`-RLS** tables under `app_user` `NOBYPASSRLS`.

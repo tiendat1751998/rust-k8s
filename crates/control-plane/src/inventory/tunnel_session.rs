@@ -500,6 +500,24 @@ async fn handle_agent_binary_frame(
         FrameKind::RpcRequest => {
             tracing::warn!(node_id = %session.node_id, "unexpected RpcRequest received from edge agent");
         }
+        FrameKind::BackupProgress => match frame.decode_backup_progress() {
+            Ok(progress) => {
+                tracing::debug!(
+                    node_id = %session.node_id,
+                    run_id = %progress.run_id,
+                    phase = %progress.phase,
+                    bytes_processed = progress.bytes_processed,
+                    "received BackupProgress frame (persistence pending Wave 6D)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    node_id = %session.node_id,
+                    error = %err,
+                    "invalid BackupProgress frame received from edge agent"
+                );
+            }
+        },
     }
     Ok(())
 }

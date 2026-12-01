@@ -249,6 +249,9 @@ pub(crate) async fn execute_dispatched_backup_run(
         x25519_public_key: policy.x25519_public_key.clone(),
         dest_kind: policy.dest_kind,
         dest_uri: policy.dest_uri.clone(),
+        bwlimit_kbps: None,
+        timeout_secs: None,
+        driver_options: Default::default(),
     };
 
     match state

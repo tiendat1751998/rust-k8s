@@ -404,6 +404,9 @@ fn run_restore_expected_sha256_manifest_roundtrips_tunnel_frame_and_omits_none()
         x25519_private_key: SecretString::from("AGE-SECRET-KEY-1TEST"),
         presigned_get_url: None,
         expected_sha256_manifest,
+        bwlimit_kbps: None,
+        timeout_secs: None,
+        driver_options: Default::default(),
     };
 
     let req_with_sha = RpcRequest {

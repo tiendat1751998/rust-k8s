@@ -328,6 +328,9 @@ async fn wave14a_cross_replica_run_restore_preserves_secrets_and_300s_timeout() 
                 x25519_private_key: SecretString::from(priv_key.to_owned()),
                 presigned_get_url: Some(SecretString::from(presigned.to_owned())),
                 expected_sha256_manifest: Some("b".repeat(64)),
+                bwlimit_kbps: None,
+                timeout_secs: None,
+                driver_options: Default::default(),
             };
 
             let resp = rep_b

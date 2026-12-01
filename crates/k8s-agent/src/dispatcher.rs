@@ -559,6 +559,9 @@ impl CommandHandler for AgentDispatcher {
                 x25519_public_key,
                 dest_kind,
                 dest_uri,
+                bwlimit_kbps: _,
+                timeout_secs: _,
+                driver_options: _,
             } => {
                 execute_backup_cmd(
                     &self.backup_cfg,
@@ -588,6 +591,9 @@ impl CommandHandler for AgentDispatcher {
                 x25519_private_key,
                 presigned_get_url,
                 expected_sha256_manifest,
+                bwlimit_kbps: _,
+                timeout_secs: _,
+                driver_options: _,
             } => {
                 execute_restore_cmd(
                     &self.backup_cfg,
@@ -741,6 +747,9 @@ mod tests {
                     x25519_public_key: "pub".into(),
                     dest_kind: BackupDestKind::LocalNfs,
                     dest_uri: "/backups".into(),
+                    bwlimit_kbps: None,
+                    timeout_secs: None,
+                    driver_options: Default::default(),
                 },
                 tx.clone(),
             )
@@ -752,6 +761,39 @@ mod tests {
                 ..
             }
         ));
+
+        for pending in [
+            BackupDriver::Mysql,
+            BackupDriver::Mongodb,
+            BackupDriver::Valkey,
+        ] {
+            let pending_resp = dispatcher
+                .handle_command(
+                    0,
+                    AgentCommand::RunBackup {
+                        run_id: BackupRunId::new_v4(),
+                        policy_id: PolicyId::new_v4(),
+                        driver: pending,
+                        target_path_or_db: "db".into(),
+                        secret_ref: SecretRefName::parse("env:BK_KEY").unwrap(),
+                        x25519_public_key: "11".repeat(32),
+                        dest_kind: BackupDestKind::LocalNfs,
+                        dest_uri: "/backups".into(),
+                        bwlimit_kbps: None,
+                        timeout_secs: None,
+                        driver_options: Default::default(),
+                    },
+                    tx.clone(),
+                )
+                .await;
+            match pending_resp {
+                AgentResponse::Error { code, message } => {
+                    assert_eq!(code, ErrorCode::InvalidInput);
+                    assert!(message.contains("Wave 6B/6C"));
+                }
+                other => panic!("expected InvalidInput error, got {other:?}"),
+            }
+        }
 
         let pty_disabled = dispatcher
             .handle_command(0, AgentCommand::OpenHostPty { cols: 80, rows: 24 }, tx)

@@ -1521,6 +1521,9 @@ mod tests {
             x25519_private_key: SecretString::from("AGE-SECRET-KEY-1TESTPRIVATEKEY"),
             presigned_get_url: Some(SecretString::from("https://s3.example.com/obj?sig=1")),
             expected_sha256_manifest: Some("a".repeat(64)),
+            bwlimit_kbps: None,
+            timeout_secs: None,
+            driver_options: Default::default(),
         };
         assert!(serde_json::to_string(&cmd)?.contains("[REDACTED]"));
         let raw = encode_wire_cmd_b64(&cmd).map_err(|e| anyhow::anyhow!("{e:?}"))?;

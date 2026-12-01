@@ -100,6 +100,9 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
                         x25519_public_key: pub_hex,
                         dest_kind: BackupDestKind::S3Worm,
                         dest_uri: "s3://worm-bucket/ct".into(),
+                        bwlimit_kbps: None,
+                        timeout_secs: None,
+                        driver_options: Default::default(),
                     },
                     Duration::from_secs(30),
                 )
@@ -145,6 +148,9 @@ async fn live_current_thread_tunnel_s3_backup_verify_and_presigned_restore() {
                         x25519_private_key: SecretString::from(priv_hex.to_string()),
                         presigned_get_url: Some(presigned),
                         expected_sha256_manifest: Some(manifest.sha256_manifest.clone()),
+                        bwlimit_kbps: None,
+                        timeout_secs: None,
+                        driver_options: Default::default(),
                     },
                     Duration::from_secs(30),
                 )

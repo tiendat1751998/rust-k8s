@@ -10,8 +10,8 @@
 ```mermaid
 flowchart LR
     UI["Browser / Vue 3 UI (:8080 or dev :3000)"] -->|HTTPS / WSS| CP["control-plane (:8080, Axum + rust-embed)"]
-    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 24 Tables)"]
-    CP -->|kube-rs direct LAN| K8S["Kubernetes API (:6443 / EKS STS)"]
+    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 26 Tables)"]
+    CP -->|Native K8sClient direct LAN| K8S["Kubernetes API (:6443 / EKS STS)"]
     AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound WSS/TLS / mTLS"| CP
     AG -->|loopback probe| HL["127.0.0.1:9100 (/healthz, --healthcheck)"]
     AG -->|bollard| DK["/var/run/docker.sock (Docker & Swarm)"]
@@ -49,7 +49,7 @@ flowchart LR
    CREATE USER app_user WITH PASSWORD '<CHANGE_ME_APP_USER_PASSWORD>'
      NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    ```
-2. Run migrations `0001..0009` (**24 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` + `backup_runs`) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
+2. Run migrations `0001..0010` (**26 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`] + `2` Stage 3 `M2` [`docker_stacks`, `container_registries`, `17` `FORCE`-RLS tables], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies` + `backup_runs` and `0010_stage3_m2_docker_stacks_and_registries.sql` adding Compose stacks + registries) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
    ```bash
    export MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
    ./target/release/control-plane --migrate-only

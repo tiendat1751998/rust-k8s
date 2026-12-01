@@ -134,6 +134,8 @@ const approvalHelper = computed(() => {
     mode: isEditMode.value ? 'update' : 'create',
     cluster_id: props.cluster?.id,
     name: name.value,
+    kind: kind.value,
+    kubeconfig: kubeconfig.value,
     connection_mode: connectionMode.value,
     relay_node_id: connectionMode.value === 'agent_tunnel' ? relayNodeId.value || null : null,
     auth_mode: authMode.value,
@@ -268,6 +270,17 @@ watch(
     }
   },
   { immediate: true },
+);
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    if (awaitingStepUp) {
+      awaitingStepUp = false;
+      app.cancelStepUp();
+    }
+    resetForm();
+  },
 );
 
 onUnmounted(() => {

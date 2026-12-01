@@ -7,6 +7,8 @@ import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import AppShell from '@/components/layout/AppShell.vue';
+import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostsView from '@/views/HostsView.vue';
 import WorkloadsView from '@/views/WorkloadsView.vue';
 import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
@@ -851,5 +853,92 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     expect(rbacWrap.find('[data-testid="rbac-sar-verdict"]').exists()).toBe(false);
 
     rbacWrap.unmount();
+  });
+
+  it('Class 1 & 2: SlideOverDrawer ignores Escape above modal-backdrop, kubeconfig server & docker_swarm endpoint helpers match backend, and ClusterModal resets on workspace switch', async () => {
+    const yamlKcHelper = buildClusterMutateApprovalHelper({
+      mode: 'create',
+      name: 'kc-relay',
+      kind: 'kubernetes',
+      kubeconfig: 'apiVersion: v1\nclusters:\n- cluster:\n    server: https://10.88.0.10 # corp\n  name: private\n',
+      connection_mode: 'agent_tunnel',
+      relay_node_id: NODE_RELAY,
+      auth_mode: 'kubeconfig',
+      api_endpoint: null,
+    });
+    expect(yamlKcHelper.canonical_json).toBe(
+      `{"api_endpoint":"https://10.88.0.10:6443","auth_mode":"kubeconfig","connection_mode":"agent_tunnel","name":"kc-relay","relay_node_id":"${NODE_RELAY}"}`,
+    );
+
+    const jsonKcHelper = buildClusterMutateApprovalHelper({
+      mode: 'create',
+      name: 'kc-json',
+      kind: 'kubernetes',
+      kubeconfig: '{"clusters":[{"cluster":{"server":"https://10.88.0.11:8443"}}]}',
+      connection_mode: 'agent_tunnel',
+      relay_node_id: NODE_RELAY,
+      auth_mode: 'kubeconfig',
+      api_endpoint: null,
+    });
+    expect(jsonKcHelper.canonical_json).toBe(
+      `{"api_endpoint":"https://10.88.0.11:8443","auth_mode":"kubeconfig","connection_mode":"agent_tunnel","name":"kc-json","relay_node_id":"${NODE_RELAY}"}`,
+    );
+
+    const swarmHelper = buildClusterMutateApprovalHelper({
+      mode: 'update',
+      cluster_id: CLUSTER_1,
+      name: 'swarm-edge',
+      kind: 'docker_swarm',
+      connection_mode: 'direct',
+      relay_node_id: null,
+      auth_mode: 'kubeconfig',
+      api_endpoint: 'https://swarm-mgr.internal',
+    });
+    expect(swarmHelper.canonical_json).toBe(
+      `{"api_endpoint":"https://swarm-mgr.internal","auth_mode":"kubeconfig","cluster_id":"${CLUSTER_1}","connection_mode":"direct","name":"swarm-edge","relay_node_id":null}`,
+    );
+
+    // SlideOverDrawer ignores Escape when a modal-backdrop sits above it
+    const drawerWrap = mount(SlideOverDrawer, {
+      props: { open: true, title: 'Helm Inspector' },
+      attachTo: document.body,
+    });
+    await nextTick();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    document.body.appendChild(backdrop);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    expect(drawerWrap.emitted('close')).toBeUndefined();
+    expect(drawerWrap.emitted('update:open')).toBeUndefined();
+
+    backdrop.remove();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    expect(drawerWrap.emitted('close')).toHaveLength(1);
+    expect(drawerWrap.emitted('update:open')).toEqual([[false]]);
+    drawerWrap.unmount();
+
+    // ClusterModal resets form state when workspace changes
+    const auth = useAuthStore();
+    auth.setSession('jwt-adm', makeUser('admin'));
+    const clusterModalWrap = mount(ClusterModal, {
+      props: { open: true, hosts: [makeHost()], requireFourEyes: true },
+      attachTo: document.body,
+    });
+    await nextTick();
+
+    setField('[data-testid="cluster-name-input"]', 'dirty-ws-a');
+    setField('[data-testid="cluster-endpoint-input"]', 'https://dirty.local');
+    await nextTick();
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="cluster-name-input"]')?.value).toBe('dirty-ws-a');
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="cluster-endpoint-input"]')?.value).toBe('https://dirty.local');
+
+    auth.setWorkspaceId(WS_B);
+    await nextTick();
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="cluster-name-input"]')?.value).toBe('');
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="cluster-endpoint-input"]')?.value).toBe('');
+    clusterModalWrap.unmount();
   });
 });

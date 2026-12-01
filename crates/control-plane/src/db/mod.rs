@@ -26,7 +26,7 @@ pub use partitions::{
 use crate::aws::{AwsCredentialProvider, fetch_rds_auth_token};
 use crate::config::{AppConfig, AwsEnvConfig, DatabasePoolConfig, RdsAuthMode, RdsConfig};
 
-/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0009_*.sql`.
+/// Embedded SQLx migrator resolving `crates/control-plane/migrations/0001..0010_*.sql`.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Immutable audit row payload inserted via [`record_audit_event`] inside an active RLS transaction.
@@ -375,6 +375,7 @@ mod tests {
                 (7, "change requests approval check"),
                 (8, "siem watermark and worm guard"),
                 (9, "stage3 m1 enterprise backups"),
+                (10, "stage3 m2 docker stacks and registries"),
             ]
         );
     }

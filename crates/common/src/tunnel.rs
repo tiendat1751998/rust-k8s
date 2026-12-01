@@ -12,6 +12,10 @@ pub use crate::backup_contracts::{BackupDriver, BackupJobPhase, RetentionPolicyS
 use crate::backup_contracts::{
     BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
 };
+use crate::docker_stacks::{
+    DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerStackSpec,
+    DockerVolumeDto, EphemeralRegistryAuth, is_valid_docker_name,
+};
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
 
@@ -462,6 +466,66 @@ pub enum AgentCommand {
         service_id: String,
     },
     ListSwarmNodes {},
+    DeployDockerStack {
+        stack_name: String,
+        spec_sha256: String,
+        spec: DockerStackSpec,
+        #[serde(default)]
+        registries: Vec<EphemeralRegistryAuth>,
+    },
+    InspectDockerStack {
+        stack_name: String,
+    },
+    RemoveDockerStack {
+        stack_name: String,
+        #[serde(default)]
+        remove_volumes: bool,
+    },
+    ListDockerVolumes,
+    CreateDockerVolume {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
+    RemoveDockerVolume {
+        name: String,
+        #[serde(default)]
+        force: bool,
+    },
+    PruneDockerVolumes,
+    ListDockerNetworks,
+    CreateDockerNetwork {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default)]
+        internal: bool,
+        #[serde(default)]
+        attachable: bool,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
+    RemoveDockerNetwork {
+        id_or_name: String,
+    },
+    PruneDockerNetworks,
+    ListDockerImages,
+    PullDockerImage {
+        image: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry: Option<EphemeralRegistryAuth>,
+    },
+    RemoveDockerImage {
+        image_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    PruneDockerImages {
+        #[serde(default)]
+        dangling_only: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -569,6 +633,66 @@ enum AgentCommandDef {
         service_id: String,
     },
     ListSwarmNodes {},
+    DeployDockerStack {
+        stack_name: String,
+        spec_sha256: String,
+        spec: DockerStackSpec,
+        #[serde(default)]
+        registries: Vec<EphemeralRegistryAuth>,
+    },
+    InspectDockerStack {
+        stack_name: String,
+    },
+    RemoveDockerStack {
+        stack_name: String,
+        #[serde(default)]
+        remove_volumes: bool,
+    },
+    ListDockerVolumes,
+    CreateDockerVolume {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
+    RemoveDockerVolume {
+        name: String,
+        #[serde(default)]
+        force: bool,
+    },
+    PruneDockerVolumes,
+    ListDockerNetworks,
+    CreateDockerNetwork {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default)]
+        internal: bool,
+        #[serde(default)]
+        attachable: bool,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+    },
+    RemoveDockerNetwork {
+        id_or_name: String,
+    },
+    PruneDockerNetworks,
+    ListDockerImages,
+    PullDockerImage {
+        image: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry: Option<EphemeralRegistryAuth>,
+    },
+    RemoveDockerImage {
+        image_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    PruneDockerImages {
+        #[serde(default)]
+        dangling_only: bool,
+    },
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
@@ -692,10 +816,129 @@ impl AgentCommand {
             }
             Self::OpenHostPty { cols: c, rows: r } if !valid_pty(*c, *r) => "invalid pty dims",
             Self::ListHostProcesses { limit: n } if !(1..=200).contains(n) => "limit 1..=200",
+            Self::DeployDockerStack {
+                stack_name,
+                spec_sha256,
+                spec,
+                registries,
+            } => {
+                if !is_valid_docker_name(stack_name) {
+                    return Err(bad_in("invalid stack_name"));
+                }
+                if spec_sha256.len() != 64 || !spec_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(bad_in("invalid spec_sha256"));
+                }
+                spec.validate_bounds().map_err(DomainError::InvalidInput)?;
+                if registries.len() > 32 {
+                    return Err(bad_in("too many registry credentials"));
+                }
+                for reg in registries {
+                    validate_ephemeral_registry_auth(reg)?;
+                }
+                return Ok(());
+            }
+            Self::InspectDockerStack { stack_name }
+            | Self::RemoveDockerStack { stack_name, .. }
+                if !is_valid_docker_name(stack_name) =>
+            {
+                "invalid stack_name"
+            }
+            Self::CreateDockerVolume {
+                name,
+                driver,
+                labels,
+            } => {
+                if !is_valid_docker_name(name) {
+                    return Err(bad_in("invalid volume name"));
+                }
+                if driver
+                    .as_deref()
+                    .is_some_and(|d| d.trim().is_empty() || d.len() > 64)
+                {
+                    return Err(bad_in("invalid volume driver"));
+                }
+                if labels.len() > 64 {
+                    return Err(bad_in("too many volume labels"));
+                }
+                return Ok(());
+            }
+            Self::RemoveDockerVolume { name, .. } if !is_valid_docker_name(name) => {
+                "invalid volume name"
+            }
+            Self::CreateDockerNetwork {
+                name,
+                driver,
+                labels,
+                ..
+            } => {
+                if !is_valid_docker_name(name) || is_reserved_network_name(name) {
+                    return Err(bad_in("invalid or reserved network name"));
+                }
+                if driver
+                    .as_deref()
+                    .is_some_and(|d| d.trim().is_empty() || d.len() > 64)
+                {
+                    return Err(bad_in("invalid network driver"));
+                }
+                if labels.len() > 64 {
+                    return Err(bad_in("too many network labels"));
+                }
+                return Ok(());
+            }
+            Self::RemoveDockerNetwork { id_or_name }
+                if {
+                    let trimmed = id_or_name.trim();
+                    trimmed.is_empty() || trimmed.len() > 128 || is_reserved_network_name(trimmed)
+                } =>
+            {
+                "invalid or reserved network id_or_name"
+            }
+            Self::PullDockerImage { image, registry } => {
+                if image.trim().is_empty()
+                    || image.len() > 512
+                    || image.chars().any(char::is_control)
+                {
+                    return Err(bad_in("invalid image reference"));
+                }
+                if let Some(reg) = registry {
+                    validate_ephemeral_registry_auth(reg)?;
+                }
+                return Ok(());
+            }
+            Self::RemoveDockerImage { image_id, .. }
+                if image_id.trim().is_empty()
+                    || image_id.len() > 256
+                    || image_id.chars().any(char::is_control) =>
+            {
+                "invalid image_id"
+            }
             _ => return Ok(()),
         };
         Err(bad_in(msg))
     }
+}
+
+fn is_reserved_network_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "bridge" | "host" | "none"
+    )
+}
+
+fn validate_ephemeral_registry_auth(reg: &EphemeralRegistryAuth) -> Result<(), DomainError> {
+    let addr = reg.server_address.trim();
+    if addr.is_empty() || addr.len() > 255 || addr.chars().any(char::is_control) {
+        return Err(bad_in("invalid registry server_address"));
+    }
+    if let Some(u) = &reg.username
+        && (u.trim().is_empty() || u.len() > 255 || u.chars().any(char::is_control))
+    {
+        return Err(bad_in("invalid registry username"));
+    }
+    if reg.secret.len() > 16_384 {
+        return Err(bad_in("registry secret exceeds 16 KiB limit"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -740,6 +983,30 @@ pub enum AgentResponse {
         swarm_active: bool,
         nodes: Vec<SwarmNodeSummary>,
     },
+    DockerStackDeployed(DockerStackInspectReport),
+    DockerStackInspected(DockerStackInspectReport),
+    DockerStackRemoved {
+        stack_name: String,
+        removed_containers: u32,
+        removed_networks: u32,
+        removed_volumes: u32,
+    },
+    DockerVolumes(Vec<DockerVolumeDto>),
+    DockerVolumeCreated(DockerVolumeDto),
+    DockerVolumeRemoved {
+        name: String,
+    },
+    DockerNetworks(Vec<DockerNetworkDto>),
+    DockerNetworkCreated(DockerNetworkDto),
+    DockerNetworkRemoved {
+        id_or_name: String,
+    },
+    DockerImages(Vec<DockerImageDto>),
+    DockerImagePulled(DockerImageDto),
+    DockerImageRemoved {
+        image_id: String,
+    },
+    DockerPruned(DockerPruneReport),
     Error {
         code: ErrorCode,
         message: String,

@@ -27,6 +27,15 @@ pub const ACTION_MEMBER_ADD_ADMIN: &str = "member.add_admin";
 pub const ACTION_SETTINGS_SECURITY_DOWNGRADE: &str = "settings.security_downgrade";
 pub const ACTION_PLAYBOOK_TRIGGER: &str = "automation.playbook.trigger";
 pub const ACTION_K8S_KUBE_SYSTEM_MUTATE: &str = "k8s.kube_system.mutate";
+pub const ACTION_DOCKER_STACK_BIND_MOUNT: &str = "docker.stack.bind_mount";
+pub const ACTION_DOCKER_STACK_REMOVE_VOLUMES: &str = "docker.stack.remove_volumes";
+pub const ACTION_DOCKER_VOLUME_REMOVE: &str = "docker.volume.remove";
+pub const ACTION_DOCKER_VOLUME_PRUNE: &str = "docker.volume.prune";
+pub const ACTION_DOCKER_NETWORK_PRUNE: &str = "docker.network.prune";
+pub const ACTION_DOCKER_IMAGE_REMOVE: &str = "docker.image.remove";
+pub const ACTION_DOCKER_IMAGE_PRUNE: &str = "docker.image.prune";
+pub const ACTION_REGISTRY_MUTATE: &str = "registry.mutate";
+pub const ACTION_REGISTRY_DELETE: &str = "registry.delete";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

@@ -34,6 +34,11 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "users",
         "workspace_members",
         "auth_sessions",
+        "control_plane_replicas",
+        "node_tunnel_routes",
+        "ephemeral_tokens",
+        "auth_rate_limits",
+        "user_identities",
         "clusters",
         "nodes",
         "node_metrics_raw",
@@ -44,7 +49,15 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "backup_runs",
         "automation_playbooks",
         "audit_events",
+        "workspace_invitations",
+        "change_requests",
+        "enroll_tokens",
+        "node_certificates",
+        "audit_chain_state",
+        "docker_stacks",
+        "container_registries",
     ];
+    assert_eq!(expected_tables.len(), 26);
     for table in expected_tables {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",
@@ -63,7 +76,7 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         .expect("default workspace seeded");
     assert_eq!(slug, "default");
 
-    for table in &expected_tables[4..] {
+    for table in &expected_tables[9..] {
         let r = sqlx::query(
             "SELECT c.relrowsecurity, c.relforcerowsecurity FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1",

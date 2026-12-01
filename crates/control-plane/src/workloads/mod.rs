@@ -1,7 +1,9 @@
 //! Workloads REST & streaming router (`/api/v1/workloads/*`, `/api/v1/hosts/{id}/drain`).
 
+pub mod compose_spec;
 pub mod docker;
 pub mod docker_exec;
+pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
 mod k8s_exec_relay;
@@ -11,6 +13,8 @@ pub mod k8s_pool;
 mod k8s_pss;
 pub mod k8s_streams;
 pub mod rbac_scope;
+pub mod registries;
+pub mod stacks;
 pub mod unified;
 pub mod yaml_subset;
 
@@ -278,6 +282,76 @@ pub fn rest_router() -> Router<AppState> {
             post(scale_swarm_service),
         )
         .route("/api/v1/workloads/swarm/nodes", get(list_swarm_nodes))
+        .route(
+            "/api/v1/workloads/registries",
+            get(registries::list_registries).post(registries::create_registry),
+        )
+        .route(
+            "/api/v1/workloads/registries/{id}",
+            axum::routing::put(registries::update_registry).delete(registries::delete_registry),
+        )
+        .route("/api/v1/workloads/docker/stacks", get(stacks::list_stacks))
+        .route(
+            "/api/v1/workloads/docker/stacks/preview",
+            post(stacks::preview_stack).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/{id}",
+            get(stacks::get_stack).delete(stacks::delete_stack),
+        )
+        .route(
+            "/api/v1/workloads/docker/volumes",
+            get(docker_resources::list_volumes).post(docker_resources::create_volume),
+        )
+        .route(
+            "/api/v1/workloads/docker/volumes/prune",
+            post(docker_resources::prune_volumes),
+        )
+        .route(
+            "/api/v1/workloads/docker/volumes/{name}",
+            axum::routing::delete(docker_resources::remove_volume),
+        )
+        .route(
+            "/api/v1/workloads/docker/networks",
+            get(docker_resources::list_networks).post(docker_resources::create_network),
+        )
+        .route(
+            "/api/v1/workloads/docker/networks/prune",
+            post(docker_resources::prune_networks),
+        )
+        .route(
+            "/api/v1/workloads/docker/networks/{id}",
+            axum::routing::delete(docker_resources::remove_network),
+        )
+        .route(
+            "/api/v1/workloads/docker/images",
+            get(docker_resources::list_images),
+        )
+        .route(
+            "/api/v1/workloads/docker/images/prune",
+            post(docker_resources::prune_images),
+        )
+        .route(
+            "/api/v1/workloads/docker/images/{image_id}",
+            axum::routing::delete(docker_resources::remove_image),
+        )
+}
+
+/// Long-running (`300s`-timeout) Docker Compose stack deploy/reconcile and image pull routes.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/workloads/docker/stacks",
+            post(stacks::deploy_stack).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/{id}/reconcile",
+            post(stacks::reconcile_stack).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/images/pull",
+            post(docker_resources::pull_image),
+        )
 }
 
 /// Timeout-exempt streaming routes for Pod SSE logs and Kubernetes/Docker interactive Exec WS.

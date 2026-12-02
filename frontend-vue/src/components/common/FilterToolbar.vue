@@ -6,6 +6,7 @@ const props = withDefaults(
   defineProps<{
     search?: string;
     searchPlaceholder?: string;
+    searchTestId?: string;
     showViewToggle?: boolean;
     viewMode?: 'table' | 'cards';
     debounceMs?: number;
@@ -13,6 +14,7 @@ const props = withDefaults(
   {
     search: '',
     searchPlaceholder: 'Filter...',
+    searchTestId: undefined,
     showViewToggle: false,
     viewMode: 'table',
     debounceMs: 180,
@@ -31,6 +33,10 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 watch(
   () => props.search,
   (next) => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (next !== localSearch.value) {
       localSearch.value = next;
     }
@@ -42,13 +48,28 @@ function onSearchInput(event: Event): void {
   localSearch.value = val;
   if (timer) clearTimeout(timer);
   timer = setTimeout(() => {
+    timer = null;
     emit('update:search', val);
   }, props.debounceMs);
+}
+
+function flushSearch(): boolean {
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
+  if (localSearch.value !== props.search) {
+    emit('update:search', localSearch.value);
+    return true;
+  }
+  return false;
 }
 
 onUnmounted(() => {
   if (timer) clearTimeout(timer);
 });
+
+defineExpose({ flushSearch });
 </script>
 
 <template>
@@ -64,7 +85,9 @@ onUnmounted(() => {
           class="input input-sm search-input"
           :placeholder="searchPlaceholder"
           :aria-label="searchPlaceholder"
+          :data-testid="searchTestId"
           @input="onSearchInput"
+          @keydown.enter="flushSearch"
         />
       </div>
       <slot name="filters" />

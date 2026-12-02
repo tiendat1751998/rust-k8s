@@ -1,22 +1,59 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { ApiError } from '@/api/client';
 import { listHosts, type HostSummaryDto } from '@/api/hosts';
+import {
+  listLogSources,
+  validateTimeWindow,
+  type LogSourceInfoDto,
+} from '@/api/logs';
+import { useAuthStore } from '@/stores/authStore';
 import { useLogStream, type IndexedLogEntry } from '@/composables/useLogStream';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import VirtualWindow from '@/components/logs/VirtualWindow.vue';
 import LogStreamToolbar, {
   type LogLevelFilter,
   type LogStreamMode,
+  type LogTimePreset,
 } from '@/components/logs/LogStreamToolbar.vue';
 import LogVolumeHistogram from '@/components/logs/LogVolumeHistogram.vue';
 import LogContextDrawer from '@/components/logs/LogContextDrawer.vue';
+import LogArchivesTab from '@/components/logs/LogArchivesTab.vue';
+import TraceWaterfallTab from '@/components/logs/TraceWaterfallTab.vue';
+import { isAbortError } from '@/utils/format';
+
+type LogsWorkbenchTab = 'stream' | 'archives' | 'traces';
+
+const WORKBENCH_TABS: { id: LogsWorkbenchTab; label: string }[] = [
+  { id: 'stream', label: 'Live & History' },
+  { id: 'archives', label: 'Cold Archives (S3)' },
+  { id: 'traces', label: 'OTel Traces' },
+];
+
+const PRESET_MS: Record<'15m' | '1h' | '6h' | '24h', number> = {
+  '15m': 15 * 60 * 1000,
+  '1h': 60 * 60 * 1000,
+  '6h': 6 * 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+};
+
+function resolveWorkbenchTab(raw: unknown): LogsWorkbenchTab {
+  if (raw === 'archives' || raw === 'traces' || raw === 'stream') {
+    return raw;
+  }
+  return 'stream';
+}
 
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
 const stream = useLogStream();
 
+const activeWorkbenchTab = ref<LogsWorkbenchTab>(resolveWorkbenchTab(route.query.tab));
 const hosts = ref<HostSummaryDto[]>([]);
+const logSources = ref<LogSourceInfoDto[]>([]);
+
 const mode = ref<LogStreamMode>('live');
 const selectedNodeId = ref<string>(
   typeof route.query.node === 'string' && route.query.node ? route.query.node : 'all',
@@ -32,11 +69,22 @@ const selectedLevel = ref<LogLevelFilter>('ALL');
 const searchQuery = ref<string>(
   typeof route.query.search === 'string' ? route.query.search : '',
 );
+const timePreset = ref<LogTimePreset>('ring');
+const includeRotated = ref<boolean>(false);
+const customSince = ref<string>('');
+const customUntil = ref<string>('');
+const rangeError = ref<string | null>(null);
+
 const wrapLines = ref<boolean>(
   typeof window !== 'undefined' ? window.innerWidth < 768 : false,
 );
 const showHistogram = ref<boolean>(false);
 const inspectedEntry = ref<IndexedLogEntry | null>(null);
+
+let hostsAbort: AbortController | null = null;
+let hostsEpoch = 0;
+let sourcesAbort: AbortController | null = null;
+let sourcesEpoch = 0;
 
 const selectedHost = computed(() =>
   selectedNodeId.value === 'all'
@@ -91,7 +139,7 @@ const surroundingEntries = computed(() => {
 });
 
 const emptyMessage = computed(() => {
-  if (stream.loadingHistory.value) return 'Querying agent 4 MiB ring buffer...';
+  if (stream.loadingHistory.value) return 'Querying agent 4 MiB ring buffer & rotated logs...';
   if (offlineNodeSelected.value && mode.value === 'live') {
     return 'Selected node tunnel is offline. Switch to Ring History.';
   }
@@ -101,30 +149,128 @@ const emptyMessage = computed(() => {
   return 'Awaiting log lines matching current filter...';
 });
 
+function resolveTimeBounds(): { since?: string; until?: string; invalid?: boolean } {
+  rangeError.value = null;
+  if (timePreset.value === 'ring') {
+    return {};
+  }
+  if (timePreset.value === 'custom') {
+    if (!customSince.value.trim() && !customUntil.value.trim()) {
+      return {};
+    }
+    try {
+      const { sinceIso, untilIso } = validateTimeWindow(customSince.value, customUntil.value);
+      return { since: sinceIso, until: untilIso };
+    } catch (err) {
+      rangeError.value =
+        err instanceof ApiError
+          ? err.message
+          : 'End time (until) must be greater than or equal to start time (since).';
+      return { invalid: true };
+    }
+  }
+  const delta = PRESET_MS[timePreset.value];
+  const now = Date.now();
+  return {
+    since: new Date(now - delta).toISOString(),
+    until: new Date(now).toISOString(),
+  };
+}
+
+async function loadHostsForWorkspace(): Promise<void> {
+  const wsAtStart = auth.workspaceId;
+  hostsAbort?.abort();
+  const ctrl = new AbortController();
+  hostsAbort = ctrl;
+  const epoch = ++hostsEpoch;
+
+  try {
+    const res = await listHosts({ limit: 100 }, ctrl.signal);
+    if (ctrl.signal.aborted || epoch !== hostsEpoch || auth.workspaceId !== wsAtStart) return;
+    hosts.value = Array.isArray(res.data) ? res.data : [];
+  } catch (err) {
+    if (isAbortError(err) || ctrl.signal.aborted || epoch !== hostsEpoch) return;
+    hosts.value = [];
+  }
+}
+
+async function loadSourcesForSelectedNode(): Promise<void> {
+  sourcesAbort?.abort();
+  sourcesAbort = null;
+  sourcesEpoch += 1;
+
+  if (
+    activeWorkbenchTab.value !== 'stream' ||
+    selectedNodeId.value === 'all' ||
+    offlineNodeSelected.value
+  ) {
+    logSources.value = [];
+    return;
+  }
+
+  const targetNode = selectedNodeId.value;
+  const wsAtStart = auth.workspaceId;
+  const ctrl = new AbortController();
+  sourcesAbort = ctrl;
+  const epoch = sourcesEpoch;
+
+  try {
+    const res = await listLogSources(targetNode, ctrl.signal);
+    if (
+      ctrl.signal.aborted ||
+      epoch !== sourcesEpoch ||
+      auth.workspaceId !== wsAtStart ||
+      selectedNodeId.value !== targetNode
+    ) {
+      return;
+    }
+    logSources.value = Array.isArray(res.data) ? res.data : [];
+  } catch (err) {
+    if (isAbortError(err) || ctrl.signal.aborted || epoch !== sourcesEpoch) return;
+    logSources.value = [];
+  }
+}
+
 async function refreshStream(): Promise<void> {
+  if (activeWorkbenchTab.value !== 'stream') {
+    stream.closeSockets();
+    return;
+  }
   if (offlineNodeSelected.value && mode.value === 'live') {
     mode.value = 'history';
   }
   if (mode.value === 'live') {
+    rangeError.value = null;
     await stream.startLiveTail({
       nodeIds: targetNodeIds.value,
       source: selectedSource.value,
       filter: searchQuery.value,
     });
   } else {
+    const bounds = resolveTimeBounds();
+    if (bounds.invalid) return;
     await stream.loadRingHistory({
       nodeIds: targetNodeIds.value,
       source: selectedSource.value,
       q: searchQuery.value,
       limit: 100,
+      since: bounds.since,
+      until: bounds.until,
+      includeRotated: includeRotated.value,
     });
   }
   if (showHistogram.value && selectedNodeId.value !== 'all') {
-    await stream.refreshHistogram({
-      nodeId: selectedNodeId.value,
-      source: selectedSource.value,
-      q: searchQuery.value,
-    });
+    const bounds = mode.value === 'history' ? resolveTimeBounds() : {};
+    if (!bounds.invalid) {
+      await stream.refreshHistogram({
+        nodeId: selectedNodeId.value,
+        source: selectedSource.value,
+        q: searchQuery.value,
+        since: bounds.since,
+        until: bounds.until,
+        includeRotated: mode.value === 'history' ? includeRotated.value : undefined,
+      });
+    }
   }
 }
 
@@ -134,6 +280,27 @@ function switchToHistory(): void {
 
 function handleFilterSource(source: string): void {
   selectedSource.value = source;
+}
+
+function applyCustomRange(): void {
+  if (mode.value !== 'history') {
+    mode.value = 'history';
+    return;
+  }
+  void refreshStream();
+}
+
+function selectWorkbenchTab(tab: LogsWorkbenchTab): void {
+  if (activeWorkbenchTab.value === tab) return;
+  activeWorkbenchTab.value = tab;
+  if (tab !== 'stream') {
+    stream.closeSockets();
+  }
+  syncQueryParams();
+  if (tab === 'stream') {
+    void loadSourcesForSelectedNode();
+    void refreshStream();
+  }
 }
 
 function exportVisibleTxt(): void {
@@ -151,26 +318,102 @@ function exportVisibleTxt(): void {
 
 function syncQueryParams(): void {
   const nextQuery: Record<string, string> = {};
+  if (activeWorkbenchTab.value !== 'stream') {
+    nextQuery.tab = activeWorkbenchTab.value;
+  } else if (route.query.tab === 'stream') {
+    nextQuery.tab = 'stream';
+  }
   if (selectedNodeId.value !== 'all') nextQuery.node = selectedNodeId.value;
   if (selectedSource.value !== 'all') nextQuery.app = selectedSource.value;
   if (searchQuery.value.trim()) nextQuery.search = searchQuery.value.trim();
   void router.replace({ query: nextQuery });
 }
 
-watch([mode, selectedNodeId, selectedSource, searchQuery], () => {
-  syncQueryParams();
-  void refreshStream();
+watch(
+  () => route.query.tab,
+  (nextTab) => {
+    const resolved = resolveWorkbenchTab(nextTab);
+    if (resolved !== activeWorkbenchTab.value) {
+      activeWorkbenchTab.value = resolved;
+      if (resolved !== 'stream') {
+        stream.closeSockets();
+      } else {
+        void loadSourcesForSelectedNode();
+        void refreshStream();
+      }
+    }
+  },
+);
+
+watch(mode, (nextMode) => {
+  if (nextMode === 'live') {
+    timePreset.value = 'ring';
+    rangeError.value = null;
+  }
 });
 
+watch(timePreset, (nextPreset) => {
+  if (nextPreset === 'custom' && !customSince.value.trim() && !customUntil.value.trim()) {
+    const now = Date.now();
+    customSince.value = new Date(now - PRESET_MS['1h']).toISOString().slice(0, 19) + 'Z';
+    customUntil.value = new Date(now).toISOString().slice(0, 19) + 'Z';
+  }
+});
+
+watch(selectedNodeId, () => {
+  void loadSourcesForSelectedNode();
+});
+
+watch(
+  [mode, selectedNodeId, selectedSource, searchQuery, timePreset, includeRotated],
+  () => {
+    syncQueryParams();
+    if (activeWorkbenchTab.value === 'stream' && timePreset.value !== 'custom') {
+      void refreshStream();
+    }
+  },
+);
+
 watch(showHistogram, (enabled) => {
-  if (enabled && selectedNodeId.value !== 'all') {
+  if (enabled && selectedNodeId.value !== 'all' && activeWorkbenchTab.value === 'stream') {
+    const bounds = mode.value === 'history' ? resolveTimeBounds() : {};
+    if (bounds.invalid) return;
     void stream.refreshHistogram({
       nodeId: selectedNodeId.value,
       source: selectedSource.value,
       q: searchQuery.value,
+      since: bounds.since,
+      until: bounds.until,
+      includeRotated: mode.value === 'history' ? includeRotated.value : undefined,
     });
   }
 });
+
+watch(
+  () => auth.workspaceId,
+  async (nextWs, prevWs) => {
+    if (!nextWs || nextWs === prevWs) return;
+    hostsEpoch += 1;
+    sourcesEpoch += 1;
+    hostsAbort?.abort();
+    sourcesAbort?.abort();
+    stream.resetState();
+    hosts.value = [];
+    logSources.value = [];
+    selectedNodeId.value = 'all';
+    selectedSource.value = 'all';
+    inspectedEntry.value = null;
+    timePreset.value = 'ring';
+    includeRotated.value = false;
+    customSince.value = '';
+    customUntil.value = '';
+    rangeError.value = null;
+    await loadHostsForWorkspace();
+    if (activeWorkbenchTab.value === 'stream') {
+      await refreshStream();
+    }
+  },
+);
 
 let mediaQuery: MediaQueryList | null = null;
 function onViewportChange(e: MediaQueryListEvent): void {
@@ -183,97 +426,140 @@ onMounted(async () => {
     if (mediaQuery.matches) wrapLines.value = true;
     mediaQuery.addEventListener('change', onViewportChange);
   }
-  try {
-    const res = await listHosts({ limit: 100 });
-    hosts.value = Array.isArray(res.data) ? res.data : [];
-  } catch {
-    hosts.value = [];
+  await loadHostsForWorkspace();
+  if (activeWorkbenchTab.value === 'stream') {
+    await loadSourcesForSelectedNode();
+    await refreshStream();
   }
-  await refreshStream();
 });
 
 onUnmounted(() => {
+  hostsEpoch += 1;
+  sourcesEpoch += 1;
+  hostsAbort?.abort();
+  sourcesAbort?.abort();
   mediaQuery?.removeEventListener('change', onViewportChange);
 });
 </script>
 
 <template>
   <div class="logs-workspace">
-    <LogStreamToolbar
-      v-model:mode="mode"
-      v-model:node-id="selectedNodeId"
-      v-model:source="selectedSource"
-      v-model:level="selectedLevel"
-      v-model:search="searchQuery"
-      v-model:wrap-lines="wrapLines"
-      v-model:show-histogram="showHistogram"
-      :paused="stream.tailPaused.value"
-      :offline-node-selected="offlineNodeSelected"
-      :hosts="hosts"
-      :sources="discoveredSources"
-      @toggle-pause="stream.toggleTailPaused()"
-      @clear="stream.clearBuffer()"
-      @export="exportVisibleTxt"
-    />
+    <header class="logs-workbench-head">
+      <div class="logs-head-copy">
+        <h1 class="logs-head-title">Observability &amp; Logs</h1>
+      </div>
+      <div class="segmented-control workbench-tabs" role="group" aria-label="Observability Workbench Views">
+        <button
+          v-for="tab in WORKBENCH_TABS"
+          :key="tab.id"
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': activeWorkbenchTab === tab.id }"
+          :aria-pressed="activeWorkbenchTab === tab.id"
+          :data-testid="`logs-tab-${tab.id}`"
+          @click="selectWorkbenchTab(tab.id)"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+    </header>
 
-    <div
-      v-if="stream.droppedCount.value > 0"
-      data-testid="log-dropped-banner"
-      class="banner-warn"
-      role="alert"
-    >
-      <BaseIcon name="alert-circle" :size="16" />
-      <span class="banner-copy">
-        Stream buffer congested: {{ stream.droppedCount.value }} logs dropped. Switch to Ring History or narrow service filter.
-      </span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="switchToHistory">
-        Switch to History
-      </button>
+    <template v-if="activeWorkbenchTab === 'stream'">
+      <LogStreamToolbar
+        v-model:mode="mode"
+        v-model:node-id="selectedNodeId"
+        v-model:source="selectedSource"
+        v-model:level="selectedLevel"
+        v-model:search="searchQuery"
+        v-model:wrap-lines="wrapLines"
+        v-model:show-histogram="showHistogram"
+        v-model:time-preset="timePreset"
+        v-model:include-rotated="includeRotated"
+        v-model:custom-since="customSince"
+        v-model:custom-until="customUntil"
+        :range-error="rangeError"
+        :paused="stream.tailPaused.value"
+        :offline-node-selected="offlineNodeSelected"
+        :hosts="hosts"
+        :sources="discoveredSources"
+        :log-sources="logSources"
+        @apply-range="applyCustomRange"
+        @toggle-pause="stream.toggleTailPaused()"
+        @clear="stream.clearBuffer()"
+        @export="exportVisibleTxt"
+      />
+
+      <div
+        v-if="stream.droppedCount.value > 0"
+        data-testid="log-dropped-banner"
+        class="banner-warn"
+        role="alert"
+      >
+        <BaseIcon name="alert-circle" :size="16" />
+        <span class="banner-copy">
+          Stream buffer congested: {{ stream.droppedCount.value }} logs dropped. Switch to Ring History or narrow service filter.
+        </span>
+        <button type="button" class="btn btn-secondary btn-xs" @click="switchToHistory">
+          Switch to History
+        </button>
+      </div>
+
+      <div v-if="offlineNodeSelected" class="banner-warn" role="status">
+        <BaseIcon name="alert-circle" :size="16" />
+        <span class="banner-copy">
+          Node {{ selectedHost?.hostname }} tunnel is offline — Live Tail is disabled.
+        </span>
+        <button type="button" class="btn btn-secondary btn-xs" @click="switchToHistory">
+          Query Last Ring Buffer
+        </button>
+      </div>
+
+      <div v-if="stream.errorMessage.value" class="alert-banner" role="alert">
+        <BaseIcon name="alert-circle" :size="16" />
+        <span class="banner-copy">{{ stream.errorMessage.value }}</span>
+        <button type="button" class="btn btn-secondary btn-xs" @click="refreshStream">
+          Retry
+        </button>
+      </div>
+
+      <LogVolumeHistogram
+        v-if="showHistogram"
+        :buckets="stream.histogram.value"
+        :node-selected="selectedNodeId !== 'all'"
+      />
+
+      <VirtualWindow
+        :items="filteredEntries"
+        :wrap-lines="wrapLines"
+        :auto-scroll-paused="stream.isAutoScrollPaused.value"
+        :pending-count="stream.pendingWhilePaused.value"
+        :empty-message="emptyMessage"
+        @select-line="inspectedEntry = $event"
+        @filter-source="handleFilterSource"
+        @hover-pause="stream.setHoverPaused($event)"
+        @resume-scroll="stream.resumeAutoScroll()"
+      />
+
+      <LogContextDrawer
+        :open="Boolean(inspectedEntry)"
+        :entry="inspectedEntry"
+        :surrounding-entries="surroundingEntries"
+        @close="inspectedEntry = null"
+        @filter-source="handleFilterSource"
+      />
+    </template>
+
+    <div v-else-if="activeWorkbenchTab === 'archives'" class="logs-tab-scroll">
+      <LogArchivesTab
+        :hosts="hosts"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        :workspace-id="auth.workspaceId"
+      />
     </div>
 
-    <div v-if="offlineNodeSelected" class="banner-warn" role="status">
-      <BaseIcon name="alert-circle" :size="16" />
-      <span class="banner-copy">
-        Node {{ selectedHost?.hostname }} tunnel is offline — Live Tail is disabled.
-      </span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="switchToHistory">
-        Query Last Ring Buffer
-      </button>
+    <div v-else class="logs-tab-scroll">
+      <TraceWaterfallTab :workspace-id="auth.workspaceId" />
     </div>
-
-    <div v-if="stream.errorMessage.value" class="alert-banner" role="alert">
-      <BaseIcon name="alert-circle" :size="16" />
-      <span class="banner-copy">{{ stream.errorMessage.value }}</span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="refreshStream">
-        Retry
-      </button>
-    </div>
-
-    <LogVolumeHistogram
-      v-if="showHistogram"
-      :buckets="stream.histogram.value"
-      :node-selected="selectedNodeId !== 'all'"
-    />
-
-    <VirtualWindow
-      :items="filteredEntries"
-      :wrap-lines="wrapLines"
-      :auto-scroll-paused="stream.isAutoScrollPaused.value"
-      :pending-count="stream.pendingWhilePaused.value"
-      :empty-message="emptyMessage"
-      @select-line="inspectedEntry = $event"
-      @filter-source="handleFilterSource"
-      @hover-pause="stream.setHoverPaused($event)"
-      @resume-scroll="stream.resumeAutoScroll()"
-    />
-
-    <LogContextDrawer
-      :open="Boolean(inspectedEntry)"
-      :entry="inspectedEntry"
-      :surrounding-entries="surroundingEntries"
-      @close="inspectedEntry = null"
-      @filter-source="handleFilterSource"
-    />
   </div>
 </template>
 
@@ -284,6 +570,39 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.logs-workbench-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.logs-head-copy {
+  min-width: 0;
+}
+
+.logs-head-title {
+  font-size: var(--text-title-sm);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.workbench-tabs {
+  max-width: 100%;
+}
+
+.logs-tab-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 8px;
 }
 
 .banner-warn {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { IndexedLogEntry } from '@/composables/useLogStream';
-import { formatLogTimestamp } from '@/utils/format';
+import { formatLogTimestamp, splitRedactedSegments } from '@/utils/format';
 
 const props = withDefaults(
   defineProps<{
@@ -57,19 +57,6 @@ const endIndex = computed(() =>
 
 const visibleItems = computed(() => props.items.slice(startIndex.value, endIndex.value));
 const offsetTop = computed(() => startIndex.value * props.rowHeight);
-
-function splitRedactedSegments(line: string): { text: string; redacted: boolean }[] {
-  if (!line.includes('[REDACTED]')) {
-    return [{ text: line, redacted: false }];
-  }
-  const parts = line.split('[REDACTED]');
-  const segments: { text: string; redacted: boolean }[] = [];
-  parts.forEach((part, idx) => {
-    if (part.length > 0) segments.push({ text: part, redacted: false });
-    if (idx < parts.length - 1) segments.push({ text: '[REDACTED]', redacted: true });
-  });
-  return segments;
-}
 
 function levelClass(level: string): string {
   const up = level.toUpperCase();

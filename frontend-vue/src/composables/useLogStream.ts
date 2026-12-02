@@ -1,14 +1,15 @@
 import { computed, onUnmounted, ref } from 'vue';
 import { apiClient, ApiError, requireWorkspaceId } from '@/api/client';
 import {
-  fetchLogHistogram,
+  queryLogHistogram,
   queryLogs,
+  validateTimeWindow,
   type LogBatchFrame,
   type LogEntry,
   type LogHistogramBucket,
 } from '@/api/logs';
 import { useAuthStore } from '@/stores/authStore';
-import { buildWsUrl } from '@/utils/format';
+import { buildWsUrl, isAbortError } from '@/utils/format';
 
 export const MAX_LOG_BUFFER = 10_000;
 const MAX_ALL_NODES_STREAMS = 6;
@@ -36,6 +37,8 @@ export function useLogStream() {
   const activeSockets: WebSocket[] = [];
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let queryAbort: AbortController | null = null;
+  let histAbort: AbortController | null = null;
+  let streamEpoch = 0;
   let disposed = false;
 
   const isAutoScrollPaused = computed(() => tailPaused.value || hoverPaused.value);
@@ -56,6 +59,22 @@ export function useLogStream() {
         ws.close();
       }
     }
+  }
+
+  function resetState(): void {
+    streamEpoch += 1;
+    closeSockets();
+    queryAbort?.abort();
+    queryAbort = null;
+    histAbort?.abort();
+    histAbort = null;
+    entries.value = [];
+    histogram.value = [];
+    connectionState.value = 'idle';
+    errorMessage.value = null;
+    loadingHistory.value = false;
+    droppedCount.value = 0;
+    pendingWhilePaused.value = 0;
   }
 
   function appendBatch(items: LogEntry[]): void {
@@ -107,10 +126,11 @@ export function useLogStream() {
     source?: string;
     filter?: string;
     tailLines?: number;
+    epoch: number;
   }): Promise<void> {
     const workspaceId = requireWorkspaceId(auth.workspaceId);
     const ticket = await apiClient.getWsTicket('logs', opts.nodeId);
-    if (disposed) return;
+    if (disposed || opts.epoch !== streamEpoch || auth.workspaceId !== workspaceId) return;
 
     const params = new URLSearchParams({
       workspace_id: workspaceId,
@@ -127,14 +147,14 @@ export function useLogStream() {
     activeSockets.push(ws);
 
     ws.onopen = () => {
-      if (!disposed) {
+      if (!disposed && opts.epoch === streamEpoch) {
         connectionState.value = 'live';
         errorMessage.value = null;
       }
     };
 
     ws.onmessage = (event: MessageEvent) => {
-      if (disposed || typeof event.data !== 'string') return;
+      if (disposed || opts.epoch !== streamEpoch || typeof event.data !== 'string') return;
       try {
         const frame = JSON.parse(event.data) as Partial<LogBatchFrame>;
         if (frame.type === 'log_batch') {
@@ -151,14 +171,14 @@ export function useLogStream() {
     };
 
     ws.onerror = () => {
-      if (!disposed) {
+      if (!disposed && opts.epoch === streamEpoch) {
         connectionState.value = 'error';
         errorMessage.value = 'Log stream encountered a WebSocket connection error.';
       }
     };
 
     ws.onclose = () => {
-      if (!disposed && connectionState.value === 'live') {
+      if (!disposed && opts.epoch === streamEpoch && connectionState.value === 'live') {
         connectionState.value = 'closed';
       }
     };
@@ -169,8 +189,11 @@ export function useLogStream() {
     source?: string;
     filter?: string;
   }): Promise<void> {
+    const epoch = ++streamEpoch;
     closeSockets();
+    queryAbort?.abort();
     errorMessage.value = null;
+    loadingHistory.value = false;
 
     const targets = opts.nodeIds.filter(Boolean).slice(0, MAX_ALL_NODES_STREAMS);
     if (targets.length === 0) {
@@ -186,10 +209,12 @@ export function useLogStream() {
             nodeId,
             source: opts.source,
             filter: opts.filter,
+            epoch,
           }),
         ),
       );
     } catch (err) {
+      if (disposed || epoch !== streamEpoch) return;
       connectionState.value = 'error';
       errorMessage.value =
         err instanceof ApiError
@@ -203,14 +228,32 @@ export function useLogStream() {
     source?: string;
     q?: string;
     limit?: number;
+    since?: string;
+    until?: string;
+    includeRotated?: boolean;
   }): Promise<void> {
+    const epoch = ++streamEpoch;
     closeSockets();
     queryAbort?.abort();
-    queryAbort = new AbortController();
+    const ctrl = new AbortController();
+    queryAbort = ctrl;
+
+    try {
+      validateTimeWindow(opts.since, opts.until);
+    } catch (err) {
+      loadingHistory.value = false;
+      connectionState.value = 'error';
+      errorMessage.value =
+        err instanceof ApiError
+          ? err.message
+          : 'End time (until) must be greater than or equal to start time (since).';
+      return;
+    }
 
     const targets = opts.nodeIds.filter(Boolean).slice(0, MAX_ALL_NODES_STREAMS);
     if (targets.length === 0) {
       entries.value = [];
+      loadingHistory.value = false;
       return;
     }
 
@@ -227,11 +270,15 @@ export function useLogStream() {
               source: opts.source,
               q: opts.q,
               limit: Math.min(100, opts.limit ?? 100),
+              since: opts.since,
+              until: opts.until,
+              include_rotated: opts.includeRotated,
             },
-            queryAbort?.signal,
+            ctrl.signal,
           ),
         ),
       );
+      if (disposed || ctrl.signal.aborted || epoch !== streamEpoch) return;
       const combined: LogEntry[] = [];
       for (const res of results) {
         if (Array.isArray(res.data)) {
@@ -244,13 +291,15 @@ export function useLogStream() {
         id: nextRowId++,
       }));
     } catch (err) {
-      if ((err as { name?: string }).name === 'AbortError') return;
+      if (isAbortError(err) || ctrl.signal.aborted || epoch !== streamEpoch) return;
       errorMessage.value =
         err instanceof ApiError
           ? err.message
-          : 'Failed to query agent 4 MiB ring buffer.';
+          : 'Failed to query agent historical log buffer.';
     } finally {
-      loadingHistory.value = false;
+      if (epoch === streamEpoch) {
+        loadingHistory.value = false;
+      }
     }
   }
 
@@ -258,27 +307,46 @@ export function useLogStream() {
     nodeId: string;
     source?: string;
     q?: string;
+    since?: string;
+    until?: string;
+    includeRotated?: boolean;
   }): Promise<void> {
+    histAbort?.abort();
+    const ctrl = new AbortController();
+    histAbort = ctrl;
+
     if (!opts.nodeId || opts.nodeId === 'all') {
       histogram.value = [];
       return;
     }
     try {
-      const res = await fetchLogHistogram({
-        node_id: opts.nodeId,
-        source: opts.source,
-        q: opts.q,
-      });
-      histogram.value = Array.isArray(res.data) ? res.data : [];
-    } catch {
+      validateTimeWindow(opts.since, opts.until);
+      const res = await queryLogHistogram(
+        {
+          node_id: opts.nodeId,
+          source: opts.source,
+          q: opts.q,
+          since: opts.since,
+          until: opts.until,
+          include_rotated: opts.includeRotated,
+        },
+        ctrl.signal,
+      );
+      if (!disposed && !ctrl.signal.aborted) {
+        histogram.value = Array.isArray(res.data) ? res.data : [];
+      }
+    } catch (err) {
+      if (isAbortError(err) || ctrl.signal.aborted) return;
       histogram.value = [];
     }
   }
 
   onUnmounted(() => {
     disposed = true;
+    streamEpoch += 1;
     closeSockets();
     queryAbort?.abort();
+    histAbort?.abort();
   });
 
   return {
@@ -293,6 +361,7 @@ export function useLogStream() {
     pendingWhilePaused,
     isAutoScrollPaused,
     clearBuffer,
+    resetState,
     resumeAutoScroll,
     setHoverPaused,
     toggleTailPaused,

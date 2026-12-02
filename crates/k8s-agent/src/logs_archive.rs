@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use common::{
-    ErrorCode, LogArchiveCodec, LogArchiveManifestFrame, MAX_ARCHIVE_INFLATE_BYTES, NodeId,
-    SigV4Credentials, WorkspaceId, compress_log_archive_gzip, parse_s3_uri_parts, sha256_hex,
-    validate_archive_object_key_for_node_with_prefix,
+    ErrorCode, InStreamRedactor, LogArchiveCodec, LogArchiveManifestFrame,
+    MAX_ARCHIVE_INFLATE_BYTES, NodeId, SigV4Credentials, WorkspaceId, compress_log_archive_gzip,
+    parse_s3_uri_parts, sha256_hex, validate_archive_object_key_for_node_with_prefix,
 };
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Method, Url};
@@ -284,6 +284,7 @@ pub async fn ship_closed_rotated_archives(
                 &bucket,
                 &clean_prefix,
                 &seg,
+                ctx.allowed_log_roots,
                 ctx.ledger,
             )
             .await?;
@@ -307,11 +308,14 @@ async fn ship_single_segment(
     bucket: &str,
     clean_prefix: &str,
     seg: &RotatedSegment,
+    allowed_roots: &[PathBuf],
     ledger: &Arc<Mutex<ShippedLedger>>,
 ) -> Result<Vec<LogArchiveManifestFrame>, ArchiveShipError> {
     let seg_owned = seg.clone();
+    let roots_owned = allowed_roots.to_vec();
     let (tx, mut rx) = mpsc::channel::<PreparedChunk>(1);
-    let prep_handle = tokio::task::spawn_blocking(move || stream_and_chunk_segment(&seg_owned, tx));
+    let prep_handle =
+        tokio::task::spawn_blocking(move || stream_and_chunk_segment(&seg_owned, &roots_owned, tx));
 
     let mut manifests = Vec::new();
     while let Some(chunk) = rx.recv().await {
@@ -374,7 +378,9 @@ async fn ship_single_segment(
             &[],
             Utc::now(),
         )
-        .map_err(|err| ArchiveShipError::Transport(err.to_string()))?;
+        .map_err(|err| {
+            ArchiveShipError::Transport(InStreamRedactor::redact_str(&err.to_string()))
+        })?;
 
         let resp = http_client
             .put(put_url)
@@ -383,7 +389,12 @@ async fn ship_single_segment(
             .body(chunk.gzip_bytes)
             .send()
             .await
-            .map_err(|err| ArchiveShipError::Transport(format!("S3 PUT failed: {err}")))?;
+            .map_err(|err| {
+                ArchiveShipError::Transport(format!(
+                    "S3 PUT failed: {}",
+                    InStreamRedactor::redact_str(&err.to_string())
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(ArchiveShipError::Transport(format!(
                 "S3 PUT returned HTTP {}",
@@ -417,6 +428,7 @@ async fn ship_single_segment(
 
 fn stream_and_chunk_segment(
     seg: &RotatedSegment,
+    allowed_roots: &[PathBuf],
     tx: mpsc::Sender<PreparedChunk>,
 ) -> Result<(), ArchiveShipError> {
     let fallback_ts = DateTime::from_timestamp(seg.modified_epoch_secs, 0).unwrap_or_else(Utc::now);
@@ -432,6 +444,7 @@ fn stream_and_chunk_segment(
 
     let res = stream_redacted_lines(
         seg,
+        allowed_roots,
         &mut total_inflated,
         MAX_SEGMENT_INFLATE_BYTES,
         deadline,
@@ -474,6 +487,7 @@ fn stream_and_chunk_segment(
         return Err(err);
     }
     res.map_err(|err| match err {
+        RotatedReadError::Forbidden(msg) => ArchiveShipError::Forbidden(msg),
         RotatedReadError::BombExceeded(_) | RotatedReadError::CorruptStream(_) => {
             ArchiveShipError::InvalidInput(err.to_string())
         }

@@ -11,6 +11,7 @@ use flate2::read::MultiGzDecoder;
 use memchr::memchr;
 use thiserror::Error;
 
+use crate::backup::BackupExecError;
 use crate::backup::path_jail::validate_contained_path;
 use crate::logs_watcher::LogSourceSpec;
 
@@ -26,6 +27,8 @@ const ZSTD_MAX_BLOCK_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Error)]
 pub enum RotatedReadError {
+    #[error("path access forbidden by AGENT_ALLOWED_LOG_ROOTS jail: {0}")]
+    Forbidden(String),
     #[error(
         "rotated log inflated payload exceeds {0} byte safety limit (decompression bomb guard)"
     )]
@@ -36,6 +39,79 @@ pub enum RotatedReadError {
     CorruptStream(String),
     #[error("I/O error reading rotated log segment: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Re-validates `raw_path` against `AGENT_ALLOWED_LOG_ROOTS`, rejects symlinks/junction escapes, and opens the regular file.
+pub(crate) fn open_jailed_regular_file(
+    raw_path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<Option<File>, RotatedReadError> {
+    if allowed_roots.is_empty() {
+        return Err(RotatedReadError::Forbidden(
+            "AGENT_ALLOWED_LOG_ROOTS is empty; path access is fail-closed".to_owned(),
+        ));
+    }
+
+    match fs::symlink_metadata(raw_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RotatedReadError::Forbidden(format!(
+                    "symlink log path `{}` rejected at open boundary",
+                    raw_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(RotatedReadError::Io(err)),
+    }
+
+    let canon_path = validate_contained_path(raw_path, allowed_roots, "AGENT_ALLOWED_LOG_ROOTS")
+        .map_err(|err| match err {
+            BackupExecError::Forbidden(msg) | BackupExecError::InvalidInput(msg) => {
+                RotatedReadError::Forbidden(msg)
+            }
+            BackupExecError::Io(io_err) => RotatedReadError::Io(io_err),
+            other => RotatedReadError::Forbidden(other.to_string()),
+        })?;
+
+    let pre_meta = match fs::symlink_metadata(&canon_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(RotatedReadError::Io(err)),
+    };
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(RotatedReadError::Forbidden(format!(
+            "log target `{}` must be a regular non-symlink file",
+            canon_path.display()
+        )));
+    }
+
+    let file = match File::open(&canon_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(RotatedReadError::Io(err)),
+    };
+
+    let post_meta = fs::symlink_metadata(&canon_path)?;
+    let fd_meta = file.metadata()?;
+    if post_meta.file_type().is_symlink() || !fd_meta.is_file() {
+        return Err(RotatedReadError::Forbidden(format!(
+            "log target `{}` violated regular-file check on open",
+            canon_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fd_meta.dev(), fd_meta.ino()) != (post_meta.dev(), post_meta.ino()) {
+            return Err(RotatedReadError::Forbidden(format!(
+                "log target `{}` changed inode during open",
+                canon_path.display()
+            )));
+        }
+    }
+
+    Ok(Some(file))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,9 +278,10 @@ pub fn collect_log_sources_info(
         .collect()
 }
 
-/// Streams a single rotated segment in `8 KB` chunks, scrubbing secrets BEFORE yielding lines.
+/// Streams a single rotated segment in `8 KB` chunks, re-validating against `allowed_roots` on open and scrubbing secrets BEFORE yielding lines.
 pub fn stream_redacted_lines<F>(
     seg: &RotatedSegment,
+    allowed_roots: &[PathBuf],
     total_inflated: &mut usize,
     max_total_inflated: usize,
     deadline: Instant,
@@ -213,7 +290,7 @@ pub fn stream_redacted_lines<F>(
 where
     F: FnMut(&str) -> bool,
 {
-    let mut reader = open_segment_reader(&seg.path, seg.compression)?;
+    let mut reader = open_segment_reader(&seg.path, allowed_roots, seg.compression)?;
     let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
     let mut redactor = InStreamRedactor::new();
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
@@ -258,6 +335,7 @@ where
 /// Streams a rotated segment as redacted UTF-8-safe byte chunks (used by S3 cold archive chunking).
 pub fn stream_redacted_bytes<F>(
     seg: &RotatedSegment,
+    allowed_roots: &[PathBuf],
     total_inflated: &mut usize,
     max_total_inflated: usize,
     deadline: Instant,
@@ -266,7 +344,7 @@ pub fn stream_redacted_bytes<F>(
 where
     F: FnMut(&[u8]),
 {
-    let mut reader = open_segment_reader(&seg.path, seg.compression)?;
+    let mut reader = open_segment_reader(&seg.path, allowed_roots, seg.compression)?;
     let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
     let mut redactor = InStreamRedactor::new();
 
@@ -330,9 +408,12 @@ where
 
 fn open_segment_reader(
     path: &Path,
+    allowed_roots: &[PathBuf],
     compression: RotatedCompression,
 ) -> Result<Box<dyn Read>, RotatedReadError> {
-    let mut file = File::open(path)?;
+    let mut file = open_jailed_regular_file(path, allowed_roots)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "rotated log segment disappeared")
+    })?;
     match compression {
         RotatedCompression::Plain => Ok(Box::new(BufReader::with_capacity(
             STREAM_READ_CHUNK_BYTES,
@@ -681,6 +762,7 @@ mod tests {
         for seg in &segs {
             stream_redacted_lines(
                 seg,
+                std::slice::from_ref(&dir),
                 &mut total,
                 MAX_ROTATED_INFLATE_BYTES,
                 Instant::now() + Duration::from_secs(4),
@@ -699,6 +781,7 @@ mod tests {
         let mut bomb_total = 0usize;
         let err = stream_redacted_lines(
             &segs[0],
+            std::slice::from_ref(&dir),
             &mut bomb_total,
             1024,
             Instant::now() + Duration::from_secs(4),

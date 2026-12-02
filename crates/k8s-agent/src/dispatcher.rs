@@ -379,13 +379,21 @@ impl AgentDispatcher {
         self
     }
 
-    /// Updates `(workspace_id, node_id)` in place (used after mTLS enrollment or WS `101` handshake).
+    /// Updates `(workspace_id, node_id)` in place (used after mTLS enrollment or WS `101` handshake), refusing cross-workspace overwrites.
     pub fn set_node_identity(&self, workspace_id: WorkspaceId, node_id: NodeId) {
         let mut guard = self
             .identity
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = (workspace_id, Some(node_id));
+        if guard.0 != workspace_id {
+            tracing::warn!(
+                configured_workspace_id = %guard.0,
+                incoming_workspace_id = %workspace_id,
+                "ignoring node identity update for mismatched workspace_id"
+            );
+            return;
+        }
+        guard.1 = Some(node_id);
     }
 
     /// Returns current `(workspace_id, node_id)` identity known to this dispatcher.
@@ -431,6 +439,7 @@ impl AgentDispatcher {
         let watcher_handle = spawn_log_watcher(
             self.hostname.clone(),
             self.log_sources.clone(),
+            Arc::from(self.allowed_log_roots.as_slice()),
             Arc::clone(slab),
             producer,
             shutdown.child_token(),

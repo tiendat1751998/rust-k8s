@@ -18,6 +18,7 @@ use k8s_agent::config::{AgentConfig, MAX_LOG_SOURCES};
 use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler};
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::logs_query::binary_seek_until_probe_with_stats;
+use k8s_agent::logs_watcher::LogTailWatcher;
 use k8s_agent::tunnel_client::connect_once;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -838,5 +839,137 @@ async fn class3_s3_cold_archive_shipper_redaction_chunking_idempotency_and_ws_he
     ws_shutdown.cancel();
     let _ = tunnel_handle.await;
     let _ = ws_task.await;
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn class4_post_startup_symlink_and_junction_escape_rejected_everywhere() {
+    let base = temp_test_dir("m4b_class4_post_startup_jail");
+    let log_root = base.join("allowed_logs");
+    let outside_dir = base.join("outside");
+    fs::create_dir_all(&log_root).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_secret = outside_dir.join("secret.log");
+    fs::write(
+        &outside_secret,
+        "2026-12-01T12:00:00Z ERROR TOP_SECRET_LEAK_TOKEN_999\n",
+    )
+    .unwrap();
+
+    let late_mount = log_root.join("mount");
+    let late_file = late_mount.join("secret.log");
+
+    // 1. Configure and start BEFORE `mount` exists inside `log_root`
+    let cfg = AgentConfig::from_vars([
+        (
+            "CONTROL_PLANE_URL",
+            "ws://127.0.0.1:8080/api/v1/agents/tunnel",
+        ),
+        ("AGENT_AUTH_TOKEN", VALID_TOKEN),
+        ("AGENT_HOSTNAME", "edge-toctou-01"),
+        ("AGENT_OS_PAGE_SIZE", "4096"),
+        ("AGENT_ALLOWED_LOG_ROOTS", &log_root.to_string_lossy()),
+        ("AGENT_LOG_PATHS", &format!("late={}", late_file.display())),
+    ])
+    .unwrap();
+    let sources = cfg.try_resolve_log_sources().unwrap();
+    assert_eq!(sources.len(), 1);
+
+    let telemetry = Arc::new(AgentTelemetryState::new());
+    let dispatcher = Arc::new(
+        AgentDispatcher::try_from_config(&cfg, Arc::clone(&telemetry), sources.clone()).unwrap(),
+    );
+    let mut watcher =
+        LogTailWatcher::new_jailed("edge-toctou-01", sources, Arc::from([log_root.clone()]))
+            .unwrap();
+
+    // 2. AFTER startup, create directory symlink / NTFS junction `log_root/mount -> outside_dir`
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_dir, &late_mount).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &late_mount.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must create NTFS junction");
+    }
+
+    // 3. Re-validation on every open MUST block QueryLogs, QueryLogHistogram, AND LogTailWatcher
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let q_resp = dispatcher
+        .handle_command(
+            1,
+            AgentCommand::QueryLogs {
+                source: Some("late".to_owned()),
+                query: None,
+                limit: 50,
+                since: None,
+                until: None,
+                include_rotated: true,
+            },
+            out_tx.clone(),
+        )
+        .await;
+    match q_resp {
+        AgentResponse::Error { code, message } => {
+            assert_eq!(code, ErrorCode::Forbidden, "msg={message}");
+            assert!(!message.contains("TOP_SECRET_LEAK_TOKEN_999"));
+        }
+        other => panic!("QueryLogs must fail closed with Forbidden, got {other:?}"),
+    }
+
+    let h_resp = dispatcher
+        .handle_command(
+            2,
+            AgentCommand::QueryLogHistogram {
+                source: Some("late".to_owned()),
+                query: None,
+                window_secs: 300,
+                bucket_secs: 60,
+                since: None,
+                until: None,
+                include_rotated: true,
+            },
+            out_tx,
+        )
+        .await;
+    match h_resp {
+        AgentResponse::Error { code, message } => {
+            assert_eq!(code, ErrorCode::Forbidden, "msg={message}");
+            assert!(!message.contains("TOP_SECRET_LEAK_TOKEN_999"));
+        }
+        other => panic!("QueryLogHistogram must fail closed with Forbidden, got {other:?}"),
+    }
+
+    let mut tailed = Vec::new();
+    let poll_res = watcher.poll_lines(&mut tailed);
+    assert!(
+        poll_res.is_err(),
+        "LogTailWatcher::poll_lines must fail closed on post-startup escape"
+    );
+    assert!(
+        tailed.is_empty(),
+        "zero outside lines may leak into tailed slab: {tailed:?}"
+    );
+
+    // 4. Also assert mismatched x-workspace-id is ignored cleanly by dispatcher
+    let wrong_ws = WorkspaceId::new_v4();
+    let bogus_node = NodeId::new_v4();
+    dispatcher.set_node_identity(wrong_ws, bogus_node);
+    assert_eq!(dispatcher.node_identity().1, None);
+    assert_ne!(dispatcher.node_identity().0, wrong_ws);
+
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&late_mount);
     let _ = fs::remove_dir_all(&base);
 }

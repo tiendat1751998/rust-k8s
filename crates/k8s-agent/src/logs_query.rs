@@ -18,7 +18,8 @@ use crate::logs_ring::{
     LogRingSlab, MAX_HISTOGRAM_BUCKETS, parse_explicit_log_timestamp, parse_log_line_meta,
 };
 use crate::logs_rotated::{
-    MAX_ROTATED_INFLATE_BYTES, RotatedReadError, discover_rotated_segments, stream_redacted_lines,
+    MAX_ROTATED_INFLATE_BYTES, RotatedReadError, discover_rotated_segments,
+    open_jailed_regular_file, stream_redacted_lines,
 };
 use crate::logs_watcher::LogSourceSpec;
 
@@ -63,7 +64,8 @@ pub struct LogHistogramOptions<'a> {
     pub now: DateTime<Utc>,
 }
 
-/// Scans `sources` backward in `8 KB` chunks via `memchr` and merges chronologically via `BinaryHeap`.
+/// Scans `sources` backward in `8 KB` chunks via `memchr` (test/compat helper deriving `allowed_roots` from parents).
+#[cfg(any(test, feature = "test-support"))]
 pub fn query_files_reverse_8kb(
     sources: &[LogSourceSpec],
     source_filter: Option<&str>,
@@ -71,42 +73,33 @@ pub fn query_files_reverse_8kb(
     limit: u16,
     node_name: &str,
 ) -> anyhow::Result<(Vec<LogBatchItem>, bool)> {
-    query_files_reverse_8kb_with_limits(
-        sources,
-        source_filter,
-        query,
-        limit,
-        node_name,
-        MAX_SCAN_BYTES_PER_SOURCE,
-        SCAN_DEADLINE,
-    )
-}
-
-fn query_files_reverse_8kb_with_limits(
-    sources: &[LogSourceSpec],
-    source_filter: Option<&str>,
-    query: Option<&str>,
-    limit: u16,
-    node_name: &str,
-    max_scan_bytes: u64,
-    budget: Duration,
-) -> anyhow::Result<(Vec<LogBatchItem>, bool)> {
+    let mut derived_roots = Vec::new();
+    for spec in sources {
+        if let Some(parent) = spec.path.parent()
+            && !derived_roots.iter().any(|r| r == parent)
+        {
+            derived_roots.push(parent.to_path_buf());
+        }
+    }
     query_files_reverse_8kb_window(
         sources,
+        &derived_roots,
         source_filter,
         query,
         limit,
         node_name,
         None,
         None,
-        max_scan_bytes,
-        Instant::now() + budget,
+        MAX_SCAN_BYTES_PER_SOURCE,
+        Instant::now() + SCAN_DEADLINE,
     )
+    .map_err(|err| anyhow::anyhow!("{}", err.into_error_message()))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn query_files_reverse_8kb_window(
     sources: &[LogSourceSpec],
+    allowed_roots: &[PathBuf],
     source_filter: Option<&str>,
     query: Option<&str>,
     limit: u16,
@@ -115,7 +108,7 @@ fn query_files_reverse_8kb_window(
     until: Option<DateTime<Utc>>,
     max_scan_bytes: u64,
     deadline: Instant,
-) -> anyhow::Result<(Vec<LogBatchItem>, bool)> {
+) -> Result<(Vec<LogBatchItem>, bool), LogScanErr> {
     let cap = usize::from(limit.clamp(1, 100));
     let src_filter = source_filter.map(str::trim).filter(|s| !s.is_empty());
     let finder = query
@@ -128,16 +121,26 @@ fn query_files_reverse_8kb_window(
         if src_filter.is_some_and(|f| spec.source != f) {
             continue;
         }
-        if let Some(scanner) =
-            ReverseFileScanner::open(spec, idx, node_name, max_scan_bytes, deadline, since, until)?
-        {
+        if let Some(scanner) = ReverseFileScanner::open(
+            spec,
+            allowed_roots,
+            idx,
+            node_name,
+            max_scan_bytes,
+            deadline,
+            since,
+            until,
+        )? {
             scanners.push(scanner);
         }
     }
 
     let mut max_heap: BinaryHeap<MergeRecord> = BinaryHeap::with_capacity(scanners.len());
     for scanner in &mut scanners {
-        if let Some(rec) = scanner.next_match(finder.as_ref())? {
+        if let Some(rec) = scanner
+            .next_match(finder.as_ref())
+            .map_err(|err| LogScanErr::Internal(err.to_string()))?
+        {
             max_heap.push(rec);
         }
     }
@@ -150,7 +153,9 @@ fn query_files_reverse_8kb_window(
         let src_idx = newest.source_idx;
         min_heap.push(Reverse(newest));
         if let Some(scanner) = scanners.iter_mut().find(|s| s.source_idx == src_idx)
-            && let Some(next_rec) = scanner.next_match(finder.as_ref())?
+            && let Some(next_rec) = scanner
+                .next_match(finder.as_ref())
+                .map_err(|err| LogScanErr::Internal(err.to_string()))?
         {
             max_heap.push(next_rec);
         }
@@ -162,30 +167,6 @@ fn query_files_reverse_8kb_window(
         items.push(rec.item);
     }
     Ok((items, has_more))
-}
-
-/// Queries both the in-memory `4 MiB` slab and disk `log_sources` via `spawn_blocking`, merging up to `100` items.
-pub async fn execute_query_logs(
-    slab: Option<&Arc<Mutex<LogRingSlab>>>,
-    log_sources: &[LogSourceSpec],
-    node_name: &str,
-    source: Option<String>,
-    query: Option<String>,
-    limit: u16,
-) -> AgentResponse {
-    execute_query_logs_with_options(LogQueryOptions {
-        slab,
-        log_sources,
-        allowed_log_roots: &[],
-        node_name,
-        source,
-        query,
-        limit,
-        since: None,
-        until: None,
-        include_rotated: false,
-    })
-    .await
 }
 
 /// Windowed + rotated-capable `QueryLogs` execution (`since`/`until`, `O(log N)` binary seek, `.gz`/`.zst` streaming).
@@ -235,6 +216,7 @@ pub async fn execute_query_logs_with_options(opts: LogQueryOptions<'_>) -> Agent
             let deadline = Instant::now() + SCAN_DEADLINE;
             let (mut items, mut has_more) = query_files_reverse_8kb_window(
                 &sources,
+                &allowed_roots,
                 source.as_deref(),
                 query.as_deref(),
                 clamped,
@@ -243,8 +225,7 @@ pub async fn execute_query_logs_with_options(opts: LogQueryOptions<'_>) -> Agent
                 until,
                 MAX_SCAN_BYTES_PER_SOURCE,
                 deadline,
-            )
-            .map_err(|err| LogScanErr::Internal(err.to_string()))?;
+            )?;
 
             if include_rotated {
                 let (rot_items, rot_more) = query_rotated_segments_bounded(
@@ -396,14 +377,14 @@ pub async fn execute_query_log_histogram(opts: LogHistogramOptions<'_>) -> Agent
                 }
                 let Some(mut scanner) = ReverseFileScanner::open(
                     spec,
+                    &allowed_roots,
                     idx,
                     "",
                     MAX_SCAN_BYTES_PER_SOURCE,
                     deadline,
                     Some(effective_since),
                     Some(end_ts),
-                )
-                .map_err(|err| LogScanErr::Internal(err.to_string()))?
+                )?
                 else {
                     continue;
                 };
@@ -440,6 +421,7 @@ pub async fn execute_query_log_histogram(opts: LogHistogramOptions<'_>) -> Agent
                             .unwrap_or_else(Utc::now);
                         stream_redacted_lines(
                             &seg,
+                            &allowed_roots,
                             &mut total_inflated,
                             MAX_ROTATED_INFLATE_BYTES,
                             deadline,
@@ -499,6 +481,7 @@ fn record_histogram_hit(
 }
 
 enum LogScanErr {
+    Forbidden(String),
     InvalidInput(String),
     Timeout(String),
     Internal(String),
@@ -507,6 +490,7 @@ enum LogScanErr {
 impl LogScanErr {
     fn from_rotated(err: RotatedReadError) -> Self {
         match err {
+            RotatedReadError::Forbidden(msg) => Self::Forbidden(msg),
             RotatedReadError::DeadlineExceeded => Self::Timeout(err.to_string()),
             RotatedReadError::BombExceeded(_) | RotatedReadError::CorruptStream(_) => {
                 Self::InvalidInput(err.to_string())
@@ -515,8 +499,19 @@ impl LogScanErr {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn into_error_message(self) -> String {
+        match self {
+            Self::Forbidden(m) | Self::InvalidInput(m) | Self::Timeout(m) | Self::Internal(m) => m,
+        }
+    }
+
     fn into_agent_response(self) -> AgentResponse {
         match self {
+            Self::Forbidden(message) => AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message,
+            },
             Self::InvalidInput(message) => AgentResponse::Error {
                 code: ErrorCode::InvalidInput,
                 message,
@@ -570,6 +565,7 @@ fn query_rotated_segments_bounded(
                 DateTime::from_timestamp(seg.modified_epoch_secs, 0).unwrap_or_else(Utc::now);
             stream_redacted_lines(
                 &seg,
+                allowed_roots,
                 &mut total_inflated,
                 MAX_ROTATED_INFLATE_BYTES,
                 deadline,
@@ -651,7 +647,6 @@ pub fn binary_seek_until_probe_with_stats(
 
     let mut low = 0u64;
     let mut high = file_len;
-    let mut best_le_end: Option<u64> = None;
 
     while high.saturating_sub(low) > (SCAN_CHUNK_BYTES as u64 * 2) && seeks < MAX_BINARY_SEEK_PROBES
     {
@@ -662,8 +657,6 @@ pub fn binary_seek_until_probe_with_stats(
                 if bounds.min_ts <= until && bounds.max_ts > until {
                     return Ok((bounds.block_end.min(file_len), seeks));
                 } else if bounds.max_ts <= until {
-                    best_le_end =
-                        Some(best_le_end.map_or(bounds.block_end, |b| b.max(bounds.block_end)));
                     let next_low = bounds.block_end.max(mid.saturating_add(1)).min(high);
                     if next_low <= low {
                         break;
@@ -679,7 +672,6 @@ pub fn binary_seek_until_probe_with_stats(
         }
     }
 
-    let _ = best_le_end;
     Ok((high.min(file_len), seeks))
 }
 
@@ -797,19 +789,22 @@ impl ReverseFileScanner {
     #[allow(clippy::too_many_arguments)]
     fn open(
         spec: &LogSourceSpec,
+        allowed_roots: &[PathBuf],
         source_idx: usize,
         node_name: &str,
         max_scan_bytes: u64,
         deadline: Instant,
         since: Option<DateTime<Utc>>,
         until: Option<DateTime<Utc>>,
-    ) -> anyhow::Result<Option<Self>> {
-        let mut file = match File::open(&spec.path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+    ) -> Result<Option<Self>, LogScanErr> {
+        let Some(mut file) = open_jailed_regular_file(&spec.path, allowed_roots)
+            .map_err(LogScanErr::from_rotated)?
+        else {
+            return Ok(None);
         };
-        let meta = file.metadata()?;
+        let meta = file
+            .metadata()
+            .map_err(|err| LogScanErr::Internal(err.to_string()))?;
         let file_len = meta.len();
         let fallback_ts = meta
             .modified()
@@ -819,13 +814,16 @@ impl ReverseFileScanner {
         let start_pos = if let Some(u) = until
             && file_len > BINARY_SEEK_MIN_BYTES
         {
-            binary_seek_until_probe_with_stats(&mut file, file_len, u)?.0
+            binary_seek_until_probe_with_stats(&mut file, file_len, u)
+                .map_err(|err| LogScanErr::Internal(err.to_string()))?
+                .0
         } else if let Some(s) = since
             && file_len > BINARY_SEEK_MIN_BYTES
         {
             let mut probe_buf = [0u8; PROBE_WINDOW_BYTES];
             let eof_off = file_len.saturating_sub(PROBE_WINDOW_BYTES as u64);
-            if let Some(bounds) = probe_window_at(&mut file, eof_off, file_len, &mut probe_buf)?
+            if let Some(bounds) = probe_window_at(&mut file, eof_off, file_len, &mut probe_buf)
+                .map_err(|err| LogScanErr::Internal(err.to_string()))?
                 && bounds.max_ts < s
             {
                 0
@@ -1160,16 +1158,22 @@ mod tests {
         )
         .unwrap();
 
-        let (single_items, _) = query_files_reverse_8kb(
+        let (single_items, _) = query_files_reverse_8kb_window(
             &[LogSourceSpec {
                 path: single_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             None,
             50,
             "edge-pem",
+            None,
+            None,
+            MAX_SCAN_BYTES_PER_SOURCE,
+            Instant::now() + SCAN_DEADLINE,
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert_eq!(single_items.len(), 4);
         assert!(single_items[0].line.contains("innocent-before-1"));
@@ -1190,16 +1194,22 @@ mod tests {
             ),
         )
         .unwrap();
-        let (unclosed_items, _) = query_files_reverse_8kb(
+        let (unclosed_items, _) = query_files_reverse_8kb_window(
             &[LogSourceSpec {
                 path: unclosed_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             None,
             50,
             "edge-pem",
+            None,
+            None,
+            MAX_SCAN_BYTES_PER_SOURCE,
+            Instant::now() + SCAN_DEADLINE,
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert_eq!(unclosed_items.len(), 2);
         assert!(unclosed_items[0].line.contains("before-unclosed"));
@@ -1225,16 +1235,22 @@ mod tests {
             ),
         )
         .unwrap();
-        let (b64_items, _) = query_files_reverse_8kb(
+        let (b64_items, _) = query_files_reverse_8kb_window(
             &[LogSourceSpec {
                 path: b64_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             None,
             50,
             "edge-cap",
+            None,
+            None,
+            MAX_SCAN_BYTES_PER_SOURCE,
+            Instant::now() + SCAN_DEADLINE,
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert_eq!(b64_items.len(), 3);
         assert!(b64_items[0].line.contains("normal-above"));
@@ -1254,18 +1270,22 @@ mod tests {
             }
             f.flush().unwrap();
         }
-        let (capped_items, capped_more) = query_files_reverse_8kb_with_limits(
+        let (capped_items, capped_more) = query_files_reverse_8kb_window(
             &[LogSourceSpec {
                 path: large_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             Some("never_found_token"),
             50,
             "edge-cap",
+            None,
+            None,
             32 * 1024,
-            Duration::from_secs(4),
+            Instant::now() + Duration::from_secs(4),
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert!(capped_items.is_empty());
         assert!(capped_more);
@@ -1281,16 +1301,22 @@ mod tests {
             writeln!(f, "LATESTTOKEN999").unwrap();
             f.flush().unwrap();
         }
-        let (ov_items, ov_more) = query_files_reverse_8kb(
+        let (ov_items, ov_more) = query_files_reverse_8kb_window(
             &[LogSourceSpec {
                 path: overflow_b64_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             None,
             10,
             "edge-cap",
+            None,
+            None,
+            MAX_SCAN_BYTES_PER_SOURCE,
+            Instant::now() + SCAN_DEADLINE,
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert_eq!(ov_items.len(), 10);
         assert!(ov_more);
@@ -1327,6 +1353,7 @@ mod tests {
                 path: log_path,
                 source: "svc".into(),
             }],
+            std::slice::from_ref(&dir),
             None,
             None,
             50,
@@ -1336,6 +1363,7 @@ mod tests {
             MAX_SCAN_BYTES_PER_SOURCE,
             Instant::now() + SCAN_DEADLINE,
         )
+        .map_err(|e| anyhow::anyhow!(e.into_error_message()))
         .unwrap();
         assert_eq!(items.len(), 10);
         assert!(items[0].line.contains("contig-seq=1100"));

@@ -243,13 +243,21 @@ where
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<NodeId>().ok())
     {
-        let ws_id = resp
+        if let Some(hdr_ws) = resp
             .headers()
             .get("x-workspace-id")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<WorkspaceId>().ok())
-            .unwrap_or(config.workspace_id);
-        handler.on_tunnel_handshake(ws_id, node_id);
+            && hdr_ws != config.workspace_id
+        {
+            tracing::warn!(
+                expected_workspace_id = %config.workspace_id,
+                header_workspace_id = %hdr_ws,
+                "ignoring mismatched x-workspace-id header on WebSocket tunnel upgrade"
+            );
+        } else {
+            handler.on_tunnel_handshake(config.workspace_id, node_id);
+        }
     }
 
     telemetry.set_tunnel_connected(true);

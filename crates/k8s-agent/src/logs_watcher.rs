@@ -16,6 +16,7 @@ pub use crate::logs_coalesce::{
     COALESCE_BURST_WINDOW, COALESCE_FLUSH_TICK, LOG_CHANNEL_CAPACITY, LogCoalescer, LogProducer,
 };
 use crate::logs_ring::{LOG_RING_SLAB_BYTES, LogRingSlab, parse_log_line_meta};
+use crate::logs_rotated::open_jailed_regular_file;
 
 pub const READ_CHUNK_BYTES: usize = 8192;
 pub const MAX_POLL_BYTES_PER_FILE: usize = 256 * 1024;
@@ -42,6 +43,7 @@ struct FileIdentity {
 
 struct TailedFile {
     spec: LogSourceSpec,
+    allowed_roots: Arc<[PathBuf]>,
     file: Option<File>,
     offset: u64,
     identity: Option<FileIdentity>,
@@ -51,13 +53,14 @@ struct TailedFile {
 }
 
 impl TailedFile {
-    fn new(spec: LogSourceSpec) -> anyhow::Result<Self> {
+    fn new(spec: LogSourceSpec, allowed_roots: Arc<[PathBuf]>) -> anyhow::Result<Self> {
         let read_buf: Box<[u8; READ_CHUNK_BYTES]> = vec![0u8; READ_CHUNK_BYTES]
             .into_boxed_slice()
             .try_into()
             .map_err(|_| anyhow::anyhow!("read buffer allocation length mismatch"))?;
         Ok(Self {
             spec,
+            allowed_roots,
             file: None,
             offset: 0,
             identity: None,
@@ -85,8 +88,26 @@ impl TailedFile {
             return Ok(!hit_eof);
         }
 
-        let path_meta = match fs::metadata(&self.spec.path) {
-            Ok(meta) => Some(meta),
+        if let Err(err) = crate::backup::path_jail::validate_contained_path(
+            &self.spec.path,
+            &self.allowed_roots,
+            "AGENT_ALLOWED_LOG_ROOTS",
+        ) {
+            self.reset_state();
+            return Err(err.into());
+        }
+
+        let path_meta = match fs::symlink_metadata(&self.spec.path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    self.reset_state();
+                    anyhow::bail!(
+                        "symlink log path `{}` rejected at poll boundary",
+                        self.spec.path.display()
+                    );
+                }
+                Some(meta)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
         };
@@ -134,10 +155,8 @@ impl TailedFile {
     }
 
     fn try_open_initial(&mut self) -> anyhow::Result<bool> {
-        let mut f = match File::open(&self.spec.path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
+        let Some(mut f) = open_jailed_regular_file(&self.spec.path, &self.allowed_roots)? else {
+            return Ok(false);
         };
         let meta = f.metadata()?;
         let mut start_offset = meta.len().saturating_sub(LOG_RING_SLAB_BYTES as u64);
@@ -164,10 +183,8 @@ impl TailedFile {
     }
 
     fn try_open_fresh(&mut self) -> anyhow::Result<bool> {
-        let mut f = match File::open(&self.spec.path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
+        let Some(mut f) = open_jailed_regular_file(&self.spec.path, &self.allowed_roots)? else {
+            return Ok(false);
         };
         let meta = f.metadata()?;
         self.offset = 0;
@@ -207,7 +224,8 @@ impl TailedFile {
             }
             if let Some(ref id) = self.identity
                 && !id.prefix.is_empty()
-                && read_file_prefix(&self.spec.path, id.prefix.len())? != id.prefix
+                && read_file_prefix(&self.spec.path, &self.allowed_roots, id.prefix.len())?
+                    != id.prefix
             {
                 return Ok(true);
             }
@@ -347,8 +365,14 @@ fn capture_identity(file: &mut File, meta: &Metadata) -> anyhow::Result<FileIden
 }
 
 #[cfg(not(unix))]
-fn read_file_prefix(path: &std::path::Path, max_len: usize) -> anyhow::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
+fn read_file_prefix(
+    path: &std::path::Path,
+    allowed_roots: &[PathBuf],
+    max_len: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let Some(mut f) = open_jailed_regular_file(path, allowed_roots)? else {
+        return Ok(Vec::new());
+    };
     let mut buf = vec![0u8; max_len];
     let n = f.read(&mut buf)?;
     buf.truncate(n);
@@ -362,10 +386,27 @@ pub struct LogTailWatcher {
 }
 
 impl LogTailWatcher {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(node_name: impl Into<String>, sources: Vec<LogSourceSpec>) -> anyhow::Result<Self> {
+        let mut derived_roots = Vec::new();
+        for spec in &sources {
+            if let Some(parent) = spec.path.parent()
+                && !derived_roots.iter().any(|r| r == parent)
+            {
+                derived_roots.push(parent.to_path_buf());
+            }
+        }
+        Self::new_jailed(node_name, sources, Arc::from(derived_roots))
+    }
+
+    pub fn new_jailed(
+        node_name: impl Into<String>,
+        sources: Vec<LogSourceSpec>,
+        allowed_roots: Arc<[PathBuf]>,
+    ) -> anyhow::Result<Self> {
         let mut files = Vec::with_capacity(sources.len());
         for spec in sources {
-            files.push(TailedFile::new(spec)?);
+            files.push(TailedFile::new(spec, Arc::clone(&allowed_roots))?);
         }
         Ok(Self {
             node_name: node_name.into(),
@@ -393,15 +434,17 @@ impl LogTailWatcher {
 pub fn spawn_log_watcher(
     node_name: String,
     sources: Vec<LogSourceSpec>,
+    allowed_roots: Arc<[PathBuf]>,
     slab: Arc<Mutex<LogRingSlab>>,
     producer: LogProducer,
     shutdown: CancellationToken,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let mut watcher = LogTailWatcher::new(node_name, sources.clone())?;
+    let mut watcher =
+        LogTailWatcher::new_jailed(node_name, sources.clone(), allowed_roots.clone())?;
     let (wake_tx, mut wake_rx) = mpsc::channel::<()>(64);
 
     #[cfg(unix)]
-    let fs_watcher = start_unix_notify_watcher(&sources, wake_tx.clone())?;
+    let fs_watcher = start_unix_notify_watcher(&sources, &allowed_roots, wake_tx.clone())?;
     #[cfg(not(unix))]
     let fs_watcher = Some(wake_tx);
 
@@ -484,13 +527,15 @@ fn commit_item(slab: &Arc<Mutex<LogRingSlab>>, producer: &LogProducer, item: Log
 #[cfg(unix)]
 fn start_unix_notify_watcher(
     sources: &[LogSourceSpec],
+    allowed_roots: &[PathBuf],
     wake_tx: mpsc::Sender<()>,
 ) -> anyhow::Result<Option<notify::RecommendedWatcher>> {
     use std::collections::HashSet;
     use std::path::Path;
 
+    use crate::backup::path_jail::validate_contained_path;
     use notify::{RecursiveMode, Watcher};
-    if sources.is_empty() {
+    if sources.is_empty() || allowed_roots.is_empty() {
         return Ok(None);
     }
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -507,8 +552,12 @@ fn start_unix_notify_watcher(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if watched_dirs.insert(dir) && dir.exists() {
-            watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        let Ok(canon_dir) = validate_contained_path(dir, allowed_roots, "AGENT_ALLOWED_LOG_ROOTS")
+        else {
+            continue;
+        };
+        if watched_dirs.insert(canon_dir.clone()) && canon_dir.exists() {
+            watcher.watch(&canon_dir, RecursiveMode::NonRecursive)?;
         }
     }
     Ok(Some(watcher))
@@ -538,12 +587,14 @@ mod tests {
             }
             f.flush().unwrap();
         }
-        let mut watcher = LogTailWatcher::new(
+        let roots: Arc<[PathBuf]> = Arc::from([dir.clone()]);
+        let mut watcher = LogTailWatcher::new_jailed(
             "edge-cap-01",
             vec![LogSourceSpec {
                 path: path.clone(),
                 source: "docker:api".into(),
             }],
+            Arc::clone(&roots),
         )
         .unwrap();
 
@@ -566,12 +617,13 @@ mod tests {
             }
             f.flush().unwrap();
         }
-        let mut wide_watcher = LogTailWatcher::new(
+        let mut wide_watcher = LogTailWatcher::new_jailed(
             "edge-cap-01",
             vec![LogSourceSpec {
                 path: wide_path,
                 source: "docker:api".into(),
             }],
+            roots,
         )
         .unwrap();
         let mut w1 = Vec::new();

@@ -2,6 +2,7 @@
 
 mod aws;
 mod k8s;
+mod logs;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use common::{
-    IpCidr, P256SigningKey, ValidatedUnitName, WorkspaceId, extract_cert_metadata,
+    IpCidr, NodeId, P256SigningKey, ValidatedUnitName, WorkspaceId, extract_cert_metadata,
     parse_enroll_token, parse_node_spiffe_uri, verify_cert_matches_key,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -35,10 +36,12 @@ use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
 pub use k8s::DEFAULT_K8S_SA_DIR;
+pub use logs::{
+    DEFAULT_ALLOWED_LOG_ROOTS, DEFAULT_LOG_FILTER, DEFAULT_LOG_PATHS, LogArchiveAgentConfig,
+    MAX_LOG_SOURCES,
+};
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
-pub const DEFAULT_LOG_FILTER: &str = "info,k8s_agent=info";
-pub const DEFAULT_LOG_PATHS: [&str; 2] = ["/var/log/syslog", "/var/log/messages"];
 pub const DEFAULT_DOCKER_SOCK_PATH: &str = "/var/run/docker.sock";
 pub const DEFAULT_PROC_ROOT: &str = "/proc";
 pub const DEFAULT_ROOT_MOUNT: &str = "/";
@@ -75,6 +78,7 @@ pub struct AgentConfig {
     pub mtls_cert_dir: PathBuf,
     pub ca_cert_path: Option<PathBuf>,
     pub workspace_id: WorkspaceId,
+    pub node_id: Option<NodeId>,
     pub health_bind: SocketAddr,
     pub enable_host_shell: bool,
     pub hostname: String,
@@ -83,6 +87,7 @@ pub struct AgentConfig {
     pub aws_creds: AwsEnvConfig,
     pub allowed_volume_roots: Vec<PathBuf>,
     pub allowed_local_nfs_roots: Vec<PathBuf>,
+    pub allowed_log_roots: Vec<PathBuf>,
     pub allowed_systemd_units: Vec<String>,
     pub k8s_allow_cidrs: Vec<IpCidr>,
     pub k8s_in_cluster: bool,
@@ -90,6 +95,7 @@ pub struct AgentConfig {
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
+    pub log_archive: LogArchiveAgentConfig,
     pub docker_sock_path: PathBuf,
     pub proc_root: PathBuf,
     pub root_mount: PathBuf,
@@ -163,6 +169,7 @@ impl AgentConfig {
         let raw_aws_id = map.remove("AWS_ACCESS_KEY_ID");
         let raw_aws_secret = map.remove("AWS_SECRET_ACCESS_KEY");
         let raw_aws_region = map.remove("AWS_REGION");
+        let aws_region_fallback = raw_aws_region.clone();
         let raw_aws_endpoint = map
             .remove("AWS_ENDPOINT_URL")
             .or_else(|| map.remove("S3_ENDPOINT_URL"));
@@ -182,6 +189,8 @@ impl AgentConfig {
             s3_part_size_bytes,
         )?;
 
+        let env_node_id = logs::parse_optional_node_id(map.remove("AGENT_NODE_ID"))?;
+        let node_id = env_node_id.or(resolved_auth.node_id);
         let allowed_volume_roots = parse_path_list(
             map.remove("AGENT_ALLOWED_VOLUME_ROOTS"),
             "AGENT_ALLOWED_VOLUME_ROOTS",
@@ -190,6 +199,8 @@ impl AgentConfig {
             map.remove("AGENT_ALLOWED_LOCAL_NFS_ROOTS"),
             "AGENT_ALLOWED_LOCAL_NFS_ROOTS",
         )?;
+        let allowed_log_roots =
+            logs::parse_allowed_log_roots(map.remove("AGENT_ALLOWED_LOG_ROOTS"))?;
         let allowed_systemd_units =
             parse_allowed_systemd_units(map.remove("AGENT_ALLOWED_SYSTEMD_UNITS"))?;
         let k8s_allow_cidrs = k8s::parse_k8s_allow_cidrs(map.remove("AGENT_K8S_ALLOW_CIDRS"))?;
@@ -203,8 +214,9 @@ impl AgentConfig {
             DEFAULT_K8S_SA_DIR,
             "AGENT_K8S_SA_DIR",
         )?;
-        let log_filter = parse_log_filter(map.remove("RUST_LOG"))?;
-        let (log_paths, log_paths_explicit) = parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
+        let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
+        let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
+        let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
         let docker_sock_path = parse_path_default(
             map.remove("AGENT_DOCKER_SOCK"),
             DEFAULT_DOCKER_SOCK_PATH,
@@ -281,6 +293,7 @@ impl AgentConfig {
             mtls_cert_dir,
             ca_cert_path,
             workspace_id: resolved_auth.workspace_id,
+            node_id,
             health_bind,
             enable_host_shell,
             hostname,
@@ -289,6 +302,7 @@ impl AgentConfig {
             aws_creds,
             allowed_volume_roots,
             allowed_local_nfs_roots,
+            allowed_log_roots,
             allowed_systemd_units,
             k8s_allow_cidrs,
             k8s_in_cluster,
@@ -296,6 +310,7 @@ impl AgentConfig {
             log_filter,
             log_paths,
             log_paths_explicit,
+            log_archive,
             docker_sock_path,
             proc_root,
             root_mount,
@@ -314,16 +329,25 @@ impl AgentConfig {
         self.auth_token.as_ref().map(ExposeSecret::expose_secret)
     }
 
-    /// Resolves startup log specs, skipping absent default files while keeping explicit entries.
+    /// Resolves startup log specs (exact + 1-level wildcards, jailed inside `AGENT_ALLOWED_LOG_ROOTS`, capped at 64).
     pub fn resolve_log_sources(&self) -> Vec<LogSourceSpec> {
-        if self.log_paths_explicit {
-            return self.log_paths.clone();
-        }
-        self.log_paths
-            .iter()
-            .filter(|spec| spec.path.exists())
-            .cloned()
-            .collect()
+        logs::resolve_log_sources_jailed(
+            &self.log_paths,
+            self.log_paths_explicit,
+            &self.allowed_log_roots,
+            false,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Resolves log sources strictly, returning an error if an explicit path violates `AGENT_ALLOWED_LOG_ROOTS`.
+    pub fn try_resolve_log_sources(&self) -> anyhow::Result<Vec<LogSourceSpec>> {
+        logs::resolve_log_sources_jailed(
+            &self.log_paths,
+            self.log_paths_explicit,
+            &self.allowed_log_roots,
+            true,
+        )
     }
 }
 
@@ -342,11 +366,13 @@ impl fmt::Debug for AgentConfig {
             .field("mtls_cert_dir", &self.mtls_cert_dir)
             .field("ca_cert_path", &self.ca_cert_path)
             .field("workspace_id", &self.workspace_id)
+            .field("node_id", &self.node_id)
             .field("health_bind", &self.health_bind)
             .field("enable_host_shell", &self.enable_host_shell)
             .field("hostname", &self.hostname)
             .field("allowed_volume_roots", &self.allowed_volume_roots)
             .field("allowed_local_nfs_roots", &self.allowed_local_nfs_roots)
+            .field("allowed_log_roots", &self.allowed_log_roots)
             .field("allowed_systemd_units", &self.allowed_systemd_units)
             .field("k8s_allow_cidrs", &self.k8s_allow_cidrs)
             .field("k8s_in_cluster", &self.k8s_in_cluster)
@@ -355,6 +381,7 @@ impl fmt::Debug for AgentConfig {
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)
             .field("log_paths_explicit", &self.log_paths_explicit)
+            .field("log_archive", &self.log_archive)
             .field("docker_sock_path", &self.docker_sock_path)
             .field("proc_root", &self.proc_root)
             .field("root_mount", &self.root_mount)
@@ -375,6 +402,7 @@ struct ResolvedAgentAuth {
     auth_token: Option<SecretString>,
     enroll_token: Option<SecretString>,
     workspace_id: WorkspaceId,
+    node_id: Option<NodeId>,
 }
 
 fn resolve_agent_auth(
@@ -408,19 +436,22 @@ fn resolve_agent_auth(
                 auth_token,
                 enroll_token,
                 workspace_id: a,
+                node_id: None,
             })
         }
         (Some(ws), None) | (None, Some(ws)) => Ok(ResolvedAgentAuth {
             auth_token,
             enroll_token,
             workspace_id: ws,
+            node_id: None,
         }),
         (None, None) => {
-            let ws = workspace_from_persisted_cert(mtls_cert_dir)?;
+            let (ws, nid) = workspace_and_node_from_persisted_cert(mtls_cert_dir)?;
             Ok(ResolvedAgentAuth {
                 auth_token: None,
                 enroll_token: None,
                 workspace_id: ws,
+                node_id: Some(nid),
             })
         }
     }
@@ -480,7 +511,9 @@ pub(crate) fn read_regular_cert_pem(cert_path: &Path) -> anyhow::Result<String> 
     })
 }
 
-fn workspace_from_persisted_cert(cert_dir: &Path) -> anyhow::Result<WorkspaceId> {
+fn workspace_and_node_from_persisted_cert(
+    cert_dir: &Path,
+) -> anyhow::Result<(WorkspaceId, NodeId)> {
     recover_cert_dir_on_disk(cert_dir)?;
     let cert_path = cert_dir.join("client.crt");
     let key_path = cert_dir.join("client.key");
@@ -505,13 +538,13 @@ fn workspace_from_persisted_cert(cert_dir: &Path) -> anyhow::Result<WorkspaceId>
         "persisted client certificate at {} must contain exactly 1 SPIFFE SAN URI",
         cert_path.display()
     );
-    let (ws_id, _node_id) = parse_node_spiffe_uri(&meta.spiffe_ids[0]).map_err(|err| {
+    let (ws_id, node_id) = parse_node_spiffe_uri(&meta.spiffe_ids[0]).map_err(|err| {
         anyhow::anyhow!(
             "persisted client certificate at {} has invalid node SPIFFE SAN URI: {err}",
             cert_path.display()
         )
     })?;
-    Ok(ws_id)
+    Ok((ws_id, node_id))
 }
 
 pub fn parse_workspace_from_token(token: &str) -> Result<WorkspaceId, ConfigError> {
@@ -751,58 +784,6 @@ fn parse_bool_default(
     }
 }
 
-fn parse_log_filter(raw: Option<String>) -> anyhow::Result<String> {
-    let filter = trimmed_non_empty(raw).unwrap_or_else(|| DEFAULT_LOG_FILTER.to_owned());
-    tracing_subscriber::EnvFilter::try_new(&filter)
-        .with_context(|| format!("RUST_LOG directive '{filter}' is invalid"))?;
-    Ok(filter)
-}
-
-fn parse_log_paths(raw: Option<String>) -> anyhow::Result<(Vec<LogSourceSpec>, bool)> {
-    let Some(trimmed) = trimmed_non_empty(raw) else {
-        let defaults = DEFAULT_LOG_PATHS
-            .into_iter()
-            .map(|p| LogSourceSpec {
-                source: format!("host:{p}"),
-                path: PathBuf::from(p),
-            })
-            .collect();
-        return Ok((defaults, false));
-    };
-    let parsed = trimmed
-        .split(',')
-        .map(parse_log_entry)
-        .collect::<anyhow::Result<Vec<LogSourceSpec>>>()?;
-    Ok((parsed, true))
-}
-
-fn parse_log_entry(segment: &str) -> anyhow::Result<LogSourceSpec> {
-    let entry = segment.trim();
-    ensure!(
-        !entry.is_empty(),
-        "AGENT_LOG_PATHS must not contain empty entries"
-    );
-    ensure!(
-        !entry.contains('\0'),
-        "AGENT_LOG_PATHS must not contain NUL bytes"
-    );
-    let (source, path) = match entry.split_once('=') {
-        Some((src, path)) => {
-            let (s, p) = (src.trim(), path.trim());
-            ensure!(
-                !s.is_empty() && !p.is_empty(),
-                "AGENT_LOG_PATHS source=path must be non-empty"
-            );
-            (s.to_owned(), p)
-        }
-        None => (format!("host:{entry}"), entry),
-    };
-    Ok(LogSourceSpec {
-        source,
-        path: PathBuf::from(path),
-    })
-}
-
 fn parse_optional_path(raw: Option<String>, var_name: &str) -> anyhow::Result<Option<PathBuf>> {
     let Some(val) = trimmed_non_empty(raw) else {
         return Ok(None);
@@ -1040,25 +1021,6 @@ mod tests {
         assert!(!cfg.enable_host_shell);
         assert_eq!(cfg.workspace_id.to_string(), VALID_WS);
         assert_eq!(cfg.hostname, "edge-unit-01");
-        assert_eq!(cfg.log_filter, DEFAULT_LOG_FILTER);
-        assert!(!cfg.log_paths_explicit);
-        assert_eq!(
-            cfg.log_paths,
-            vec![
-                LogSourceSpec {
-                    source: "host:/var/log/syslog".to_owned(),
-                    path: PathBuf::from("/var/log/syslog"),
-                },
-                LogSourceSpec {
-                    source: "host:/var/log/messages".to_owned(),
-                    path: PathBuf::from("/var/log/messages"),
-                },
-            ]
-        );
-        assert_eq!(
-            cfg.resolve_log_sources().len(),
-            cfg.log_paths.iter().filter(|s| s.path.exists()).count()
-        );
         assert_eq!(cfg.docker_sock_path, PathBuf::from("/var/run/docker.sock"));
         assert_eq!(cfg.proc_root, PathBuf::from("/proc"));
         assert_eq!(cfg.root_mount, PathBuf::from("/"));
@@ -1281,8 +1243,6 @@ mod tests {
     fn externalized_overrides_and_numeric_bounds_are_enforced() {
         let mut vars = valid_vars();
         vars.extend([
-            ("RUST_LOG", "warn,k8s_agent=debug"),
-            ("AGENT_LOG_PATHS", "api=/var/log/a.log, /var/log/b.log"),
             ("AGENT_DOCKER_SOCK", "/run/user/1000/docker.sock"),
             ("AGENT_PROC_ROOT", "/host/proc"),
             ("AGENT_ROOT_MOUNT", "/host"),
@@ -1299,20 +1259,6 @@ mod tests {
             ("AGENT_OS_PAGE_SIZE", "65536"),
         ]);
         let cfg = AgentConfig::from_vars(vars).unwrap();
-        let expected_logs = vec![
-            LogSourceSpec {
-                source: "api".to_owned(),
-                path: PathBuf::from("/var/log/a.log"),
-            },
-            LogSourceSpec {
-                source: "host:/var/log/b.log".to_owned(),
-                path: PathBuf::from("/var/log/b.log"),
-            },
-        ];
-        assert_eq!(cfg.log_filter, "warn,k8s_agent=debug");
-        assert!(cfg.log_paths_explicit);
-        assert_eq!(cfg.log_paths, expected_logs);
-        assert_eq!(cfg.resolve_log_sources(), expected_logs);
         assert_eq!(
             cfg.docker_sock_path,
             PathBuf::from("/run/user/1000/docker.sock")
@@ -1336,10 +1282,6 @@ mod tests {
         assert_eq!(cfg.os_page_size, 65536);
 
         for (k, v) in [
-            ("AGENT_LOG_PATHS", "/var/log/a.log, , /var/log/b.log"),
-            ("AGENT_LOG_PATHS", "=/var/log/a.log"),
-            ("AGENT_LOG_PATHS", "api="),
-            ("AGENT_LOG_PATHS", "api=/var/log/a\0.log"),
             ("AGENT_SECRETS_ENV_PATH", "/tmp/sec\0.env"),
             ("AGENT_METRICS_INTERVAL_SECS", "0"),
             ("AGENT_HEARTBEAT_INTERVAL_SECS", "0"),
@@ -1356,7 +1298,6 @@ mod tests {
             ("AGENT_S3_PART_SIZE_BYTES", "536870913"),
             ("AGENT_OS_PAGE_SIZE", "2048"),
             ("AGENT_OS_PAGE_SIZE", "12288"),
-            ("RUST_LOG", "invalid[[directive"),
         ] {
             let mut bad = valid_vars();
             bad.push((k, v));

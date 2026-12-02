@@ -118,7 +118,25 @@ impl LogRingSlab {
         query: Option<&str>,
         limit: u16,
     ) -> (Vec<LogBatchItem>, bool) {
-        self.query_bounded(source_filter, query, usize::from(limit.clamp(1, 100)))
+        self.query_window(source_filter, query, limit, None, None)
+    }
+
+    /// Queries intact slab records in chronological order within `[since, until]`, clamped to `1..=100`.
+    pub fn query_window(
+        &self,
+        source_filter: Option<&str>,
+        query: Option<&str>,
+        limit: u16,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> (Vec<LogBatchItem>, bool) {
+        self.query_bounded(
+            source_filter,
+            query,
+            usize::from(limit.clamp(1, 100)),
+            since,
+            until,
+        )
     }
 
     /// Queries up to `max_items` (clamped `<= 1000`) recent slab records for live `StreamLogs` tailing.
@@ -132,7 +150,7 @@ impl LogRingSlab {
         if cap == 0 {
             return Vec::new();
         }
-        self.query_bounded(source_filter, query, cap).0
+        self.query_bounded(source_filter, query, cap, None, None).0
     }
 
     fn query_bounded(
@@ -140,6 +158,8 @@ impl LogRingSlab {
         source_filter: Option<&str>,
         query: Option<&str>,
         cap: usize,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
     ) -> (Vec<LogBatchItem>, bool) {
         struct SlabRecordRef {
             pos: u64,
@@ -175,12 +195,17 @@ impl LogRingSlab {
                 break;
             }
 
-            let src_ok = match src_filter {
-                Some(filter) => {
-                    self.read_ring_slice(pos + HEADER_LEN as u64, &mut src_buf[..src_len]);
-                    std::str::from_utf8(&src_buf[..src_len]).is_ok_and(|src| src == filter)
+            let ts_ok = since.is_none_or(|s| ts >= s) && until.is_none_or(|u| ts <= u);
+            let src_ok = if ts_ok {
+                match src_filter {
+                    Some(filter) => {
+                        self.read_ring_slice(pos + HEADER_LEN as u64, &mut src_buf[..src_len]);
+                        std::str::from_utf8(&src_buf[..src_len]).is_ok_and(|src| src == filter)
+                    }
+                    None => true,
                 }
-                None => true,
+            } else {
+                false
             };
 
             if src_ok {
@@ -239,10 +264,38 @@ impl LogRingSlab {
         bucket_secs: u32,
         now: DateTime<Utc>,
     ) -> Vec<LogHistogramBucket> {
+        self.histogram_window(
+            source_filter,
+            query,
+            window_secs,
+            bucket_secs,
+            None,
+            None,
+            now,
+        )
+        .0
+    }
+
+    /// Aggregates `ERROR`, `WARN`, and `INFO` log counts within `[since, until]` and returns seen slab dedup hashes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn histogram_window(
+        &self,
+        source_filter: Option<&str>,
+        query: Option<&str>,
+        window_secs: u32,
+        bucket_secs: u32,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> (
+        Vec<LogHistogramBucket>,
+        std::collections::HashSet<(i64, String, String)>,
+    ) {
+        let end_ts = until.unwrap_or(now);
         let b_secs = bucket_secs.max(1);
         let w_secs = window_secs.max(1);
         let bucket_count = w_secs.div_ceil(b_secs).clamp(1, MAX_HISTOGRAM_BUCKETS) as usize;
-        let start_ts = now - ChronoDuration::seconds(i64::from(w_secs));
+        let start_ts = end_ts - ChronoDuration::seconds(i64::from(w_secs));
 
         let mut buckets: Vec<LogHistogramBucket> = (0..bucket_count)
             .map(|idx| LogHistogramBucket {
@@ -252,6 +305,7 @@ impl LogRingSlab {
                 info_count: 0,
             })
             .collect();
+        let mut seen = std::collections::HashSet::new();
 
         let src_filter = source_filter.map(str::trim).filter(|s| !s.is_empty());
         let needle = query
@@ -277,22 +331,23 @@ impl LogRingSlab {
                 break;
             }
 
-            if ts >= start_ts && ts <= now {
+            if ts >= start_ts && ts <= end_ts && since.is_none_or(|s| ts >= s) {
                 self.read_ring_slice(pos + HEADER_LEN as u64, &mut src_buf[..src_len]);
                 let src_str = std::str::from_utf8(&src_buf[..src_len]).unwrap_or("");
                 if src_filter.is_none_or(|f| src_str == f) {
-                    let q_ok = match needle.as_ref() {
-                        Some(finder) => {
-                            line_buf.resize(line_len, 0);
-                            self.read_ring_slice(
-                                pos + (HEADER_LEN + src_len) as u64,
-                                &mut line_buf,
-                            );
-                            finder.find(&line_buf).is_some()
-                        }
-                        None => true,
-                    };
+                    line_buf.resize(line_len, 0);
+                    self.read_ring_slice(pos + (HEADER_LEN + src_len) as u64, &mut line_buf);
+                    let q_ok = needle
+                        .as_ref()
+                        .is_none_or(|finder| finder.find(&line_buf).is_some());
                     if q_ok {
+                        if seen.len() < 8192 {
+                            seen.insert((
+                                ts.timestamp_nanos_opt().unwrap_or(0),
+                                src_str.to_owned(),
+                                String::from_utf8_lossy(&line_buf).into_owned(),
+                            ));
+                        }
                         let elapsed = (ts - start_ts).num_seconds().max(0) as u64;
                         let idx = ((elapsed / u64::from(b_secs)) as usize).min(bucket_count - 1);
                         match level {
@@ -307,7 +362,7 @@ impl LogRingSlab {
             pos += rec_len;
         }
 
-        buckets
+        (buckets, seen)
     }
 
     fn write_ring_slice(&mut self, offset: u64, src: &[u8]) {
@@ -330,13 +385,17 @@ impl LogRingSlab {
     }
 }
 
-/// Extracts optional leading RFC-3339 timestamp and severity level from a scrubbed log line.
-pub fn parse_log_line_meta(line: &str, fallback_ts: DateTime<Utc>) -> (DateTime<Utc>, LogLevel) {
-    let ts = line
-        .split_ascii_whitespace()
+/// Extracts an explicit leading RFC-3339 timestamp from a log line, if present.
+pub fn parse_explicit_log_timestamp(line: &str) -> Option<DateTime<Utc>> {
+    line.split_ascii_whitespace()
         .next()
         .and_then(|tok| DateTime::parse_from_rfc3339(tok).ok())
-        .map_or(fallback_ts, |dt| dt.with_timezone(&Utc));
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Extracts optional leading RFC-3339 timestamp and severity level from a scrubbed log line.
+pub fn parse_log_line_meta(line: &str, fallback_ts: DateTime<Utc>) -> (DateTime<Utc>, LogLevel) {
+    let ts = parse_explicit_log_timestamp(line).unwrap_or(fallback_ts);
 
     let probe = &line.as_bytes()[..line.len().min(256)];
     let level = if contains_ascii_ci(probe, b"ERROR")

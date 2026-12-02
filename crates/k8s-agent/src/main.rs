@@ -80,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
     let initial_mtls = mtls::bootstrap_mtls_identity(&config)
         .await
         .context("bootstrapping k8s-agent mTLS identity")?;
+    if let Some(ref identity) = initial_mtls {
+        dispatcher.set_node_identity(identity.workspace_id, identity.node_id);
+    }
     let (mtls_state, renewal_handle) = if initial_mtls.is_some() {
         let state = Arc::new(RwLock::new(initial_mtls));
         let handle =

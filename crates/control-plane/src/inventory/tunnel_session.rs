@@ -140,10 +140,21 @@ pub async fn agent_tunnel_ws(
         });
     }
 
-    Ok(ws
+    let node_id_hdr = reserved.session.node_id.to_string();
+    let workspace_id_hdr = reserved.session.workspace_id.to_string();
+    let mut resp = ws
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
-        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved, mtls_serial)))
+        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved, mtls_serial));
+    if let Ok(val) = header::HeaderValue::from_str(&node_id_hdr) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-node-id"), val);
+    }
+    if let Ok(val) = header::HeaderValue::from_str(&workspace_id_hdr) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-workspace-id"), val);
+    }
+    Ok(resp)
 }
 
 async fn run_tunnel_session(

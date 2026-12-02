@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId } from 'vue';
+import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   addWorkspaceMember,
   createApiKey,
@@ -229,6 +229,13 @@ function isOwnActiveKey(key: ApiKeySummaryDto): boolean {
     Boolean(auth.user?.id && key.user_id === auth.user.id)
   );
 }
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    rotateTargetKey.value = null;
+  },
+);
 
 onUnmounted(() => {
   if (copyTimer) clearTimeout(copyTimer);

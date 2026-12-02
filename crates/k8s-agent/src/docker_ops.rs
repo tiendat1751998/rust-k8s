@@ -498,6 +498,45 @@ impl DockerOps {
         let _unused = dangling_only;
         runtime_unavailable()
     }
+
+    /// Queries Docker `GET /info` (`3s` timeout) for baseline metadata, degrading to `(None, None, None)` when unavailable.
+    pub async fn baseline_metadata(&self) -> (Option<String>, Option<String>, Option<String>) {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            match tokio::time::timeout(Duration::from_secs(3), docker.info()).await {
+                Ok(Ok(info)) => {
+                    let version = clean_docker_meta_field(info.server_version.as_deref());
+                    let storage = clean_docker_meta_field(info.driver.as_deref());
+                    let cgroup_str = info.cgroup_driver.map(|d| d.to_string());
+                    let cgroup = clean_docker_meta_field(cgroup_str.as_deref());
+                    return (version, storage, cgroup);
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "docker info failed during host baseline capture");
+                }
+                Err(_) => {
+                    tracing::debug!("docker info timed out during host baseline capture");
+                }
+            }
+        }
+        (None, None, None)
+    }
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn clean_docker_meta_field(raw: Option<&str>) -> Option<String> {
+    let val = raw?;
+    let redacted = InStreamRedactor::redact_str(val.trim());
+    let cleaned: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(128).collect())
+    }
 }
 
 /// Rejects empty DNS result sets or any resolved IP blocked by `common::is_ssrf_blocked_ip`.

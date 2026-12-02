@@ -10,7 +10,8 @@ use common::{
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng as _;
-use tokio::sync::{RwLock, Semaphore, mpsc};
+use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Bytes;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -105,6 +106,7 @@ pub async fn run_tunnel_client_with_mtls<H>(
         };
         let connected_start = Instant::now();
         let mut draining = false;
+        let mut rotated = false;
         match connect_once_with_mtls(
             &config,
             telemetry.clone(),
@@ -118,6 +120,10 @@ pub async fn run_tunnel_client_with_mtls<H>(
             Ok(SessionEndReason::Shutdown) => break,
             Ok(SessionEndReason::ServerDraining) => {
                 draining = true;
+                attempt = 0;
+            }
+            Ok(SessionEndReason::TokenRotated) => {
+                rotated = true;
                 attempt = 0;
             }
             Ok(reason) => {
@@ -142,6 +148,9 @@ pub async fn run_tunnel_client_with_mtls<H>(
         }
 
         telemetry.inc_reconnects();
+        if rotated {
+            continue;
+        }
         let delay = if draining {
             let jitter: f64 = rand::thread_rng().gen_range(0.0..=1.0);
             fast_reconnect_delay(jitter)
@@ -190,8 +199,13 @@ where
         .as_str()
         .into_client_request()
         .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
-    if let Some(token) = config.auth_token() {
-        let auth_header = HeaderValue::from_str(&format!("Bearer {token}"))
+    let live_token = handler.live_auth_token();
+    let reconnect_rx = live_token.as_ref().map(|live| live.subscribe_reconnect());
+    let active_token: Option<SecretString> = live_token
+        .and_then(|live| live.current_secret())
+        .or_else(|| config.auth_token.clone());
+    if let Some(ref token) = active_token {
+        let auth_header = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
             .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
         request.headers_mut().insert(AUTHORIZATION, auth_header);
     }
@@ -263,8 +277,16 @@ where
     telemetry.set_tunnel_connected(true);
     tracing::info!("outbound agent tunnel connected");
 
-    let result =
-        run_active_session(ws_stream, config, &telemetry, handler, client_cfg, shutdown).await;
+    let result = run_active_session(
+        ws_stream,
+        config,
+        &telemetry,
+        handler,
+        client_cfg,
+        reconnect_rx,
+        shutdown,
+    )
+    .await;
     telemetry.set_tunnel_connected(false);
     result
 }
@@ -290,6 +312,7 @@ async fn run_active_session<S, H>(
     telemetry: &AgentTelemetryState,
     handler: Arc<H>,
     client_cfg: TunnelClientConfig,
+    mut reconnect_rx: Option<watch::Receiver<u64>>,
     shutdown: CancellationToken,
 ) -> Result<SessionEndReason, TunnelConnectError>
 where
@@ -367,7 +390,26 @@ where
         loop {
             tokio::select! {
                 biased;
-                () = bridge_task_cancel.cancelled() => break,
+                () = bridge_task_cancel.cancelled() => {
+                    while let Ok(frame) = frame_rx.try_recv() {
+                        match bridge_tx.try_send(OutboundWsItem::Frame(frame)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(item)) => {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    bridge_tx.send(item),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    break;
+                }
                 maybe_frame = frame_rx.recv() => match maybe_frame {
                     Some(frame) => {
                         if bridge_tx.send(OutboundWsItem::Frame(frame)).await.is_err() {
@@ -410,6 +452,13 @@ where
                     tracing::debug!(error = %err, "failed to queue close frame on shutdown");
                 }
                 break Ok(SessionEndReason::Shutdown);
+            }
+            rotated = wait_for_reconnect_signal(&mut reconnect_rx), if reconnect_rx.is_some() => {
+                if rotated {
+                    tracing::info!("agent auth token rotated; flushing ack and reconnecting tunnel");
+                    break Ok(SessionEndReason::TokenRotated);
+                }
+                reconnect_rx = None;
             }
             res = metrics_rx.changed(), if metrics_open => {
                 match res {
@@ -498,19 +547,31 @@ where
         }
     };
 
-    bridge_cancel.cancel();
     active_streams.close_all();
+    bridge_cancel.cancel();
+    drop(frame_tx);
     if matches!(
         end_res,
         Ok(SessionEndReason::RemoteClosed | SessionEndReason::ServerDraining) | Err(_)
     ) {
         writer_cancel.cancel();
     }
-    drop(frame_tx);
-    drop(out_tx);
     if let Err(err) = bridge_handle.await {
         tracing::debug!(error = %err, "tunnel bridge task join error");
     }
+    if matches!(end_res, Ok(SessionEndReason::TokenRotated)) {
+        match tokio::time::timeout(Duration::from_secs(1), out_tx.send(OutboundWsItem::Close)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to queue close frame after token rotation");
+            }
+            Err(_) => {
+                tracing::debug!("timed out queueing close frame after token rotation");
+            }
+        }
+    }
+    drop(out_tx);
     match tokio::time::timeout(Duration::from_secs(2), &mut writer_handle).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -572,12 +633,18 @@ fn handle_inbound_frame<H>(
                 let resp = h
                     .handle_command_with_context(stream_id, req.cmd, tx.clone(), &reg)
                     .await;
+                let notify_token_rotated = matches!(
+                    resp,
+                    AgentResponse::AgentTokenRotated(ref ack) if ack.applied
+                );
                 let rpc_resp = RpcResponse { id: req.id, resp };
                 match TunnelFrame::encode_rpc_response(&rpc_resp) {
                     Ok(mut resp_frame) => {
                         resp_frame.stream_id = stream_id;
                         if let Err(err) = tx.send(resp_frame).await {
                             tracing::debug!(error = %err, "tunnel closed before RPC response sent");
+                        } else if notify_token_rotated && let Some(live) = h.live_auth_token() {
+                            live.notify_reconnect();
                         }
                     }
                     Err(err) => {
@@ -600,5 +667,12 @@ fn handle_inbound_frame<H>(
         | FrameKind::LogArchiveManifest => {
             let _unused = TUNNEL_PROTOCOL_VERSION;
         }
+    }
+}
+
+async fn wait_for_reconnect_signal(rx: &mut Option<watch::Receiver<u64>>) -> bool {
+    match rx {
+        Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
 }

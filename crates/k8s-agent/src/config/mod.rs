@@ -3,6 +3,7 @@
 mod aws;
 mod k8s;
 mod logs;
+pub mod token_file;
 
 use core::fmt;
 use std::collections::HashMap;
@@ -74,6 +75,7 @@ pub enum ConfigError {
 pub struct AgentConfig {
     pub control_plane_url: String,
     pub auth_token: Option<SecretString>,
+    pub token_file: Option<PathBuf>,
     pub enroll_token: Option<SecretString>,
     pub mtls_cert_dir: PathBuf,
     pub ca_cert_path: Option<PathBuf>,
@@ -135,9 +137,11 @@ impl AgentConfig {
         )?;
         let ca_cert_path =
             parse_optional_path(map.remove("AGENT_CA_CERT_PATH"), "AGENT_CA_CERT_PATH")?;
+        let token_file = token_file::parse_token_file_path(map.remove("AGENT_TOKEN_FILE"))?;
         let resolved_auth = resolve_agent_auth(
             map.remove("AGENT_AUTH_TOKEN"),
             map.remove("AGENT_ENROLL_TOKEN"),
+            token_file.as_deref(),
             &mtls_cert_dir,
         )?;
         let health_bind = parse_loopback_bind(map.remove("AGENT_HEALTH_BIND"))?;
@@ -289,6 +293,7 @@ impl AgentConfig {
         Ok(Self {
             control_plane_url,
             auth_token: resolved_auth.auth_token,
+            token_file,
             enroll_token: resolved_auth.enroll_token,
             mtls_cert_dir,
             ca_cert_path,
@@ -359,6 +364,7 @@ impl fmt::Debug for AgentConfig {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("token_file", &self.token_file)
             .field(
                 "enroll_token",
                 &self.enroll_token.as_ref().map(|_| "[REDACTED]"),
@@ -408,15 +414,32 @@ struct ResolvedAgentAuth {
 fn resolve_agent_auth(
     raw_auth: Option<String>,
     raw_enroll: Option<String>,
+    token_file: Option<&Path>,
     mtls_cert_dir: &Path,
 ) -> anyhow::Result<ResolvedAgentAuth> {
-    let auth_token = trim_secret(raw_auth);
+    let env_auth_token = trim_secret(raw_auth);
     let enroll_token = trim_secret(raw_enroll);
+    let persisted_auth_token = match token_file {
+        Some(path) => token_file::read_persisted_token_if_exists(path)
+            .context("loading persisted token from AGENT_TOKEN_FILE")?,
+        None => None,
+    };
 
-    let auth_ws = auth_token
+    let env_auth_ws = env_auth_token
         .as_ref()
         .map(|tok| parse_workspace_from_token(tok.expose_secret()))
         .transpose()?;
+    let persisted_ws = persisted_auth_token
+        .as_ref()
+        .and_then(|tok| parse_workspace_from_token(tok.expose_secret()).ok());
+    if let (Some(p), Some(e)) = (persisted_ws, env_auth_ws) {
+        ensure!(
+            p == e,
+            "AGENT_TOKEN_FILE and AGENT_AUTH_TOKEN belong to different workspace UUIDs ({p} vs {e})"
+        );
+    }
+    let auth_token = persisted_auth_token.or(env_auth_token);
+    let auth_ws = persisted_ws.or(env_auth_ws);
 
     let enroll_ws = enroll_token
         .as_ref()

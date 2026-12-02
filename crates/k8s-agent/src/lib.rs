@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backup;
+pub mod baseline;
 pub mod config;
 pub mod dispatcher;
 #[cfg(any(unix, test, feature = "test-support"))]
@@ -24,4 +25,5 @@ pub mod logs_watcher;
 pub mod mtls;
 pub mod pty_session;
 pub mod telemetry_proc;
+pub mod token_rotation;
 pub mod tunnel_client;

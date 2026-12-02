@@ -14,6 +14,7 @@ use k8s_agent::docker_ops::DockerOps;
 use k8s_agent::health::{AgentTelemetryState, bind_health_server};
 use k8s_agent::mtls;
 use k8s_agent::telemetry_proc::spawn_proc_collector;
+use k8s_agent::token_rotation::LiveAgentToken;
 use k8s_agent::tunnel_client::{AgentDispatcher, run_tunnel_client_with_mtls};
 
 #[tokio::main(flavor = "current_thread")]
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
         control_plane_url = %config.control_plane_url,
         host_shell_enabled = config.enable_host_shell,
         k8s_in_cluster = config.k8s_in_cluster,
+        token_file_configured = config.token_file.is_some(),
         docker_available = docker.is_available(),
         swarm_active = docker.is_swarm_active(),
         "k8s-agent initialized"
@@ -64,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown.child_token(),
     );
 
+    let live_token = Arc::new(LiveAgentToken::from_config(&config));
     let log_sources = config.resolve_log_sources();
     let dispatcher = Arc::new(
         AgentDispatcher::try_from_config_with_docker(
@@ -72,7 +75,8 @@ async fn main() -> anyhow::Result<()> {
             log_sources,
             docker,
         )
-        .context("initializing k8s-agent 4 MiB log ring slab")?,
+        .context("initializing k8s-agent 4 MiB log ring slab")?
+        .with_live_token(live_token),
     );
     let log_handle = dispatcher
         .start_log_pipeline(shutdown.child_token())

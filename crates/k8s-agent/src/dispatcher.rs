@@ -20,6 +20,7 @@ use crate::backup::{
     BackupExecOptions, BackupRequest, BackupRuntimeConfig, RestoreExecRequest,
     execute_run_backup_with_options, execute_run_restore_with_options,
 };
+use crate::baseline;
 use crate::config::{AgentConfig, LogArchiveAgentConfig};
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
@@ -37,6 +38,7 @@ use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
 use crate::pty_session::{self, PtyOpenOpts};
+use crate::token_rotation::LiveAgentToken;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -71,6 +73,7 @@ pub enum SessionEndReason {
     RemoteClosed,
     ServerDraining,
     HeartbeatTimeout,
+    TokenRotated,
 }
 
 /// Error returned by a single outbound tunnel connection attempt.
@@ -239,6 +242,11 @@ pub trait CommandHandler: Send + Sync {
         _session_shutdown: CancellationToken,
     ) {
     }
+
+    /// Returns the shared live Bearer token handle when hot token rotation is supported.
+    fn live_auth_token(&self) -> Option<Arc<LiveAgentToken>> {
+        None
+    }
 }
 
 const DEFAULT_LOG_ARCHIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -270,6 +278,9 @@ pub struct AgentDispatcher {
     backup_cfg: BackupRuntimeConfig,
     backup_sem: Arc<Semaphore>,
     k8s_relay: K8sRelayProxy,
+    live_token: Arc<LiveAgentToken>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub systemctl_override: Option<String>,
 }
 
 impl AgentDispatcher {
@@ -365,6 +376,9 @@ impl AgentDispatcher {
             },
             backup_sem: Arc::new(Semaphore::new(1)),
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
+            live_token: Arc::new(LiveAgentToken::from_config(config)),
+            #[cfg(any(test, feature = "test-support"))]
+            systemctl_override: None,
         }
     }
 
@@ -422,6 +436,17 @@ impl AgentDispatcher {
     pub fn with_k8s_relay_config(mut self, relay_cfg: K8sRelayConfig) -> Self {
         self.k8s_relay = K8sRelayProxy::new(relay_cfg);
         self
+    }
+
+    /// Attaches a shared [`LiveAgentToken`] handle coordinating hot rotations and tunnel reconnects.
+    pub fn with_live_token(mut self, live_token: Arc<LiveAgentToken>) -> Self {
+        self.live_token = live_token;
+        self
+    }
+
+    /// Returns the shared [`LiveAgentToken`] handle used by this dispatcher.
+    pub fn live_token(&self) -> Arc<LiveAgentToken> {
+        Arc::clone(&self.live_token)
     }
 
     /// Starts background `inotify`/poll watching and bounded `mpsc(512)` fanout until `shutdown`.
@@ -824,14 +849,40 @@ impl CommandHandler for AgentDispatcher {
                     },
                 }
             }
-            AgentCommand::CaptureHostBaseline(_) | AgentCommand::RotateAgentToken(_) => {
-                AgentResponse::Error {
-                    code: ErrorCode::InvalidInput,
-                    message: "devsecops agent command not implemented in stage3-m5a stub"
-                        .to_owned(),
+            AgentCommand::CaptureHostBaseline(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                let systemctl_override = self.systemctl_override.as_deref();
+                #[cfg(not(any(test, feature = "test-support")))]
+                let systemctl_override: Option<&str> = None;
+                match systemctl_override {
+                    #[cfg(any(test, feature = "test-support"))]
+                    Some(bin) => {
+                        baseline::capture_host_baseline_with_systemctl_override(
+                            req,
+                            self.proc_root.clone(),
+                            &self.allowed_systemd_units,
+                            &self.docker,
+                            Some(bin),
+                        )
+                        .await
+                    }
+                    _ => {
+                        baseline::capture_host_baseline(
+                            req,
+                            self.proc_root.clone(),
+                            &self.allowed_systemd_units,
+                            &self.docker,
+                        )
+                        .await
+                    }
                 }
             }
+            AgentCommand::RotateAgentToken(req) => self.live_token.rotate_command(req).await,
         }
+    }
+
+    fn live_auth_token(&self) -> Option<Arc<LiveAgentToken>> {
+        Some(Arc::clone(&self.live_token))
     }
 
     fn on_stream_close(&self, stream_id: u64) {

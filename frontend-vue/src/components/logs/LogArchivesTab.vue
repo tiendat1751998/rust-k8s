@@ -376,20 +376,20 @@ defineExpose({ refresh: () => loadArchives(false) });
 
       <template #mobile-card="{ row }">
         <div class="m-head">
-          <span class="font-mono font-semibold truncate">{{ asArchive(row).source }}</span>
-          <span class="badge font-mono" :class="codecBadgeClass(asArchive(row).codec)">
+          <span class="font-mono font-semibold m-title-wrap">{{ asArchive(row).source }}</span>
+          <span class="badge font-mono m-codec-pill" :class="codecBadgeClass(asArchive(row).codec)">
             {{ asArchive(row).codec }}
           </span>
         </div>
         <div class="m-meta font-mono">
-          <span>{{ hostLabelFor(asArchive(row).node_id) }}</span>
+          <span class="m-meta-item">{{ hostLabelFor(asArchive(row).node_id) }}</span>
           <span>{{ asArchive(row).line_count.toLocaleString('en-US') }} lines</span>
           <span>{{ formatBytes(asArchive(row).compressed_bytes) }} / {{ formatBytes(asArchive(row).raw_bytes) }}</span>
         </div>
         <div class="m-meta font-mono">
-          <span>{{ formatUtcTimestamp(asArchive(row).min_ts) }} → {{ formatUtcTimestamp(asArchive(row).max_ts) }}</span>
+          <span class="m-meta-item">{{ formatUtcTimestamp(asArchive(row).min_ts) }} → {{ formatUtcTimestamp(asArchive(row).max_ts) }}</span>
         </div>
-        <div class="m-actions">
+        <div class="m-foot">
           <span class="font-mono digest-muted">{{ truncateDigest(asArchive(row).sha256_hex, 12) }}</span>
           <button
             type="button"
@@ -431,6 +431,7 @@ defineExpose({ refresh: () => loadArchives(false) });
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .filter-sel {
@@ -480,28 +481,51 @@ defineExpose({ refresh: () => loadArchives(false) });
 
 .m-head {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.m-title-wrap {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.m-codec-pill {
+  flex-shrink: 0;
 }
 
 .m-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 12px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--text-secondary);
 }
 
-.m-actions {
+.m-meta-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.m-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   margin-top: 2px;
 }
 
 .digest-muted {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--text-muted);
 }

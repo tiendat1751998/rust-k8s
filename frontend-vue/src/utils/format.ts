@@ -467,3 +467,34 @@ export function helmStatusTone(
   if (norm.startsWith('pending') || norm === 'uninstalling') return 'warning';
   return 'neutral';
 }
+
+export function formatDurationUs(us: number | null | undefined): string {
+  if (us === null || us === undefined || !Number.isFinite(us) || us < 0) {
+    return '--';
+  }
+  if (us < 1000) {
+    return `${Math.round(us)} µs`;
+  }
+  if (us < 1_000_000) {
+    return `${Number((us / 1000).toFixed(2))} ms`;
+  }
+  return `${Number((us / 1_000_000).toFixed(2))} s`;
+}
+
+export interface RedactedSegment {
+  text: string;
+  redacted: boolean;
+}
+
+export function splitRedactedSegments(line: string): RedactedSegment[] {
+  if (!line.includes('[REDACTED]')) {
+    return [{ text: line, redacted: false }];
+  }
+  const parts = line.split('[REDACTED]');
+  const segments: RedactedSegment[] = [];
+  parts.forEach((part, idx) => {
+    if (part.length > 0) segments.push({ text: part, redacted: false });
+    if (idx < parts.length - 1) segments.push({ text: '[REDACTED]', redacted: true });
+  });
+  return segments;
+}

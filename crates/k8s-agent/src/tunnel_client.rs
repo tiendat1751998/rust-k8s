@@ -201,9 +201,13 @@ where
         .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;
     let live_token = handler.live_auth_token();
     let reconnect_rx = live_token.as_ref().map(|live| live.subscribe_reconnect());
-    let active_token: Option<SecretString> = live_token
-        .and_then(|live| live.current_secret())
-        .or_else(|| config.auth_token.clone());
+    let active_token: Option<SecretString> = match live_token {
+        Some(live) if live.is_rotated() => {
+            live.current_secret().or_else(|| config.auth_token.clone())
+        }
+        Some(live) => config.auth_token.clone().or_else(|| live.current_secret()),
+        None => config.auth_token.clone(),
+    };
     if let Some(ref token) = active_token {
         let auth_header = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
             .map_err(|err| TunnelConnectError::Transport(err.to_string()))?;

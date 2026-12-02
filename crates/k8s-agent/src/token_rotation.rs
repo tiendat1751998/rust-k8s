@@ -4,6 +4,7 @@ use core::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use common::{
@@ -16,9 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::config::AgentConfig;
 pub use crate::config::token_file::validate_agent_bearer_token;
-use crate::config::token_file::{
-    TokenFileError, read_persisted_token_if_exists, validate_token_file_path,
-};
+use crate::config::token_file::{TokenFileError, validate_token_file_path};
 
 /// Shared live Bearer token handle coordinating `AgentDispatcher` rotations and `tunnel_client` reconnects.
 pub struct LiveAgentToken {
@@ -26,6 +25,7 @@ pub struct LiveAgentToken {
     token_file: Option<PathBuf>,
     rotation_lock: Arc<Mutex<()>>,
     reconnect_tx: watch::Sender<u64>,
+    rotated: AtomicBool,
 }
 
 impl fmt::Debug for LiveAgentToken {
@@ -37,6 +37,7 @@ impl fmt::Debug for LiveAgentToken {
             .is_some();
         f.debug_struct("LiveAgentToken")
             .field("has_token", &has_token)
+            .field("rotated", &self.is_rotated())
             .field("token", &if has_token { "[REDACTED]" } else { "<none>" })
             .field("token_file", &self.token_file)
             .finish()
@@ -52,6 +53,7 @@ impl LiveAgentToken {
             token_file,
             rotation_lock: Arc::new(Mutex::new(())),
             reconnect_tx,
+            rotated: AtomicBool::new(false),
         }
     }
 
@@ -60,16 +62,9 @@ impl LiveAgentToken {
         Self::new(config.auth_token.clone(), config.token_file.clone())
     }
 
-    /// Reloads from `config.token_file` if present on disk, falling back to `config.auth_token`.
-    pub fn reload_from_config(config: &AgentConfig) -> Result<Self, TokenFileError> {
-        let persisted = match config.token_file {
-            Some(ref path) => read_persisted_token_if_exists(path)?,
-            None => None,
-        };
-        Ok(Self::new(
-            persisted.or_else(|| config.auth_token.clone()),
-            config.token_file.clone(),
-        ))
+    /// Returns `true` once an in-memory/disk token rotation has been applied to this handle.
+    pub fn is_rotated(&self) -> bool {
+        self.rotated.load(Ordering::Acquire)
     }
 
     /// Returns a cloned snapshot of the active Bearer token without holding locks across `.await`.
@@ -163,6 +158,7 @@ impl LiveAgentToken {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(req.new_token.clone());
         }
+        self.rotated.store(true, Ordering::Release);
 
         let ack = AgentTokenRotatedAck {
             applied: true,

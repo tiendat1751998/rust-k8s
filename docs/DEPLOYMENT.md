@@ -10,17 +10,17 @@
 ```mermaid
 flowchart LR
     UI["Browser / Vue 3 UI (:8080 or dev :3000)"] -->|HTTPS / WSS| CP["control-plane (:8080, Axum + rust-embed)"]
-    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 26 Tables)"]
+    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 28 Tables)"]
     CP -->|Native K8sClient direct LAN or NAT Relay| K8S["Kubernetes API (:6443 / EKS STS)"]
     AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound WSS/TLS / mTLS"| CP
     AG -->|loopback probe| HL["127.0.0.1:9100 (/healthz, --healthcheck)"]
     AG -->|bollard| DK["/var/run/docker.sock (Docker & Swarm)"]
-    AG -->|"X25519 + AES-256-GCM stream"| S3["S3 Write-Only + Object Lock (WORM)"]
+    AG -->|"X25519 + AES-256-GCM & S3 Cold Logs"| S3["S3 Write-Only + Object Lock (WORM)"]
 ```
 
 - **No Automated Deploy to Hosts**: Editing local Rust or Vue code does **not** deploy to bare-metal hosts. Build and roll out explicitly.
 - **Zero `test-support` in Release Binaries**: Production builds (`cargo build --release --bin control-plane` and `cargo zigbuild --release --target x86_64-unknown-linux-musl --bin k8s-agent`) omit `test-support`, stripping all test hooks and insecure HTTP overrides.
-- **Pure-Rust Supply Chain (`deny.toml`)**: Zero OpenSSL/aws-lc/C-zlib dependencies (`rustls + ring`, `p256`/`rcgen`/`x509-parser`, `ed25519-dalek`, `flate2` `rust_backend`, in-house SigV4 AWS clients).
+- **Pure-Rust Supply Chain (`deny.toml`)**: Zero OpenSSL/aws-lc/C-zlib dependencies (`rustls + ring`, `p256`/`rcgen`/`x509-parser`, `ed25519-dalek`, `flate2` `rust_backend`, in-house SigV4 AWS clients), with `0` `zstd-sys` in `crates/common` and non-dev `crates/control-plane` (`common::log_archive` pure-Rust RFC 8878 `.zst`, while Linux/`musl` `crates/k8s-agent` keeps `zstd` for backup streaming & type-2 `.zst` rotated fallback).
 - **Distroless Containers & `--healthcheck`**: [`Dockerfile`](../Dockerfile) (`cc-debian12:nonroot`, includes `/etc/ssl/rds/global-bundle.pem`, `EXPOSE 8080 8081 8443`) and [`deploy/docker/Dockerfile.agent`](../deploy/docker/Dockerfile.agent) (`static-debian12:nonroot`) run as `65532:65532` and probe health via `--healthcheck`.
 
 ---
@@ -49,7 +49,7 @@ flowchart LR
    CREATE USER app_user WITH PASSWORD '<CHANGE_ME_APP_USER_PASSWORD>'
      NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    ```
-2. Run migrations `0001..0011` (**26 PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`] + `2` Stage 3 `M2` [`docker_stacks`, `container_registries`, `17` `FORCE`-RLS tables], with `0009_stage3_m1_enterprise_backups.sql` extending backups, `0010` adding Compose stacks/registries, and `0011_stage3_m3_k8s_nat_relay_and_helm.sql` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa` while preserving `26` tables) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
+2. Run migrations `0001..0012` (**28 logical PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`] + `2` Stage 3 `M2` [`docker_stacks`, `container_registries`] + `2` Stage 3 `M4` [`log_archives`, daily-partitioned `otel_spans` under `OTEL_SPAN_RETENTION_DAYS=7`], **`19` `FORCE`-RLS tables**, with `0009` extending backups, `0010` adding Compose stacks/registries, `0011` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa`, and `0012_stage3_m4_logs_archive_and_otel_spans.sql` expanding `26 -> 28` tables) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
    ```bash
    export MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
    ./target/release/control-plane --migrate-only
@@ -103,7 +103,7 @@ cargo build --locked --release --bin control-plane
 
 ### 5.2 Configure Control-Plane Environment & `systemd`
 
-Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]; optional Tier-2 bounds & defaults such as `AUTH_LOCKOUT_*`, `AUTH_*_TTL_*`, `ENROLL_TOKEN_TTL_SECS`, `APPROVAL_DEFAULT_TTL_SECS`, `INVITE_DEFAULT_TTL_SECS`, `PLAYBOOK_DEFAULT_COOLDOWN_SECS`, `TERMINAL_{IDLE_TIMEOUT,MAX_DURATION}_SECS` are parsed strictly in `crates/control-plane/src/config/{auth,ops}.rs`).
+Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]; optional retention & archive settings incl. `OTEL_SPAN_RETENTION_DAYS=7`, `LOG_ARCHIVE_S3_URI`, plus Tier-2 bounds & defaults such as `AUTH_LOCKOUT_*`, `AUTH_*_TTL_*`, `ENROLL_TOKEN_TTL_SECS`, `APPROVAL_DEFAULT_TTL_SECS`, `INVITE_DEFAULT_TTL_SECS`, `PLAYBOOK_DEFAULT_COOLDOWN_SECS`, `TERMINAL_{IDLE_TIMEOUT,MAX_DURATION}_SECS` parsed strictly in `crates/control-plane/src/config/{auth,ops}.rs`).
 
 Install `/etc/systemd/system/k8s-control-plane.service` matching [`deploy/systemd/k8s-control-plane.service`](../deploy/systemd/k8s-control-plane.service) (`MemoryMax=512M`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`):
 
@@ -166,6 +166,13 @@ AGENT_K8S_IN_CLUSTER=false
 AGENT_K8S_SA_DIR=/var/run/secrets/kubernetes.io/serviceaccount
 # Optional systemd allowlist (permanent denylist blocks k8s-agent, ssh*, dbus, reboot/halt, systemd-*)
 # AGENT_ALLOWED_SYSTEMD_UNITS=postgresql.service,docker.service
+# Multi-path log jail (unset = /var/log, "" = fail-closed) & log paths (source=path, 1-level *, <= 64)
+# AGENT_ALLOWED_LOG_ROOTS=/var/log
+AGENT_LOG_PATHS=/var/log/syslog,/var/log/messages
+# Optional S3 cold log archive shipper (`DEFAULT_LOG_ARCHIVE_INTERVAL=60s` Tier-1 const)
+# AGENT_LOG_ARCHIVE_S3_URI=s3://<LOG_ARCHIVE_BUCKET>/logs-archive
+# AGENT_LOG_ARCHIVE_REGION=<S3_REGION_EG_us-east-1>
+# AGENT_LOG_ARCHIVE_ENDPOINT_URL=https://<OPTIONAL_S3_COMPAT_DOMAIN>
 PG_BACKUP_DSN=postgres://backup_reader:<CHANGE_ME>@127.0.0.1:5432/prod_db
 AWS_ACCESS_KEY_ID=<WRITE_ONLY_S3_ACCESS_KEY>
 AWS_SECRET_ACCESS_KEY=<WRITE_ONLY_S3_SECRET_KEY>

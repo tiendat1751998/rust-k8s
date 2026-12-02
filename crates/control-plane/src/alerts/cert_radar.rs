@@ -15,6 +15,7 @@ use common::pki::inspect_pem_certificates;
 use common::redactor::InStreamRedactor;
 use common::ssrf::validate_resolved_addrs;
 use common::{ClusterId, ErrorCode, IncidentId, NodeId, WorkspaceId};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Row, Transaction};
@@ -42,6 +43,8 @@ const MAX_CERT_RADAR_ROWS: i64 = 100;
 const MAX_ENDPOINT_NAME_LEN: usize = 128;
 const MAX_ENDPOINT_URL_LEN: usize = 512;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DIAL_ADDRS_PER_ENDPOINT: usize = 4;
+const MAX_CONCURRENT_PROBES: usize = 8;
 const MAX_ERROR_LEN: usize = 512;
 
 #[derive(Debug, Deserialize)]
@@ -676,7 +679,7 @@ async fn resolve_and_connect_pinned_tcp(
         .map_err(|err| err.to_string())?;
 
     let mut last_err = "TCP connection failed".to_owned();
-    for addr in safe_addrs {
+    for addr in safe_addrs.into_iter().take(MAX_DIAL_ADDRS_PER_ENDPOINT) {
         match tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok((host, stream)),
             Ok(Err(err)) => last_err = format!("TCP connect to {addr} failed: {err}"),
@@ -857,12 +860,14 @@ async fn probe_single_endpoint(
 ) -> EndpointProbeOutcome {
     let warn_days = state.config.cert_radar.warn_days;
     let crit_days = state.config.cert_radar.crit_days;
-    let res = match resolve_and_connect_pinned_tcp(&url, state).await {
-        Ok((host, stream)) => {
-            tls_probe_impl::handshake_and_inspect_leaf(&host, stream, &state.config.cert_radar)
-                .await
-        }
-        Err(err) => Err(err),
+    let res = match tokio::time::timeout(PROBE_TIMEOUT, async {
+        let (host, stream) = resolve_and_connect_pinned_tcp(&url, state).await?;
+        tls_probe_impl::handshake_and_inspect_leaf(&host, stream, &state.config.cert_radar).await
+    })
+    .await
+    {
+        Ok(inner) => inner,
+        Err(_) => Err("HTTPS certificate probe timed out after 5s budget".to_owned()),
     };
     match res {
         Ok(cert) => {
@@ -973,13 +978,18 @@ pub async fn scan_workspace_cert_radar_at(
     .await?;
     tx1.commit().await?;
 
-    let mut outcomes = Vec::with_capacity(ep_targets.len());
+    let mut targets = Vec::with_capacity(ep_targets.len());
     for row in ep_targets {
         let ep_id: Uuid = row.try_get("id")?;
         let name: String = row.try_get("name")?;
         let url: String = row.try_get("url")?;
-        outcomes.push(probe_single_endpoint(state, ep_id, name, url, now).await);
+        targets.push((ep_id, name, url));
     }
+    let outcomes: Vec<EndpointProbeOutcome> = stream::iter(targets)
+        .map(|(ep_id, name, url)| probe_single_endpoint(state, ep_id, name, url, now))
+        .buffer_unordered(MAX_CONCURRENT_PROBES)
+        .collect()
+        .await;
 
     // Load cluster PEM metadata outside transaction before committing TX 2.
     let cluster_items = load_cluster_certs_for_workspace(state, workspace_id, now).await?;

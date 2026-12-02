@@ -501,8 +501,38 @@ impl MeshClient {
         node_id: NodeId,
         max_generation: i64,
     ) -> Result<(), AppError> {
-        let path_and_query =
-            format!("/internal/v1/nodes/{node_id}?max_generation={max_generation}");
+        self.fence_node_with_bearer_digest(
+            internal_url,
+            workspace_id,
+            node_id,
+            max_generation,
+            None,
+        )
+        .await
+    }
+
+    pub async fn fence_node_with_bearer_digest(
+        &self,
+        internal_url: &str,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        max_generation: i64,
+        bearer_digest: Option<&str>,
+    ) -> Result<(), AppError> {
+        let path_and_query = match bearer_digest {
+            Some(digest) => {
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "invalid bearer_digest format for replica mesh fence",
+                    ));
+                }
+                format!(
+                    "/internal/v1/nodes/{node_id}?max_generation={max_generation}&bearer_digest={digest}"
+                )
+            }
+            None => format!("/internal/v1/nodes/{node_id}?max_generation={max_generation}"),
+        };
         let url = build_internal_http_url(internal_url, &path_and_query)?;
         let signed = self.sign("DELETE", &path_and_query, workspace_id, max_generation, &[])?;
 
@@ -924,6 +954,8 @@ pub struct MeshServerState {
 #[serde(deny_unknown_fields)]
 struct FenceQuery {
     max_generation: i64,
+    #[serde(default)]
+    bearer_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1135,7 +1167,12 @@ async fn handle_fence(
 
     let fenced = state
         .tunnel_hub
-        .fence_local_node_if_generation_lte(verified.workspace_id, node_id, query.max_generation)
+        .fence_local_node_if_matching(
+            verified.workspace_id,
+            node_id,
+            query.max_generation,
+            query.bearer_digest.as_deref(),
+        )
         .await;
     (StatusCode::OK, axum::Json(FenceResponse { fenced })).into_response()
 }

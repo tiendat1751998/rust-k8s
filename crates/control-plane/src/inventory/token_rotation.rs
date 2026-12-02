@@ -28,6 +28,7 @@ use crate::approvals::{
 use crate::auth::rbac::{StepUpVerified, WorkspaceRole, sha256_hex};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
+use crate::ha::event_bus::publish_system_event;
 use crate::http::ok_json;
 use crate::inventory::tokens::generate_agent_token;
 use crate::workloads::rbac_scope::RequestAuditCtx;
@@ -145,19 +146,6 @@ pub async fn rotate_host_token(
         }
     };
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some((ACTION_HOST_ROTATE_TOKEN, &target_binding)),
-    )
-    .await
-    {
-        tx.rollback().await?;
-        return Err(err);
-    }
-
     let new_token = generate_agent_token(ctx.ws.workspace_id);
     let new_hash = sha256_hex(&new_token);
     let grace_expires_at = Utc::now() + ChronoDuration::seconds(grace_secs_i64);
@@ -176,6 +164,19 @@ pub async fn rotate_host_token(
     .bind(ctx.ws.workspace_id.as_uuid())
     .execute(&mut *tx)
     .await?;
+
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_HOST_ROTATE_TOKEN, &target_binding)),
+    )
+    .await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
 
     record_audit_event(
         &mut tx,
@@ -274,6 +275,16 @@ pub async fn revoke_prev_host_token(
     };
     let prev_hash: Option<String> = row.try_get("prev_agent_token_hash")?;
 
+    sqlx::query(
+        "UPDATE nodes \
+         SET prev_agent_token_hash = NULL, prev_token_expires_at = NULL, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(node_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .execute(&mut *tx)
+    .await?;
+
     if let Err(err) = StepUpVerified::consume_for_action_from_headers(
         &state.ephemeral_tokens,
         &ctx.headers,
@@ -286,16 +297,6 @@ pub async fn revoke_prev_host_token(
         tx.rollback().await?;
         return Err(err);
     }
-
-    sqlx::query(
-        "UPDATE nodes \
-         SET prev_agent_token_hash = NULL, prev_token_expires_at = NULL, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(node_id.as_uuid())
-    .bind(ctx.ws.workspace_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
 
     record_audit_event(
         &mut tx,
@@ -314,6 +315,34 @@ pub async fn revoke_prev_host_token(
     )
     .await?;
     tx.commit().await?;
+
+    if let Some(revoked_hash) = prev_hash.as_deref() {
+        if let Err(err) = state
+            .tunnel_hub
+            .disconnect_node_for_revoked_bearer_checked(ctx.ws.workspace_id, node_id, revoked_hash)
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %ctx.ws.workspace_id,
+                %node_id,
+                error = ?err,
+                "failed fencing active tunnel for revoked previous agent token"
+            );
+        }
+        publish_system_event(
+            &state.pool,
+            &state.event_tx,
+            state.replica_id,
+            state.config.ha.internal_mesh_secret(),
+            state.config.ha.is_cluster(),
+            crate::SystemEvent::AgentPrevTokenRevoked {
+                workspace_id: ctx.ws.workspace_id,
+                node_id,
+                revoked_token_digest: revoked_hash.to_owned(),
+            },
+        )
+        .await;
+    }
 
     Ok(ok_json(
         &ctx.req_id,

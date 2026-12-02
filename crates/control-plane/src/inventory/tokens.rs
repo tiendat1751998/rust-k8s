@@ -245,6 +245,8 @@ pub async fn issue_agent_token(
            runtime_kind = EXCLUDED.runtime_kind, \
            cluster_id = EXCLUDED.cluster_id, \
            agent_token_hash = EXCLUDED.agent_token_hash, \
+           prev_agent_token_hash = NULL, \
+           prev_token_expires_at = NULL, \
            status = 'offline', \
            host_shell_enabled = false, \
            updated_at = now() \

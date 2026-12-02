@@ -203,11 +203,11 @@ mod tests {
         };
 
         let first = hub
-            .reserve_session(node.clone(), CancellationToken::new())
+            .reserve_session(node.clone(), CancellationToken::new(), None)
             .unwrap();
         assert_eq!(hub.connected_count(), 1);
 
-        let dup = hub.reserve_session(node.clone(), CancellationToken::new());
+        let dup = hub.reserve_session(node.clone(), CancellationToken::new(), None);
         assert!(matches!(dup, Err(err) if err.code() == ErrorCode::TunnelAlreadyActive));
         assert_eq!(hub.connected_count(), 1);
 
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(hub.connected_count(), 0);
 
         let second = hub
-            .reserve_session(node.clone(), CancellationToken::new())
+            .reserve_session(node.clone(), CancellationToken::new(), None)
             .unwrap();
         assert_eq!(hub.connected_count(), 1);
 

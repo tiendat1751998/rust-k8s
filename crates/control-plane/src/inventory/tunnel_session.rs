@@ -125,7 +125,7 @@ pub async fn agent_tunnel_ws(
         node: auth_node,
         host_shell_approved: mtls_approved,
         cert_serial: mtls_serial,
-        prev_token_digest,
+        bearer_token_digest,
     } = authenticate_tunnel_connection(&state, &peer, &headers).await?;
 
     let reserved = match state
@@ -137,10 +137,13 @@ pub async fn agent_tunnel_ws(
             auth_node,
             generation,
             state.shutdown.child_token(),
+            bearer_token_digest.clone(),
         )?,
-        None => state
-            .tunnel_hub
-            .reserve_session(auth_node, state.shutdown.child_token())?,
+        None => state.tunnel_hub.reserve_session(
+            auth_node,
+            state.shutdown.child_token(),
+            bearer_token_digest.clone(),
+        )?,
     };
     if let Some(ref serial) = mtls_serial
         && !is_agent_cert_active_pg(
@@ -175,7 +178,7 @@ pub async fn agent_tunnel_ws(
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            run_tunnel_session(socket, state, reserved, mtls_serial, prev_token_digest)
+            run_tunnel_session(socket, state, reserved, mtls_serial, bearer_token_digest)
         });
     if let Ok(val) = header::HeaderValue::from_str(&node_id_hdr) {
         resp.headers_mut()
@@ -193,7 +196,7 @@ async fn run_tunnel_session(
     state: AppState,
     reserved: ReservedSession,
     mtls_serial: Option<String>,
-    prev_token_digest: Option<String>,
+    bearer_token_digest: Option<String>,
 ) {
     let ReservedSession {
         session,
@@ -221,6 +224,28 @@ async fn run_tunnel_session(
             tracing::debug!(%node_id, error = ?err, "close frame skipped for revoked tunnel");
         }
         detach_and_release_reserved(&state, &session, guard, "post-attach CRL re-check").await;
+        return;
+    }
+
+    if let Some(ref digest) = bearer_token_digest
+        && !matches!(
+            check_tunnel_token_fencing_pg(&state.pool, workspace_id, node_id, digest).await,
+            Ok(true)
+        )
+    {
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_secs(1),
+            socket.send(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "agent token rotated or revoked".into(),
+            }))),
+        )
+        .await
+        {
+            tracing::debug!(%node_id, error = ?err, "close frame skipped for revoked token tunnel");
+        }
+        detach_and_release_reserved(&state, &session, guard, "post-attach token fencing check")
+            .await;
         return;
     }
 
@@ -345,7 +370,7 @@ async fn run_tunnel_session(
                     }
                     break;
                 }
-                if let Some(ref digest) = prev_token_digest
+                if let Some(ref digest) = bearer_token_digest
                     && matches!(
                         check_tunnel_token_fencing_pg(&state.pool, workspace_id, node_id, digest)
                             .await,

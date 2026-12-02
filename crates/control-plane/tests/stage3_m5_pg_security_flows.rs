@@ -241,8 +241,10 @@ fn spawn_loopback_ws_agent(
             tokio::select! {
                 _ = stop.cancelled() => break,
                 frame_opt = read.next() => {
-                    let Some(Ok(WsMessage::Binary(bin))) = frame_opt else {
-                        break;
+                    let bin = match frame_opt {
+                        Some(Ok(WsMessage::Binary(bin))) => bin,
+                        Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                        _ => break,
                     };
                     let frame = TunnelFrame::decode(&bin).unwrap();
                     match frame.kind {
@@ -313,6 +315,23 @@ async fn wait_for_node_online(pool: &sqlx::PgPool, ws: WorkspaceId, node_id: Nod
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("node {node_id} did not come online within 2s");
+}
+
+async fn wait_for_node_offline(pool: &sqlx::PgPool, ws: WorkspaceId, node_id: NodeId) {
+    for _ in 0..40 {
+        let mut tx = begin_workspace_tx(pool, ws).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM nodes WHERE id = $1")
+            .bind(node_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if status == "offline" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("node {node_id} did not transition offline within 2s");
 }
 
 #[derive(Clone)]
@@ -807,10 +826,14 @@ async fn drift_detection_captures_node_and_cluster_baselines_diffs_and_enforces_
                 .await;
             assert_eq!(st_drf, StatusCode::OK, "drf check: {drf_body}");
             assert_eq!(drf_body["data"]["drift_status"], "drifted");
+            let drf_sha = drf_body["data"]["last_observed_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             let diffs = drf_body["data"]["last_diff_json"].as_array().unwrap();
             assert!(!diffs.is_empty());
 
-            // 4. Enable 4-Eyes and test LES-012 on /accept
+            // 4. Enable 4-Eyes and test LES-012 + snapshot pinning on /accept
             sqlx::query("UPDATE workspaces SET settings = jsonb_set(settings, '{require_four_eyes}', 'true'::jsonb) WHERE id = $1")
                 .bind(ws_a.as_uuid())
                 .execute(&migrator_pool)
@@ -818,6 +841,18 @@ async fn drift_detection_captures_node_and_cluster_baselines_diffs_and_enforces_
                 .map_err(|e| format!("{e}"))?;
 
             let su_accept = mint_bound_step_up(&state, adm1, ws_a, ACTION_DRIFT_ACCEPT, &baseline_id).await;
+            // Stale expected_observed_sha256 -> 409 CONFLICT WITHOUT consuming step-up!
+            let (st_stale, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/hosts/drift/{baseline_id}/accept"),
+                    &jwt_adm1,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_accept.clone())],
+                    Some(json!({ "expected_observed_sha256": sha_initial })),
+                )
+                .await;
+            assert_eq!(st_stale, StatusCode::CONFLICT);
+
             // Missing 4-eyes approval -> 403 WITHOUT consuming step-up!
             let (st_no_4e, _) = tc
                 .call(
@@ -856,16 +891,40 @@ async fn drift_detection_captures_node_and_cluster_baselines_diffs_and_enforces_
                 .await;
             assert_eq!(st_b_acc, StatusCode::NOT_FOUND);
 
+            // Stale 4-eyes snapshot digest mismatch -> 403 WITHOUT consuming step-up!
+            let appr_stale_pin = tc
+                .approve_four_eyes(
+                    &jwt_adm1,
+                    &jwt_adm2,
+                    ACTION_DRIFT_ACCEPT,
+                    &baseline_id,
+                    json!({ "baseline_id": baseline_id, "observed_sha256": sha_initial }),
+                )
+                .await;
+            let (st_wrong_pin, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/hosts/drift/{baseline_id}/accept"),
+                    &jwt_adm1,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_accept.clone()),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_stale_pin),
+                    ],
+                    Some(json!({ "expected_observed_sha256": drf_sha })),
+                )
+                .await;
+            assert_eq!(st_wrong_pin, StatusCode::FORBIDDEN);
+
             let appr_accept = tc
                 .approve_four_eyes(
                     &jwt_adm1,
                     &jwt_adm2,
                     ACTION_DRIFT_ACCEPT,
                     &baseline_id,
-                    json!({ "baseline_id": baseline_id }),
+                    json!({ "baseline_id": baseline_id, "observed_sha256": drf_sha }),
                 )
                 .await;
-            // Reusing SAME unconsumed step-up succeeds now!
+            // Reusing SAME unconsumed step-up succeeds now with pinned expected_observed_sha256!
             let (st_acc, acc_body) = tc
                 .call(
                     reqwest::Method::POST,
@@ -875,7 +934,7 @@ async fn drift_detection_captures_node_and_cluster_baselines_diffs_and_enforces_
                         (X_STEP_UP_TOKEN_HEADER.as_str(), su_accept),
                         (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_accept),
                     ],
-                    None,
+                    Some(json!({ "expected_observed_sha256": drf_sha })),
                 )
                 .await;
             assert_eq!(st_acc, StatusCode::OK, "accept drift: {acc_body}");
@@ -1078,8 +1137,12 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
             let tok_2 = rot_body["data"]["agent_token"].as_str().unwrap().to_owned();
             assert_ne!(tok_1, tok_2);
 
-            // Agent should receive pushed RotateAgentToken frame
+            // Agent should receive pushed RotateAgentToken frame and T1 tunnel stays connected during grace
             tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !agent_h.is_finished(),
+                "pre-rotation T1 tunnel must remain connected during grace window"
+            );
             {
                 let pushed = agent_st.rotated_tokens.lock().await;
                 assert_eq!(pushed.len(), 1);
@@ -1166,12 +1229,80 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
             assert_eq!(st_rev, StatusCode::OK);
             assert!(authenticate_agent_token_with_meta_pg(&app_pool, &tok_1).await.is_err());
 
-            // Class 3: Concurrent duplicate rotation requests under FOR UPDATE must serialize cleanly (single winner)
+            // Pre-rotation T1 WebSocket tunnel MUST be evicted immediately when /revoke-prev-token commits
+            tokio::time::timeout(Duration::from_secs(2), agent_h)
+                .await
+                .expect("pre-rotation T1 WebSocket tunnel must close immediately on /revoke-prev-token")
+                .expect("agent ws join");
+            agent_stop.cancel();
+            for _ in 0..40 {
+                if !state.tunnel_hub.is_connected_in_workspace(ws_a, node_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                !state.tunnel_hub.is_connected_in_workspace(ws_a, node_id),
+                "T1 tunnel slot must detach after eviction"
+            );
+            wait_for_node_offline(&app_pool, ws_a, node_id).await;
+
+            // Rotate T2 -> T3, connect active T3 tunnel, then revoke prev (T2):
+            // active T3 tunnel MUST stay open and responsive!
             sqlx::query("UPDATE workspaces SET settings = jsonb_set(settings, '{require_four_eyes}', 'false'::jsonb) WHERE id = $1")
                 .bind(ws_a.as_uuid())
                 .execute(&migrator_pool)
                 .await
                 .map_err(|e| format!("{e}"))?;
+            let su_rot_t3 = mint_bound_step_up(&state, adm1, ws_a, ACTION_HOST_ROTATE_TOKEN, &nid_str).await;
+            let (st_rot_t3, rot_t3_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/hosts/{node_id}/rotate-token"),
+                    &jwt_adm1,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_rot_t3)],
+                    Some(json!({ "grace_secs": 300 })),
+                )
+                .await;
+            assert_eq!(st_rot_t3, StatusCode::OK, "rotate T2 -> T3: {rot_t3_body}");
+            let tok_3 = rot_t3_body["data"]["agent_token"].as_str().unwrap().to_owned();
+
+            let t3_stop = CancellationToken::new();
+            let t3_handle = spawn_loopback_ws_agent(addr, tok_3.clone(), agent_st.clone(), t3_stop.clone());
+            wait_for_node_online(&app_pool, ws_a, node_id).await;
+
+            let su_rev_t2 = mint_bound_step_up(&state, adm1, ws_a, "host.revoke_prev_token", &nid_str).await;
+            let (st_rev_t2, rev_t2_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/hosts/{node_id}/revoke-prev-token"),
+                    &jwt_adm1,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_rev_t2)],
+                    None,
+                )
+                .await;
+            assert_eq!(st_rev_t2, StatusCode::OK);
+            assert_eq!(rev_t2_body["data"]["had_prev_token"], true);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                !t3_handle.is_finished() && state.tunnel_hub.is_connected_in_workspace(ws_a, node_id),
+                "active T3 tunnel must NOT be evicted when previous T2 token is revoked"
+            );
+            let t3_rpc = state
+                .tunnel_hub
+                .dispatch_rpc_in_workspace(
+                    ws_a,
+                    node_id,
+                    AgentCommand::CaptureHostBaseline(common::CaptureHostBaselineRequest {
+                        include_docker: true,
+                    }),
+                    Duration::from_secs(3),
+                )
+                .await
+                .expect("T3 tunnel must continue serving RPCs after T2 prev-token revocation");
+            assert!(matches!(t3_rpc, AgentResponse::HostBaseline(_)));
+
+            // Class 3: Concurrent duplicate rotation requests under FOR UPDATE must serialize cleanly (single winner)
             let su_race = mint_bound_step_up(&state, adm1, ws_a, ACTION_HOST_ROTATE_TOKEN, &nid_str).await;
             let rot_path = format!("/api/v1/hosts/{node_id}/rotate-token");
             let su_hdr = X_STEP_UP_TOKEN_HEADER;
@@ -1216,16 +1347,104 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
             let k1_id = ak_body["data"]["id"].as_str().unwrap().to_owned();
             let k1_secret = ak_body["data"]["api_key"].as_str().unwrap().to_owned();
 
-            let su_ak = mint_bound_step_up(&state, adm1, ws_a, ACTION_APIKEY_ROTATE, &k1_id).await;
-            let appr_ak = tc
-                .approve_four_eyes(
-                    &jwt_adm1,
+            // Admin2 (`Bob`) mints an admin-scoped API key to verify interactive-session-only 4-Eyes enforcement
+            let (st_bob_ak, bob_ak_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/auth/api-keys",
                     &jwt_adm2,
-                    ACTION_APIKEY_ROTATE,
-                    &k1_id,
-                    json!({ "api_key_id": k1_id, "grace_secs": 600 }),
+                    vec![],
+                    Some(json!({ "label": "bob-automation", "max_role": "admin" })),
                 )
                 .await;
+            assert_eq!(st_bob_ak, StatusCode::CREATED, "bob create api key: {bob_ak_body}");
+            let bob_api_key = bob_ak_body["data"]["api_key"].as_str().unwrap().to_owned();
+
+            // Same-workspace Admin2 (`Bob`) MUST NOT rotate Admin1 (`Alice`)'s API key (returns 404)
+            let su_bob_k1 = mint_bound_step_up(&state, adm2, ws_a, ACTION_APIKEY_ROTATE, &k1_id).await;
+            let (st_bob_rot, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/auth/api-keys/{k1_id}/rotate"),
+                    &jwt_adm2,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_bob_k1)],
+                    Some(json!({ "grace_secs": 300 })),
+                )
+                .await;
+            assert_eq!(st_bob_rot, StatusCode::NOT_FOUND);
+
+            // Create 4-Eyes request and prove static API keys are rejected 403 on /approve and /reject
+            let (st_cr_ak, cr_ak_body) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/approvals",
+                    &jwt_adm1,
+                    vec![],
+                    Some(json!({
+                        "action_kind": ACTION_APIKEY_ROTATE,
+                        "target_id": &k1_id,
+                        "payload": {
+                            "api_key_id": &k1_id,
+                            "grace_secs": 600,
+                            "expires_at": Value::Null,
+                        },
+                        "reason": "test interactive-only 4-eyes & expires_at binding",
+                    })),
+                )
+                .await;
+            assert_eq!(st_cr_ak, StatusCode::CREATED, "create apikey approval: {cr_ak_body}");
+            let appr_ak = cr_ak_body["data"]["id"].as_str().unwrap().to_owned();
+            let (st_ak_app, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{appr_ak}/approve"),
+                    &bob_api_key,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_ak_app, StatusCode::FORBIDDEN);
+            let (st_ak_rej, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{appr_ak}/reject"),
+                    &bob_api_key,
+                    vec![],
+                    Some(json!({ "reason": "api key reject must be forbidden" })),
+                )
+                .await;
+            assert_eq!(st_ak_rej, StatusCode::FORBIDDEN);
+
+            // Interactive session `jwt_adm2` approves successfully
+            let (st_human_app, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{appr_ak}/approve"),
+                    &jwt_adm2,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_human_app, StatusCode::OK);
+
+            // Mismatched `expires_at` against 4-Eyes `approval_sha` -> 403 WITHOUT consuming Step-Up!
+            let su_ak = mint_bound_step_up(&state, adm1, ws_a, ACTION_APIKEY_ROTATE, &k1_id).await;
+            let altered_exp = (Utc::now() + ChronoDuration::days(10)).to_rfc3339();
+            let (st_exp_mismatch, _) = tc
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/auth/api-keys/{k1_id}/rotate"),
+                    &jwt_adm1,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_ak.clone()),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_ak.clone()),
+                    ],
+                    Some(json!({ "grace_secs": 600, "expires_at": altered_exp })),
+                )
+                .await;
+            assert_eq!(st_exp_mismatch, StatusCode::FORBIDDEN);
+
+            // Reusing SAME unconsumed Step-Up + matching 4-Eyes body succeeds!
             let (st_ak_rot, ak_rot_body) = tc
                 .call(
                     reqwest::Method::POST,
@@ -1282,8 +1501,8 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
             assert_eq!(st_exp_rot, StatusCode::CONFLICT);
             let _ = auth::rbac::X_WORKSPACE_ID_HEADER;
 
-            agent_stop.cancel();
-            let _ = agent_h.await;
+            t3_stop.cancel();
+            let _ = t3_handle.await;
             stop_srv.cancel();
             let _ = srv_handle.await;
             Ok(())

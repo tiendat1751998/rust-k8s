@@ -159,7 +159,7 @@ pub(crate) struct AuthenticatedTunnelPeer {
     pub node: AuthenticatedNode,
     pub host_shell_approved: Option<bool>,
     pub cert_serial: Option<String>,
-    pub prev_token_digest: Option<String>,
+    pub bearer_token_digest: Option<String>,
 }
 
 pub(crate) async fn authenticate_tunnel_connection(
@@ -172,7 +172,7 @@ pub(crate) async fn authenticate_tunnel_connection(
             node: verified.node,
             host_shell_approved: Some(verified.host_shell_approved),
             cert_serial: Some(verified.meta.serial),
-            prev_token_digest: None,
+            bearer_token_digest: None,
         });
     }
     if state.config.agent_pki.require_mtls {
@@ -188,7 +188,7 @@ pub(crate) async fn authenticate_tunnel_connection(
         node: auth.node,
         host_shell_approved: None,
         cert_serial: None,
-        prev_token_digest: auth.matched_prev_token.then_some(auth.matched_token_digest),
+        bearer_token_digest: Some(auth.matched_token_digest),
     })
 }
 

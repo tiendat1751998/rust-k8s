@@ -156,6 +156,11 @@ pub enum SystemEvent {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     },
+    AgentPrevTokenRevoked {
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        revoked_token_digest: String,
+    },
 }
 
 /// Shared application state cloned cheaply across Axum handlers and background workers.

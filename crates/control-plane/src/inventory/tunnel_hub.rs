@@ -84,18 +84,22 @@ impl TunnelHub {
         self: &Arc<Self>,
         node: AuthenticatedNode,
         close_notify: CancellationToken,
+        bearer_token_digest: Option<String>,
     ) -> Result<ReservedSession, AppError> {
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_FRAME_CAPACITY);
         let session_id = Uuid::new_v4();
-        let session = Arc::new(ActiveSession::new(
-            session_id,
-            node.node_id,
-            node.workspace_id,
-            node.hostname,
-            node.runtime_kind,
-            outbound_tx,
-            close_notify,
-        ));
+        let session = Arc::new(
+            ActiveSession::new(
+                session_id,
+                node.node_id,
+                node.workspace_id,
+                node.hostname,
+                node.runtime_kind,
+                outbound_tx,
+                close_notify,
+            )
+            .with_bearer_digest(bearer_token_digest),
+        );
 
         {
             let mut guard = self
@@ -541,19 +545,23 @@ impl TunnelHub {
         node: AuthenticatedNode,
         generation: i64,
         close_notify: CancellationToken,
+        bearer_token_digest: Option<String>,
     ) -> Result<ReservedSession, AppError> {
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_FRAME_CAPACITY);
         let session_id = Uuid::new_v4();
-        let session = Arc::new(ActiveSession::with_generation(
-            session_id,
-            node.node_id,
-            node.workspace_id,
-            node.hostname,
-            node.runtime_kind,
-            outbound_tx,
-            close_notify,
-            generation,
-        ));
+        let session = Arc::new(
+            ActiveSession::with_generation(
+                session_id,
+                node.node_id,
+                node.workspace_id,
+                node.hostname,
+                node.runtime_kind,
+                outbound_tx,
+                close_notify,
+                generation,
+            )
+            .with_bearer_digest(bearer_token_digest),
+        );
 
         let evicted = {
             let mut guard = self
@@ -689,6 +697,36 @@ impl TunnelHub {
         node_id: NodeId,
         max_generation: i64,
     ) -> bool {
+        self.fence_local_node_if_matching(workspace_id, node_id, max_generation, None)
+            .await
+    }
+
+    /// Fences a local Bearer tunnel session only when its authenticated token digest matches `bearer_digest`.
+    pub async fn fence_local_node_if_bearer_digest(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        max_generation: i64,
+        bearer_digest: &str,
+    ) -> bool {
+        self.fence_local_node_if_matching(
+            workspace_id,
+            node_id,
+            max_generation,
+            Some(bearer_digest),
+        )
+        .await
+    }
+
+    /// Fences a local tunnel session when `workspace_id` matches, `generation <= max_generation`,
+    /// and (when provided) `bearer_token_digest` equals `required_bearer_digest`.
+    pub async fn fence_local_node_if_matching(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        max_generation: i64,
+        required_bearer_digest: Option<&str>,
+    ) -> bool {
         let session = {
             let guard = self
                 .sessions
@@ -700,6 +738,11 @@ impl TunnelHub {
             return false;
         };
         if s.workspace_id != workspace_id || s.generation() > max_generation {
+            return false;
+        }
+        if let Some(required) = required_bearer_digest
+            && s.bearer_token_digest.as_deref() != Some(required)
+        {
             return false;
         }
         s.close_notify.cancel();
@@ -816,6 +859,28 @@ impl TunnelHub {
         workspace_id: WorkspaceId,
         node_id: NodeId,
     ) -> Result<bool, AppError> {
+        self.disconnect_node_in_workspace_impl(workspace_id, node_id, None)
+            .await
+    }
+
+    /// Workspace-scoped disconnect scoped strictly to an active Bearer session matching `revoked_bearer_digest`.
+    /// Leaves active `T2` or mTLS sessions untouched.
+    pub async fn disconnect_node_for_revoked_bearer_checked(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        revoked_bearer_digest: &str,
+    ) -> Result<bool, AppError> {
+        self.disconnect_node_in_workspace_impl(workspace_id, node_id, Some(revoked_bearer_digest))
+            .await
+    }
+
+    async fn disconnect_node_in_workspace_impl(
+        &self,
+        workspace_id: WorkspaceId,
+        node_id: NodeId,
+        required_bearer_digest: Option<&str>,
+    ) -> Result<bool, AppError> {
         let local = {
             let guard = self
                 .sessions
@@ -827,6 +892,11 @@ impl TunnelHub {
                 .cloned()
         };
         if let Some(s) = local {
+            if let Some(required) = required_bearer_digest
+                && s.bearer_token_digest.as_deref() != Some(required)
+            {
+                return Ok(false);
+            }
             s.close_notify.cancel();
             return Ok(true);
         }
@@ -845,11 +915,12 @@ impl TunnelHub {
         loop {
             match ctx
                 .mesh
-                .fence_node(
+                .fence_node_with_bearer_digest(
                     &target.internal_url,
                     workspace_id,
                     node_id,
                     target.generation,
+                    required_bearer_digest,
                 )
                 .await
             {

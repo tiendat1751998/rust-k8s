@@ -453,11 +453,12 @@ pub async fn rotate_api_key(
     let existing = sqlx::query(
         "SELECT user_id, label, max_role, allowed_cidrs, expires_at, revoked_at \
          FROM auth_sessions \
-         WHERE id = $1 AND workspace_id = $2 AND token_kind = 'api_key' \
+         WHERE id = $1 AND workspace_id = $2 AND user_id = $3 AND token_kind = 'api_key' \
          FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(ctx.auth.user_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -484,6 +485,7 @@ pub async fn rotate_api_key(
     let approval_sha = canonical_payload_sha256(&serde_json::json!({
         "api_key_id": id,
         "grace_secs": payload.grace_secs,
+        "expires_at": payload.expires_at.map(|ts| ts.to_rfc3339()),
     }));
     let approval_audit = match consume_four_eyes_defer_audit_in_tx(
         &mut tx,
@@ -506,19 +508,6 @@ pub async fn rotate_api_key(
             return Err(err);
         }
     };
-
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
-        Some((ACTION_APIKEY_ROTATE, &target_binding)),
-    )
-    .await
-    {
-        tx.rollback().await?;
-        return Err(err);
-    }
 
     let new_key_id = Uuid::new_v4();
     let raw_key = generate_opaque_token("k8s_");
@@ -559,6 +548,19 @@ pub async fn rotate_api_key(
     .bind(ctx.ws.workspace_id.as_uuid())
     .execute(&mut *tx)
     .await?;
+
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_APIKEY_ROTATE, &target_binding)),
+    )
+    .await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
 
     let allowed_strs: Option<Vec<String>> =
         allowed_nets.map(|nets| nets.iter().map(ToString::to_string).collect());

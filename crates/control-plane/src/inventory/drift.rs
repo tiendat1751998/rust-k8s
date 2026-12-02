@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method};
+use axum::http::Method;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::redactor::InStreamRedactor;
@@ -33,6 +33,7 @@ use crate::ha::event_bus::publish_system_event;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 use crate::{AlertSeverity, AppState, IncidentEventPayload, SystemEvent};
 
 const MAX_DRIFT_LIST: i64 = 100;
@@ -61,6 +62,13 @@ impl DriftTargetKind {
 pub struct CheckDriftRequest {
     pub target_kind: DriftTargetKind,
     pub target_id: Uuid,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptDriftBaselineRequest {
+    #[serde(default)]
+    pub expected_observed_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,29 +665,46 @@ pub async fn check_drift(
 
 /// `POST /api/v1/hosts/drift/{id}/accept` (`operator+`) — Promotes current observed state to approved baseline
 /// enforcing `LES-012` Step-Up (`drift.accept_baseline`) + 4-Eyes (`ACTION_DRIFT_ACCEPT`) when enabled.
-#[tracing::instrument(skip(state, headers), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, baseline_id = %id))]
+#[tracing::instrument(skip(state, ctx, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, baseline_id = %id))]
 pub async fn accept_drift_baseline(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
-    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Operator)?;
+    ctx.ws.require(WorkspaceRole::Operator)?;
     let target_binding = id.to_string();
 
     StepUpVerified::peek_for_action_from_headers(
         &state.ephemeral_tokens,
-        &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
         Some((ACTION_DRIFT_ACCEPT, &target_binding)),
     )
     .await?;
 
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let payload: AcceptDriftBaselineRequest =
+        if raw_body.is_empty() || raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+            AcceptDriftBaselineRequest::default()
+        } else {
+            serde_json::from_slice(&raw_body).map_err(|err| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid baseline accept payload: {err}"),
+                )
+            })?
+        };
+    if let Some(ref exp_sha) = payload.expected_observed_sha256
+        && (exp_sha.len() != 64 || !exp_sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "expected_observed_sha256 must be a 64-character SHA-256 hex digest",
+        ));
+    }
+
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT d.target_kind, d.node_id, d.cluster_id, d.last_observed_sha256, d.last_observed_json, \
                 COALESCE(n.hostname, c.name, d.id::text) AS target_name \
@@ -690,7 +715,7 @@ pub async fn accept_drift_baseline(
          FOR UPDATE OF d",
     )
     .bind(id)
-    .bind(ws.workspace_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -716,15 +741,28 @@ pub async fn accept_drift_baseline(
         ));
     };
 
-    let approval_sha = canonical_payload_sha256(&json!({ "baseline_id": id }));
+    if let Some(ref expected_sha) = payload.expected_observed_sha256
+        && !expected_sha.eq_ignore_ascii_case(&obs_sha)
+    {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "observed drift snapshot changed since review; refresh drift diff before accepting",
+        ));
+    }
+
+    let approval_sha = canonical_payload_sha256(&json!({
+        "baseline_id": id,
+        "observed_sha256": obs_sha,
+    }));
     let approval_audit = match consume_four_eyes_defer_audit_in_tx(
         &mut tx,
         &state,
-        ws.workspace_id,
-        auth.user_id,
-        req_id.as_uuid(),
-        ip_addr,
-        &headers,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
         ACTION_DRIFT_ACCEPT,
         &target_binding,
         &approval_sha,
@@ -739,19 +777,6 @@ pub async fn accept_drift_baseline(
         }
     };
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
-        &headers,
-        auth.user_id,
-        ws.workspace_id,
-        Some((ACTION_DRIFT_ACCEPT, &target_binding)),
-    )
-    .await
-    {
-        tx.rollback().await?;
-        return Err(err);
-    }
-
     let updated = sqlx::query(
         "UPDATE config_drift_baselines \
          SET baseline_sha256 = $1, baseline_json = $2, last_diff_json = '[]'::jsonb, \
@@ -764,23 +789,36 @@ pub async fn accept_drift_baseline(
     )
     .bind(&obs_sha)
     .bind(&obs_json)
-    .bind(auth.user_id.as_uuid())
+    .bind(ctx.auth.user_id.as_uuid())
     .bind(id)
-    .bind(ws.workspace_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
     .fetch_one(&mut *tx)
     .await?;
 
     let target_uuid = node_id.or(cluster_id).unwrap_or(id);
     let fp = format!("config-drift:{target_kind}:{target_uuid}");
-    let resolved_ids = resolve_drift_incident_in_tx(&mut tx, ws.workspace_id, &fp).await?;
+    let resolved_ids = resolve_drift_incident_in_tx(&mut tx, ctx.ws.workspace_id, &fp).await?;
+
+    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
+        &state.ephemeral_tokens,
+        &ctx.headers,
+        ctx.auth.user_id,
+        ctx.ws.workspace_id,
+        Some((ACTION_DRIFT_ACCEPT, &target_binding)),
+    )
+    .await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
 
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
             step_up: true,
             action: "drift.baseline.accept",
             target_type: "config_drift_baseline",
@@ -789,7 +827,7 @@ pub async fn accept_drift_baseline(
                 "target_kind": target_kind,
                 "accepted_sha256": obs_sha,
             }),
-            ip_addr,
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
@@ -808,14 +846,14 @@ pub async fn accept_drift_baseline(
             state.config.ha.internal_mesh_secret(),
             state.config.ha.is_cluster(),
             SystemEvent::IncidentResolved {
-                workspace_id: ws.workspace_id,
+                workspace_id: ctx.ws.workspace_id,
                 incident_id,
             },
         )
         .await;
     }
 
-    Ok(ok_json(&req_id, map_drift_row(&updated, target_name)?))
+    Ok(ok_json(&ctx.req_id, map_drift_row(&updated, target_name)?))
 }
 
 /// `DELETE /api/v1/hosts/drift/{id}` (`operator+`) — Removes a baseline and auto-resolves open drift incident.

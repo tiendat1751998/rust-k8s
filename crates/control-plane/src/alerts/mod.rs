@@ -178,10 +178,14 @@ pub fn router() -> Router<AppState> {
             "/api/v1/alerts/certs/endpoints/{id}",
             delete(cert_radar::delete_endpoint),
         )
-        .route(
-            "/api/v1/alerts/certs/scan",
-            post(cert_radar::scan_workspace_certs),
-        )
+}
+
+/// Long-timeout Group 7 routes (`/api/v1/alerts/certs/scan`) protected by `http_long_ops_timeout`.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/alerts/certs/scan",
+        post(cert_radar::scan_workspace_certs),
+    )
 }
 
 /// Spawns the configured continuous hysteresis evaluator background task bound to `state.shutdown`.

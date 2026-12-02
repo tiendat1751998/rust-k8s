@@ -269,6 +269,7 @@ onUnmounted(() => {
           :api-keys="apiKeys"
           :loading="loading"
           :error="errorMessage"
+          :require-four-eyes="Boolean(settings?.require_four_eyes)"
           @reload="loadAdminData"
         />
 

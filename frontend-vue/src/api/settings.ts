@@ -308,6 +308,10 @@ export interface ApiKeySummaryDto {
   user_id: string;
   workspace_id: string;
   key_preview: string;
+  max_role?: WorkspaceRole | null;
+  allowed_cidrs?: string[] | null;
+  rotated_from_id?: string | null;
+  last_used_at?: string | null;
   expires_at: string;
   revoked_at: string | null;
   created_at: string;

@@ -16,6 +16,7 @@ const emit = defineEmits<{
   close: [];
   'open-pty': [host: HostSummaryDto];
   drain: [host: HostSummaryDto];
+  'rotate-token': [host: HostSummaryDto];
 }>();
 
 const ptyDisabledReason = computed(() => {
@@ -90,6 +91,15 @@ const ptyDisabledReason = computed(() => {
       <router-link :to="{ path: '/logs', query: { node: host.id } }" class="btn btn-ghost btn-sm">
         Tail Logs
       </router-link>
+      <button
+        v-if="isAdmin"
+        type="button"
+        class="btn btn-secondary btn-sm"
+        data-testid="drawer-rotate-token-btn"
+        @click="emit('rotate-token', host)"
+      >
+        Rotate Token
+      </button>
       <button
         v-if="isOperatorOrHigher"
         type="button"

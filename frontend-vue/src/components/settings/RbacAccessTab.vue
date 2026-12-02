@@ -12,25 +12,33 @@ import {
   type WorkspaceMemberDto,
 } from '@/api/settings';
 import { useAppStore } from '@/stores/appStore';
-import type { WorkspaceRole } from '@/stores/authStore';
+import { useAuthStore, type WorkspaceRole } from '@/stores/authStore';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import RotateApiKeyModal from '@/components/settings/RotateApiKeyModal.vue';
 import { formatRelativeTime } from '@/utils/format';
 
-const props = defineProps<{
-  members: WorkspaceMemberDto[];
-  apiKeys: ApiKeySummaryDto[];
-  loading: boolean;
-  error: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    members: WorkspaceMemberDto[];
+    apiKeys: ApiKeySummaryDto[];
+    loading: boolean;
+    error: string | null;
+    requireFourEyes?: boolean;
+  }>(),
+  {
+    requireFourEyes: false,
+  },
+);
 
 const emit = defineEmits<{
   reload: [];
 }>();
 
 const app = useAppStore();
+const auth = useAuthStore();
 const inviteEmailId = `rbac-email-${useId()}`;
 const inviteRoleId = `rbac-role-${useId()}`;
 const keyLabelId = `ak-label-${useId()}`;
@@ -45,6 +53,7 @@ const issuedInviteToken = ref<string | null>(null);
 const keyFormOpen = ref(false);
 const keyLabel = ref('');
 const createdApiKey = ref<CreatedApiKeyDto | null>(null);
+const rotateTargetKey = ref<ApiKeySummaryDto | null>(null);
 const copiedKey = ref(false);
 const busyId = ref<string | null>(null);
 const localError = ref<string | null>(null);
@@ -208,9 +217,23 @@ async function copyNewKey(): Promise<void> {
   }
 }
 
+function isKeyExpired(key: ApiKeySummaryDto): boolean {
+  const ms = Date.parse(key.expires_at);
+  return !Number.isNaN(ms) && ms <= Date.now();
+}
+
+function isOwnActiveKey(key: ApiKeySummaryDto): boolean {
+  return (
+    !key.revoked_at &&
+    !isKeyExpired(key) &&
+    Boolean(auth.user?.id && key.user_id === auth.user.id)
+  );
+}
+
 onUnmounted(() => {
   if (copyTimer) clearTimeout(copyTimer);
   createdApiKey.value = null;
+  rotateTargetKey.value = null;
   issuedInviteToken.value = null;
 });
 </script>
@@ -347,7 +370,14 @@ onUnmounted(() => {
         empty-title="No scoped API keys"
         empty-description="Issue a revocable workspace-scoped API key for CLI or CI automation."
       >
-        <template #cell-label="{ row }"><span class="font-semibold">{{ asKey(row).label }}</span></template>
+        <template #cell-label="{ row }">
+          <div class="cell-col">
+            <span class="font-semibold">{{ asKey(row).label }}</span>
+            <span v-if="asKey(row).rotated_from_id" class="badge badge-neutral font-mono lineage-badge">
+              from:{{ asKey(row).rotated_from_id!.slice(0, 8) }}
+            </span>
+          </div>
+        </template>
         <template #cell-expires_at="{ row }">{{ formatRelativeTime(asKey(row).expires_at) }}</template>
         <template #cell-status="{ row }">
           <StatusDot
@@ -356,17 +386,72 @@ onUnmounted(() => {
           />
         </template>
         <template #cell-actions="{ row }">
-          <button
-            type="button"
-            class="btn btn-danger btn-xs"
-            :disabled="Boolean(asKey(row).revoked_at) || busyId === asKey(row).id"
-            @click="handleRevokeKey(asKey(row))"
-          >
-            {{ asKey(row).revoked_at ? 'Revoked' : 'Revoke' }}
-          </button>
+          <div class="row-actions">
+            <button
+              v-if="isOwnActiveKey(asKey(row))"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="rotate-api-key-btn"
+              :disabled="busyId === asKey(row).id"
+              @click="rotateTargetKey = asKey(row)"
+            >
+              Rotate
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="Boolean(asKey(row).revoked_at) || busyId === asKey(row).id"
+              @click="handleRevokeKey(asKey(row))"
+            >
+              {{ asKey(row).revoked_at ? 'Revoked' : 'Revoke' }}
+            </button>
+          </div>
+        </template>
+        <template #mobile-card="{ row }">
+          <div class="m-head">
+            <span class="font-semibold m-title">{{ asKey(row).label }}</span>
+            <StatusDot
+              :status="asKey(row).revoked_at ? 'neutral' : 'online'"
+              :label="asKey(row).revoked_at ? 'Revoked' : 'Active'"
+            />
+          </div>
+          <div class="m-meta font-mono">
+            <span>{{ asKey(row).key_preview }}</span>
+            <span>expires {{ formatRelativeTime(asKey(row).expires_at) }}</span>
+            <span v-if="asKey(row).rotated_from_id" class="badge badge-neutral">
+              from:{{ asKey(row).rotated_from_id!.slice(0, 8) }}
+            </span>
+          </div>
+          <div class="row-actions m-actions">
+            <button
+              v-if="isOwnActiveKey(asKey(row))"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :disabled="busyId === asKey(row).id"
+              @click="rotateTargetKey = asKey(row)"
+            >
+              Rotate
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="Boolean(asKey(row).revoked_at) || busyId === asKey(row).id"
+              @click="handleRevokeKey(asKey(row))"
+            >
+              {{ asKey(row).revoked_at ? 'Revoked' : 'Revoke' }}
+            </button>
+          </div>
         </template>
       </OperationalTable>
     </section>
+
+    <RotateApiKeyModal
+      :open="Boolean(rotateTargetKey)"
+      :api-key="rotateTargetKey"
+      :require-four-eyes="requireFourEyes"
+      @close="rotateTargetKey = null"
+      @rotated="emit('reload')"
+    />
   </div>
 </template>
 
@@ -383,6 +468,12 @@ onUnmounted(() => {
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; min-width: 0; }
 .section-heading { font-size: var(--text-title-sm); font-weight: 600; }
+.lineage-badge { width: fit-content; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.m-title { min-width: 0; overflow-wrap: anywhere; }
+.m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
+.m-actions { justify-content: flex-start; }
 
 @media (max-width: 767.98px) {
   .inline-grow {

@@ -567,6 +567,8 @@ onUnmounted(() => {
 .logs-workspace {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -598,6 +600,9 @@ onUnmounted(() => {
 .logs-tab-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

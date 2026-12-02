@@ -221,6 +221,9 @@ function handleRowActivate(row: Record<string, unknown>): void {
 
 .mobile-cards {
   display: none;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  min-width: 0;
   gap: 10px;
 }
 
@@ -235,11 +238,18 @@ function handleRowActivate(row: Record<string, unknown>): void {
 
   .mobile-cards {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+    min-width: 0;
   }
 }
 
 .mobile-card {
   padding: 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -250,6 +260,7 @@ function handleRowActivate(row: Record<string, unknown>): void {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
   font-size: var(--text-caption);
 }
 
@@ -258,11 +269,14 @@ function handleRowActivate(row: Record<string, unknown>): void {
   font-family: var(--font-mono);
   text-transform: uppercase;
   font-size: 11px;
+  flex-shrink: 0;
 }
 
 .mobile-card-val {
   color: var(--text-primary);
   text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 </style>

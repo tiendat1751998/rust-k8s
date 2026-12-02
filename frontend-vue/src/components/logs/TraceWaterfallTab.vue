@@ -360,10 +360,10 @@ defineExpose({ refresh: () => loadTraces(false) });
 
       <template #mobile-card="{ row }">
         <div class="m-head">
-          <span class="font-mono font-semibold truncate">{{ traceLabel(asTrace(row)) }}</span>
+          <span class="font-mono font-semibold m-title-wrap">{{ traceLabel(asTrace(row)) }}</span>
           <span
             v-if="asTrace(row).http_status !== null"
-            class="badge font-mono"
+            class="badge font-mono m-status-pill"
             :class="httpBadgeClass(asTrace(row))"
           >
             {{ asTrace(row).http_status }}
@@ -371,12 +371,12 @@ defineExpose({ refresh: () => loadTraces(false) });
           <StatusDot v-else :status="asTrace(row).status_code" />
         </div>
         <div class="m-meta font-mono">
-          <span>{{ asTrace(row).service_name }}</span>
+          <span class="m-meta-item">{{ asTrace(row).service_name }}</span>
           <span>{{ asTrace(row).span_count }} spans</span>
           <span>{{ formatDurationUs(asTrace(row).duration_us) }}</span>
           <span>{{ formatRelativeTime(asTrace(row).started_at) }}</span>
         </div>
-        <div class="m-actions">
+        <div class="m-foot">
           <span class="font-mono trace-id-muted">{{ asTrace(row).trace_id.slice(0, 12) }}</span>
           <button
             type="button"
@@ -417,6 +417,7 @@ defineExpose({ refresh: () => loadTraces(false) });
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .filter-sel {
@@ -468,28 +469,51 @@ defineExpose({ refresh: () => loadTraces(false) });
 
 .m-head {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.m-title-wrap {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.m-status-pill {
+  flex-shrink: 0;
 }
 
 .m-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 12px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--text-secondary);
 }
 
-.m-actions {
+.m-meta-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.m-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   margin-top: 2px;
 }
 
 .trace-id-muted {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--text-muted);
 }

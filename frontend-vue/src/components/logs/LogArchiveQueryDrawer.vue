@@ -137,9 +137,9 @@ onUnmounted(() => {
   >
     <div v-if="archive" class="archive-drawer-stack">
       <dl class="kv-grid">
-        <div class="kv-row">
+        <div class="kv-row kv-row-stacked">
           <dt>Bucket &amp; Object Key</dt>
-          <dd class="font-mono break-all">s3://{{ archive.bucket }}/{{ archive.object_key }}</dd>
+          <dd class="font-mono kv-uri-val">s3://{{ archive.bucket }}/{{ archive.object_key }}</dd>
         </div>
         <div class="kv-row">
           <dt>Window</dt>
@@ -252,6 +252,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
 }
 
 .kv-grid {
@@ -259,6 +260,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .kv-row {
@@ -268,6 +270,13 @@ onUnmounted(() => {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--color-border-subtle);
   font-size: var(--text-caption);
+  min-width: 0;
+}
+
+.kv-row-stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .kv-row dt {
@@ -279,10 +288,15 @@ onUnmounted(() => {
   margin: 0;
   color: var(--text-primary);
   text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
-.break-all {
-  word-break: break-all;
+.kv-row-stacked dd.kv-uri-val {
+  width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .query-form {

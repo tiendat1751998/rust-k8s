@@ -1,5 +1,6 @@
 //! Alerts domain module: threshold rules, continuous hysteresis evaluator, incidents, SLOs, and SSRF-safe notifiers.
 
+pub mod cert_radar;
 pub mod channels;
 pub mod evaluator;
 pub mod incidents;
@@ -11,7 +12,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -168,6 +169,23 @@ pub fn router() -> Router<AppState> {
             "/api/v1/incidents/{id}/resolve",
             post(incidents::resolve_incident),
         )
+        .route("/api/v1/alerts/certs", get(cert_radar::list_certs))
+        .route(
+            "/api/v1/alerts/certs/endpoints",
+            post(cert_radar::create_endpoint),
+        )
+        .route(
+            "/api/v1/alerts/certs/endpoints/{id}",
+            delete(cert_radar::delete_endpoint),
+        )
+}
+
+/// Long-timeout Group 7 routes (`/api/v1/alerts/certs/scan`) protected by `http_long_ops_timeout`.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/alerts/certs/scan",
+        post(cert_radar::scan_workspace_certs),
+    )
 }
 
 /// Spawns the configured continuous hysteresis evaluator background task bound to `state.shutdown`.

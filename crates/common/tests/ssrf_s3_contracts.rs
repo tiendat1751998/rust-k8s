@@ -481,3 +481,46 @@ fn run_restore_expected_sha256_manifest_defaults_none_and_rejects_invalid_hex() 
     });
     assert!(serde_json::from_value::<AgentCommand>(bad_sha_json).is_err());
 }
+
+#[test]
+fn ssrf_resolve_and_validate_host_blocks_loopback_in_prod_and_allows_https_loopback_for_test() {
+    use common::{resolve_and_validate_host, validate_resolved_addrs};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    assert!(resolve_and_validate_host("127.0.0.1", 443, &[]).is_err());
+    assert!(resolve_and_validate_host("169.254.169.254", 443, &[]).is_err());
+
+    let loopback = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443)];
+    assert!(validate_resolved_addrs(&loopback, &[]).is_err());
+
+    #[cfg(feature = "test-support")]
+    {
+        use common::{
+            resolve_and_validate_host_allowing_loopback_for_test,
+            validate_https_url_allowing_loopback_for_test,
+        };
+        let resolved =
+            resolve_and_validate_host_allowing_loopback_for_test("127.0.0.1", 8443, &[]).unwrap();
+        assert_eq!(resolved, loopback);
+        assert!(
+            resolve_and_validate_host_allowing_loopback_for_test("169.254.169.254", 443, &[])
+                .is_err()
+        );
+        assert!(
+            validate_https_url_allowing_loopback_for_test(
+                "https://127.0.0.1:8443/certs",
+                None,
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_https_url_allowing_loopback_for_test(
+                "http://127.0.0.1:8443/certs",
+                None,
+                &[],
+            )
+            .is_err()
+        );
+    }
+}

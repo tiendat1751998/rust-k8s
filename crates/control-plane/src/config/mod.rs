@@ -27,9 +27,9 @@ pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
 pub use migrator_cli::MigratorCliConfig;
 pub use ops::{
-    AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, K8sSecurityConfig, LogFormat,
-    ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig, SloConfig, TerminalConfig,
-    TimingsConfig, WorkspaceDefaultsConfig,
+    AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, CertRadarConfig, K8sSecurityConfig,
+    LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig, SloConfig,
+    TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
 };
 
 use crate::auth::RateLimitConfig;
@@ -139,6 +139,7 @@ pub struct AppConfig {
     pub slo: SloConfig,
     pub timings: TimingsConfig,
     pub workspace_defaults: WorkspaceDefaultsConfig,
+    pub cert_radar: CertRadarConfig,
     pub allow_private_webhook_cidrs: Vec<IpCidr>,
     pub s3_auditor_access_key_id: Option<SecretString>,
     pub s3_auditor_secret_access_key: Option<SecretString>,
@@ -324,6 +325,7 @@ impl fmt::Debug for AppConfig {
             .field("slo", &self.slo)
             .field("timings", &self.timings)
             .field("workspace_defaults", &self.workspace_defaults)
+            .field("cert_radar", &self.cert_radar)
             .field(
                 "allow_private_webhook_cidrs",
                 &self.allow_private_webhook_cidrs,
@@ -438,6 +440,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         slo: ops::parse_slo(map)?,
         timings: ops::parse_timings(map)?,
         workspace_defaults: ops::parse_workspace_defaults(map)?,
+        cert_radar: ops::parse_cert_radar(map)?,
         allow_private_webhook_cidrs: parse_private_webhook_cidrs(
             map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"),
         )?,

@@ -155,17 +155,25 @@ pub(crate) async fn is_agent_cert_active_pg(
 }
 
 /// Tunnel auth entrypoint: verifies presented mTLS cert (including CRL) or falls back to `k8sa_` if allowed.
+pub(crate) struct AuthenticatedTunnelPeer {
+    pub node: AuthenticatedNode,
+    pub host_shell_approved: Option<bool>,
+    pub cert_serial: Option<String>,
+    pub bearer_token_digest: Option<String>,
+}
+
 pub(crate) async fn authenticate_tunnel_connection(
     state: &AppState,
     peer: &AgentMtlsPeer,
     headers: &HeaderMap,
-) -> Result<(AuthenticatedNode, Option<bool>, Option<String>), AppError> {
+) -> Result<AuthenticatedTunnelPeer, AppError> {
     if let Some(verified) = authenticate_agent_mtls_peer(state, peer, headers).await? {
-        return Ok((
-            verified.node,
-            Some(verified.host_shell_approved),
-            Some(verified.meta.serial),
-        ));
+        return Ok(AuthenticatedTunnelPeer {
+            node: verified.node,
+            host_shell_approved: Some(verified.host_shell_approved),
+            cert_serial: Some(verified.meta.serial),
+            bearer_token_digest: None,
+        });
     }
     if state.config.agent_pki.require_mtls {
         return Err(AppError::new(
@@ -174,8 +182,14 @@ pub(crate) async fn authenticate_tunnel_connection(
         ));
     }
     let token = extract_bearer_raw(headers)?;
-    let node = crate::inventory::tokens::authenticate_agent_token_pg(&state.pool, token).await?;
-    Ok((node, None, None))
+    let auth =
+        crate::inventory::tokens::authenticate_agent_token_with_meta_pg(&state.pool, token).await?;
+    Ok(AuthenticatedTunnelPeer {
+        node: auth.node,
+        host_shell_approved: None,
+        cert_serial: None,
+        bearer_token_digest: Some(auth.matched_token_digest),
+    })
 }
 
 fn extract_single_proxy_cert_header<'a>(

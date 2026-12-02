@@ -2,6 +2,7 @@
 
 pub mod cluster_eks;
 pub mod clusters;
+pub mod drift;
 pub mod hosts;
 mod mtls_auth;
 pub mod node_state;
@@ -9,6 +10,7 @@ pub mod pki;
 pub mod pty_proxy;
 pub mod pty_recording;
 pub mod shell_approval;
+pub mod token_rotation;
 pub mod tokens;
 pub mod tunnel_fleet;
 pub mod tunnel_hub;
@@ -19,7 +21,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use axum::Router;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +141,24 @@ pub fn rest_router() -> Router<AppState> {
             patch(shell_approval::update_host_shell_approval),
         )
         .route(
+            "/api/v1/hosts/{id}/rotate-token",
+            post(token_rotation::rotate_host_token),
+        )
+        .route(
+            "/api/v1/hosts/{id}/revoke-prev-token",
+            post(token_rotation::revoke_prev_host_token),
+        )
+        .route("/api/v1/hosts/drift", get(drift::list_drift_baselines))
+        .route("/api/v1/hosts/drift/check", post(drift::check_drift))
+        .route(
+            "/api/v1/hosts/drift/{id}",
+            delete(drift::delete_drift_baseline),
+        )
+        .route(
+            "/api/v1/hosts/drift/{id}/accept",
+            post(drift::accept_drift_baseline),
+        )
+        .route(
             "/api/v1/clusters",
             get(clusters::list_clusters).post(clusters::create_cluster),
         )
@@ -183,11 +203,11 @@ mod tests {
         };
 
         let first = hub
-            .reserve_session(node.clone(), CancellationToken::new())
+            .reserve_session(node.clone(), CancellationToken::new(), None)
             .unwrap();
         assert_eq!(hub.connected_count(), 1);
 
-        let dup = hub.reserve_session(node.clone(), CancellationToken::new());
+        let dup = hub.reserve_session(node.clone(), CancellationToken::new(), None);
         assert!(matches!(dup, Err(err) if err.code() == ErrorCode::TunnelAlreadyActive));
         assert_eq!(hub.connected_count(), 1);
 
@@ -195,7 +215,7 @@ mod tests {
         assert_eq!(hub.connected_count(), 0);
 
         let second = hub
-            .reserve_session(node.clone(), CancellationToken::new())
+            .reserve_session(node.clone(), CancellationToken::new(), None)
             .unwrap();
         assert_eq!(hub.connected_count(), 1);
 

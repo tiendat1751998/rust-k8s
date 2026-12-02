@@ -195,6 +195,12 @@ pub async fn approve_approval(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
+    if auth.session_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "interactive session authentication is required for four-eyes approval",
+        ));
+    }
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
     let existing = sqlx::query(&format!(
         "SELECT {APPROVAL_COLUMNS} FROM change_requests WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
@@ -286,6 +292,12 @@ pub async fn reject_approval(
     raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
+    if auth.session_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "interactive session authentication is required to reject four-eyes requests",
+        ));
+    }
     let parsed: RejectApprovalRequest = if raw_body.is_empty() {
         RejectApprovalRequest { reason: None }
     } else {

@@ -48,6 +48,7 @@ pub(crate) struct ActiveSession {
     pub close_notify: CancellationToken,
     pub generation: AtomicI64,
     pub drain_close: AtomicBool,
+    pub bearer_token_digest: Option<String>,
 }
 
 impl ActiveSession {
@@ -111,7 +112,13 @@ impl ActiveSession {
             close_notify,
             generation: AtomicI64::new(generation),
             drain_close: AtomicBool::new(false),
+            bearer_token_digest: None,
         }
+    }
+
+    pub(crate) fn with_bearer_digest(mut self, digest: Option<String>) -> Self {
+        self.bearer_token_digest = digest;
+        self
     }
 
     pub(crate) fn generation(&self) -> i64 {

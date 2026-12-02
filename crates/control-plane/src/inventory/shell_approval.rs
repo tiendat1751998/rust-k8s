@@ -237,6 +237,24 @@ pub fn spawn_ws_revocation_listener(
                                 tracing::info!(%workspace_id, %node_id, "fenced local agent tunnel after cert revocation event");
                             }
                         }
+                        Ok(crate::SystemEvent::AgentPrevTokenRevoked {
+                            workspace_id,
+                            node_id,
+                            revoked_token_digest,
+                        }) => {
+                            if state
+                                .tunnel_hub
+                                .fence_local_node_if_bearer_digest(
+                                    workspace_id,
+                                    node_id,
+                                    i64::MAX,
+                                    &revoked_token_digest,
+                                )
+                                .await
+                            {
+                                tracing::info!(%workspace_id, %node_id, "fenced local agent tunnel after previous token revocation event");
+                            }
+                        }
                         Ok(_) => {}
                         Err(RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "WS revocation listener lagged on SystemEvent broadcast; reconciling active streams against PG16");

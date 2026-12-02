@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backup_contracts;
+pub mod devsecops;
 pub mod docker_stacks;
 pub mod error;
 pub mod ids;
@@ -30,6 +31,11 @@ pub use docker_stacks::{
     validate_network_driver, validate_safe_bind_source, validate_volume_driver,
 };
 
+pub use devsecops::{
+    AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,
+    MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS, MAX_TOKEN_GRACE_SECS,
+    MIN_TOKEN_GRACE_SECS, RotateAgentTokenRequest,
+};
 pub use error::{
     ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,
     ErrorCode, MAX_PAGE_LIMIT, PageCursor, clamp_limit,
@@ -49,10 +55,11 @@ pub use log_archive::{
 };
 pub use pki::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,
-    GeneratedCa, P256PublicKey, P256SigningKey, PkiError, VerifiedCsr, extract_cert_metadata,
-    format_enroll_spiffe_uri, format_node_spiffe_uri, generate_agent_csr, generate_ca_cert,
-    parse_enroll_spiffe_uri, parse_enroll_token, parse_node_spiffe_uri, sign_agent_leaf_cert,
-    verify_agent_csr, verify_cert_matches_key,
+    GeneratedCa, P256PublicKey, P256SigningKey, PkiError, VerifiedCsr, X509CertDetails,
+    extract_cert_metadata, format_enroll_spiffe_uri, format_node_spiffe_uri, generate_agent_csr,
+    generate_ca_cert, inspect_cert_der, inspect_pem_certificates, parse_enroll_spiffe_uri,
+    parse_enroll_token, parse_node_spiffe_uri, sign_agent_leaf_cert, verify_agent_csr,
+    verify_cert_matches_key,
 };
 pub use redactor::{InStreamRedactor, REDACTOR_TAIL_CAPACITY};
 pub use s3::{
@@ -63,12 +70,17 @@ pub use s3::{
 };
 pub use ssrf::{
     IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_in_cluster_k8s_host,
-    is_ssrf_blocked_ip, validate_http_or_https_url_with_allowed_private,
+    is_ssrf_blocked_ip, resolve_and_validate_host, validate_http_or_https_url_with_allowed_private,
     validate_https_url_and_port, validate_https_url_with_allowed_private, validate_k8s_https_url,
+    validate_resolved_addrs,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use ssrf::{
-    is_ssrf_blocked_ip_allowing_loopback_for_test, validate_url_allowing_http_loopback_for_test,
+    is_ssrf_blocked_ip_allowing_loopback_for_test,
+    resolve_and_validate_host_allowing_loopback_for_test,
+    validate_https_url_allowing_loopback_for_test,
+    validate_resolved_addrs_allowing_loopback_for_test,
+    validate_url_allowing_http_loopback_for_test,
 };
 pub use tunnel::{
     AgentCommand, AgentResponse, BackupDestKind, BackupManifestInfo, DockerContainerInspect,

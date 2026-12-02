@@ -12,6 +12,9 @@ pub use crate::backup_contracts::{BackupDriver, BackupJobPhase, RetentionPolicyS
 use crate::backup_contracts::{
     BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
 };
+use crate::devsecops::{
+    AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot, RotateAgentTokenRequest,
+};
 use crate::docker_stacks::{
     DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerStackSpec,
     DockerVolumeDto, EphemeralRegistryAuth, is_reserved_network_name, is_valid_docker_name,
@@ -549,6 +552,10 @@ pub enum AgentCommand {
     },
     /// Proxies an authenticated Kubernetes API request over the agent's outbound tunnel (`M3`).
     K8sApiProxy(K8sApiProxyRequest),
+    /// Captures a bounded host sysctl, systemd unit, kernel, and Docker configuration snapshot (`M5`).
+    CaptureHostBaseline(CaptureHostBaselineRequest),
+    /// Rotates the edge agent's active bearer token atomically during a grace window (`M5`).
+    RotateAgentToken(RotateAgentTokenRequest),
 }
 
 #[derive(Deserialize)]
@@ -734,6 +741,10 @@ enum AgentCommandDef {
     },
     /// Proxies an authenticated Kubernetes API request over the agent's outbound tunnel (`M3`).
     K8sApiProxy(K8sApiProxyRequest),
+    /// Captures a bounded host sysctl, systemd unit, kernel, and Docker configuration snapshot (`M5`).
+    CaptureHostBaseline(CaptureHostBaselineRequest),
+    /// Rotates the edge agent's active bearer token atomically during a grace window (`M5`).
+    RotateAgentToken(RotateAgentTokenRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
@@ -971,6 +982,8 @@ impl AgentCommand {
                 "invalid image_id"
             }
             Self::K8sApiProxy(req) => return req.validate(),
+            Self::CaptureHostBaseline(req) => return req.validate(),
+            Self::RotateAgentToken(req) => return req.validate(),
             Self::ShipLogArchives { s3_uri } => {
                 crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
                 return Ok(());
@@ -1070,6 +1083,8 @@ pub enum AgentResponse {
     },
     DockerPruned(DockerPruneReport),
     K8sApiProxied(K8sApiProxyResponse),
+    HostBaseline(HostBaselineSnapshot),
+    AgentTokenRotated(AgentTokenRotatedAck),
     Error {
         code: ErrorCode,
         message: String,
@@ -1173,6 +1188,18 @@ impl serde::Serialize for WireCmd<'_> {
                 driver_options,
             }
             .serialize(serializer),
+            AgentCommand::RotateAgentToken(req) => {
+                #[derive(Serialize)]
+                #[serde(tag = "kind", rename_all = "snake_case")]
+                enum WireRotateAgentToken<'a> {
+                    RotateAgentToken { new_token: &'a str, grace_secs: u64 },
+                }
+                WireRotateAgentToken::RotateAgentToken {
+                    new_token: req.new_token.expose_secret(),
+                    grace_secs: req.grace_secs,
+                }
+                .serialize(serializer)
+            }
             other => other.serialize(serializer),
         }
     }
@@ -1269,8 +1296,14 @@ impl TunnelFrame {
             return Err(bad_frame("expected RpcResponse frame kind"));
         }
         let _len = frame_len_u32(self.payload.len())?;
-        serde_json::from_slice(&self.payload)
-            .map_err(|err| DomainError::InvalidFrame(err.to_string()))
+        let decoded: RpcResponse = serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
+        match &decoded.resp {
+            AgentResponse::HostBaseline(snap) => snap.validate()?,
+            AgentResponse::AgentTokenRotated(ack) => ack.validate()?,
+            _ => {}
+        }
+        Ok(decoded)
     }
 
     /// Encodes a [`TunnelHeartbeat`] payload into a `Heartbeat` tunnel frame.

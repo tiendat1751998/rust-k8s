@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use common::{
     AgentCommand, AgentResponse, ErrorCode, FrameKind, InStreamRedactor, LogBatchItem, LogLevel,
-    TunnelFrame,
+    NodeId, TunnelFrame, WorkspaceId,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -20,14 +20,19 @@ use crate::backup::{
     BackupExecOptions, BackupRequest, BackupRuntimeConfig, RestoreExecRequest,
     execute_run_backup_with_options, execute_run_restore_with_options,
 };
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, LogArchiveAgentConfig};
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
 use crate::host_ops;
 use crate::k8s_relay::{K8sRelayConfig, K8sRelayProxy};
+use crate::logs_archive::{ShipLogArchivesContext, ShippedLedger, ship_closed_rotated_archives};
 use crate::logs_coalesce::LogStreamHub;
-use crate::logs_query::execute_query_logs;
+use crate::logs_query::{
+    LogHistogramOptions, LogQueryOptions, execute_query_log_histogram,
+    execute_query_logs_with_options,
+};
 use crate::logs_ring::LogRingSlab;
+use crate::logs_rotated::collect_log_sources_info;
 use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
@@ -223,7 +228,20 @@ pub trait CommandHandler: Send + Sync {
 
     /// Invoked when `control-plane` sends `FrameKind::StreamClose` for an active stream.
     fn on_stream_close(&self, _stream_id: u64) {}
+
+    /// Updates runtime node identity from WebSocket `x-node-id` / `x-workspace-id` upgrade headers.
+    fn on_tunnel_handshake(&self, _workspace_id: WorkspaceId, _node_id: NodeId) {}
+
+    /// Invoked once an active WebSocket tunnel session is ready to send background `TunnelFrame`s.
+    fn on_tunnel_connected(
+        &self,
+        _outbound: mpsc::Sender<TunnelFrame>,
+        _session_shutdown: CancellationToken,
+    ) {
+    }
 }
+
+const DEFAULT_LOG_ARCHIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Phase 1 `AgentCommand` router handling bare-metal host ops, Docker/Swarm, gated PTY, and logs.
 pub struct AgentDispatcher {
@@ -238,8 +256,14 @@ pub struct AgentDispatcher {
     os_release_path: PathBuf,
     os_page_size: u64,
     telemetry: Arc<AgentTelemetryState>,
+    identity: Arc<std::sync::RwLock<(WorkspaceId, Option<NodeId>)>>,
     slab: Option<Arc<Mutex<LogRingSlab>>>,
     log_sources: Vec<LogSourceSpec>,
+    allowed_log_roots: Vec<PathBuf>,
+    log_archive_cfg: LogArchiveAgentConfig,
+    archive_sem: Arc<Semaphore>,
+    shipped_ledger: Arc<Mutex<ShippedLedger>>,
+    archive_interval: Duration,
     allowed_systemd_units: Vec<String>,
     stream_hub: LogStreamHub,
     docker_sock_path: PathBuf,
@@ -317,8 +341,17 @@ impl AgentDispatcher {
             os_page_size: config.os_page_size,
             stream_hub: LogStreamHub::new(telemetry.clone()),
             telemetry,
+            identity: Arc::new(std::sync::RwLock::new((
+                config.workspace_id,
+                config.node_id,
+            ))),
             slab,
             log_sources,
+            allowed_log_roots: config.allowed_log_roots.clone(),
+            log_archive_cfg: config.log_archive.clone(),
+            archive_sem: Arc::new(Semaphore::new(1)),
+            shipped_ledger: Arc::new(Mutex::new(ShippedLedger::default())),
+            archive_interval: DEFAULT_LOG_ARCHIVE_INTERVAL,
             allowed_systemd_units: config.allowed_systemd_units.clone(),
             docker_sock_path: config.docker_sock_path.clone(),
             backup_cfg: BackupRuntimeConfig {
@@ -333,6 +366,41 @@ impl AgentDispatcher {
             backup_sem: Arc::new(Semaphore::new(1)),
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
         }
+    }
+
+    /// Sets explicit node UUID identity (used by enrolled mTLS bootstrap or integration tests).
+    pub fn with_node_identity(self, node_id: NodeId) -> Self {
+        let mut guard = self
+            .identity
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1 = Some(node_id);
+        drop(guard);
+        self
+    }
+
+    /// Updates `(workspace_id, node_id)` in place (used after mTLS enrollment or WS `101` handshake).
+    pub fn set_node_identity(&self, workspace_id: WorkspaceId, node_id: NodeId) {
+        let mut guard = self
+            .identity
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = (workspace_id, Some(node_id));
+    }
+
+    /// Returns current `(workspace_id, node_id)` identity known to this dispatcher.
+    pub fn node_identity(&self) -> (WorkspaceId, Option<NodeId>) {
+        *self
+            .identity
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Overrides the periodic cold log archive shipper interval (for isolated integration tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_archive_interval(mut self, interval: Duration) -> Self {
+        self.archive_interval = interval.max(Duration::from_millis(10));
+        self
     }
 
     /// Overrides the backup runtime configuration (used by isolated integration tests).
@@ -516,18 +584,22 @@ impl CommandHandler for AgentDispatcher {
                 source,
                 query,
                 limit,
-                since: _,
-                until: _,
-                include_rotated: _,
+                since,
+                until,
+                include_rotated,
             } => {
-                execute_query_logs(
-                    self.slab.as_ref(),
-                    &self.log_sources,
-                    &self.hostname,
+                execute_query_logs_with_options(LogQueryOptions {
+                    slab: self.slab.as_ref(),
+                    log_sources: &self.log_sources,
+                    allowed_log_roots: &self.allowed_log_roots,
+                    node_name: &self.hostname,
                     source,
                     query,
                     limit,
-                )
+                    since,
+                    until,
+                    include_rotated,
+                })
                 .await
             }
             AgentCommand::QueryLogHistogram {
@@ -535,24 +607,24 @@ impl CommandHandler for AgentDispatcher {
                 query,
                 window_secs,
                 bucket_secs,
-                since: _,
-                until: _,
-                include_rotated: _,
+                since,
+                until,
+                include_rotated,
             } => {
-                let buckets = match self.slab {
-                    Some(ref slab) => {
-                        let guard = slab.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.histogram(
-                            source.as_deref(),
-                            query.as_deref(),
-                            window_secs,
-                            bucket_secs,
-                            Utc::now(),
-                        )
-                    }
-                    None => Vec::new(),
-                };
-                AgentResponse::LogHistogramResult { buckets }
+                execute_query_log_histogram(LogHistogramOptions {
+                    slab: self.slab.as_ref(),
+                    log_sources: &self.log_sources,
+                    allowed_log_roots: &self.allowed_log_roots,
+                    source,
+                    query,
+                    window_secs,
+                    bucket_secs,
+                    since,
+                    until,
+                    include_rotated,
+                    now: Utc::now(),
+                })
+                .await
             }
             AgentCommand::StreamLogs {
                 source,
@@ -717,10 +789,30 @@ impl CommandHandler for AgentDispatcher {
                 self.docker.prune_docker_images(dangling_only).await
             }
             AgentCommand::K8sApiProxy(req) => self.k8s_relay.execute(req).await,
-            AgentCommand::ListLogSources | AgentCommand::ShipLogArchives { .. } => {
-                AgentResponse::Error {
-                    code: ErrorCode::InvalidInput,
-                    message: "pending M4-B".to_owned(),
+            AgentCommand::ListLogSources => AgentResponse::LogSources {
+                sources: collect_log_sources_info(&self.log_sources, &self.allowed_log_roots),
+            },
+            AgentCommand::ShipLogArchives { s3_uri } => {
+                let (workspace_id, node_id) = self.node_identity();
+                match ship_closed_rotated_archives(ShipLogArchivesContext {
+                    workspace_id,
+                    node_id,
+                    log_sources: &self.log_sources,
+                    allowed_log_roots: &self.allowed_log_roots,
+                    s3_uri_override: Some(s3_uri.as_str()),
+                    archive_cfg: &self.log_archive_cfg,
+                    s3_writer: self.backup_cfg.s3_writer.as_ref(),
+                    aws_creds: self.backup_cfg.aws_creds.as_ref(),
+                    sem: &self.archive_sem,
+                    ledger: &self.shipped_ledger,
+                })
+                .await
+                {
+                    Ok(manifests) => AgentResponse::LogArchivesShipped { manifests },
+                    Err(err) => AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    },
                 }
             }
         }
@@ -728,6 +820,79 @@ impl CommandHandler for AgentDispatcher {
 
     fn on_stream_close(&self, stream_id: u64) {
         self.stream_hub.cancel_stream(stream_id);
+    }
+
+    fn on_tunnel_handshake(&self, workspace_id: WorkspaceId, node_id: NodeId) {
+        self.set_node_identity(workspace_id, node_id);
+    }
+
+    fn on_tunnel_connected(
+        &self,
+        outbound: mpsc::Sender<TunnelFrame>,
+        session_shutdown: CancellationToken,
+    ) {
+        if self.log_archive_cfg.s3_uri.is_none() || self.log_sources.is_empty() {
+            return;
+        }
+        let identity = Arc::clone(&self.identity);
+        let log_sources = self.log_sources.clone();
+        let allowed_log_roots = self.allowed_log_roots.clone();
+        let archive_cfg = self.log_archive_cfg.clone();
+        let s3_writer = self.backup_cfg.s3_writer.clone();
+        let aws_creds = self.backup_cfg.aws_creds.clone();
+        let archive_sem = Arc::clone(&self.archive_sem);
+        let shipped_ledger = Arc::clone(&self.shipped_ledger);
+        let interval = self.archive_interval;
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = session_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                let (workspace_id, node_id) = *identity
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if node_id.is_none() {
+                    continue;
+                }
+                match ship_closed_rotated_archives(ShipLogArchivesContext {
+                    workspace_id,
+                    node_id,
+                    log_sources: &log_sources,
+                    allowed_log_roots: &allowed_log_roots,
+                    s3_uri_override: None,
+                    archive_cfg: &archive_cfg,
+                    s3_writer: s3_writer.as_ref(),
+                    aws_creds: aws_creds.as_ref(),
+                    sem: &archive_sem,
+                    ledger: &shipped_ledger,
+                })
+                .await
+                {
+                    Ok(manifests) => {
+                        for manifest in manifests {
+                            match TunnelFrame::encode_log_archive_manifest(&manifest) {
+                                Ok(frame) => {
+                                    if outbound.send(frame).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed encoding LogArchiveManifest frame");
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "periodic S3 cold log archive ship failed");
+                    }
+                }
+            }
+        });
     }
 }
 

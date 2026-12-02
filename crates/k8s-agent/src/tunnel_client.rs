@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use common::{
-    AgentResponse, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, RpcResponse,
-    TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat,
+    AgentResponse, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, RpcResponse,
+    TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat, WorkspaceId,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng as _;
@@ -233,9 +233,24 @@ where
             .map_err(map_ws_connect_error)
     };
 
-    let (ws_stream, _resp) = tokio::time::timeout(client_cfg.connect_timeout, connect_fut)
+    let (ws_stream, resp) = tokio::time::timeout(client_cfg.connect_timeout, connect_fut)
         .await
         .map_err(|_| TunnelConnectError::Transport("WebSocket connect timed out".to_owned()))??;
+
+    if let Some(node_id) = resp
+        .headers()
+        .get("x-node-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<NodeId>().ok())
+    {
+        let ws_id = resp
+            .headers()
+            .get("x-workspace-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<WorkspaceId>().ok())
+            .unwrap_or(config.workspace_id);
+        handler.on_tunnel_handshake(ws_id, node_id);
+    }
 
     telemetry.set_tunnel_connected(true);
     tracing::info!("outbound agent tunnel connected");
@@ -356,6 +371,8 @@ where
             }
         }
     });
+
+    handler.on_tunnel_connected(frame_tx.clone(), bridge_cancel.child_token());
 
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPCS));
     let session_cancel = CancellationToken::new();

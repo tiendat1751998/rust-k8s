@@ -194,7 +194,10 @@ async function handleShipArchives(): Promise<void> {
         ? err.message
         : 'Failed to ship rotated log segments to S3.';
   } finally {
-    shipping.value = false;
+    if (shipController === ctrl) {
+      shipController = null;
+      shipping.value = false;
+    }
   }
 }
 
@@ -205,6 +208,7 @@ watch(
     loadEpoch += 1;
     controller?.abort();
     shipController?.abort();
+    shipController = null;
     archives.value = [];
     nextCursor.value = null;
     hasMore.value = false;

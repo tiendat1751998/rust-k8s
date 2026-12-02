@@ -316,6 +316,13 @@ describe('Stage 3 M4-C Logs Explorer, S3 Cold Archives & OTel Trace Waterfall UI
       ['0000000000000002', 1, 20, 60],
       ['0000000000000003', 2, 50, 1.5],
     ]);
+
+    const nanRows = buildWaterfallRows(
+      [{ ...makeSpans()[0], offset_us: Number.NaN, duration_us: Number.POSITIVE_INFINITY }],
+      Number.NaN,
+    );
+    expect(nanRows[0].offsetPct).toBe(0);
+    expect(nanRows[0].widthPct).toBe(100);
   });
 
   it('Class 2 & 3: LogsView switches 3 workbench tabs, cleans up WS on tab switch, loads multi-source rotated logs, and blocks invalid custom range', async () => {

@@ -110,6 +110,36 @@ export async function getOtelTrace(
   );
 }
 
+function safeUs(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function toWaterfallRow(
+  span: OtelSpanDto,
+  depth: number,
+  maxDuration: number,
+): WaterfallRow {
+  const safeOffset = safeUs(span.offset_us);
+  const safeDuration = safeUs(span.duration_us);
+  const rawOffsetPct =
+    maxDuration > 0 ? Math.min(98.5, Math.max(0, (safeOffset / maxDuration) * 100)) : 0;
+  const rawWidthPct =
+    maxDuration > 0
+      ? Math.min(100 - rawOffsetPct, Math.max(0, (safeDuration / maxDuration) * 100))
+      : 100;
+  const offsetPct = Number.isFinite(rawOffsetPct) ? Number(rawOffsetPct.toFixed(2)) : 0;
+  const boundedWidth = Number.isFinite(rawWidthPct) ? Number(rawWidthPct.toFixed(2)) : 100;
+  return {
+    span,
+    depth: Math.min(depth, 8),
+    offsetPct,
+    widthPct: Math.max(boundedWidth, 1.5),
+    isError:
+      span.status_code === 'error' ||
+      (span.http_status !== null && span.http_status >= 500),
+  };
+}
+
 export function buildWaterfallRows(
   spans: OtelSpanDto[],
   totalDurationUs: number,
@@ -132,7 +162,9 @@ export function buildWaterfallRows(
   }
 
   const byStart = (a: OtelSpanDto, b: OtelSpanDto) =>
-    a.offset_us - b.offset_us || a.started_at.localeCompare(b.started_at) || a.span_id.localeCompare(b.span_id);
+    safeUs(a.offset_us) - safeUs(b.offset_us) ||
+    a.started_at.localeCompare(b.started_at) ||
+    a.span_id.localeCompare(b.span_id);
 
   roots.sort(byStart);
   for (const list of childrenByParent.values()) {
@@ -140,8 +172,8 @@ export function buildWaterfallRows(
   }
 
   const maxDuration = Math.max(
-    totalDurationUs,
-    ...spans.map((s) => Math.max(0, s.offset_us) + Math.max(0, s.duration_us)),
+    safeUs(totalDurationUs),
+    ...spans.map((s) => safeUs(s.offset_us) + safeUs(s.duration_us)),
   );
 
   const rows: WaterfallRow[] = [];
@@ -157,23 +189,7 @@ export function buildWaterfallRows(
     if (!current || visited.has(current.span.span_id)) continue;
     visited.add(current.span.span_id);
 
-    const safeOffset = Math.max(0, current.span.offset_us);
-    const safeDuration = Math.max(0, current.span.duration_us);
-    const rawOffsetPct = maxDuration > 0 ? Math.min(98.5, Math.max(0, (safeOffset / maxDuration) * 100)) : 0;
-    const rawWidthPct = maxDuration > 0 ? Math.min(100 - rawOffsetPct, Math.max(0, (safeDuration / maxDuration) * 100)) : 100;
-    const widthPct = Math.max(Number(rawWidthPct.toFixed(2)), 1.5);
-    const offsetPct = Number(rawOffsetPct.toFixed(2));
-    const isError =
-      current.span.status_code === 'error' ||
-      (current.span.http_status !== null && current.span.http_status >= 500);
-
-    rows.push({
-      span: current.span,
-      depth: Math.min(current.depth, 8),
-      offsetPct,
-      widthPct,
-      isError,
-    });
+    rows.push(toWaterfallRow(current.span, current.depth, maxDuration));
 
     const children = childrenByParent.get(current.span.span_id) ?? [];
     for (let i = children.length - 1; i >= 0; i -= 1) {
@@ -186,17 +202,7 @@ export function buildWaterfallRows(
   // Fallback for any disconnected cycle nodes
   for (const span of spans) {
     if (!visited.has(span.span_id)) {
-      const safeOffset = Math.max(0, span.offset_us);
-      const safeDuration = Math.max(0, span.duration_us);
-      const offsetPct = maxDuration > 0 ? Number(Math.min(98.5, Math.max(0, (safeOffset / maxDuration) * 100)).toFixed(2)) : 0;
-      const rawWidth = maxDuration > 0 ? Math.min(100 - offsetPct, Math.max(0, (safeDuration / maxDuration) * 100)) : 100;
-      rows.push({
-        span,
-        depth: 0,
-        offsetPct,
-        widthPct: Math.max(Number(rawWidth.toFixed(2)), 1.5),
-        isError: span.status_code === 'error' || (span.http_status !== null && span.http_status >= 500),
-      });
+      rows.push(toWaterfallRow(span, 0, maxDuration));
     }
   }
 

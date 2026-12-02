@@ -33,6 +33,10 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 watch(
   () => props.search,
   (next) => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (next !== localSearch.value) {
       localSearch.value = next;
     }

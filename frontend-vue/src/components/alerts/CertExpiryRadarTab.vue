@@ -183,14 +183,18 @@ async function loadRadar(): Promise<void> {
 
 async function handleScan(): Promise<void> {
   if (!canMutate.value || scanning.value) return;
+  const authWsAtStart = auth.workspaceId;
+  const activeWsAtStart = activeWorkspaceId.value;
   scanning.value = true;
   errorMessage.value = null;
   try {
     const res = await scanCertRadar();
+    if (auth.workspaceId !== authWsAtStart || activeWorkspaceId.value !== activeWsAtStart) return;
     const s = res.data;
     actionNotice.value = `Scanned ${s.evaluated_sources} certificate source(s): ${s.critical} critical, ${s.warning} warning, ${s.error} error.`;
     await loadRadar();
   } catch (err) {
+    if (auth.workspaceId !== authWsAtStart || activeWorkspaceId.value !== activeWsAtStart) return;
     errorMessage.value = err instanceof Error ? err.message : 'Certificate radar scan failed.';
   } finally {
     scanning.value = false;
@@ -308,7 +312,7 @@ defineExpose({ loadRadar });
           @click="addModalOpen = true"
         >
           <BaseIcon name="plus" :size="14" />
-          <span>+ Monitor HTTPS Endpoint</span>
+          <span>Monitor HTTPS Endpoint</span>
         </button>
       </template>
     </FilterToolbar>

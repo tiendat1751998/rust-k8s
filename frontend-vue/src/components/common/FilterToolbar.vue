@@ -151,17 +151,29 @@ defineExpose({ flushSearch });
 }
 
 @media (max-width: 767.98px) {
+  .filter-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
   .toolbar-left {
-    min-width: 0;
+    flex: 1 1 auto;
     width: 100%;
+    min-width: 0;
+    flex-wrap: wrap;
   }
 
   .toolbar-right {
+    width: 100%;
     max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
   }
 
   .search-field {
     flex: 1 1 100%;
+    width: 100%;
     min-width: 0;
   }
 }

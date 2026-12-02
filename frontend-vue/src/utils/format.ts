@@ -498,3 +498,111 @@ export function splitRedactedSegments(line: string): RedactedSegment[] {
   });
   return segments;
 }
+
+export function certSourceKindLabel(kind: string | null | undefined): string {
+  switch ((kind ?? '').trim().toLowerCase()) {
+    case 'node_cert':
+      return 'Node mTLS';
+    case 'cluster':
+      return 'K8s Cluster';
+    case 'endpoint':
+      return 'HTTPS Endpoint';
+    default:
+      return capitalizeLabel(kind);
+  }
+}
+
+export function certStatusLabel(status: string | null | undefined): string {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'ok':
+      return 'OK';
+    case 'warning':
+      return 'Warning';
+    case 'critical':
+      return 'Critical';
+    case 'error':
+      return 'Error';
+    case 'unknown':
+      return 'Unknown';
+    default:
+      return capitalizeLabel(status);
+  }
+}
+
+export function certStatusTone(
+  status: string | null | undefined,
+): 'online' | 'warning' | 'offline' | 'neutral' {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'ok':
+      return 'online';
+    case 'warning':
+      return 'warning';
+    case 'critical':
+    case 'error':
+      return 'offline';
+    default:
+      return 'neutral';
+  }
+}
+
+export function formatCertDaysRemaining(days: number | null | undefined): string {
+  if (days === null || days === undefined || !Number.isFinite(days)) {
+    return '--';
+  }
+  const rounded = Math.trunc(days);
+  if (rounded < 0) return `Expired (${Math.abs(rounded)}d ago)`;
+  if (rounded === 0) return 'Expires today';
+  return `${rounded}d`;
+}
+
+export function driftStatusLabel(status: string | null | undefined): string {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'in_sync':
+      return 'In Sync';
+    case 'drifted':
+      return 'Drifted';
+    case 'pending':
+      return 'Pending';
+    case 'error':
+      return 'Error';
+    default:
+      return capitalizeLabel(status);
+  }
+}
+
+export function driftStatusTone(
+  status: string | null | undefined,
+): 'online' | 'warning' | 'offline' | 'neutral' {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'in_sync':
+      return 'online';
+    case 'drifted':
+      return 'warning';
+    case 'error':
+      return 'offline';
+    default:
+      return 'neutral';
+  }
+}
+
+export function driftTargetKindLabel(kind: string | null | undefined): string {
+  switch ((kind ?? '').trim().toLowerCase()) {
+    case 'node':
+      return 'Node';
+    case 'cluster':
+      return 'Cluster';
+    default:
+      return capitalizeLabel(kind);
+  }
+}
+
+export function formatChronoUtcRfc3339(input: string | Date): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error('Invalid timestamp for RFC 3339 formatting.');
+  }
+  const iso = d.toISOString();
+  return d.getUTCMilliseconds() === 0
+    ? iso.replace(/\.000Z$/, '+00:00')
+    : iso.replace(/Z$/, '+00:00');
+}

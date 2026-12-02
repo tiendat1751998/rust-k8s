@@ -1,6 +1,16 @@
-import { apiClient, type ApiEnvelope } from '@/api/client';
+import { ApiError, apiClient, type ApiEnvelope } from '@/api/client';
 
 export const APPROVAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isFourEyesApprovalRequiredError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.code === 'APPROVAL_REQUIRED') return true;
+  const msg = err.message.toLowerCase();
+  return (
+    (err.status === 403 || err.status === 409) &&
+    (msg.includes('4-eyes approval') || msg.includes('x-approval-request-id'))
+  );
+}
 
 export interface ApprovalHelperBundle {
   action_kind: string;
@@ -90,6 +100,26 @@ export interface ListApprovalsFilter {
   status?: ApprovalActionStatus;
   limit?: number;
   cursor?: string;
+}
+
+export interface CreateApprovalRequest {
+  action_kind: string;
+  target_id: string;
+  payload_sha256?: string;
+  payload?: Record<string, unknown>;
+  reason?: string;
+  ttl_secs?: number;
+}
+
+export async function createApproval(
+  payload: CreateApprovalRequest,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<ChangeRequestDto>> {
+  return apiClient.request<ChangeRequestDto>('/api/v1/approvals', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    signal,
+  });
 }
 
 export async function listApprovals(

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { apiClient, requireWorkspaceId } from '@/api/client';
 import {
   deleteCluster,
@@ -31,6 +31,8 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
+import ConfigDriftTab from '@/components/hosts/ConfigDriftTab.vue';
+import RotateHostTokenModal from '@/components/hosts/RotateHostTokenModal.vue';
 import {
   buildWsUrl,
   clusterAuthModeLabel,
@@ -45,12 +47,18 @@ import {
   runtimeLabel,
 } from '@/utils/format';
 
+type HostsWorkbench = 'inventory' | 'drift';
+
 const route = useRoute();
+const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 const terminalStore = useTerminalStore();
 
+const workbench = ref<HostsWorkbench>(route.query.tab === 'drift' ? 'drift' : 'inventory');
 const activeTab = ref<string>(route.query.tab === 'clusters' ? 'clusters' : 'hosts');
+const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
+const rotateTokenHost = ref<HostSummaryDto | null>(null);
 const hosts = ref<HostSummaryDto[]>([]);
 const clusters = ref<ClusterSummaryDto[]>([]);
 const overview = ref<OverviewMetricsResponse | null>(null);
@@ -78,9 +86,18 @@ const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as un
 watch(
   () => route.query.tab,
   (q) => {
+    workbench.value = q === 'drift' ? 'drift' : 'inventory';
     if (q === 'hosts' || q === 'clusters') activeTab.value = q;
   },
 );
+
+async function selectWorkbench(next: HostsWorkbench): Promise<void> {
+  workbench.value = next;
+  const targetTab = next === 'drift' ? 'drift' : 'inventory';
+  if (route.query.tab !== targetTab) {
+    await router.replace({ query: { ...route.query, tab: targetTab } });
+  }
+}
 
 watch(
   () => route.query.enroll,
@@ -332,6 +349,7 @@ watch(
     clusterModalOpen.value = false;
     editingCluster.value = null;
     detailHost.value = null;
+    rotateTokenHost.value = null;
     void loadInventory();
   },
 );
@@ -347,143 +365,188 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader title="Nodes & Clusters" description="Zero-SSH outbound tunnel agents, Linux hosts, and registered Kubernetes / Swarm clusters.">
       <template #actions>
-        <button v-if="auth.isAdmin && activeTab === 'hosts'" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
+        <button v-if="workbench === 'inventory' && auth.isAdmin && activeTab === 'hosts'" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Enroll Host</span>
         </button>
-        <button v-if="auth.isAdmin && activeTab === 'clusters'" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
+        <button v-if="workbench === 'inventory' && auth.isAdmin && activeTab === 'clusters'" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
           <BaseIcon name="plus" :size="14" /><span>Register Cluster</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadInventory">
-          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          :disabled="workbench === 'inventory' && loading"
+          @click="workbench === 'inventory' ? loadInventory() : driftTabRef?.loadDrift()"
+        >
+          <span v-if="workbench === 'inventory' && loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
 
-    <div v-if="actionNotice" class="notice-banner" role="status">
-      <span>{{ actionNotice }}</span>
-      <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
+    <div class="workbench-nav-row">
+      <div class="segmented-control" role="group" aria-label="Hosts Workbench">
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': workbench === 'inventory' }"
+          :aria-pressed="workbench === 'inventory'"
+          data-testid="hosts-view-inventory"
+          @click="selectWorkbench('inventory')"
+        >
+          Nodes &amp; Clusters
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': workbench === 'drift' }"
+          :aria-pressed="workbench === 'drift'"
+          data-testid="hosts-view-drift"
+          @click="selectWorkbench('drift')"
+        >
+          Baseline Drift
+        </button>
+      </div>
     </div>
 
-    <div v-if="errorMessage" class="alert-banner" role="alert">
-      <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
-    </div>
+    <template v-if="workbench === 'inventory'">
+      <div v-if="actionNotice" class="notice-banner" role="status">
+        <span>{{ actionNotice }}</span>
+        <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
+      </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
-    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+      <div v-if="errorMessage" class="alert-banner" role="alert">
+        <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
+        <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
+      </div>
 
-    <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === 'hosts' ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === 'hosts'">
-      <template v-if="activeTab === 'hosts'" #filters>
-        <select v-model="runtimeFilter" class="select select-sm filter-sel" aria-label="Runtime filter">
-          <option value="all">All Runtimes</option>
-          <option value="bare_metal">Linux</option>
-          <option value="docker">Docker</option>
-          <option value="docker_swarm">Swarm</option>
-          <option value="kubernetes">Kubernetes</option>
-        </select>
-        <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
-          <option value="all">All Statuses</option>
-          <option value="online">Online</option>
-          <option value="degraded">Degraded</option>
-          <option value="offline">Offline</option>
-        </select>
-      </template>
-    </FilterToolbar>
+      <CompactSummaryStrip :items="summaryItems" />
+      <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-    <OperationalTable v-if="activeTab === 'hosts'" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an agent enrollment token to connect an outbound WSS node." @retry="loadInventory">
-      <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
-        <button v-if="search || runtimeFilter !== 'all' || statusFilter !== 'all'" type="button" class="btn btn-secondary btn-sm" @click="search = ''; runtimeFilter = 'all'; statusFilter = 'all'">Clear Filters</button>
-      </template>
-      <template #cell-host="{ row }">
-        <div class="host-cell">
-          <span class="font-semibold">{{ asHost(row).hostname }}</span>
-          <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }}</span>
-        </div>
-      </template>
-      <template #cell-tunnel>
-        <div class="tunnel-cell"><span>Outbound WSS</span><span class="badge badge-neutral font-mono">127.0.0.1:9100</span></div>
-      </template>
-      <template #cell-status="{ row }"><StatusDot :status="asHost(row).status" /></template>
-      <template #cell-runtime="{ row }">
-        <span class="badge font-mono" :class="runtimeBadgeClass(asHost(row).runtime_kind)">{{ runtimeLabel(asHost(row).runtime_kind) }}</span>
-      </template>
-      <template #cell-resources="{ row }">{{ formatHostCpuMem(asHost(row)) }}</template>
-      <template #cell-rtt="{ row }">
-        {{ asHost(row).status === 'offline' ? '--' : `${formatRttMs(asHost(row).tunnel_rtt_ms)} · ${formatRelativeTime(asHost(row).checked_at)}` }}
-      </template>
-      <template #cell-actions="{ row }">
-        <div class="row-actions">
-          <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-testid="host-pty-btn" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
-          <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" data-testid="host-drain-btn" @click="handleDrainHost(asHost(row))">Drain Node</button>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="host-delete-btn" @click="handleDeleteHost(asHost(row))">Delete</button>
-        </div>
-      </template>
-      <template #mobile-card="{ row }">
-        <div class="m-head"><span class="font-semibold truncate">{{ asHost(row).hostname }}</span><StatusDot :status="asHost(row).status" /></div>
-        <div class="m-meta font-mono"><span>{{ runtimeLabel(asHost(row).runtime_kind) }}</span><span>{{ formatHostCpuMem(asHost(row)) }}</span></div>
-        <div class="row-actions">
-          <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
-          <button type="button" class="btn btn-secondary btn-xs" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
-          <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleDrainHost(asHost(row))">Drain</button>
-        </div>
-      </template>
-    </OperationalTable>
+      <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === 'hosts' ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === 'hosts'">
+        <template v-if="activeTab === 'hosts'" #filters>
+          <select v-model="runtimeFilter" class="select select-sm filter-sel" aria-label="Runtime filter">
+            <option value="all">All Runtimes</option>
+            <option value="bare_metal">Linux</option>
+            <option value="docker">Docker</option>
+            <option value="docker_swarm">Swarm</option>
+            <option value="kubernetes">Kubernetes</option>
+          </select>
+          <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
+            <option value="all">All Statuses</option>
+            <option value="online">Online</option>
+            <option value="degraded">Degraded</option>
+            <option value="offline">Offline</option>
+          </select>
+        </template>
+      </FilterToolbar>
 
-    <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a LAN Kubernetes (:6443) or Docker Swarm cluster." @retry="loadInventory">
-      <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="openCreateClusterModal">Register Cluster</button>
-      </template>
-      <template #cell-name="{ row }">
-        <div class="host-cell">
-          <span class="font-semibold">{{ asCluster(row).name }}</span>
-          <span v-if="asCluster(row).kind === 'kubernetes'" class="sub-caption font-mono">
-            {{ clusterAuthModeLabel(asCluster(row).auth_mode) }}
-          </span>
-        </div>
-      </template>
-      <template #cell-kind="{ row }">
-        <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
-      </template>
-      <template #cell-transport="{ row }">
-        <div class="tunnel-cell">
-          <span
-            class="badge font-mono"
-            :class="(asCluster(row).connection_mode ?? 'direct') === 'agent_tunnel' ? 'badge-agent' : 'transport-direct'"
-          >
-            {{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}
-          </span>
-          <span v-if="relayLabelForCluster(asCluster(row))" class="sub-caption font-mono">
-            {{ relayLabelForCluster(asCluster(row)) }}
-          </span>
-        </div>
-      </template>
-      <template #cell-api_endpoint="{ row }">{{ asCluster(row).api_endpoint ?? '--' }}</template>
-      <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>
-      <template #cell-checked_at="{ row }">{{ formatRelativeTime(asCluster(row).checked_at) }}</template>
-      <template #cell-actions="{ row }">
-        <div class="row-actions">
-          <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test Connection</button>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="cluster-edit-btn" @click="openEditClusterModal(asCluster(row))">Edit Cluster</button>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="cluster-delete-btn" @click="handleDeleteCluster(asCluster(row))">Delete Cluster</button>
-        </div>
-      </template>
-      <template #mobile-card="{ row }">
-        <div class="m-head"><span class="font-semibold truncate">{{ asCluster(row).name }}</span><StatusDot :status="asCluster(row).status" /></div>
-        <div class="m-meta font-mono">
-          <span>{{ clusterKindLabel(asCluster(row).kind) }}</span>
-          <span>{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
-          <span v-if="relayLabelForCluster(asCluster(row))">{{ relayLabelForCluster(asCluster(row)) }}</span>
-        </div>
-        <div class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</div>
-        <div class="row-actions">
-          <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test</button>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="openEditClusterModal(asCluster(row))">Edit</button>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" @click="handleDeleteCluster(asCluster(row))">Delete</button>
-        </div>
-      </template>
-    </OperationalTable>
+      <OperationalTable v-if="activeTab === 'hosts'" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an agent enrollment token to connect an outbound WSS node." @retry="loadInventory">
+        <template #empty-actions>
+          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
+          <button v-if="search || runtimeFilter !== 'all' || statusFilter !== 'all'" type="button" class="btn btn-secondary btn-sm" @click="search = ''; runtimeFilter = 'all'; statusFilter = 'all'">Clear Filters</button>
+        </template>
+        <template #cell-host="{ row }">
+          <div class="host-cell">
+            <span class="font-semibold">{{ asHost(row).hostname }}</span>
+            <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }}</span>
+          </div>
+        </template>
+        <template #cell-tunnel>
+          <div class="tunnel-cell"><span>Outbound WSS</span><span class="badge badge-neutral font-mono">127.0.0.1:9100</span></div>
+        </template>
+        <template #cell-status="{ row }"><StatusDot :status="asHost(row).status" /></template>
+        <template #cell-runtime="{ row }">
+          <span class="badge font-mono" :class="runtimeBadgeClass(asHost(row).runtime_kind)">{{ runtimeLabel(asHost(row).runtime_kind) }}</span>
+        </template>
+        <template #cell-resources="{ row }">{{ formatHostCpuMem(asHost(row)) }}</template>
+        <template #cell-rtt="{ row }">
+          {{ asHost(row).status === 'offline' ? '--' : `${formatRttMs(asHost(row).tunnel_rtt_ms)} · ${formatRelativeTime(asHost(row).checked_at)}` }}
+        </template>
+        <template #cell-actions="{ row }">
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="host-rotate-token-btn" @click="rotateTokenHost = asHost(row)">Rotate Token</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-testid="host-pty-btn" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
+            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" data-testid="host-drain-btn" @click="handleDrainHost(asHost(row))">Drain Node</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="host-delete-btn" @click="handleDeleteHost(asHost(row))">Delete</button>
+          </div>
+        </template>
+        <template #mobile-card="{ row }">
+          <div class="m-head"><span class="font-semibold truncate">{{ asHost(row).hostname }}</span><StatusDot :status="asHost(row).status" /></div>
+          <div class="m-meta font-mono"><span>{{ runtimeLabel(asHost(row).runtime_kind) }}</span><span>{{ formatHostCpuMem(asHost(row)) }}</span></div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="rotateTokenHost = asHost(row)">Rotate Token</button>
+            <button type="button" class="btn btn-secondary btn-xs" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
+            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleDrainHost(asHost(row))">Drain</button>
+          </div>
+        </template>
+      </OperationalTable>
+
+      <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a LAN Kubernetes (:6443) or Docker Swarm cluster." @retry="loadInventory">
+        <template #empty-actions>
+          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="openCreateClusterModal">Register Cluster</button>
+        </template>
+        <template #cell-name="{ row }">
+          <div class="host-cell">
+            <span class="font-semibold">{{ asCluster(row).name }}</span>
+            <span v-if="asCluster(row).kind === 'kubernetes'" class="sub-caption font-mono">
+              {{ clusterAuthModeLabel(asCluster(row).auth_mode) }}
+            </span>
+          </div>
+        </template>
+        <template #cell-kind="{ row }">
+          <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
+        </template>
+        <template #cell-transport="{ row }">
+          <div class="tunnel-cell">
+            <span
+              class="badge font-mono"
+              :class="(asCluster(row).connection_mode ?? 'direct') === 'agent_tunnel' ? 'badge-agent' : 'transport-direct'"
+            >
+              {{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}
+            </span>
+            <span v-if="relayLabelForCluster(asCluster(row))" class="sub-caption font-mono">
+              {{ relayLabelForCluster(asCluster(row)) }}
+            </span>
+          </div>
+        </template>
+        <template #cell-api_endpoint="{ row }">{{ asCluster(row).api_endpoint ?? '--' }}</template>
+        <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>
+        <template #cell-checked_at="{ row }">{{ formatRelativeTime(asCluster(row).checked_at) }}</template>
+        <template #cell-actions="{ row }">
+          <div class="row-actions">
+            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test Connection</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="cluster-edit-btn" @click="openEditClusterModal(asCluster(row))">Edit Cluster</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="cluster-delete-btn" @click="handleDeleteCluster(asCluster(row))">Delete Cluster</button>
+          </div>
+        </template>
+        <template #mobile-card="{ row }">
+          <div class="m-head"><span class="font-semibold truncate">{{ asCluster(row).name }}</span><StatusDot :status="asCluster(row).status" /></div>
+          <div class="m-meta font-mono">
+            <span>{{ clusterKindLabel(asCluster(row).kind) }}</span>
+            <span>{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
+            <span v-if="relayLabelForCluster(asCluster(row))">{{ relayLabelForCluster(asCluster(row)) }}</span>
+          </div>
+          <div class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</div>
+          <div class="row-actions">
+            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="openEditClusterModal(asCluster(row))">Edit</button>
+            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" @click="handleDeleteCluster(asCluster(row))">Delete</button>
+          </div>
+        </template>
+      </OperationalTable>
+    </template>
+
+    <ConfigDriftTab
+      v-else
+      ref="driftTabRef"
+      :hosts="hosts"
+      :clusters="clusters"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      :workspace-id="auth.workspaceId"
+    />
 
     <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
     <ClusterModal
@@ -494,11 +557,28 @@ onUnmounted(() => {
       @close="clusterModalOpen = false; editingCluster = null"
       @saved="loadInventory"
     />
-    <HostDetailDrawer :open="Boolean(detailHost)" :host="detailHost" :is-admin="auth.isAdmin" :is-operator-or-higher="auth.isOperatorOrHigher" @close="detailHost = null" @open-pty="handleOpenPty" @drain="handleDrainHost" />
+    <HostDetailDrawer
+      :open="Boolean(detailHost)"
+      :host="detailHost"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      @close="detailHost = null"
+      @open-pty="handleOpenPty"
+      @drain="handleDrainHost"
+      @rotate-token="rotateTokenHost = $event; detailHost = null"
+    />
+    <RotateHostTokenModal
+      :open="Boolean(rotateTokenHost)"
+      :host="rotateTokenHost"
+      :require-four-eyes="requireFourEyes"
+      @close="rotateTokenHost = null"
+      @rotated="loadInventory"
+    />
   </div>
 </template>
 
 <style scoped>
+.workbench-nav-row { display: flex; align-items: center; justify-content: flex-start; min-width: 0; }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
 .filter-sel { width: auto; min-width: 130px; }

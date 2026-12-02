@@ -10,7 +10,7 @@
 ```mermaid
 flowchart LR
     UI["Browser / Vue 3 UI (:8080 or dev :3000)"] -->|HTTPS / WSS| CP["control-plane (:8080, Axum + rust-embed)"]
-    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 28 Tables)"]
+    CP -->|sqlx + TLS + RLS| PG["PostgreSQL 16 (:5432, 30 Tables)"]
     CP -->|Native K8sClient direct LAN or NAT Relay| K8S["Kubernetes API (:6443 / EKS STS)"]
     AG["k8s-agent (static musl, 0 inbound ports)"] -->|"Outbound WSS/TLS / mTLS"| CP
     AG -->|loopback probe| HL["127.0.0.1:9100 (/healthz, --healthcheck)"]
@@ -49,7 +49,7 @@ flowchart LR
    CREATE USER app_user WITH PASSWORD '<CHANGE_ME_APP_USER_PASSWORD>'
      NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
    ```
-2. Run migrations `0001..0012` (**28 logical PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`] + `2` Stage 3 `M2` [`docker_stacks`, `container_registries`] + `2` Stage 3 `M4` [`log_archives`, daily-partitioned `otel_spans` under `OTEL_SPAN_RETENTION_DAYS=7`], **`19` `FORCE`-RLS tables**, with `0009` extending backups, `0010` adding Compose stacks/registries, `0011` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa`, and `0012_stage3_m4_logs_archive_and_otel_spans.sql` expanding `26 -> 28` tables) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
+2. Run migrations `0001..0013` (**30 logical PG16 tables**: `14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables [7 logged + 3 `UNLOGGED`] + `2` Stage 3 `M2` [`docker_stacks`, `container_registries`] + `2` Stage 3 `M4` [`log_archives`, daily-partitioned `otel_spans` under `OTEL_SPAN_RETENTION_DAYS=7`] + `2` Stage 3 `M5` [`cert_radar_endpoints`, `config_drift_baselines`, plus `nodes.{prev_agent_token_hash,prev_token_expires_at}` & `auth_sessions.rotated_from_id`], **`21` `FORCE`-RLS tables**, with `0009` extending backups, `0010` adding Compose stacks/registries, `0011` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa`, `0012` adding cold log archives/traces, and `0013_stage3_m5_cert_radar_drift_and_rotation.sql` expanding `28 -> 30` tables) and upcoming partition pre-creation using `--migrate-only` (only requires `MIGRATOR_DATABASE_URL`, never HTTP/JWT secrets):
    ```bash
    export MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:<CHANGE_ME_MIGRATOR_PASSWORD>@<PG16_HOST>:5432/k8sagents?sslmode=require"
    ./target/release/control-plane --migrate-only
@@ -103,7 +103,7 @@ cargo build --locked --release --bin control-plane
 
 ### 5.2 Configure Control-Plane Environment & `systemd`
 
-Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]; optional retention & archive settings incl. `OTEL_SPAN_RETENTION_DAYS=7`, `LOG_ARCHIVE_S3_URI`, plus Tier-2 bounds & defaults such as `AUTH_LOCKOUT_*`, `AUTH_*_TTL_*`, `ENROLL_TOKEN_TTL_SECS`, `APPROVAL_DEFAULT_TTL_SECS`, `INVITE_DEFAULT_TTL_SECS`, `PLAYBOOK_DEFAULT_COOLDOWN_SECS`, `TERMINAL_{IDLE_TIMEOUT,MAX_DURATION}_SECS` parsed strictly in `crates/control-plane/src/config/{auth,ops}.rs`).
+Create `/etc/k8s-control/control-plane.env` (`chmod 0600`) from `.env.example` (minimum required keys: `CONTROL_PLANE_ADDR`, `PUBLIC_CONTROL_PLANE_URL`, `DATABASE_URL`, `JWT_SIGNING_KEY_PEM` or `JWT_SECRET`, `MASTER_ENCRYPTION_KEY` [or `CRYPTO_BACKEND=kms` + `KMS_KEY_ID` + `AWS_REGION`], `APP_COOKIE_SECURE=true`, `APP_HSTS_ENABLED=true`, `AGENT_MTLS_PROXY_HEADER_MODE=off`, and `METRICS_SCRAPE_TOKEN` [required unless `METRICS_PUBLIC_ALLOW=true`]; optional retention, archive & radar settings incl. `OTEL_SPAN_RETENTION_DAYS=7`, `LOG_ARCHIVE_S3_URI`, `CERT_RADAR_{INTERVAL_SECS=3600,WARN_DAYS=30,CRIT_DAYS=7}`, plus Tier-2 bounds & defaults such as `AUTH_LOCKOUT_*`, `AUTH_*_TTL_*`, `ENROLL_TOKEN_TTL_SECS`, `APPROVAL_DEFAULT_TTL_SECS`, `INVITE_DEFAULT_TTL_SECS`, `PLAYBOOK_DEFAULT_COOLDOWN_SECS`, `TERMINAL_{IDLE_TIMEOUT,MAX_DURATION}_SECS` parsed strictly in `crates/control-plane/src/config/{auth,ops}.rs`).
 
 Install `/etc/systemd/system/k8s-control-plane.service` matching [`deploy/systemd/k8s-control-plane.service`](../deploy/systemd/k8s-control-plane.service) (`MemoryMax=512M`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`):
 
@@ -136,8 +136,8 @@ ALWAYS deploy bare-metal / VM agents using [`./deploy-agent.sh`](../deploy-agent
 
 ### 7.1 Authenticate, Mint Token & Provision `/etc/k8s-agent/secrets.env` (`chmod 0600`)
 
-Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and configure `secrets.env` with any of the three auth modes accepted by `deploy-agent.sh`:
-- **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens`,
+Tenant routes require explicit `X-Workspace-Id` (`400 INVALID_INPUT` when missing). Authenticate as workspace `admin`, capture `$WORKSPACE_ID`, and configure `secrets.env` with any of the auth modes accepted by `deploy-agent.sh` (plus optional `AGENT_TOKEN_FILE` for atomic `0600` zero-downtime `k8sa_` bearer token rotation via `POST /api/v1/hosts/{id}/rotate-token`):
+- **Standard token (`k8sa_...`)** via `POST /api/v1/agents/tokens` (optionally hot-rotated with a `60..=86400s` dual-hash grace window via `POST /api/v1/hosts/{id}/rotate-token` and persisted to `AGENT_TOKEN_FILE`),
 - **mTLS enrollment token (`k8se_...`, `ENROLL_TOKEN_TTL_SECS=900` default)** via `POST /api/v1/hosts/enroll-tokens` (`admin` + bound Step-Up `host.enroll_token`) for CSR enrollment (`POST /api/v1/agents/enroll`) and automatic `AGENT_MTLS_RENEW_RATIO_PCT=50`% TTL renewal (`POST /api/v1/agents/renew`), committed crash-safely via `staging/READY -> backup/READY -> staging/COMMITTING` in `crates/k8s-agent/src/mtls.rs`, **or**
 - **Persisted regular non-symlink `client.crt` + `client.key`** (`root:root` `0:0`, mode `0600`/`0400`) inside a non-symlink `AGENT_MTLS_CERT_DIR` (alongside transient `staging/` and `backup/` recovery directories).
 
@@ -146,6 +146,8 @@ sudo install -d -m 0750 /etc/k8s-agent /var/lib/k8s-agent/certs
 sudo tee /etc/k8s-agent/secrets.env > /dev/null <<'EOF'
 CONTROL_PLANE_URL=wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel
 AGENT_AUTH_TOKEN=k8sa_<WORKSPACE_UUID>_<TOKEN_SECRET>
+# Optional atomic 0600 rotated bearer token file (uncomment to persist rotated k8sa_ tokens; empty "" fails closed):
+# AGENT_TOKEN_FILE=/var/lib/k8s-agent/agent.token
 # Or bootstrap mTLS via single-use enroll token (omit both tokens once client.crt + client.key exist):
 # AGENT_ENROLL_TOKEN=k8se_<WORKSPACE_UUID>_<64_HEX_TOKEN>
 AGENT_MTLS_CERT_DIR=/var/lib/k8s-agent/certs
@@ -196,6 +198,8 @@ Install [`deploy/systemd/k8s-agent.service`](../deploy/systemd/k8s-agent.service
    ```
 2. **Common 3 AM Failures**:
    - **`S3_AUDITOR_REGION is required` / `AWS_REGION is required`**: Both `control-plane` and `k8s-agent` fail fast if S3 keys are set without a region.
+   - **`AGENT_TOKEN_FILE` startup error or compromised grace-window bearer token**: `AGENT_TOKEN_FILE` fails closed if set to empty `""`, a relative path, a symlink, or a system path (`/etc`, `/proc`, `/sys`, `/dev`, `/bin`, `/sbin`, `/usr`); rotated tokens persist atomically at mode `0600` (`LiveAgentToken::is_rotated()`). To cut off an old token early inside its `60..=86400s` grace window, call `POST /api/v1/hosts/{id}/revoke-prev-token` (`admin` + Step-Up).
+   - **`CERT_RADAR_*` startup validation error**: Ensure `CERT_RADAR_INTERVAL_SECS` (`60..=86400`), `CERT_RADAR_WARN_DAYS` (`1..=365`), and `CERT_RADAR_CRIT_DAYS` (`1..=90`) satisfy `CERT_RADAR_CRIT_DAYS <= CERT_RADAR_WARN_DAYS`.
    - **`volume_dir` / `local_nfs` backup returns `403 Forbidden`**: `AGENT_ALLOWED_VOLUME_ROOTS` / `AGENT_ALLOWED_LOCAL_NFS_ROOTS` are **fail-closed** when empty; explicitly list non-system host roots and check `systemd` `ReadWritePaths`.
    - **`systemd` unit action rejected**: `k8s-agent`, `ssh*`, `dbus`, `reboot`/`poweroff`/`shutdown`/`halt`, and `systemd-*` are permanently blocked; other units must match `AGENT_ALLOWED_SYSTEMD_UNITS` when set.
    - **`AGENT_MTLS_PROXY_HEADER_MODE` / mTLS `401` / Torn Renewal**: Proxy cert headers default to `off` (fail-closed) and require `TRUSTED_PROXY_CIDRS` + `AGENT_CA_CERT_*`; check whether the host's cert was revoked via `POST /api/v1/hosts/{id}/revoke-cert` (`30s` tunnel CRL fence). On startup after power loss mid-renewal, `mtls.rs` rejects symlinks and rolls forward (`staging/COMMITTING`) or rolls back (`backup/READY`) automatically.

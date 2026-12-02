@@ -32,7 +32,7 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 | **Cold Start Time** | **`< 500 ms`** | `1000 ms` | Process launch -> `sqlx::migrate!` -> PgPool init -> `:8080` bind -> background 10s probe started. |
 | **PostgreSQL 16 Pool** | `min = 5`, `max = 25` | `acquire_timeout = 3s` | Zero HTTP/RPC calls inside open DB transactions ([coding-standards.md](./coding-standards.md)). |
 | **Slow Query Warning** | `> 100 ms` | Logged via `tracing::warn!` | Logs query label + `request_id`; never logs bound secret parameters. |
-| **Partition Retention** | `node_metrics_raw` (7d daily) | `node_metrics_1m` (90d monthly), `audit_events` (365d monthly) | Instant `DROP TABLE` on expired partitions ([database-schema.md](./database-schema.md)); `SKIP LOCKED` scheduler claims jobs lock-free. |
+| **Partition Retention** | `node_metrics_raw` (7d daily), `otel_spans` (`OTEL_SPAN_RETENTION_DAYS=7`) | `node_metrics_1m` (90d monthly), `audit_events` (365d monthly) | Instant `DROP TABLE` on expired partitions ([database-schema.md](./database-schema.md)); `SKIP LOCKED` scheduler claims jobs lock-free. |
 
 ---
 
@@ -45,7 +45,7 @@ Every SLA below reflects real LAN RTT (`0.2–2 ms`), PostgreSQL 16 NVMe/SSD I/O
 | **PG16 Point Read (`PK`/`UUID` + RLS)** | **`< 3 ms`** | **`< 15 ms`** | Indexed lookup on LAN PostgreSQL 16 (`SELECT NULLIF(current_setting(...))` evaluated once per query). |
 | **PG16 Filtered List (`LIMIT <= 100`)** | **`< 10 ms`** | **`< 40 ms`** | Keyset cursor pagination + composite `(workspace_id, ...)` indexes. |
 | **Argon2id Login (`64 MiB`, `t=3`, `p=1`)** | **`50–150 ms`** | **`< 250 ms`** | Offloaded to `spawn_blocking` + semaphore concurrency guard to protect executor & RAM. |
-| **LAN K8s API / Tunnel RPC** | **`< 5–35 ms`** | `< 150 ms` | **`800 ms` TCP/dial fail-fast**; `5s` total RPC deadline (`AGENT_UNREACHABLE` / `UPSTREAM_TIMEOUT`). |
+| **LAN K8s API / Tunnel RPC** | **`< 5–35 ms`** | `< 150 ms` | **`800 ms` TCP/dial fail-fast**; `5s` total RPC deadline (`15s` baseline drift check, `5s` Cert Radar probe `<= 8` concurrent; `AGENT_UNREACHABLE` / `UPSTREAM_TIMEOUT`). |
 | **Backup Stream (`zstd` + `AES-256-GCM`)** | Wire-speed | Bounded I/O | Streaming `64 KB` chunks directly to `s3_worm` / `local_nfs`; zero full-dump RAM buffering. |
 
 ---

@@ -240,3 +240,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage3_m4_pg_logs_and_traces"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage3_m5_pg_security_flows"
+required-features = ["test-support"]

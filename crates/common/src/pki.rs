@@ -841,6 +841,48 @@ fn validity_window(valid_days: u32) -> Result<(OffsetDateTime, OffsetDateTime), 
     Ok((nb, na))
 }
 
+/// Subject/issuer/validity metadata extracted from arbitrary X.509 certificates (leaf or CA, RSA or ECDSA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X509CertDetails {
+    pub serial: String,
+    pub subject: String,
+    pub issuer: String,
+    pub spiffe_ids: Vec<String>,
+    pub not_before: DateTime<Utc>,
+    pub not_after: DateTime<Utc>,
+}
+
+/// Extracts X.509 subject, issuer, serial, SAN URIs, and validity bounds from raw DER bytes.
+pub fn inspect_cert_der(der: &[u8]) -> Result<X509CertDetails, PkiError> {
+    let x509 = parse_single_cert_der(der, "certificate")?;
+    let base = cert_metadata_from_x509(&x509)?;
+    Ok(X509CertDetails {
+        serial: base.serial,
+        subject: x509.subject().to_string(),
+        issuer: x509.issuer().to_string(),
+        spiffe_ids: base.spiffe_ids,
+        not_before: base.not_before,
+        not_after: base.not_after,
+    })
+}
+
+/// Parses every `CERTIFICATE` block from a PEM bundle (supporting single leaf certs and multi-cert CA chains).
+pub fn inspect_pem_certificates(pem_bytes: &[u8]) -> Result<Vec<X509CertDetails>, PkiError> {
+    let mut out = Vec::new();
+    for item in x509_parser::pem::Pem::iter_from_buffer(pem_bytes) {
+        let pem = item.map_err(|err| PkiError::CertError(format!("invalid PEM block: {err}")))?;
+        if pem.label == "CERTIFICATE" {
+            out.push(inspect_cert_der(&pem.contents)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(PkiError::CertError(
+            "PEM contains no CERTIFICATE blocks".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

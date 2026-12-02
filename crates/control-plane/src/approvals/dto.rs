@@ -39,6 +39,9 @@ pub const ACTION_REGISTRY_DELETE: &str = "registry.delete";
 pub const ACTION_CLUSTER_MUTATE: &str = "cluster.mutate";
 pub const ACTION_HELM_ROLLBACK: &str = "helm.rollback";
 pub const ACTION_HELM_UNINSTALL: &str = "helm.uninstall";
+pub const ACTION_DRIFT_ACCEPT: &str = "drift.accept_baseline";
+pub const ACTION_HOST_ROTATE_TOKEN: &str = "host.rotate_token";
+pub const ACTION_APIKEY_ROTATE: &str = "apikey.rotate";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

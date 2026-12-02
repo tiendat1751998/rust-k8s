@@ -124,6 +124,31 @@ impl WorkspaceDefaultsConfig {
     }
 }
 
+/// Certificate expiry radar sweep interval and warning/critical thresholds (`CERT_RADAR_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertRadarConfig {
+    pub interval: Duration,
+    pub warn_days: u16,
+    pub crit_days: u16,
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_loopback_probes_for_test: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub custom_test_root_der: Option<Vec<u8>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CertRadarConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            interval: Duration::from_secs(3_600),
+            warn_days: 30,
+            crit_days: 7,
+            allow_loopback_probes_for_test: false,
+            custom_test_root_der: None,
+        }
+    }
+}
+
 /// Allowed proxy-forwarded mTLS client certificate header mode (`Off` fail-closed default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentMtlsProxyHeaderMode {
@@ -381,6 +406,27 @@ pub(super) fn parse_workspace_defaults(
             60,
             86_400,
         )?,
+    })
+}
+
+pub(super) fn parse_cert_radar(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<CertRadarConfig> {
+    let interval_secs = parse_range(map, "CERT_RADAR_INTERVAL_SECS", 3_600_u64, 60, 86_400)?;
+    let warn_days = parse_range(map, "CERT_RADAR_WARN_DAYS", 30_u16, 1, 365)?;
+    let crit_days = parse_range(map, "CERT_RADAR_CRIT_DAYS", 7_u16, 1, 90)?;
+    ensure!(
+        crit_days <= warn_days,
+        "CERT_RADAR_CRIT_DAYS ({crit_days}) must be <= CERT_RADAR_WARN_DAYS ({warn_days})"
+    );
+    Ok(CertRadarConfig {
+        interval: Duration::from_secs(interval_secs),
+        warn_days,
+        crit_days,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_loopback_probes_for_test: false,
+        #[cfg(any(test, feature = "test-support"))]
+        custom_test_root_der: None,
     })
 }
 
@@ -920,5 +966,33 @@ mod tests {
                 HashMap::from([("OTEL_SPAN_RETENTION_DAYS".to_owned(), bad_otel.to_owned())]);
             assert!(parse_retention(&mut m).is_err(), "bad_otel={bad_otel}");
         }
+
+        let cr_def = parse_cert_radar(&mut HashMap::new()).unwrap();
+        assert_eq!(cr_def.interval, Duration::from_secs(3_600));
+        assert_eq!(cr_def.warn_days, 30);
+        assert_eq!(cr_def.crit_days, 7);
+
+        let mut cr_custom = HashMap::from([
+            ("CERT_RADAR_INTERVAL_SECS".to_owned(), "120".to_owned()),
+            ("CERT_RADAR_WARN_DAYS".to_owned(), "45".to_owned()),
+            ("CERT_RADAR_CRIT_DAYS".to_owned(), "14".to_owned()),
+        ]);
+        let cr_parsed = parse_cert_radar(&mut cr_custom).unwrap();
+        assert_eq!(cr_parsed.interval, Duration::from_secs(120));
+        assert_eq!(cr_parsed.warn_days, 45);
+        assert_eq!(cr_parsed.crit_days, 14);
+
+        let mut cr_bad = HashMap::from([
+            ("CERT_RADAR_WARN_DAYS".to_owned(), "10".to_owned()),
+            ("CERT_RADAR_CRIT_DAYS".to_owned(), "15".to_owned()),
+        ]);
+        assert!(parse_cert_radar(&mut cr_bad).is_err());
+        assert!(
+            parse_cert_radar(&mut HashMap::from([(
+                "CERT_RADAR_INTERVAL_SECS".to_owned(),
+                "30".to_owned()
+            )]))
+            .is_err()
+        );
     }
 }

@@ -72,6 +72,7 @@ pub(crate) fn build_auth_router(runtime: Arc<AuthRuntime>) -> Router<AppState> {
             get(api_keys::list_api_keys).post(api_keys::create_api_key),
         )
         .route("/api-keys/{id}", delete(api_keys::revoke_api_key))
+        .route("/api-keys/{id}/rotate", post(api_keys::rotate_api_key))
         .layer(Extension(runtime))
 }
 

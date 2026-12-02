@@ -512,6 +512,114 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Validates every resolved socket address against SSRF policy (failing closed on empty results).
+pub fn validate_resolved_addrs(
+    addrs: &[std::net::SocketAddr],
+    allowed_private: &[IpCidr],
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    validate_resolved_addrs_inner(addrs, allowed_private, false)
+}
+
+/// Test-only variant allowing loopback (`127.0.0.0/8`, `::1`) socket addresses while keeping private/IMDS blocks intact.
+#[cfg(any(test, feature = "test-support"))]
+pub fn validate_resolved_addrs_allowing_loopback_for_test(
+    addrs: &[std::net::SocketAddr],
+    allowed_private: &[IpCidr],
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    validate_resolved_addrs_inner(addrs, allowed_private, true)
+}
+
+/// Synchronously resolves `(host, port)` and validates every returned address against SSRF policy.
+pub fn resolve_and_validate_host(
+    host: &str,
+    port: u16,
+    allowed_private: &[IpCidr],
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    resolve_and_validate_host_inner(host, port, allowed_private, false)
+}
+
+/// Test-only host resolution allowing loopback (`127.0.0.0/8`, `::1`) while enforcing all other SSRF rules.
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_and_validate_host_allowing_loopback_for_test(
+    host: &str,
+    port: u16,
+    allowed_private: &[IpCidr],
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    resolve_and_validate_host_inner(host, port, allowed_private, true)
+}
+
+/// Test-only validator requiring `https://` while allowing loopback targets for deterministic TLS probing.
+#[cfg(any(test, feature = "test-support"))]
+pub fn validate_https_url_allowing_loopback_for_test(
+    raw: &str,
+    allowed_ports: Option<&[u16]>,
+    allowed_private: &[IpCidr],
+) -> Result<ValidatedUrl, SsrfValidationError> {
+    let parsed = validate_url_inner(raw, allowed_ports, allowed_private, true, false, false)?;
+    if parsed.url.scheme() != "https" {
+        return Err(SsrfValidationError::InvalidUrl(
+            "URL scheme must be https".to_owned(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn resolve_and_validate_host_inner(
+    host: &str,
+    port: u16,
+    allowed_private: &[IpCidr],
+    allow_loopback_for_test: bool,
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    use std::net::ToSocketAddrs;
+
+    if port == 0 {
+        return Err(SsrfValidationError::InvalidUrl(
+            "port must be non-zero".to_owned(),
+        ));
+    }
+    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        return validate_resolved_addrs_inner(
+            &[std::net::SocketAddr::new(ip, port)],
+            allowed_private,
+            allow_loopback_for_test,
+        );
+    }
+    if !(allow_loopback_for_test && is_loopback_domain(&clean_host.to_ascii_lowercase()))
+        && is_blocked_domain(clean_host)
+    {
+        return Err(SsrfValidationError::SsrfBlocked(format!(
+            "domain {clean_host} is blocked by SSRF policy"
+        )));
+    }
+    let addrs: Vec<std::net::SocketAddr> = (clean_host, port)
+        .to_socket_addrs()
+        .map_err(|err| SsrfValidationError::InvalidUrl(format!("DNS lookup failed: {err}")))?
+        .collect();
+    validate_resolved_addrs_inner(&addrs, allowed_private, allow_loopback_for_test)
+}
+
+fn validate_resolved_addrs_inner(
+    addrs: &[std::net::SocketAddr],
+    allowed_private: &[IpCidr],
+    allow_loopback_for_test: bool,
+) -> Result<Vec<std::net::SocketAddr>, SsrfValidationError> {
+    if addrs.is_empty() {
+        return Err(SsrfValidationError::InvalidUrl(
+            "DNS lookup returned zero addresses".to_owned(),
+        ));
+    }
+    for addr in addrs {
+        if is_ssrf_blocked_ip_inner(addr.ip(), allowed_private, allow_loopback_for_test) {
+            return Err(SsrfValidationError::SsrfBlocked(format!(
+                "resolved IP {} is blocked by SSRF policy",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(addrs.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

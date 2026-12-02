@@ -318,12 +318,21 @@ pub async fn issue_agent_token(
     ))
 }
 
-/// Authenticates an edge agent bearer token under PostgreSQL workspace RLS using `subtle::ConstantTimeEq`.
+/// Verified agent authentication metadata returned by [`authenticate_agent_token_with_meta_pg`].
+#[derive(Debug, Clone)]
+pub struct AuthenticatedAgentToken {
+    pub node: AuthenticatedNode,
+    pub matched_prev_token: bool,
+    pub matched_token_digest: String,
+}
+
+/// Authenticates an edge agent bearer token against active `agent_token_hash` or non-expired
+/// grace `prev_agent_token_hash` under PostgreSQL workspace RLS using `subtle::ConstantTimeEq`.
 #[tracing::instrument(skip(pool, bearer_token))]
-pub async fn authenticate_agent_token_pg(
+pub async fn authenticate_agent_token_with_meta_pg(
     pool: &PgPool,
     bearer_token: &str,
-) -> Result<AuthenticatedNode, AppError> {
+) -> Result<AuthenticatedAgentToken, AppError> {
     let Some((workspace_id, expected_digest)) = parse_agent_token(bearer_token) else {
         let _dummy = Sha256::digest(bearer_token.as_bytes()).ct_eq(&[0u8; 32]);
         return Err(AppError::new(
@@ -335,9 +344,11 @@ pub async fn authenticate_agent_token_pg(
 
     let mut tx = begin_workspace_tx(pool, workspace_id).await?;
     let row = sqlx::query(
-        "SELECT id, workspace_id, hostname, runtime_kind, agent_token_hash \
+        "SELECT id, workspace_id, hostname, runtime_kind, agent_token_hash, \
+                prev_agent_token_hash, prev_token_expires_at \
          FROM nodes \
-         WHERE workspace_id = $1 AND agent_token_hash = $2",
+         WHERE workspace_id = $1 \
+           AND (agent_token_hash = $2 OR prev_agent_token_hash = $2)",
     )
     .bind(workspace_id.as_uuid())
     .bind(&digest_hex)
@@ -354,21 +365,58 @@ pub async fn authenticate_agent_token_pg(
     };
 
     let stored_hash: String = row.try_get("agent_token_hash")?;
-    if !verify_token_digest_ct(&expected_digest, &stored_hash) {
+    let prev_hash: Option<String> = row.try_get("prev_agent_token_hash")?;
+    let prev_expires_at: Option<DateTime<Utc>> = row.try_get("prev_token_expires_at")?;
+
+    let active_match = verify_token_digest_ct(&expected_digest, &stored_hash);
+    let prev_match = prev_hash
+        .as_deref()
+        .is_some_and(|h| verify_token_digest_ct(&expected_digest, h));
+
+    if !active_match && !prev_match {
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid agent authentication token",
         ));
     }
 
+    let matched_prev_token = if active_match {
+        false
+    } else {
+        match prev_expires_at {
+            Some(exp) if exp > Utc::now() => true,
+            _ => {
+                return Err(AppError::new(
+                    ErrorCode::TokenExpired,
+                    "previous agent authentication token expired",
+                ));
+            }
+        }
+    };
+
     let raw_kind: String = row.try_get("runtime_kind")?;
     let runtime_kind = raw_kind.parse::<RuntimeKind>()?;
-    Ok(AuthenticatedNode {
-        node_id: NodeId::from_uuid(row.try_get("id")?),
-        workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
-        hostname: row.try_get("hostname")?,
-        runtime_kind,
+    Ok(AuthenticatedAgentToken {
+        node: AuthenticatedNode {
+            node_id: NodeId::from_uuid(row.try_get("id")?),
+            workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
+            hostname: row.try_get("hostname")?,
+            runtime_kind,
+        },
+        matched_prev_token,
+        matched_token_digest: digest_hex,
     })
+}
+
+/// Authenticates an edge agent bearer token under PostgreSQL workspace RLS using `subtle::ConstantTimeEq`.
+#[tracing::instrument(skip(pool, bearer_token))]
+pub async fn authenticate_agent_token_pg(
+    pool: &PgPool,
+    bearer_token: &str,
+) -> Result<AuthenticatedNode, AppError> {
+    authenticate_agent_token_with_meta_pg(pool, bearer_token)
+        .await
+        .map(|res| res.node)
 }
 
 #[cfg(test)]

@@ -1155,3 +1155,210 @@ fn decompress_log_archive_bounded_roundtrips_gzip_and_zstd_and_blocks_16mib_bomb
     .unwrap_err();
     assert!(type2_err.to_string().contains("pure-Rust archive decoder"));
 }
+
+#[test]
+fn host_baseline_snapshot_canonical_sha256_excludes_captured_at_and_bounds_maps() {
+    use chrono::Duration as ChronoDuration;
+    use common::{
+        AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,
+        MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS, RpcResponse,
+    };
+    use std::collections::BTreeMap;
+
+    let mut sysctl_a = BTreeMap::new();
+    sysctl_a.insert("net.ipv4.ip_forward".to_owned(), "1".to_owned());
+    sysctl_a.insert("fs.file-max".to_owned(), "2097152".to_owned());
+
+    let mut sysctl_b = BTreeMap::new();
+    sysctl_b.insert("fs.file-max".to_owned(), "2097152".to_owned());
+    sysctl_b.insert("net.ipv4.ip_forward".to_owned(), "1".to_owned());
+
+    let mut units_a = BTreeMap::new();
+    units_a.insert("docker.service".to_owned(), "active".to_owned());
+    units_a.insert("containerd.service".to_owned(), "active".to_owned());
+
+    let t1 = Utc::now();
+    let snap1 = HostBaselineSnapshot {
+        kernel_release: "6.8.0-45-generic".to_owned(),
+        os_arch: "x86_64".to_owned(),
+        sysctl: sysctl_a,
+        systemd_units: units_a.clone(),
+        docker_server_version: Some("27.1.1".to_owned()),
+        docker_storage_driver: Some("overlay2".to_owned()),
+        docker_cgroup_driver: Some("systemd".to_owned()),
+        captured_at: t1,
+    };
+    let snap2 = HostBaselineSnapshot {
+        kernel_release: "6.8.0-45-generic".to_owned(),
+        os_arch: "x86_64".to_owned(),
+        sysctl: sysctl_b,
+        systemd_units: units_a,
+        docker_server_version: Some("27.1.1".to_owned()),
+        docker_storage_driver: Some("overlay2".to_owned()),
+        docker_cgroup_driver: Some("systemd".to_owned()),
+        captured_at: t1 + ChronoDuration::seconds(300),
+    };
+
+    let hash1 = snap1.canonical_sha256_hex().unwrap();
+    let hash2 = snap2.canonical_sha256_hex().unwrap();
+    assert_eq!(hash1.len(), 64);
+    assert_eq!(hash1, hash2, "canonical hash must ignore captured_at");
+
+    let mut snap_mutated = snap2.clone();
+    snap_mutated
+        .sysctl
+        .insert("net.ipv4.ip_forward".to_owned(), "0".to_owned());
+    assert_ne!(hash1, snap_mutated.canonical_sha256_hex().unwrap());
+
+    // Round-trip CaptureHostBaseline & HostBaseline through tunnel framing
+    let cmd_req = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: AgentCommand::CaptureHostBaseline(CaptureHostBaselineRequest {
+            include_docker: true,
+        }),
+    };
+    let encoded = TunnelFrame::encode_rpc_request(&cmd_req).unwrap();
+    let decoded = TunnelFrame::decode(&encoded.encode().unwrap())
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    assert!(matches!(
+        decoded.cmd,
+        AgentCommand::CaptureHostBaseline(CaptureHostBaselineRequest {
+            include_docker: true
+        })
+    ));
+
+    let resp = RpcResponse {
+        id: cmd_req.id,
+        resp: AgentResponse::HostBaseline(snap1.clone()),
+    };
+    let resp_roundtrip: RpcResponse =
+        serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+    assert_eq!(resp_roundtrip, resp);
+
+    let ack_resp = RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::AgentTokenRotated(AgentTokenRotatedAck {
+            applied: true,
+            persisted_path: Some("/etc/k8s-agent/token".to_owned()),
+            message: "rotated".to_owned(),
+        }),
+    };
+    let ack_roundtrip: RpcResponse =
+        serde_json::from_str(&serde_json::to_string(&ack_resp).unwrap()).unwrap();
+    assert_eq!(ack_roundtrip, ack_resp);
+
+    // Reject > 64 sysctl entries and > 64 systemd units
+    let mut too_many_sysctl = snap1.clone();
+    for idx in 0..=MAX_HOST_BASELINE_SYSCTL_KEYS {
+        too_many_sysctl
+            .sysctl
+            .insert(format!("k.{idx}"), "1".to_owned());
+    }
+    assert!(too_many_sysctl.validate().is_err());
+
+    let mut too_many_units = snap1;
+    for idx in 0..=MAX_HOST_BASELINE_SYSTEMD_UNITS {
+        too_many_units
+            .systemd_units
+            .insert(format!("svc-{idx}.service"), "active".to_owned());
+    }
+    assert!(too_many_units.validate().is_err());
+}
+
+#[test]
+fn rotate_agent_token_command_redacts_debug_and_normal_json_and_roundtrips_wire_frame() {
+    use common::RotateAgentTokenRequest;
+    use secrecy::{ExposeSecret, SecretString};
+
+    let secret_raw = "k8sa_super_secret_rotated_token_999";
+    let cmd = AgentCommand::RotateAgentToken(RotateAgentTokenRequest {
+        new_token: SecretString::from(secret_raw.to_owned()),
+        grace_secs: 3600,
+    });
+
+    let dbg_out = format!("{cmd:?}");
+    assert!(!dbg_out.contains(secret_raw));
+
+    let plain_json = serde_json::to_string(&cmd).unwrap();
+    assert!(!plain_json.contains(secret_raw));
+    assert!(plain_json.contains("[REDACTED]"));
+
+    let rpc = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd,
+    };
+    let wire_frame = TunnelFrame::encode_rpc_request(&rpc).unwrap();
+    let wire_bytes = wire_frame.encode().unwrap();
+    let decoded = TunnelFrame::decode(&wire_bytes)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    match decoded.cmd {
+        AgentCommand::RotateAgentToken(req) => {
+            assert_eq!(req.new_token.expose_secret(), secret_raw);
+            assert_eq!(req.grace_secs, 3600);
+        }
+        _ => panic!("expected RotateAgentToken"),
+    }
+
+    for bad_grace in [0_u64, 59, 86_401] {
+        let bad = RotateAgentTokenRequest {
+            new_token: SecretString::from(secret_raw.to_owned()),
+            grace_secs: bad_grace,
+        };
+        assert!(bad.validate().is_err(), "grace {bad_grace} must fail");
+    }
+    for ok_grace in [60_u64, 86_400] {
+        let ok = RotateAgentTokenRequest {
+            new_token: SecretString::from(secret_raw.to_owned()),
+            grace_secs: ok_grace,
+        };
+        assert!(ok.validate().is_ok(), "grace {ok_grace} must pass");
+    }
+    assert!(
+        RotateAgentTokenRequest {
+            new_token: SecretString::from("[REDACTED]".to_owned()),
+            grace_secs: 300,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RotateAgentTokenRequest {
+            new_token: SecretString::from("   ".to_owned()),
+            grace_secs: 300,
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn pki_inspect_pem_certificates_extracts_subject_issuer_and_dates() {
+    use common::pki::{
+        P256SigningKey, format_node_spiffe_uri, generate_agent_csr, generate_ca_cert,
+        inspect_pem_certificates, sign_agent_leaf_cert, verify_agent_csr,
+    };
+    use common::{NodeId, WorkspaceId};
+
+    let ca = generate_ca_cert("devsecops-test-ca", 30).unwrap();
+    let ws = WorkspaceId::new_v4();
+    let node = NodeId::new_v4();
+    let key = P256SigningKey::generate().unwrap();
+    let spiffe = format_node_spiffe_uri(ws, node);
+    let csr = generate_agent_csr(&key, "node-01", &spiffe).unwrap();
+    let verified = verify_agent_csr(&csr).unwrap();
+    let (leaf_pem, signed_meta) =
+        sign_agent_leaf_cert(&ca.cert_pem, &ca.key_pem, &verified, ws, node, 7).unwrap();
+
+    let combined_pem = format!("{}\n{}", ca.cert_pem, leaf_pem);
+    let certs = inspect_pem_certificates(combined_pem.as_bytes()).unwrap();
+    assert_eq!(certs.len(), 2);
+    assert!(!certs[0].serial.is_empty());
+    assert!(certs[0].subject.contains("devsecops-test-ca"));
+    assert!(certs[1].issuer.contains("devsecops-test-ca"));
+    assert_eq!(certs[1].serial, signed_meta.serial);
+    assert!(certs[1].not_after > certs[1].not_before);
+}

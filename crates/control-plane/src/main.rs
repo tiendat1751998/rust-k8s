@@ -119,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
             worker_shutdown.child_token(),
         ),
         control_plane::alerts::spawn_evaluator(&state),
+        control_plane::alerts::cert_radar::spawn_cert_radar_worker(&state),
         control_plane::automation::spawn_runner(&state),
     ];
     background_handles.extend(spawn_backup_workers(&state));

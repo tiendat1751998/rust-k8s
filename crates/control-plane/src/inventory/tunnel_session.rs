@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use crate::error::AppError;
 use crate::inventory::NodeStatus;
 use crate::inventory::mtls_auth::{
-    AgentMtlsPeer, authenticate_tunnel_connection, is_agent_cert_active_pg,
+    AgentMtlsPeer, AuthenticatedTunnelPeer, authenticate_tunnel_connection, is_agent_cert_active_pg,
 };
 use crate::inventory::node_state::{StreamChunk, TunnelPushEvent, evaluate_heartbeat_staleness};
 use crate::inventory::tunnel_fleet::{
@@ -78,6 +78,31 @@ async fn check_node_exists_pg(
     Ok(exists)
 }
 
+/// Checks whether a tunnel session authenticated via `prev_agent_token_hash` is still valid
+/// (either the digest was promoted to active or the grace window has not expired/been revoked).
+pub async fn check_tunnel_token_fencing_pg(
+    pool: &sqlx::PgPool,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    token_digest: &str,
+) -> Result<bool, AppError> {
+    let mut tx = crate::db::begin_workspace_tx(pool, workspace_id).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM nodes \
+            WHERE id = $1 AND workspace_id = $2 \
+              AND (agent_token_hash = $3 OR (prev_agent_token_hash = $3 AND prev_token_expires_at > now())) \
+        )",
+    )
+    .bind(node_id.as_uuid())
+    .bind(workspace_id.as_uuid())
+    .bind(token_digest)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(valid)
+}
+
 /// `GET /api/v1/agents/tunnel` — Constant-time / mTLS+CRL node auth, `409 TUNNEL_ALREADY_ACTIVE` guard, and WS multiplexer.
 #[tracing::instrument(skip(state, peer, headers, ws))]
 pub async fn agent_tunnel_ws(
@@ -96,8 +121,12 @@ pub async fn agent_tunnel_ws(
         )
             .into_response());
     }
-    let (auth_node, mtls_approved, mtls_serial) =
-        authenticate_tunnel_connection(&state, &peer, &headers).await?;
+    let AuthenticatedTunnelPeer {
+        node: auth_node,
+        host_shell_approved: mtls_approved,
+        cert_serial: mtls_serial,
+        prev_token_digest,
+    } = authenticate_tunnel_connection(&state, &peer, &headers).await?;
 
     let reserved = match state
         .tunnel_hub
@@ -145,7 +174,9 @@ pub async fn agent_tunnel_ws(
     let mut resp = ws
         .max_message_size(MAX_TUNNEL_FRAME_BYTES)
         .max_frame_size(MAX_TUNNEL_FRAME_BYTES)
-        .on_upgrade(move |socket| run_tunnel_session(socket, state, reserved, mtls_serial));
+        .on_upgrade(move |socket| {
+            run_tunnel_session(socket, state, reserved, mtls_serial, prev_token_digest)
+        });
     if let Ok(val) = header::HeaderValue::from_str(&node_id_hdr) {
         resp.headers_mut()
             .insert(header::HeaderName::from_static("x-node-id"), val);
@@ -162,6 +193,7 @@ async fn run_tunnel_session(
     state: AppState,
     reserved: ReservedSession,
     mtls_serial: Option<String>,
+    prev_token_digest: Option<String>,
 ) {
     let ReservedSession {
         session,
@@ -310,6 +342,22 @@ async fn run_tunnel_session(
                         reason: "client certificate revoked".into(),
                     }))) {
                         tracing::debug!(%node_id, error = ?err, "close ctrl skipped on cert revocation");
+                    }
+                    break;
+                }
+                if let Some(ref digest) = prev_token_digest
+                    && matches!(
+                        check_tunnel_token_fencing_pg(&state.pool, workspace_id, node_id, digest)
+                            .await,
+                        Ok(false)
+                    )
+                {
+                    tracing::warn!(%workspace_id, %node_id, "closing tunnel: rotated previous agent token expired or revoked");
+                    if let Err(err) = ctrl_tx.try_send(WsControlItem::Close(Some(CloseFrame {
+                        code: close_code::POLICY,
+                        reason: "rotated previous agent token expired or revoked".into(),
+                    }))) {
+                        tracing::debug!(%node_id, error = ?err, "close ctrl skipped on token fencing");
                     }
                     break;
                 }

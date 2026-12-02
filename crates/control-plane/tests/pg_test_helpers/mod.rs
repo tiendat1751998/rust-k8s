@@ -332,6 +332,8 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
                     "audit_chain_state",
                     "node_metrics_1m",
                     "node_metrics_raw",
+                    "config_drift_baselines",
+                    "cert_radar_endpoints",
                     "otel_spans",
                     "log_archives",
                     "automation_playbooks",

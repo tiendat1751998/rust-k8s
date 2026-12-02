@@ -824,6 +824,13 @@ impl CommandHandler for AgentDispatcher {
                     },
                 }
             }
+            AgentCommand::CaptureHostBaseline(_) | AgentCommand::RotateAgentToken(_) => {
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "devsecops agent command not implemented in stage3-m5a stub"
+                        .to_owned(),
+                }
+            }
         }
     }
 

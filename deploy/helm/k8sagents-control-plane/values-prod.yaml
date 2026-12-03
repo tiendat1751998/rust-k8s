@@ -88,6 +88,13 @@ config:
   appRequireFourEyesDefault: "true"
   agentRequireMtls: "true"
   metricsPublicAllow: "false"
+  logArchiveS3Uri: ""
+  otelSpanRetentionDays: "7"
+  certRadarIntervalSecs: "3600"
+  certRadarWarnDays: "30"
+  certRadarCritDays: "7"
+  llmRcaEndpoint: ""
+  llmRcaModel: "gpt-4o-mini"
 
 topologySpreadConstraints:
   enabled: true

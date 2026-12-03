@@ -184,14 +184,21 @@ config:
   terminalIdleTimeoutSecs: "600"
   terminalRecordingsS3Uri: ""
   auditSiemS3Uri: ""
+  logArchiveS3Uri: ""
   otelExporterOtlpEndpoint: ""
   metricsPublicAllow: "false"
   dbMigratorMaxConnections: "2"
   metricsRawRetentionDays: "7"
   metrics1mRetentionDays: "90"
   auditRetentionDays: "365"
+  otelSpanRetentionDays: "7"
   partitionRawUpcomingDays: "3"
   partitionMonthlyUpcomingMonths: "2"
+  certRadarIntervalSecs: "3600"
+  certRadarWarnDays: "30"
+  certRadarCritDays: "7"
+  llmRcaEndpoint: ""
+  llmRcaModel: "gpt-4o-mini"
 
 probes:
   startup:

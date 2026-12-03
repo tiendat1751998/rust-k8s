@@ -54,6 +54,10 @@ spec:
               value: "false"
             - name: AGENT_MTLS_CERT_DIR
               value: {{ .Values.config.mtlsCertDir | quote }}
+            {{- if .Values.config.tokenFile }}
+            - name: AGENT_TOKEN_FILE
+              value: {{ .Values.config.tokenFile | quote }}
+            {{- end }}
             {{- if .Values.secrets.agentCaSecretName }}
             - name: AGENT_CA_CERT_PATH
               value: "/etc/k8s-agent/pki/ca.crt"
@@ -70,10 +74,32 @@ spec:
               value: {{ .Values.config.osReleasePath | quote }}
             - name: AGENT_DOCKER_SOCK
               value: {{ .Values.config.dockerSock | quote }}
+            - name: AGENT_ALLOWED_LOG_ROOTS
+              value: {{ .Values.config.allowedLogRoots | default "" | quote }}
             {{- if .Values.config.logPaths }}
             - name: AGENT_LOG_PATHS
               value: {{ .Values.config.logPaths | quote }}
             {{- end }}
+            {{- if .Values.config.logArchiveS3Uri }}
+            - name: AGENT_LOG_ARCHIVE_S3_URI
+              value: {{ .Values.config.logArchiveS3Uri | quote }}
+            {{- end }}
+            {{- if .Values.config.logArchiveRegion }}
+            - name: AGENT_LOG_ARCHIVE_REGION
+              value: {{ .Values.config.logArchiveRegion | quote }}
+            {{- end }}
+            {{- if .Values.config.logArchiveEndpointUrl }}
+            - name: AGENT_LOG_ARCHIVE_ENDPOINT_URL
+              value: {{ .Values.config.logArchiveEndpointUrl | quote }}
+            {{- end }}
+            {{- if .Values.config.k8sAllowCidrs }}
+            - name: AGENT_K8S_ALLOW_CIDRS
+              value: {{ .Values.config.k8sAllowCidrs | quote }}
+            {{- end }}
+            - name: AGENT_K8S_IN_CLUSTER
+              value: {{ .Values.config.k8sInCluster | quote }}
+            - name: AGENT_K8S_SA_DIR
+              value: {{ .Values.config.k8sSaDir | quote }}
             - name: AGENT_METRICS_INTERVAL_SECS
               value: {{ .Values.config.metricsIntervalSecs | quote }}
             - name: AGENT_HEARTBEAT_INTERVAL_SECS

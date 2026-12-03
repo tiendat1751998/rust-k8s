@@ -14,8 +14,9 @@
   - **Tier 2 (Frontend / Full-Stack UI)**:
     - `frontend-coder` / `rust-backend-coder` (`Workspace: "branch"`, `Model: "pro"`, `[SYSTEM_MODEL]`) -> `reviewer` -> `qa-test-engineer` (5-Gate live `chrome-devtools-mcp`) -> Merge.
 
-## 2. Git Branching & Worktree Hygiene
-- **Protected Default Branch**: NEVER commit or push directly to `main` or `master`. Work on `feat/<name>` or `fix/<name>`.
+## 2. Git Branching, Test-Before-Push Gate & Worktree Hygiene
+- **Protected Default Branch**: NEVER commit or push unverified changes directly to `main` (remote `origin` uses `main` as sole default branch). Every fix or feature MUST be developed on a dedicated branch (`fix/<name>`, `feat/<name>`, or `docs/<name>`).
+- **Mandatory Test-Before-Push Gate**: Before pushing any change to `origin` (`https://github.com/tiendat1751998/rust-k8s.git`), ALL relevant verification gates for the touched scope MUST pass with verbatim evidence (Rust fmt/clippy/test in §3, frontend Vitest/Vite build, and live 5-Gate E2E in §4 for UI/full-stack changes; manual diff inspection for pure docs/rules). Never push failing or untested code.
 - **Immediate Cleanup After Merge**:
   ```powershell
   git branch -d <branch>

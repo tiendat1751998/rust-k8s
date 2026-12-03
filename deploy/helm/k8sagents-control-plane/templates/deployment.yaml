@@ -169,10 +169,28 @@ spec:
             - name: AUDIT_SIEM_S3_URI
               value: {{ .Values.config.auditSiemS3Uri | quote }}
             {{- end }}
+            {{- if .Values.config.logArchiveS3Uri }}
+            - name: LOG_ARCHIVE_S3_URI
+              value: {{ .Values.config.logArchiveS3Uri | quote }}
+            {{- end }}
             {{- if .Values.config.otelExporterOtlpEndpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.config.otelExporterOtlpEndpoint | quote }}
             {{- end }}
+            - name: OTEL_SPAN_RETENTION_DAYS
+              value: {{ .Values.config.otelSpanRetentionDays | quote }}
+            - name: CERT_RADAR_INTERVAL_SECS
+              value: {{ .Values.config.certRadarIntervalSecs | quote }}
+            - name: CERT_RADAR_WARN_DAYS
+              value: {{ .Values.config.certRadarWarnDays | quote }}
+            - name: CERT_RADAR_CRIT_DAYS
+              value: {{ .Values.config.certRadarCritDays | quote }}
+            {{- if .Values.config.llmRcaEndpoint }}
+            - name: LLM_RCA_ENDPOINT
+              value: {{ .Values.config.llmRcaEndpoint | quote }}
+            {{- end }}
+            - name: LLM_RCA_MODEL
+              value: {{ .Values.config.llmRcaModel | quote }}
             - name: METRICS_PUBLIC_ALLOW
               value: {{ .Values.config.metricsPublicAllow | quote }}
             {{- if .Values.secrets.runtimeSecretName }}
@@ -212,6 +230,18 @@ spec:
                   name: {{ .Values.secrets.runtimeSecretName }}
                   key: {{ .Values.secrets.metricsScrapeTokenKey }}
                   optional: {{ if or (eq .Values.config.metricsPublicAllow "true") (ne .Values.config.secretsManagerSecretId "") }}true{{ else }}false{{ end }}
+            - name: LLM_RCA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: LLM_RCA_API_KEY
+                  optional: true
+            - name: TELEGRAM_WEBHOOK_SECRET_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.runtimeSecretName }}
+                  key: TELEGRAM_WEBHOOK_SECRET_TOKEN
+                  optional: true
             {{- end }}
           startupProbe:
             httpGet:

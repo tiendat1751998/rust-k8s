@@ -125,6 +125,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.config.metrics1mRetentionDays | quote }}
 - name: AUDIT_RETENTION_DAYS
   value: {{ .Values.config.auditRetentionDays | quote }}
+- name: OTEL_SPAN_RETENTION_DAYS
+  value: {{ .Values.config.otelSpanRetentionDays | quote }}
 - name: PARTITION_RAW_UPCOMING_DAYS
   value: {{ .Values.config.partitionRawUpcomingDays | quote }}
 - name: PARTITION_MONTHLY_UPCOMING_MONTHS

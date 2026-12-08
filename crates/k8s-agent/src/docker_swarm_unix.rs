@@ -16,8 +16,8 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
+use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 use crate::docker_ops::{DockerRuntimeFlags, scrub_docker_env};
-use crate::docker_unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 
 pub(super) async fn list_swarm_services(
     docker: &Docker,

@@ -1398,11 +1398,13 @@ mod tests {
             sign_agent_leaf_cert(&ca.cert_pem, &ca.key_pem, &verified, ws, node, 30).unwrap();
 
         fs::write(dir.join("client.crt"), leaf_pem).unwrap();
-        fs::write(
-            dir.join("client.key"),
-            key.to_pkcs8_pem().unwrap().as_bytes(),
-        )
-        .unwrap();
+        let key_path = dir.join("client.key");
+        fs::write(&key_path, key.to_pkcs8_pem().unwrap().as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(dir.join("ca.crt"), ca.cert_pem).unwrap();
 
         let dir_str = dir.to_string_lossy().into_owned();

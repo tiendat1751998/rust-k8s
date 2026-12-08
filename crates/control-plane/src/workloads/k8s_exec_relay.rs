@@ -136,12 +136,14 @@ pub(crate) async fn relay_k8s_exec_ws(
                         }
                     }
                     Some(Ok(TungMsg::Ping(p))) => {
-                        if !matches!(
-                            tokio::time::timeout(WS_PING_SEND_TIMEOUT, k8s_ws.send(TungMsg::Pong(p)))
-                                .await,
-                            Ok(Ok(()))
-                        ) {
-                            break;
+                        match tokio::time::timeout(
+                            WS_PING_SEND_TIMEOUT,
+                            k8s_ws.send(TungMsg::Pong(p)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
                     }
                     Some(Ok(TungMsg::Close(_))) | Some(Err(_)) | None => break,
@@ -197,15 +199,14 @@ pub(crate) async fn relay_k8s_exec_ws(
                         }
                     }
                     Some(Ok(AxumWsMsg::Ping(p))) => {
-                        if !matches!(
-                            tokio::time::timeout(
-                                WS_PING_SEND_TIMEOUT,
-                                client_ws.send(AxumWsMsg::Pong(p)),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
-                            break;
+                        match tokio::time::timeout(
+                            WS_PING_SEND_TIMEOUT,
+                            client_ws.send(AxumWsMsg::Pong(p)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
                     }
                     Some(Ok(AxumWsMsg::Pong(_))) => {

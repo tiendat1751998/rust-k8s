@@ -828,8 +828,9 @@ async fn run_remote_stream_client_bridge<S>(
                     };
                     match frame.kind {
                         FrameKind::StreamData => {
-                            if stream_tx.send(StreamChunk::Data(frame.payload)).await.is_err() {
-                                break;
+                            match stream_tx.send(StreamChunk::Data(frame.payload)).await {
+                                Ok(()) => {}
+                                Err(_) => break,
                             }
                         }
                         FrameKind::StreamClose => {

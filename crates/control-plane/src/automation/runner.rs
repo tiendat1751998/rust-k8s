@@ -563,8 +563,8 @@ pub(crate) fn trigger_filter_matches(filter: &serde_json::Value, event: &SystemE
             {
                 return false;
             }
-            !obj.get("severity").is_some_and(|v| !v.is_null())
-                && !obj.get("rule_id").is_some_and(|v| !v.is_null())
+            obj.get("severity").is_none_or(|v| v.is_null())
+                && obj.get("rule_id").is_none_or(|v| v.is_null())
         }
         _ => false,
     }

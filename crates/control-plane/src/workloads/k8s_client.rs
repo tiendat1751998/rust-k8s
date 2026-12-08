@@ -840,8 +840,8 @@ pub fn validate_api_endpoint_for_mode(
                 "in-cluster Kubernetes endpoint port must be 443 or 6443",
             ));
         }
-    } else if !(policy.allow_loopback() && is_loopback_target)
-        && !ALLOWED_K8S_API_PORTS.contains(&port)
+    } else if !(ALLOWED_K8S_API_PORTS.contains(&port)
+        || (policy.allow_loopback() && is_loopback_target))
     {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
@@ -850,8 +850,7 @@ pub fn validate_api_endpoint_for_mode(
     }
     let host = match host_parsed {
         Host::Domain(dom) => {
-            if !(policy.allow_loopback() && is_loopback_target)
-                && !in_cluster_k8s_dom
+            if !(in_cluster_k8s_dom || (policy.allow_loopback() && is_loopback_target))
                 && is_blocked_domain(dom)
             {
                 return Err(AppError::new(
@@ -1337,7 +1336,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureSkipVerifier {
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
-            .signature_verification_schemes
+            .signature_verification_algorithms
             .supported_schemes()
     }
 }
@@ -1416,4 +1415,31 @@ fn build_rustls_config(
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     }
     Ok(cfg)
+}
+
+#[cfg(all(test, not(all(target_os = "windows", target_env = "gnu"))))]
+mod tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier as _;
+
+    #[test]
+    fn insecure_skip_verifier_and_rustls_config_gate_enforced() -> Result<(), AppError> {
+        assert!(!InsecureSkipVerifier.supported_verify_schemes().is_empty());
+
+        let creds = KubeconfigCredentials {
+            parsed_server: None,
+            bearer_token: None,
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            insecure_skip_tls_verify: true,
+        };
+        assert!(build_rustls_config(&creds, false, true).is_err());
+        let cfg = build_rustls_config(&creds, true, true)?;
+        assert_eq!(
+            cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        Ok(())
+    }
 }

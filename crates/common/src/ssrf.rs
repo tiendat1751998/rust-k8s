@@ -449,8 +449,7 @@ fn validate_url_inner(
                         "in-cluster Kubernetes endpoint port {port} must be 443 or 6443"
                     )));
                 }
-                if !(allow_test_loopback && loopback_dom)
-                    && !in_cluster_k8s
+                if !(in_cluster_k8s || (allow_test_loopback && loopback_dom))
                     && is_blocked_domain(dom)
                 {
                     return Err(SsrfValidationError::SsrfBlocked(format!(

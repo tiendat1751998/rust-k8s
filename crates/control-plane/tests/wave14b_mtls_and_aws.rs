@@ -336,7 +336,8 @@ async fn verify_direct_mtls_renew(
     use control_plane::http::server::{build_rustls_mtls_acceptor, serve_with_hardened_hyper_tls};
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls_pki_types::pem::PemObject as _;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
     #[derive(Debug)]
     struct AcceptAnyServer;
@@ -369,7 +370,7 @@ async fn verify_direct_mtls_renew(
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
             rustls::crypto::ring::default_provider()
-                .signature_verification_schemes
+                .signature_verification_algorithms
                 .supported_schemes()
         }
     }
@@ -392,9 +393,9 @@ async fn verify_direct_mtls_renew(
         .await;
     });
 
-    let cert_der = pem::parse(client_cert_pem).unwrap().into_contents();
+    let cert_der = CertificateDer::from_pem_slice(client_cert_pem.as_bytes()).unwrap();
     let key_pem = client_key.to_pkcs8_pem().unwrap();
-    let key_der = pem::parse(key_pem.as_str()).unwrap().into_contents();
+    let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
     let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -402,10 +403,7 @@ async fn verify_direct_mtls_renew(
     .unwrap()
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
-    .with_client_auth_cert(
-        vec![CertificateDer::from(cert_der)],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-    )
+    .with_client_auth_cert(vec![cert_der], key_der)
     .unwrap();
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));

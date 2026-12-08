@@ -481,7 +481,7 @@ fn parse_and_validate_target(
                 "in-cluster Kubernetes endpoint is disabled (AGENT_K8S_IN_CLUSTER=false)",
             ));
         }
-    } else if !(allow_loopback && is_loopback_target) && !ALLOWED_K8S_API_PORTS.contains(&port) {
+    } else if !(ALLOWED_K8S_API_PORTS.contains(&port) || (allow_loopback && is_loopback_target)) {
         return Err(RelayError::forbidden(format!(
             "port {port} is not permitted for Kubernetes API relay"
         )));

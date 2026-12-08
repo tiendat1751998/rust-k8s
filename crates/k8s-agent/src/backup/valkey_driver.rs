@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 use std::time::Duration;
 

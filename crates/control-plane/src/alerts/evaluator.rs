@@ -152,9 +152,9 @@ fn rule_matches_node(scope: &serde_json::Value, node: &NodeEvalRecord) -> bool {
         }
     }
     if let Some(target_cluster) = obj.get("cluster_id").and_then(|v| v.as_str())
-        && !node
+        && node
             .cluster_id
-            .is_some_and(|cid| cid.to_string() == target_cluster)
+            .is_none_or(|cid| cid.to_string() != target_cluster)
     {
         return false;
     }

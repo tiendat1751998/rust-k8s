@@ -20,7 +20,6 @@ const approvals = ref<ChangeRequestDto[]>([]);
 const ackingIds = ref<Set<string>>(new Set());
 
 const triggerRef = ref<HTMLButtonElement | null>(null);
-const popoverRef = ref<HTMLElement | null>(null);
 let activeController: AbortController | null = null;
 
 const badgeCount = computed(() => {
@@ -119,21 +118,25 @@ async function handleAck(incidentId: string): Promise<void> {
   }
 }
 
-function closePopover(restoreFocus = false): void {
-  if (!open.value) return;
-  open.value = false;
-  if (restoreFocus) {
-    void nextTick(() => triggerRef.value?.focus());
-  }
+function focusTrigger(): void {
+  const el =
+    triggerRef.value instanceof HTMLElement
+      ? triggerRef.value
+      : typeof document !== 'undefined'
+        ? document.querySelector<HTMLButtonElement>('button[aria-label="Open notifications"]')
+        : null;
+  el?.focus();
 }
 
-function togglePopover(): void {
-  if (open.value) {
-    closePopover(true);
-    return;
+function closePopover(restoreFocus = false): void {
+  if (!open.value) return;
+  if (restoreFocus) {
+    focusTrigger();
   }
-  open.value = true;
-  void refreshNotifications();
+  open.value = false;
+  if (restoreFocus) {
+    void nextTick(() => focusTrigger());
+  }
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -143,26 +146,20 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-function onPointerDown(event: PointerEvent): void {
-  if (!open.value) return;
-  const target = event.target;
-  if (!(target instanceof Node)) return;
-  if (popoverRef.value?.contains(target) || triggerRef.value?.contains(target)) {
-    return;
-  }
-  closePopover(false);
-}
-
-watch(open, (isOpen) => {
-  if (typeof window === 'undefined') return;
-  if (isOpen) {
-    window.addEventListener('keydown', onKeydown);
-    window.addEventListener('pointerdown', onPointerDown);
-  } else {
-    window.removeEventListener('keydown', onKeydown);
-    window.removeEventListener('pointerdown', onPointerDown);
-  }
-});
+watch(
+  open,
+  (isOpen) => {
+    if (isOpen) {
+      void refreshNotifications();
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', onKeydown);
+      }
+    } else if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', onKeydown);
+    }
+  },
+  { flush: 'sync' },
+);
 
 watch(
   [() => auth.isAuthenticated, () => auth.workspaceId, () => auth.isOperatorOrHigher],
@@ -185,48 +182,60 @@ onUnmounted(() => {
   abortInFlight();
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', onKeydown);
-    window.removeEventListener('pointerdown', onPointerDown);
   }
 });
 </script>
 
 <template>
-  <div class="notif-anchor">
+  <UPopover
+    v-model:open="open"
+    :content="{ side: 'bottom', align: 'end', sideOffset: 8 }"
+    :ui="{
+      content:
+        'z-[35] w-[380px] max-w-[calc(100vw-24px)] p-0 bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] rounded-xl shadow-[var(--shadow-drawer)] overflow-hidden',
+    }"
+  >
     <button
       ref="triggerRef"
       type="button"
-      class="btn btn-ghost btn-sm alert-bell-btn"
-      :aria-expanded="open"
+      class="btn btn-ghost btn-sm relative h-8 min-w-8 gap-2 rounded-lg max-md:h-11 max-md:min-h-11 max-md:min-w-11"
+      :class="badgeCount > 0 ? 'w-auto px-2 max-md:px-3' : 'w-8 max-md:w-11 px-0'"
       aria-haspopup="dialog"
       aria-label="Open notifications"
-      @click="togglePopover"
     >
-      <BaseIcon name="bell" :size="16" />
+      <span class="relative inline-flex items-center justify-center">
+        <BaseIcon name="bell" :size="16" />
+        <span v-if="badgeCount > 0" class="notif-ping-dot" aria-hidden="true">
+          <span class="notif-ping-ring" />
+          <span class="notif-ping-core" />
+        </span>
+      </span>
       <span v-if="badgeCount > 0" class="badge badge-rose font-mono">
         {{ badgeCount }}
       </span>
     </button>
 
-    <Teleport to="body">
+    <template #content>
       <section
         v-if="open"
-        ref="popoverRef"
-        class="notification-popover"
+        class="flex max-h-[min(520px,calc(100dvh-var(--topbar-height)-24px))] flex-col"
         role="dialog"
         aria-modal="false"
         aria-label="Notification Center"
       >
-        <header class="notif-header">
-          <div class="notif-title-group">
-            <h2 class="notif-title">Notifications</h2>
+        <header
+          class="flex items-center justify-between gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-4 py-3"
+        >
+          <div class="inline-flex items-center gap-2">
+            <h2 class="text-sm font-semibold text-[var(--text-primary)]">Notifications</h2>
             <span v-if="badgeCount > 0" class="badge badge-neutral font-mono">
               {{ badgeCount }}
             </span>
           </div>
-          <div class="notif-header-actions">
+          <div class="inline-flex items-center gap-2">
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="btn btn-ghost btn-xs icon-btn"
               aria-label="Refresh notifications"
               :disabled="loading"
               @click="refreshNotifications"
@@ -236,7 +245,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="btn btn-ghost btn-xs icon-btn"
               aria-label="Close notifications"
               @click="closePopover(true)"
             >
@@ -245,34 +254,45 @@ onUnmounted(() => {
           </div>
         </header>
 
-        <div class="notif-body">
-          <div v-if="fetchError" class="alert-banner notif-alert" role="alert">
+        <div class="flex flex-1 flex-col gap-3 overflow-y-auto p-3">
+          <div v-if="fetchError" class="alert-banner" role="alert">
             <BaseIcon name="alert-circle" :size="14" />
-            <span class="notif-err-msg">{{ fetchError }}</span>
+            <span class="flex-1">{{ fetchError }}</span>
             <button type="button" class="btn btn-secondary btn-xs" @click="refreshNotifications">
               Retry
             </button>
           </div>
 
-          <div v-if="actionError" class="alert-banner notif-alert" role="alert">
+          <div v-if="actionError" class="alert-banner" role="alert">
             <BaseIcon name="alert-circle" :size="14" />
             <span>{{ actionError }}</span>
           </div>
 
-          <div v-if="!hasItems && !loading && !fetchError" class="notif-empty">
-            <BaseIcon name="bell-off" :size="20" class="notif-empty-icon" />
-            <p class="notif-empty-title">All clear</p>
-            <p class="notif-empty-desc">
+          <div
+            v-if="!hasItems && !loading && !fetchError"
+            class="flex flex-col items-center gap-2 px-4 py-6 text-center text-[var(--text-muted)]"
+          >
+            <BaseIcon name="bell-off" :size="20" class="opacity-70" />
+            <p class="text-[13px] font-semibold text-[var(--text-primary)]">All clear</p>
+            <p class="text-xs leading-relaxed">
               No open incidents or pending 4-eyes approvals right now.
             </p>
           </div>
 
-          <div v-if="incidents.length > 0" class="notif-section">
-            <div class="notif-section-label font-mono">Open Incidents</div>
-            <ul class="notif-list">
-              <li v-for="inc in incidents" :key="inc.id" class="notif-item">
-                <div class="notif-item-main">
-                  <div class="notif-item-top">
+          <div v-if="incidents.length > 0" class="flex flex-col gap-2">
+            <div
+              class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]"
+            >
+              Open Incidents
+            </div>
+            <ul class="m-0 flex list-none flex-col gap-2 p-0">
+              <li
+                v-for="inc in incidents"
+                :key="inc.id"
+                class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-3 py-2"
+              >
+                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                  <div class="flex min-w-0 items-center gap-2">
                     <span
                       class="status-dot-6px"
                       :class="inc.severity === 'critical' ? 'dot-danger' : 'dot-warning'"
@@ -280,15 +300,17 @@ onUnmounted(() => {
                     />
                     <router-link
                       :to="`/alerts?tab=incidents&incident=${encodeURIComponent(inc.id)}`"
-                      class="notif-item-title truncate"
+                      class="truncate text-[13px] font-semibold text-[var(--text-primary)] hover:text-[var(--color-primary)]"
                       @click="closePopover(false)"
                     >
                       {{ inc.title }}
                     </router-link>
                   </div>
-                  <div class="notif-item-meta">
+                  <div class="flex justify-between gap-2 text-[12px] text-[var(--text-muted)]">
                     <span class="truncate">{{ inc.summary }}</span>
-                    <span class="font-mono">{{ formatRelativeTime(inc.opened_at) }}</span>
+                    <span class="font-mono tabular-nums">
+                      {{ formatRelativeTime(inc.opened_at) }}
+                    </span>
                   </div>
                 </div>
                 <button
@@ -305,18 +327,30 @@ onUnmounted(() => {
             </ul>
           </div>
 
-          <div v-if="auth.isOperatorOrHigher && approvals.length > 0" class="notif-section">
-            <div class="notif-section-label font-mono">Pending 4-Eyes Approvals</div>
-            <ul class="notif-list">
-              <li v-for="apr in approvals" :key="apr.id" class="notif-item">
-                <div class="notif-item-main">
-                  <div class="notif-item-top">
+          <div v-if="auth.isOperatorOrHigher && approvals.length > 0" class="flex flex-col gap-2">
+            <div
+              class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]"
+            >
+              Pending 4-Eyes Approvals
+            </div>
+            <ul class="m-0 flex list-none flex-col gap-2 p-0">
+              <li
+                v-for="apr in approvals"
+                :key="apr.id"
+                class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-3 py-2"
+              >
+                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                  <div class="flex min-w-0 items-center gap-2">
                     <span class="status-dot-6px dot-warning" aria-hidden="true" />
-                    <span class="notif-item-title font-mono truncate">{{ apr.action_kind }}</span>
+                    <span class="truncate font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                      {{ apr.action_kind }}
+                    </span>
                   </div>
-                  <div class="notif-item-meta">
-                    <span class="font-mono truncate">{{ apr.target_id }}</span>
-                    <span class="font-mono">expires {{ formatRelativeTime(apr.expires_at) }}</span>
+                  <div class="flex justify-between gap-2 text-[12px] text-[var(--text-muted)]">
+                    <span class="truncate font-mono">{{ apr.target_id }}</span>
+                    <span class="font-mono tabular-nums">
+                      expires {{ formatRelativeTime(apr.expires_at) }}
+                    </span>
                   </div>
                 </div>
                 <span class="badge badge-amber font-mono">pending</span>
@@ -325,10 +359,12 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <footer class="notif-footer">
+        <footer
+          class="flex justify-end border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-4 py-2"
+        >
           <router-link
             to="/alerts"
-            class="notif-footer-link"
+            class="inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-primary)] hover:underline"
             @click="closePopover(false)"
           >
             <span>View all alerts</span>
@@ -336,210 +372,56 @@ onUnmounted(() => {
           </router-link>
         </footer>
       </section>
-    </Teleport>
-  </div>
+    </template>
+  </UPopover>
 </template>
 
 <style scoped>
-.notif-anchor {
+.notif-ping-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
 
-.alert-bell-btn {
-  min-width: 32px;
-  height: 32px;
-  padding: 0 6px;
-  gap: 5px;
+.notif-ping-core {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--color-status-offline);
 }
 
-.notification-popover {
-  position: fixed;
-  top: calc(var(--topbar-height) + 8px);
-  right: 16px;
-  z-index: var(--z-popover);
-  width: 380px;
-  max-width: calc(100vw - 24px);
-  max-height: min(520px, calc(100dvh - var(--topbar-height) - 24px));
-  display: flex;
-  flex-direction: column;
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--rounded-lg);
-  box-shadow: var(--shadow-elevated);
-  overflow: hidden;
+.notif-ping-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  background-color: var(--color-status-offline);
+  opacity: 0.6;
+  animation: notif-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 
-.notif-header {
-  padding: 10px 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  background-color: var(--surface-2);
-  border-bottom: 1px solid var(--color-border-subtle);
+@keyframes notif-ping {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.7;
+  }
+  75%,
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
 }
 
-.notif-title-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.notif-title {
-  font-size: var(--text-body-md);
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.notif-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.notif-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.notif-alert {
-  align-items: center;
-  justify-content: space-between;
-}
-
-.notif-err-msg {
-  flex: 1;
-  min-width: 0;
-}
-
-.notif-empty {
-  padding: 20px 10px;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-}
-
-.notif-empty-icon {
-  color: var(--text-muted);
-}
-
-.notif-empty-title {
-  font-size: var(--text-body-sm);
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.notif-empty-desc {
-  font-size: var(--text-caption);
-  color: var(--text-muted);
-}
-
-.notif-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.notif-section-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-muted);
-}
-
-.notif-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.notif-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--rounded-md);
-  background-color: var(--surface-1);
-  border: 1px solid var(--color-border-subtle);
-  transition: border-color 0.12s ease;
-}
-
-.notif-item:hover {
-  border-color: var(--color-border-strong);
-}
-
-.notif-item-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.notif-item-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.notif-item-title {
-  font-size: var(--text-body-sm);
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.notif-item-title:hover {
-  text-decoration: underline;
-}
-
-.notif-item-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.notif-footer {
-  padding: 10px 14px;
-  background-color: var(--surface-2);
-  border-top: 1px solid var(--color-border-subtle);
-}
-
-.notif-footer-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--focus-ring);
-}
-
-.notif-footer-link:hover {
-  text-decoration: underline;
-}
-
-@media (max-width: 767.98px) {
-  .notification-popover {
-    left: 12px;
-    right: 12px;
-    width: auto;
-    max-width: none;
+@media (prefers-reduced-motion: reduce) {
+  .notif-ping-ring {
+    animation: none;
+    opacity: 0;
   }
 }
 </style>

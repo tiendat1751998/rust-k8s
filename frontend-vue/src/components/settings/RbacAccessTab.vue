@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { WORKSPACE_ROLE, type TelegramMemberDto } from '@/api/m6Gov';
 import {
   addWorkspaceMember,
   createApiKey,
@@ -13,25 +14,44 @@ import {
 } from '@/api/settings';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore, type WorkspaceRole } from '@/stores/authStore';
+import CopyButton from '@/components/common/CopyButton.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import BindTelegramUidModal from '@/components/settings/BindTelegramUidModal.vue';
 import RotateApiKeyModal from '@/components/settings/RotateApiKeyModal.vue';
 import { formatRelativeTime } from '@/utils/format';
+import { FORM_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const props = withDefaults(
   defineProps<{
     members: WorkspaceMemberDto[];
+    telegramMembers?: TelegramMemberDto[];
     apiKeys: ApiKeySummaryDto[];
     loading: boolean;
     error: string | null;
     requireFourEyes?: boolean;
   }>(),
   {
+    telegramMembers: () => [],
     requireFourEyes: false,
   },
 );
+
+const ROLE_FILTER_ITEMS: { label: string; value: 'all' | WorkspaceRole }[] = [
+  { label: 'All Roles', value: 'all' },
+  { label: 'Admin', value: WORKSPACE_ROLE.ADMIN },
+  { label: 'Operator', value: WORKSPACE_ROLE.OPERATOR },
+  { label: 'Viewer', value: WORKSPACE_ROLE.VIEWER },
+];
+
+const MEMBER_ROLE_ITEMS: { label: string; value: WorkspaceRole }[] = [
+  { label: 'Admin', value: WORKSPACE_ROLE.ADMIN },
+  { label: 'Operator', value: WORKSPACE_ROLE.OPERATOR },
+  { label: 'Viewer', value: WORKSPACE_ROLE.VIEWER },
+];
 
 const emit = defineEmits<{
   reload: [];
@@ -54,10 +74,9 @@ const keyFormOpen = ref(false);
 const keyLabel = ref('');
 const createdApiKey = ref<CreatedApiKeyDto | null>(null);
 const rotateTargetKey = ref<ApiKeySummaryDto | null>(null);
-const copiedKey = ref(false);
+const bindTelegramTarget = ref<TelegramMemberDto | null>(null);
 const busyId = ref<string | null>(null);
 const localError = ref<string | null>(null);
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 const asMember = (row: Record<string, unknown>): WorkspaceMemberDto => row as unknown as WorkspaceMemberDto;
 const asKey = (row: Record<string, unknown>): ApiKeySummaryDto => row as unknown as ApiKeySummaryDto;
@@ -66,8 +85,42 @@ const memberColumns: TableColumn[] = [
   { key: 'user', label: 'User Email & Display Name' },
   { key: 'role', label: 'Role' },
   { key: 'totp', label: '2FA Status' },
+  { key: 'telegram_uid', label: 'Telegram UID', mono: true },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
+
+const telegramByUserId = computed(() => {
+  const map = new Map<string, TelegramMemberDto>();
+  for (const tm of props.telegramMembers) {
+    map.set(tm.user_id, tm);
+  }
+  return map;
+});
+
+function memberTelegramUid(member: WorkspaceMemberDto): number | null {
+  return telegramByUserId.value.get(member.user_id)?.telegram_user_id ?? null;
+}
+
+function isMemberFourEyesReady(member: WorkspaceMemberDto): boolean {
+  return (
+    member.role === WORKSPACE_ROLE.ADMIN &&
+    member.is_active &&
+    memberTelegramUid(member) !== null
+  );
+}
+
+function openBindTelegram(member: WorkspaceMemberDto): void {
+  const existing = telegramByUserId.value.get(member.user_id);
+  bindTelegramTarget.value = existing ?? {
+    user_id: member.user_id,
+    email: member.email,
+    display_name: member.display_name,
+    role: member.role,
+    is_active: member.is_active,
+    telegram_user_id: null,
+    created_at: member.created_at,
+  };
+}
 
 const keyColumns: TableColumn[] = [
   { key: 'label', label: 'Label' },
@@ -129,15 +182,14 @@ async function submitInvite(): Promise<void> {
   }
 }
 
-async function onRoleChange(member: WorkspaceMemberDto, event: Event): Promise<void> {
-  const select = event.target as HTMLSelectElement;
-  const nextRole = select.value as WorkspaceRole;
-  if (nextRole === member.role) return;
+async function onRoleChange(member: WorkspaceMemberDto, nextRoleRaw: string | undefined): Promise<void> {
+  const nextRole = nextRoleRaw as WorkspaceRole;
+  if (!nextRole || nextRole === member.role) return;
   localError.value = null;
   busyId.value = member.user_id;
   try {
     let stepUpToken: string | undefined;
-    if (member.role !== 'admin' && nextRole === 'admin') {
+    if (member.role !== WORKSPACE_ROLE.ADMIN && nextRole === WORKSPACE_ROLE.ADMIN) {
       const token = await app.requestStepUp({
         actionSummary: `Promote ${member.email} to Admin`,
         resourceId: member.user_id,
@@ -145,7 +197,6 @@ async function onRoleChange(member: WorkspaceMemberDto, event: Event): Promise<v
         targetId: member.user_id,
       });
       if (!token) {
-        select.value = member.role;
         return;
       }
       stepUpToken = token;
@@ -153,7 +204,6 @@ async function onRoleChange(member: WorkspaceMemberDto, event: Event): Promise<v
     await updateWorkspaceMemberRole(member.user_id, nextRole, stepUpToken);
     emit('reload');
   } catch (err) {
-    select.value = member.role;
     localError.value = err instanceof Error ? err.message : 'Failed to update member role.';
   } finally {
     busyId.value = null;
@@ -203,20 +253,6 @@ async function handleRevokeKey(key: ApiKeySummaryDto): Promise<void> {
   }
 }
 
-async function copyNewKey(): Promise<void> {
-  if (!createdApiKey.value) return;
-  try {
-    await navigator.clipboard.writeText(createdApiKey.value.api_key);
-    copiedKey.value = true;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedKey.value = false;
-    }, 2000);
-  } catch (err) {
-    localError.value = err instanceof Error ? err.message : 'Clipboard copy unavailable.';
-  }
-}
-
 function isKeyExpired(key: ApiKeySummaryDto): boolean {
   const ms = Date.parse(key.expires_at);
   return !Number.isNaN(ms) && ms <= Date.now();
@@ -234,13 +270,14 @@ watch(
   () => auth.workspaceId,
   () => {
     rotateTargetKey.value = null;
+    bindTelegramTarget.value = null;
   },
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
   createdApiKey.value = null;
   rotateTargetKey.value = null;
+  bindTelegramTarget.value = null;
   issuedInviteToken.value = null;
 });
 </script>
@@ -253,12 +290,17 @@ onUnmounted(() => {
 
     <FilterToolbar v-model:search="search" search-placeholder="Search members by email or name...">
       <template #filters>
-        <select v-model="roleFilter" class="select select-sm role-sel" aria-label="Filter by role">
-          <option value="all">All Roles</option>
-          <option value="admin">Admin</option>
-          <option value="operator">Operator</option>
-          <option value="viewer">Viewer</option>
-        </select>
+        <USelect
+          v-model="roleFilter"
+          :items="ROLE_FILTER_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="role-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
+          aria-label="Filter by role"
+          data-testid="rbac-role-filter"
+        />
       </template>
       <template #actions>
         <button type="button" class="btn btn-secondary btn-sm" data-testid="add-member-toggle-btn" @click="openMemberForm('add')">
@@ -276,17 +318,23 @@ onUnmounted(() => {
     <form v-if="inviteOpen" class="card inline-form" data-testid="member-submit-form" @submit.prevent="submitInvite">
       <div class="field-group inline-grow">
         <label :for="inviteEmailId" class="field-label">{{ inviteMode === 'invite' ? 'Invite Email' : 'Existing User Email' }}</label>
-        <input :id="inviteEmailId" v-model="inviteEmail" data-testid="member-email-input" type="email" class="input input-sm" placeholder="operator@local" required />
+        <input :id="inviteEmailId" v-model="inviteEmail" data-testid="member-email-input" type="email" class="input" placeholder="operator@local" required />
       </div>
       <div class="field-group">
         <label :for="inviteRoleId" class="field-label">Role</label>
-        <select :id="inviteRoleId" v-model="inviteRole" data-testid="member-role-select" class="select select-sm">
-          <option value="viewer">Viewer</option>
-          <option value="operator">Operator</option>
-          <option value="admin">Admin</option>
-        </select>
+        <USelect
+          :id="inviteRoleId"
+          v-model="inviteRole"
+          :items="MEMBER_ROLE_ITEMS"
+          value-key="value"
+          label-key="label"
+          class="role-sel"
+          :ui="{ ...FORM_SELECT_UI }"
+          data-testid="member-role-select"
+          aria-label="Member role"
+        />
       </div>
-      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'invite'">
+      <button type="submit" class="btn btn-primary" :disabled="busyId === 'invite'">
         {{ inviteMode === 'invite' ? 'Invite' : 'Add' }}
       </button>
     </form>
@@ -296,15 +344,18 @@ onUnmounted(() => {
         <span class="font-semibold">Invitation Token Issued (shown once)</span>
         <button type="button" class="btn btn-ghost btn-xs" @click="issuedInviteToken = null">Dismiss</button>
       </div>
-      <code class="font-mono key-plain">{{ issuedInviteToken }}</code>
+      <div class="reveal-row">
+        <code class="font-mono key-plain">{{ issuedInviteToken }}</code>
+        <CopyButton :value="issuedInviteToken" size="xs" label="Copy" aria-label="Copy invitation token" />
+      </div>
     </div>
 
     <form v-if="keyFormOpen" class="card inline-form" @submit.prevent="submitCreateKey">
       <div class="field-group inline-grow">
         <label :for="keyLabelId" class="field-label">API Key Label</label>
-        <input :id="keyLabelId" v-model="keyLabel" type="text" class="input input-sm" placeholder="ci-deploy-readonly" required />
+        <input :id="keyLabelId" v-model="keyLabel" type="text" class="input" placeholder="ci-deploy-readonly" required />
       </div>
-      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyId === 'create-key'">Issue Key</button>
+      <button type="submit" class="btn btn-primary" :disabled="busyId === 'create-key'">Issue Key</button>
     </form>
 
     <div v-if="createdApiKey" class="card reveal-box" role="status">
@@ -314,9 +365,7 @@ onUnmounted(() => {
       </div>
       <div class="reveal-row">
         <code class="font-mono key-plain">{{ createdApiKey.api_key }}</code>
-        <button type="button" class="btn btn-secondary btn-xs" @click="copyNewKey">
-          <BaseIcon :name="copiedKey ? 'check' : 'copy'" :size="13" /><span>{{ copiedKey ? 'Copied' : 'Copy' }}</span>
-        </button>
+        <CopyButton :value="createdApiKey.api_key" size="xs" label="Copy" aria-label="Copy issued API key" />
       </div>
     </div>
 
@@ -326,10 +375,15 @@ onUnmounted(() => {
       row-key="user_id"
       :loading="loading"
       :error="error"
-      empty-title="No workspace members"
-      empty-description="Add an existing user to grant workspace RBAC access."
       @retry="emit('reload')"
     >
+      <template #empty>
+        <EmptyState
+          icon="users"
+          title="No workspace members"
+          description="Add an existing user to grant workspace RBAC access."
+        />
+      </template>
       <template #cell-user="{ row }">
         <div class="cell-col">
           <span class="font-semibold">{{ asMember(row).display_name }}</span>
@@ -337,17 +391,19 @@ onUnmounted(() => {
         </div>
       </template>
       <template #cell-role="{ row }">
-        <select
-          :value="asMember(row).role"
-          class="select select-sm role-sel"
+        <USelect
+          :model-value="asMember(row).role"
+          :items="MEMBER_ROLE_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="role-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
           :aria-label="`Role for ${asMember(row).email}`"
+          :data-testid="`member-role-select-${asMember(row).user_id}`"
           :disabled="busyId === asMember(row).user_id"
-          @change="onRoleChange(asMember(row), $event)"
-        >
-          <option value="admin">Admin</option>
-          <option value="operator">Operator</option>
-          <option value="viewer">Viewer</option>
-        </select>
+          @update:model-value="onRoleChange(asMember(row), $event as string)"
+        />
       </template>
       <template #cell-totp="{ row }">
         <StatusDot
@@ -355,16 +411,93 @@ onUnmounted(() => {
           :label="asMember(row).totp_enabled ? 'Enrolled' : 'Pending'"
         />
       </template>
+      <template #cell-telegram_uid="{ row }">
+        <div v-if="memberTelegramUid(asMember(row)) !== null" class="tg-uid-cell">
+          <span class="tg-uid-pill tabular-nums font-mono">{{ memberTelegramUid(asMember(row)) }}</span>
+          <CopyButton
+            :value="String(memberTelegramUid(asMember(row)))"
+            size="xs"
+            :aria-label="`Copy Telegram UID for ${asMember(row).email}`"
+          />
+          <span v-if="isMemberFourEyesReady(asMember(row))" class="badge badge-agent">
+            <span class="status-dot-6px dot-success" aria-hidden="true" />
+            <span>4-Eyes Ready</span>
+          </span>
+        </div>
+        <span v-else class="sub-copy">--</span>
+      </template>
       <template #cell-actions="{ row }">
-        <button
-          type="button"
-          class="btn btn-danger btn-xs"
-          data-testid="remove-member-btn"
-          :disabled="busyId === asMember(row).user_id"
-          @click="handleRemoveMember(asMember(row))"
-        >
-          Remove
-        </button>
+        <div class="row-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :data-testid="`bind-telegram-btn-${asMember(row).user_id}`"
+            :disabled="busyId === asMember(row).user_id"
+            @click="openBindTelegram(asMember(row))"
+          >
+            Bind Telegram
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger btn-xs"
+            data-testid="remove-member-btn"
+            :disabled="busyId === asMember(row).user_id"
+            @click="handleRemoveMember(asMember(row))"
+          >
+            Remove
+          </button>
+        </div>
+      </template>
+      <template #mobile-card="{ row }">
+        <div class="m-head">
+          <div class="cell-col">
+            <span class="font-semibold m-title">{{ asMember(row).display_name }}</span>
+            <span class="sub-copy font-mono">{{ asMember(row).email }}</span>
+          </div>
+          <StatusDot
+            :status="asMember(row).totp_enabled ? 'enrolled' : 'pending'"
+            :label="asMember(row).totp_enabled ? 'Enrolled' : 'Pending'"
+          />
+        </div>
+        <div class="m-meta">
+          <USelect
+            :model-value="asMember(row).role"
+            :items="MEMBER_ROLE_ITEMS"
+            value-key="value"
+            label-key="label"
+            size="sm"
+            class="role-sel"
+            :ui="{ ...PAGE_SELECT_UI, base: `${PAGE_SELECT_UI.base} max-md:h-11 max-md:min-h-11` }"
+            :aria-label="`Role for ${asMember(row).email}`"
+            :disabled="busyId === asMember(row).user_id"
+            @update:model-value="onRoleChange(asMember(row), $event as string)"
+          />
+          <div v-if="memberTelegramUid(asMember(row)) !== null" class="tg-uid-cell">
+            <span class="tg-uid-pill tabular-nums font-mono">{{ memberTelegramUid(asMember(row)) }}</span>
+            <span v-if="isMemberFourEyesReady(asMember(row))" class="badge badge-agent">
+              <span class="status-dot-6px dot-success" aria-hidden="true" />
+              <span>4-Eyes Ready</span>
+            </span>
+          </div>
+        </div>
+        <div class="row-actions mobile-actions m-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            :disabled="busyId === asMember(row).user_id"
+            @click="openBindTelegram(asMember(row))"
+          >
+            Bind Telegram
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="busyId === asMember(row).user_id"
+            @click="handleRemoveMember(asMember(row))"
+          >
+            Remove
+          </button>
+        </div>
       </template>
     </OperationalTable>
 
@@ -374,9 +507,14 @@ onUnmounted(() => {
         :columns="keyColumns"
         :rows="(apiKeys as unknown as Record<string, unknown>[])"
         :loading="loading"
-        empty-title="No scoped API keys"
-        empty-description="Issue a revocable workspace-scoped API key for CLI or CI automation."
       >
+        <template #empty>
+          <EmptyState
+            icon="key-round"
+            title="No scoped API keys"
+            description="Issue a workspace-scoped API key for CI or CLI automation."
+          />
+        </template>
         <template #cell-label="{ row }">
           <div class="cell-col">
             <span class="font-semibold">{{ asKey(row).label }}</span>
@@ -429,7 +567,7 @@ onUnmounted(() => {
               from:{{ asKey(row).rotated_from_id!.slice(0, 8) }}
             </span>
           </div>
-          <div class="row-actions m-actions">
+          <div class="row-actions mobile-actions m-actions">
             <button
               v-if="isOwnActiveKey(asKey(row))"
               type="button"
@@ -459,27 +597,44 @@ onUnmounted(() => {
       @close="rotateTargetKey = null"
       @rotated="emit('reload')"
     />
+
+    <BindTelegramUidModal
+      :open="Boolean(bindTelegramTarget)"
+      :member="bindTelegramTarget"
+      :current-user-id="auth.user?.id ?? ''"
+      @close="bindTelegramTarget = null"
+      @saved="emit('reload')"
+    />
   </div>
 </template>
 
 <style scoped>
-.rbac-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.rbac-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .role-sel { width: auto; min-width: 112px; max-width: 100%; }
-.inline-form { padding: 12px; display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.inline-form { padding: 16px; border-radius: var(--rounded-xl); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .inline-grow { flex: 1; min-width: 220px; }
-.reveal-box { padding: 12px; display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); min-width: 0; }
+.reveal-box { padding: 16px; border-radius: var(--rounded-lg); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); min-width: 0; }
 .reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .key-plain { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; word-break: break-all; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
-.keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; min-width: 0; }
+.keys-section { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; min-width: 0; }
 .section-heading { font-size: var(--text-title-sm); font-weight: 600; }
 .lineage-badge { width: fit-content; }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.tg-uid-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tg-uid-pill {
+  padding: 4px 8px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-field);
+  border: 1px solid var(--color-border-subtle);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .m-title { min-width: 0; overflow-wrap: anywhere; }
-.m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
+.m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
 .m-actions { justify-content: flex-start; }
 
 @media (max-width: 767.98px) {

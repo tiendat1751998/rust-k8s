@@ -250,26 +250,28 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
   <Teleport to="body">
     <div v-if="open" class="modal-backdrop" @click.self="emit('close')">
       <section
-        class="modal-dialog palette-dialog"
+        class="modal-dialog w-[min(560px,95vw)] overflow-hidden rounded-xl border-[var(--color-border-strong)] bg-[var(--bg-elevated)] p-0 shadow-[var(--shadow-drawer)]"
         role="dialog"
         aria-modal="true"
         aria-label="Command Palette"
       >
-        <div class="palette-input-row">
-          <BaseIcon name="search" :size="16" class="palette-icon" />
+        <div
+          class="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-4 py-3"
+        >
+          <BaseIcon name="search" :size="16" class="shrink-0 text-[var(--text-muted)]" />
           <label for="command-palette-input" class="sr-only">Search commands</label>
           <input
             id="command-palette-input"
             ref="inputRef"
             v-model="query"
             type="text"
-            class="palette-input"
+            class="h-7 flex-1 border-0 bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             placeholder="Jump to route, host, workload, playbook..."
           />
           <span v-if="loadingLive" class="spinner" aria-hidden="true" />
           <button
             type="button"
-            class="btn btn-ghost btn-xs palette-esc-btn"
+            class="btn btn-ghost btn-xs font-mono text-[11px]"
             aria-label="Close command palette"
             @click="emit('close')"
           >
@@ -277,8 +279,15 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
           </button>
         </div>
 
-        <ul class="palette-list" role="listbox" aria-label="Command results">
-          <li v-if="filteredEntries.length === 0" class="palette-empty">
+        <ul
+          class="m-0 flex max-h-[340px] list-none flex-col gap-1 overflow-y-auto p-2"
+          role="listbox"
+          aria-label="Command results"
+        >
+          <li
+            v-if="filteredEntries.length === 0"
+            class="px-3 py-6 text-center text-[13px] text-[var(--text-muted)]"
+          >
             No matching commands.
           </li>
           <li
@@ -289,8 +298,12 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
           >
             <button
               type="button"
-              class="palette-item"
-              :class="{ 'is-selected': idx === selectedIndex }"
+              class="palette-item flex w-full items-center justify-between gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-tonal-subtle)]"
+              :class="
+                idx === selectedIndex
+                  ? 'is-selected border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)]'
+                  : 'border border-transparent bg-transparent'
+              "
               @click="runEntry(entry)"
             >
               <span class="truncate">{{ entry.label }}</span>
@@ -302,85 +315,3 @@ async function runEntry(entry: PaletteEntry): Promise<void> {
     </div>
   </Teleport>
 </template>
-
-<style scoped>
-.palette-dialog {
-  width: min(560px, 95vw);
-  padding: 0;
-  overflow: hidden;
-}
-
-.palette-input-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--color-border-subtle);
-}
-
-.palette-esc-btn {
-  height: 22px;
-  padding: 0 6px;
-  background-color: var(--surface-1);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: 4px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
-.palette-icon {
-  color: var(--text-muted);
-}
-
-.palette-input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: var(--text-body-md);
-}
-
-.palette-input:focus {
-  outline: none;
-}
-
-.palette-list {
-  list-style: none;
-  margin: 0;
-  padding: 8px;
-  max-height: 360px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.palette-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 10px;
-  border: 0;
-  border-radius: var(--rounded-md);
-  background: transparent;
-  color: var(--text-primary);
-  font-size: var(--text-body-sm);
-  text-align: left;
-}
-
-.palette-item:hover,
-.palette-item.is-selected {
-  background-color: var(--color-surface-active);
-}
-
-.palette-empty {
-  padding: 16px;
-  text-align: center;
-  color: var(--text-muted);
-  font-size: var(--text-body-sm);
-}
-</style>

@@ -335,9 +335,11 @@ describe('T013 Auth, API Client & Router Guards', () => {
     await flushPromises();
 
     const text = wrapper.text();
-    expect(text).toContain('Zero-SSH Outbound mTLS');
-    expect(text).toContain('EdDSA + TOTP/4-Eyes Governance');
-    expect(text).toContain('Encrypted Streaming DR');
+    expect(text).toContain('TLS 1.3');
+    expect(text).toContain('PG16 RLS');
+    expect(text).toContain('Pure-Rust Zero-C');
+    expect(text).toContain('postgres');
+    expect(text).toContain('tunnel_hub');
     expect(text).toContain('Control Plane Online');
     expect(wrapper.find('button[aria-label="Switch to light theme"]').exists()).toBe(true);
     wrapper.unmount();

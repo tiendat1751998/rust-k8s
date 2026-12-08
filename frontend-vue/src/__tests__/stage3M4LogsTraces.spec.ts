@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
+import ui from '@nuxt/ui/vue-plugin';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import { useAuthStore } from '@/stores/authStore';
 import { ApiError } from '@/api/client';
@@ -375,7 +376,7 @@ describe('Stage 3 M4-C Logs Explorer, S3 Cold Archives & OTel Trace Waterfall UI
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
     });
 
-    const wrapper = mount(LogsView, { global: { plugins: [router] }, attachTo: document.body });
+    const wrapper = mount(LogsView, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     // 3 workbench tabs rendered inside top segmented control
@@ -387,13 +388,17 @@ describe('Stage 3 M4-C Logs Explorer, S3 Cold Archives & OTel Trace Waterfall UI
     ]);
 
     // Multi-source selector shows active bytes + rotated segments
-    const sourceSelect = wrapper.find<HTMLSelectElement>('select[aria-label="Source or service selector"]');
-    expect(sourceSelect.text()).toContain('/var/log/syslog');
-    expect(sourceSelect.text()).toContain('3 rotated');
+    await wrapper.find('[data-testid="logs-source-select"]').trigger('click');
+    await flushPromises();
+    const srcOptions = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'));
+    const syslogOption = srcOptions.find((o) => o.textContent?.includes('/var/log/syslog'));
+    expect(syslogOption).toBeDefined();
+    expect(syslogOption?.textContent).toContain('3 rotated');
     expect(wrapper.find('[data-testid="log-source-segments-badge"]').text()).toContain('4 rotated');
 
     // Select source + Last 1h preset + Include Rotated (.gz / .zst) checkbox
-    await sourceSelect.setValue('/var/log/syslog');
+    syslogOption?.click();
+    await flushPromises();
     await wrapper.find('[data-testid="logs-preset-1h"]').trigger('click');
     await flushPromises();
     const rotCheck = wrapper.find<HTMLInputElement>('[data-testid="logs-include-rotated-checkbox"]');
@@ -572,14 +577,20 @@ describe('Stage 3 M4-C Logs Explorer, S3 Cold Archives & OTel Trace Waterfall UI
     expect(drawer?.textContent).toContain('[REDACTED]');
 
     const qInput = document.body.querySelector<HTMLInputElement>('[data-testid="archive-query-q-input"]');
-    const lvlSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="archive-query-level-select"]');
+    const lvlTrigger = document.body.querySelector<HTMLElement>('[data-testid="archive-query-level-select"]');
     expect(qInput).not.toBeNull();
-    expect(lvlSelect).not.toBeNull();
-    if (qInput && lvlSelect) {
+    expect(lvlTrigger).not.toBeNull();
+    if (qInput && lvlTrigger) {
       qInput.value = 'rejected';
       qInput.dispatchEvent(new Event('input'));
-      lvlSelect.value = 'ERROR';
-      lvlSelect.dispatchEvent(new Event('change'));
+      lvlTrigger.click();
+      await flushPromises();
+      const errOpt = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+        (o) => o.textContent?.trim() === 'Error',
+      );
+      expect(errOpt).toBeDefined();
+      errOpt?.click();
+      await flushPromises();
     }
     await nextTick();
     document.body

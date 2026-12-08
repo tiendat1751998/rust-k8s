@@ -3,7 +3,9 @@ import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { ApiError } from '@/api/client';
 import { listOtelTraces, type TraceSummaryDto } from '@/api/traces';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -14,6 +16,9 @@ import {
   formatUtcTimestamp,
   isAbortError,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 type TraceStatusFilter = 'all' | 'ok' | 'error';
 
@@ -55,9 +60,14 @@ const visibleTraces = computed(() => {
   return traces.value.filter((t) => t.service_name === selectedService.value);
 });
 
+const TRACE_STATUS = {
+  ERROR: 'error',
+} as const;
+
 const summaryItems = computed<SummaryStripItem[]>(() => {
+  const totalTraces = visibleTraces.value.length;
   const errorCount = visibleTraces.value.filter(
-    (t) => t.status_code === 'error' || (t.http_status !== null && t.http_status >= 500),
+    (t) => t.status_code === TRACE_STATUS.ERROR || (t.http_status !== null && t.http_status >= 500),
   ).length;
   const maxDurationUs = visibleTraces.value.reduce(
     (acc, t) => Math.max(acc, Math.max(0, t.duration_us)),
@@ -68,10 +78,18 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
     0,
   );
   return [
-    { key: 'traces', label: 'Traces Loaded', value: visibleTraces.value.length, tone: 'neutral' },
-    { key: 'errors', label: 'Error Traces', value: errorCount, tone: errorCount > 0 ? 'danger' : 'neutral' },
-    { key: 'max_dur', label: 'Max Duration', value: visibleTraces.value.length > 0 ? formatDurationUs(maxDurationUs) : '--', tone: 'neutral' },
-    { key: 'spans', label: 'Total Spans', value: totalSpans.toLocaleString('en-US'), tone: 'neutral' },
+    { key: 'traces', label: 'Traces Loaded', value: totalTraces, tone: 'neutral', icon: 'activity' },
+    {
+      key: 'errors',
+      label: 'Error Traces',
+      value: errorCount,
+      tone: errorCount > 0 ? 'danger' : 'neutral',
+      icon: 'alert-triangle',
+      ratio: totalTraces > 0 ? Math.round((errorCount / totalTraces) * 100) : null,
+      ratioTone: errorCount > 0 ? 'danger' : 'auto',
+    },
+    { key: 'max_dur', label: 'Max Duration', value: totalTraces > 0 ? formatDurationUs(maxDurationUs) : '--', tone: 'neutral', icon: 'cpu' },
+    { key: 'spans', label: 'Total Spans', value: totalSpans.toLocaleString('en-US'), tone: 'neutral', icon: 'layers' },
   ];
 });
 
@@ -215,19 +233,20 @@ defineExpose({ refresh: () => loadTraces(false) });
       @update:search="handleSearchUpdate"
     >
       <template #filters>
-        <label :for="serviceSelectId" class="sr-only">Service filter</label>
-        <select
+        <USelectMenu
           :id="serviceSelectId"
           v-model="selectedService"
-          class="select select-sm filter-sel font-mono"
+          :items="[{ value: 'all', label: 'All Services' }, ...serviceOptions.map((svc) => ({ value: svc, label: svc }))]"
+          value-key="value"
+          label-key="label"
+          :search-input="serviceOptions.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Trace service filter"
           data-testid="trace-service-select"
-        >
-          <option value="all">All Services</option>
-          <option v-for="svc in serviceOptions" :key="svc" :value="svc">
-            {{ svc }}
-          </option>
-        </select>
+          :ui="pageSelectUi"
+        />
 
         <div class="segmented-control" role="group" aria-label="Trace status filter">
           <button
@@ -297,20 +316,30 @@ defineExpose({ refresh: () => loadTraces(false) });
       :error="loadError"
       clickable
       empty-title="No OpenTelemetry Traces Recorded"
-      empty-description="Authenticated API requests in this workspace persist spans into PostgreSQL 16 otel_spans even with 0 connected edge agents."
+      empty-description="Workspace API requests record OTel spans automatically."
       @row-click="selectedTraceId = asTrace($event).trace_id"
       @retry="loadTraces(false)"
     >
+      <template #empty>
+        <EmptyState
+          icon="activity"
+          title="No OpenTelemetry Traces Recorded"
+          description="Workspace API requests record OTel spans automatically."
+        />
+      </template>
       <template #cell-trace_id="{ row }">
-        <button
-          type="button"
-          class="trace-id-btn font-mono"
-          :title="asTrace(row).trace_id"
-          :data-testid="`trace-row-${asTrace(row).trace_id}`"
-          @click.stop="selectedTraceId = asTrace(row).trace_id"
-        >
-          {{ asTrace(row).trace_id.slice(0, 12) }}
-        </button>
+        <span class="inline-flex items-center gap-2">
+          <button
+            type="button"
+            class="trace-id-btn font-mono"
+            :title="asTrace(row).trace_id"
+            :data-testid="`trace-row-${asTrace(row).trace_id}`"
+            @click.stop="selectedTraceId = asTrace(row).trace_id"
+          >
+            {{ asTrace(row).trace_id.slice(0, 12) }}
+          </button>
+          <CopyButton :value="asTrace(row).trace_id" size="xs" aria-label="Copy trace ID" />
+        </span>
       </template>
 
       <template #cell-root_span_name="{ row }">
@@ -428,7 +457,7 @@ defineExpose({ refresh: () => loadTraces(false) });
 .dur-field {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .dur-lbl {
@@ -442,12 +471,20 @@ defineExpose({ refresh: () => loadTraces(false) });
 }
 
 .trace-id-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--focus-ring);
+  color: var(--color-primary);
   text-decoration: underline;
   text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.trace-id-btn:hover {
+  color: var(--color-primary-hover);
 }
 
 .route-cell {
@@ -490,9 +527,9 @@ defineExpose({ refresh: () => loadTraces(false) });
 .m-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 8px 12px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
@@ -508,7 +545,7 @@ defineExpose({ refresh: () => loadTraces(false) });
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
-  margin-top: 2px;
+  margin-top: 4px;
 }
 
 .trace-id-muted {

@@ -1,11 +1,21 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue';
+import {
+  getCoreRowModel,
+  getSortedRowModel,
+  useVueTable,
+  type ColumnDef,
+  type SortingState,
+} from '@tanstack/vue-table';
 import BaseIcon from './BaseIcon.vue';
+import EmptyState from './EmptyState.vue';
 
 export interface TableColumn {
   key: string;
   label: string;
   align?: 'left' | 'right';
   mono?: boolean;
+  sortable?: boolean;
 }
 
 const props = withDefaults(
@@ -36,6 +46,39 @@ const emit = defineEmits<{
   retry: [];
 }>();
 
+const sorting = ref<SortingState>([]);
+
+const columnDefs = computed<ColumnDef<Record<string, unknown>>[]>(() =>
+  props.columns.map((col) => ({
+    id: col.key,
+    accessorFn: (row) => row[col.key],
+    header: col.label,
+    enableSorting: col.sortable === true,
+    sortDescFirst: false,
+  })),
+);
+
+const table = useVueTable({
+  get data() {
+    return props.rows;
+  },
+  get columns() {
+    return columnDefs.value;
+  },
+  state: {
+    get sorting() {
+      return sorting.value;
+    },
+  },
+  onSortingChange: (updater) => {
+    sorting.value = typeof updater === 'function' ? updater(sorting.value) : updater;
+  },
+  getCoreRowModel: getCoreRowModel(),
+  getSortedRowModel: getSortedRowModel(),
+});
+
+const sortedRows = computed(() => table.getRowModel().rows);
+
 function resolveKey(row: Record<string, unknown>, idx: number): string {
   const val = row[props.rowKey];
   return typeof val === 'string' || typeof val === 'number' ? String(val) : String(idx);
@@ -45,6 +88,21 @@ function handleRowActivate(row: Record<string, unknown>): void {
   if (props.clickable) {
     emit('row-click', row);
   }
+}
+
+function sortStateLabel(dir: false | 'asc' | 'desc'): 'ascending' | 'descending' | 'none' {
+  if (dir === 'asc') return 'ascending';
+  if (dir === 'desc') return 'descending';
+  return 'none';
+}
+
+function columnForId(colId: string): TableColumn {
+  return (
+    props.columns.find((col) => col.key === colId) ?? {
+      key: colId,
+      label: colId,
+    }
+  );
 }
 </script>
 
@@ -58,57 +116,94 @@ function handleRowActivate(row: Record<string, unknown>): void {
       </button>
     </div>
 
-    <div v-else-if="loading && rows.length === 0" class="card skeleton-panel" aria-busy="true">
-      <div v-for="n in 4" :key="n" class="skeleton-row" />
+    <div v-else-if="loading && rows.length === 0" class="card flex flex-col gap-3 p-4" aria-busy="true">
+      <USkeleton
+        v-for="n in 4"
+        :key="n"
+        role="status"
+        aria-label="Loading table row"
+        class="h-8 w-full rounded-md bg-[var(--bg-tonal-subtle)]"
+      />
     </div>
 
-    <div v-else-if="rows.length === 0" class="empty-panel">
+    <template v-else-if="rows.length === 0">
       <slot name="empty">
-        <div class="empty-icon-badge" aria-hidden="true">
-          <BaseIcon name="inbox" :size="16" />
-        </div>
-        <p class="empty-title">{{ emptyTitle }}</p>
-        <p class="empty-desc">{{ emptyDescription }}</p>
-        <div v-if="$slots['empty-actions']" class="empty-actions">
-          <slot name="empty-actions" />
-        </div>
+        <EmptyState :title="emptyTitle" :description="emptyDescription" icon="inbox">
+          <template v-if="$slots['empty-actions']" #actions>
+            <slot name="empty-actions" />
+          </template>
+        </EmptyState>
       </slot>
-    </div>
+    </template>
 
     <template v-else>
       <div v-if="viewMode === 'table'" class="table-scroll-wrapper desktop-only">
         <table class="operational-table">
           <thead>
-            <tr>
+            <tr v-for="headerGroup in table.getHeaderGroups()" :key="headerGroup.id">
               <th
-                v-for="col in columns"
-                :key="col.key"
+                v-for="header in headerGroup.headers"
+                :key="header.id"
                 scope="col"
-                :class="{ 'text-right': col.align === 'right' }"
+                :aria-sort="
+                  header.column.getCanSort()
+                    ? sortStateLabel(header.column.getIsSorted())
+                    : undefined
+                "
+                :class="{ 'text-right': columnForId(header.column.id).align === 'right' }"
               >
-                {{ col.label }}
+                <button
+                  v-if="header.column.getCanSort()"
+                  type="button"
+                  class="inline-flex items-center gap-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                  :class="{ 'ml-auto flex-row-reverse': columnForId(header.column.id).align === 'right' }"
+                  @click="header.column.getToggleSortingHandler()?.($event)"
+                >
+                  <span>{{ columnForId(header.column.id).label }}</span>
+                  <BaseIcon
+                    :name="
+                      header.column.getIsSorted() === 'asc'
+                        ? 'arrow-up'
+                        : header.column.getIsSorted() === 'desc'
+                          ? 'arrow-down'
+                          : 'arrow-up-down'
+                    "
+                    :size="12"
+                    :class="
+                      header.column.getIsSorted()
+                        ? 'text-[var(--color-primary)]'
+                        : 'opacity-45'
+                    "
+                  />
+                </button>
+                <span v-else>{{ columnForId(header.column.id).label }}</span>
               </th>
             </tr>
           </thead>
           <tbody>
             <tr
-              v-for="(row, idx) in rows"
-              :key="resolveKey(row, idx)"
+              v-for="(tableRow, idx) in sortedRows"
+              :key="resolveKey(tableRow.original, idx)"
               :class="{ 'is-clickable': clickable }"
               :tabindex="clickable ? 0 : undefined"
-              @click="handleRowActivate(row)"
-              @keydown.enter.prevent="handleRowActivate(row)"
+              @click="handleRowActivate(tableRow.original)"
+              @keydown.enter.prevent="handleRowActivate(tableRow.original)"
+              @keydown.space.prevent="handleRowActivate(tableRow.original)"
             >
               <td
                 v-for="col in columns"
                 :key="col.key"
                 :class="{
                   'text-right': col.align === 'right',
-                  'font-mono': col.mono,
+                  'font-mono tabular-nums': col.mono,
                 }"
               >
-                <slot :name="`cell-${col.key}`" :row="row" :value="row[col.key]">
-                  {{ row[col.key] ?? '--' }}
+                <slot
+                  :name="`cell-${col.key}`"
+                  :row="tableRow.original"
+                  :value="tableRow.original[col.key]"
+                >
+                  {{ tableRow.original[col.key] ?? '--' }}
                 </slot>
               </td>
             </tr>
@@ -124,18 +219,22 @@ function handleRowActivate(row: Record<string, unknown>): void {
         }"
       >
         <article
-          v-for="(row, idx) in rows"
-          :key="resolveKey(row, idx)"
+          v-for="(tableRow, idx) in sortedRows"
+          :key="resolveKey(tableRow.original, idx)"
           class="card mobile-card"
           :class="{ 'is-clickable': clickable }"
-          @click="handleRowActivate(row)"
+          @click="handleRowActivate(tableRow.original)"
         >
-          <slot name="mobile-card" :row="row">
+          <slot name="mobile-card" :row="tableRow.original">
             <div v-for="col in columns" :key="col.key" class="mobile-card-row">
               <span class="mobile-card-label">{{ col.label }}</span>
-              <span class="mobile-card-val" :class="{ 'font-mono': col.mono }">
-                <slot :name="`cell-${col.key}`" :row="row" :value="row[col.key]">
-                  {{ row[col.key] ?? '--' }}
+              <span class="mobile-card-val" :class="{ 'font-mono tabular-nums': col.mono }">
+                <slot
+                  :name="`cell-${col.key}`"
+                  :row="tableRow.original"
+                  :value="tableRow.original[col.key]"
+                >
+                  {{ tableRow.original[col.key] ?? '--' }}
                 </slot>
               </span>
             </div>
@@ -153,70 +252,8 @@ function handleRowActivate(row: Record<string, unknown>): void {
   max-width: 100%;
 }
 
-.text-right {
-  text-align: right;
-}
-
 .error-copy {
   flex: 1;
-}
-
-.skeleton-panel {
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.skeleton-row {
-  height: 28px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--color-surface-inset);
-}
-
-.empty-panel {
-  padding: 32px 20px;
-  text-align: center;
-  background-color: var(--surface-1);
-  border: 1px dashed var(--color-border-strong);
-  border-radius: var(--rounded-lg);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.empty-icon-badge {
-  width: 34px;
-  height: 34px;
-  margin-bottom: 10px;
-  border-radius: var(--rounded-md);
-  background-color: var(--bg-card);
-  border: 1px solid var(--color-border-subtle);
-  box-shadow: var(--shadow-xs);
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.empty-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.empty-desc {
-  margin-top: 4px;
-  max-width: 44ch;
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
-.empty-actions {
-  margin-top: 12px;
-  display: flex;
-  justify-content: center;
-  gap: 8px;
 }
 
 .mobile-cards {
@@ -224,11 +261,18 @@ function handleRowActivate(row: Record<string, unknown>): void {
   grid-template-columns: minmax(0, 1fr);
   width: 100%;
   min-width: 0;
-  gap: 10px;
+  gap: 12px;
 }
 
 .mobile-cards.is-cards-mode {
   display: grid;
+}
+
+@media (min-width: 768px) {
+  .mobile-cards.is-cards-mode {
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 12px;
+  }
 }
 
 @media (max-width: 767.98px) {
@@ -245,14 +289,22 @@ function handleRowActivate(row: Record<string, unknown>): void {
 }
 
 .mobile-card {
-  padding: 12px;
+  padding: 16px;
+  border-radius: var(--rounded-xl);
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.mobile-card.is-clickable:hover {
+  background-color: var(--bg-card-hover);
+  border-color: var(--border-glow-sky);
+  cursor: pointer;
 }
 
 .mobile-card-row {

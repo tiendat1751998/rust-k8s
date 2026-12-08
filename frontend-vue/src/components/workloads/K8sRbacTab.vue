@@ -11,10 +11,18 @@ import {
   type K8sRbacRoleSummaryDto,
 } from '@/api/k8sExtended';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import { isAbortError } from '@/utils/format';
+import { FORM_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const formSelectUi = { ...FORM_SELECT_UI };
+const pageSelectUi = {
+  ...PAGE_SELECT_UI,
+  base: `${PAGE_SELECT_UI.base} max-md:h-11 max-md:min-h-11`,
+};
 
 type RbacMode = 'bindings' | 'sar';
 type RbacRowKind = 'all' | 'Role' | 'RoleBinding' | 'ClusterRole' | 'ClusterRoleBinding' | 'ServiceAccount';
@@ -339,11 +347,16 @@ defineExpose({ refresh: loadRbac });
 
 <template>
   <div class="rbac-tab">
-    <div v-if="k8sClusters.length === 0" class="empty-k8s-panel">
-      <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
-      <p class="empty-sub">Configure a Kubernetes cluster in Nodes &amp; Clusters to browse RBAC bindings and evaluate SubjectAccessReview permissions.</p>
-      <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-    </div>
+    <EmptyState
+      v-if="k8sClusters.length === 0"
+      icon="shield"
+      title="No Kubernetes Cluster Configured"
+      description="Configure a Kubernetes cluster in Nodes & Clusters."
+    >
+      <template #actions>
+        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
+      </template>
+    </EmptyState>
 
     <template v-else>
       <div class="rbac-toolbar-head">
@@ -371,40 +384,60 @@ defineExpose({ refresh: loadRbac });
         </div>
 
         <div class="cluster-ns-controls">
-          <select
+          <USelectMenu
             v-model="targetClusterId"
+            :items="k8sClusters.map((c) => ({ value: c.id, label: c.name }))"
+            value-key="value"
+            label-key="label"
+            :search-input="k8sClusters.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="rbac-cluster-select"
-            class="select select-sm filter-sel"
             aria-label="RBAC cluster selector"
-            @change="loadRbac"
-          >
-            <option v-for="c in k8sClusters" :key="c.id" :value="c.id">{{ c.name }}</option>
-          </select>
-          <select
+            :ui="pageSelectUi"
+            @update:model-value="loadRbac"
+          />
+          <USelectMenu
             v-if="mode === 'bindings'"
             v-model="namespaceFilter"
+            :items="[{ value: 'all', label: 'All Namespaces' }, ...availableNamespaces.map((ns) => ({ value: ns, label: ns }))]"
+            value-key="value"
+            label-key="label"
+            :search-input="availableNamespaces.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="rbac-ns-select"
-            class="select select-sm filter-sel font-mono"
             aria-label="RBAC namespace filter"
-            @change="loadRbac"
-          >
-            <option value="all">All Namespaces</option>
-            <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
-          </select>
+            :ui="pageSelectUi"
+            @update:model-value="loadRbac"
+          />
         </div>
       </div>
 
       <template v-if="mode === 'bindings'">
         <FilterToolbar v-model:search="search" search-placeholder="Search roles, bindings, service accounts...">
           <template #filters>
-            <select v-model="kindFilter" class="select select-sm filter-sel" aria-label="RBAC kind filter">
-              <option value="all">All RBAC Kinds</option>
-              <option value="Role">Roles</option>
-              <option value="RoleBinding">RoleBindings</option>
-              <option value="ClusterRole">ClusterRoles</option>
-              <option value="ClusterRoleBinding">ClusterRoleBindings</option>
-              <option value="ServiceAccount">ServiceAccounts</option>
-            </select>
+            <USelectMenu
+              v-model="kindFilter"
+              :items="[
+                { value: 'all', label: 'All RBAC Kinds' },
+                { value: 'Role', label: 'Roles' },
+                { value: 'RoleBinding', label: 'RoleBindings' },
+                { value: 'ClusterRole', label: 'ClusterRoles' },
+                { value: 'ClusterRoleBinding', label: 'ClusterRoleBindings' },
+                { value: 'ServiceAccount', label: 'ServiceAccounts' },
+              ]"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="RBAC kind filter"
+              :ui="pageSelectUi"
+            />
           </template>
         </FilterToolbar>
 
@@ -420,9 +453,16 @@ defineExpose({ refresh: loadRbac });
           :loading="loading"
           :error="loadError"
           empty-title="No RBAC entries found"
-          empty-description="No Roles, Bindings, or ServiceAccounts matched the current filter."
+          empty-description="No RBAC objects match the current filter."
           @retry="loadRbac"
         >
+          <template #empty>
+            <EmptyState
+              icon="shield"
+              title="No RBAC entries found"
+              description="No RBAC objects match the current filter."
+            />
+          </template>
           <template #cell-kind="{ row }">
             <span class="badge badge-k8s">{{ asRbacRow(row).kind }}</span>
           </template>
@@ -450,35 +490,43 @@ defineExpose({ refresh: loadRbac });
 
         <div class="sar-grid">
           <div class="field-group">
-            <label :for="sarNsId" class="field-label">Namespace (Optional for Cluster-Scoped)</label>
+            <label :for="sarNsId" class="field-label">Namespace</label>
             <input
               :id="sarNsId"
               v-model="sarNamespace"
               data-testid="rbac-sar-ns-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="apps"
             />
           </div>
 
           <div class="field-group">
-            <label :for="sarVerbId" class="field-label">Verb</label>
-            <select
+            <span class="field-label">Verb</span>
+            <USelectMenu
               :id="sarVerbId"
               v-model="sarVerb"
+              :items="[
+                { value: 'get', label: 'get' },
+                { value: 'list', label: 'list' },
+                { value: 'watch', label: 'watch' },
+                { value: 'create', label: 'create' },
+                { value: 'update', label: 'update' },
+                { value: 'patch', label: 'patch' },
+                { value: 'delete', label: 'delete' },
+                { value: 'deletecollection', label: 'deletecollection' },
+                { value: '*', label: '*' },
+              ]"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
               data-testid="rbac-sar-verb-select"
-              class="select select-sm font-mono"
-            >
-              <option value="get">get</option>
-              <option value="list">list</option>
-              <option value="watch">watch</option>
-              <option value="create">create</option>
-              <option value="update">update</option>
-              <option value="patch">patch</option>
-              <option value="delete">delete</option>
-              <option value="deletecollection">deletecollection</option>
-              <option value="*">*</option>
-            </select>
+              aria-label="Verb"
+              :ui="formSelectUi"
+            />
           </div>
 
           <div class="field-group">
@@ -488,44 +536,44 @@ defineExpose({ refresh: loadRbac });
               v-model="sarResource"
               data-testid="rbac-sar-resource-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="pods"
               required
             />
           </div>
 
           <div class="field-group">
-            <label :for="sarGrpId" class="field-label">API Group (Optional)</label>
+            <label :for="sarGrpId" class="field-label">API Group</label>
             <input
               :id="sarGrpId"
               v-model="sarGroup"
               data-testid="rbac-sar-group-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="apps"
             />
           </div>
 
           <div class="field-group">
-            <label :for="sarNameId" class="field-label">Resource Name (Optional)</label>
+            <label :for="sarNameId" class="field-label">Resource Name</label>
             <input
               :id="sarNameId"
               v-model="sarResourceName"
               data-testid="rbac-sar-name-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="web-config"
             />
           </div>
 
           <div class="field-group">
-            <label :for="sarSubId" class="field-label">Subresource (Optional)</label>
+            <label :for="sarSubId" class="field-label">Subresource</label>
             <input
               :id="sarSubId"
               v-model="sarSubresource"
               data-testid="rbac-sar-subresource-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="log"
             />
           </div>
@@ -559,7 +607,7 @@ defineExpose({ refresh: loadRbac });
               data-testid="rbac-sar-sa-input"
               type="text"
               :list="saListId"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="web-sa"
               required
             />
@@ -577,20 +625,20 @@ defineExpose({ refresh: loadRbac });
               v-model="sarUser"
               data-testid="rbac-sar-user-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="system:serviceaccount:apps:web-sa"
               required
             />
           </div>
 
           <div class="field-group subj-input">
-            <label :for="sarGroupsId" class="field-label">Groups (Optional, Comma-Separated)</label>
+            <label :for="sarGroupsId" class="field-label">Groups (Comma-Separated)</label>
             <input
               :id="sarGroupsId"
               v-model="sarGroupsRaw"
               data-testid="rbac-sar-groups-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="system:serviceaccounts:apps"
             />
           </div>
@@ -599,7 +647,7 @@ defineExpose({ refresh: loadRbac });
         <div class="sar-actions">
           <button
             type="submit"
-            class="btn btn-primary btn-sm"
+            class="btn btn-primary"
             data-testid="rbac-sar-submit-btn"
             :disabled="sarSubmitting || Boolean(sarValidationError)"
           >
@@ -649,42 +697,29 @@ defineExpose({ refresh: loadRbac });
 </template>
 
 <style scoped>
-.rbac-tab { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.rbac-toolbar-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.rbac-tab { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.rbac-toolbar-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .cluster-ns-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.filter-sel { width: auto; min-width: 140px; }
-.scope-note { display: flex; align-items: center; gap: 6px; font-size: var(--text-caption); color: var(--text-muted); }
+.scope-note { display: flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-muted); }
 .sub-cap { font-size: var(--text-caption); color: var(--text-muted); }
-.empty-k8s-panel {
-  padding: 28px 18px;
-  background-color: var(--surface-1);
-  border: 1px dashed var(--color-border-strong);
-  border-radius: var(--rounded-lg);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-}
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
 .sar-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   padding: 16px;
-  background-color: var(--bg-card);
+  background-color: var(--surface-2);
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
 }
-.sar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.sar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .subject-row { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
 .subj-input { flex: 1 1 220px; min-width: 0; }
 .sar-actions { display: flex; justify-content: flex-start; }
 .sar-verdict {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 12px;
   padding: 12px;
   border-radius: var(--rounded-md);
   border: 1px solid var(--color-border-subtle);
@@ -700,7 +735,7 @@ defineExpose({ refresh: loadRbac });
   color: var(--color-status-offline);
 }
 .verdict-copy { display: flex; flex-direction: column; gap: 4px; }
-.drawer-stack { display: flex; flex-direction: column; gap: 10px; }
+.drawer-stack { display: flex; flex-direction: column; gap: 12px; }
 .section-cap { font-size: 11px; font-weight: 600; color: var(--text-muted); }
-.code-pre { margin: 0; padding: 10px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+.code-pre { margin: 0; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
 </style>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { SloSummaryDto } from '@/api/alerts';
+import EmptyState from '@/components/common/EmptyState.vue';
+import MetricBar, { type MetricBarTone } from '@/components/common/MetricBar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import { formatPct } from '@/utils/format';
@@ -41,8 +43,8 @@ const columns = computed<TableColumn[]>(() => [
 
 const emptyDescription = computed(() =>
   effectiveWindowDays.value !== null
-    ? `Enroll nodes or register clusters to measure ${effectiveWindowDays.value}-day availability rollups.`
-    : 'Enroll nodes or register clusters to measure rolling availability rollups.',
+    ? `Measure ${effectiveWindowDays.value}-day fleet availability rollups.`
+    : 'Measure rolling fleet availability rollups.',
 );
 
 function hasMeasuredSamples(slo: SloSummaryDto): boolean {
@@ -52,6 +54,13 @@ function hasMeasuredSamples(slo: SloSummaryDto): boolean {
 function budgetWidthPct(slo: SloSummaryDto): number {
   if (!hasMeasuredSamples(slo) || slo.error_budget_remaining_pct === null) return 0;
   return Math.min(100, Math.max(0, slo.error_budget_remaining_pct));
+}
+
+function budgetTone(slo: SloSummaryDto): MetricBarTone {
+  const budget = slo.error_budget_remaining_pct ?? 0;
+  if (budget <= 0) return 'danger';
+  if (budget < 50 || (slo.actual_pct ?? 100) < slo.target_pct) return 'warning';
+  return 'emerald';
 }
 
 function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
@@ -72,14 +81,19 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
     row-key="target_id"
     :loading="loading"
     :error="error"
-    empty-title="No SLO targets measured"
-    :empty-description="emptyDescription"
     @retry="emit('retry')"
   >
+    <template #empty>
+      <EmptyState
+        icon="activity"
+        title="No SLO targets measured"
+        :description="emptyDescription"
+      />
+    </template>
     <template #cell-target_id="{ row }">
       <div class="target-cell">
         <span class="font-semibold">{{ asSlo(row).target_id === 'workspace' ? 'Workspace Fleet' : asSlo(row).target_id }}</span>
-        <span class="sub-copy">{{ asSlo(row).measured_samples }} samples</span>
+        <span class="sub-copy">{{ asSlo(row).measured_samples }} samples · {{ effectiveWindowDays !== null ? `${effectiveWindowDays}-day` : 'rolling' }}</span>
       </div>
     </template>
 
@@ -91,17 +105,16 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
 
     <template #cell-budget="{ row }">
       <div v-if="hasMeasuredSamples(asSlo(row)) && asSlo(row).error_budget_remaining_pct !== null" class="budget-wrap">
-        <div class="budget-track" aria-hidden="true">
-          <div
-            class="budget-fill"
-            :class="{
-              'is-warn': (asSlo(row).error_budget_remaining_pct ?? 0) < 50,
-              'is-danger': (asSlo(row).error_budget_remaining_pct ?? 0) <= 0,
-            }"
-            :style="{ width: `${budgetWidthPct(asSlo(row))}%` }"
+        <div class="budget-meter">
+          <MetricBar
+            :value="budgetWidthPct(asSlo(row))"
+            :label="`Error budget remaining for ${asSlo(row).target_id}`"
+            :tone="budgetTone(asSlo(row))"
+            :segments="10"
+            :show-value="false"
           />
         </div>
-        <span class="font-mono">{{ formatPct(asSlo(row).error_budget_remaining_pct, 1, 1) }}</span>
+        <span class="font-mono tabular-nums">{{ formatPct(asSlo(row).error_budget_remaining_pct, 1, 1) }}</span>
       </div>
       <span v-else class="font-mono">--</span>
     </template>
@@ -113,19 +126,8 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
 </template>
 
 <style scoped>
-.target-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.target-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.budget-wrap { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; flex-wrap: wrap; }
-.budget-track {
-  width: 96px;
-  height: 6px;
-  border-radius: 999px;
-  background-color: var(--color-surface-inset);
-  border: 1px solid var(--color-border-subtle);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-.budget-fill { height: 100%; background-color: var(--color-status-online); }
-.budget-fill.is-warn { background-color: var(--color-status-warning); }
-.budget-fill.is-danger { background-color: var(--color-status-offline); }
+.budget-wrap { display: inline-flex; align-items: center; gap: 12px; max-width: 100%; flex-wrap: wrap; }
+.budget-meter { width: 104px; max-width: 100%; flex-shrink: 0; }
 </style>

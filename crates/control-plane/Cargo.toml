@@ -244,3 +244,11 @@ required-features = ["test-support"]
 [[test]]
 name = "stage3_m5_pg_security_flows"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage3_m6_pg_ha_and_rca_flows"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage3_m7_k8s_rescue_flows"
+required-features = ["test-support"]

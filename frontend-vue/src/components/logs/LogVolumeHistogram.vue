@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { LogHistogramBucket } from '@/api/logs';
+import EmptyState from '@/components/common/EmptyState.vue';
 import { formatTimeHms } from '@/utils/format';
 
 const props = defineProps<{
@@ -33,11 +34,21 @@ function barHeightPct(count: number): string {
       </div>
     </div>
 
-    <div v-if="!nodeSelected" class="hist-empty">
-      Select a single node to inspect 60-second agent ring-buffer histogram buckets.
+    <div v-if="!nodeSelected" class="hist-body">
+      <EmptyState
+        compact
+        icon="activity"
+        title="Select a single node"
+        description="Select a single node to inspect log buckets."
+      />
     </div>
-    <div v-else-if="buckets.length === 0" class="hist-empty">
-      No histogram samples available for current window.
+    <div v-else-if="buckets.length === 0" class="hist-body">
+      <EmptyState
+        compact
+        icon="activity"
+        title="No histogram samples"
+        description="No histogram samples in the current window."
+      />
     </div>
     <div v-else class="hist-bars" role="img" aria-label="Stacked error, warning, and info log bars">
       <div
@@ -56,10 +67,12 @@ function barHeightPct(count: number): string {
 
 <style scoped>
 .histogram-card {
-  padding: 8px 12px;
+  padding: 0;
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
 .hist-header {
@@ -68,10 +81,13 @@ function barHeightPct(count: number): string {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  padding: 8px 12px;
+  background-color: var(--surface-1);
+  border-bottom: 1px solid var(--color-border-subtle);
 }
 
 .hist-title {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.05em;
   color: var(--text-muted);
@@ -80,7 +96,7 @@ function barHeightPct(count: number): string {
 .hist-legend {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -88,21 +104,22 @@ function barHeightPct(count: number): string {
 .legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-tonal-subtle);
 }
 
-.hist-empty {
-  padding: 8px 0;
-  font-size: var(--text-caption);
-  color: var(--text-muted);
+.hist-body {
+  padding: 8px 12px 12px;
 }
 
 .hist-bars {
-  height: 56px;
+  height: 60px;
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  padding: 4px 2px 0;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--chart-grid);
 }
 

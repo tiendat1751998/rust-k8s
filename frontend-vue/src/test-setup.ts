@@ -155,3 +155,11 @@ if (
     writable: true,
   });
 }
+
+if (typeof Element !== 'undefined' && typeof Element.prototype.scrollIntoView !== 'function') {
+  Element.prototype.scrollIntoView = () => {};
+}
+
+import { registerOfflineIcons } from './icons';
+
+registerOfflineIcons();

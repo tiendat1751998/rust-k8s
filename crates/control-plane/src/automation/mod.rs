@@ -3,14 +3,16 @@
 pub mod audit;
 pub mod audit_siem;
 pub mod dispatch;
+pub mod gitops;
 pub mod invitations;
 pub mod members;
 pub mod playbooks;
 pub mod runner;
 pub mod settings;
+pub mod telegram_bot;
 
 use axum::Router;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use tokio::task::JoinHandle;
 
 use crate::AppState;
@@ -79,6 +81,34 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
         .route("/api/v1/audit/verify-chain", get(audit::verify_audit_chain))
+        .route(
+            "/api/v1/automation/gitops/webhooks",
+            get(gitops::list_webhooks).post(gitops::create_webhook),
+        )
+        .route(
+            "/api/v1/automation/gitops/webhooks/{id}",
+            delete(gitops::delete_webhook),
+        )
+        .route(
+            "/api/v1/automation/gitops/webhooks/{id}/execute",
+            post(gitops::execute_webhook),
+        )
+        .route(
+            "/api/v1/automation/gitops/webhooks/{workspace_id}/{id}/ingest",
+            post(gitops::ingest_webhook),
+        )
+        .route(
+            "/api/v1/automation/telegram/members",
+            get(telegram_bot::list_telegram_members),
+        )
+        .route(
+            "/api/v1/automation/telegram/members/{user_id}",
+            put(telegram_bot::bind_telegram_member),
+        )
+        .route(
+            "/api/v1/automation/telegram/webhook",
+            post(telegram_bot::handle_telegram_webhook),
+        )
 }
 
 /// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.

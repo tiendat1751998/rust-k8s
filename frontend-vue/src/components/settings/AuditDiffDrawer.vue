@@ -62,13 +62,13 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-.audit-stack { display: flex; flex-direction: column; gap: 14px; }
+.audit-stack { display: flex; flex-direction: column; gap: 16px; }
 .badge-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; color: var(--text-primary); text-align: right; word-break: break-all; }
-.meta-block { display: flex; flex-direction: column; gap: 6px; }
+.meta-block { display: flex; flex-direction: column; gap: 8px; }
 .meta-label { font-size: 11px; font-weight: 600; color: var(--text-muted); }
-.meta-pre { margin: 0; padding: 10px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+.meta-pre { margin: 0; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
 </style>

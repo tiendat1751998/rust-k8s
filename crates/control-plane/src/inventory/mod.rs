@@ -4,8 +4,10 @@ pub mod cluster_eks;
 pub mod clusters;
 pub mod drift;
 pub mod hosts;
+pub mod k8s_rescue;
 mod mtls_auth;
 pub mod node_state;
+pub mod pg_ha;
 pub mod pki;
 pub mod pty_proxy;
 pub mod pty_recording;
@@ -133,6 +135,14 @@ pub fn rest_router() -> Router<AppState> {
             get(hosts::get_host).delete(hosts::delete_host),
         )
         .route(
+            "/api/v1/hosts/{id}/journal",
+            get(k8s_rescue::read_host_journal),
+        )
+        .route(
+            "/api/v1/hosts/{id}/systemd",
+            post(k8s_rescue::host_systemd_op),
+        )
+        .route(
             "/api/v1/hosts/{id}/revoke-cert",
             post(pki::revoke_host_cert),
         )
@@ -169,6 +179,37 @@ pub fn rest_router() -> Router<AppState> {
                 .delete(clusters::delete_cluster),
         )
         .route("/api/v1/clusters/{id}/test", post(clusters::test_cluster))
+        .route(
+            "/api/v1/hosts/pg-ha",
+            get(pg_ha::list_pg_ha_clusters).post(pg_ha::create_pg_ha_cluster),
+        )
+        .route(
+            "/api/v1/hosts/pg-ha/{id}",
+            get(pg_ha::get_pg_ha_cluster)
+                .put(pg_ha::update_pg_ha_cluster)
+                .delete(pg_ha::delete_pg_ha_cluster),
+        )
+}
+
+/// Long-operation routes (`http_long_ops_timeout`) for PostgreSQL HA inspect & failover promote.
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/hosts/{id}/k8s-rescue/inspect",
+            post(k8s_rescue::inspect_k8s_node_health),
+        )
+        .route(
+            "/api/v1/hosts/{id}/k8s-rescue/remediate",
+            post(k8s_rescue::remediate_k8s_node),
+        )
+        .route(
+            "/api/v1/hosts/pg-ha/{id}/inspect",
+            post(pg_ha::inspect_pg_ha_cluster),
+        )
+        .route(
+            "/api/v1/hosts/pg-ha/{id}/promote",
+            post(pg_ha::promote_pg_ha_cluster),
+        )
 }
 
 /// Timeout-exempt long-lived WebSocket routes for outbound `k8s-agent` tunnels and triple-gated Host PTY.

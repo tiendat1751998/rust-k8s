@@ -19,9 +19,10 @@ pub use super::dto::{
     ACTION_BACKUP_ROLLBACK, ACTION_CLUSTER_MUTATE, ACTION_DOCKER_IMAGE_PRUNE,
     ACTION_DOCKER_IMAGE_REMOVE, ACTION_DOCKER_NETWORK_PRUNE, ACTION_DOCKER_STACK_BIND_MOUNT,
     ACTION_DOCKER_STACK_REMOVE_VOLUMES, ACTION_DOCKER_VOLUME_PRUNE, ACTION_DOCKER_VOLUME_REMOVE,
-    ACTION_DRIFT_ACCEPT, ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL, ACTION_HOST_DRAIN,
-    ACTION_HOST_PTY, ACTION_HOST_ROTATE_TOKEN, ACTION_K8S_KUBE_SYSTEM_MUTATE,
-    ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN,
+    ACTION_DRIFT_ACCEPT, ACTION_GITOPS_SYNC, ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL,
+    ACTION_HOST_DRAIN, ACTION_HOST_PTY, ACTION_HOST_ROTATE_TOKEN, ACTION_HOST_SYSTEMD_STOP,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_RESCUE_REMEDIATE, ACTION_MEMBER_ADD_ADMIN,
+    ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PG_PROMOTE,
     ACTION_PLAYBOOK_TRIGGER, ACTION_REGISTRY_DELETE, ACTION_REGISTRY_MUTATE,
     ACTION_SETTINGS_SECURITY_DOWNGRADE, ApprovalActionStatus, ChangeRequestDto,
     CreateApprovalRequest, RejectApprovalRequest, X_APPROVAL_REQUEST_ID_HEADER,
@@ -137,6 +138,28 @@ pub async fn consume_four_eyes_if_enabled(
     Ok(approval_id)
 }
 
+fn parse_approval_header_id(headers: &HeaderMap, scope_label: &str) -> Result<Uuid, AppError> {
+    let raw_id = headers
+        .get(&X_APPROVAL_REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "{scope_label} requires 4-eyes approval; missing X-Approval-Request-Id header"
+                ),
+            )
+        })?;
+    Uuid::parse_str(raw_id).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "X-Approval-Request-Id must be a valid UUID",
+        )
+    })
+}
+
 /// Checks workspace 4-Eyes toggle and atomically consumes `X-Approval-Request-Id` inside caller's TX,
 /// returning a deferred [`ConsumedApprovalAudit`] that MUST be recorded AFTER all domain mutations.
 #[allow(clippy::too_many_arguments)]
@@ -166,23 +189,7 @@ pub async fn consume_four_eyes_defer_audit_in_tx(
         return Ok(None);
     }
 
-    let raw_id = headers
-        .get(&X_APPROVAL_REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCode::Forbidden,
-                "workspace requires 4-eyes approval; missing X-Approval-Request-Id header",
-            )
-        })?;
-    let approval_id = Uuid::parse_str(raw_id).map_err(|_| {
-        AppError::new(
-            ErrorCode::InvalidInput,
-            "X-Approval-Request-Id must be a valid UUID",
-        )
-    })?;
+    let approval_id = parse_approval_header_id(headers, "workspace")?;
 
     let audit = consume_approval_defer_audit_tx(
         tx,
@@ -198,6 +205,37 @@ pub async fn consume_four_eyes_defer_audit_in_tx(
     )
     .await?;
     Ok(Some(audit))
+}
+
+/// Unconditionally consumes `X-Approval-Request-Id` inside caller's TX regardless of workspace
+/// `require_four_eyes` toggle (mandatory 4-Eyes actions such as `pg.promote`).
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_mandatory_four_eyes_defer_audit_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: WorkspaceId,
+    actor_user_id: UserId,
+    request_id: Option<Uuid>,
+    ip_addr: Option<IpAddr>,
+    headers: &HeaderMap,
+    expected_action: &str,
+    expected_target_id: &str,
+    expected_payload_sha256: &[u8; 32],
+    step_up_used: bool,
+) -> Result<ConsumedApprovalAudit, AppError> {
+    let approval_id = parse_approval_header_id(headers, "action")?;
+    consume_approval_defer_audit_tx(
+        tx,
+        workspace_id,
+        actor_user_id,
+        request_id,
+        ip_addr,
+        approval_id,
+        expected_action,
+        expected_target_id,
+        expected_payload_sha256,
+        step_up_used,
+    )
+    .await
 }
 
 /// Consumes an approved 4-eyes `change_requests` row inside an already-open RLS transaction without touching `audit_chain_state`.

@@ -439,7 +439,7 @@ async function handleAcceptBaseline(): Promise<void> {
               v-model="approvalRequestId"
               data-testid="drift-approval-id-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="01935a7b-4f10-7000-8000-000000000099"
               autocomplete="off"
               :disabled="accepting"
@@ -453,13 +453,13 @@ async function handleAcceptBaseline(): Promise<void> {
     </div>
 
     <template v-if="baseline" #footer>
-      <button type="button" class="btn btn-secondary btn-sm" :disabled="accepting" @click="emit('close')">
+      <button type="button" class="btn btn-secondary" :disabled="accepting" @click="emit('close')">
         Close
       </button>
       <button
         v-if="isAdmin && canAccept"
         type="button"
-        class="btn btn-primary btn-sm"
+        class="btn btn-primary"
         data-testid="drawer-accept-baseline-btn"
         :disabled="accepting || Boolean(approvalError)"
         @click="handleAcceptBaseline"
@@ -472,13 +472,13 @@ async function handleAcceptBaseline(): Promise<void> {
 </template>
 
 <style scoped>
-.drift-drawer-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.drift-drawer-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .detail-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .err-copy { flex: 1; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .digest-card {
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px;
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--rounded-md);
@@ -489,7 +489,7 @@ async function handleAcceptBaseline(): Promise<void> {
 .digest-row { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); min-width: 0; }
 .digest-row dt { color: var(--text-muted); font-size: 11px; }
 .digest-row dd { margin: 0; color: var(--text-primary); }
-.digest-val { font-size: 11.5px; overflow-wrap: anywhere; word-break: break-all; }
+.digest-val { font-size: 12px; overflow-wrap: anywhere; word-break: break-all; }
 .view-tabs { width: fit-content; max-width: 100%; }
 .diff-section { min-width: 0; }
 .calm-box { padding: 12px; }
@@ -502,7 +502,7 @@ async function handleAcceptBaseline(): Promise<void> {
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
@@ -510,22 +510,22 @@ async function handleAcceptBaseline(): Promise<void> {
 }
 .accept-gate { display: flex; flex-direction: column; gap: 8px; }
 .gate-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.gate-copy p { margin-top: 3px; }
-.approval-actions-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gate-copy p { margin-top: 4px; }
+.approval-actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .created-apr-box {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-online-bg);
   border: 1px solid var(--color-border-subtle);

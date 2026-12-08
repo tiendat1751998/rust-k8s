@@ -42,6 +42,22 @@ export interface ApiErrorEnvelope {
 
 export type WsTicketScope = 'logs' | 'exec' | 'pty';
 
+export const READINESS_STATUS = {
+  READY: 'ready',
+  NOT_READY: 'not_ready',
+  UNKNOWN: 'unknown',
+} as const;
+
+export type ReadinessState = (typeof READINESS_STATUS)[keyof typeof READINESS_STATUS];
+
+export interface ReadinessStatus {
+  status: ReadinessState;
+  postgres: string;
+  tunnel_hub: string;
+  stale: boolean;
+  checked_at: string | null;
+}
+
 export interface RequestOptions extends RequestInit {
   stepUpToken?: string;
   stepUpAction?: string;
@@ -108,6 +124,7 @@ export interface ApiClient {
   stepUp(totpCode: string, action?: string, targetId?: string): Promise<string>;
   listOidcProviders(signal?: AbortSignal): Promise<PublicOidcProviderDto[]>;
   checkHealth(signal?: AbortSignal): Promise<boolean>;
+  checkReadiness(signal?: AbortSignal): Promise<ReadinessStatus>;
 }
 
 type UnauthorizedHandler = () => void;
@@ -496,6 +513,41 @@ export const apiClient: ApiClient = {
       return response.ok;
     } catch {
       return false;
+    }
+  },
+
+  async checkReadiness(signal?: AbortSignal): Promise<ReadinessStatus> {
+    const fallback: ReadinessStatus = {
+      status: READINESS_STATUS.UNKNOWN,
+      postgres: READINESS_STATUS.UNKNOWN,
+      tunnel_hub: READINESS_STATUS.UNKNOWN,
+      stale: false,
+      checked_at: null,
+    };
+    try {
+      const response = await fetch('/readyz', { method: 'GET', signal });
+      const payload = (await response.json().catch(() => null)) as {
+        status?: string;
+        checks?: { postgres?: string; tunnel_hub?: string };
+        stale?: boolean;
+        checked_at?: string | null;
+      } | null;
+      if (!payload || typeof payload !== 'object') return fallback;
+      const status: ReadinessState =
+        payload.status === READINESS_STATUS.READY || payload.status === READINESS_STATUS.NOT_READY
+          ? payload.status
+          : response.ok
+            ? READINESS_STATUS.READY
+            : READINESS_STATUS.NOT_READY;
+      return {
+        status,
+        postgres: payload.checks?.postgres ?? READINESS_STATUS.UNKNOWN,
+        tunnel_hub: payload.checks?.tunnel_hub ?? READINESS_STATUS.UNKNOWN,
+        stale: Boolean(payload.stale),
+        checked_at: payload.checked_at ?? null,
+      };
+    } catch {
+      return fallback;
     }
   },
 };

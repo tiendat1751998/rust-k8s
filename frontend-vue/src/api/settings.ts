@@ -42,7 +42,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'step_up_ttl_secs',
     category: 'security',
-    label: 'Step-Up TOTP TTL (secs)',
+    label: 'Step-Up TOTP TTL',
     unit: 'secs',
     min: 15,
     max: 900,
@@ -53,7 +53,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'ws_ticket_ttl_secs',
     category: 'security',
-    label: 'WebSocket Ticket TTL (secs)',
+    label: 'WebSocket Ticket TTL',
     unit: 'secs',
     min: 10,
     max: 300,
@@ -64,7 +64,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'mfa_challenge_ttl_secs',
     category: 'security',
-    label: 'MFA Login Challenge TTL (secs)',
+    label: 'MFA Challenge TTL',
     unit: 'secs',
     min: 60,
     max: 900,
@@ -75,7 +75,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'mfa_enroll_ttl_secs',
     category: 'security',
-    label: 'MFA Enrollment TTL (secs)',
+    label: 'MFA Enrollment TTL',
     unit: 'secs',
     min: 60,
     max: 3600,
@@ -86,7 +86,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'enroll_token_ttl_secs',
     category: 'security',
-    label: 'Agent Enroll Token TTL (secs)',
+    label: 'Agent Enroll Token TTL',
     unit: 'secs',
     min: 60,
     max: 86400,
@@ -97,7 +97,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'invite_ttl_secs',
     category: 'security',
-    label: 'Workspace Invite TTL (secs)',
+    label: 'Workspace Invite TTL',
     unit: 'secs',
     min: 60,
     max: 2592000,
@@ -108,7 +108,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'api_key_default_ttl_days',
     category: 'security',
-    label: 'Default API Key TTL (days)',
+    label: 'Default API Key TTL',
     unit: 'days',
     min: 1,
     max: 3650,
@@ -119,7 +119,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'audit_retention_days',
     category: 'security',
-    label: 'Audit Retention Window (days)',
+    label: 'Audit Retention',
     unit: 'days',
     min: 1,
     max: 3650,
@@ -130,7 +130,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'approval_ttl_secs',
     category: 'operations',
-    label: '4-Eyes Approval Request TTL (secs)',
+    label: '4-Eyes Approval TTL',
     unit: 'secs',
     min: 60,
     max: 86400,
@@ -141,7 +141,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'playbook_default_cooldown_secs',
     category: 'operations',
-    label: 'Playbook Default Cooldown (secs)',
+    label: 'Playbook Cooldown',
     unit: 'secs',
     min: 60,
     max: 86400,
@@ -152,7 +152,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'terminal_idle_timeout_secs',
     category: 'operations',
-    label: 'Terminal Idle Timeout (secs)',
+    label: 'Terminal Idle Timeout',
     unit: 'secs',
     min: 30,
     max: 86400,
@@ -163,7 +163,7 @@ export const TIER3_SETTINGS_SPECS: readonly Tier3FieldSpec[] = [
   {
     key: 'terminal_max_duration_secs',
     category: 'operations',
-    label: 'Terminal Max Duration (secs)',
+    label: 'Terminal Max Duration',
     unit: 'secs',
     min: 60,
     max: 86400,

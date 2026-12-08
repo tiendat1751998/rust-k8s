@@ -3,7 +3,24 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
+import ui from '@nuxt/ui/vue-plugin';
 import { useAppStore } from '@/stores/appStore';
+
+async function openDropdownMenu(triggerEl: Element | null | undefined): Promise<HTMLElement[]> {
+  expect(triggerEl).toBeTruthy();
+  triggerEl?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await flushPromises();
+  await nextTick();
+  return Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+}
+
+async function openSelectOptions(triggerEl: Element | null | undefined): Promise<HTMLElement[]> {
+  expect(triggerEl).toBeTruthy();
+  (triggerEl as HTMLElement)?.click();
+  await flushPromises();
+  await nextTick();
+  return Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'));
+}
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 
@@ -239,14 +256,18 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
       return jsonRes({ data: {}, meta: { request_id: 'r' } });
     });
 
-    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    const wrapper = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     const hostsView = wrapper.findComponent(HostsView);
     const rows = hostsView.findAll('table.operational-table tbody tr');
     expect(rows[0].text()).toContain('--');
-    expect((rows[0].find('button[data-testid="host-pty-btn"]').element as HTMLButtonElement).disabled).toBe(true);
-    expect((rows[1].find('button[data-testid="host-pty-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+
+    const row0Menu = await openDropdownMenu(rows[0].find('[data-testid="host-actions-menu-h-1"]').element);
+    const ptyOffItem = row0Menu.find((el) => el.textContent?.includes('Host PTY'));
+    expect(ptyOffItem?.getAttribute('aria-disabled')).toBe('true');
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
 
     const submitOtp = async (code: string) => {
       await nextTick();
@@ -261,15 +282,29 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
       await flushPromises();
     };
 
-    await rows[1].find('button[data-testid="host-drain-btn"]').trigger('click');
+    const row1MenuDrain = await openDropdownMenu(
+      hostsView.findAll('table.operational-table tbody tr')[1].find('[data-testid="host-actions-menu-h-2"]').element,
+    );
+    const ptyOnItem = row1MenuDrain.find((el) => el.textContent?.includes('Host PTY'));
+    expect(ptyOnItem?.getAttribute('aria-disabled')).not.toBe('true');
+    row1MenuDrain.find((el) => el.textContent?.includes('Drain Node'))?.click();
+    await flushPromises();
     await submitOtp('123456');
     expect(drainAttempted).toBe(true);
 
-    await hostsView.findAll('table.operational-table tbody tr')[1].find('button[data-testid="host-delete-btn"]').trigger('click');
+    const row1MenuDel = await openDropdownMenu(
+      hostsView.findAll('table.operational-table tbody tr')[1].find('[data-testid="host-actions-menu-h-2"]').element,
+    );
+    row1MenuDel.find((el) => el.textContent?.includes('Delete Host'))?.click();
+    await flushPromises();
     await submitOtp('654321');
     expect(deleteAttempted).toBe(true);
 
-    await hostsView.findAll('table.operational-table tbody tr')[1].find('button[data-testid="host-pty-btn"]').trigger('click');
+    const row1MenuPty = await openDropdownMenu(
+      hostsView.findAll('table.operational-table tbody tr')[1].find('[data-testid="host-actions-menu-h-2"]').element,
+    );
+    row1MenuPty.find((el) => el.textContent?.includes('Host PTY'))?.click();
+    await flushPromises();
     await submitOtp('111222');
     expect(ptyTicketIssued).toBe(true);
     const ptyWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/hosts/h-2/pty'));
@@ -288,7 +323,9 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(router.currentRoute.value.query.tab).toBe('clusters');
     expect(hostsView.find('.badge-neutral').text().toLowerCase()).toContain('unknown');
 
-    await hostsView.find('button[data-testid="cluster-delete-btn"]').trigger('click');
+    const clsMenu = await openDropdownMenu(hostsView.find('[data-testid="cluster-actions-menu-c-1"]').element);
+    clsMenu.find((el) => el.textContent?.includes('Delete Cluster'))?.click();
+    await flushPromises();
     await submitOtp('333444');
     expect(clusterDeleteAttempted).toBe(true);
     expect(stepUpPayloads).toEqual([
@@ -321,7 +358,7 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
       return jsonRes({ data: [], meta: { request_id: 'req-x' } });
     });
 
-    const wrapper = mount(WorkloadsView, { global: { plugins: [router] }, attachTo: document.body });
+    const wrapper = mount(WorkloadsView, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     const tabs = wrapper.findAll('[role="tab"]');
@@ -334,7 +371,8 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(router.currentRoute.value.query.tab).toBe('containers');
     expect(wrapper.text()).toContain('api-gw');
 
-    await wrapper.find('button[data-testid="wl-scale-btn"]').trigger('click');
+    const wlMenu = await openDropdownMenu(wrapper.find('[data-testid="wl-actions-menu-service:n-1:svc-1"]').element);
+    wlMenu.find((el) => el.textContent?.includes('Scale'))?.click();
     await nextTick();
     const scaleInput = document.body.querySelector<HTMLInputElement>('input[type="number"]');
     if (scaleInput) {
@@ -445,14 +483,16 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
       return jsonRes({ data: [], meta: { request_id: 'req-x' } });
     });
 
-    const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    const wrapper = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
-    const execBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
-    expect(execBtn).toBeDefined();
-    // Double-click sends single ws-ticket request until resolved
-    await execBtn!.trigger('click');
-    await execBtn!.trigger('click');
+    const dockerExecMenu = await openDropdownMenu(
+      wrapper.find('[data-testid="wl-actions-menu-container:n-1:web-1"]').element,
+    );
+    const execItem = dockerExecMenu.find((el) => el.textContent?.trim() === 'Exec WS');
+    expect(execItem).toBeDefined();
+    execItem?.click();
+    execItem?.click();
     await flushPromises();
 
     const execWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/workloads/docker/web-1/exec'));
@@ -493,8 +533,12 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     // Navigate back to /workloads?tab=explorer and test K8s pod Exec WS with Step-Up
     await router.push('/workloads?tab=explorer');
     await flushPromises();
-    const k8sExecBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Exec WS');
-    await k8sExecBtn!.trigger('click');
+    const k8sExecMenu = await openDropdownMenu(
+      wrapper.find('[data-testid="wl-actions-menu-pod:app-ns:web-0"]').element,
+    );
+    const k8sExecItem = k8sExecMenu.find((el) => el.textContent?.trim() === 'Exec WS');
+    expect(k8sExecItem).toBeDefined();
+    k8sExecItem?.click();
     await flushPromises();
     await nextTick();
     const otpInput = document.body.querySelector<HTMLInputElement>('#step-up-totp-code');
@@ -681,11 +725,17 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     const hostsRouter = createAppRouter(createMemoryHistory());
     await hostsRouter.push('/hosts?tab=hosts');
     await hostsRouter.isReady();
-    const hostsWrap = mount(HostsView, { global: { plugins: [hostsRouter] } });
+    const hostsWrap = mount(HostsView, { global: { plugins: [hostsRouter, ui] }, attachTo: document.body });
     await flushPromises();
-    const rtOptions = hostsWrap.findAll('select[aria-label="Runtime filter"] option').map((o) => o.text());
+    const rtOptions = (
+      await openSelectOptions(hostsWrap.find('[data-testid="hosts-runtime-filter"]').element)
+    ).map((o) => o.textContent?.trim());
     expect(rtOptions).toEqual(['All Runtimes', 'Linux', 'Docker', 'Swarm', 'Kubernetes']);
-    const stOptions = hostsWrap.findAll('select[aria-label="Status filter"] option').map((o) => o.text());
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
+    const stOptions = (
+      await openSelectOptions(hostsWrap.find('[data-testid="hosts-status-filter"]').element)
+    ).map((o) => o.textContent?.trim());
     expect(stOptions).toEqual(['All Statuses', 'Online', 'Degraded', 'Offline']);
     expect(hostsWrap.findAll('.btn-primary')).toHaveLength(1);
     hostsWrap.unmount();
@@ -693,7 +743,7 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     const logsRouter = createAppRouter(createMemoryHistory());
     await logsRouter.push('/logs');
     await logsRouter.isReady();
-    const logsWrap = mount(LogsView, { global: { plugins: [logsRouter] } });
+    const logsWrap = mount(LogsView, { global: { plugins: [logsRouter, ui] } });
     await flushPromises();
     const lvlButtons = logsWrap.findAll('[aria-label="Log level filter"] button').map((b) => b.text());
     expect(lvlButtons).toEqual(['All', 'Info', 'Warn', 'Error']);

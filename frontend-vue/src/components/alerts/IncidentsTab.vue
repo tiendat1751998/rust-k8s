@@ -3,11 +3,22 @@ import { computed } from 'vue';
 import type { AlertSeverity, IncidentDto, IncidentStatus } from '@/api/alerts';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import IncidentRcaPanel from '@/components/alerts/IncidentRcaPanel.vue';
 import { capitalizeLabel, formatActorReference, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const auth = useAuthStore();
+
+const SEVERITY_FILTER_ITEMS: { label: string; value: 'all' | AlertSeverity }[] = [
+  { label: 'All Severities', value: 'all' },
+  { label: 'Critical', value: 'critical' },
+  { label: 'Warning', value: 'warning' },
+  { label: 'Info', value: 'info' },
+];
 
 const STATUS_FILTER_OPTIONS: { value: 'all' | IncidentStatus; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -129,17 +140,18 @@ function ackActor(actorId: string | null) {
           </button>
         </div>
 
-        <select
-          :value="severityFilter"
-          class="select select-sm sev-sel"
+        <USelect
+          :model-value="severityFilter"
+          :items="SEVERITY_FILTER_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="sev-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
           aria-label="Severity filter"
-          @change="emit('update:severityFilter', ($event.target as HTMLSelectElement).value as 'all' | AlertSeverity)"
-        >
-          <option value="all">All Severities</option>
-          <option value="critical">Critical</option>
-          <option value="warning">Warning</option>
-          <option value="info">Info</option>
-        </select>
+          data-testid="incident-severity-filter"
+          @update:model-value="emit('update:severityFilter', ($event ?? 'all') as 'all' | AlertSeverity)"
+        />
       </template>
     </FilterToolbar>
 
@@ -150,19 +162,20 @@ function ackActor(actorId: string | null) {
     </div>
 
     <div v-else-if="loading && filteredIncidents.length === 0" class="card skeleton-panel" aria-busy="true">
-      <div v-for="n in 4" :key="n" class="skeleton-row" />
+      <USkeleton v-for="n in 4" :key="n" class="h-7 w-full rounded-md bg-[var(--bg-tonal-subtle)]" />
     </div>
 
-    <div v-else-if="filteredIncidents.length === 0" class="card empty-panel">
-      <div class="nominal-empty">
-        <StatusDot status="online" label="All systems nominal — 0 active incidents" />
-        <p class="nominal-sub">
-          {{
-            hasActiveFilters
-              ? 'No incidents match the active filter criteria.'
-              : 'No threshold rules have triggered an open incident.'
-          }}
-        </p>
+    <EmptyState
+      v-else-if="filteredIncidents.length === 0"
+      icon="shield"
+      title="All systems nominal — 0 active incidents"
+      :description="
+        hasActiveFilters
+          ? 'No incidents match active filters.'
+          : 'No threshold rules triggered.'
+      "
+    >
+      <template #actions>
         <button
           v-if="hasActiveFilters"
           type="button"
@@ -171,8 +184,9 @@ function ackActor(actorId: string | null) {
         >
           Reset Filters
         </button>
-      </div>
-    </div>
+        <StatusDot v-else status="online" label="Threshold monitoring active" />
+      </template>
+    </EmptyState>
 
     <div v-else class="incidents-master-detail">
       <div class="incidents-master-column">
@@ -287,7 +301,14 @@ function ackActor(actorId: string | null) {
           </div>
           <div class="kv-row">
             <dt>Fingerprint</dt>
-            <dd class="font-mono">{{ selectedIncident.fingerprint }}</dd>
+            <dd class="font-mono fp-copy-wrap">
+              <span>{{ selectedIncident.fingerprint }}</span>
+              <CopyButton
+                :value="selectedIncident.fingerprint"
+                size="xs"
+                aria-label="Copy incident fingerprint"
+              />
+            </dd>
           </div>
           <div class="kv-row">
             <dt>Fired At</dt>
@@ -307,6 +328,11 @@ function ackActor(actorId: string | null) {
             <dd class="font-mono">{{ formatUtcTimestamp(selectedIncident.resolved_at) }}</dd>
           </div>
         </dl>
+
+        <IncidentRcaPanel
+          :incident="selectedIncident"
+          :is-operator-or-higher="isOperatorOrHigher"
+        />
       </article>
     </div>
   </div>
@@ -316,11 +342,7 @@ function ackActor(actorId: string | null) {
 .tab-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .sev-sel { width: auto; min-width: 130px; max-width: 100%; }
 .err-copy { flex: 1; }
-.skeleton-panel { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-.skeleton-row { height: 28px; border-radius: var(--rounded-sm); background-color: var(--color-surface-inset); }
-.empty-panel { padding: 28px 16px; text-align: center; }
-.nominal-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.nominal-sub { font-size: var(--text-caption); color: var(--text-muted); }
+.skeleton-panel { padding: 16px; display: flex; flex-direction: column; gap: 12px; border-radius: var(--rounded-xl); }
 
 .incidents-master-detail {
   display: grid;
@@ -329,8 +351,8 @@ function ackActor(actorId: string | null) {
   min-width: 0;
   background-color: var(--bg-card);
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
-  box-shadow: var(--shadow-xs);
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
   overflow: hidden;
 }
 
@@ -352,7 +374,7 @@ function ackActor(actorId: string | null) {
 .incidents-master-list {
   list-style: none;
   margin: 0;
-  padding: 6px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -361,7 +383,7 @@ function ackActor(actorId: string | null) {
 .incident-master-item {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   border-radius: var(--rounded-md);
   border: 1px solid transparent;
   transition: background-color 0.12s ease, border-color 0.12s ease;
@@ -374,14 +396,14 @@ function ackActor(actorId: string | null) {
 
 .incident-master-item.is-selected {
   background-color: var(--color-primary-subtle);
-  border-color: var(--color-border-strong);
+  border-color: var(--border-pill-sky);
   box-shadow: inset 2px 0 0 var(--color-primary);
 }
 
 .incident-item-trigger {
   flex: 1;
   min-width: 0;
-  padding: 10px 10px;
+  padding: 12px;
   border: 0;
   border-radius: var(--rounded-md);
   background: transparent;
@@ -389,7 +411,7 @@ function ackActor(actorId: string | null) {
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .incident-item-trigger:focus-visible {
@@ -431,13 +453,13 @@ function ackActor(actorId: string | null) {
 .incident-inspect-btn {
   display: none;
   flex-shrink: 0;
-  margin-right: 6px;
+  margin-right: 8px;
 }
 
 .incident-detail-pane {
   position: sticky;
   top: calc(var(--topbar-height) + 16px);
-  padding: 18px;
+  padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -474,13 +496,14 @@ function ackActor(actorId: string | null) {
 }
 
 .detail-summary {
-  padding: 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-surface-inset);
+  padding: 16px;
+  border-radius: var(--rounded-lg);
+  background-color: var(--surface-2);
   border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-card-specular);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .section-cap {
@@ -507,8 +530,8 @@ function ackActor(actorId: string | null) {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--color-border-subtle);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-row);
   font-size: var(--text-caption);
 }
 
@@ -529,6 +552,14 @@ function ackActor(actorId: string | null) {
   word-break: break-all;
 }
 
+.fp-copy-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .load-more-row {
   display: flex;
   justify-content: center;
@@ -536,7 +567,7 @@ function ackActor(actorId: string | null) {
 
 @media (max-width: 1023.98px) {
   .incidents-master-detail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .incidents-master-column {
@@ -566,10 +597,6 @@ function ackActor(actorId: string | null) {
   .incident-inspect-btn {
     min-height: 44px;
     padding: 0 12px;
-  }
-
-  .segmented-btn {
-    min-height: 32px;
   }
 }
 </style>

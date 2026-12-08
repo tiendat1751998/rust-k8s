@@ -139,7 +139,7 @@ defineExpose({ flushSearch });
 
 .search-icon {
   position: absolute;
-  left: 10px;
+  left: 12px;
   top: 50%;
   transform: translateY(-50%);
   color: var(--text-muted);
@@ -147,7 +147,7 @@ defineExpose({ flushSearch });
 }
 
 .search-input {
-  padding-left: 30px;
+  padding-left: 32px;
 }
 
 @media (max-width: 767.98px) {

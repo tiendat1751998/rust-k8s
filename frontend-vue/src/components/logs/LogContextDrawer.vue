@@ -88,13 +88,13 @@ async function copyLine(): Promise<void> {
     <template v-if="entry" #footer>
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
+        class="btn btn-secondary"
         @click="emit('filter-source', entry.source); emit('close')"
       >
         <BaseIcon name="filter" :size="14" />
         <span>Filter This Service</span>
       </button>
-      <button type="button" class="btn btn-primary btn-sm" @click="copyLine">
+      <button type="button" class="btn btn-primary" @click="copyLine">
         <BaseIcon :name="copied ? 'check' : 'copy'" :size="14" />
         <span>{{ copied ? 'Copied' : 'Copy Raw Line' }}</span>
       </button>
@@ -105,14 +105,14 @@ async function copyLine(): Promise<void> {
 <style scoped>
 .context-stack { display: flex; flex-direction: column; gap: 16px; }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; color: var(--text-primary); word-break: break-all; text-align: right; }
-.block-section { display: flex; flex-direction: column; gap: 6px; }
+.block-section { display: flex; flex-direction: column; gap: 8px; }
 .block-label { font-size: 11px; color: var(--text-muted); font-weight: 600; }
 .raw-pre {
   margin: 0;
-  padding: 10px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
@@ -126,10 +126,10 @@ async function copyLine(): Promise<void> {
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  padding: 6px 0;
-  font-size: 11.5px;
+  padding: 8px 0;
+  font-size: 12px;
 }
-.surrounding-row { display: flex; gap: 8px; padding: 2px 10px; }
+.surrounding-row { display: flex; gap: 8px; padding: 2px 12px; }
 .surrounding-row.is-target { background-color: var(--color-primary-subtle); color: var(--text-primary); font-weight: 600; }
 .surr-ts { color: var(--text-muted); flex-shrink: 0; }
 .surr-line { word-break: break-word; }

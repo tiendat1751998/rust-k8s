@@ -16,6 +16,9 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { isAbortError, k8sDiffActionLabel, truncateDigest } from '@/utils/format';
+import { MODAL_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
 
 const SAMPLE_YAML = `apiVersion: apps/v1
 kind: Deployment
@@ -341,16 +344,11 @@ async function submitApply(): Promise<void> {
     <div v-if="open" class="modal-backdrop" @click.self="handleClose">
       <section class="modal-dialog apply-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
-          <div>
-            <h2 :id="titleId" class="modal-title">Deploy Kubernetes Manifest (Multi-Doc SSA)</h2>
-            <p class="modal-sub">
-              Supports up to 16 YAML documents separated by <code>---</code> with server-side dry-run diff and Pod Security enforcement.
-            </p>
-          </div>
+          <h2 :id="titleId" class="modal-title">Deploy Kubernetes Manifest (Multi-Doc SSA)</h2>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost icon-btn"
             aria-label="Close modal"
             :disabled="submitting || diffing"
             @click="handleClose"
@@ -367,16 +365,22 @@ async function submitApply(): Promise<void> {
         <form class="apply-form" data-testid="k8s-apply-form" @submit.prevent="submitApply">
           <div class="form-grid-2">
             <div v-if="k8sClusters.length > 0" class="field-group">
-              <label :for="clusterSelectId" class="field-label">Target Cluster</label>
-              <select
+              <span class="field-label">Target Cluster</span>
+              <USelectMenu
                 :id="clusterSelectId"
                 v-model="targetClusterId"
+                :items="k8sClusters.map((c) => ({ value: c.id, label: c.name }))"
+                value-key="value"
+                label-key="label"
+                :search-input="k8sClusters.length > 5"
+                size="sm"
+                color="neutral"
+                variant="outline"
                 data-testid="k8s-apply-cluster-select"
-                class="select select-sm"
+                aria-label="Target Cluster"
                 :disabled="submitting || diffing"
-              >
-                <option v-for="c in k8sClusters" :key="c.id" :value="c.id">{{ c.name }}</option>
-              </select>
+                :ui="modalSelectUi"
+              />
             </div>
 
             <div class="field-group">
@@ -386,7 +390,7 @@ async function submitApply(): Promise<void> {
                 v-model="namespace"
                 data-testid="k8s-apply-ns-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 :disabled="submitting || diffing"
                 required
               />
@@ -472,14 +476,14 @@ async function submitApply(): Promise<void> {
           <div v-if="isPrivileged" class="four-eyes-box">
             <div class="field-group">
               <label :for="approvalInputId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required by Policy' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="approvalInputId"
                 v-model="approvalRequestId"
                 data-testid="k8s-apply-approval-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000088"
                 autocomplete="off"
                 :disabled="submitting"
@@ -552,19 +556,18 @@ async function submitApply(): Promise<void> {
 
 <style scoped>
 .apply-dialog { width: min(760px, 96vw); }
-.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
-.modal-alert { margin-top: 10px; }
+.modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
 .apply-form { margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 .label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .helper-copy { font-size: 11px; color: var(--text-muted); }
-.yaml-area { height: auto; min-height: 170px; padding: 10px; font-size: 12px; line-height: 1.45; resize: vertical; }
+.yaml-area { height: auto; min-height: 170px; padding: 12px; font-size: 12px; line-height: 1.45; resize: vertical; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .diff-panel {
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-strong);
@@ -573,9 +576,9 @@ async function submitApply(): Promise<void> {
   gap: 8px;
 }
 .diff-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--text-caption); }
-.diff-doc-list { display: flex; flex-direction: column; gap: 6px; }
+.diff-doc-list { display: flex; flex-direction: column; gap: 8px; }
 .diff-doc-item {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-card);
   border: 1px solid var(--color-border-subtle);
@@ -604,29 +607,29 @@ async function submitApply(): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.gate-copy p { margin-top: 3px; }
+.gate-copy p { margin-top: 4px; }
 .four-eyes-box { display: flex; flex-direction: column; gap: 8px; }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .helper-payload {
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
   .diff-json-grid { grid-template-columns: 1fr; }

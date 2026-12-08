@@ -23,7 +23,15 @@ use crate::docker_stacks::{
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
 use crate::k8s_relay::{K8sApiProxyRequest, K8sApiProxyResponse};
+use crate::k8s_rescue::{
+    InspectK8sNodeHealthRequest, K8sNodeHealthSnapshot, K8sNodeRemediationResult,
+    RemediateK8sNodeRequest,
+};
 use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
+use crate::pg_ha::{
+    InspectPgReplicationRequest, PgReplicationSnapshot, PromotePgStandbyRequest,
+    PromotePgStandbyResult,
+};
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
@@ -556,6 +564,14 @@ pub enum AgentCommand {
     CaptureHostBaseline(CaptureHostBaselineRequest),
     /// Rotates the edge agent's active bearer token atomically during a grace window (`M5`).
     RotateAgentToken(RotateAgentTokenRequest),
+    /// Inspects PostgreSQL streaming replication status and WAL lag via agent-local `env:` DSN (`M6`).
+    InspectPgReplication(InspectPgReplicationRequest),
+    /// Promotes a PostgreSQL streaming standby cleanly via bounded `pg_promote()` (`M6`).
+    PromotePgStandby(PromotePgStandbyRequest),
+    /// Inspects Kubernetes node services, ports, swap, disk pressure, static pods, PKI, and journals (`M7`).
+    InspectK8sNodeHealth(InspectK8sNodeHealthRequest),
+    /// Executes an allowlisted Kubernetes node rescue remediation action (`M7`).
+    RemediateK8sNode(RemediateK8sNodeRequest),
 }
 
 #[derive(Deserialize)]
@@ -745,6 +761,14 @@ enum AgentCommandDef {
     CaptureHostBaseline(CaptureHostBaselineRequest),
     /// Rotates the edge agent's active bearer token atomically during a grace window (`M5`).
     RotateAgentToken(RotateAgentTokenRequest),
+    /// Inspects PostgreSQL streaming replication status and WAL lag via agent-local `env:` DSN (`M6`).
+    InspectPgReplication(InspectPgReplicationRequest),
+    /// Promotes a PostgreSQL streaming standby cleanly via bounded `pg_promote()` (`M6`).
+    PromotePgStandby(PromotePgStandbyRequest),
+    /// Inspects Kubernetes node services, ports, swap, disk pressure, static pods, PKI, and journals (`M7`).
+    InspectK8sNodeHealth(InspectK8sNodeHealthRequest),
+    /// Executes an allowlisted Kubernetes node rescue remediation action (`M7`).
+    RemediateK8sNode(RemediateK8sNodeRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
@@ -984,6 +1008,10 @@ impl AgentCommand {
             Self::K8sApiProxy(req) => return req.validate(),
             Self::CaptureHostBaseline(req) => return req.validate(),
             Self::RotateAgentToken(req) => return req.validate(),
+            Self::InspectPgReplication(req) => return req.validate(),
+            Self::PromotePgStandby(req) => return req.validate(),
+            Self::InspectK8sNodeHealth(req) => return req.validate(),
+            Self::RemediateK8sNode(req) => return req.validate(),
             Self::ShipLogArchives { s3_uri } => {
                 crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
                 return Ok(());
@@ -1085,6 +1113,10 @@ pub enum AgentResponse {
     K8sApiProxied(K8sApiProxyResponse),
     HostBaseline(HostBaselineSnapshot),
     AgentTokenRotated(AgentTokenRotatedAck),
+    PgReplication(PgReplicationSnapshot),
+    PgStandbyPromoted(PromotePgStandbyResult),
+    K8sNodeHealth(K8sNodeHealthSnapshot),
+    K8sNodeRemediation(K8sNodeRemediationResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -1205,6 +1237,18 @@ impl serde::Serialize for WireCmd<'_> {
     }
 }
 
+fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainError> {
+    match resp {
+        AgentResponse::HostBaseline(snap) => snap.validate(),
+        AgentResponse::AgentTokenRotated(ack) => ack.validate(),
+        AgentResponse::PgReplication(snap) => snap.validate(),
+        AgentResponse::PgStandbyPromoted(res) => res.validate(),
+        AgentResponse::K8sNodeHealth(snap) => snap.validate(),
+        AgentResponse::K8sNodeRemediation(res) => res.validate(),
+        _ => Ok(()),
+    }
+}
+
 impl TunnelFrame {
     /// Serializes a frame after verifying payload length fits within `MAX_TUNNEL_FRAME_BYTES`.
     pub fn encode(&self) -> Result<Vec<u8>, DomainError> {
@@ -1289,6 +1333,31 @@ impl TunnelFrame {
 
     /// Decodes an [`RpcResponse`] from an `RpcResponse` frame after enforcing frame size bounds.
     pub fn decode_rpc_response(&self) -> Result<RpcResponse, DomainError> {
+        let decoded = self.decode_rpc_response_raw()?;
+        validate_rpc_response(&decoded.resp)?;
+        Ok(decoded)
+    }
+
+    /// Decodes an [`RpcResponse`] frame, converting post-JSON validation failures into
+    /// `AgentResponse::Error { code: ErrorCode::InvalidInput, .. }` while preserving `RpcResponse.id`.
+    ///
+    /// Tunnel sessions use this so invalid/out-of-bounds agent replies fail the waiting RPC
+    /// immediately (releasing leases/locks) rather than dangling until RPC timeout.
+    pub fn decode_rpc_response_or_rpc_error(&self) -> Result<RpcResponse, DomainError> {
+        let decoded = self.decode_rpc_response_raw()?;
+        if let Err(err) = validate_rpc_response(&decoded.resp) {
+            return Ok(RpcResponse {
+                id: decoded.id,
+                resp: AgentResponse::Error {
+                    code: crate::ErrorCode::InvalidInput,
+                    message: err.to_string(),
+                },
+            });
+        }
+        Ok(decoded)
+    }
+
+    fn decode_rpc_response_raw(&self) -> Result<RpcResponse, DomainError> {
         if self.version != TUNNEL_PROTOCOL_VERSION {
             return Err(bad_frame(&format!("unsupported version {}", self.version)));
         }
@@ -1296,14 +1365,8 @@ impl TunnelFrame {
             return Err(bad_frame("expected RpcResponse frame kind"));
         }
         let _len = frame_len_u32(self.payload.len())?;
-        let decoded: RpcResponse = serde_json::from_slice(&self.payload)
-            .map_err(|err| DomainError::InvalidFrame(err.to_string()))?;
-        match &decoded.resp {
-            AgentResponse::HostBaseline(snap) => snap.validate()?,
-            AgentResponse::AgentTokenRotated(ack) => ack.validate()?,
-            _ => {}
-        }
-        Ok(decoded)
+        serde_json::from_slice(&self.payload)
+            .map_err(|err| DomainError::InvalidFrame(err.to_string()))
     }
 
     /// Encodes a [`TunnelHeartbeat`] payload into a `Heartbeat` tunnel frame.

@@ -1,0 +1,66 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+SCANNER="$REPO_ROOT/scripts/secret-scan.py"
+HARDCODE_GUARD="$REPO_ROOT/scripts/hardcode-guard.py"
+
+find_python() {
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c "import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+is_zero_oid() {
+  case "$1" in
+    *[!0]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+if [ ! -f "$SCANNER" ]; then
+  printf '%s\n' "ERROR: missing workspace secret scanner: $SCANNER" >&2
+  exit 1
+fi
+
+if [ ! -f "$HARDCODE_GUARD" ]; then
+  printf '%s\n' "ERROR: missing workspace hardcode guard: $HARDCODE_GUARD" >&2
+  exit 1
+fi
+
+if ! PYTHON_BIN=$(find_python); then
+  printf '%s\n' "ERROR: Python 3 is required to run $SCANNER and $HARDCODE_GUARD" >&2
+  exit 1
+fi
+
+while IFS=' ' read -r _local_ref local_sha _remote_ref remote_sha; do
+  local_sha=$(printf '%s' "${local_sha:-}" | tr -d '\r')
+  remote_sha=$(printf '%s' "${remote_sha:-}" | tr -d '\r')
+  if [ -z "$local_sha" ]; then
+    continue
+  fi
+  if is_zero_oid "$local_sha"; then
+    continue
+  fi
+  if [ -z "$remote_sha" ] || is_zero_oid "$remote_sha"; then
+    if ! "$PYTHON_BIN" "$SCANNER" --push --target-ref "$local_sha"; then
+      exit 1
+    fi
+    if ! "$PYTHON_BIN" "$HARDCODE_GUARD" --push --target-ref "$local_sha"; then
+      exit 1
+    fi
+  else
+    if ! "$PYTHON_BIN" "$SCANNER" --range "${remote_sha}..${local_sha}"; then
+      exit 1
+    fi
+    if ! "$PYTHON_BIN" "$HARDCODE_GUARD" --range "${remote_sha}..${local_sha}"; then
+      exit 1
+    fi
+  fi
+done

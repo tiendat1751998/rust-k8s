@@ -8,6 +8,7 @@ import {
   type TraceWaterfallDto,
 } from '@/api/traces';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import {
@@ -172,7 +173,10 @@ onUnmounted(() => {
 
     <div v-else-if="waterfall" class="wf-stack">
       <div class="wf-meta-strip font-mono">
-        <span>Trace ID: {{ waterfall.trace_id }}</span>
+        <span class="inline-flex items-center gap-2">
+          <span>Trace ID: {{ waterfall.trace_id }}</span>
+          <CopyButton :value="waterfall.trace_id" size="xs" aria-label="Copy trace ID" />
+        </span>
         <span>Total: {{ formatDurationUs(waterfall.total_duration_us) }}</span>
       </div>
 
@@ -296,7 +300,7 @@ onUnmounted(() => {
 .wf-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .wf-meta-strip {
@@ -304,7 +308,7 @@ onUnmounted(() => {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--rounded-md);
@@ -315,7 +319,7 @@ onUnmounted(() => {
 .wf-axis {
   display: flex;
   justify-content: space-between;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   padding: 0 4px;
 }
@@ -340,8 +344,8 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: minmax(180px, 1.3fr) minmax(160px, 1.4fr) 76px;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
+  gap: 12px;
+  padding: 8px 12px;
   border: 0;
   background: transparent;
   text-align: left;
@@ -356,7 +360,7 @@ onUnmounted(() => {
 .wf-label-col {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -384,7 +388,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -425,7 +429,7 @@ onUnmounted(() => {
 }
 
 .wf-attr-panel {
-  padding: 10px 12px 12px 28px;
+  padding: 12px 12px 12px 28px;
   background-color: var(--bg-terminal);
   border-top: 1px solid var(--color-border-subtle);
   display: flex;
@@ -436,7 +440,7 @@ onUnmounted(() => {
 .wf-attr-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 14px;
+  gap: 8px 16px;
   font-size: 11px;
   color: var(--text-muted);
 }
@@ -444,21 +448,21 @@ onUnmounted(() => {
 .wf-attr-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .wf-attr-table th {
   text-align: left;
-  padding: 5px 8px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--color-border-subtle);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   text-transform: uppercase;
   color: var(--text-muted);
 }
 
 .wf-attr-table td {
-  padding: 5px 8px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--color-border-subtle);
   vertical-align: top;
 }
@@ -484,20 +488,20 @@ onUnmounted(() => {
 
 .redacted-chip {
   display: inline-block;
-  padding: 0 5px;
+  padding: 0 4px;
   margin: 0 1px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
 }
 
 @media (max-width: 767.98px) {
   .wf-span-btn {
     grid-template-columns: 1fr auto;
-    gap: 6px 10px;
+    gap: 8px 12px;
   }
 
   .wf-track-col {

@@ -54,7 +54,7 @@ Build the shared edge-agent execution and protection layer in `crates/k8s-agent`
 
 ## 4. (d) Anti-Toy Red Flags (Automatic Reviewer Rejection)
 
-- Passing DB passwords via CLI flags (`-p`, `--password=`, `postgres://user:pass@`) visible in `/proc/<pid>/cmdline`.
+- Passing DB passwords via CLI flags (`-p`, `--password=`, `postgres://user:<PASS>@`) visible in `/proc/<pid>/cmdline`.
 - Using `unsafe { libc::statvfs(...) }` (forbidden by `unsafe_code = "deny"`).
 - Emitting `BackupProgressFrame` on every `64 KB` chunk without `1s`/`4 MiB` throttling or without `InStreamRedactor`.
 - Overwriting a live directory in `volume_tar.rs` without `.staging.<run_id>` + `.pre-restore.<run_id>` rollback recovery.

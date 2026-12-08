@@ -536,18 +536,29 @@ describe('T015 Round 1 Review Fixes', () => {
     const wrapper = mount(SettingsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
-    expect(wrapper.find('.settings-layout').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="settings-rail-general"]').attributes('aria-current')).toBe('page');
-    expect(wrapper.find('[data-testid="settings-rail-access"]').text()).toContain('2');
+    expect(wrapper.find('[data-testid="settings-unified-layout"]').exists()).toBe(true);
+    expect(wrapper.find('.settings-rail').exists()).toBe(false);
+    const tabEls = wrapper.findAll('[role="tab"]');
+    expect(tabEls).toHaveLength(4);
+    expect(tabEls[0].attributes('aria-selected')).toBe('true');
+    expect(tabEls[1].text()).toContain('2');
 
-    for (const [idx, tab] of (['access', 'channels', 'audit', 'general'] as const).entries()) {
-      const tabIdx = [1, 2, 3, 0][idx];
-      await wrapper.find(`[data-testid="settings-rail-${tab}"]`).trigger('click');
+    for (const [tabIdx, tab] of ([
+      [1, 'access'],
+      [2, 'channels'],
+      [3, 'audit'],
+      [0, 'general'],
+    ] as const)) {
+      await wrapper.findAll('[role="tab"]')[tabIdx].trigger('click');
       await flushPromises();
       expect(router.currentRoute.value.query.tab).toBe(tab);
-      expect(wrapper.find(`[data-testid="settings-rail-${tab}"]`).attributes('aria-current')).toBe('page');
       expect(wrapper.findAll('[role="tab"]')[tabIdx].attributes('aria-selected')).toBe('true');
     }
+
+    await router.push('/settings?tab=rbac');
+    await flushPromises();
+    expect(router.currentRoute.value.query.tab).toBe('access');
+    expect(wrapper.findAll('[role="tab"]')[1].attributes('aria-selected')).toBe('true');
 
     wrapper.unmount();
   });

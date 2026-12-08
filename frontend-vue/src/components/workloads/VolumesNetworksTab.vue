@@ -20,9 +20,14 @@ import {
 import type { HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
+import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 export type ResourceSubMode = 'volumes' | 'networks';
 
@@ -483,13 +488,16 @@ defineExpose({
 
 <template>
   <div class="tab-stack">
-    <div v-if="dockerNodes.length === 0" class="card empty-nodes-card">
-      <h2 class="empty-head">No Docker or Swarm Nodes Enrolled</h2>
-      <p class="empty-sub">
-        Enroll a Docker or Docker Swarm edge host in Nodes &amp; Clusters to manage node volumes and networks.
-      </p>
-      <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
-    </div>
+    <EmptyState
+      v-if="dockerNodes.length === 0"
+      icon="hard-drive"
+      title="No Docker or Swarm Nodes Enrolled"
+      description="Enroll a Docker host in Nodes & Clusters."
+    >
+      <template #actions>
+        <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
+      </template>
+    </EmptyState>
 
     <template v-else>
       <FilterToolbar
@@ -497,16 +505,19 @@ defineExpose({
         :search-placeholder="subMode === 'volumes' ? 'Search volumes or mountpoints...' : 'Search networks or drivers...'"
       >
         <template #filters>
-          <select
+          <USelectMenu
             v-model="selectedNodeId"
-            class="select select-sm filter-sel"
+            :items="dockerNodes.map((n) => ({ value: n.id, label: `${n.hostname} (${n.tunnel_connected ? 'Online' : 'Offline'})` }))"
+            value-key="value"
+            label-key="label"
+            :search-input="dockerNodes.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             aria-label="Docker node selector"
             data-testid="docker-node-select"
-          >
-            <option v-for="n in dockerNodes" :key="n.id" :value="n.id">
-              {{ n.hostname }} ({{ n.status === 'online' ? 'Online' : 'Offline' }})
-            </option>
-          </select>
+            :ui="pageSelectUi"
+          />
 
           <div class="segmented-control" role="group" aria-label="Docker resource type">
             <button
@@ -562,18 +573,19 @@ defineExpose({
         :loading="loading"
         :error="loadError"
         empty-title="No Docker volumes on node"
-        empty-description="Create a local volume on this Docker host or deploy a Compose stack declaring named volumes."
+        empty-description="Create a local volume or deploy a stack."
         @retry="loadResources"
       >
-        <template #empty-actions>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="openCreateModal"
+        <template #empty>
+          <EmptyState
+            icon="hard-drive"
+            title="No Docker volumes on node"
+            description="Create a local volume or deploy a stack."
           >
-            Create Volume
-          </button>
+            <template v-if="isOperatorOrHigher" #actions>
+              <button type="button" class="btn btn-secondary btn-sm" @click="openCreateModal">Create Volume</button>
+            </template>
+          </EmptyState>
         </template>
 
         <template #cell-name="{ row }">
@@ -603,7 +615,7 @@ defineExpose({
             <span class="badge badge-neutral font-mono">{{ asVolume(row).driver }}</span>
           </div>
           <div class="helper-copy font-mono truncate">{{ asVolume(row).mountpoint }}</div>
-          <div class="row-actions">
+          <div class="row-actions mobile-actions">
             <button
               v-if="isAdmin"
               type="button"
@@ -623,18 +635,19 @@ defineExpose({
         :loading="loading"
         :error="loadError"
         empty-title="No Docker networks found"
-        empty-description="Create a bridge or overlay Docker network for service isolation."
+        empty-description="Create a bridge or overlay Docker network."
         @retry="loadResources"
       >
-        <template #empty-actions>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="openCreateModal"
+        <template #empty>
+          <EmptyState
+            icon="network"
+            title="No Docker networks found"
+            description="Create a bridge or overlay Docker network."
           >
-            Create Network
-          </button>
+            <template v-if="isOperatorOrHigher" #actions>
+              <button type="button" class="btn btn-secondary btn-sm" @click="openCreateModal">Create Network</button>
+            </template>
+          </EmptyState>
         </template>
 
         <template #cell-name="{ row }">
@@ -682,7 +695,7 @@ defineExpose({
             <span>{{ asNetwork(row).containers_count }} containers</span>
             <span v-if="isReservedNetworkName(asNetwork(row).name)">Built-in</span>
           </div>
-          <div class="row-actions">
+          <div class="row-actions mobile-actions">
             <button
               v-if="isOperatorOrHigher"
               type="button"
@@ -703,7 +716,7 @@ defineExpose({
         <section class="modal-dialog res-dialog" role="dialog" aria-modal="true" :aria-labelledby="createTitleId">
           <header class="modal-head">
             <h2 :id="createTitleId" class="modal-title">Create Docker Volume</h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="createSubmitting" @click="closeCreateModals">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="createSubmitting" @click="closeCreateModals">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -715,7 +728,7 @@ defineExpose({
           <form class="res-form" data-testid="create-volume-form" @submit.prevent="submitCreateVolume">
             <div class="field-group">
               <label :for="volNameId" class="field-label">Volume Name</label>
-              <input :id="volNameId" v-model="volName" data-testid="create-volume-name" type="text" class="input input-sm font-mono" placeholder="app_data" required />
+              <input :id="volNameId" v-model="volName" data-testid="create-volume-name" type="text" class="input font-mono" placeholder="app_data" required />
               <span v-if="volNameError" class="field-err">{{ volNameError }}</span>
             </div>
 
@@ -723,7 +736,7 @@ defineExpose({
               <span class="field-label">Driver Policy</span>
               <div class="driver-pill-row">
                 <span class="badge badge-neutral font-mono">local</span>
-                <span class="helper-copy">Only the local driver is permitted (prevents bind-mount smuggling).</span>
+                <span class="helper-copy">Local driver only.</span>
               </div>
             </div>
 
@@ -751,7 +764,7 @@ defineExpose({
         <section class="modal-dialog res-dialog" role="dialog" aria-modal="true" :aria-labelledby="createTitleId">
           <header class="modal-head">
             <h2 :id="createTitleId" class="modal-title">Create Docker Network</h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="createSubmitting" @click="closeCreateModals">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="createSubmitting" @click="closeCreateModals">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -764,25 +777,37 @@ defineExpose({
             <div class="form-grid-2">
               <div class="field-group">
                 <label :for="netNameId" class="field-label">Network Name</label>
-                <input :id="netNameId" v-model="netName" data-testid="create-network-name" type="text" class="input input-sm font-mono" placeholder="backend-net" required />
+                <input :id="netNameId" v-model="netName" data-testid="create-network-name" type="text" class="input font-mono" placeholder="backend-net" required />
                 <span v-if="netNameError" class="field-err">{{ netNameError }}</span>
               </div>
               <div class="field-group">
-                <label :for="netDriverId" class="field-label">Driver</label>
-                <select :id="netDriverId" v-model="netDriver" class="select select-sm">
-                  <option value="bridge">bridge</option>
-                  <option value="overlay">overlay</option>
-                </select>
+                <span class="field-label">Driver</span>
+                <USelectMenu
+                  :id="netDriverId"
+                  v-model="netDriver"
+                  :items="[
+                    { value: 'bridge', label: 'bridge' },
+                    { value: 'overlay', label: 'overlay' },
+                  ]"
+                  value-key="value"
+                  label-key="label"
+                  :search-input="false"
+                  size="sm"
+                  color="neutral"
+                  variant="outline"
+                  aria-label="Network driver"
+                  :ui="modalSelectUi"
+                />
               </div>
             </div>
 
             <div class="check-group">
               <label class="check-row">
-                <input v-model="netInternal" type="checkbox" />
+                <input v-model="netInternal" type="checkbox" class="ui-switch" />
                 <span>Internal (restrict external gateway routing)</span>
               </label>
               <label class="check-row">
-                <input v-model="netAttachable" type="checkbox" />
+                <input v-model="netAttachable" type="checkbox" class="ui-switch" />
                 <span>Attachable (allow standalone containers on overlay)</span>
               </label>
             </div>
@@ -821,7 +846,7 @@ defineExpose({
                       : 'Prune Unused Networks'
               }}
             </h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="actionSubmitting" @click="closeConfirmModal">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="actionSubmitting" @click="closeConfirmModal">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -840,20 +865,20 @@ defineExpose({
 
           <form class="res-form" data-testid="resource-confirm-form" @submit.prevent="submitConfirmAction">
             <label v-if="pendingAction.kind === 'delete_volume'" :for="forceCheckId" class="check-row">
-              <input :id="forceCheckId" v-model="forceRemove" type="checkbox" :disabled="actionSubmitting" />
+              <input :id="forceCheckId" v-model="forceRemove" type="checkbox" class="ui-switch" :disabled="actionSubmitting" />
               <span>Force removal</span>
             </label>
 
             <div v-if="requiresStepUpForAction" class="field-group">
               <label :for="aprInputId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="aprInputId"
                 v-model="approvalRequestId"
                 data-testid="resource-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="actionSubmitting"
@@ -885,32 +910,31 @@ defineExpose({
 </template>
 
 <style scoped>
-.tab-stack { display: flex; flex-direction: column; gap: 14px; }
-.empty-nodes-card { padding: 28px 18px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.filter-sel { width: auto; min-width: 150px; }
+.tab-stack { display: flex; flex-direction: column; gap: 16px; }
 .path-col { display: inline-block; max-width: 280px; vertical-align: middle; }
-.net-name-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.net-name-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .flag-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .res-dialog { width: min(500px, 95vw); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-copy { margin-top: 8px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.modal-alert { margin-top: 10px; }
-.res-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.modal-alert { margin-top: 12px; }
+.res-form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .driver-pill-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .check-group { display: flex; flex-direction: column; gap: 8px; }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
-.yaml-area { height: auto; padding: 8px 10px; font-size: 12px; resize: vertical; }
+.check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
+.yaml-area { height: auto; padding: 8px 12px; font-size: 12px; resize: vertical; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .helper-copy { font-size: 11px; color: var(--text-muted); word-break: break-all; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
-  .form-grid-2 { grid-template-columns: 1fr; }
+  .form-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .check-row { min-height: 44px; }
+  .mobile-actions { justify-content: flex-start; }
 }
 </style>

@@ -41,7 +41,12 @@ pub const ACTION_HELM_ROLLBACK: &str = "helm.rollback";
 pub const ACTION_HELM_UNINSTALL: &str = "helm.uninstall";
 pub const ACTION_DRIFT_ACCEPT: &str = "drift.accept_baseline";
 pub const ACTION_HOST_ROTATE_TOKEN: &str = "host.rotate_token";
+pub const ACTION_HOST_SYSTEMD_STOP: &str = "host.systemd_stop";
+pub const ACTION_K8S_RESCUE_REMEDIATE: &str = "host.k8s_rescue";
 pub const ACTION_APIKEY_ROTATE: &str = "apikey.rotate";
+pub const ACTION_PG_PROMOTE: &str = "pg.promote";
+pub const ACTION_GITOPS_SYNC: &str = "gitops.sync";
+pub const ACTION_MEMBER_BIND_TELEGRAM: &str = "member.bind_telegram";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

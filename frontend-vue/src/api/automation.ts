@@ -1,12 +1,23 @@
 import { apiClient, type ApiEnvelope } from '@/api/client';
 import type { AlertSeverity } from '@/api/alerts';
+import type { PlaybookSystemdAction } from '@/api/k8sRescue';
+
+export const PLAYBOOK_COMMAND_KIND = {
+  RESTART_CONTAINER: 'restart_container',
+  SCALE_SWARM_SERVICE: 'scale_swarm_service',
+  RUN_BACKUP: 'run_backup',
+  INSPECT_HOST: 'inspect_host',
+  READ_JOURNAL: 'read_journal',
+  SYSTEMD_OP: 'systemd_op',
+} as const;
 
 export const ALLOWED_PLAYBOOK_COMMANDS = [
-  'restart_container',
-  'scale_swarm_service',
-  'run_backup',
-  'inspect_host',
-  'read_journal',
+  PLAYBOOK_COMMAND_KIND.RESTART_CONTAINER,
+  PLAYBOOK_COMMAND_KIND.SCALE_SWARM_SERVICE,
+  PLAYBOOK_COMMAND_KIND.RUN_BACKUP,
+  PLAYBOOK_COMMAND_KIND.INSPECT_HOST,
+  PLAYBOOK_COMMAND_KIND.READ_JOURNAL,
+  PLAYBOOK_COMMAND_KIND.SYSTEMD_OP,
 ] as const;
 
 export type PlaybookCommandKind = (typeof ALLOWED_PLAYBOOK_COMMANDS)[number];
@@ -17,11 +28,12 @@ export const MAX_COOLDOWN_SECS = 86_400;
 export const DEFAULT_COOLDOWN_SECS = 300;
 
 export type PlaybookCommand =
-  | { kind: 'restart_container'; node_id: string; container_id: string }
-  | { kind: 'scale_swarm_service'; node_id: string; service_id: string; replicas: number }
-  | { kind: 'run_backup'; policy_id: string }
-  | { kind: 'inspect_host'; node_id: string }
-  | { kind: 'read_journal'; node_id: string; unit: string; lines: number };
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.RESTART_CONTAINER; node_id: string; container_id: string }
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.SCALE_SWARM_SERVICE; node_id: string; service_id: string; replicas: number }
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.RUN_BACKUP; policy_id: string }
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.INSPECT_HOST; node_id: string }
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.READ_JOURNAL; node_id: string; unit: string; lines: number }
+  | { kind: typeof PLAYBOOK_COMMAND_KIND.SYSTEMD_OP; node_id: string; unit: string; action: PlaybookSystemdAction };
 
 export interface PlaybookTriggerFilter {
   cooldown_secs?: number;

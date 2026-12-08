@@ -91,7 +91,9 @@ pub fn validate_systemd_unit_policy(
             format!("invalid systemd unit name `{}`", unit.as_str()),
         ));
     };
-    if PERMANENT_DENYLIST.contains(&denylist_stem.as_str()) || denylist_stem.starts_with("systemd-")
+    if PERMANENT_DENYLIST.contains(&denylist_stem.as_str())
+        || denylist_stem.starts_with("systemd-")
+        || denylist_stem.starts_with("openssh")
     {
         return Err((
             ErrorCode::Forbidden,
@@ -628,5 +630,15 @@ mod tests {
         assert!(validate_systemd_unit_policy(&worker1, &["worker@1.service".to_owned()]).is_ok());
         assert!(validate_systemd_unit_policy(&worker2, &["worker@1.service".to_owned()]).is_err());
         assert!(validate_systemd_unit_policy(&worker2, &["worker@.service".to_owned()]).is_ok());
+
+        for denied in ["openssh-daemon.service", "OpenSSH-Server@0.socket"] {
+            let unit = ValidatedUnitName::parse(denied).unwrap();
+            let err = validate_systemd_unit_policy(&unit, &[]).unwrap_err();
+            assert_eq!(
+                err.0,
+                ErrorCode::Forbidden,
+                "expected Forbidden for {denied}"
+            );
+        }
     }
 }

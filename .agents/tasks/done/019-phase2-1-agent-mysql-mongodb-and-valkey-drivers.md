@@ -42,7 +42,7 @@ Implement the three new Stage 3 `M1` streaming backup and safe-restore drivers i
    - Replica guard: if `driver_options.prefer_replica == true`, query `SHOW REPLICA STATUS` (fallback `SHOW SLAVE STATUS`), verify `Seconds_Behind_Source <= max_replica_lag_secs`, and record `replica_lag_secs` in `run_metadata`.
    - Restore: supports `mysql_gtid_purged_off` (`--set-gtid-purged=OFF` / `SET @@GLOBAL.GTID_PURGED` strip) and streaming `DEFINER=` clause removal when `driver_options.strip_definer == true`; `dry_run = true` streams decrypted SQL through a structural validator checking SQL header/statement delimiters and `-- Dump completed` footer without executing against target DB.
 2. **MongoDB (`mongo_driver.rs`)**:
-   - Credential isolation: write connection URI/auth ONLY to a `0600` temp YAML `--config` file inside a `0700` temp dir owned by an RAII guard whose `Drop` overwrites bytes with `Zeroizing` zeros and unlinks the file immediately on completion, error, or cancellation; for `docker:<container>/<db>`, gate `bollard` container exec & tar upload behind `#[cfg(unix)]` (returning `InvalidInput` fallback on non-Unix targets so Windows `cargo test --workspace --all-targets --all-features` stays green), upload the `0600` YAML file via `bollard::Docker::upload_to_container` (`0600` tar archive) and remove it in cleanup. Never pass `--uri=mongodb://user:pass@` on CLI argv.
+   - Credential isolation: write connection URI/auth ONLY to a `0600` temp YAML `--config` file inside a `0700` temp dir owned by an RAII guard whose `Drop` overwrites bytes with `Zeroizing` zeros and unlinks the file immediately on completion, error, or cancellation; for `docker:<container>/<db>`, gate `bollard` container exec & tar upload behind `#[cfg(unix)]` (returning `InvalidInput` fallback on non-Unix targets so Windows `cargo test --workspace --all-targets --all-features` stays green), upload the `0600` YAML file via `bollard::Docker::upload_to_container` (`0600` tar archive) and remove it in cleanup. Never pass `--uri=mongodb://user:<PASS>@` on CLI argv.
    - Replica & Oplog: append `--oplog` and `--readPreference=secondaryPreferred` when `driver_options.mongo_oplog == true`; when `prefer_replica == true`, note that `mongosh` does NOT accept `--config` YAML, so invoke `mongosh --nodb --quiet` with `MONGODB_URI` strictly in child/exec `env` and feed the `rs.status()` / `replSetGetStatus` lag-check JS over `stdin`, aborting if lag `> max_replica_lag_secs`.
    - Restore: `dry_run = true` runs `mongorestore --archive --dryRun`; live restore supports `--drop` + `--oplogReplay` and `--nsFrom`/`--nsTo` clone target remapping when overriding target DB.
 3. **Valkey / RDB + CRC-64/Jones + AOF-Aware Stop-Swap (`valkey_driver.rs`)**:
@@ -59,7 +59,7 @@ Implement the three new Stage 3 `M1` streaming backup and safe-restore drivers i
 
 ## 4. (d) Anti-Toy Red Flags (Automatic Reviewer Rejection)
 
-- Exposing credentials in CLI argv (`-p`, `-a`, `--uri=mongodb://user:pass@`) or leaving temp Mongo `--config` files undeleted after errors.
+- Exposing credentials in CLI argv (`-p`, `-a`, `--uri=mongodb://user:<PASS>@`) or leaving temp Mongo `--config` files undeleted after errors.
 - Accepting RDB restores (`dry_run = true` or live swap) without verifying the full **CRC-64/Jones** (`0xad93d23594c935a9`) checksum.
 - Swapping `dump.rdb` while Valkey/AOF is still running or omitting `.pre-restore.<run_id>/` rollback when `PING` fails within `15s`.
 - Pulling in heavy C/C++ FFI client crates or violating `unsafe_code = "deny"`.

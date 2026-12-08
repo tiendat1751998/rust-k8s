@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   issueAgentToken,
   type ClusterSummaryDto,
@@ -7,6 +7,19 @@ import {
 } from '@/api/hosts';
 import type { RuntimeKind } from '@/api/telemetry';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import { MODAL_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
+
+const STANDALONE_SENTINEL = '__standalone__';
+
+const RUNTIME_ITEMS = [
+  { value: 'bare_metal', label: 'Bare-Metal Linux' },
+  { value: 'docker', label: 'Standalone Docker' },
+  { value: 'docker_swarm', label: 'Docker Swarm' },
+  { value: 'kubernetes', label: 'Kubernetes Node' },
+];
 
 const props = defineProps<{
   open: boolean;
@@ -25,25 +38,19 @@ const clusterIdEl = `enroll-cluster-${useId()}`;
 
 const hostname = ref('');
 const runtimeKind = ref<RuntimeKind>('bare_metal');
-const clusterId = ref('');
+const clusterId = ref(STANDALONE_SENTINEL);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const issued = ref<IssuedAgentTokenResponse | null>(null);
-const copied = ref(false);
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
-function clearCopyTimer(): void {
-  if (copyTimer) {
-    clearTimeout(copyTimer);
-    copyTimer = null;
-  }
-}
+const clusterItems = computed(() => [
+  { value: STANDALONE_SENTINEL, label: 'None (Standalone)' },
+  ...props.clusters.map((c) => ({ value: c.id, label: `${c.name} (${c.kind})` })),
+]);
 
 function handleClose(): void {
-  clearCopyTimer();
   issued.value = null;
   errorMessage.value = null;
-  copied.value = false;
   emit('close');
 }
 
@@ -60,15 +67,12 @@ watch(
     if (isOpen) {
       hostname.value = '';
       runtimeKind.value = 'bare_metal';
-      clusterId.value = '';
+      clusterId.value = STANDALONE_SENTINEL;
       errorMessage.value = null;
       issued.value = null;
-      copied.value = false;
       window.addEventListener('keydown', onKeydown);
     } else {
-      clearCopyTimer();
       issued.value = null;
-      copied.value = false;
       window.removeEventListener('keydown', onKeydown);
     }
   },
@@ -76,7 +80,6 @@ watch(
 );
 
 onUnmounted(() => {
-  clearCopyTimer();
   issued.value = null;
   window.removeEventListener('keydown', onKeydown);
 });
@@ -89,7 +92,7 @@ async function submitEnroll(): Promise<void> {
     const res = await issueAgentToken({
       hostname: hostname.value.trim(),
       runtime_kind: runtimeKind.value,
-      cluster_id: clusterId.value || null,
+      cluster_id: clusterId.value === STANDALONE_SENTINEL ? null : clusterId.value || null,
     });
     issued.value = res.data;
     emit('enrolled');
@@ -97,21 +100,6 @@ async function submitEnroll(): Promise<void> {
     errorMessage.value = err instanceof Error ? err.message : 'Failed to issue enrollment token.';
   } finally {
     submitting.value = false;
-  }
-}
-
-async function copySnippet(): Promise<void> {
-  if (!issued.value || typeof navigator === 'undefined' || !navigator.clipboard) return;
-  try {
-    await navigator.clipboard.writeText(issued.value.enroll_snippet);
-    copied.value = true;
-    clearCopyTimer();
-    copyTimer = setTimeout(() => {
-      copied.value = false;
-      copyTimer = null;
-    }, 1500);
-  } catch {
-    // Ignore clipboard rejection.
   }
 }
 </script>
@@ -122,7 +110,7 @@ async function copySnippet(): Promise<void> {
       <section class="modal-dialog enroll-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
           <h2 :id="titleId" class="modal-title">Enroll Zero-SSH Edge Host</h2>
-          <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" @click="handleClose">
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" @click="handleClose">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -147,21 +135,39 @@ async function copySnippet(): Promise<void> {
           </div>
 
           <div class="field-group">
-            <label :for="runtimeId" class="field-label">Runtime Kind</label>
-            <select :id="runtimeId" v-model="runtimeKind" class="select" :disabled="submitting">
-              <option value="bare_metal">Bare-Metal Linux</option>
-              <option value="docker">Standalone Docker</option>
-              <option value="docker_swarm">Docker Swarm</option>
-              <option value="kubernetes">Kubernetes Node</option>
-            </select>
+            <span class="field-label">Runtime Kind</span>
+            <USelectMenu
+              :id="runtimeId"
+              v-model="runtimeKind"
+              :items="RUNTIME_ITEMS"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="Runtime Kind"
+              :disabled="submitting"
+              :ui="modalSelectUi"
+            />
           </div>
 
           <div v-if="clusters.length > 0" class="field-group">
-            <label :for="clusterIdEl" class="field-label">Cluster Binding (Optional)</label>
-            <select :id="clusterIdEl" v-model="clusterId" class="select" :disabled="submitting">
-              <option value="">None (Standalone)</option>
-              <option v-for="c in clusters" :key="c.id" :value="c.id">{{ c.name }} ({{ c.kind }})</option>
-            </select>
+            <span class="field-label">Cluster Binding</span>
+            <USelectMenu
+              :id="clusterIdEl"
+              v-model="clusterId"
+              :items="clusterItems"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="Cluster Binding"
+              :disabled="submitting"
+              :ui="modalSelectUi"
+            />
           </div>
 
           <div class="modal-actions">
@@ -177,24 +183,22 @@ async function copySnippet(): Promise<void> {
 
         <div v-else class="issued-box">
           <p class="issued-note">
-            Single-use enrollment token issued for <strong class="font-mono">{{ issued.hostname }}</strong>.
-            Copy this snippet now — the token will be masked and cleared on close.
+            Single-use token issued for <strong class="font-mono">{{ issued.hostname }}</strong>; cleared on close.
           </p>
-          <pre class="snippet-pre font-mono">{{ issued.enroll_snippet }}</pre>
+          <div class="snippet-wrap">
+            <div class="snippet-bar">
+              <span class="font-mono text-xs text-[var(--text-muted)]">Install Command</span>
+              <CopyButton :value="issued.enroll_snippet" label="Copy Command" />
+            </div>
+            <pre class="snippet-pre font-mono">{{ issued.enroll_snippet }}</pre>
+          </div>
           <p class="issued-help">
-            On <strong class="font-mono">{{ issued.hostname }}</strong>, place
-            <code class="font-mono">CONTROL_PLANE_URL</code> and
-            <code class="font-mono">AGENT_AUTH_TOKEN</code> in
-            <code class="font-mono">/etc/k8s-agent/secrets.env</code>
-            (<code class="font-mono">chmod 0600</code>), then deploy the static binary using
+            Place <code class="font-mono">CONTROL_PLANE_URL</code> and <code class="font-mono">AGENT_AUTH_TOKEN</code> in
+            <code class="font-mono">/etc/k8s-agent/secrets.env</code> (<code class="font-mono">chmod 0600</code>) and run
             <code class="font-mono">./deploy-agent.sh</code>.
           </p>
           <div class="modal-actions">
-            <button type="button" class="btn btn-secondary btn-sm" @click="copySnippet">
-              <BaseIcon :name="copied ? 'check' : 'copy'" :size="14" />
-              <span>{{ copied ? 'Copied' : 'Copy Install Command' }}</span>
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" @click="handleClose">
+            <button type="button" class="btn btn-primary" @click="handleClose">
               Done & Mask Token
             </button>
           </div>
@@ -209,18 +213,20 @@ async function copySnippet(): Promise<void> {
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-alert { margin-top: 12px; }
-.enroll-form, .issued-box { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
+.enroll-form, .issued-box { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
 .issued-note { font-size: var(--text-body-sm); color: var(--text-secondary); }
+.snippet-wrap { display: flex; flex-direction: column; gap: 4px; }
+.snippet-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .issued-help { margin: 0; font-size: var(--text-caption); color: var(--text-muted); line-height: 1.45; }
 .snippet-pre {
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   white-space: pre-wrap;
   word-break: break-all;
 }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 </style>

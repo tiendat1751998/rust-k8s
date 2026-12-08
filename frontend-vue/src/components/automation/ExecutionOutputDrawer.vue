@@ -28,7 +28,7 @@ const emit = defineEmits<{
         <span v-if="entry.durationMs !== null" class="badge badge-neutral font-mono">{{ entry.durationMs }} ms</span>
       </div>
 
-      <dl class="kv-grid">
+      <dl class="kv-grid kv-card">
         <div class="kv-row">
           <dt>Target Node</dt>
           <dd class="font-mono">{{ entry.nodeLabel }}</dd>
@@ -57,13 +57,21 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-.exec-stack { display: flex; flex-direction: column; gap: 14px; }
+.exec-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .badge-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kv-card {
+  padding: 12px 16px;
+  border-radius: var(--rounded-lg);
+  background-color: var(--surface-2);
+  border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-card-specular);
+}
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-row); font-size: var(--text-caption); }
+.kv-row:last-child { border-bottom: 0; padding-bottom: 0; }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; color: var(--text-primary); text-align: right; }
-.meta-block { display: flex; flex-direction: column; gap: 6px; }
-.meta-label { font-size: 11px; font-weight: 600; color: var(--text-muted); }
-.meta-pre { margin: 0; padding: 10px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+.meta-block { display: flex; flex-direction: column; gap: 8px; }
+.meta-label { font-size: 11px; font-weight: 600; letter-spacing: 0.05em; color: var(--text-muted); }
+.meta-pre { margin: 0; padding: 12px; border-radius: var(--rounded-lg); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-xs); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
 </style>

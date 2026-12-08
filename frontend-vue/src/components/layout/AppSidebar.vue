@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 interface NavGroup {
   label: string;
@@ -35,7 +36,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
-const workspaceSelectRef = ref<HTMLSelectElement | null>(null);
+const workspaceSelectRef = ref<{ triggerRef?: HTMLElement | null } | null>(null);
 
 const isCollapsedView = computed(
   () => app.sidebarCollapsed && !app.mobileSidebarOpen,
@@ -44,6 +45,13 @@ const isCollapsedView = computed(
 const userDisplay = computed(
   () => auth.user?.display_name || auth.user?.email || 'Operator',
 );
+
+const workspaceOptions = computed(() => {
+  if (auth.availableWorkspaces.length > 0) {
+    return auth.availableWorkspaces;
+  }
+  return auth.workspaceId ? [{ id: auth.workspaceId, name: auth.workspaceId }] : [];
+});
 
 function resolveLinkTarget(item: { to: string; adminOnly?: boolean }): string {
   if (item.adminOnly && !auth.isAdmin) {
@@ -57,8 +65,8 @@ function isActive(path: string): boolean {
   return route.path === path || route.path.startsWith(`${path}/`);
 }
 
-function onWorkspaceChange(event: Event): void {
-  const nextId = (event.target as HTMLSelectElement).value;
+function onWorkspaceChange(nextId: unknown): void {
+  if (typeof nextId !== 'string' || !nextId.trim() || nextId === auth.workspaceId) return;
   auth.setWorkspaceId(nextId);
   app.resetWorkspaceContext();
 }
@@ -68,7 +76,10 @@ async function expandToSwitchWorkspace(): Promise<void> {
     app.toggleSidebar();
   }
   await nextTick();
-  workspaceSelectRef.value?.focus();
+  const el =
+    workspaceSelectRef.value?.triggerRef ??
+    document.getElementById('sidebar-workspace-select');
+  el?.focus();
 }
 
 async function handleLogout(): Promise<void> {
@@ -97,14 +108,17 @@ async function handleLogout(): Promise<void> {
     <div class="sidebar-top">
       <div class="sidebar-brand">
         <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
-          <span class="brand-icon-badge" aria-hidden="true">
+          <span
+            class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)] shadow-[var(--shadow-nav-active)]"
+            aria-hidden="true"
+          >
             <BaseIcon name="shield" :size="14" />
           </span>
           <span v-if="!isCollapsedView" class="truncate">k8sagents-rust</span>
         </router-link>
         <button
           type="button"
-          class="btn btn-ghost btn-xs collapse-btn"
+          class="btn btn-ghost btn-xs icon-btn collapse-btn w-7 h-7"
           :aria-label="app.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
           @click="app.toggleSidebar()"
         >
@@ -130,7 +144,11 @@ async function handleLogout(): Promise<void> {
               :title="isCollapsedView ? item.label : undefined"
               @click="app.closeMobileSidebar()"
             >
-              <BaseIcon :name="item.icon" :size="16" />
+              <BaseIcon
+                :name="item.icon"
+                :size="16"
+                :class="isActive(item.to) ? 'text-[var(--fg-pill-sky)]' : ''"
+              />
               <span v-if="!isCollapsedView" class="truncate">{{ item.label }}</span>
             </router-link>
           </div>
@@ -139,46 +157,72 @@ async function handleLogout(): Promise<void> {
     </div>
 
     <div class="sidebar-footer">
-      <div class="sidebar-ws-bar">
-        <div v-if="!isCollapsedView" class="ws-switcher">
-          <label for="sidebar-workspace-select" class="ws-label font-mono">Workspace</label>
-          <select
+      <div
+        v-if="!isCollapsedView"
+        class="flex flex-col gap-2 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--bg-tonal-subtle)] p-3"
+      >
+        <div class="flex w-full flex-col gap-1">
+          <label
+            for="sidebar-workspace-select"
+            class="font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]"
+          >
+            Workspace
+          </label>
+          <USelectMenu
             id="sidebar-workspace-select"
             ref="workspaceSelectRef"
-            :value="auth.workspaceId"
-            class="select select-sm font-mono"
+            :model-value="auth.workspaceId"
+            :items="workspaceOptions"
+            value-key="id"
+            label-key="name"
+            :search-input="false"
+            size="xs"
+            color="neutral"
+            variant="outline"
             aria-label="Active Workspace"
-            @change="onWorkspaceChange"
-          >
-            <option
-              v-for="ws in auth.availableWorkspaces"
-              :key="ws.id"
-              :value="ws.id"
-            >
-              {{ ws.name }}
-            </option>
-          </select>
+            class="w-full font-mono text-xs"
+            :ui="{
+              ...PAGE_SELECT_UI,
+              base: `${PAGE_SELECT_UI.base} w-full min-w-0 h-8 min-h-8 max-md:h-11 max-md:min-h-11 rounded-lg bg-[var(--bg-btn-tonal)] border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-btn-tonal-hover)] hover:border-[var(--color-border-subtle)]`,
+              content:
+                'z-[60] rounded-xl bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-drawer)]',
+            }"
+            @update:model-value="onWorkspaceChange"
+          />
         </div>
+
+        <div class="flex items-center justify-between gap-2 pt-1">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="truncate text-xs font-medium text-[var(--text-primary)]">
+              {{ userDisplay }}
+            </span>
+            <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs shrink-0 max-md:w-11 max-md:min-w-11 max-md:h-11 max-md:min-h-11"
+            aria-label="Sign out"
+            title="Sign out"
+            @click="handleLogout"
+          >
+            <BaseIcon name="logout" :size="15" />
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="flex flex-col items-center gap-2">
         <button
-          v-else
           type="button"
-          class="btn btn-ghost ws-collapsed-btn"
+          class="btn btn-ghost h-9 w-[36px] p-0"
           aria-label="Expand sidebar to switch workspace"
           title="Expand sidebar to switch workspace"
           @click="expandToSwitchWorkspace"
         >
           <BaseIcon name="workloads" :size="16" />
         </button>
-      </div>
-
-      <div class="user-row" :class="{ 'is-collapsed': isCollapsedView }">
-        <div v-if="!isCollapsedView" class="user-meta">
-          <span class="user-name truncate">{{ userDisplay }}</span>
-          <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
-        </div>
         <button
           type="button"
-          class="btn btn-ghost btn-xs"
+          class="btn btn-ghost btn-xs icon-btn shrink-0 max-md:w-11 max-md:min-w-11 max-md:h-11 max-md:min-h-11"
           aria-label="Sign out"
           title="Sign out"
           @click="handleLogout"
@@ -191,79 +235,12 @@ async function handleLogout(): Promise<void> {
 </template>
 
 <style scoped>
-.brand-icon-badge {
-  width: 24px;
-  height: 24px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-primary-subtle);
-  color: var(--focus-ring);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
 .collapse-btn {
-  width: 24px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
   padding: 0;
   flex-shrink: 0;
-}
-
-.app-sidebar.is-collapsed .brand-icon-badge {
-  width: 22px;
-  height: 22px;
-}
-
-.sidebar-ws-bar {
-  display: flex;
-  justify-content: center;
-}
-
-.ws-switcher {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ws-label {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-}
-
-.ws-collapsed-btn {
-  width: 34px;
-  height: 32px;
-  padding: 0;
-}
-
-.user-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-border-subtle);
-}
-
-.user-row.is-collapsed {
-  justify-content: center;
-}
-
-.user-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.user-name {
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--text-primary);
 }
 
 @media (max-width: 767.98px) {

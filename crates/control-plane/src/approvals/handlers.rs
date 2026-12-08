@@ -106,6 +106,16 @@ pub async fn create_approval(
     .await?;
     tx.commit().await?;
 
+    crate::alerts::notifiers::dispatch_telegram_approval_prompt(
+        &state,
+        ws.workspace_id,
+        dto.id,
+        &dto.action_kind,
+        &dto.target_id,
+        dto.reason.as_deref(),
+    )
+    .await;
+
     Ok((StatusCode::CREATED, ok_json(&req_id, dto)))
 }
 

@@ -239,6 +239,8 @@ export function playbookCommandLabel(kind: string): string {
       return 'Inspect Host';
     case 'read_journal':
       return 'Read Journal';
+    case 'systemd_op':
+      return 'Systemd Service Op';
     default:
       return capitalizeLabel(kind);
   }

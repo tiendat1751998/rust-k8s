@@ -344,7 +344,7 @@ onUnmounted(() => {
           <div class="dock-softkeys" role="group" aria-label="Terminal soft keys">
             <button
               type="button"
-              class="btn btn-secondary btn-xs font-mono"
+              class="btn btn-secondary btn-xs dock-softkey font-mono"
               data-testid="dock-softkey-ctrl-c"
               :disabled="activeTab.status !== 'connected'"
               @click="sendSoftKey('\x03')"
@@ -353,7 +353,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="btn btn-secondary btn-xs font-mono"
+              class="btn btn-secondary btn-xs dock-softkey font-mono"
               data-testid="dock-softkey-ctrl-d"
               :disabled="activeTab.status !== 'connected'"
               @click="sendSoftKey('\x04')"
@@ -362,7 +362,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="btn btn-secondary btn-xs font-mono"
+              class="btn btn-secondary btn-xs dock-softkey font-mono"
               data-testid="dock-softkey-esc"
               :disabled="activeTab.status !== 'connected'"
               @click="sendSoftKey('\x1b')"
@@ -371,7 +371,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="btn btn-secondary btn-xs font-mono"
+              class="btn btn-secondary btn-xs dock-softkey font-mono"
               data-testid="dock-softkey-tab"
               :disabled="activeTab.status !== 'connected'"
               @click="sendSoftKey('\t')"
@@ -435,7 +435,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background-color: var(--surface-1);
+  background-color: var(--bg-workspace);
   border-top: 1px solid var(--color-border-strong);
   box-shadow: var(--shadow-elevated);
 }
@@ -451,7 +451,7 @@ onUnmounted(() => {
 .dock-header {
   height: var(--dock-header-height);
   min-height: var(--dock-header-height);
-  padding: 0 10px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -465,14 +465,14 @@ onUnmounted(() => {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   overflow: hidden;
 }
 
 .dock-brand {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-primary);
@@ -484,7 +484,7 @@ onUnmounted(() => {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   overflow-x: auto;
 }
 
@@ -493,7 +493,7 @@ onUnmounted(() => {
   align-items: center;
   flex-shrink: 0;
   max-width: 220px;
-  height: 26px;
+  height: 28px;
   border-radius: var(--rounded-sm);
   border: 1px solid transparent;
   background-color: transparent;
@@ -501,17 +501,17 @@ onUnmounted(() => {
 }
 
 .dock-tab-wrap.is-active {
-  background-color: var(--color-surface-active);
+  background-color: var(--bg-btn-tonal);
   border-color: var(--border-interactive);
 }
 
 .dock-tab-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   height: 100%;
-  padding: 0 6px 0 8px;
+  padding: 0 8px;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
@@ -536,8 +536,8 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   margin-right: 2px;
   border: 0;
   border-radius: var(--rounded-sm);
@@ -546,19 +546,22 @@ onUnmounted(() => {
 }
 
 .dock-tab-close:hover {
-  background-color: var(--bg-card-hover);
+  background-color: var(--bg-btn-tonal-hover);
   color: var(--text-primary);
 }
 
 .dock-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .dock-icon-btn {
   width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
 }
 
@@ -571,13 +574,13 @@ onUnmounted(() => {
 }
 
 .dock-toolbar {
-  padding: 6px 10px;
+  padding: 8px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  background-color: var(--surface-1);
+  background-color: var(--bg-field);
   border-bottom: 1px solid var(--color-border-subtle);
 }
 
@@ -597,23 +600,23 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .dock-softkeys {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
 }
 
 .dock-alert {
-  margin: 6px 10px 0;
+  margin: 8px 12px 0;
 }
 
 .dock-viewport {
   flex: 1;
   min-height: 0;
-  padding: 6px 10px;
+  padding: 8px 12px;
   overflow: hidden;
 }
 
@@ -625,6 +628,21 @@ onUnmounted(() => {
 @media (max-width: 767.98px) {
   .terminal-dock {
     bottom: var(--mobile-bar-height);
+  }
+
+  .terminal-dock .dock-icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+  }
+
+  .terminal-dock .dock-softkey,
+  .terminal-dock .dock-toolbar-controls .btn-xs {
+    min-height: 36px;
+    height: 36px;
+    padding: 0 12px;
   }
 }
 </style>

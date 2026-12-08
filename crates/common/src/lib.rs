@@ -8,7 +8,9 @@ pub mod docker_stacks;
 pub mod error;
 pub mod ids;
 pub mod k8s_relay;
+pub mod k8s_rescue;
 pub mod log_archive;
+pub mod pg_ha;
 pub mod pki;
 pub mod redactor;
 pub mod s3;
@@ -47,11 +49,27 @@ pub use k8s_relay::{
     K8sApiProxyRequest, K8sApiProxyResponse, MAX_K8S_PROXY_PATH_AND_QUERY_BYTES,
     MAX_K8S_PROXY_REQUEST_BODY_BYTES, MAX_K8S_PROXY_RESPONSE_BODY_BYTES,
 };
+pub use k8s_rescue::{
+    DEFAULT_K8S_RESCUE_JOURNAL_LINES, InspectK8sNodeHealthRequest, K8sCertHealthStatus,
+    K8sCriContainerSummary, K8sDiagnosticFinding, K8sDiskCheck, K8sFindingCode, K8sFindingSeverity,
+    K8sJournalTail, K8sNodeHealthSnapshot, K8sNodeRemediationResult, K8sPkiCertStatus,
+    K8sPortProbe, K8sRemediationAction, K8sServiceStatus, K8sSwapEntry, MAX_K8S_RESCUE_DISK_CHECKS,
+    MAX_K8S_RESCUE_FINDINGS, MAX_K8S_RESCUE_JOURNAL_LINES, MAX_K8S_RESCUE_JOURNAL_TAILS,
+    MAX_K8S_RESCUE_OUTPUT_BYTES, MAX_K8S_RESCUE_PKI_CERTS, MAX_K8S_RESCUE_PORTS,
+    MAX_K8S_RESCUE_SERVICES, MAX_K8S_RESCUE_STATIC_PODS, MAX_K8S_RESCUE_SWAP_ENTRIES,
+    MAX_K8S_RESCUE_TAIL_BYTES, MAX_K8S_RESCUE_TOTAL_TAIL_BYTES, RemediateK8sNodeRequest,
+    is_permanently_denied_systemd_unit,
+};
 pub use log_archive::{
     LogArchiveCodec, LogArchiveManifestFrame, LogSourceInfoDto, MAX_ARCHIVE_INFLATE_BYTES,
     MAX_ARCHIVE_OBJECT_KEY_BYTES, MAX_LOG_SOURCE_BYTES, compress_log_archive_gzip,
     compress_log_archive_zstd_rle, decompress_log_archive_bounded,
     validate_archive_object_key_for_node, validate_archive_object_key_for_node_with_prefix,
+};
+pub use pg_ha::{
+    InspectPgReplicationRequest, MAX_PG_DATA_DIR_LEN, MAX_PG_PROMOTE_WAIT_SECS, MAX_PG_REPLICAS,
+    MIN_PG_PROMOTE_WAIT_SECS, PgReplicaPeerStat, PgReplicationSnapshot, PromotePgStandbyRequest,
+    PromotePgStandbyResult, validate_pg_data_dir, validate_pg_dsn_secret_ref,
 };
 pub use pki::{
     AgentEnrollRequest, AgentEnrollResponse, AgentRenewRequest, CertMetadata, ENROLL_TOKEN_PREFIX,

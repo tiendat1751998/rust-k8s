@@ -3,6 +3,8 @@
 use core::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use common::{IncidentId, NodeId, RuleId, WorkspaceId};
 use futures_util::stream::{self, StreamExt};
@@ -111,6 +113,31 @@ impl NotifierClient {
                 config.allow_private_webhook_cidrs.clone(),
                 config.telegram_api_base_url.clone(),
             ),
+        }
+    }
+
+    /// Builds a notifier for trusted `AppConfig.telegram_api_base_url` calls.
+    /// In production builds this enforces strict HTTPS + non-loopback SSRF rules identical to `from_config`.
+    /// Under `test-support`, explicit loopback overrides (`http://127.0.0.1` / `localhost` / `[::1]`) are allowed.
+    pub fn from_config_for_trusted_telegram(config: &AppConfig) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut client = Self::from_config(config);
+            if config.telegram_api_base_url != DEFAULT_TELEGRAM_API_BASE_URL
+                && let Ok(parsed) = Url::parse(config.telegram_api_base_url.trim())
+                && parsed.scheme() == "http"
+                && let Some(host) = parsed.host_str().map(strip_ipv6_brackets)
+                && (host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+            {
+                client.config.allow_http = true;
+                client.config.allow_loopback = true;
+            }
+            client
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Self::from_config(config)
         }
     }
 
@@ -252,14 +279,8 @@ impl NotifierClient {
             .await
     }
 
-    pub async fn send_telegram_message(
-        &self,
-        bot_token: &SecretString,
-        chat_id: &str,
-        text: &str,
-    ) -> Result<(), NotifierError> {
+    fn validate_telegram_token(bot_token: &SecretString) -> Result<&str, NotifierError> {
         let token = bot_token.expose_secret().trim();
-        let chat = chat_id.trim();
         if token.is_empty()
             || token
                 .bytes()
@@ -269,27 +290,107 @@ impl NotifierClient {
                 "telegram bot_token is empty or contains invalid characters".to_owned(),
             ));
         }
+        Ok(token)
+    }
+
+    async fn post_telegram_json(
+        &self,
+        bot_token: &SecretString,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), NotifierError> {
+        let token = Self::validate_telegram_token(bot_token)?;
+        let base = self.config.telegram_api_base.trim_end_matches('/');
+        let target_url = format!("{base}/bot{token}/{method}");
+        let (url, host, addrs) = self.resolve_and_pin_url(&target_url).await?;
+        let client = self.build_pinned_client(&host, &addrs)?;
+        let body = serde_json::to_vec(&payload)
+            .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.post_and_validate(&client, url, headers, body, Some(token))
+            .await
+    }
+
+    pub async fn send_telegram_message(
+        &self,
+        bot_token: &SecretString,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<(), NotifierError> {
+        let chat = chat_id.trim();
         if chat.is_empty() {
             return Err(NotifierError::InvalidPayload(
                 "telegram chat_id must not be empty".to_owned(),
             ));
         }
+        self.post_telegram_json(
+            bot_token,
+            "sendMessage",
+            serde_json::json!({
+                "chat_id": chat,
+                "text": text,
+            }),
+        )
+        .await
+    }
 
-        let base = self.config.telegram_api_base.trim_end_matches('/');
-        let target_url = format!("{base}/bot{token}/sendMessage");
-        let (url, host, addrs) = self.resolve_and_pin_url(&target_url).await?;
-        let client = self.build_pinned_client(&host, &addrs)?;
+    /// Sends an interactive Telegram 4-Eyes prompt with inline `Approve` / `Reject` buttons (`a|r:<b64url>:<b64url>`, `<= 64` bytes).
+    pub async fn send_telegram_approval_prompt(
+        &self,
+        bot_token: &SecretString,
+        chat_id: &str,
+        text: &str,
+        workspace_id: WorkspaceId,
+        approval_id: uuid::Uuid,
+    ) -> Result<(), NotifierError> {
+        let chat = chat_id.trim();
+        if chat.is_empty() {
+            return Err(NotifierError::InvalidPayload(
+                "telegram chat_id must not be empty".to_owned(),
+            ));
+        }
+        let approve_data = encode_telegram_callback_data(true, workspace_id, approval_id);
+        let reject_data = encode_telegram_callback_data(false, workspace_id, approval_id);
+        self.post_telegram_json(
+            bot_token,
+            "sendMessage",
+            serde_json::json!({
+                "chat_id": chat,
+                "text": text,
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        { "text": "Approve", "callback_data": approve_data },
+                        { "text": "Reject", "callback_data": reject_data },
+                    ]]
+                }
+            }),
+        )
+        .await
+    }
 
-        let body = serde_json::to_vec(&serde_json::json!({
-            "chat_id": chat,
-            "text": text,
-        }))
-        .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        self.post_and_validate(&client, url, headers, body, Some(token))
-            .await
+    /// Acknowledges a Telegram inline-keyboard callback query (`answerCallbackQuery`).
+    pub async fn answer_telegram_callback_query(
+        &self,
+        bot_token: &SecretString,
+        callback_query_id: &str,
+        text: &str,
+    ) -> Result<(), NotifierError> {
+        let cb_id = callback_query_id.trim();
+        if cb_id.is_empty() {
+            return Err(NotifierError::InvalidPayload(
+                "telegram callback_query_id must not be empty".to_owned(),
+            ));
+        }
+        self.post_telegram_json(
+            bot_token,
+            "answerCallbackQuery",
+            serde_json::json!({
+                "callback_query_id": cb_id,
+                "text": text,
+            }),
+        )
+        .await
     }
 
     async fn post_and_validate(
@@ -468,10 +569,134 @@ pub(crate) fn build_incident_notifications(
     out
 }
 
+/// Loads decrypted per-workspace Telegram `(bot_token, chat_id)` strictly from a short read TX.
+pub(crate) async fn load_workspace_telegram_credentials(
+    state: &crate::AppState,
+    workspace_id: WorkspaceId,
+) -> Option<(SecretString, String)> {
+    let mut tx = match crate::db::begin_workspace_tx(&state.pool, workspace_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(workspace_id = %workspace_id, error = %err, "failed to open workspace tx for telegram credentials");
+            return None;
+        }
+    };
+    let settings_opt: Option<sqlx::types::Json<serde_json::Value>> = match sqlx::query_scalar(
+        "SELECT settings FROM workspaces WHERE id = $1",
+    )
+    .bind(workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(workspace_id = %workspace_id, error = %err, "failed to read workspace settings for telegram credentials");
+            return None;
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        tracing::warn!(workspace_id = %workspace_id, error = %err, "failed to commit workspace tx for telegram credentials");
+        return None;
+    }
+
+    let raw = settings_opt.map_or_else(|| serde_json::json!({}), |j| j.0);
+    let decrypted = match crate::crypto::decrypt_settings_secrets(&state.crypto, workspace_id, &raw)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(workspace_id = %workspace_id, error = ?err, "failed to decrypt workspace telegram settings");
+            return None;
+        }
+    };
+
+    let non_empty = |key: &str| -> Option<String> {
+        decrypted
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let token = non_empty("telegram_bot_token")?;
+    let chat_id = non_empty("telegram_chat_id")?;
+    Some((SecretString::from(token), chat_id))
+}
+
+/// Best-effort post-commit helper to send an interactive Telegram 4-Eyes approval prompt if configured.
+pub(crate) async fn dispatch_telegram_approval_prompt(
+    state: &crate::AppState,
+    workspace_id: WorkspaceId,
+    approval_id: uuid::Uuid,
+    action_kind: &str,
+    target_id: &str,
+    reason: Option<&str>,
+) {
+    let Some((bot_token, chat_id)) = load_workspace_telegram_credentials(state, workspace_id).await
+    else {
+        return;
+    };
+    let reason_line = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| {
+            let scrubbed = common::InStreamRedactor::redact_str(r);
+            format!("\nReason: {scrubbed}")
+        })
+        .unwrap_or_default();
+    let scrubbed_target = common::InStreamRedactor::redact_str(target_id);
+    let msg = format!(
+        "4-Eyes Approval Required\nWorkspace: {workspace_id}\nAction: {action_kind}\nTarget: {scrubbed_target}\nRequest ID: {approval_id}{reason_line}"
+    );
+    let notifier = NotifierClient::from_config_for_trusted_telegram(&state.config);
+    if let Err(err) = notifier
+        .send_telegram_approval_prompt(&bot_token, &chat_id, &msg, workspace_id, approval_id)
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            approval_id = %approval_id,
+            error = %err,
+            "best-effort telegram 4-eyes prompt delivery failed"
+        );
+    }
+}
+
+/// Encodes Telegram inline-keyboard callback data in 47 bytes (`a|r:<22B-ws>:<22B-id>`, strictly `<= 64` bytes).
+pub fn encode_telegram_callback_data(
+    approve: bool,
+    workspace_id: WorkspaceId,
+    approval_id: uuid::Uuid,
+) -> String {
+    let op = if approve { "a" } else { "r" };
+    let ws_b64 = URL_SAFE_NO_PAD.encode(workspace_id.as_uuid().as_bytes());
+    let id_b64 = URL_SAFE_NO_PAD.encode(approval_id.as_bytes());
+    format!("{op}:{ws_b64}:{id_b64}")
+}
+
 fn sanitize_reqwest_error(err: reqwest::Error, redact_secret: Option<&str>) -> String {
     let raw = err.without_url().to_string();
     match redact_secret {
         Some(secret) if !secret.is_empty() => raw.replace(secret, "[REDACTED]"),
         _ => raw,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telegram_callback_data_fits_within_64_byte_bot_api_limit() {
+        let ws = WorkspaceId::new_v4();
+        let req = uuid::Uuid::new_v4();
+        let approve = encode_telegram_callback_data(true, ws, req);
+        let reject = encode_telegram_callback_data(false, ws, req);
+        assert!(approve.starts_with("a:"));
+        assert!(reject.starts_with("r:"));
+        assert_eq!(approve.len(), 47);
+        assert_eq!(reject.len(), 47);
+        assert!(approve.len() <= 64);
+        assert!(reject.len() <= 64);
     }
 }

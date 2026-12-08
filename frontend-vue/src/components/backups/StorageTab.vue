@@ -3,10 +3,11 @@ import { computed } from 'vue';
 import type { BackupPolicyDto, BackupStorageSummaryDto } from '@/api/backups';
 import type { WorkspaceSettingsDto } from '@/api/settings';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import StatusDot from '@/components/common/StatusDot.vue';
-import { backupDestLabel, formatBytes, formatUtcTimestamp } from '@/utils/format';
+import { backupDestLabel, computeRatioPct, formatBytes, formatRelativeTime, formatUtcTimestamp } from '@/utils/format';
 
 const props = withDefaults(
   defineProps<{
@@ -30,24 +31,32 @@ const emit = defineEmits<{
 const summaryStripItems = computed<SummaryStripItem[]>(() => {
   const s = props.summary;
   const failedCount = s?.failed_24h ?? null;
+  const verifiedRatio = s && s.total_snapshots > 0 ? computeRatioPct(s.verified_count, s.total_snapshots) : undefined;
   return [
     {
       key: 'bytes',
       label: 'Vault Compressed',
       value: s ? formatBytes(s.total_bytes_compressed) : '--',
       tone: 'neutral',
+      icon: 'database',
+      ...(destinationRows.value.length > 0 ? { subtitle: `${destinationRows.value.length} target(s)` } : {}),
     },
     {
       key: 'snapshots',
       label: 'Active Snapshots',
       value: s ? s.total_snapshots : '--',
       tone: 'neutral',
+      icon: 'layers',
     },
     {
       key: 'verified',
       label: 'Verified Snapshots',
       value: s ? s.verified_count : '--',
       tone: s && s.verified_count > 0 ? 'success' : 'neutral',
+      icon: 'shield',
+      ...(s && s.total_snapshots > 0 ? { subtitle: `${s.verified_count} / ${s.total_snapshots} verified` } : {}),
+      ratioTone: 'emerald',
+      ...(verifiedRatio !== undefined ? { ratio: verifiedRatio } : {}),
     },
     {
       key: 'failed',
@@ -55,12 +64,16 @@ const summaryStripItems = computed<SummaryStripItem[]>(() => {
       value: s ? s.failed_24h : '--',
       tone: failedCount !== null && failedCount > 0 ? 'danger' : 'neutral',
       pill: failedCount !== null && failedCount > 0,
+      icon: 'alert-triangle',
+      ...(failedCount && failedCount > 0 ? { subtitle: `${failedCount} failed` } : {}),
     },
     {
       key: 'last_verified',
       label: 'Last Verified',
       value: formatUtcTimestamp(s?.last_verified_at),
       tone: 'neutral',
+      icon: 'check-circle',
+      ...(s?.last_verified_at ? { subtitle: formatRelativeTime(s.last_verified_at) } : {}),
     },
   ];
 });
@@ -115,10 +128,15 @@ function formatFingerprint(pubKey: string): string {
       :rows="(destinationRows as unknown as Record<string, unknown>[])"
       :loading="loading"
       :error="error"
-      empty-title="Storage summary unmeasured"
-      empty-description="Storage metrics populate once backup policies and snapshots are recorded for this workspace."
       @retry="emit('retry')"
     >
+      <template #empty>
+        <EmptyState
+          icon="hard-drive"
+          title="Storage summary unmeasured"
+          description="Storage metrics appear after backup runs complete."
+        />
+      </template>
       <template #cell-dest_kind="{ row }">
         <span class="font-semibold">{{ backupDestLabel(String(row.dest_kind)) }}</span>
       </template>
@@ -134,65 +152,98 @@ function formatFingerprint(pubKey: string): string {
       </template>
     </OperationalTable>
 
-    <div class="storage-grid">
-      <section class="card storage-card">
-        <header class="card-head">
-          <h2 class="card-title">Edge-Node Write-Only S3 Posture</h2>
-          <StatusDot status="online" label="Write-Only IAM" />
-        </header>
-        <p class="card-desc">
-          Edge agents stream <code>zstd + X25519 + AES-256-GCM</code> <code>K8SBK1</code> chunks directly to S3 WORM using write-only IAM credentials (<code>s3:PutObject</code>, <code>s3:AbortMultipartUpload</code>, <code>s3:ListBucketMultipartUploads</code>) with explicit <code>Deny</code> on <code>GetObject</code>, <code>Delete*</code>, and <code>PutObjectRetention</code>.
-        </p>
-      </section>
-
-      <section class="card storage-card">
-        <header class="card-head">
-          <h2 class="card-title">Control-Plane Read-Only S3 Auditor</h2>
-          <StatusDot status="online" label="Verify Auditor" />
-        </header>
-        <p class="card-desc">
-          The control plane never stores decryption keys and holds a separate Read-Only S3 Auditor role (<code>s3:HeadObject</code>, range <code>s3:GetObject</code> 0..255 for header checks, streaming SHA-256 digest verification, and short-lived pre-signed GET URLs for recovery).
-        </p>
-      </section>
-
-      <section class="card storage-card full-span">
-        <header class="card-head">
+    <section class="card storage-card">
+      <header class="card-head">
+        <div class="card-title-group">
+          <span class="card-icon-badge" aria-hidden="true"><BaseIcon name="key-round" :size="14" /></span>
           <h2 class="card-title">Configured X25519 Public Keys</h2>
-          <span class="badge badge-neutral">
-            <BaseIcon name="key-round" :size="12" />
-            <span>Private Keys Stay Offline</span>
-          </span>
-        </header>
-        <p v-if="keyFingerprints.length === 0" class="card-desc">
-          No X25519 public keys configured yet. Add a policy or set a workspace default key in Settings.
-        </p>
-        <div v-else class="key-list">
-          <div v-for="(item, idx) in keyFingerprints" :key="`${item.label}-${idx}`" class="key-row">
-            <div>
-              <div class="font-semibold">{{ item.label }}</div>
-              <div class="sub-copy font-mono">{{ item.dest }}</div>
-            </div>
+        </div>
+        <span class="badge badge-neutral">
+          <BaseIcon name="key-round" :size="12" />
+          <span>Private Keys Stay Offline</span>
+        </span>
+      </header>
+      <EmptyState
+        v-if="keyFingerprints.length === 0"
+        compact
+        icon="key-round"
+        title="No X25519 public keys configured"
+        description="Add a backup policy or workspace key in Settings."
+      />
+      <div v-else class="key-list">
+        <div v-for="(item, idx) in keyFingerprints" :key="`${item.label}-${idx}`" class="key-row">
+          <div class="key-meta">
+            <div class="font-semibold">{{ item.label }}</div>
+            <div class="sub-copy font-mono">{{ item.dest }}</div>
+          </div>
+          <div class="key-fp-wrap">
             <code class="font-mono key-fp">{{ formatFingerprint(item.key) }}</code>
+            <CopyButton :value="item.key" size="xs" :aria-label="`Copy public key for ${item.label}`" />
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.storage-stack { display: flex; flex-direction: column; gap: 14px; }
-.storage-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.storage-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-.full-span { grid-column: 1 / -1; }
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.card-title { font-size: var(--text-title-sm); font-weight: 600; }
-.card-desc { font-size: var(--text-body-sm); color: var(--text-secondary); }
-.key-list { display: flex; flex-direction: column; gap: 8px; }
-.key-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); flex-wrap: wrap; }
-.sub-copy { font-size: 11px; color: var(--text-muted); }
-.key-fp { font-size: var(--text-caption); color: var(--text-primary); }
-@media (max-width: 767.98px) {
-  .storage-grid { grid-template-columns: 1fr; }
+.storage-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.storage-card {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background-color: var(--surface-2);
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
+  min-width: 0;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.card-title-group { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.card-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-tonal-subtle);
+  border: 1px solid var(--color-border-subtle);
+  color: var(--text-secondary);
+}
+.card-title { font-size: var(--text-title-sm); font-weight: 600; color: var(--text-primary); }
+.key-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--rounded-lg);
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-xs);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.key-meta { min-width: 0; }
+.sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
+.key-fp-wrap { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.key-fp {
+  padding: 4px 8px;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-field);
+  border: 1px solid var(--color-border-row);
+  font-size: var(--text-caption);
+  color: var(--text-primary);
 }
 </style>

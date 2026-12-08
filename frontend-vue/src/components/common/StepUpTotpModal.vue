@@ -74,23 +74,30 @@ function handleSubmit(): void {
   <Teleport to="body">
     <div
       v-if="open"
-      class="modal-backdrop stepup-backdrop"
+      class="modal-backdrop stepup-backdrop z-[140]"
       @click.self="!submitting && emit('cancel')"
     >
       <section
-        class="modal-dialog"
+        class="modal-dialog border-[var(--color-border-strong)] bg-[var(--bg-elevated)] shadow-[var(--shadow-drawer)]"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"
       >
-        <header class="modal-header">
-          <div class="modal-title-wrap">
-            <BaseIcon name="shield" :size="18" class="shield-icon" />
-            <h2 :id="titleId" class="modal-title">Step-Up TOTP Verification</h2>
+        <header class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-3">
+            <span
+              class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)]"
+              aria-hidden="true"
+            >
+              <BaseIcon name="shield" :size="16" />
+            </span>
+            <h2 :id="titleId" class="text-base font-semibold text-[var(--text-primary)]">
+              Step-Up TOTP Verification
+            </h2>
           </div>
           <button
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs icon-btn"
             aria-label="Cancel step-up verification"
             :disabled="submitting"
             @click="emit('cancel')"
@@ -99,23 +106,27 @@ function handleSubmit(): void {
           </button>
         </header>
 
-        <p class="modal-desc">
+        <p class="mt-3 text-[13px] text-[var(--text-secondary)]">
           Confirm a fresh 6-digit authenticator code (30s window) to authorize:
         </p>
 
-        <div class="target-summary">
-          <span class="summary-action">{{ actionSummary }}</span>
+        <div
+          class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-4 py-3"
+        >
+          <span class="text-[13px] font-semibold capitalize text-[var(--text-primary)]">
+            {{ actionSummary }}
+          </span>
           <span v-if="targetId || resourceId" class="badge badge-neutral font-mono">
             {{ targetId ?? resourceId }}
           </span>
         </div>
 
-        <div v-if="error" class="alert-banner modal-alert" role="alert">
+        <div v-if="error" class="alert-banner mt-3" role="alert">
           <BaseIcon name="alert-circle" :size="16" />
           <span>{{ error }}</span>
         </div>
 
-        <form class="stepup-form" @submit.prevent="handleSubmit">
+        <form class="mt-4 flex flex-col gap-4" @submit.prevent="handleSubmit">
           <div class="field-group">
             <label for="step-up-totp-code" class="field-label">
               6-Digit Authenticator Code
@@ -130,13 +141,13 @@ function handleSubmit(): void {
               maxlength="6"
               autocomplete="one-time-code"
               placeholder="000000"
-              class="input otp-input font-mono"
+              class="input h-10 max-md:h-11 max-md:min-h-11 text-center font-mono text-base tracking-[0.35em]"
               :aria-invalid="Boolean(error)"
               :disabled="submitting"
             />
           </div>
 
-          <div class="modal-actions">
+          <div class="flex flex-wrap justify-end gap-2">
             <button
               type="button"
               class="btn btn-secondary"
@@ -155,80 +166,3 @@ function handleSubmit(): void {
     </div>
   </Teleport>
 </template>
-
-<style scoped>
-.stepup-backdrop {
-  z-index: var(--z-stepup);
-}
-
-.modal-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.modal-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.shield-icon {
-  color: var(--color-primary);
-}
-
-.modal-title {
-  font-size: var(--text-title-sm);
-  font-weight: 600;
-}
-
-.modal-desc {
-  margin-top: 10px;
-  font-size: var(--text-body-sm);
-  color: var(--text-secondary);
-}
-
-.target-summary {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-surface-inset);
-  border: 1px solid var(--color-border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.summary-action {
-  font-size: var(--text-body-sm);
-  font-weight: 600;
-  text-transform: capitalize;
-}
-
-.modal-alert {
-  margin-top: 12px;
-}
-
-.stepup-form {
-  margin-top: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.otp-input {
-  height: 42px;
-  text-align: center;
-  font-size: var(--text-title-sm);
-  letter-spacing: 0.35em;
-}
-
-.modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-</style>

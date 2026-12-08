@@ -188,6 +188,7 @@ pub struct AppState {
     pub otlp_exporter: Option<Arc<OtlpExporter>>,
     pub otel_pg_sink: Arc<OtelPgSink>,
     pub backup_runtime: Arc<backups::BackupJobRuntime>,
+    pub rca_queue: alerts::rca::RcaQueue,
 }
 
 impl AppState {
@@ -291,6 +292,7 @@ impl AppState {
             otlp_exporter,
             otel_pg_sink,
             backup_runtime: Arc::new(backups::BackupJobRuntime::new()),
+            rca_queue: alerts::rca::RcaQueue::new(),
         })
     }
 }

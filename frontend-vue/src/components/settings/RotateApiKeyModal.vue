@@ -22,6 +22,7 @@ import type { ApiKeySummaryDto } from '@/api/settings';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import {
   formatChronoUtcRfc3339,
   formatRelativeTime,
@@ -312,14 +313,11 @@ async function handleRotate(): Promise<void> {
         <header class="modal-head">
           <div>
             <h2 :id="titleId" class="modal-title">Rotate API Key · {{ apiKey.label }}</h2>
-            <p class="modal-sub">
-              Issues a successor key while keeping {{ apiKey.key_preview }} valid during the grace window.
-            </p>
           </div>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs icon-btn"
             aria-label="Close modal"
             :disabled="submitting"
             @click="handleClose"
@@ -359,22 +357,25 @@ async function handleRotate(): Promise<void> {
           <div class="form-grid-2">
             <div class="field-group">
               <label :for="graceId" class="field-label">
-                Grace Window Seconds ({{ MIN_TOKEN_GRACE_SECS }}–{{ MAX_TOKEN_GRACE_SECS }})
+                Grace Window
               </label>
-              <input
-                :id="graceId"
-                v-model="graceSecsRaw"
-                data-testid="apikey-grace-input"
-                type="number"
-                :min="MIN_TOKEN_GRACE_SECS"
-                :max="MAX_TOKEN_GRACE_SECS"
-                step="1"
-                class="input input-sm font-mono"
-                :disabled="submitting"
-                :aria-invalid="Boolean(graceError)"
-                :aria-describedby="graceError ? graceErrId : undefined"
-                required
-              />
+              <div class="input-unit-group">
+                <input
+                  :id="graceId"
+                  v-model="graceSecsRaw"
+                  data-testid="apikey-grace-input"
+                  type="number"
+                  :min="MIN_TOKEN_GRACE_SECS"
+                  :max="MAX_TOKEN_GRACE_SECS"
+                  step="1"
+                  class="input font-mono"
+                  :disabled="submitting"
+                  :aria-invalid="Boolean(graceError)"
+                  :aria-describedby="graceError ? graceErrId : undefined"
+                  required
+                />
+                <span class="input-unit-addon">s</span>
+              </div>
               <span v-if="graceError" :id="graceErrId" class="field-err">{{ graceError }}</span>
             </div>
 
@@ -388,7 +389,7 @@ async function handleRotate(): Promise<void> {
                   v-model="expiresAtLocal"
                   data-testid="apikey-expires-at-input"
                   type="datetime-local"
-                  class="input input-sm font-mono"
+                  class="input font-mono"
                   :disabled="submitting"
                   :aria-invalid="Boolean(expiresError)"
                   :aria-describedby="expiresError ? expiresErrId : undefined"
@@ -396,7 +397,7 @@ async function handleRotate(): Promise<void> {
                 <button
                   v-if="expiresAtLocal"
                   type="button"
-                  class="btn btn-secondary btn-xs"
+                  class="btn btn-secondary"
                   :disabled="submitting"
                   @click="expiresAtLocal = ''"
                 >
@@ -483,8 +484,8 @@ async function handleRotate(): Promise<void> {
                 v-model="approvalRequestId"
                 data-testid="apikey-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000099"
+                class="input font-mono"
+                placeholder="Optional 4-Eyes UUID"
                 autocomplete="off"
                 :disabled="submitting"
                 :aria-invalid="Boolean(approvalError)"
@@ -531,14 +532,12 @@ async function handleRotate(): Promise<void> {
 
           <div class="token-reveal-row">
             <code class="token-code font-mono">{{ rotatedResult.api_key }}</code>
-            <button
-              type="button"
-              class="btn btn-secondary btn-xs"
-              @click="copyText('key', rotatedResult.api_key)"
-            >
-              <BaseIcon :name="copiedField === 'key' ? 'check' : 'copy'" :size="13" />
-              <span>{{ copiedField === 'key' ? 'Copied' : 'Copy' }}</span>
-            </button>
+            <CopyButton
+              :value="rotatedResult.api_key"
+              size="xs"
+              label="Copy"
+              aria-label="Copy rotated API key"
+            />
           </div>
 
           <p class="sub-copy font-mono">
@@ -548,7 +547,7 @@ async function handleRotate(): Promise<void> {
           <div class="modal-actions">
             <button
               type="button"
-              class="btn btn-primary btn-sm"
+              class="btn btn-primary"
               data-testid="apikey-rotate-done-btn"
               @click="handleClose"
             >
@@ -565,34 +564,33 @@ async function handleRotate(): Promise<void> {
 .rotate-ak-dialog { width: min(580px, 95vw); }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
-.rot-form, .issued-box { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.rot-form, .issued-box { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .is-preset-active { border-color: var(--focus-ring); background-color: var(--color-primary-subtle); }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.exp-row { display: flex; align-items: center; gap: 6px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.exp-row { display: flex; align-items: center; gap: 8px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .four-eyes-toggle-row { display: flex; justify-content: flex-start; }
-.four-eyes-panel { padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.gate-copy p { margin-top: 3px; }
-.helper-box { display: flex; flex-direction: column; gap: 6px; }
-.approval-actions-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gate-copy p { margin-top: 4px; }
+.helper-box { display: flex; flex-direction: column; gap: 8px; }
+.approval-actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .helper-json {
   margin: 0;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
@@ -601,7 +599,7 @@ async function handleRotate(): Promise<void> {
   word-break: break-all;
 }
 .created-apr-box {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-online-bg);
   border: 1px solid var(--color-border-subtle);
@@ -617,7 +615,7 @@ async function handleRotate(): Promise<void> {
 .token-code {
   flex: 1;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);

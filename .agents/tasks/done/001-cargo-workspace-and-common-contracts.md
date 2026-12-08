@@ -74,7 +74,7 @@ pub struct TunnelFrame {
 5. **`InStreamRedactor` Chunk-Boundary Carry-Over (`redactor.rs`)**:
    - Scrubs:
      - `Authorization: Bearer <token>` and JWT tokens (`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
-     - Database URI passwords (`postgres://user:secret@host` -> `postgres://user:[REDACTED]@host`)
+     - Database URI passwords (`postgres://user:<PASS>@host` -> `postgres://user:[REDACTED]@host`)
      - Cloud access keys (`AKIA[0-9A-Z]{16}`)
      - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` ... `-----END ... PRIVATE KEY-----`)
      - Key-value secret assignments (`password=`, `secret=`, `token=`, `api_key=`)
@@ -99,5 +99,5 @@ cargo fmt --all -- --check && cargo clippy --all-targets --all-features -- -D wa
 - [ ] Workspace compiles cleanly across `crates/common`, `crates/control-plane`, and `crates/k8s-agent` on Rust 2024 edition with zero clippy warnings.
 - [ ] Unit tests verify `TunnelFrame` encode/decode round-trip at `1_048_576` bytes and rejection at `1_048_577` bytes.
 - [ ] Unit tests verify `clamp_limit` defaults `None -> 50`, accepts `1` and `100`, and rejects `0` and `101`.
-- [ ] Unit tests verify `InStreamRedactor` redacts Bearer/JWT, `postgres://user:secret@`, `AKIA...`, PEM blocks, AND a token split across an `8 KB` boundary while preserving UTF-8 codepoints.
+- [ ] Unit tests verify `InStreamRedactor` redacts Bearer/JWT, `postgres://user:<PASS>@`, `AKIA...`, PEM blocks, AND a token split across an `8 KB` boundary while preserving UTF-8 codepoints.
 - [ ] Unit tests assert `Debug` output on `AgentCommand::RunRestore` prints `[REDACTED]` and never exposes key material.

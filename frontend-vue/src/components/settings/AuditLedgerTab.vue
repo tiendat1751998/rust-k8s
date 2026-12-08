@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AuditEventDto } from '@/api/settings';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import { formatUtcTimestamp } from '@/utils/format';
@@ -67,10 +68,15 @@ const columns: TableColumn[] = [
       :rows="(events as unknown as Record<string, unknown>[])"
       :loading="loading"
       :error="error"
-      empty-title="No audit events match"
-      empty-description="Append-only security and governance events appear here."
       @retry="emit('retry')"
     >
+      <template #empty>
+        <EmptyState
+          icon="file-text"
+          title="No audit events match"
+          description="Append-only security and governance events appear here."
+        />
+      </template>
       <template #cell-occurred_at="{ row }">{{ formatUtcTimestamp(asEvent(row).occurred_at) }}</template>
       <template #cell-actor="{ row }">
         <div class="cell-col">
@@ -103,7 +109,7 @@ const columns: TableColumn[] = [
         <div class="sub-copy font-mono">
           {{ asEvent(row).actor_email ?? 'System' }} · {{ formatUtcTimestamp(asEvent(row).occurred_at) }}
         </div>
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button type="button" class="btn btn-secondary btn-xs" @click="emit('inspect', asEvent(row))">
             Inspect Metadata
           </button>
@@ -121,10 +127,11 @@ const columns: TableColumn[] = [
 
 <style scoped>
 .audit-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
-.action-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.action-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; word-break: break-word; }
-.row-actions { display: flex; justify-content: flex-end; }
+.row-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .load-more-row { display: flex; justify-content: center; }
 </style>

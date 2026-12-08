@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schemaVersion": "3.1.0",
+  "schemaVersion": "3.5.0",
   "enabled": true,
   "orchestratorSourceGuard": {
     "enabled": true,
@@ -111,5 +111,31 @@
     "maxProdLines": 1600,
     "maxUiLines": 1200,
     "maxTestLines": 2400
+  },
+  "secretLeakGate": {
+    "extraBannedPatterns": [
+      {
+        "id": "SECRET_PROJECT_AGENT_TOKEN",
+        "regex": "(?<![A-Za-z0-9_])k8s[ae]_[A-Za-z0-9_\\-]{20,}",
+        "message": "Never hardcode k8s-agent auth/enrollment token literals (k8sa_/k8se_). Read from AGENT_AUTH_TOKEN / AGENT_ENROLL_TOKEN / AGENT_TOKEN_FILE or construct synthetic test tokens dynamically."
+      }
+    ]
+  },
+  "gitCommandSecretGate": {
+    "preferWorkspaceScanner": "scripts/secret-scan.py"
+  },
+  "noHardcodeGate": {
+    "extraBannedPatterns": [
+      {
+        "id": "HARDCODE_ORPHANED_DEFAULT_CONFIG",
+        "appliesToExtensions": [
+          ".rs"
+        ],
+        "exemptPathRegex": "",
+        "allowEscapeMarker": false,
+        "regex": "\\b(?:AppConfig|AgentConfig|MigratorCliConfig)::default\\(\\)",
+        "message": "Orphaned AppConfig/AgentConfig/MigratorCliConfig::default() wiring in production code is forbidden (LES-007). Construct validated config via from_env() and thread it from startup."
+      }
+    ]
   }
 }

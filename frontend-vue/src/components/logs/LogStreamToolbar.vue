@@ -4,6 +4,7 @@ import type { HostSummaryDto } from '@/api/hosts';
 import type { LogSourceInfoDto } from '@/api/logs';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { capitalizeLabel, formatBytes } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 export type LogStreamMode = 'live' | 'history';
 export type LogLevelFilter = 'ALL' | 'ERROR' | 'WARN' | 'INFO';
@@ -149,7 +150,7 @@ function toggleRotated(event: Event): void {
 <template>
   <div class="log-toolbar">
     <div class="toolbar-row">
-      <div class="segmented-control" role="group" aria-label="Log stream mode">
+      <div class="segmented-control log-segmented" role="group" aria-label="Log stream mode">
         <button
           type="button"
           class="segmented-btn"
@@ -170,38 +171,53 @@ function toggleRotated(event: Event): void {
       </div>
 
       <div class="select-wrap">
-        <label :for="nodeSelectId" class="sr-only">Node selector</label>
-        <select
+        <USelectMenu
           :id="nodeSelectId"
-          :value="nodeId"
-          class="select select-sm font-mono"
+          :model-value="nodeId"
+          :items="[{ value: 'all', label: 'All Nodes' }, ...hosts.map((h) => ({ value: h.id, label: `${h.hostname} (${capitalizeLabel(h.status)})` }))]"
+          value-key="value"
+          label-key="label"
+          :search-input="hosts.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Node selector"
-          @change="emit('update:nodeId', ($event.target as HTMLSelectElement).value)"
-        >
-          <option value="all">All Nodes</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">
-            {{ h.hostname }} ({{ capitalizeLabel(h.status) }})
-          </option>
-        </select>
+          data-testid="logs-node-select"
+          :ui="{
+            ...PAGE_SELECT_UI,
+            base: `${PAGE_SELECT_UI.base} max-md:h-11 max-md:min-h-11 min-w-[155px] rounded-[var(--rounded-md)] bg-[var(--bg-btn-tonal)] hover:bg-[var(--bg-btn-tonal-hover)] border-0 font-mono`,
+            content: 'z-[60] min-w-[190px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] rounded-[var(--rounded-md)] shadow-[var(--shadow-elevated)]',
+          }"
+          @update:model-value="emit('update:nodeId', String($event ?? 'all'))"
+        />
       </div>
 
       <div class="select-wrap source-select-wrap">
-        <label :for="sourceSelectId" class="sr-only">Source selector</label>
-        <select
+        <USelectMenu
           :id="sourceSelectId"
-          :value="source"
-          class="select select-sm font-mono"
+          :model-value="source"
+          :items="[
+            { value: 'all', label: 'All Sources' },
+            ...(!logSourcePaths.has('journalctl') ? [{ value: 'journalctl', label: 'Systemd Journal' }] : []),
+            ...logSources.map((src) => ({ value: src.path, label: `${src.path} (${formatBytes(src.active_bytes)} · ${src.rotated_segments} rotated)` })),
+            ...extraDiscoveredSources.map((s) => ({ value: s, label: s })),
+            ...(missingCustomSource ? [{ value: source, label: source }] : []),
+          ]"
+          value-key="value"
+          label-key="label"
+          :search-input="logSources.length + extraDiscoveredSources.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Source or service selector"
-          @change="emit('update:source', ($event.target as HTMLSelectElement).value)"
-        >
-          <option value="all">All Sources</option>
-          <option v-if="!logSourcePaths.has('journalctl')" value="journalctl">Systemd Journal</option>
-          <option v-for="src in logSources" :key="src.path" :value="src.path">
-            {{ src.path }} ({{ formatBytes(src.active_bytes) }} · {{ src.rotated_segments }} rotated)
-          </option>
-          <option v-for="s in extraDiscoveredSources" :key="s" :value="s">{{ s }}</option>
-          <option v-if="missingCustomSource" :value="source">{{ source }}</option>
-        </select>
+          data-testid="logs-source-select"
+          :ui="{
+            ...PAGE_SELECT_UI,
+            base: `${PAGE_SELECT_UI.base} max-md:h-11 max-md:min-h-11 min-w-[190px] rounded-[var(--rounded-md)] bg-[var(--bg-btn-tonal)] hover:bg-[var(--bg-btn-tonal-hover)] border-0 font-mono`,
+            content: 'z-[60] min-w-[240px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] rounded-[var(--rounded-md)] shadow-[var(--shadow-elevated)]',
+          }"
+          @update:model-value="emit('update:source', String($event ?? 'all'))"
+        />
       </div>
 
       <span
@@ -217,7 +233,7 @@ function toggleRotated(event: Event): void {
         </template>
       </span>
 
-      <div class="segmented-control" role="group" aria-label="Log level filter">
+      <div class="segmented-control log-segmented" role="group" aria-label="Log level filter">
         <button
           v-for="lvl in LEVELS"
           :key="lvl.value"
@@ -233,7 +249,7 @@ function toggleRotated(event: Event): void {
     </div>
 
     <div class="toolbar-row toolbar-history-row">
-      <div class="segmented-control" role="group" aria-label="Time window presets">
+      <div class="segmented-control log-segmented" role="group" aria-label="Time window presets">
         <button
           v-for="preset in TIME_PRESETS"
           :key="preset.value"
@@ -251,6 +267,7 @@ function toggleRotated(event: Event): void {
         <input
           :id="rotatedCheckId"
           type="checkbox"
+          class="ui-switch"
           :checked="includeRotated"
           data-testid="logs-include-rotated-checkbox"
           @change="toggleRotated"
@@ -289,7 +306,7 @@ function toggleRotated(event: Event): void {
         </div>
         <button
           type="button"
-          class="btn btn-secondary btn-xs"
+          class="btn btn-secondary btn-sm"
           data-testid="logs-apply-range-btn"
           @click="emit('apply-range')"
         >
@@ -317,7 +334,7 @@ function toggleRotated(event: Event): void {
         <div class="btn-cluster">
           <button
             type="button"
-            class="btn btn-secondary btn-sm"
+            class="btn btn-secondary btn-sm tonal-chip"
             :aria-pressed="showHistogram"
             @click="emit('update:showHistogram', !showHistogram)"
           >
@@ -325,7 +342,7 @@ function toggleRotated(event: Event): void {
           </button>
           <button
             type="button"
-            class="btn btn-secondary btn-sm"
+            class="btn btn-secondary btn-sm tonal-chip"
             :aria-pressed="wrapLines"
             @click="emit('update:wrapLines', !wrapLines)"
           >
@@ -334,7 +351,7 @@ function toggleRotated(event: Event): void {
           <button
             v-if="mode === 'live'"
             type="button"
-            class="btn btn-secondary btn-sm"
+            class="btn btn-secondary btn-sm tonal-chip"
             :aria-pressed="paused"
             @click="emit('toggle-pause')"
           >
@@ -343,7 +360,7 @@ function toggleRotated(event: Event): void {
           <button type="button" class="btn btn-ghost btn-sm" @click="emit('clear')">
             Clear
           </button>
-          <button type="button" class="btn btn-secondary btn-sm" @click="emit('export')">
+          <button type="button" class="btn btn-secondary btn-sm tonal-chip" @click="emit('export')">
             Export .txt
           </button>
         </div>
@@ -354,17 +371,30 @@ function toggleRotated(event: Event): void {
 
 <style scoped>
 .log-toolbar {
-  padding: 0 0 10px;
+  padding: 0 0 12px;
   border-bottom: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.log-segmented {
+  min-height: 32px;
+  gap: 4px;
+  background-color: var(--bg-tonal-subtle);
+  border-color: transparent;
+  border-radius: 999px;
+  padding: 2px;
+}
+
+.log-segmented :deep(.segmented-btn) {
+  border-radius: 999px;
+}
+
 .lvl-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .toolbar-row {
@@ -402,16 +432,38 @@ function toggleRotated(event: Event): void {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  border-color: transparent;
+  background-color: var(--bg-tonal-subtle);
+  border-radius: 999px;
 }
 
 .rotated-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  min-height: 32px;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background-color: var(--bg-tonal-subtle);
   font-size: var(--text-caption);
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
+}
+
+.tonal-chip {
+  border-color: transparent;
+  background-color: var(--bg-btn-tonal);
+  border-radius: 999px;
+}
+
+.tonal-chip:hover {
+  background-color: var(--bg-btn-tonal-hover);
+}
+
+.tonal-chip[aria-pressed='true'] {
+  background-color: var(--bg-pill-sky);
+  color: var(--fg-pill-sky);
 }
 
 .custom-range-row {
@@ -424,7 +476,7 @@ function toggleRotated(event: Event): void {
 .range-field {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
 }
 
 .range-lbl {
@@ -464,13 +516,17 @@ function toggleRotated(event: Event): void {
 .btn-cluster {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 @media (max-width: 767.98px) {
   .toolbar-actions {
     justify-content: flex-start;
+  }
+
+  .rotated-toggle {
+    min-height: 44px;
   }
 
   .select-wrap,

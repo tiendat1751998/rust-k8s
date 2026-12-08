@@ -550,7 +550,7 @@ async fn handle_agent_binary_frame(
             state.tunnel_hub.sync_cluster_heartbeat(session).await;
         }
         FrameKind::RpcResponse => {
-            let rpc = frame.decode_rpc_response()?;
+            let rpc = frame.decode_rpc_response_or_rpc_error()?;
             if !session.resolve_rpc(rpc.id, rpc.resp) {
                 tracing::debug!(node_id = %session.node_id, rpc_id = %rpc.id, "late or unknown RPC response");
             }

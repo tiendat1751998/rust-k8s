@@ -29,7 +29,19 @@ import StorageTab from '@/components/backups/StorageTab.vue';
 import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
 import BackupJobLogDrawer from '@/components/backups/BackupJobLogDrawer.vue';
 import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
-import { formatBytes, isAbortError } from '@/utils/format';
+import { computeRatioPct, formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
+
+const BACKUP_STATUS = {
+  SUCCEEDED: 'succeeded',
+  FAILED: 'failed',
+  QUEUED: 'queued',
+  RUNNING: 'running',
+} as const;
+
+const DEST_KIND = {
+  S3_WORM: 's3_worm',
+  LOCAL_NFS: 'local_nfs',
+} as const;
 
 type BackupsTab = 'snapshots' | 'policies' | 'storage';
 
@@ -117,7 +129,9 @@ const restorePolicy = computed(() =>
 );
 
 const hasActiveRuns = computed(() =>
-  runs.value.some((r) => r.status === 'queued' || r.status === 'running'),
+  runs.value.some(
+    (r) => r.status === BACKUP_STATUS.QUEUED || r.status === BACKUP_STATUS.RUNNING,
+  ),
 );
 
 watch(hasActiveRuns, (active, prevActive) => {
@@ -135,28 +149,73 @@ watch(hasActiveRuns, (active, prevActive) => {
 });
 
 const summaryItems = computed<SummaryStripItem[]>(() => {
-  const succeeded = runs.value.filter((r) => r.status === 'succeeded').length;
-  const failed = runs.value.filter((r) => r.status === 'failed').length;
+  const succeeded = runs.value.filter((r) => r.status === BACKUP_STATUS.SUCCEEDED).length;
+  const failed = runs.value.filter((r) => r.status === BACKUP_STATUS.FAILED).length;
+  const verified = runs.value.filter((r) => Boolean(r.verified_at)).length;
   const enabledPols = policies.value.filter((p) => p.enabled).length;
-  const s3Count = policies.value.filter((p) => p.dest_kind === 's3_worm').length;
-  const nfsCount = policies.value.filter((p) => p.dest_kind === 'local_nfs').length;
+  const autoVerifyPols = policies.value.filter((p) => p.auto_verify ?? true).length;
+  const s3Count = policies.value.filter((p) => p.dest_kind === DEST_KIND.S3_WORM).length;
+  const nfsCount = policies.value.filter((p) => p.dest_kind === DEST_KIND.LOCAL_NFS).length;
   const totalBytes = storageSummary.value
     ? storageSummary.value.total_bytes_compressed
     : runs.value.reduce((acc, r) => acc + (r.bytes_compressed ?? 0), 0);
+  const pausedPols = policies.value.length - enabledPols;
+  const runSubtitle =
+    runs.value.length > 0
+      ? failed > 0
+        ? `${failed} failed · ${verified} verified`
+        : verified > 0
+          ? `${verified} verified`
+          : undefined
+      : undefined;
+  const policySubtitle =
+    policies.value.length > 0
+      ? [
+          autoVerifyPols > 0 ? `${autoVerifyPols} auto-verify` : '',
+          pausedPols > 0 ? `${pausedPols} paused` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined
+      : undefined;
+  const bytesSubtitle = storageSummary.value?.last_verified_at
+    ? `Last verified ${formatRelativeTime(storageSummary.value.last_verified_at)}`
+    : undefined;
+
   return [
     {
       key: 'runs',
       label: 'Succeeded Runs',
       value: `${succeeded} / ${runs.value.length}`,
       tone: failed > 0 ? 'warning' : succeeded > 0 ? 'success' : 'neutral',
+      icon: 'database',
+      ...(runSubtitle ? { subtitle: runSubtitle } : {}),
+      ratioTone: 'emerald',
+      ...(runs.value.length > 0 ? { ratio: computeRatioPct(succeeded, runs.value.length) } : {}),
     },
-    { key: 'policies', label: 'Active Policies', value: `${enabledPols} / ${policies.value.length}`, tone: 'neutral' },
-    { key: 'dests', label: 'Destinations', value: `${s3Count} S3 / ${nfsCount} NFS`, tone: 'neutral' },
+    {
+      key: 'policies',
+      label: 'Active Policies',
+      value: `${enabledPols} / ${policies.value.length}`,
+      tone: enabledPols > 0 ? 'success' : 'neutral',
+      icon: 'shield',
+      ...(policySubtitle ? { subtitle: policySubtitle } : {}),
+      ratioTone: 'sky',
+      ...(policies.value.length > 0 ? { ratio: computeRatioPct(enabledPols, policies.value.length) } : {}),
+    },
+    {
+      key: 'dests',
+      label: 'Destinations',
+      value: `${s3Count} S3 / ${nfsCount} NFS`,
+      tone: 'neutral',
+      icon: 'hard-drive',
+    },
     {
       key: 'bytes',
       label: 'Total Compressed',
       value: totalBytes > 0 ? formatBytes(totalBytes) : storageSummary.value ? '0 B' : '--',
       tone: 'neutral',
+      icon: 'layers',
+      ...(bytesSubtitle ? { subtitle: bytesSubtitle } : {}),
     },
   ];
 });
@@ -405,11 +464,16 @@ onUnmounted(() => {
 
 <template>
   <div class="view-container">
-    <PageHeader
-      title="Backups"
-      description="PostgreSQL, MySQL/MariaDB, MongoDB, Valkey, and Volume Directory backups with env:* secret refs, X25519+AES-256-GCM, and S3 WORM / NFS targets."
-    >
+    <PageHeader title="Backups">
       <template #actions>
+        <router-link
+          to="/hosts?tab=pg-ha"
+          class="btn btn-secondary btn-sm"
+          data-testid="backups-pg-ha-link"
+        >
+          <BaseIcon name="database" :size="14" />
+          <span>PG HA Replication</span>
+        </router-link>
         <button
           v-if="auth.isAdmin && activeTab === 'policies'"
           type="button"
@@ -526,8 +590,9 @@ onUnmounted(() => {
 <style scoped>
 .notice-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg);
-  border: 1px solid var(--color-border-subtle); font-size: var(--text-caption);
+  padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg);
+  border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular);
+  font-size: var(--text-caption);
 }
 .err-copy { flex: 1; }
 </style>

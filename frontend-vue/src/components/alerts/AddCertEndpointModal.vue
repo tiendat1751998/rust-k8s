@@ -118,16 +118,11 @@ async function submitEndpoint(): Promise<void> {
         data-testid="add-cert-endpoint-dialog"
       >
         <header class="modal-head">
-          <div>
-            <h2 :id="titleId" class="modal-title">Monitor HTTPS Endpoint</h2>
-            <p class="modal-sub">
-              SSRF-hardened TLS leaf certificate probe (port 443 or explicit HTTPS port).
-            </p>
-          </div>
+          <h2 :id="titleId" class="modal-title">Monitor HTTPS Endpoint</h2>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs icon-btn"
             aria-label="Close modal"
             :disabled="submitting"
             @click="handleClose"
@@ -153,7 +148,7 @@ async function submitEndpoint(): Promise<void> {
               v-model="name"
               data-testid="cert-endpoint-name-input"
               type="text"
-              class="input input-sm"
+              class="input"
               :maxlength="MAX_CERT_ENDPOINT_NAME_LEN"
               placeholder="prod-ingress-gateway"
               :disabled="submitting"
@@ -174,7 +169,7 @@ async function submitEndpoint(): Promise<void> {
               v-model="url"
               data-testid="cert-endpoint-url-input"
               type="url"
-              class="input input-sm font-mono"
+              class="input font-mono"
               :maxlength="MAX_CERT_ENDPOINT_URL_LEN"
               placeholder="https://api.example.com"
               :disabled="submitting"
@@ -185,9 +180,6 @@ async function submitEndpoint(): Promise<void> {
             />
             <span v-if="dirtyUrl && urlError" :id="urlErrId" class="field-err">
               {{ urlError }}
-            </span>
-            <span class="helper-copy">
-              Must begin with <code>https://</code>; private/metadata IPs are blocked unless explicitly allowlisted.
             </span>
           </div>
 
@@ -220,11 +212,9 @@ async function submitEndpoint(): Promise<void> {
 .cert-ep-dialog { width: min(480px, 95vw); }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
-.cert-ep-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
+.cert-ep-form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.helper-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 </style>

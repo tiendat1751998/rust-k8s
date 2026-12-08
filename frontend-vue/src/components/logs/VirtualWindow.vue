@@ -193,7 +193,7 @@ onUnmounted(() => {
   overflow-x: auto;
   font-size: 12px;
   line-height: 1.5;
-  padding: 6px 0;
+  padding: 8px 0;
 }
 
 .terminal-empty {
@@ -217,7 +217,7 @@ onUnmounted(() => {
 .log-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   padding: 0 12px;
   white-space: nowrap;
   cursor: pointer;
@@ -268,11 +268,12 @@ onUnmounted(() => {
 
 .log-source {
   border: 0;
-  padding: 1px 6px;
+  padding: 2px 8px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-surface-inset);
   color: var(--color-badge-docker-fg);
   font-size: 11px;
+  line-height: 1.3;
   flex-shrink: 0;
   max-width: 210px;
   overflow: hidden;
@@ -290,7 +291,7 @@ onUnmounted(() => {
 
 .redacted-chip {
   display: inline-block;
-  padding: 0 5px;
+  padding: 0 4px;
   margin: 0 1px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-warning-bg);
@@ -303,7 +304,7 @@ onUnmounted(() => {
 .resume-pill {
   position: absolute;
   right: 16px;
-  bottom: 14px;
+  bottom: 16px;
   box-shadow: var(--shadow-elevated);
 }
 </style>

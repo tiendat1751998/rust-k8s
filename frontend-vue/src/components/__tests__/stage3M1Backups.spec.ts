@@ -223,40 +223,41 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     });
     await nextTick();
 
-    const driverSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="policy-driver-select"]');
-    expect(driverSelect).not.toBeNull();
-    expect(Array.from(driverSelect?.options ?? []).map((o) => o.value)).toEqual([
-      'postgres',
-      'mysql',
-      'mongodb',
-      'valkey',
-      'volume_dir',
-    ]);
+    const selectNuxtOptionInBody = async (triggerSelector: string, optionLabel: string) => {
+      const trigger = document.body.querySelector<HTMLElement>(triggerSelector);
+      expect(trigger).not.toBeNull();
+      trigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await nextTick();
+      const option = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+        (el) => el.textContent?.trim() === optionLabel,
+      );
+      expect(option).toBeDefined();
+      option?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flushPromises();
+    };
+
+    const driverTrigger = document.body.querySelector<HTMLElement>('[data-testid="policy-driver-select"]');
+    expect(driverTrigger).not.toBeNull();
+    driverTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await nextTick();
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).map((o) => o.textContent?.trim()),
+    ).toEqual(['PostgreSQL', 'MySQL / MariaDB', 'MongoDB', 'Valkey / Redis', 'Volume Directory']);
+    driverTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
     expect(document.body.textContent).not.toContain('pg_dump');
 
     // MongoDB shows mongo_oplog + replica options, hides mysql options
-    if (driverSelect) {
-      driverSelect.value = 'mongodb';
-      driverSelect.dispatchEvent(new Event('change'));
-    }
-    await nextTick();
+    await selectNuxtOptionInBody('[data-testid="policy-driver-select"]', 'MongoDB');
     expect(document.body.querySelector('[data-testid="policy-mongo-oplog"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="policy-mysql-gtid-off"]')).toBeNull();
 
     // Valkey hides replica/mysql/mongo options and enforces valkey target syntax
-    if (driverSelect) {
-      driverSelect.value = 'valkey';
-      driverSelect.dispatchEvent(new Event('change'));
-    }
-    await nextTick();
+    await selectNuxtOptionInBody('[data-testid="policy-driver-select"]', 'Valkey / Redis');
     expect(document.body.querySelector('[data-testid="policy-prefer-replica"]')).toBeNull();
 
     // Switch to MySQL and configure Docker target, GTID/DEFINER, timeout, bwlimit, auto_verify=false, and GFS
-    if (driverSelect) {
-      driverSelect.value = 'mysql';
-      driverSelect.dispatchEvent(new Event('change'));
-    }
-    await nextTick();
+    await selectNuxtOptionInBody('[data-testid="policy-driver-select"]', 'MySQL / MariaDB');
     expect(document.body.querySelector('[data-testid="policy-mysql-gtid-off"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="policy-mongo-oplog"]')).toBeNull();
 
@@ -339,11 +340,7 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     await nextTick();
 
     setInput('[data-testid="policy-bwlimit-input"]', '');
-    const editDriver = document.body.querySelector<HTMLSelectElement>('[data-testid="policy-driver-select"]');
-    if (editDriver) {
-      editDriver.value = 'postgres';
-      editDriver.dispatchEvent(new Event('change'));
-    }
+    await selectNuxtOptionInBody('[data-testid="policy-driver-select"]', 'PostgreSQL');
     setInput('[data-testid="policy-target-input"]', 'prod_pg');
     await nextTick();
     document.body.querySelector('#backup-policy-form')?.dispatchEvent(new Event('submit', { cancelable: true }));
@@ -670,12 +667,17 @@ describe('Stage 3 M1 Enterprise Backups Console (T021)', () => {
     await nextTick();
     expect(document.body.querySelector('[data-testid="restore-destructive-warning"]')).toBeNull();
 
-    // Cross-node select
-    const nodeSelect = document.body.querySelector<HTMLSelectElement>('[data-testid="restore-target-node"]');
-    if (nodeSelect) {
-      nodeSelect.value = 'node-2';
-      nodeSelect.dispatchEvent(new Event('change'));
-    }
+    // Cross-node select via <USelect>
+    const nodeTrigger = document.body.querySelector<HTMLElement>('[data-testid="restore-target-node"]');
+    expect(nodeTrigger).not.toBeNull();
+    nodeTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await nextTick();
+    const nodeOpt = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (el) => el.textContent?.trim() === 'db-02',
+    );
+    expect(nodeOpt).toBeDefined();
+    nodeOpt?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushPromises();
 
     // Invalid approval UUID blocks submit; valid UUID passes
     const approvalInput = document.body.querySelector<HTMLInputElement>('[data-testid="restore-approval-request-id"]');

@@ -4,6 +4,7 @@ import { getBackupRun, type BackupPolicyDto, type BackupRunDto } from '@/api/bac
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import {
   backupDestLabel,
   backupDriverLabel,
@@ -208,7 +209,7 @@ onUnmounted(() => {
       <button
         v-if="activeRun"
         type="button"
-        class="btn btn-ghost btn-xs"
+        class="btn btn-ghost btn-sm icon-btn w-8 h-8 max-md:h-11 max-md:w-11"
         aria-label="Refresh job logs"
         @click="pollSingleRun"
       >
@@ -285,7 +286,14 @@ onUnmounted(() => {
         </div>
         <div v-if="activeRun.artifact_uri" class="kv-row">
           <dt>Artifact URI</dt>
-          <dd class="font-mono break-all">{{ activeRun.artifact_uri }}</dd>
+          <dd class="font-mono break-all uri-copy-wrap">
+            <span>{{ activeRun.artifact_uri }}</span>
+            <CopyButton
+              :value="activeRun.artifact_uri"
+              size="xs"
+              aria-label="Copy artifact URI"
+            />
+          </dd>
         </div>
       </dl>
 
@@ -313,14 +321,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.log-drawer-stack { display: flex; flex-direction: column; gap: 14px; }
+.log-drawer-stack { display: flex; flex-direction: column; gap: 16px; }
 .badge-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .unverified-copy { font-size: var(--text-caption); color: var(--text-muted); }
 .progress-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
@@ -345,24 +353,25 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--color-border-subtle);
   font-size: var(--text-caption);
 }
 .kv-row dt { color: var(--text-muted); flex-shrink: 0; }
 .kv-row dd { margin: 0; color: var(--text-primary); text-align: right; }
+.uri-copy-wrap { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .break-all { word-break: break-all; }
-.meta-block { display: flex; flex-direction: column; gap: 6px; }
+.meta-block { display: flex; flex-direction: column; gap: 8px; }
 .meta-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .meta-label { margin: 0; font-size: 11px; font-weight: 600; color: var(--text-muted); }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .meta-pre {
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   max-height: 260px;
   overflow-y: auto;

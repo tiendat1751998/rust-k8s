@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { apiClient, requireWorkspaceId } from '@/api/client';
 import {
   deleteCluster,
   deleteHost,
@@ -12,42 +11,97 @@ import {
   type ClusterSummaryDto,
   type HostSummaryDto,
 } from '@/api/hosts';
-import { getWorkspaceSettings } from '@/api/settings';
 import {
-  fetchOverviewMetrics,
-  type NodeMetricsSummary,
-  type OverviewMetricsResponse,
-} from '@/api/telemetry';
+  deletePgHaCluster,
+  inspectPgHaCluster,
+  listPgHaClusters,
+  type PgHaClusterDto,
+} from '@/api/pgHa';
+import { fetchOverviewMetrics, type NodeMetricsSummary, type OverviewMetricsResponse } from '@/api/telemetry';
+import { getWorkspaceSettings } from '@/api/settings';
+import { apiClient, requireWorkspaceId } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import MetricBar from '@/components/common/MetricBar.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
-import ConfigDriftTab from '@/components/hosts/ConfigDriftTab.vue';
 import RotateHostTokenModal from '@/components/hosts/RotateHostTokenModal.vue';
-import {
-  buildWsUrl,
-  clusterAuthModeLabel,
-  clusterConnectionModeLabel,
-  clusterKindLabel,
-  computeRatioPct,
-  formatMemoryPair,
-  formatPct,
-  formatRelativeTime,
-  formatRttMs,
-  runtimeBadgeClass,
-  runtimeLabel,
-} from '@/utils/format';
+import ConfigDriftTab from '@/components/hosts/ConfigDriftTab.vue';
+import PgHaTab from '@/components/hosts/PgHaTab.vue';
+import PgHaClusterModal from '@/components/hosts/PgHaClusterModal.vue';
+import PromotePgStandbyModal from '@/components/hosts/PromotePgStandbyModal.vue';
+import K8sNodeRescueDrawer, { type RescueEvidenceTab } from '@/components/hosts/K8sNodeRescueDrawer.vue';
+import K8sRemediateModal from '@/components/hosts/K8sRemediateModal.vue';
+import { DEFAULT_SYSTEMD_UNITS, type RescueModalTarget } from '@/api/k8sRescue';
+import { buildWsUrl, computeRatioPct, formatMemoryPair, formatPct, formatRelativeTime, formatRttMs, isAbortError } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
-type HostsWorkbench = 'inventory' | 'drift';
+const pageSelectUi = { ...PAGE_SELECT_UI };
+
+const HOSTS_TAB = {
+  HOSTS: 'hosts',
+  CLUSTERS: 'clusters',
+  DRIFT: 'drift',
+  PG_HA: 'pg-ha',
+} as const;
+
+type HostsTab = (typeof HOSTS_TAB)[keyof typeof HOSTS_TAB];
+
+const HOST_STATE = {
+  ALL: 'all',
+  ONLINE: 'online',
+  DEGRADED: 'degraded',
+  OFFLINE: 'offline',
+} as const;
+
+const RUNTIME_KIND = {
+  ALL: 'all',
+  BARE_METAL: 'bare_metal',
+  DOCKER: 'docker',
+  DOCKER_SWARM: 'docker_swarm',
+  KUBERNETES: 'kubernetes',
+} as const;
+
+const CLUSTER_MODE = {
+  DIRECT: 'direct',
+  AGENT_TUNNEL: 'agent_tunnel',
+} as const;
+
+const RUNTIME_FILTER_ITEMS = [
+  { value: RUNTIME_KIND.ALL, label: 'All Runtimes' },
+  { value: RUNTIME_KIND.BARE_METAL, label: 'Linux' },
+  { value: RUNTIME_KIND.DOCKER, label: 'Docker' },
+  { value: RUNTIME_KIND.DOCKER_SWARM, label: 'Swarm' },
+  { value: RUNTIME_KIND.KUBERNETES, label: 'Kubernetes' },
+];
+
+const STATUS_FILTER_ITEMS = [
+  { value: HOST_STATE.ALL, label: 'All Statuses' },
+  { value: HOST_STATE.ONLINE, label: 'Online' },
+  { value: HOST_STATE.DEGRADED, label: 'Degraded' },
+  { value: HOST_STATE.OFFLINE, label: 'Offline' },
+];
+
+const MENU_UI = {
+  content: 'z-[60] min-w-[165px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
+};
+
+function normalizeHostsTab(raw: unknown): HostsTab {
+  if (raw === HOSTS_TAB.CLUSTERS) return HOSTS_TAB.CLUSTERS;
+  if (raw === HOSTS_TAB.DRIFT) return HOSTS_TAB.DRIFT;
+  if (raw === HOSTS_TAB.PG_HA) return HOSTS_TAB.PG_HA;
+  return HOSTS_TAB.HOSTS;
+}
 
 const route = useRoute();
 const router = useRouter();
@@ -55,55 +109,70 @@ const auth = useAuthStore();
 const app = useAppStore();
 const terminalStore = useTerminalStore();
 
-const workbench = ref<HostsWorkbench>(route.query.tab === 'drift' ? 'drift' : 'inventory');
-const activeTab = ref<string>(route.query.tab === 'clusters' ? 'clusters' : 'hosts');
-const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
-const rotateTokenHost = ref<HostSummaryDto | null>(null);
+const activeTab = ref<HostsTab>(normalizeHostsTab(route.query.tab));
 const hosts = ref<HostSummaryDto[]>([]);
 const clusters = ref<ClusterSummaryDto[]>([]);
+const pgHaClusters = ref<PgHaClusterDto[]>([]);
 const overview = ref<OverviewMetricsResponse | null>(null);
 const loading = ref(true);
-const actionNotice = ref<string | null>(null);
+const pgHaLoading = ref(false);
+const testingClusterId = ref<string | null>(null);
+const openingPtyHostId = ref<string | null>(null);
+const pgHaBusyId = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
+const pgHaError = ref<string | null>(null);
+const actionNotice = ref<string | null>(null);
+const requireFourEyes = ref(false);
 const search = ref('');
-const runtimeFilter = ref('all');
-const statusFilter = ref('all');
+const runtimeFilter = ref<(typeof RUNTIME_KIND)[keyof typeof RUNTIME_KIND]>(RUNTIME_KIND.ALL);
+const statusFilter = ref<(typeof HOST_STATE)[keyof typeof HOST_STATE]>(HOST_STATE.ALL);
 const viewMode = ref<'table' | 'cards'>('table');
 const enrollModalOpen = ref(false);
 const clusterModalOpen = ref(false);
 const editingCluster = ref<ClusterSummaryDto | null>(null);
-const requireFourEyes = ref(false);
+const pgHaModalOpen = ref(false);
+const editingPgHaCluster = ref<PgHaClusterDto | null>(null);
+const promoteTargetCluster = ref<PgHaClusterDto | null>(null);
 const detailHost = ref<HostSummaryDto | null>(null);
-const openingPtyHostId = ref<string | null>(null);
-const testingClusterId = ref<string | null>(null);
+const rotateTokenHost = ref<HostSummaryDto | null>(null);
+const rescueHost = ref<HostSummaryDto | null>(null);
+const rescueDrawerOpts = ref<{ tab: RescueEvidenceTab; unit: string; checkSystemd: boolean }>({
+  tab: 'pods',
+  unit: DEFAULT_SYSTEMD_UNITS[0],
+  checkSystemd: false,
+});
+const rescueDrawerRef = ref<InstanceType<typeof K8sNodeRescueDrawer> | null>(null);
+const remediateTarget = ref<RescueModalTarget | null>(null);
+const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
 
 let controller: AbortController | null = null;
+let pgHaController: AbortController | null = null;
 let loadEpoch = 0;
+let pgHaEpoch = 0;
 
-const asHost = (row: Record<string, unknown>): HostSummaryDto => row as unknown as HostSummaryDto;
-const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as unknown as ClusterSummaryDto;
+if (route.query.tab === 'inventory') {
+  void router.replace({ query: { ...route.query, tab: HOSTS_TAB.HOSTS } });
+}
 
 watch(
   () => route.query.tab,
   (q) => {
-    workbench.value = q === 'drift' ? 'drift' : 'inventory';
-    if (q === 'hosts' || q === 'clusters') activeTab.value = q;
+    const normalized = normalizeHostsTab(q);
+    activeTab.value = normalized;
+    if (q === 'inventory') {
+      void router.replace({ query: { ...route.query, tab: HOSTS_TAB.HOSTS } });
+    }
+    if (normalized === HOSTS_TAB.PG_HA) {
+      void loadPgHaClusters();
+    }
   },
 );
-
-async function selectWorkbench(next: HostsWorkbench): Promise<void> {
-  workbench.value = next;
-  const targetTab = next === 'drift' ? 'drift' : 'inventory';
-  if (route.query.tab !== targetTab) {
-    await router.replace({ query: { ...route.query, tab: targetTab } });
-  }
-}
 
 watch(
   () => route.query.enroll,
   (q) => {
     if (q === '1' && auth.isAdmin) {
-      activeTab.value = 'hosts';
+      activeTab.value = HOSTS_TAB.HOSTS;
       enrollModalOpen.value = true;
     }
   },
@@ -116,13 +185,20 @@ const metricsByNode = computed(() => {
   return map;
 });
 
-const filteredHosts = computed(() => {
+type HostRow = HostSummaryDto & { cpu_pct: number | null };
+
+const filteredHosts = computed<HostRow[]>(() => {
   const q = search.value.trim().toLowerCase();
-  return hosts.value.filter((h) => {
-    if (runtimeFilter.value !== 'all' && h.runtime_kind !== runtimeFilter.value) return false;
-    if (statusFilter.value !== 'all' && h.status !== statusFilter.value) return false;
-    return !q || h.hostname.toLowerCase().includes(q) || (h.os_arch ?? '').toLowerCase().includes(q);
-  });
+  return hosts.value
+    .filter((h) => {
+      if (runtimeFilter.value !== RUNTIME_KIND.ALL && h.runtime_kind !== runtimeFilter.value) return false;
+      if (statusFilter.value !== HOST_STATE.ALL && h.status !== statusFilter.value) return false;
+      return !q || h.hostname.toLowerCase().includes(q) || (h.os_arch ?? '').toLowerCase().includes(q);
+    })
+    .map((h) => ({
+      ...h,
+      cpu_pct: h.status === HOST_STATE.OFFLINE ? null : (metricsByNode.value.get(h.id)?.cpu_pct ?? null),
+    }));
 });
 
 const filteredClusters = computed(() => {
@@ -134,46 +210,96 @@ const filteredClusters = computed(() => {
 
 const avgRttMs = computed(() => {
   const valid = hosts.value
-    .filter((h) => h.status !== 'offline' && typeof h.tunnel_rtt_ms === 'number')
+    .filter((h) => h.status !== HOST_STATE.OFFLINE && typeof h.tunnel_rtt_ms === 'number')
     .map((h) => h.tunnel_rtt_ms as number);
   return valid.length === 0 ? null : Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
 });
 
+const CLUSTER_HEALTHY = 'healthy' as const;
+
 const summaryItems = computed<SummaryStripItem[]>(() => {
-  const online = hosts.value.filter((h) => h.status === 'online').length;
+  const online = hosts.value.filter((h) => h.status === HOST_STATE.ONLINE).length;
   const total = hosts.value.length;
   const memPct = computeRatioPct(overview.value?.total_mem_used_bytes, overview.value?.total_mem_total_bytes);
+  const healthyClusters = clusters.value.filter((c) => c.status === CLUSTER_HEALTHY).length;
   return [
-    { key: 'hosts', label: 'Hosts Online', value: `${online} / ${total}`, tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning' },
-    { key: 'rtt', label: 'Avg Tunnel RTT', value: formatRttMs(avgRttMs.value), tone: 'neutral' },
-    { key: 'cpu', label: 'Fleet CPU', value: formatPct(overview.value?.avg_cpu_pct), tone: 'neutral' },
-    { key: 'mem', label: 'Fleet Memory', value: formatPct(memPct), tone: 'neutral' },
-    { key: 'clusters', label: 'Clusters', value: clusters.value.length, tone: 'neutral' },
+    {
+      key: 'hosts',
+      label: 'Hosts Online',
+      value: `${online} / ${total}`,
+      tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning',
+      icon: 'server',
+      subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined,
+      ratio: total > 0 ? Math.round((online / total) * 100) : null,
+      ratioTone: 'emerald',
+    },
+    {
+      key: 'rtt',
+      label: 'Avg Tunnel RTT',
+      value: formatRttMs(avgRttMs.value),
+      tone: 'neutral',
+      icon: 'activity',
+    },
+    {
+      key: 'cpu',
+      label: 'Fleet CPU',
+      value: formatPct(overview.value?.avg_cpu_pct),
+      tone: 'neutral',
+      icon: 'cpu',
+      ratio: overview.value?.avg_cpu_pct ?? null,
+      ratioTone: 'auto',
+    },
+    {
+      key: 'mem',
+      label: 'Fleet Memory',
+      value: formatPct(memPct),
+      tone: 'neutral',
+      icon: 'hard-drive',
+      subtitle: overview.value?.total_mem_total_bytes
+        ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes)
+        : undefined,
+      ratio: memPct,
+      ratioTone: 'auto',
+    },
+    {
+      key: 'clusters',
+      label: 'Clusters',
+      value: clusters.value.length,
+      tone: 'neutral',
+      icon: 'layers',
+      subtitle: clusters.value.length > 0
+        ? `${healthyClusters} healthy · ${pgHaClusters.value.length} PG HA`
+        : pgHaClusters.value.length > 0
+          ? `${pgHaClusters.value.length} PG HA`
+          : undefined,
+    },
   ];
 });
 
 const tabs = computed(() => [
-  { id: 'hosts', label: 'Linux & Agent Nodes', count: hosts.value.length },
-  { id: 'clusters', label: 'Kubernetes & Swarm Clusters', count: clusters.value.length },
+  { id: HOSTS_TAB.HOSTS, label: 'Linux & Agent Nodes', count: hosts.value.length },
+  { id: HOSTS_TAB.CLUSTERS, label: 'Kubernetes & Swarm Clusters', count: clusters.value.length },
+  { id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' },
+  { id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length },
 ]);
 
 const hostColumns: TableColumn[] = [
-  { key: 'host', label: 'Host / Agent' },
-  { key: 'tunnel', label: 'Tunnel Endpoint' },
-  { key: 'status', label: 'Status' },
-  { key: 'runtime', label: 'Runtime' },
-  { key: 'resources', label: 'CPU / Mem', mono: true },
-  { key: 'rtt', label: 'RTT / Checked', mono: true },
+  { key: 'hostname', label: 'Host / Agent', sortable: true },
+  { key: 'tunnel_connected', label: 'Tunnel Endpoint', sortable: true },
+  { key: 'status', label: 'Status', sortable: true },
+  { key: 'runtime_kind', label: 'Runtime', sortable: true },
+  { key: 'cpu_pct', label: 'CPU / Mem', mono: true, sortable: true },
+  { key: 'tunnel_rtt_ms', label: 'RTT / Checked', mono: true, sortable: true },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
 const clusterColumns: TableColumn[] = [
-  { key: 'name', label: 'Cluster Name' },
-  { key: 'kind', label: 'Kind' },
-  { key: 'transport', label: 'Transport' },
-  { key: 'api_endpoint', label: 'API Endpoint', mono: true },
-  { key: 'status', label: 'Status' },
-  { key: 'checked_at', label: 'Checked At', mono: true },
+  { key: 'name', label: 'Cluster Name', sortable: true },
+  { key: 'kind', label: 'Kind', sortable: true },
+  { key: 'connection_mode', label: 'Transport', sortable: true },
+  { key: 'api_endpoint', label: 'API Endpoint', mono: true, sortable: true },
+  { key: 'status', label: 'Status', sortable: true },
+  { key: 'checked_at', label: 'Checked At', mono: true, sortable: true },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
@@ -183,8 +309,55 @@ const hostNamesById = computed(() => {
   return map;
 });
 
+const asHost = (row: Record<string, unknown>): HostSummaryDto => row as unknown as HostSummaryDto;
+const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as unknown as ClusterSummaryDto;
+
+const RUNTIME_LABELS: Record<string, string> = {
+  bare_metal: 'Linux',
+  docker: 'Docker',
+  docker_swarm: 'Swarm',
+  kubernetes: 'Kubernetes',
+};
+
+const CLUSTER_KIND_LABELS: Record<string, string> = {
+  kubernetes: 'Kubernetes',
+  docker_swarm: 'Swarm',
+};
+
+const AUTH_MODE_LABELS: Record<string, string> = {
+  kubeconfig: 'Kubeconfig',
+  in_cluster_sa: 'In-Cluster SA',
+  eks_iam: 'AWS EKS IAM',
+};
+
+const RUNTIME_BADGE_MAP: Record<string, string> = {
+  kubernetes: 'badge-k8s',
+  docker: 'badge-docker',
+  docker_swarm: 'badge-docker',
+};
+
+function runtimeLabel(kind: string): string {
+  return RUNTIME_LABELS[kind] ?? kind;
+}
+
+function runtimeBadgeClass(kind: string): string {
+  return RUNTIME_BADGE_MAP[kind] ?? 'badge-agent';
+}
+
+function clusterKindLabel(kind: string): string {
+  return CLUSTER_KIND_LABELS[kind] ?? kind;
+}
+
+function clusterConnectionModeLabel(mode?: string): string {
+  return mode === CLUSTER_MODE.AGENT_TUNNEL ? 'Tunnel Relay' : 'Direct API';
+}
+
+function clusterAuthModeLabel(mode?: string): string {
+  return AUTH_MODE_LABELS[mode ?? ''] ?? 'Kubeconfig';
+}
+
 function relayLabelForCluster(c: ClusterSummaryDto): string | null {
-  if ((c.connection_mode ?? 'direct') !== 'agent_tunnel') return null;
+  if ((c.connection_mode ?? CLUSTER_MODE.DIRECT) !== CLUSTER_MODE.AGENT_TUNNEL) return null;
   if (!c.relay_node_id) return 'Unassigned Relay';
   return hostNamesById.value.get(c.relay_node_id) ?? `node:${c.relay_node_id.slice(0, 8)}`;
 }
@@ -199,9 +372,37 @@ function openEditClusterModal(cluster: ClusterSummaryDto): void {
   clusterModalOpen.value = true;
 }
 
+function openCreatePgHaModal(): void {
+  editingPgHaCluster.value = null;
+  pgHaModalOpen.value = true;
+}
+
+function openEditPgHaModal(cluster: PgHaClusterDto): void {
+  editingPgHaCluster.value = cluster;
+  pgHaModalOpen.value = true;
+}
+
+function hostMetricSnapshot(host: HostSummaryDto): NodeMetricsSummary | null {
+  if (host.status === HOST_STATE.OFFLINE) return null;
+  return metricsByNode.value.get(host.id) ?? null;
+}
+
+function hostCpuValue(host: HostSummaryDto): number | null {
+  return hostMetricSnapshot(host)?.cpu_pct ?? null;
+}
+
+function hostMemValue(host: HostSummaryDto): number | null {
+  const m = hostMetricSnapshot(host);
+  return m ? computeRatioPct(m.mem_used_bytes, m.mem_total_bytes) : null;
+}
+
+function hostDiskValue(host: HostSummaryDto): number | null {
+  const m = hostMetricSnapshot(host);
+  return m ? computeRatioPct(m.disk_used_bytes, m.disk_total_bytes) : null;
+}
+
 function formatHostCpuMem(host: HostSummaryDto): string {
-  if (host.status === 'offline') return '--';
-  const m = metricsByNode.value.get(host.id);
+  const m = hostMetricSnapshot(host);
   if (!m || m.cpu_pct === null) return '--';
   return `${formatPct(m.cpu_pct)} · ${formatMemoryPair(m.mem_used_bytes, m.mem_total_bytes)}`;
 }
@@ -209,6 +410,88 @@ function formatHostCpuMem(host: HostSummaryDto): string {
 function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
   if (!host.host_shell_enabled) return 'Host PTY disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
   return auth.isAdmin ? undefined : 'Admin role required for Host PTY';
+}
+
+function openRescueWorkbench(
+  host: HostSummaryDto,
+  opts?: { tab?: RescueEvidenceTab; unit?: string; checkSystemd?: boolean },
+): void {
+  detailHost.value = null;
+  rescueDrawerOpts.value = {
+    tab: opts?.tab ?? 'pods',
+    unit: opts?.unit ?? DEFAULT_SYSTEMD_UNITS[0],
+    checkSystemd: Boolean(opts?.checkSystemd),
+  };
+  rescueHost.value = host;
+}
+
+function hostMenuItems(host: HostSummaryDto) {
+  const ptyDisabled = Boolean(ptyDisabledTooltip(host)) || openingPtyHostId.value === host.id;
+  const items: {
+    label: string;
+    icon: string;
+    disabled?: boolean;
+    color?: 'error';
+    onSelect: () => void;
+  }[] = [
+    {
+      label: 'Rescue & Diagnostics',
+      icon: 'lucide:stethoscope',
+      onSelect: () => openRescueWorkbench(host),
+    },
+    {
+      label: 'Host PTY',
+      icon: 'lucide:terminal',
+      disabled: ptyDisabled,
+      onSelect: () => void handleOpenPty(host),
+    },
+    {
+      label: 'Tail Logs',
+      icon: 'lucide:scroll-text',
+      onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }),
+    },
+  ];
+  if (auth.isOperatorOrHigher) {
+    items.push({
+      label: 'Drain Node',
+      icon: 'lucide:arrow-down-to-line',
+      onSelect: () => void handleDrainHost(host),
+    });
+  }
+  if (auth.isAdmin) {
+    items.push({
+      label: 'Delete Host',
+      icon: 'lucide:trash-2',
+      color: 'error',
+      onSelect: () => void handleDeleteHost(host),
+    });
+  }
+  return [items];
+}
+
+function clusterMenuItems(cluster: ClusterSummaryDto) {
+  const items: {
+    label: string;
+    icon: string;
+    color?: 'error';
+    onSelect: () => void;
+  }[] = [];
+  if (auth.isAdmin) {
+    items.push(
+      {
+        label: 'Edit Cluster',
+        icon: 'lucide:pencil',
+        onSelect: () => openEditClusterModal(cluster),
+      },
+      {
+        label: 'Delete Cluster',
+        icon: 'lucide:trash-2',
+        color: 'error',
+        onSelect: () => void handleDeleteCluster(cluster),
+      },
+    );
+  }
+  return [items];
 }
 
 async function loadInventory(): Promise<void> {
@@ -237,13 +520,94 @@ async function loadInventory(): Promise<void> {
     overview.value = ovRes ? ovRes.data : null;
     requireFourEyes.value = Boolean(settingsRes?.data?.require_four_eyes);
   } catch (err) {
-    if ((err as { name?: string }).name === 'AbortError' || epoch !== loadEpoch) return;
+    if (isAbortError(err) || epoch !== loadEpoch) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load hosts and clusters.';
   } finally {
     if (epoch === loadEpoch) {
       loading.value = false;
     }
   }
+}
+
+async function loadPgHaClusters(): Promise<void> {
+  pgHaController?.abort();
+  const reqController = new AbortController();
+  pgHaController = reqController;
+  const epoch = ++pgHaEpoch;
+  const wsAtStart = auth.workspaceId;
+  pgHaLoading.value = true;
+  pgHaError.value = null;
+  try {
+    const res = await listPgHaClusters(reqController.signal);
+    if (epoch !== pgHaEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) {
+      return;
+    }
+    pgHaClusters.value = Array.isArray(res.data) ? res.data : [];
+  } catch (err) {
+    if (isAbortError(err) || epoch !== pgHaEpoch) return;
+    pgHaError.value = err instanceof Error ? err.message : 'Failed to load PostgreSQL HA clusters.';
+  } finally {
+    if (epoch === pgHaEpoch) {
+      pgHaLoading.value = false;
+    }
+  }
+}
+
+function upsertPgHaCluster(updated: PgHaClusterDto): void {
+  const exists = pgHaClusters.value.some((c) => c.id === updated.id);
+  pgHaClusters.value = exists
+    ? pgHaClusters.value.map((c) => (c.id === updated.id ? updated : c))
+    : [updated, ...pgHaClusters.value];
+}
+
+async function handleInspectPgHa(cluster: PgHaClusterDto): Promise<void> {
+  if (pgHaBusyId.value === cluster.id) return;
+  pgHaBusyId.value = cluster.id;
+  pgHaError.value = null;
+  try {
+    const res = await inspectPgHaCluster(cluster.id);
+    upsertPgHaCluster(res.data);
+    actionNotice.value = `Refreshed PG HA telemetry for ${cluster.name}.`;
+  } catch (err) {
+    pgHaError.value = err instanceof Error ? err.message : `Failed to inspect ${cluster.name}.`;
+  } finally {
+    pgHaBusyId.value = null;
+  }
+}
+
+async function handleDeletePgHa(cluster: PgHaClusterDto): Promise<void> {
+  if (pgHaBusyId.value === cluster.id) return;
+  pgHaBusyId.value = cluster.id;
+  pgHaError.value = null;
+  try {
+    const stepUpToken = await app.requestStepUp({
+      actionSummary: `Delete PostgreSQL HA cluster ${cluster.name}`,
+      resourceId: cluster.id,
+      action: 'pg.delete_cluster',
+      targetId: cluster.id,
+    });
+    if (!stepUpToken) return;
+    await deletePgHaCluster(cluster.id, cluster.name, stepUpToken);
+    pgHaClusters.value = pgHaClusters.value.filter((c) => c.id !== cluster.id);
+    actionNotice.value = `Removed PG HA cluster ${cluster.name}.`;
+  } catch (err) {
+    pgHaError.value = err instanceof Error ? err.message : `Failed to delete ${cluster.name}.`;
+  } finally {
+    pgHaBusyId.value = null;
+  }
+}
+
+function handlePgHaSaved(saved: PgHaClusterDto): void {
+  pgHaModalOpen.value = false;
+  editingPgHaCluster.value = null;
+  upsertPgHaCluster(saved);
+  actionNotice.value = `Saved PG HA cluster ${saved.name}.`;
+}
+
+function handlePgHaPromoted(promoted: PgHaClusterDto): void {
+  promoteTargetCluster.value = null;
+  upsertPgHaCluster(promoted);
+  actionNotice.value = `Standby promotion completed for ${promoted.name} (primary: ${promoted.primary_hostname}).`;
 }
 
 async function runStepUp(
@@ -333,148 +697,250 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
   }
 }
 
+function handleRefresh(): void {
+  if (activeTab.value === HOSTS_TAB.DRIFT) {
+    void driftTabRef.value?.loadDrift();
+    return;
+  }
+  if (activeTab.value === HOSTS_TAB.PG_HA) {
+    void loadPgHaClusters();
+    return;
+  }
+  void loadInventory();
+}
+
 watch(
   () => auth.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
     loadEpoch += 1;
+    pgHaEpoch += 1;
     controller?.abort();
+    pgHaController?.abort();
     hosts.value = [];
     clusters.value = [];
+    pgHaClusters.value = [];
     overview.value = null;
     requireFourEyes.value = false;
     actionNotice.value = null;
     errorMessage.value = null;
+    pgHaError.value = null;
     enrollModalOpen.value = false;
     clusterModalOpen.value = false;
     editingCluster.value = null;
+    pgHaModalOpen.value = false;
+    editingPgHaCluster.value = null;
+    promoteTargetCluster.value = null;
     detailHost.value = null;
     rotateTokenHost.value = null;
+    rescueHost.value = null;
+    remediateTarget.value = null;
     void loadInventory();
+    if (activeTab.value === HOSTS_TAB.PG_HA) {
+      void loadPgHaClusters();
+    }
   },
 );
 
-onMounted(() => void loadInventory());
+onMounted(() => {
+  void loadInventory();
+  if (activeTab.value === HOSTS_TAB.PG_HA) {
+    void loadPgHaClusters();
+  }
+});
+
 onUnmounted(() => {
   loadEpoch += 1;
+  pgHaEpoch += 1;
   controller?.abort();
+  pgHaController?.abort();
 });
 </script>
 
 <template>
   <div class="view-container">
-    <PageHeader title="Nodes & Clusters" description="Zero-SSH outbound tunnel agents, Linux hosts, and registered Kubernetes / Swarm clusters.">
+    <PageHeader title="Nodes & Clusters">
       <template #actions>
-        <button v-if="workbench === 'inventory' && auth.isAdmin && activeTab === 'hosts'" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
+        <button v-if="activeTab === HOSTS_TAB.HOSTS && auth.isAdmin" type="button" class="btn btn-primary btn-sm" @click="enrollModalOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Enroll Host</span>
         </button>
-        <button v-if="workbench === 'inventory' && auth.isAdmin && activeTab === 'clusters'" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
+        <button v-if="activeTab === HOSTS_TAB.CLUSTERS && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="open-register-cluster-btn" @click="openCreateClusterModal">
           <BaseIcon name="plus" :size="14" /><span>Register Cluster</span>
+        </button>
+        <button v-if="activeTab === HOSTS_TAB.PG_HA && auth.isAdmin" type="button" class="btn btn-primary btn-sm" data-testid="pg-ha-create-btn" @click="openCreatePgHaModal">
+          <BaseIcon name="plus" :size="14" /><span>Register PG HA</span>
         </button>
         <button
           type="button"
           class="btn btn-secondary btn-sm"
-          :disabled="workbench === 'inventory' && loading"
-          @click="workbench === 'inventory' ? loadInventory() : driftTabRef?.loadDrift()"
+          :disabled="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? loading : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)"
+          @click="handleRefresh"
         >
-          <span v-if="workbench === 'inventory' && loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+          <span v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) ? loading : (activeTab === HOSTS_TAB.PG_HA ? pgHaLoading : false)" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
 
-    <div class="workbench-nav-row">
-      <div class="segmented-control" role="group" aria-label="Hosts Workbench">
-        <button
-          type="button"
-          class="segmented-btn"
-          :class="{ 'is-active': workbench === 'inventory' }"
-          :aria-pressed="workbench === 'inventory'"
-          data-testid="hosts-view-inventory"
-          @click="selectWorkbench('inventory')"
-        >
-          Nodes &amp; Clusters
-        </button>
-        <button
-          type="button"
-          class="segmented-btn"
-          :class="{ 'is-active': workbench === 'drift' }"
-          :aria-pressed="workbench === 'drift'"
-          data-testid="hosts-view-drift"
-          @click="selectWorkbench('drift')"
-        >
-          Baseline Drift
-        </button>
-      </div>
+    <div v-if="actionNotice" class="notice-banner" role="status">
+      <span>{{ actionNotice }}</span>
+      <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <template v-if="workbench === 'inventory'">
-      <div v-if="actionNotice" class="notice-banner" role="status">
-        <span>{{ actionNotice }}</span>
-        <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
-      </div>
+    <div v-if="(activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS) && errorMessage" class="alert-banner" role="alert">
+      <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
+      <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
+    </div>
 
-      <div v-if="errorMessage" class="alert-banner" role="alert">
-        <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
-        <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
-      </div>
+    <CompactSummaryStrip :items="summaryItems" />
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-      <CompactSummaryStrip :items="summaryItems" />
-      <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
-
-      <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === 'hosts' ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === 'hosts'">
-        <template v-if="activeTab === 'hosts'" #filters>
-          <select v-model="runtimeFilter" class="select select-sm filter-sel" aria-label="Runtime filter">
-            <option value="all">All Runtimes</option>
-            <option value="bare_metal">Linux</option>
-            <option value="docker">Docker</option>
-            <option value="docker_swarm">Swarm</option>
-            <option value="kubernetes">Kubernetes</option>
-          </select>
-          <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
-            <option value="all">All Statuses</option>
-            <option value="online">Online</option>
-            <option value="degraded">Degraded</option>
-            <option value="offline">Offline</option>
-          </select>
+    <template v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS">
+      <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === HOSTS_TAB.HOSTS ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === HOSTS_TAB.HOSTS">
+        <template v-if="activeTab === HOSTS_TAB.HOSTS" #filters>
+          <USelectMenu
+            v-model="runtimeFilter"
+            :items="RUNTIME_FILTER_ITEMS"
+            value-key="value"
+            label-key="label"
+            :search-input="false"
+            size="sm"
+            color="neutral"
+            variant="outline"
+            aria-label="Runtime filter"
+            data-testid="hosts-runtime-filter"
+            :ui="pageSelectUi"
+          />
+          <USelectMenu
+            v-model="statusFilter"
+            :items="STATUS_FILTER_ITEMS"
+            value-key="value"
+            label-key="label"
+            :search-input="false"
+            size="sm"
+            color="neutral"
+            variant="outline"
+            aria-label="Status filter"
+            data-testid="hosts-status-filter"
+            :ui="pageSelectUi"
+          />
         </template>
       </FilterToolbar>
 
-      <OperationalTable v-if="activeTab === 'hosts'" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an agent enrollment token to connect an outbound WSS node." @retry="loadInventory">
+      <OperationalTable v-if="activeTab === HOSTS_TAB.HOSTS" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an enrollment token to connect an agent." @retry="loadInventory">
         <template #empty-actions>
           <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
           <button v-if="search || runtimeFilter !== 'all' || statusFilter !== 'all'" type="button" class="btn btn-secondary btn-sm" @click="search = ''; runtimeFilter = 'all'; statusFilter = 'all'">Clear Filters</button>
         </template>
-        <template #cell-host="{ row }">
+        <template #cell-hostname="{ row }">
           <div class="host-cell">
-            <span class="font-semibold">{{ asHost(row).hostname }}</span>
+            <div class="host-id-row">
+              <span class="font-semibold">{{ asHost(row).hostname }}</span>
+              <CopyButton :value="asHost(row).hostname" size="xs" aria-label="Copy hostname" />
+              <CopyButton :value="asHost(row).id" size="xs" aria-label="Copy node ID" />
+            </div>
             <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }}</span>
           </div>
         </template>
-        <template #cell-tunnel>
-          <div class="tunnel-cell"><span>Outbound WSS</span><span class="badge badge-neutral font-mono">127.0.0.1:9100</span></div>
+        <template #cell-tunnel_connected>
+          <div class="tunnel-cell">
+            <span>Outbound WSS</span>
+            <span class="badge badge-neutral font-mono">127.0.0.1:9100</span>
+          </div>
         </template>
         <template #cell-status="{ row }"><StatusDot :status="asHost(row).status" /></template>
-        <template #cell-runtime="{ row }">
+        <template #cell-runtime_kind="{ row }">
           <span class="badge font-mono" :class="runtimeBadgeClass(asHost(row).runtime_kind)">{{ runtimeLabel(asHost(row).runtime_kind) }}</span>
         </template>
-        <template #cell-resources="{ row }">{{ formatHostCpuMem(asHost(row)) }}</template>
-        <template #cell-rtt="{ row }">
-          {{ asHost(row).status === 'offline' ? '--' : `${formatRttMs(asHost(row).tunnel_rtt_ms)} · ${formatRelativeTime(asHost(row).checked_at)}` }}
+        <template #cell-cpu_pct="{ row }">
+          <div class="host-metrics-cell">
+            <div class="host-metrics-bars">
+              <MetricBar
+                :value="hostCpuValue(asHost(row))"
+                :segments="5"
+                :show-value="false"
+                :label="`CPU usage for ${asHost(row).hostname}`"
+              />
+              <MetricBar
+                :value="hostMemValue(asHost(row))"
+                :segments="5"
+                :show-value="false"
+                :label="`Memory usage for ${asHost(row).hostname}`"
+              />
+            </div>
+            <span class="host-metrics-readout font-mono">{{ formatHostCpuMem(asHost(row)) }}</span>
+          </div>
+        </template>
+        <template #cell-tunnel_rtt_ms="{ row }">
+          {{ asHost(row).status === HOST_STATE.OFFLINE ? '--' : `${formatRttMs(asHost(row).tunnel_rtt_ms)} · ${formatRelativeTime(asHost(row).checked_at)}` }}
         </template>
         <template #cell-actions="{ row }">
           <div class="row-actions">
+            <button
+              v-if="asHost(row).runtime_kind === RUNTIME_KIND.KUBERNETES || asHost(row).status !== HOST_STATE.ONLINE"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="host-rescue-btn"
+              @click="openRescueWorkbench(asHost(row))"
+            >
+              Rescue
+            </button>
             <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="host-rotate-token-btn" @click="rotateTokenHost = asHost(row)">Rotate Token</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-testid="host-pty-btn" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
-            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" data-testid="host-drain-btn" @click="handleDrainHost(asHost(row))">Drain Node</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="host-delete-btn" @click="handleDeleteHost(asHost(row))">Delete</button>
+            <button
+              v-if="auth.isAdmin"
+              type="button"
+              class="btn btn-secondary btn-xs icon-btn"
+              data-testid="host-rotate-token-btn"
+              title="Rotate Token"
+              aria-label="Rotate Token"
+              @click="rotateTokenHost = asHost(row)"
+            >
+              <BaseIcon name="key-round" :size="13" />
+            </button>
+            <UDropdownMenu
+              :items="hostMenuItems(asHost(row))"
+              :content="{ align: 'end', sideOffset: 6 }"
+              :ui="MENU_UI"
+            >
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs icon-btn"
+                :aria-label="`Actions for ${asHost(row).hostname}`"
+                :data-testid="`host-actions-menu-${asHost(row).id}`"
+              >
+                <BaseIcon name="lucide:more-vertical" :size="14" />
+              </button>
+            </UDropdownMenu>
           </div>
         </template>
         <template #mobile-card="{ row }">
-          <div class="m-head"><span class="font-semibold truncate">{{ asHost(row).hostname }}</span><StatusDot :status="asHost(row).status" /></div>
-          <div class="m-meta font-mono"><span>{{ runtimeLabel(asHost(row).runtime_kind) }}</span><span>{{ formatHostCpuMem(asHost(row)) }}</span></div>
-          <div class="row-actions">
+          <div class="m-head">
+            <div class="m-title-block">
+              <span class="font-semibold truncate">{{ asHost(row).hostname }}</span>
+              <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ runtimeLabel(asHost(row).runtime_kind) }}</span>
+            </div>
+            <StatusDot :status="asHost(row).status" />
+          </div>
+          <div class="m-metrics-grid">
+            <div class="m-metric-tile">
+              <span class="m-metric-lbl font-mono">CPU</span>
+              <MetricBar :value="hostCpuValue(asHost(row))" :segments="5" label="CPU" show-value />
+            </div>
+            <div class="m-metric-tile">
+              <span class="m-metric-lbl font-mono">Memory</span>
+              <MetricBar :value="hostMemValue(asHost(row))" :segments="5" label="Memory" show-value />
+            </div>
+            <div class="m-metric-tile">
+              <span class="m-metric-lbl font-mono">Disk</span>
+              <MetricBar :value="hostDiskValue(asHost(row))" :segments="5" label="Disk" show-value />
+            </div>
+          </div>
+          <div class="m-meta font-mono">
+            <span>{{ formatHostCpuMem(asHost(row)) }}</span>
+            <span>{{ asHost(row).status === HOST_STATE.OFFLINE ? '--' : formatRttMs(asHost(row).tunnel_rtt_ms) }}</span>
+          </div>
+          <div class="row-actions mobile-card-actions">
             <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
+            <button v-if="asHost(row).runtime_kind === RUNTIME_KIND.KUBERNETES || asHost(row).status !== HOST_STATE.ONLINE" type="button" class="btn btn-secondary btn-xs" @click="openRescueWorkbench(asHost(row))">Rescue</button>
             <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="rotateTokenHost = asHost(row)">Rotate Token</button>
             <button type="button" class="btn btn-secondary btn-xs" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
             <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleDrainHost(asHost(row))">Drain</button>
@@ -482,14 +948,17 @@ onUnmounted(() => {
         </template>
       </OperationalTable>
 
-      <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a LAN Kubernetes (:6443) or Docker Swarm cluster." @retry="loadInventory">
+      <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a Kubernetes or Docker Swarm cluster." @retry="loadInventory">
         <template #empty-actions>
           <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="openCreateClusterModal">Register Cluster</button>
         </template>
         <template #cell-name="{ row }">
           <div class="host-cell">
-            <span class="font-semibold">{{ asCluster(row).name }}</span>
-            <span v-if="asCluster(row).kind === 'kubernetes'" class="sub-caption font-mono">
+            <div class="host-id-row">
+              <span class="font-semibold">{{ asCluster(row).name }}</span>
+              <CopyButton :value="asCluster(row).id" size="xs" aria-label="Copy cluster ID" />
+            </div>
+            <span v-if="asCluster(row).kind === RUNTIME_KIND.KUBERNETES" class="sub-caption font-mono">
               {{ clusterAuthModeLabel(asCluster(row).auth_mode) }}
             </span>
           </div>
@@ -497,11 +966,11 @@ onUnmounted(() => {
         <template #cell-kind="{ row }">
           <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
         </template>
-        <template #cell-transport="{ row }">
+        <template #cell-connection_mode="{ row }">
           <div class="tunnel-cell">
             <span
               class="badge font-mono"
-              :class="(asCluster(row).connection_mode ?? 'direct') === 'agent_tunnel' ? 'badge-agent' : 'transport-direct'"
+              :class="(asCluster(row).connection_mode ?? CLUSTER_MODE.DIRECT) === CLUSTER_MODE.AGENT_TUNNEL ? 'badge-agent' : 'transport-direct'"
             >
               {{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}
             </span>
@@ -510,25 +979,48 @@ onUnmounted(() => {
             </span>
           </div>
         </template>
-        <template #cell-api_endpoint="{ row }">{{ asCluster(row).api_endpoint ?? '--' }}</template>
+        <template #cell-api_endpoint="{ row }">
+          <div class="host-id-row">
+            <span class="truncate">{{ asCluster(row).api_endpoint ?? '--' }}</span>
+            <CopyButton v-if="asCluster(row).api_endpoint" :value="asCluster(row).api_endpoint!" size="xs" aria-label="Copy API endpoint" />
+          </div>
+        </template>
         <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>
         <template #cell-checked_at="{ row }">{{ formatRelativeTime(asCluster(row).checked_at) }}</template>
         <template #cell-actions="{ row }">
           <div class="row-actions">
             <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test Connection</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" data-testid="cluster-edit-btn" @click="openEditClusterModal(asCluster(row))">Edit Cluster</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" data-testid="cluster-delete-btn" @click="handleDeleteCluster(asCluster(row))">Delete Cluster</button>
+            <UDropdownMenu
+              v-if="auth.isAdmin"
+              :items="clusterMenuItems(asCluster(row))"
+              :content="{ align: 'end', sideOffset: 6 }"
+              :ui="MENU_UI"
+            >
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs icon-btn"
+                :aria-label="`Cluster actions for ${asCluster(row).name}`"
+                :data-testid="`cluster-actions-menu-${asCluster(row).id}`"
+              >
+                <BaseIcon name="lucide:more-vertical" :size="14" />
+              </button>
+            </UDropdownMenu>
           </div>
         </template>
         <template #mobile-card="{ row }">
-          <div class="m-head"><span class="font-semibold truncate">{{ asCluster(row).name }}</span><StatusDot :status="asCluster(row).status" /></div>
-          <div class="m-meta font-mono">
-            <span>{{ clusterKindLabel(asCluster(row).kind) }}</span>
-            <span>{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
-            <span v-if="relayLabelForCluster(asCluster(row))">{{ relayLabelForCluster(asCluster(row)) }}</span>
+          <div class="m-head">
+            <div class="m-title-block">
+              <span class="font-semibold truncate">{{ asCluster(row).name }}</span>
+              <span class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</span>
+            </div>
+            <StatusDot :status="asCluster(row).status" />
           </div>
-          <div class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</div>
-          <div class="row-actions">
+          <div class="m-meta font-mono">
+            <span class="badge badge-neutral">{{ clusterKindLabel(asCluster(row).kind) }}</span>
+            <span class="badge badge-neutral">{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
+            <span v-if="relayLabelForCluster(asCluster(row))" class="badge badge-neutral">{{ relayLabelForCluster(asCluster(row)) }}</span>
+          </div>
+          <div class="row-actions mobile-card-actions">
             <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test</button>
             <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="openEditClusterModal(asCluster(row))">Edit</button>
             <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" @click="handleDeleteCluster(asCluster(row))">Delete</button>
@@ -538,7 +1030,7 @@ onUnmounted(() => {
     </template>
 
     <ConfigDriftTab
-      v-else
+      v-else-if="activeTab === HOSTS_TAB.DRIFT"
       ref="driftTabRef"
       :hosts="hosts"
       :clusters="clusters"
@@ -546,6 +1038,23 @@ onUnmounted(() => {
       :is-operator-or-higher="auth.isOperatorOrHigher"
       :require-four-eyes="requireFourEyes"
       :workspace-id="auth.workspaceId"
+    />
+
+    <PgHaTab
+      v-else
+      :clusters="pgHaClusters"
+      :hosts="hosts"
+      :loading="pgHaLoading"
+      :error="pgHaError"
+      :busy-id="pgHaBusyId"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      @retry="loadPgHaClusters"
+      @create="openCreatePgHaModal"
+      @edit="openEditPgHaModal"
+      @inspect="handleInspectPgHa"
+      @promote="promoteTargetCluster = $event"
+      @delete="handleDeletePgHa"
     />
 
     <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
@@ -557,6 +1066,21 @@ onUnmounted(() => {
       @close="clusterModalOpen = false; editingCluster = null"
       @saved="loadInventory"
     />
+    <PgHaClusterModal
+      :open="pgHaModalOpen"
+      :editing="editingPgHaCluster"
+      :hosts="hosts"
+      :workspace-id="auth.workspaceId"
+      @close="pgHaModalOpen = false; editingPgHaCluster = null"
+      @saved="handlePgHaSaved"
+    />
+    <PromotePgStandbyModal
+      :open="Boolean(promoteTargetCluster)"
+      :cluster="promoteTargetCluster"
+      :hosts="hosts"
+      @close="promoteTargetCluster = null"
+      @promoted="handlePgHaPromoted"
+    />
     <HostDetailDrawer
       :open="Boolean(detailHost)"
       :host="detailHost"
@@ -564,8 +1088,31 @@ onUnmounted(() => {
       :is-operator-or-higher="auth.isOperatorOrHigher"
       @close="detailHost = null"
       @open-pty="handleOpenPty"
+      @open-rescue="openRescueWorkbench"
       @drain="handleDrainHost"
       @rotate-token="rotateTokenHost = $event; detailHost = null"
+    />
+    <K8sNodeRescueDrawer
+      ref="rescueDrawerRef"
+      :open="Boolean(rescueHost)"
+      :host="rescueHost"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      :initial-tab="rescueDrawerOpts.tab"
+      :initial-journal-unit="rescueDrawerOpts.unit"
+      :auto-check-systemd="rescueDrawerOpts.checkSystemd"
+      @close="rescueHost = null; remediateTarget = null"
+      @remediate="remediateTarget = $event"
+    />
+    <K8sRemediateModal
+      :open="Boolean(remediateTarget)"
+      :host="rescueHost"
+      :target="remediateTarget"
+      :require-four-eyes="requireFourEyes"
+      @close="remediateTarget = null"
+      @completed="loadInventory"
+      @re-inspect="rescueDrawerRef?.inspectHealth()"
     />
     <RotateHostTokenModal
       :open="Boolean(rotateTokenHost)"
@@ -578,14 +1125,33 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.workbench-nav-row { display: flex; align-items: center; justify-content: flex-start; min-width: 0; }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
-.filter-sel { width: auto; min-width: 130px; }
-.host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; }
+.host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.host-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.host-metrics-cell { display: flex; flex-direction: column; gap: 4px; min-width: 156px; }
+.host-metrics-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.host-metrics-readout { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 .transport-direct { background-color: var(--surface-1); border-color: var(--color-border-strong); color: var(--text-secondary); }
 .sub-caption { font-size: 11px; color: var(--text-muted); }
-.row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }
+.mobile-card-actions { flex-wrap: wrap; justify-content: flex-start; padding-top: 4px; }
+.m-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.m-title-block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.m-metrics-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.m-metric-tile {
+  padding: 8px 12px;
+  border-radius: var(--rounded-md);
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.m-metric-lbl { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
+@media (max-width: 479.98px) {
+  .m-metrics-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

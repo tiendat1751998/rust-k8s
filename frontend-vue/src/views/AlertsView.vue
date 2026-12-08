@@ -29,13 +29,40 @@ import SloTab from '@/components/alerts/SloTab.vue';
 import IncidentDetailDrawer from '@/components/alerts/IncidentDetailDrawer.vue';
 import AlertRuleModal from '@/components/alerts/AlertRuleModal.vue';
 import CertExpiryRadarTab from '@/components/alerts/CertExpiryRadarTab.vue';
-import { isAbortError } from '@/utils/format';
+import { computeRatioPct, isAbortError } from '@/utils/format';
 
-type AlertsWorkbench = 'triage' | 'certs';
-type AlertsTab = 'incidents' | 'rules' | 'slo';
+const INCIDENT_STATE = {
+  OPEN: 'open',
+  ACKNOWLEDGED: 'acknowledged',
+  RESOLVED: 'resolved',
+} as const;
 
-function resolveWorkbench(raw: unknown): AlertsWorkbench {
-  return raw === 'certs' ? 'certs' : 'triage';
+const ALERT_SEV = {
+  CRITICAL: 'critical',
+  WARNING: 'warning',
+  INFO: 'info',
+} as const;
+
+const ALERT_TAB = {
+  INCIDENTS: 'incidents',
+  RULES: 'rules',
+  SLO: 'slo',
+  CERTS: 'certs',
+} as const;
+type AlertsTab = (typeof ALERT_TAB)[keyof typeof ALERT_TAB];
+
+const LEGACY_TRIAGE_TAB = 'triage';
+
+const ALERT_TAB_MAP: Record<string, AlertsTab> = {
+  incidents: ALERT_TAB.INCIDENTS,
+  triage: ALERT_TAB.INCIDENTS,
+  rules: ALERT_TAB.RULES,
+  slo: ALERT_TAB.SLO,
+  certs: ALERT_TAB.CERTS,
+};
+
+function normalizeAlertsTab(raw: unknown): AlertsTab {
+  return typeof raw === 'string' && raw in ALERT_TAB_MAP ? ALERT_TAB_MAP[raw] : ALERT_TAB.INCIDENTS;
 }
 
 function detectCompactViewport(): boolean {
@@ -47,10 +74,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
-const workbench = ref<AlertsWorkbench>(resolveWorkbench(route.query.tab));
-const activeTab = ref<AlertsTab>(
-  route.query.tab === 'rules' || route.query.tab === 'slo' ? route.query.tab : 'incidents',
-);
+const activeTab = ref<AlertsTab>(normalizeAlertsTab(route.query.tab));
 const certRadarRef = ref<InstanceType<typeof CertExpiryRadarTab> | null>(null);
 const incidents = ref<IncidentDto[]>([]);
 const incidentsCursor = ref<string | null>(null);
@@ -90,27 +114,19 @@ function handleResize(): void {
 watch(
   () => route.query.tab,
   (q) => {
-    workbench.value = resolveWorkbench(q);
-    if (q === 'incidents' || q === 'rules' || q === 'slo') {
-      activeTab.value = q;
-    } else if (q === 'triage') {
-      activeTab.value = 'incidents';
+    const normalized = normalizeAlertsTab(q);
+    activeTab.value = normalized;
+    if (q === LEGACY_TRIAGE_TAB) {
+      const nextQuery: Record<string, string> = {};
+      for (const [k, v] of Object.entries(route.query)) {
+        if (typeof v === 'string') nextQuery[k] = v;
+      }
+      nextQuery.tab = ALERT_TAB.INCIDENTS;
+      void router.replace({ query: nextQuery });
     }
   },
+  { immediate: true },
 );
-
-async function selectWorkbench(next: AlertsWorkbench): Promise<void> {
-  workbench.value = next;
-  const targetTab = next === 'certs' ? 'certs' : 'triage';
-  if (route.query.tab !== targetTab) {
-    const nextQuery: Record<string, string> = {};
-    for (const [k, v] of Object.entries(route.query)) {
-      if (typeof v === 'string' && k !== 'incident') nextQuery[k] = v;
-    }
-    nextQuery.tab = targetTab;
-    await router.replace({ query: nextQuery });
-  }
-}
 
 watch(
   () => route.query.incident,
@@ -127,9 +143,15 @@ const hostNames = computed(() => {
   return m;
 });
 
-const openCount = computed(() => incidents.value.filter((i) => i.status === 'open').length);
+const openCount = computed(() => incidents.value.filter((i) => i.status === INCIDENT_STATE.OPEN).length);
+const acknowledgedCount = computed(
+  () => incidents.value.filter((i) => i.status === INCIDENT_STATE.ACKNOWLEDGED).length,
+);
 const criticalActiveCount = computed(
-  () => incidents.value.filter((i) => i.severity === 'critical' && i.status !== 'resolved').length,
+  () =>
+    incidents.value.filter(
+      (i) => i.severity === ALERT_SEV.CRITICAL && i.status !== INCIDENT_STATE.RESOLVED,
+    ).length,
 );
 
 const configuredChannelsCount = computed(() => {
@@ -144,33 +166,58 @@ const configuredChannelsCount = computed(() => {
   return kinds.size;
 });
 
-const summaryItems = computed<SummaryStripItem[]>(() => [
-  { key: 'open', label: 'Open Incidents', value: openCount.value, tone: openCount.value > 0 ? 'danger' : 'success' },
-  {
-    key: 'critical',
-    label: 'Critical Alerts',
-    value: criticalActiveCount.value,
-    tone: criticalActiveCount.value > 0 ? 'danger' : 'neutral',
-  },
-  {
-    key: 'rules',
-    label: 'Active Rules',
-    value: `${rules.value.filter((r) => r.enabled).length} / ${rules.value.length}`,
-    tone: 'neutral',
-  },
-  {
-    key: 'channels',
-    label: 'Notification Channels',
-    value: `${configuredChannelsCount.value} Configured`,
-    tone: configuredChannelsCount.value > 0 ? 'success' : 'warning',
-    to: auth.isAdmin ? '/settings?tab=channels' : undefined,
-  },
-]);
+const summaryItems = computed<SummaryStripItem[]>(() => {
+  const enabledRules = rules.value.filter((r) => r.enabled).length;
+  const totalRules = rules.value.length;
+  const disabledRules = totalRules - enabledRules;
+  const chCount = configuredChannelsCount.value;
+  return [
+    {
+      key: 'open',
+      label: 'Open Incidents',
+      value: openCount.value,
+      tone: openCount.value > 0 ? 'danger' : 'success',
+      icon: 'alert-triangle',
+      ...(incidents.value.length > 0
+        ? { subtitle: `${acknowledgedCount.value} acknowledged · ${incidents.value.length} total` }
+        : {}),
+    },
+    {
+      key: 'critical',
+      label: 'Critical Alerts',
+      value: criticalActiveCount.value,
+      tone: criticalActiveCount.value > 0 ? 'danger' : 'neutral',
+      icon: 'bell',
+      ...(criticalActiveCount.value > 0
+        ? { subtitle: `${criticalActiveCount.value} active critical` }
+        : {}),
+    },
+    {
+      key: 'rules',
+      label: 'Active Rules',
+      value: `${enabledRules} / ${totalRules}`,
+      tone: enabledRules > 0 ? 'success' : 'neutral',
+      icon: 'shield',
+      ...(disabledRules > 0 ? { subtitle: `${disabledRules} disabled` } : {}),
+      ratioTone: 'sky',
+      ...(totalRules > 0 ? { ratio: computeRatioPct(enabledRules, totalRules) } : {}),
+    },
+    {
+      key: 'channels',
+      label: 'Notification Channels',
+      value: `${chCount} Configured`,
+      tone: chCount > 0 ? 'success' : 'warning',
+      icon: 'activity',
+      to: auth.isAdmin ? '/settings?tab=channels' : undefined,
+    },
+  ];
+});
 
 const tabs = computed(() => [
-  { id: 'incidents', label: 'Incidents', count: incidents.value.length },
-  { id: 'rules', label: 'Alert Rules', count: rules.value.length },
-  { id: 'slo', label: 'SLOs & Uptime' },
+  { id: ALERT_TAB.INCIDENTS, label: 'Incidents', count: incidents.value.length },
+  { id: ALERT_TAB.RULES, label: 'Alert Rules', count: rules.value.length },
+  { id: ALERT_TAB.SLO, label: 'SLOs & Uptime' },
+  { id: ALERT_TAB.CERTS, label: 'Certificate Radar' },
 ]);
 
 const effectiveSloWindowDays = computed<number | null>(() => {
@@ -181,12 +228,6 @@ const effectiveSloWindowDays = computed<number | null>(() => {
   const fromSettings = workspaceSettings.value?.slo_window_days;
   return typeof fromSettings === 'number' && fromSettings > 0 ? fromSettings : null;
 });
-
-const pageDescription = computed(() =>
-  effectiveSloWindowDays.value !== null
-    ? `Threshold alert rules, active operational incidents, and ${effectiveSloWindowDays.value}-day availability SLOs.`
-    : 'Threshold alert rules, active operational incidents, and rolling availability SLOs.',
-);
 
 async function loadAll(): Promise<void> {
   controller?.abort();
@@ -373,13 +414,10 @@ onUnmounted(() => {
 
 <template>
   <div class="view-container">
-    <PageHeader
-      title="Alerts & SLOs"
-      :description="pageDescription"
-    >
+    <PageHeader title="Alerts & SLOs">
       <template #actions>
         <button
-          v-if="workbench === 'triage' && auth.isOperatorOrHigher && activeTab === 'rules'"
+          v-if="auth.isOperatorOrHigher && activeTab === ALERT_TAB.RULES"
           type="button"
           class="btn btn-primary btn-sm"
           @click="openCreateRule"
@@ -387,114 +425,85 @@ onUnmounted(() => {
           <BaseIcon name="plus" :size="14" /><span>Create Rule</span>
         </button>
         <button
-          v-if="workbench === 'triage'"
           type="button"
           class="btn btn-secondary btn-sm"
-          :disabled="loading"
-          @click="loadAll"
+          :disabled="loading && activeTab !== ALERT_TAB.CERTS"
+          @click="activeTab === ALERT_TAB.CERTS ? certRadarRef?.loadRadar() : loadAll()"
         >
-          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
-          <span>Sync</span>
-        </button>
-        <button
-          v-else
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="certRadarRef?.loadRadar()"
-        >
-          <BaseIcon name="refresh" :size="14" />
+          <span v-if="loading && activeTab !== ALERT_TAB.CERTS" class="spinner" aria-hidden="true" />
+          <BaseIcon v-else name="refresh" :size="14" />
           <span>Sync</span>
         </button>
       </template>
     </PageHeader>
 
-    <div class="workbench-nav-row">
-      <div class="segmented-control" role="group" aria-label="Alerts Workbench">
-        <button
-          type="button"
-          class="segmented-btn"
-          :class="{ 'is-active': workbench === 'triage' }"
-          :aria-pressed="workbench === 'triage'"
-          data-testid="alerts-view-triage"
-          @click="selectWorkbench('triage')"
-        >
-          Active Triage &amp; Rules
-        </button>
-        <button
-          type="button"
-          class="segmented-btn"
-          :class="{ 'is-active': workbench === 'certs' }"
-          :aria-pressed="workbench === 'certs'"
-          data-testid="alerts-view-certs"
-          @click="selectWorkbench('certs')"
-        >
-          Certificate Radar
-        </button>
-      </div>
+    <div v-if="actionNotice" class="notice-banner" role="status">
+      <span>{{ actionNotice }}</span>
+      <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <template v-if="workbench === 'triage'">
-      <div v-if="actionNotice" class="notice-banner" role="status">
-        <span>{{ actionNotice }}</span>
-        <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
-      </div>
+    <div v-if="errorMessage && activeTab !== ALERT_TAB.CERTS" class="alert-banner" role="alert">
+      <BaseIcon name="alert-circle" :size="16" />
+      <span class="err-copy">{{ errorMessage }}</span>
+      <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
+    </div>
 
-      <div v-if="errorMessage" class="alert-banner" role="alert">
-        <BaseIcon name="alert-circle" :size="16" />
-        <span class="err-copy">{{ errorMessage }}</span>
-        <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
-      </div>
+    <CompactSummaryStrip v-if="activeTab !== ALERT_TAB.CERTS" :items="summaryItems" />
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-      <CompactSummaryStrip :items="summaryItems" />
-      <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+    <IncidentsTab
+      v-if="activeTab === ALERT_TAB.INCIDENTS"
+      :incidents="incidents"
+      :host-names="hostNames"
+      :loading="loading"
+      :error="errorMessage"
+      :has-more="incidentsHasMore"
+      :busy-id="busyId"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :search="search"
+      :status-filter="statusFilter"
+      :severity-filter="severityFilter"
+      :selected-id="selectedIncidentId"
+      @update:search="search = $event"
+      @update:status-filter="statusFilter = $event"
+      @update:severity-filter="severityFilter = $event"
+      @select="handleSelectIncident"
+      @ack="handleAck"
+      @resolve="handleResolve"
+      @inspect="handleInspectIncident"
+      @retry="loadAll"
+      @load-more="loadMoreIncidents"
+    />
 
-      <IncidentsTab
-        v-if="activeTab === 'incidents'"
-        :incidents="incidents"
-        :host-names="hostNames"
-        :loading="loading"
-        :error="errorMessage"
-        :has-more="incidentsHasMore"
-        :busy-id="busyId"
-        :is-operator-or-higher="auth.isOperatorOrHigher"
-        :search="search"
-        :status-filter="statusFilter"
-        :severity-filter="severityFilter"
-        :selected-id="selectedIncidentId"
-        @update:search="search = $event"
-        @update:status-filter="statusFilter = $event"
-        @update:severity-filter="severityFilter = $event"
-        @select="handleSelectIncident"
-        @ack="handleAck"
-        @resolve="handleResolve"
-        @inspect="handleInspectIncident"
-        @retry="loadAll"
-        @load-more="loadMoreIncidents"
-      />
+    <AlertRulesTab
+      v-else-if="activeTab === ALERT_TAB.RULES"
+      :rules="rules"
+      :loading="loading"
+      :error="errorMessage"
+      :has-more="rulesHasMore"
+      :busy-id="busyId"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :search="search"
+      :severity-filter="severityFilter"
+      @update:search="search = $event"
+      @update:severity-filter="severityFilter = $event"
+      @toggle-enabled="handleToggleRuleEnabled"
+      @toggle-silence="handleToggleSilence"
+      @edit="openEditRule"
+      @delete="handleDeleteRule"
+      @create="openCreateRule"
+      @retry="loadAll"
+      @load-more="loadMoreRules"
+    />
 
-      <AlertRulesTab
-        v-else-if="activeTab === 'rules'"
-        :rules="rules"
-        :loading="loading"
-        :error="errorMessage"
-        :has-more="rulesHasMore"
-        :busy-id="busyId"
-        :is-operator-or-higher="auth.isOperatorOrHigher"
-        :search="search"
-        :severity-filter="severityFilter"
-        @update:search="search = $event"
-        @update:severity-filter="severityFilter = $event"
-        @toggle-enabled="handleToggleRuleEnabled"
-        @toggle-silence="handleToggleSilence"
-        @edit="openEditRule"
-        @delete="handleDeleteRule"
-        @create="openCreateRule"
-        @retry="loadAll"
-        @load-more="loadMoreRules"
-      />
-
-      <SloTab v-else :slos="slos" :window-days="effectiveSloWindowDays" :loading="loading" :error="errorMessage" @retry="loadAll" />
-    </template>
+    <SloTab
+      v-else-if="activeTab === ALERT_TAB.SLO"
+      :slos="slos"
+      :window-days="effectiveSloWindowDays"
+      :loading="loading"
+      :error="errorMessage"
+      @retry="loadAll"
+    />
 
     <CertExpiryRadarTab
       v-else
@@ -525,16 +534,16 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.workbench-nav-row { display: flex; align-items: center; justify-content: flex-start; min-width: 0; }
 .notice-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
+  padding: 12px 16px;
+  border-radius: var(--rounded-lg);
   background-color: var(--color-status-online-bg);
   border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-card-specular);
   font-size: var(--text-caption);
 }
 .err-copy { flex: 1; }

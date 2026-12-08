@@ -11,6 +11,10 @@
 /frontend-vue/dist/
 /frontend-vue/.vite/
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Environment & Secrets (NEVER commit real secrets)
 .env
 .env.*

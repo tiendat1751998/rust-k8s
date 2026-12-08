@@ -39,11 +39,11 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
       aria-label="Open command palette"
       @click="app.openCommandPalette()"
     >
-      <span class="hud-search-left">
+      <span class="inline-flex items-center gap-2">
         <BaseIcon name="search" :size="14" />
         <span class="hud-search-label">Jump to screen or command...</span>
       </span>
-      <kbd class="hud-search-kbd">Ctrl+K</kbd>
+      <kbd class="hud-search-kbd">⌘K</kbd>
     </button>
 
     <div class="hud-right">
@@ -53,7 +53,7 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
 
       <button
         type="button"
-        class="btn btn-ghost btn-sm hud-icon-btn"
+        class="btn btn-ghost btn-sm h-8 w-8 rounded-lg p-0 max-md:h-11 max-md:min-h-11 max-md:w-11 max-md:min-w-11"
         :aria-label="app.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
         @click="app.toggleTheme()"
       >
@@ -62,17 +62,3 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
     </div>
   </header>
 </template>
-
-<style scoped>
-.hud-search-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.hud-icon-btn {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-}
-</style>

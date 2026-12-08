@@ -17,6 +17,7 @@ import { listAuditEvents, type AuditEventDto } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
@@ -24,14 +25,38 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import PlaybookEditorDrawer from '@/components/automation/PlaybookEditorDrawer.vue';
 import ExecutionOutputDrawer from '@/components/automation/ExecutionOutputDrawer.vue';
-import { capitalizeLabel, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
+import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
+import { capitalizeLabel, computeRatioPct, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
-type AutomationTab = 'playbooks' | 'history';
+const EXEC_STATUS = {
+  SUCCEEDED: 'succeeded',
+  FAILED: 'failed',
+} as const;
+
+const AUTOMATION_TAB = {
+  PLAYBOOKS: 'playbooks',
+  HISTORY: 'history',
+  GITOPS: 'gitops',
+} as const;
+type AutomationTab = (typeof AUTOMATION_TAB)[keyof typeof AUTOMATION_TAB];
+
+const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
+  playbooks: AUTOMATION_TAB.PLAYBOOKS,
+  history: AUTOMATION_TAB.HISTORY,
+  gitops: AUTOMATION_TAB.GITOPS,
+};
+
+function normalizeAutomationTab(raw: unknown): AutomationTab {
+  return typeof raw === 'string' && raw in AUTOMATION_TAB_MAP
+    ? AUTOMATION_TAB_MAP[raw]
+    : AUTOMATION_TAB.PLAYBOOKS;
+}
 
 const route = useRoute();
 const auth = useAuthStore();
 
-const activeTab = ref<AutomationTab>(route.query.tab === 'history' ? 'history' : 'playbooks');
+const activeTab = ref<AutomationTab>(normalizeAutomationTab(route.query.tab));
+const gitopsRef = ref<InstanceType<typeof GitOpsWebhooksTab> | null>(null);
 const playbooks = ref<PlaybookDto[]>([]);
 const auditEvents = ref<AuditEventDto[]>([]);
 const sessionRuns = ref<ExecutionHistoryEntry[]>([]);
@@ -51,7 +76,7 @@ let controller: AbortController | null = null;
 const EXEC_ACTIONS = new Set(['automation.playbook.executed', 'automation.playbook.failed', 'automation.skipped_unapproved']);
 
 watch(() => route.query.tab, (q) => {
-  if (q === 'playbooks' || q === 'history') activeTab.value = q;
+  activeTab.value = normalizeAutomationTab(q);
 });
 
 const hostNames = computed(() => new Map(hosts.value.map((h) => [h.id, h.hostname])));
@@ -101,22 +126,72 @@ const filteredHistory = computed(() => {
 });
 
 const summaryItems = computed<SummaryStripItem[]>(() => {
+  const totalPlaybooks = playbooks.value.length;
   const enabledCount = playbooks.value.filter((p) => p.enabled).length;
+  const preApprovedCount = playbooks.value.filter((p) => p.pre_approved).length;
   const totalExec = historyEntries.value.length;
-  const failedExec = historyEntries.value.filter((e) => e.status === 'failed').length;
-  const okExec = historyEntries.value.filter((e) => e.status === 'succeeded').length;
+  const failedExec = historyEntries.value.filter((e) => e.status === EXEC_STATUS.FAILED).length;
+  const okExec = historyEntries.value.filter((e) => e.status === EXEC_STATUS.SUCCEEDED).length;
   const rate = totalExec > 0 ? `${((okExec / totalExec) * 100).toFixed(0)}%` : '--';
+  const pausedCount = totalPlaybooks - enabledCount;
+  const activeSubtitle =
+    totalPlaybooks > 0
+      ? [
+          preApprovedCount > 0 ? `${preApprovedCount} pre-approved` : '',
+          pausedCount > 0 ? `${pausedCount} paused` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined
+      : undefined;
   return [
-    { key: 'active', label: 'Active Playbooks', value: `${enabledCount} / ${playbooks.value.length}`, tone: 'neutral' },
-    { key: 'exec', label: 'Executions (24h)', value: auth.isAdmin || totalExec > 0 ? totalExec : '--', tone: 'neutral' },
-    { key: 'rate', label: 'Success Rate', value: rate, tone: totalExec > 0 && failedExec === 0 ? 'success' : 'neutral' },
-    { key: 'failed', label: 'Failed Runs', value: failedExec, tone: failedExec > 0 ? 'danger' : 'neutral', pill: failedExec > 0 },
+    {
+      key: 'active',
+      label: 'Active Playbooks',
+      value: `${enabledCount} / ${totalPlaybooks}`,
+      tone: enabledCount > 0 ? 'success' : 'neutral',
+      icon: 'zap',
+      ...(activeSubtitle ? { subtitle: activeSubtitle } : {}),
+      ratioTone: 'sky',
+      ...(totalPlaybooks > 0 ? { ratio: computeRatioPct(enabledCount, totalPlaybooks) } : {}),
+    },
+    {
+      key: 'exec',
+      label: 'Executions (24h)',
+      value: auth.isAdmin || totalExec > 0 ? totalExec : '--',
+      tone: 'neutral',
+      icon: 'terminal',
+      ...(totalExec > 0
+        ? { subtitle: `${okExec} succeeded · ${failedExec} failed` }
+        : !auth.isAdmin
+          ? { subtitle: 'Admin access required' }
+          : {}),
+    },
+    {
+      key: 'rate',
+      label: 'Success Rate',
+      value: rate,
+      tone: totalExec > 0 && failedExec === 0 ? 'success' : 'neutral',
+      icon: 'check-circle',
+      ...(totalExec > 0 ? { subtitle: `${okExec} of ${totalExec} runs` } : {}),
+      ratioTone: 'emerald',
+      ...(totalExec > 0 ? { ratio: computeRatioPct(okExec, totalExec) } : {}),
+    },
+    {
+      key: 'failed',
+      label: 'Failed Runs',
+      value: failedExec,
+      tone: failedExec > 0 ? 'danger' : 'neutral',
+      pill: failedExec > 0,
+      icon: 'alert-triangle',
+      ...(failedExec > 0 ? { subtitle: `${failedExec} failed` } : {}),
+    },
   ];
 });
 
 const tabs = computed(() => [
-  { id: 'playbooks', label: 'Playbooks', count: playbooks.value.length },
-  { id: 'history', label: 'Execution History' },
+  { id: AUTOMATION_TAB.PLAYBOOKS, label: 'Playbooks', count: playbooks.value.length },
+  { id: AUTOMATION_TAB.HISTORY, label: 'Execution History' },
+  { id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' },
 ]);
 
 function commandTargetSummary(pb: PlaybookDto): string {
@@ -231,32 +306,32 @@ onUnmounted(() => controller?.abort());
 
 <template>
   <div class="view-container">
-    <PageHeader title="Automation" description="Typed AgentCommand playbooks triggered by incidents, offline nodes, or cron schedules—zero arbitrary shell scripts.">
+    <PageHeader title="Automation">
       <template #actions>
-        <button v-if="auth.isAdmin && activeTab === 'playbooks'" type="button" class="btn btn-primary btn-sm" data-testid="new-playbook-btn" @click="editingPlaybook = null; editorOpen = true">
+        <button v-if="auth.isAdmin && activeTab === AUTOMATION_TAB.PLAYBOOKS" type="button" class="btn btn-primary btn-sm" data-testid="new-playbook-btn" @click="editingPlaybook = null; editorOpen = true">
           <BaseIcon name="plus" :size="14" /><span>New Playbook</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadAll">
-          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && activeTab !== AUTOMATION_TAB.GITOPS" @click="activeTab === AUTOMATION_TAB.GITOPS ? gitopsRef?.loadWebhooks() : loadAll()">
+          <span v-if="loading && activeTab !== AUTOMATION_TAB.GITOPS" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
 
-    <div v-if="actionNotice" class="notice-banner" role="status">
+    <div v-if="actionNotice && activeTab !== AUTOMATION_TAB.GITOPS" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
       <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <div v-if="errorMessage" class="alert-banner" role="alert">
+    <div v-if="errorMessage && activeTab !== AUTOMATION_TAB.GITOPS" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <CompactSummaryStrip v-if="activeTab !== AUTOMATION_TAB.GITOPS" :items="summaryItems" />
     <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-    <FilterToolbar v-model:search="search" :search-placeholder="activeTab === 'playbooks' ? 'Search playbooks or commands...' : 'Search execution history...'">
-      <template v-if="activeTab === 'playbooks'" #filters>
+    <FilterToolbar v-if="activeTab !== AUTOMATION_TAB.GITOPS" v-model:search="search" :search-placeholder="activeTab === AUTOMATION_TAB.PLAYBOOKS ? 'Search playbooks or commands...' : 'Search execution history...'">
+      <template v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" #filters>
         <div class="segmented-control" role="group" aria-label="Trigger filter">
           <button
             v-for="tk in TRIGGER_FILTER_OPTIONS"
@@ -272,9 +347,17 @@ onUnmounted(() => controller?.abort());
       </template>
     </FilterToolbar>
 
-    <OperationalTable v-if="activeTab === 'playbooks'" :columns="playbookColumns" :rows="(filteredPlaybooks as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No typed playbooks yet" empty-description="Create an allowlisted AgentCommand playbook (no raw shell scripts)." @retry="loadAll">
-      <template #empty-actions>
-        <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="editingPlaybook = null; editorOpen = true">Create First Typed Playbook</button>
+    <OperationalTable v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" :columns="playbookColumns" :rows="(filteredPlaybooks as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" @retry="loadAll">
+      <template #empty>
+        <EmptyState
+          icon="zap"
+          title="No typed playbooks yet"
+          description="Create an allowlisted AgentCommand playbook."
+        >
+          <template v-if="auth.isAdmin" #actions>
+            <button type="button" class="btn btn-secondary btn-sm" @click="editingPlaybook = null; editorOpen = true">Create First Typed Playbook</button>
+          </template>
+        </EmptyState>
       </template>
       <template #cell-name="{ row }">
         <div class="cell-col">
@@ -292,7 +375,7 @@ onUnmounted(() => controller?.abort());
       <template #cell-next_run="{ row }">{{ asPlaybook(row).next_run_at ? formatRelativeTime(asPlaybook(row).next_run_at) : 'Event-driven' }}</template>
       <template #cell-enabled="{ row }">
         <button type="button" role="switch" class="switch-btn" :class="{ 'is-on': asPlaybook(row).enabled }" :aria-checked="asPlaybook(row).enabled" :aria-label="`Toggle ${asPlaybook(row).name}`" :disabled="!auth.isAdmin || busyId === asPlaybook(row).id" @click="handleToggleEnabled(asPlaybook(row))">
-          <span class="switch-thumb" />
+          <span class="switch-track"><span class="switch-thumb" /></span>
         </button>
       </template>
       <template #cell-last_triggered="{ row }">{{ formatRelativeTime(asPlaybook(row).last_triggered_at) }}</template>
@@ -306,18 +389,34 @@ onUnmounted(() => controller?.abort());
       <template #mobile-card="{ row }">
         <div class="m-head"><span class="font-semibold">{{ asPlaybook(row).name }}</span><span class="badge badge-neutral">{{ triggerKindLabel(asPlaybook(row).trigger_kind) }}</span></div>
         <div class="sub-copy font-mono">{{ commandTargetSummary(asPlaybook(row)) }}</div>
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleTrigger(asPlaybook(row))">Trigger</button>
           <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="editingPlaybook = asPlaybook(row); editorOpen = true">Edit</button>
         </div>
       </template>
     </OperationalTable>
 
+    <GitOpsWebhooksTab
+      v-else-if="activeTab === AUTOMATION_TAB.GITOPS"
+      ref="gitopsRef"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :workspace-id="auth.workspaceId"
+      :playbooks="playbooks"
+    />
+
     <template v-else>
       <div v-if="!auth.isAdmin" class="card role-note">
         Full historical workspace audit queries require Workspace Admin permissions. Manual executions triggered in this session remain visible below.
       </div>
-      <OperationalTable :columns="historyColumns" :rows="(filteredHistory as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No automation executions recorded" empty-description="Trigger a typed playbook or wait for an incident/cron schedule." @retry="loadAll">
+      <OperationalTable :columns="historyColumns" :rows="(filteredHistory as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" @retry="loadAll">
+        <template #empty>
+          <EmptyState
+            icon="terminal"
+            title="No automation executions recorded"
+            description="Trigger a playbook or schedule a cron run."
+          />
+        </template>
         <template #cell-id="{ row }">{{ asExec(row).id.slice(0, 8) }}</template>
         <template #cell-playbook="{ row }">
           <div class="cell-col"><span class="font-semibold">{{ asExec(row).playbookName }}</span><span class="sub-copy">{{ playbookCommandLabel(asExec(row).commandKind) }}</span></div>
@@ -338,14 +437,21 @@ onUnmounted(() => controller?.abort());
 </template>
 
 <style scoped>
-.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
-.role-note { padding: 10px 14px; font-size: var(--text-caption); color: var(--text-secondary); }
+.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); }
+.role-note { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); color: var(--text-secondary); }
 .err-copy { flex: 1; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.switch-btn { width: 36px; height: 20px; padding: 2px; border-radius: 999px; border: 1px solid var(--color-border-strong); background-color: var(--color-surface-inset); display: inline-flex; align-items: center; transition: background-color 0.14s ease, border-color 0.14s ease; }
-.switch-btn.is-on { background-color: var(--color-primary); border-color: var(--color-primary); justify-content: flex-end; }
-.switch-thumb { width: 14px; height: 14px; border-radius: 50%; background-color: var(--color-primary-contrast); }
+.switch-btn { min-width: 36px; min-height: 24px; padding: 2px 0; border: 0; border-radius: 999px; background: transparent; display: inline-flex; align-items: center; justify-content: center; }
+.switch-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
+.switch-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.switch-track { width: 36px; height: 20px; padding: 2px; border-radius: 999px; border: 1px solid var(--color-border-strong); background-color: var(--bg-field); display: inline-flex; align-items: center; transition: background-color 0.14s ease, border-color 0.14s ease; }
+.switch-btn.is-on .switch-track { background-color: var(--color-primary); border-color: var(--color-primary); justify-content: flex-end; }
+.switch-thumb { width: 14px; height: 14px; border-radius: 50%; background-color: var(--color-primary-contrast); box-shadow: var(--shadow-xs); }
+@media (max-width: 767.98px) {
+  .switch-btn { min-width: 44px; min-height: 44px; }
+}
 </style>

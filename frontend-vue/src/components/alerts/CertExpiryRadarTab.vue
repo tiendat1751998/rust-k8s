@@ -9,7 +9,9 @@ import {
 } from '@/api/devsecops';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -18,12 +20,29 @@ import {
   certSourceKindLabel,
   certStatusLabel,
   certStatusTone,
+  computeRatioPct,
   formatCertDaysRemaining,
   formatRelativeTime,
   formatUtcTimestamp,
   isAbortError,
   truncateDigest,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const SOURCE_FILTER_ITEMS: { label: string; value: 'all' | 'node_cert' | 'cluster' | 'endpoint' }[] = [
+  { label: 'All Sources', value: 'all' },
+  { label: 'Node mTLS', value: 'node_cert' },
+  { label: 'K8s Cluster', value: 'cluster' },
+  { label: 'HTTPS Endpoint', value: 'endpoint' },
+];
+
+const STATUS_FILTER_ITEMS: { label: string; value: 'all' | 'critical' | 'warning' | 'ok' | 'error' }[] = [
+  { label: 'All Statuses', value: 'all' },
+  { label: 'Critical', value: 'critical' },
+  { label: 'Warning', value: 'warning' },
+  { label: 'OK', value: 'ok' },
+  { label: 'Error', value: 'error' },
+];
 
 interface CertRadarRow extends CertRadarItemDto {
   _rowKey: string;
@@ -79,34 +98,47 @@ const columns: TableColumn[] = [
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
-const summaryItems = computed<SummaryStripItem[]>(() => [
-  {
-    key: 'total',
-    label: 'Total Certificates',
-    value: summary.value.total,
-    tone: 'neutral',
-  },
-  {
-    key: 'critical',
-    label: 'Critical (< 7d / Expired)',
-    value: summary.value.critical,
-    tone: summary.value.critical > 0 ? 'danger' : 'neutral',
-    pill: summary.value.critical > 0,
-  },
-  {
-    key: 'warning',
-    label: 'Warning (< 30d)',
-    value: summary.value.warning,
-    tone: summary.value.warning > 0 ? 'warning' : 'neutral',
-    pill: summary.value.warning > 0,
-  },
-  {
-    key: 'ok',
-    label: 'Healthy (OK)',
-    value: summary.value.ok,
-    tone: summary.value.ok > 0 ? 'success' : 'neutral',
-  },
-]);
+const summaryItems = computed<SummaryStripItem[]>(() => {
+  const s = summary.value;
+  return [
+    {
+      key: 'total',
+      label: 'Total Certificates',
+      value: s.total,
+      tone: 'neutral',
+      icon: 'shield',
+      ...(s.error > 0 ? { subtitle: `${s.error} probe error(s)` } : {}),
+    },
+    {
+      key: 'critical',
+      label: 'Critical (< 7d / Expired)',
+      value: s.critical,
+      tone: s.critical > 0 ? 'danger' : 'neutral',
+      pill: s.critical > 0,
+      icon: 'alert-circle',
+      ...(s.critical > 0 ? { subtitle: `${s.critical} expiring < 7d` } : {}),
+    },
+    {
+      key: 'warning',
+      label: 'Warning (< 30d)',
+      value: s.warning,
+      tone: s.warning > 0 ? 'warning' : 'neutral',
+      pill: s.warning > 0,
+      icon: 'alert-triangle',
+      ...(s.warning > 0 ? { subtitle: `${s.warning} expiring < 30d` } : {}),
+    },
+    {
+      key: 'ok',
+      label: 'Healthy (OK)',
+      value: s.ok,
+      tone: s.ok > 0 ? 'success' : 'neutral',
+      icon: 'check-circle',
+      ...(s.total > 0 ? { subtitle: `${s.ok} of ${s.total} healthy` } : {}),
+      ratioTone: 'emerald',
+      ...(s.total > 0 ? { ratio: computeRatioPct(s.ok, s.total) } : {}),
+    },
+  ];
+});
 
 function resolvedSerial(item: CertRadarItemDto): string | null {
   if (item.serial && item.serial.trim()) return item.serial;
@@ -269,27 +301,28 @@ defineExpose({ loadRadar });
       search-test-id="cert-radar-search-input"
     >
       <template #filters>
-        <select
+        <USelect
           v-model="sourceFilter"
-          class="select select-sm filter-sel"
+          :items="SOURCE_FILTER_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="filter-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
           aria-label="Certificate source filter"
-        >
-          <option value="all">All Sources</option>
-          <option value="node_cert">Node mTLS</option>
-          <option value="cluster">K8s Cluster</option>
-          <option value="endpoint">HTTPS Endpoint</option>
-        </select>
-        <select
+          data-testid="cert-source-filter"
+        />
+        <USelect
           v-model="statusFilter"
-          class="select select-sm filter-sel"
+          :items="STATUS_FILTER_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="filter-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
           aria-label="Certificate status filter"
-        >
-          <option value="all">All Statuses</option>
-          <option value="critical">Critical</option>
-          <option value="warning">Warning</option>
-          <option value="ok">OK</option>
-          <option value="error">Error</option>
-        </select>
+          data-testid="cert-status-filter"
+        />
       </template>
       <template #actions>
         <button
@@ -323,27 +356,33 @@ defineExpose({ loadRadar });
       row-key="_rowKey"
       :loading="loading"
       :error="errorMessage"
-      empty-title="No certificates tracked"
-      empty-description="Enroll an agent node, register a Kubernetes cluster, or monitor an HTTPS endpoint."
       @retry="loadRadar"
     >
-      <template #empty-actions>
-        <button
-          v-if="canMutate"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="addModalOpen = true"
+      <template #empty>
+        <EmptyState
+          icon="shield"
+          title="No certificates tracked"
+          description="Enroll nodes, attach clusters, or add HTTPS endpoints."
         >
-          Monitor HTTPS Endpoint
-        </button>
-        <button
-          v-if="search || sourceFilter !== 'all' || statusFilter !== 'all'"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="clearFilters"
-        >
-          Clear Filters
-        </button>
+          <template #actions>
+            <button
+              v-if="canMutate"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="addModalOpen = true"
+            >
+              Monitor HTTPS Endpoint
+            </button>
+            <button
+              v-if="search || sourceFilter !== 'all' || statusFilter !== 'all'"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="clearFilters"
+            >
+              Clear Filters
+            </button>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-label="{ row }">
@@ -370,9 +409,17 @@ defineExpose({ loadRadar });
       </template>
 
       <template #cell-serial="{ row }">
-        <span :title="resolvedSerial(asCert(row)) ?? undefined">
-          {{ truncateDigest(resolvedSerial(asCert(row)), 14) }}
-        </span>
+        <div class="serial-copy-wrap">
+          <span :title="resolvedSerial(asCert(row)) ?? undefined">
+            {{ truncateDigest(resolvedSerial(asCert(row)), 14) }}
+          </span>
+          <CopyButton
+            v-if="resolvedSerial(asCert(row))"
+            :value="resolvedSerial(asCert(row))!"
+            size="xs"
+            aria-label="Copy certificate serial"
+          />
+        </div>
       </template>
 
       <template #cell-expires="{ row }">
@@ -436,7 +483,7 @@ defineExpose({ loadRadar });
         <div v-if="asCert(row).last_error" class="err-sub-copy">
           {{ asCert(row).last_error }}
         </div>
-        <div v-if="canMutate && asCert(row).source_kind === 'endpoint'" class="row-actions m-actions">
+        <div v-if="canMutate && asCert(row).source_kind === 'endpoint'" class="row-actions mobile-actions m-actions">
           <button
             type="button"
             class="btn btn-danger btn-xs"
@@ -464,21 +511,23 @@ defineExpose({ loadRadar });
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
+  padding: 12px 16px;
+  border-radius: var(--rounded-lg);
   background-color: var(--color-status-online-bg);
   border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-card-specular);
   font-size: var(--text-caption);
 }
 .err-copy { flex: 1; }
 .filter-sel { width: auto; min-width: 132px; max-width: 100%; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.serial-copy-wrap { display: inline-flex; align-items: center; gap: 8px; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sub-primary { font-size: var(--text-caption); color: var(--text-primary); overflow-wrap: anywhere; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .err-sub-copy { font-size: 11px; color: var(--color-status-offline); overflow-wrap: anywhere; }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .m-title { min-width: 0; overflow-wrap: anywhere; }
-.m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
+.m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
 .m-actions { justify-content: flex-start; }
 </style>

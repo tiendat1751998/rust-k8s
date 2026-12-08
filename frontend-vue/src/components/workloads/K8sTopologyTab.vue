@@ -8,10 +8,14 @@ import {
   type K8sTopologyNodeDto,
 } from '@/api/k8sExtended';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import { isAbortError } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const props = defineProps<{
   clusters: ClusterSummaryDto[];
@@ -199,34 +203,48 @@ defineExpose({ refresh: loadTopology });
 
 <template>
   <div class="topo-tab">
-    <div v-if="k8sClusters.length === 0" class="empty-k8s-panel">
-      <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
-      <p class="empty-sub">Configure a Kubernetes cluster in Nodes &amp; Clusters to visualize Ingress → Service → Deployment → Pod routing.</p>
-      <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-    </div>
+    <EmptyState
+      v-if="k8sClusters.length === 0"
+      icon="network"
+      title="No Kubernetes Cluster Configured"
+      description="Configure a Kubernetes cluster in Nodes & Clusters."
+    >
+      <template #actions>
+        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
+      </template>
+    </EmptyState>
 
     <template v-else>
       <FilterToolbar v-model:search="search" search-placeholder="Filter topology nodes...">
         <template #filters>
-          <select
+          <USelectMenu
             v-model="targetClusterId"
+            :items="k8sClusters.map((c) => ({ value: c.id, label: c.name }))"
+            value-key="value"
+            label-key="label"
+            :search-input="k8sClusters.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="topo-cluster-select"
-            class="select select-sm filter-sel"
             aria-label="Topology cluster filter"
-            @change="loadTopology"
-          >
-            <option v-for="c in k8sClusters" :key="c.id" :value="c.id">{{ c.name }}</option>
-          </select>
-          <select
+            :ui="pageSelectUi"
+            @update:model-value="loadTopology"
+          />
+          <USelectMenu
             v-model="namespaceFilter"
+            :items="[{ value: 'all', label: 'All Namespaces' }, ...availableNamespaces.map((ns) => ({ value: ns, label: ns }))]"
+            value-key="value"
+            label-key="label"
+            :search-input="availableNamespaces.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="topo-ns-select"
-            class="select select-sm filter-sel font-mono"
             aria-label="Topology namespace filter"
-            @change="loadTopology"
-          >
-            <option value="all">All Namespaces</option>
-            <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
-          </select>
+            :ui="pageSelectUi"
+            @update:model-value="loadTopology"
+          />
         </template>
       </FilterToolbar>
 
@@ -236,14 +254,19 @@ defineExpose({ refresh: loadTopology });
         <button type="button" class="btn btn-secondary btn-xs" @click="loadTopology">Retry</button>
       </div>
 
-      <div v-else-if="loading && dag.nodes.length === 0" class="topo-loading" aria-busy="true">
-        Loading Ingress → Service → Deployment → Pod graph...
+      <div v-else-if="loading && dag.nodes.length === 0" class="topo-grid" aria-busy="true">
+        <div v-for="n in 4" :key="n" class="card p-3 flex flex-col gap-2">
+          <USkeleton class="h-4 w-24 rounded bg-[var(--bg-tonal-subtle)]" />
+          <USkeleton class="h-14 w-full rounded-lg bg-[var(--bg-tonal-subtle)]" />
+        </div>
       </div>
 
-      <div v-else-if="filteredNodes.length === 0" class="empty-k8s-panel">
-        <h2 class="empty-head">No Topology Objects Discovered</h2>
-        <p class="empty-sub">No Ingresses, Services, Deployments, or Pods matched the current cluster and namespace.</p>
-      </div>
+      <EmptyState
+        v-else-if="filteredNodes.length === 0"
+        icon="network"
+        title="No Topology Objects Discovered"
+        description="No topology objects match the current filter."
+      />
 
       <div v-else class="topo-grid" data-testid="k8s-topology-dag">
         <section v-for="lane in lanes" :key="lane.kind" class="topo-lane" :aria-label="lane.label">
@@ -348,23 +371,8 @@ defineExpose({ refresh: loadTopology });
 </template>
 
 <style scoped>
-.topo-tab { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.filter-sel { width: auto; min-width: 140px; }
+.topo-tab { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .err-copy { flex: 1; }
-.topo-loading { padding: 24px; text-align: center; font-size: var(--text-caption); color: var(--text-muted); }
-.empty-k8s-panel {
-  padding: 28px 18px;
-  background-color: var(--surface-1);
-  border: 1px dashed var(--color-border-strong);
-  border-radius: var(--rounded-lg);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-}
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
 .topo-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -376,15 +384,16 @@ defineExpose({ refresh: loadTopology });
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-  padding: 10px;
+  padding: 12px;
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
 }
-.lane-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); }
+.lane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); }
 .lane-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .lane-nodes { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.lane-empty { font-size: var(--text-caption); color: var(--text-muted); padding: 6px 2px; }
+.lane-empty { font-size: var(--text-caption); color: var(--text-muted); padding: 8px 4px; }
 .topo-node-btn {
   display: flex;
   flex-direction: column;
@@ -392,32 +401,32 @@ defineExpose({ refresh: loadTopology });
   width: 100%;
   min-width: 0;
   text-align: left;
-  padding: 10px;
-  background-color: var(--bg-card);
+  padding: 12px;
+  background-color: var(--surface-2);
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-md);
-  box-shadow: var(--shadow-xs);
+  border-radius: var(--rounded-lg);
+  box-shadow: var(--shadow-card-specular);
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 .topo-node-btn:hover { background-color: var(--bg-card-hover); border-color: var(--border-interactive-hover); }
 .topo-node-btn.is-selected { border-color: var(--color-primary); background-color: var(--color-primary-subtle); }
 .topo-node-btn.is-related { border-color: var(--color-border-strong); }
-.node-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; font-size: var(--text-caption); }
+.node-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; font-size: var(--text-caption); }
 .node-ns { font-size: 11px; color: var(--text-muted); }
-.node-edges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.node-edges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .edge-pill, .edge-route {
-  padding: 1px 6px;
+  padding: 2px 8px;
   border-radius: var(--rounded-sm);
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   max-width: 100%;
 }
-.drawer-stack { display: flex; flex-direction: column; gap: 14px; }
-.kv-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.drawer-stack { display: flex; flex-direction: column; gap: 16px; }
+.kv-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .kv-lbl { color: var(--text-muted); }
-.edge-group { display: flex; flex-direction: column; gap: 6px; }
+.edge-group { display: flex; flex-direction: column; gap: 8px; }
 .group-cap { font-size: 11px; font-weight: 600; color: var(--text-muted); }
 .muted-copy { font-size: var(--text-caption); color: var(--text-muted); }
 .edge-link-btn {
@@ -426,11 +435,12 @@ defineExpose({ refresh: loadTopology });
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 7px 9px;
+  min-height: 36px;
+  padding: 8px 12px;
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--rounded-sm);
-  font-size: 11.5px;
+  font-size: 12px;
   text-align: left;
 }
 .edge-link-btn:hover { border-color: var(--border-interactive-hover); }
@@ -439,6 +449,6 @@ defineExpose({ refresh: loadTopology });
   .topo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 767.98px) {
-  .topo-grid { grid-template-columns: 1fr; }
+  .topo-grid { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

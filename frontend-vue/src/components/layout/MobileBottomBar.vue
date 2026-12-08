@@ -35,7 +35,12 @@ function isActive(path: string): boolean {
       class="mobile-bottom-link"
       :class="{ 'is-active': isActive(tab.to) }"
     >
-      <BaseIcon :name="tab.icon" :size="18" />
+      <span
+        class="inline-flex h-6 w-9 items-center justify-center rounded-md transition-colors"
+        :class="isActive(tab.to) ? 'bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)]' : ''"
+      >
+        <BaseIcon :name="tab.icon" :size="17" />
+      </span>
       <span>{{ tab.label }}</span>
     </router-link>
 
@@ -46,7 +51,12 @@ function isActive(path: string): boolean {
       aria-label="More navigation"
       @click="app.openMobileSidebar()"
     >
-      <BaseIcon name="more-horizontal" :size="18" />
+      <span
+        class="inline-flex h-6 w-9 items-center justify-center rounded-md transition-colors"
+        :class="isMoreActive ? 'bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)]' : ''"
+      >
+        <BaseIcon name="more-horizontal" :size="17" />
+      </span>
       <span>More</span>
     </button>
   </nav>

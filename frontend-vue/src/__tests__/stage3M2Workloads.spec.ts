@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
+import ui from '@nuxt/ui/vue-plugin';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
@@ -724,12 +725,12 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
     });
 
-    const shell = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    const shell = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     // Auto-selects online node NODE_1
-    const nodeSelect = shell.find<HTMLSelectElement>('[data-testid="docker-node-select"]');
-    expect(nodeSelect.element.value).toBe(NODE_1);
+    const nodeSelect = shell.find('[data-testid="docker-node-select"]');
+    expect(nodeSelect.text()).toContain('docker-on');
     expect(shell.text()).toContain('app_data');
 
     // Delete volume -> Step-Up volume.remove
@@ -987,7 +988,7 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     expect(liveSignal?.aborted).toBe(true);
 
     // 2. Pull, Remove & Prune Images via WorkloadsView
-    const shell = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    const shell = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     await shell.find('[data-testid="img-toggle-images"]').trigger('click');
@@ -995,8 +996,16 @@ describe('Stage 3 M2-C Docker Stacks, Volumes, Networks, Images & Registries UI'
     await shell.find('[data-testid="pull-image-btn"]').trigger('click');
     await nextTick();
     setField('[data-testid="pull-image-ref-input"]', 'ghcr.io/org/api:1.0');
-    setField('[data-testid="pull-image-registry-select"]', REG_1);
-    await nextTick();
+    const pullRegTrigger = document.body.querySelector<HTMLElement>('[data-testid="pull-image-registry-select"]');
+    expect(pullRegTrigger).not.toBeNull();
+    pullRegTrigger?.click();
+    await flushPromises();
+    const regOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (o) => o.textContent?.includes('ghcr.io'),
+    );
+    expect(regOption).toBeDefined();
+    regOption?.click();
+    await flushPromises();
     document.body.querySelector<HTMLFormElement>('[data-testid="pull-image-form"]')?.dispatchEvent(new Event('submit', { cancelable: true }));
     await flushPromises();
     expect(pullBody).toEqual({ node_id: NODE_1, image: 'ghcr.io/org/api:1.0', registry_id: REG_1 });

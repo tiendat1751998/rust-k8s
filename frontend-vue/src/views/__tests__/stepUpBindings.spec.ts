@@ -152,16 +152,28 @@ describe('Wave 1.3B Step-Up Binding Governance Callers', () => {
     const wrapper = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
 
+    const selectRoleOption = async (selector: string, optionLabel: string) => {
+      const trigger = wrapper.find(selector);
+      expect(trigger.exists()).toBe(true);
+      await trigger.trigger('keydown', { key: 'Enter' });
+      await nextTick();
+      const option = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+        (el) => el.textContent?.trim() === optionLabel,
+      );
+      expect(option).toBeDefined();
+      option?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flushPromises();
+    };
+
     // 1. Promote operator -> admin
-    const roleSelect = wrapper.find<HTMLSelectElement>('select[aria-label="Role for op@local"]');
-    await roleSelect.setValue('admin');
+    await selectRoleOption('[data-testid="member-role-select-u-op"]', 'Admin');
     await submitStepUpOtp('111111');
     expect(seenHeaders.promote).toBe('sup-member.promote_admin');
 
     // 2. Add admin (normalizes email to lowercase trimmed)
     await wrapper.find('[data-testid="add-member-toggle-btn"]').trigger('click');
     await wrapper.find('[data-testid="member-email-input"]').setValue('  NewAdmin@Local ');
-    await wrapper.find('[data-testid="member-role-select"]').setValue('admin');
+    await selectRoleOption('[data-testid="member-role-select"]', 'Admin');
     await wrapper.find('[data-testid="member-submit-form"]').trigger('submit');
     await submitStepUpOtp('222222');
     expect(seenHeaders.add).toBe('sup-member.add_admin');
@@ -169,7 +181,7 @@ describe('Wave 1.3B Step-Up Binding Governance Callers', () => {
     // 3. Invite admin (normalizes email to lowercase trimmed)
     await wrapper.find('[data-testid="invite-member-toggle-btn"]').trigger('click');
     await wrapper.find('[data-testid="member-email-input"]').setValue('  InvAdmin@Local ');
-    await wrapper.find('[data-testid="member-role-select"]').setValue('admin');
+    await selectRoleOption('[data-testid="member-role-select"]', 'Admin');
     await wrapper.find('[data-testid="member-submit-form"]').trigger('submit');
     await submitStepUpOtp('333333');
     expect(seenHeaders.invite).toBe('sup-member.invite_admin');

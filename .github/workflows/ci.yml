@@ -25,7 +25,7 @@ jobs:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: k8sagents_test
         options: >-
           --health-cmd="pg_isready -U postgres -d k8sagents_test"
@@ -46,14 +46,24 @@ jobs:
       - name: Provision least-privilege PostgreSQL 16 roles
         env:
           PGHOST: 127.0.0.1
-          PGPASSWORD: ci_postgres_password
           POSTGRES_USER: postgres
           POSTGRES_DB: k8sagents_test
-          MIGRATOR_PASSWORD: ci_migrator_password
-          APP_USER_PASSWORD: ci_app_user_password
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          MIGRATOR_PASSWORD=$(openssl rand -hex 16)
+          APP_USER_PASSWORD=$(openssl rand -hex 16)
+          MIGRATOR_DATABASE_URL="postgres://k8sagents_migrator:${MIGRATOR_PASSWORD}@127.0.0.1:5432/k8sagents_test"
+          DATABASE_URL="postgres://app_user:${APP_USER_PASSWORD}@127.0.0.1:5432/k8sagents_test"
+          echo "::add-mask::${MIGRATOR_PASSWORD}"
+          echo "::add-mask::${APP_USER_PASSWORD}"
+          echo "::add-mask::${MIGRATOR_DATABASE_URL}"
+          echo "::add-mask::${DATABASE_URL}"
+          export MIGRATOR_PASSWORD APP_USER_PASSWORD
           bash ./deploy/postgres/init-roles.sh
+          {
+            echo "MIGRATOR_DATABASE_URL=${MIGRATOR_DATABASE_URL}"
+            echo "DATABASE_URL=${DATABASE_URL}"
+          } >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (production targets without test-support)
@@ -61,9 +71,6 @@ jobs:
       - name: Clippy (all targets and features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Workspace tests against live PG16
-        env:
-          MIGRATOR_DATABASE_URL: postgres://k8sagents_migrator:ci_migrator_password@127.0.0.1:5432/k8sagents_test
-          DATABASE_URL: postgres://app_user:ci_app_user_password@127.0.0.1:5432/k8sagents_test
         run: cargo test --workspace --all-targets --all-features -- --test-threads=1
       - name: Enforce Anti-God-File line ceilings
         run: |
@@ -186,7 +193,7 @@ jobs:
           terraform -chdir=deploy/terraform/aws init -backend=false
           terraform -chdir=deploy/terraform/aws validate
       - name: ShellCheck
-        run: shellcheck deploy-agent.sh deploy/postgres/*.sh
+        run: shellcheck deploy-agent.sh deploy/postgres/*.sh .githooks/pre-commit .githooks/pre-push
       - name: Hadolint control-plane Dockerfile
         uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
@@ -195,3 +202,24 @@ jobs:
         uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
           dockerfile: deploy/docker/Dockerfile.agent
+
+  secret-scan:
+    name: Secret & hardcode guard (tests, repo audit & Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf83b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Run secret scanner self-tests
+        run: python3 scripts/test_secret_scan.py
+      - name: Run hardcode guard self-tests
+        run: python3 scripts/hardcode_guard_test.py
+      - name: Scan all tracked repository files
+        run: python3 scripts/secret-scan.py --all
+      - name: Check PR diff for hardcoded literals
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/hardcode-guard.py --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

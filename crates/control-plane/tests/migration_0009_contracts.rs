@@ -17,7 +17,7 @@ use control_plane::inventory::RuntimeKind;
 async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_archived() {
     let (migrator_pool, app_pool) = live_pg_pools().await;
 
-    // 1. Verify exact 13 applied SQLx migrations and exact 30 logical PostgreSQL 16 tables.
+    // 1. Verify exact 14 applied SQLx migrations and exact 33 logical PostgreSQL 16 tables.
     let applied_versions: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM _sqlx_migrations WHERE success = true ORDER BY version",
     )
@@ -26,7 +26,7 @@ async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_arch
     .expect("query _sqlx_migrations");
     assert_eq!(
         applied_versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     );
 
     let table_names: Vec<String> = sqlx::query_scalar(
@@ -44,25 +44,23 @@ async fn migration_0009_extends_backup_schema_preserving_24_tables_worm_and_arch
     .expect("query logical tables");
     assert_eq!(
         table_names.len(),
-        30,
-        "migration 0013 must yield exact 30 PG16 tables; found: {table_names:?}"
+        33,
+        "migration 0014 must yield exact 33 PG16 tables; found: {table_names:?}"
     );
-    assert!(
-        table_names.iter().any(|t| t == "log_archives"),
-        "missing log_archives in {table_names:?}"
-    );
-    assert!(
-        table_names.iter().any(|t| t == "otel_spans"),
-        "missing otel_spans in {table_names:?}"
-    );
-    assert!(
-        table_names.iter().any(|t| t == "docker_stacks"),
-        "missing docker_stacks in {table_names:?}"
-    );
-    assert!(
-        table_names.iter().any(|t| t == "container_registries"),
-        "missing container_registries in {table_names:?}"
-    );
+    for required in [
+        "log_archives",
+        "otel_spans",
+        "docker_stacks",
+        "container_registries",
+        "pg_ha_clusters",
+        "incident_rca_reports",
+        "gitops_webhook_endpoints",
+    ] {
+        assert!(
+            table_names.iter().any(|t| t == required),
+            "missing {required} in {table_names:?}"
+        );
+    }
 
     // 2. Verify app_user is NOSUPERUSER NOBYPASSRLS and backup tables FORCE RLS.
     let role =

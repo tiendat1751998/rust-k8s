@@ -565,16 +565,18 @@ onUnmounted(() => {
 
 <style scoped>
 .logs-workspace {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .logs-workbench-head {
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -595,6 +597,7 @@ onUnmounted(() => {
 
 .workbench-tabs {
   max-width: 100%;
+  box-shadow: var(--shadow-xs);
 }
 
 .logs-tab-scroll {

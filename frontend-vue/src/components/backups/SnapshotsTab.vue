@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue';
+import { computed } from 'vue';
 import type { BackupPolicyDto, BackupRunDto, BackupRunStatus } from '@/api/backups';
+import CopyButton from '@/components/common/CopyButton.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import MetricBar from '@/components/common/MetricBar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
-import BaseIcon from '@/components/common/BaseIcon.vue';
 import {
   backupDestLabel,
   backupDriverLabel,
@@ -66,10 +68,6 @@ const emit = defineEmits<{
   'load-more': [];
 }>();
 
-const copiedRunId = ref<string | null>(null);
-const copyError = ref<string | null>(null);
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
-
 const asRun = (row: Record<string, unknown>): BackupRunDto => row as unknown as BackupRunDto;
 
 const columns: TableColumn[] = [
@@ -121,33 +119,10 @@ const canRollback = (r: BackupRunDto): boolean => {
   const preRun = runsById.value.get(r.pre_restore_run_id);
   return preRun ? preRun.status === 'succeeded' : true;
 };
-
-async function copySha256(run: BackupRunDto): Promise<void> {
-  if (!run.sha256_manifest) return;
-  copyError.value = null;
-  try {
-    await navigator.clipboard.writeText(run.sha256_manifest);
-    copiedRunId.value = run.id;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedRunId.value = null;
-    }, 2000);
-  } catch (err) {
-    copyError.value = err instanceof Error ? err.message : 'Clipboard copy unavailable in this browser context.';
-  }
-}
-
-onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
-});
 </script>
 
 <template>
   <div class="tab-stack">
-    <div v-if="copyError" class="alert-banner" role="alert">
-      <BaseIcon name="alert-circle" :size="16" /><span>{{ copyError }}</span>
-    </div>
-
     <FilterToolbar
       :search="search"
       search-placeholder="Search run ID, policy, driver, or node..."
@@ -174,14 +149,20 @@ onUnmounted(() => {
       :rows="(filteredRuns as unknown as Record<string, unknown>[])"
       :loading="loading"
       :error="error"
-      empty-title="No backup snapshots yet"
-      empty-description="Create an encrypted backup policy targeting PostgreSQL, MySQL/MariaDB, MongoDB, Valkey, or Volume Directories."
       @retry="emit('retry')"
     >
-      <template #empty-actions>
-        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" @click="emit('open-policies')">
-          Create First Backup Policy
-        </button>
+      <template #empty>
+        <EmptyState
+          icon="database"
+          title="No backup snapshots yet"
+          description="Create an encrypted backup policy to start snapshots."
+        >
+          <template v-if="isAdmin" #actions>
+            <button type="button" class="btn btn-secondary btn-sm" @click="emit('open-policies')">
+              Create First Backup Policy
+            </button>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-started_at="{ row }">
@@ -242,15 +223,19 @@ onUnmounted(() => {
 
       <template #cell-sha256="{ row }">
         <div v-if="asRun(row).sha256_manifest" class="sha-cell">
-          <span>{{ truncateDigest(asRun(row).sha256_manifest) }}</span>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs"
+          <span class="tabular-nums">{{ truncateDigest(asRun(row).sha256_manifest) }}</span>
+          <CopyButton
+            :value="asRun(row).sha256_manifest!"
+            size="xs"
             :aria-label="`Copy SHA-256 for ${asRun(row).id}`"
-            @click="copySha256(asRun(row))"
-          >
-            <BaseIcon :name="copiedRunId === asRun(row).id ? 'check' : 'copy'" :size="13" />
-          </button>
+          />
+          <CopyButton
+            v-if="asRun(row).artifact_uri"
+            :value="asRun(row).artifact_uri!"
+            size="xs"
+            label="URI"
+            :aria-label="`Copy artifact URI for ${asRun(row).id}`"
+          />
         </div>
         <span v-else>--</span>
       </template>
@@ -264,16 +249,14 @@ onUnmounted(() => {
               {{ backupPhaseLabel(asRun(row).phase ?? asRun(row).status) }}
             </span>
           </div>
-          <div
-            v-if="isActiveRun(asRun(row))"
-            class="mini-progress-track"
-            role="progressbar"
-            :aria-label="`Progress for ${asRun(row).id}`"
-            :aria-valuenow="phaseWidthPct(asRun(row))"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="mini-progress-fill" :style="{ width: `${phaseWidthPct(asRun(row))}%` }" />
+          <div v-if="isActiveRun(asRun(row))" class="active-phase-meter">
+            <MetricBar
+              :value="phaseWidthPct(asRun(row))"
+              :label="`Progress for ${asRun(row).id}`"
+              tone="sky"
+              :segments="8"
+              :show-value="true"
+            />
           </div>
           <span v-if="asRun(row).error_message" class="err-hint" :title="asRun(row).error_message ?? undefined">
             {{ asRun(row).error_message }}
@@ -337,12 +320,27 @@ onUnmounted(() => {
           </template>
           <template v-else>
             · {{ formatBytes(asRun(row).bytes_compressed) }} · {{ truncateDigest(asRun(row).sha256_manifest) }}
+            <CopyButton
+              v-if="asRun(row).sha256_manifest"
+              :value="asRun(row).sha256_manifest!"
+              size="xs"
+              :aria-label="`Copy SHA-256 for ${asRun(row).id}`"
+            />
           </template>
+        </div>
+        <div v-if="isActiveRun(asRun(row))" class="mobile-phase-meter">
+          <MetricBar
+            :value="phaseWidthPct(asRun(row))"
+            :label="`Progress for ${asRun(row).id}`"
+            tone="sky"
+            :segments="8"
+            :show-value="true"
+          />
         </div>
         <div v-if="asRun(row).verified_at" class="meta-line">
           <StatusDot status="verified" label="Verified" />
         </div>
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button type="button" class="btn btn-ghost btn-xs" @click="emit('logs', asRun(row))">Logs</button>
           <button
             type="button"
@@ -383,22 +381,16 @@ onUnmounted(() => {
 
 <style scoped>
 .tab-stack { display: flex; flex-direction: column; gap: 12px; }
-.cell-col { display: flex; flex-direction: column; gap: 3px; }
-.meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; }
+.meta-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.mini-progress-track {
-  width: 110px;
+.active-phase-meter {
+  width: 148px;
   max-width: 100%;
-  height: 4px;
-  border-radius: 999px;
-  background-color: var(--color-surface-active);
-  overflow: hidden;
 }
-.mini-progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  background-color: var(--color-primary);
-  transition: width 0.25s ease;
+.mobile-phase-meter {
+  width: 100%;
+  min-width: 0;
 }
 .err-hint {
   font-size: 11px;
@@ -408,8 +400,9 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sha-cell { display: inline-flex; align-items: center; gap: 4px; }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.sha-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .load-more-row { display: flex; justify-content: center; }
 </style>

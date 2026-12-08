@@ -9,6 +9,7 @@ import {
   fetchOverviewMetrics,
   fetchReadinessSnapshot,
   type ControlPlaneMetricsSnapshot,
+  type MetricsRange,
   type NodeMetricPoint,
   type NodeMetricsSummary,
   type OverviewMetricsResponse,
@@ -24,6 +25,8 @@ import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import MetricBar from '@/components/common/MetricBar.vue';
 import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import NodeDiagnosticsDrawer from '@/components/overview/NodeDiagnosticsDrawer.vue';
@@ -33,18 +36,45 @@ import {
   formatPct,
   formatRttMs,
   formatTimeHms,
+  isAbortError,
   runtimeBadgeClass,
   runtimeLabel,
 } from '@/utils/format';
 
-type RuntimeFilter = 'all' | 'bare_metal' | 'docker' | 'docker_swarm' | 'kubernetes';
-type StatusFilter = 'all' | 'unhealthy' | 'online';
+const NODE_STATE = {
+  ALL: 'all',
+  ONLINE: 'online',
+  DEGRADED: 'degraded',
+  OFFLINE: 'offline',
+  UNHEALTHY: 'unhealthy',
+} as const;
+
+const RUNTIME_FILTER = {
+  ALL: 'all',
+  BARE_METAL: 'bare_metal',
+  DOCKER: 'docker',
+  DOCKER_SWARM: 'docker_swarm',
+  KUBERNETES: 'kubernetes',
+} as const;
+
+const WORKLOAD_RUNNING_STATES = new Set(['ready', 'running', 'available', 'active']);
+
+type RuntimeFilter = (typeof RUNTIME_FILTER)[keyof typeof RUNTIME_FILTER];
+type StatusFilter = typeof NODE_STATE.ALL | typeof NODE_STATE.UNHEALTHY | typeof NODE_STATE.ONLINE;
+
+const TREND_RANGES: MetricsRange[] = ['15m', '1h', '6h', '24h'];
+
+type OverviewNodeRow = NodeMetricsSummary & {
+  mem_pct: number | null;
+  disk_pct: number | null;
+};
 
 const app = useAppStore();
 const auth = useAuthStore();
 const overview = ref<OverviewMetricsResponse | null>(null);
 const workloads = ref<WorkloadSummary[]>([]);
 const seriesPoints = ref<NodeMetricPoint[]>([]);
+const selectedRange = ref<MetricsRange>('15m');
 const promSnap = ref<ControlPlaneMetricsSnapshot | null>(null);
 const openAlerts = ref<number>(0);
 const hasAlertRuleOrChannel = ref(false);
@@ -56,52 +86,80 @@ const refreshing = ref(false);
 const errorMessage = ref<string | null>(null);
 const lastSyncIso = ref<string | null>(null);
 const search = ref('');
-const runtimeFilter = ref<RuntimeFilter>('all');
-const statusFilter = ref<StatusFilter>('all');
+const runtimeFilter = ref<RuntimeFilter>(RUNTIME_FILTER.ALL);
+const statusFilter = ref<StatusFilter>(NODE_STATE.ALL);
 const viewMode = ref<'table' | 'cards'>('table');
 const selectedNode = ref<NodeMetricsSummary | null>(null);
 
 let activeController: AbortController | null = null;
+let rangeController: AbortController | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let seriesEpoch = 0;
 
-const asNode = (row: Record<string, unknown>): NodeMetricsSummary =>
-  row as unknown as NodeMetricsSummary;
+const asNode = (row: Record<string, unknown>): OverviewNodeRow =>
+  row as unknown as OverviewNodeRow;
 
 const statusRank = (status: string): number =>
-  status === 'offline' ? 0 : status === 'degraded' ? 1 : 2;
+  status === NODE_STATE.OFFLINE ? 0 : status === NODE_STATE.DEGRADED ? 1 : 2;
 
-const sortedFilteredNodes = computed(() => {
+function nodeRowMemPct(row: NodeMetricsSummary): number | null {
+  return row.status === NODE_STATE.OFFLINE ? null : computeRatioPct(row.mem_used_bytes, row.mem_total_bytes);
+}
+
+function nodeRowDiskPct(row: NodeMetricsSummary): number | null {
+  return row.status === NODE_STATE.OFFLINE ? null : computeRatioPct(row.disk_used_bytes, row.disk_total_bytes);
+}
+
+const sortedFilteredNodes = computed<OverviewNodeRow[]>(() => {
   const nodes = overview.value?.nodes ?? [];
   const q = search.value.trim().toLowerCase();
   const filtered = nodes.filter((n) => {
-    if (runtimeFilter.value !== 'all' && n.runtime_kind !== runtimeFilter.value) return false;
-    if (statusFilter.value === 'online' && n.status !== 'online') return false;
-    if (statusFilter.value === 'unhealthy' && n.status === 'online') return false;
+    if (runtimeFilter.value !== RUNTIME_FILTER.ALL && n.runtime_kind !== runtimeFilter.value) return false;
+    if (statusFilter.value === NODE_STATE.ONLINE && n.status !== NODE_STATE.ONLINE) return false;
+    if (statusFilter.value === NODE_STATE.UNHEALTHY && n.status === NODE_STATE.ONLINE) return false;
     return !q || n.hostname.toLowerCase().includes(q) || n.runtime_kind.toLowerCase().includes(q);
   });
-  return [...filtered].sort(
-    (a, b) => statusRank(a.status) - statusRank(b.status) || a.hostname.localeCompare(b.hostname),
-  );
+  return [...filtered]
+    .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.hostname.localeCompare(b.hostname))
+    .map((n) => ({
+      ...n,
+      mem_pct: nodeRowMemPct(n),
+      disk_pct: nodeRowDiskPct(n),
+    }));
 });
 
 const avgMemoryPct = computed(() =>
   computeRatioPct(overview.value?.total_mem_used_bytes, overview.value?.total_mem_total_bytes),
 );
 
+const cpuSparkline = computed<number[]>(() =>
+  seriesPoints.value
+    .map((p) => p.cpu_pct)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+);
+
+const memSparkline = computed<number[]>(() =>
+  seriesPoints.value
+    .map((p) => computeRatioPct(p.mem_used_bytes, p.mem_total_bytes))
+    .filter((v): v is number => v !== null && Number.isFinite(v)),
+);
+
 const avgRttMs = computed(() => {
   const valid = (overview.value?.nodes ?? [])
-    .filter((n) => n.status !== 'offline' && typeof n.tunnel_rtt_ms === 'number')
+    .filter((n) => n.status !== NODE_STATE.OFFLINE && typeof n.tunnel_rtt_ms === 'number')
     .map((n) => n.tunnel_rtt_ms as number);
   return valid.length === 0 ? null : Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
 });
 
 const runningWorkloadsCount = computed(() =>
-  workloads.value.filter((w) => ['ready', 'running', 'available', 'active'].includes(w.status.toLowerCase())).length,
+  workloads.value.filter((w) => WORKLOAD_RUNNING_STATES.has(w.status.toLowerCase())).length,
 );
 
 const summaryItems = computed<SummaryStripItem[]>(() => {
   const total = overview.value?.total_nodes ?? 0;
   const online = overview.value?.online_nodes ?? 0;
+  const degraded = overview.value?.degraded_nodes ?? 0;
+  const offline = overview.value?.offline_nodes ?? 0;
   const cpu = overview.value?.avg_cpu_pct ?? null;
   const mem = avgMemoryPct.value;
   return [
@@ -110,46 +168,75 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Nodes Online',
       value: `${online} / ${total}`,
       tone: total === 0 ? 'neutral' : online === total ? 'success' : online === 0 ? 'danger' : 'warning',
+      icon: 'server',
+      to: '/hosts',
+      ratio: total > 0 ? computeRatioPct(online, total) : null,
+      ratioTone: 'emerald',
+      subtitle: degraded > 0 || offline > 0 ? `${degraded} degraded · ${offline} offline` : undefined,
     },
     {
       key: 'workloads',
       label: 'Workloads',
       value: `${runningWorkloadsCount.value} / ${workloads.value.length}`,
       tone: 'neutral',
+      icon: 'layers',
       to: '/workloads',
+      ratio:
+        workloads.value.length > 0
+          ? computeRatioPct(runningWorkloadsCount.value, workloads.value.length)
+          : null,
+      ratioTone: 'emerald',
     },
-    { key: 'cpu', label: 'Avg CPU', value: formatPct(cpu), tone: cpu !== null && cpu >= 80 ? 'danger' : 'neutral' },
-    { key: 'mem', label: 'Avg Memory', value: formatPct(mem), tone: mem !== null && mem >= 80 ? 'danger' : 'neutral' },
+    {
+      key: 'cpu',
+      label: 'Avg CPU',
+      value: formatPct(cpu),
+      tone: cpu !== null && cpu >= 80 ? 'danger' : 'neutral',
+      icon: 'cpu',
+      ratio: cpu,
+      sparkline: cpuSparkline.value,
+    },
+    {
+      key: 'mem',
+      label: 'Avg Memory',
+      value: formatPct(mem),
+      tone: mem !== null && mem >= 80 ? 'danger' : 'neutral',
+      icon: 'hard-drive',
+      ratio: mem,
+      sparkline: memSparkline.value,
+      subtitle: overview.value?.total_mem_total_bytes
+        ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes)
+        : undefined,
+    },
     {
       key: 'alerts',
       label: 'Firing Alerts',
       value: openAlerts.value,
       tone: openAlerts.value > 0 ? 'danger' : 'success',
       pill: openAlerts.value > 0,
+      icon: 'activity',
       to: '/alerts',
     },
   ];
 });
 
 const columns: TableColumn[] = [
-  { key: 'node', label: 'Node' },
-  { key: 'runtime', label: 'Runtime' },
-  { key: 'status', label: 'Status' },
-  { key: 'cpu', label: 'CPU', align: 'right', mono: true },
-  { key: 'memory', label: 'Memory', align: 'right', mono: true },
-  { key: 'disk', label: 'Disk', align: 'right', mono: true },
-  { key: 'rtt', label: 'Tunnel RTT', align: 'right', mono: true },
+  { key: 'hostname', label: 'Node', sortable: true },
+  { key: 'runtime_kind', label: 'Runtime', sortable: true },
+  { key: 'status', label: 'Status', sortable: true },
+  { key: 'cpu_pct', label: 'CPU', align: 'right', mono: true, sortable: true },
+  { key: 'mem_used_bytes', label: 'Memory', align: 'right', mono: true, sortable: true },
+  { key: 'disk_pct', label: 'Disk', align: 'right', mono: true, sortable: true },
+  { key: 'tunnel_rtt_ms', label: 'Tunnel RTT', align: 'right', mono: true, sortable: true },
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
-function nodeRowDiskPct(row: NodeMetricsSummary): number | null {
-  return row.status === 'offline' ? null : computeRatioPct(row.disk_used_bytes, row.disk_total_bytes);
-}
-
 async function syncOverview(isManual = false): Promise<void> {
   activeController?.abort();
+  rangeController?.abort();
   activeController = new AbortController();
   const signal = activeController.signal;
+  const mySeriesEpoch = ++seriesEpoch;
 
   if (isManual) refreshing.value = true;
   else if (!overview.value) loading.value = true;
@@ -192,19 +279,38 @@ async function syncOverview(isManual = false): Promise<void> {
     );
     onboardingReady.value = true;
 
-    const firstOnline = ovRes.data.nodes.find((n) => n.status !== 'offline');
+    const firstOnline = ovRes.data.nodes.find((n) => n.status !== NODE_STATE.OFFLINE);
     if (firstOnline) {
-      const ser = await fetchNodeMetricsSeries(firstOnline.node_id, '15m', signal).catch(() => null);
-      seriesPoints.value = ser?.data?.points ?? [];
-    } else {
+      const ser = await fetchNodeMetricsSeries(firstOnline.node_id, selectedRange.value, signal).catch(() => null);
+      if (!signal.aborted && mySeriesEpoch === seriesEpoch) {
+        seriesPoints.value = ser?.data?.points ?? [];
+      }
+    } else if (!signal.aborted && mySeriesEpoch === seriesEpoch) {
       seriesPoints.value = [];
     }
   } catch (err) {
-    if ((err as { name?: string }).name === 'AbortError') return;
+    if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Unable to sync fleet overview.';
   } finally {
     loading.value = false;
     refreshing.value = false;
+  }
+}
+
+async function handleRangeChange(nextRange: MetricsRange): Promise<void> {
+  selectedRange.value = nextRange;
+  rangeController?.abort();
+  const mySeriesEpoch = ++seriesEpoch;
+  const firstOnline = overview.value?.nodes.find((n) => n.status !== NODE_STATE.OFFLINE);
+  if (!firstOnline) {
+    seriesPoints.value = [];
+    return;
+  }
+  const reqCtrl = new AbortController();
+  rangeController = reqCtrl;
+  const ser = await fetchNodeMetricsSeries(firstOnline.node_id, nextRange, reqCtrl.signal).catch(() => null);
+  if (!reqCtrl.signal.aborted && mySeriesEpoch === seriesEpoch && ser?.data?.points) {
+    seriesPoints.value = ser.data.points;
   }
 }
 
@@ -215,6 +321,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   activeController?.abort();
+  rangeController?.abort();
   if (pollTimer) clearInterval(pollTimer);
 });
 </script>
@@ -229,7 +336,7 @@ onUnmounted(() => {
         </span>
       </template>
       <template #actions>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="refreshing" @click="syncOverview(true)">
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="overview-refresh-btn" :disabled="refreshing" @click="syncOverview(true)">
           <span v-if="refreshing" class="spinner" aria-hidden="true" />
           <BaseIcon v-else name="refresh" :size="14" />
           <span>Refresh</span>
@@ -258,6 +365,11 @@ onUnmounted(() => {
       :connected-agents="promSnap?.agentsConnected ?? (overview?.online_nodes ?? null)"
       :tunnel-healthy="promSnap?.tunnelHubUp ?? ((overview?.online_nodes ?? 0) > 0)"
       :avg-rtt-ms="avgRttMs"
+      :range="selectedRange"
+      :ranges="TREND_RANGES"
+      :window-label="selectedRange"
+      :title="selectedRange === '15m' ? '15-Minute Fleet Saturation' : `${selectedRange.toUpperCase()} Fleet Saturation`"
+      @update:range="handleRangeChange"
     />
 
     <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" search-placeholder="Filter nodes by hostname..." show-view-toggle>
@@ -265,17 +377,17 @@ onUnmounted(() => {
         <div class="segmented-control" role="group" aria-label="Runtime filter">
           <button
             v-for="rt in [
-              { id: 'all', label: 'All' },
-              { id: 'bare_metal', label: 'Linux' },
-              { id: 'docker', label: 'Docker' },
-              { id: 'docker_swarm', label: 'Swarm' },
-              { id: 'kubernetes', label: 'K8s' },
+              { id: RUNTIME_FILTER.ALL, label: 'All' },
+              { id: RUNTIME_FILTER.BARE_METAL, label: 'Linux' },
+              { id: RUNTIME_FILTER.DOCKER, label: 'Docker' },
+              { id: RUNTIME_FILTER.DOCKER_SWARM, label: 'Swarm' },
+              { id: RUNTIME_FILTER.KUBERNETES, label: 'K8s' },
             ]"
             :key="rt.id"
             type="button"
             class="segmented-btn"
             :class="{ 'is-active': runtimeFilter === rt.id }"
-            @click="runtimeFilter = rt.id as RuntimeFilter"
+            @click="runtimeFilter = rt.id"
           >
             {{ rt.label }}
           </button>
@@ -284,9 +396,9 @@ onUnmounted(() => {
         <div class="segmented-control" role="group" aria-label="Status filter">
           <button
             v-for="st in [
-              { id: 'all', label: 'All' },
-              { id: 'unhealthy', label: 'Attention Needed' },
-              { id: 'online', label: 'Online' },
+              { id: NODE_STATE.ALL, label: 'All' },
+              { id: NODE_STATE.UNHEALTHY, label: 'Attention Needed' },
+              { id: NODE_STATE.ONLINE, label: 'Online' },
             ]"
             :key="st.id"
             type="button"
@@ -309,7 +421,7 @@ onUnmounted(() => {
       :view-mode="viewMode"
       clickable
       empty-title="No nodes enrolled"
-      empty-description="Enroll a Linux, Docker, Swarm, or Kubernetes host to stream live telemetry."
+      empty-description="Enroll a host to stream live telemetry."
       @row-click="selectedNode = asNode($event)"
       @retry="syncOverview(true)"
     >
@@ -317,14 +429,17 @@ onUnmounted(() => {
         <router-link to="/hosts" class="btn btn-secondary btn-sm">Enroll First Host</router-link>
       </template>
 
-      <template #cell-node="{ row }">
+      <template #cell-hostname="{ row }">
         <div class="node-cell">
           <span class="font-semibold">{{ asNode(row).hostname }}</span>
-          <span class="sub-id font-mono">{{ asNode(row).node_id.slice(0, 8) }}</span>
+          <div class="sub-id-row font-mono" @click.stop>
+            <span class="sub-id">{{ asNode(row).node_id.slice(0, 8) }}</span>
+            <CopyButton :value="asNode(row).node_id" size="xs" aria-label="Copy node ID" />
+          </div>
         </div>
       </template>
 
-      <template #cell-runtime="{ row }">
+      <template #cell-runtime_kind="{ row }">
         <span class="badge font-mono" :class="runtimeBadgeClass(asNode(row).runtime_kind)">
           {{ runtimeLabel(asNode(row).runtime_kind) }}
         </span>
@@ -332,22 +447,48 @@ onUnmounted(() => {
 
       <template #cell-status="{ row }"><StatusDot :status="asNode(row).status" /></template>
 
-      <template #cell-cpu="{ row }">
-        <template v-if="asNode(row).status === 'offline' || asNode(row).cpu_pct === null">--</template>
-        <div v-else class="cpu-meter">
-          <span>{{ formatPct(asNode(row).cpu_pct) }}</span>
-          <div class="meter-track"><div class="meter-fill" :style="{ width: `${Math.min(100, Math.max(0, asNode(row).cpu_pct ?? 0))}%` }" /></div>
+      <template #cell-cpu_pct="{ row }">
+        <div class="table-meter-cell">
+          <MetricBar
+            :value="asNode(row).status === NODE_STATE.OFFLINE ? null : asNode(row).cpu_pct"
+            :label="`CPU for ${asNode(row).hostname}`"
+            :segments="6"
+            :show-value="false"
+          />
+          <span class="meter-readout font-mono tabular-nums">
+            {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatPct(asNode(row).cpu_pct) }}
+          </span>
         </div>
       </template>
 
-      <template #cell-memory="{ row }">
-        {{ asNode(row).status === 'offline' ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
+      <template #cell-mem_used_bytes="{ row }">
+        <div class="table-meter-stack">
+          <span class="meter-readout font-mono tabular-nums">
+            {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
+          </span>
+          <MetricBar
+            :value="asNode(row).mem_pct"
+            :label="`Memory for ${asNode(row).hostname}`"
+            :segments="6"
+            :show-value="false"
+          />
+        </div>
       </template>
 
-      <template #cell-disk="{ row }">{{ formatPct(nodeRowDiskPct(asNode(row))) }}</template>
+      <template #cell-disk_pct="{ row }">
+        <div class="table-meter-cell">
+          <MetricBar
+            :value="asNode(row).disk_pct"
+            :label="`Disk for ${asNode(row).hostname}`"
+            :segments="6"
+            :show-value="false"
+          />
+          <span class="meter-readout font-mono tabular-nums">{{ formatPct(asNode(row).disk_pct) }}</span>
+        </div>
+      </template>
 
-      <template #cell-rtt="{ row }">
-        {{ asNode(row).status === 'offline' ? '--' : formatRttMs(asNode(row).tunnel_rtt_ms) }}
+      <template #cell-tunnel_rtt_ms="{ row }">
+        {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatRttMs(asNode(row).tunnel_rtt_ms) }}
       </template>
 
       <template #cell-actions="{ row }">
@@ -367,14 +508,46 @@ onUnmounted(() => {
           </div>
           <StatusDot :status="asNode(row).status" />
         </div>
-        <div class="m-card-metrics font-mono tabular-nums">
-          <span>CPU {{ asNode(row).status === 'offline' ? '--' : formatPct(asNode(row).cpu_pct) }}</span>
-          <span>Mem {{ asNode(row).status === 'offline' ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}</span>
-          <span>RTT {{ asNode(row).status === 'offline' ? '--' : formatRttMs(asNode(row).tunnel_rtt_ms) }}</span>
+        <div class="m-metric-grid">
+          <div class="m-metric-tile">
+            <span class="m-metric-lbl font-mono">CPU</span>
+            <MetricBar
+              :value="asNode(row).status === NODE_STATE.OFFLINE ? null : asNode(row).cpu_pct"
+              :label="`CPU for ${asNode(row).hostname}`"
+              :segments="6"
+              show-value
+            />
+          </div>
+          <div class="m-metric-tile">
+            <span class="m-metric-lbl font-mono">Memory</span>
+            <MetricBar
+              :value="asNode(row).mem_pct"
+              :label="`Memory for ${asNode(row).hostname}`"
+              :segments="6"
+              show-value
+            />
+            <span v-if="asNode(row).status !== NODE_STATE.OFFLINE" class="m-metric-sub font-mono tabular-nums">
+              {{ formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
+            </span>
+          </div>
+          <div class="m-metric-tile">
+            <span class="m-metric-lbl font-mono">Disk</span>
+            <MetricBar
+              :value="asNode(row).disk_pct"
+              :label="`Disk for ${asNode(row).hostname}`"
+              :segments="6"
+              show-value
+            />
+          </div>
         </div>
-        <div class="m-card-actions" @click.stop>
-          <button type="button" class="btn btn-secondary btn-xs" @click="selectedNode = asNode(row)">Inspect</button>
-          <router-link :to="{ path: '/logs', query: { node: asNode(row).node_id } }" class="btn btn-ghost btn-xs">Logs</router-link>
+        <div class="m-card-foot" @click.stop>
+          <span class="badge badge-neutral font-mono tabular-nums">
+            RTT {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatRttMs(asNode(row).tunnel_rtt_ms) }}
+          </span>
+          <div class="m-card-actions">
+            <button type="button" class="btn btn-secondary btn-xs" @click="selectedNode = asNode(row)">Inspect</button>
+            <router-link :to="{ path: '/logs', query: { node: asNode(row).node_id } }" class="btn btn-ghost btn-xs">Logs</router-link>
+          </div>
         </div>
       </template>
     </OperationalTable>
@@ -384,15 +557,32 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.sync-row { display: inline-flex; align-items: center; gap: 10px; }
+.sync-row { display: inline-flex; align-items: center; gap: 12px; }
 .err-copy { flex: 1; }
 .node-cell { display: flex; flex-direction: column; gap: 2px; }
+.sub-id-row { display: inline-flex; align-items: center; gap: 8px; }
 .sub-id { font-size: 11px; color: var(--text-muted); }
-.cpu-meter { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
-.meter-track { width: 48px; height: 4px; border-radius: 2px; background-color: var(--color-surface-inset); overflow: hidden; }
-.meter-fill { height: 100%; background-color: var(--color-primary); }
-.row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
-.m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-card-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.m-card-metrics { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
+.table-meter-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 112px; max-width: 152px; margin-left: auto; }
+.table-meter-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 118px; max-width: 162px; margin-left: auto; }
+.meter-readout { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.m-card-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.m-metric-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.m-metric-tile {
+  padding: 8px 12px;
+  border-radius: var(--rounded-md);
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.m-metric-lbl { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.m-metric-sub { font-size: 11px; color: var(--text-muted); }
+.m-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+@media (max-width: 479.98px) {
+  .m-metric-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

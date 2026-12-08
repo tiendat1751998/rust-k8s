@@ -1,7 +1,12 @@
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
 
-export type ThemeMode = 'dark' | 'light';
+export const THEME_MODE = {
+  DARK: 'dark',
+  LIGHT: 'light',
+} as const;
+
+export type ThemeMode = (typeof THEME_MODE)[keyof typeof THEME_MODE];
 
 export interface StepUpPromptState {
   actionSummary: string;
@@ -17,23 +22,22 @@ const THEME_STORAGE_KEY = 'k8sagents_theme';
 
 function applyDocumentTheme(mode: ThemeMode): void {
   if (typeof document === 'undefined') return;
-  if (mode === 'light') {
-    document.documentElement.setAttribute('data-theme', 'light');
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-  }
+  const root = document.documentElement;
+  root.setAttribute('data-theme', mode);
+  root.classList.toggle(THEME_MODE.DARK, mode === THEME_MODE.DARK);
+  root.classList.toggle(THEME_MODE.LIGHT, mode === THEME_MODE.LIGHT);
 }
 
 function loadSavedTheme(): ThemeMode {
   try {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') {
+    if (saved === THEME_MODE.LIGHT || saved === THEME_MODE.DARK) {
       return saved;
     }
   } catch {
     // Fallback to dark theme when storage is restricted.
   }
-  return 'dark';
+  return THEME_MODE.DARK;
 }
 
 export const useAppStore = defineStore('app', () => {
@@ -65,7 +69,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function toggleTheme(): void {
-    setTheme(theme.value === 'dark' ? 'light' : 'dark');
+    setTheme(theme.value === THEME_MODE.DARK ? THEME_MODE.LIGHT : THEME_MODE.DARK);
   }
 
   function toggleSidebar(): void {

@@ -129,7 +129,7 @@ onUnmounted(() => {
       <button
         v-if="currentStack"
         type="button"
-        class="btn btn-secondary btn-xs"
+        class="btn btn-secondary btn-sm"
         data-testid="stack-live-refresh-btn"
         :disabled="liveLoading"
         @click="refreshLiveStatus"
@@ -273,7 +273,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.insp-stack { display: flex; flex-direction: column; gap: 14px; }
+.insp-stack { display: flex; flex-direction: column; gap: 16px; }
 .err-copy { flex: 1; word-break: break-word; }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .kv-row {
@@ -281,26 +281,26 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--color-border-subtle);
   font-size: var(--text-caption);
 }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; text-align: right; word-break: break-all; }
-.svc-list { display: flex; flex-direction: column; gap: 10px; }
+.svc-list { display: flex; flex-direction: column; gap: 12px; }
 .svc-row {
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
-.svc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.svc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .svc-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); word-break: break-all; }
-.svc-meta-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: var(--text-caption); }
+.svc-meta-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: var(--text-caption); }
 .meta-key { color: var(--text-muted); font-size: 11px; }
 .mount-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .muted-note { font-size: var(--text-caption); color: var(--text-muted); }
@@ -310,7 +310,7 @@ onUnmounted(() => {
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   max-height: 460px;
   overflow: auto;

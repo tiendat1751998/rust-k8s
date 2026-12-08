@@ -101,6 +101,21 @@ pub struct TimingsConfig {
     pub alert_evaluation_interval: Duration,
     pub backup_scheduler_interval: Duration,
     pub automation_runner_interval: Duration,
+    pub k8s_rescue_inspect_timeout: Duration,
+    pub k8s_rescue_remediate_timeout: Duration,
+    pub k8s_rescue_lease_ttl: Duration,
+    pub rca_sweep_interval: Duration,
+    pub rca_llm_timeout: Duration,
+    pub pg_ha_inspect_timeout: Duration,
+}
+
+impl TimingsConfig {
+    /// Short-ops host journal/systemd RPC timeout clamped strictly below Tower's `http_request_timeout`.
+    pub fn host_ops_rpc_timeout(&self) -> Duration {
+        self.http_request_timeout
+            .saturating_sub(Duration::from_secs(3))
+            .max(Duration::from_secs(1))
+    }
 }
 
 /// Non-auth Tier-2 defaults backing per-workspace Tier-3 policy resolution.
@@ -134,6 +149,35 @@ pub struct CertRadarConfig {
     pub allow_loopback_probes_for_test: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub custom_test_root_der: Option<Vec<u8>>,
+}
+
+/// Optional OpenAI-compatible incident RCA enrichment endpoint (`LLM_RCA_*`).
+#[derive(Clone)]
+pub struct LlmRcaConfig {
+    pub endpoint: Option<String>,
+    pub api_key: Option<SecretString>,
+    pub model: String,
+}
+
+impl fmt::Debug for LlmRcaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmRcaConfig")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LlmRcaConfig {
+    pub fn for_test() -> Self {
+        Self {
+            endpoint: None,
+            api_key: None,
+            model: "gpt-4o-mini".to_owned(),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -360,9 +404,24 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         offline > degraded,
         "HEARTBEAT_OFFLINE_AFTER_SECS must be > HEARTBEAT_DEGRADED_AFTER_SECS"
     );
+    let http_long_ops_timeout = parse_secs(map, "HTTP_LONG_OPS_TIMEOUT_SECS", 300, 86_400)?;
+    let long_ops_rpc_ceiling = http_long_ops_timeout
+        .saturating_sub(Duration::from_secs(5))
+        .max(Duration::from_secs(1));
+    let k8s_rescue_inspect_timeout =
+        parse_secs(map, "K8S_RESCUE_INSPECT_TIMEOUT_SECS", 25, 300)?.min(long_ops_rpc_ceiling);
+    let k8s_rescue_remediate_timeout =
+        parse_secs(map, "K8S_RESCUE_REMEDIATE_TIMEOUT_SECS", 135, 600)?.min(long_ops_rpc_ceiling);
+    let k8s_rescue_lease_ttl = parse_secs(map, "K8S_RESCUE_LEASE_TTL_SECS", 150, 900)?;
+    ensure!(
+        k8s_rescue_lease_ttl >= k8s_rescue_remediate_timeout,
+        "K8S_RESCUE_LEASE_TTL_SECS must be >= K8S_RESCUE_REMEDIATE_TIMEOUT_SECS"
+    );
+    let pg_ha_inspect_timeout =
+        parse_secs(map, "PG_HA_INSPECT_TIMEOUT_SECS", 15, 300)?.min(long_ops_rpc_ceiling);
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
-        http_long_ops_timeout: parse_secs(map, "HTTP_LONG_OPS_TIMEOUT_SECS", 300, 86_400)?,
+        http_long_ops_timeout,
         readiness_probe_interval: parse_secs(map, "READINESS_PROBE_INTERVAL_SECS", 10, 3_600)?,
         heartbeat_ping_interval: ping,
         heartbeat_degraded_after: degraded,
@@ -377,6 +436,13 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         alert_evaluation_interval: parse_secs(map, "ALERT_EVALUATION_INTERVAL_SECS", 15, 3_600)?,
         backup_scheduler_interval: parse_secs(map, "BACKUP_SCHEDULER_INTERVAL_SECS", 30, 86_400)?,
         automation_runner_interval: parse_secs(map, "AUTOMATION_RUNNER_INTERVAL_SECS", 15, 3_600)?,
+        k8s_rescue_inspect_timeout,
+        k8s_rescue_remediate_timeout,
+        k8s_rescue_lease_ttl,
+        rca_sweep_interval: parse_secs(map, "RCA_SWEEP_INTERVAL_SECS", 10, 3_600)?,
+        // Cap strictly below `process_rca_job`'s 60s `locked_until` DB lease (`alerts/rca.rs`).
+        rca_llm_timeout: parse_secs(map, "RCA_LLM_TIMEOUT_SECS", 15, 45)?,
+        pg_ha_inspect_timeout,
     })
 }
 
@@ -773,6 +839,40 @@ pub(super) fn parse_observability(
     })
 }
 
+pub(super) fn parse_llm_rca(
+    map: &mut HashMap<String, String>,
+    allow_private_webhook_cidrs: &[IpCidr],
+) -> anyhow::Result<LlmRcaConfig> {
+    let endpoint = parse_optional_trimmed(map.remove("LLM_RCA_ENDPOINT"));
+    let api_key = map.remove("LLM_RCA_API_KEY").and_then(trim_to_secret);
+    let model = parse_non_empty_default(map, "LLM_RCA_MODEL", "gpt-4o-mini");
+    ensure!(
+        !model.is_empty() && model.len() <= 128 && !model.chars().any(char::is_control),
+        "LLM_RCA_MODEL must be 1..=128 printable characters"
+    );
+    if let Some(ref raw_ep) = endpoint {
+        #[cfg(not(any(test, feature = "test-support")))]
+        common::ssrf::validate_https_url_with_allowed_private(
+            raw_ep,
+            None,
+            allow_private_webhook_cidrs,
+        )
+        .map_err(|err| anyhow::anyhow!("LLM_RCA_ENDPOINT rejected: {err}"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        common::ssrf::validate_url_allowing_http_loopback_for_test(
+            raw_ep,
+            None,
+            allow_private_webhook_cidrs,
+        )
+        .map_err(|err| anyhow::anyhow!("LLM_RCA_ENDPOINT rejected: {err}"))?;
+    }
+    Ok(LlmRcaConfig {
+        endpoint: endpoint.map(|s| s.trim_end_matches('/').to_owned()),
+        api_key,
+        model,
+    })
+}
+
 fn load_pem_or_path(
     raw_pem: Option<String>,
     raw_path: Option<String>,
@@ -994,5 +1094,118 @@ mod tests {
             )]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn llm_rca_config_validates_ssrf_and_redacts_api_key() {
+        let def = parse_llm_rca(&mut HashMap::new(), &[]).unwrap();
+        assert!(def.endpoint.is_none());
+        assert_eq!(def.model, "gpt-4o-mini");
+
+        let mut imds = HashMap::from([(
+            "LLM_RCA_ENDPOINT".to_owned(),
+            "https://169.254.169.254/v1/chat/completions".to_owned(),
+        )]);
+        assert!(parse_llm_rca(&mut imds, &[]).is_err());
+
+        let mut plain_http = HashMap::from([(
+            "LLM_RCA_ENDPOINT".to_owned(),
+            "http://example.com/v1/chat/completions".to_owned(),
+        )]);
+        assert!(parse_llm_rca(&mut plain_http, &[]).is_err());
+
+        let mut ok_map = HashMap::from([
+            (
+                "LLM_RCA_ENDPOINT".to_owned(),
+                "https://api.openai.com/v1/chat/completions/".to_owned(),
+            ),
+            (
+                "LLM_RCA_API_KEY".to_owned(),
+                "sk-secret-key-9981".to_owned(),
+            ),
+            ("LLM_RCA_MODEL".to_owned(), "gpt-4.1-mini".to_owned()),
+        ]);
+        let ok = parse_llm_rca(&mut ok_map, &[]).unwrap();
+        assert_eq!(
+            ok.endpoint.as_deref(),
+            Some("https://api.openai.com/v1/chat/completions")
+        );
+        assert_eq!(ok.model, "gpt-4.1-mini");
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains("sk-secret-key-9981"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn k8s_rescue_timings_parse_clamp_under_long_ops_and_enforce_lease_ttl() {
+        let def = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(def.k8s_rescue_inspect_timeout, Duration::from_secs(25));
+        assert_eq!(def.k8s_rescue_remediate_timeout, Duration::from_secs(135));
+        assert_eq!(def.k8s_rescue_lease_ttl, Duration::from_secs(150));
+        assert_eq!(def.host_ops_rpc_timeout(), Duration::from_secs(12));
+
+        let mut clamped = HashMap::from([
+            ("HTTP_REQUEST_TIMEOUT_SECS".to_owned(), "2".to_owned()),
+            ("HTTP_LONG_OPS_TIMEOUT_SECS".to_owned(), "20".to_owned()),
+            ("K8S_RESCUE_LEASE_TTL_SECS".to_owned(), "25".to_owned()),
+        ]);
+        let cl = parse_timings(&mut clamped).unwrap();
+        assert_eq!(cl.host_ops_rpc_timeout(), Duration::from_secs(1));
+        assert_eq!(cl.k8s_rescue_inspect_timeout, Duration::from_secs(15));
+        assert_eq!(cl.k8s_rescue_remediate_timeout, Duration::from_secs(15));
+        assert_eq!(cl.k8s_rescue_lease_ttl, Duration::from_secs(25));
+
+        let mut bad = HashMap::from([
+            (
+                "K8S_RESCUE_REMEDIATE_TIMEOUT_SECS".to_owned(),
+                "120".to_owned(),
+            ),
+            ("K8S_RESCUE_LEASE_TTL_SECS".to_owned(), "90".to_owned()),
+        ]);
+        assert!(parse_timings(&mut bad).is_err());
+    }
+
+    #[test]
+    fn rca_and_pg_ha_timings_parse_defaults_custom_bounds_and_clamp() {
+        let def = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(def.rca_sweep_interval, Duration::from_secs(10));
+        assert_eq!(def.rca_llm_timeout, Duration::from_secs(15));
+        assert_eq!(def.pg_ha_inspect_timeout, Duration::from_secs(15));
+
+        let mut custom = HashMap::from([
+            ("RCA_SWEEP_INTERVAL_SECS".to_owned(), "25".to_owned()),
+            ("RCA_LLM_TIMEOUT_SECS".to_owned(), "45".to_owned()),
+            ("PG_HA_INSPECT_TIMEOUT_SECS".to_owned(), "40".to_owned()),
+        ]);
+        let parsed = parse_timings(&mut custom).unwrap();
+        assert_eq!(parsed.rca_sweep_interval, Duration::from_secs(25));
+        assert_eq!(parsed.rca_llm_timeout, Duration::from_secs(45));
+        assert_eq!(parsed.pg_ha_inspect_timeout, Duration::from_secs(40));
+
+        let mut clamped = HashMap::from([
+            ("HTTP_LONG_OPS_TIMEOUT_SECS".to_owned(), "12".to_owned()),
+            ("K8S_RESCUE_LEASE_TTL_SECS".to_owned(), "20".to_owned()),
+            ("PG_HA_INSPECT_TIMEOUT_SECS".to_owned(), "60".to_owned()),
+        ]);
+        let cl = parse_timings(&mut clamped).unwrap();
+        assert_eq!(cl.pg_ha_inspect_timeout, Duration::from_secs(7));
+
+        for (k, v) in [
+            ("RCA_SWEEP_INTERVAL_SECS", "0"),
+            ("RCA_SWEEP_INTERVAL_SECS", "3601"),
+            ("RCA_SWEEP_INTERVAL_SECS", "abc"),
+            ("RCA_LLM_TIMEOUT_SECS", "0"),
+            ("RCA_LLM_TIMEOUT_SECS", "46"),
+            ("RCA_LLM_TIMEOUT_SECS", "-1"),
+            ("PG_HA_INSPECT_TIMEOUT_SECS", "0"),
+            ("PG_HA_INSPECT_TIMEOUT_SECS", "301"),
+            ("PG_HA_INSPECT_TIMEOUT_SECS", "bad"),
+        ] {
+            let mut bad_map = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(
+                parse_timings(&mut bad_map).is_err(),
+                "{k}={v} must fail fast"
+            );
+        }
     }
 }

@@ -15,8 +15,9 @@ pub const LOCK_CLUSTER_PROBE: i64 = 0x4B38_4147_0000_0004;
 pub const LOCK_UNLOGGED_GC: i64 = 0x4B38_4147_0000_0005;
 pub const LOCK_AUDIT_SIEM: i64 = 0x4B38_4147_0000_0006;
 pub const LOCK_CERT_RADAR: i64 = 0x4B38_4147_0000_0007;
+pub const LOCK_INCIDENT_RCA: i64 = 0x4B38_4147_0000_0008;
 
-pub const ALL_ADVISORY_LOCKS: [i64; 7] = [
+pub const ALL_ADVISORY_LOCKS: [i64; 8] = [
     LOCK_PARTITIONS,
     LOCK_ROLLUP,
     LOCK_ALERTS,
@@ -24,6 +25,7 @@ pub const ALL_ADVISORY_LOCKS: [i64; 7] = [
     LOCK_UNLOGGED_GC,
     LOCK_AUDIT_SIEM,
     LOCK_CERT_RADAR,
+    LOCK_INCIDENT_RCA,
 ];
 
 const DEFAULT_ELECTION_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -48,7 +50,7 @@ impl ConnectSource {
 #[derive(Debug)]
 pub struct AdvisoryLeaderElection {
     always_leader: bool,
-    locks: [AtomicBool; 7],
+    locks: [AtomicBool; 8],
 }
 
 impl AdvisoryLeaderElection {
@@ -57,6 +59,7 @@ impl AdvisoryLeaderElection {
         Arc::new(Self {
             always_leader: true,
             locks: [
+                AtomicBool::new(true),
                 AtomicBool::new(true),
                 AtomicBool::new(true),
                 AtomicBool::new(true),
@@ -73,6 +76,7 @@ impl AdvisoryLeaderElection {
         Arc::new(Self {
             always_leader: false,
             locks: [
+                AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
                 AtomicBool::new(false),
@@ -296,6 +300,7 @@ const fn lock_index(lock_id: i64) -> Option<usize> {
         LOCK_UNLOGGED_GC => Some(4),
         LOCK_AUDIT_SIEM => Some(5),
         LOCK_CERT_RADAR => Some(6),
+        LOCK_INCIDENT_RCA => Some(7),
         _ => None,
     }
 }

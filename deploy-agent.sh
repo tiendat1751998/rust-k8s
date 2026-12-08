@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-musl}"
 BIN_PATH=""
 UNIT_PATH="${SCRIPT_DIR}/deploy/systemd/k8s-agent.service"
+# BUILDER: zigbuild (default), cross, or musl (native Ubuntu musl-tools / musl-gcc)
 BUILDER="${BUILDER:-zigbuild}"
 STAGE_REGEX='^/tmp/k8s-agent-deploy\.[A-Za-z0-9_-]+$'
 
@@ -33,8 +34,8 @@ Canonical Phase 1 static musl rollout for k8s-agent:
   <user>@<host> ...     Build once and roll out sequentially to remote Linux nodes
 
 Environment:
-  BUILDER=zigbuild|cross               Compiler frontend (default: zigbuild)
-  TARGET_TRIPLE=x86_64|aarch64-...     Target triple override
+  BUILDER=zigbuild|cross|musl          Compiler frontend (default: zigbuild)
+  TARGET_TRIPLE=x86_64|aarch64-...     Target triple override (musl: x86_64-unknown-linux-musl)
 EOF
 }
 
@@ -71,7 +72,12 @@ build_and_verify() {
   case "$BUILDER" in
     zigbuild) cargo zigbuild --locked --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
     cross)    cross build --locked --release --target "$TARGET_TRIPLE" --bin k8s-agent ;;
-    *)        die "Unsupported BUILDER='$BUILDER' (expected 'zigbuild' or 'cross')" ;;
+    musl)
+      [[ "$TARGET_TRIPLE" == "x86_64-unknown-linux-musl" ]] || die "BUILDER=musl only supports TARGET_TRIPLE=x86_64-unknown-linux-musl (got '$TARGET_TRIPLE'; use BUILDER=zigbuild or cross)"
+      command -v musl-gcc >/dev/null 2>&1 || die "BUILDER=musl requires musl-gcc (install with: sudo apt-get install -y musl-tools)"
+      CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --locked --release --target "$TARGET_TRIPLE" --bin k8s-agent
+      ;;
+    *)        die "Unsupported BUILDER='$BUILDER' (expected 'zigbuild', 'cross', or 'musl')" ;;
   esac
 
   [[ -s "$BIN_PATH" ]] || die "Compiled binary missing or empty at $BIN_PATH"

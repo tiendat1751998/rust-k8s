@@ -9,9 +9,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
+use common::k8s_rescue::is_permanently_denied_systemd_unit;
 use common::{
     AgentCommand, DomainError, ErrorCode, NodeId, PageCursor, PlaybookId, PolicyId, RuleId,
-    ValidatedUnitName, WorkspaceId, clamp_limit,
+    SystemdAction, ValidatedUnitName, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
@@ -566,6 +567,11 @@ pub enum PlaybookCommand {
         unit: ValidatedUnitName,
         lines: u16,
     },
+    SystemdOp {
+        node_id: NodeId,
+        unit: ValidatedUnitName,
+        action: SystemdAction,
+    },
 }
 
 impl PlaybookCommand {
@@ -613,9 +619,34 @@ impl PlaybookCommand {
                         "read_journal lines must be between 1 and 200",
                     ));
                 }
+                if is_permanently_denied_systemd_unit(unit) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "systemd unit is permanently denied on the security denylist",
+                    ));
+                }
                 AgentCommand::ReadJournal {
                     unit: unit.clone(),
                     lines: *lines,
+                }
+                .validate()?;
+            }
+            Self::SystemdOp { unit, action, .. } => {
+                if *action == SystemdAction::Stop {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "playbook systemd_op cannot use stop action",
+                    ));
+                }
+                if is_permanently_denied_systemd_unit(unit) {
+                    return Err(AppError::new(
+                        ErrorCode::Forbidden,
+                        "systemd unit is permanently denied on the security denylist",
+                    ));
+                }
+                AgentCommand::SystemdOp {
+                    unit: unit.clone(),
+                    action: *action,
                 }
                 .validate()?;
             }
@@ -630,6 +661,7 @@ impl PlaybookCommand {
             Self::RunBackup { .. } => "run_backup",
             Self::InspectHost { .. } => "inspect_host",
             Self::ReadJournal { .. } => "read_journal",
+            Self::SystemdOp { .. } => "systemd_op",
         }
     }
 
@@ -638,7 +670,8 @@ impl PlaybookCommand {
             Self::RestartContainer { node_id, .. }
             | Self::ScaleSwarmService { node_id, .. }
             | Self::InspectHost { node_id }
-            | Self::ReadJournal { node_id, .. } => Some(*node_id),
+            | Self::ReadJournal { node_id, .. }
+            | Self::SystemdOp { node_id, .. } => Some(*node_id),
             Self::RunBackup { .. } => None,
         }
     }
@@ -675,6 +708,17 @@ impl PlaybookCommand {
                 AgentCommand::ReadJournal {
                     unit: unit.clone(),
                     lines: *lines,
+                },
+            )),
+            Self::SystemdOp {
+                node_id,
+                unit,
+                action,
+            } => Some((
+                *node_id,
+                AgentCommand::SystemdOp {
+                    unit: unit.clone(),
+                    action: *action,
                 },
             )),
             Self::RunBackup { .. } => None,

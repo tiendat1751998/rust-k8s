@@ -18,6 +18,9 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { runtimeLabel, truncateDigest } from '@/utils/format';
+import { MODAL_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
 
 const props = withDefaults(
   defineProps<{
@@ -404,18 +407,13 @@ async function submitCluster(): Promise<void> {
     <div v-if="open" class="modal-backdrop" @click.self="handleClose">
       <section class="modal-dialog cluster-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
-          <div>
-            <h2 :id="titleId" class="modal-title">
-              {{ isEditMode ? `Edit Cluster · ${cluster?.name}` : 'Register Kubernetes or Swarm Cluster' }}
-            </h2>
-            <p class="modal-sub">
-              Direct API (:6443 / EKS) or NAT-private Kubernetes proxied through an enrolled Agent Tunnel Relay.
-            </p>
-          </div>
+          <h2 :id="titleId" class="modal-title">
+            {{ isEditMode ? `Edit Cluster · ${cluster?.name}` : 'Register Kubernetes or Swarm Cluster' }}
+          </h2>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost icon-btn"
             aria-label="Close modal"
             :disabled="submitting"
             @click="handleClose"
@@ -438,7 +436,7 @@ async function submitCluster(): Promise<void> {
                 v-model="name"
                 data-testid="cluster-name-input"
                 type="text"
-                class="input input-sm"
+                class="input"
                 placeholder="prod-lan-k8s"
                 :disabled="submitting"
                 required
@@ -446,18 +444,26 @@ async function submitCluster(): Promise<void> {
             </div>
 
             <div class="field-group">
-              <label :for="kindId" class="field-label">Cluster Kind</label>
-              <select
+              <span class="field-label">Cluster Kind</span>
+              <USelectMenu
                 :id="kindId"
                 v-model="kind"
+                :items="[
+                  { value: 'kubernetes', label: 'Kubernetes (:6443 / EKS / Relay)' },
+                  { value: 'docker_swarm', label: 'Docker Swarm (via Edge Agent)' },
+                ]"
+                value-key="value"
+                label-key="label"
+                :search-input="false"
+                size="sm"
+                color="neutral"
+                variant="outline"
                 data-testid="cluster-kind-select"
-                class="select select-sm"
+                aria-label="Cluster Kind"
                 :disabled="isEditMode || submitting"
-                @change="handleKindChange"
-              >
-                <option value="kubernetes">Kubernetes (:6443 / EKS / Relay)</option>
-                <option value="docker_swarm">Docker Swarm (via Edge Agent)</option>
-              </select>
+                :ui="modalSelectUi"
+                @update:model-value="handleKindChange"
+              />
             </div>
           </div>
 
@@ -491,22 +497,28 @@ async function submitCluster(): Promise<void> {
             </div>
 
             <div v-if="connectionMode === 'agent_tunnel'" class="field-group">
-              <label :for="relayIdAttr" class="field-label">Relay Agent Node</label>
-              <select
+              <span class="field-label">Relay Agent Node</span>
+              <USelectMenu
                 :id="relayIdAttr"
                 v-model="relayNodeId"
+                :items="sortedHosts.map((host) => ({
+                  value: host.id,
+                  label: `${host.hostname} · ${runtimeLabel(host.runtime_kind)} (${host.tunnel_connected ? 'Online' : 'Offline'})`,
+                }))"
+                value-key="value"
+                label-key="label"
+                :search-input="sortedHosts.length > 5"
+                size="sm"
+                color="neutral"
+                variant="outline"
+                placeholder="Select enrolled agent host..."
                 data-testid="cluster-relay-select"
-                class="select select-sm"
+                aria-label="Relay Agent Node"
                 :disabled="submitting"
-                required
-              >
-                <option value="" disabled>Select enrolled agent host...</option>
-                <option v-for="host in sortedHosts" :key="host.id" :value="host.id">
-                  {{ host.hostname }} · {{ runtimeLabel(host.runtime_kind) }} ({{ host.status === 'online' || host.tunnel_connected ? 'Online' : 'Offline' }})
-                </option>
-              </select>
+                :ui="modalSelectUi"
+              />
               <p v-if="sortedHosts.length === 0" class="helper-copy">
-                Enroll at least one edge host in Linux &amp; Agent Nodes before using Agent Tunnel Relay.
+                Enroll an edge host before using Agent Tunnel Relay.
               </p>
             </div>
 
@@ -553,9 +565,7 @@ async function submitCluster(): Promise<void> {
 
           <div class="field-group">
             <div class="label-with-helper">
-              <label :for="endpointId" class="field-label">
-                API Endpoint {{ authMode === 'kubeconfig' && kind === 'kubernetes' ? '(Optional if in kubeconfig)' : '' }}
-              </label>
+              <label :for="endpointId" class="field-label">API Endpoint</label>
               <button
                 v-if="kind === 'kubernetes' && connectionMode === 'agent_tunnel' && authMode === 'in_cluster_sa'"
                 type="button"
@@ -572,7 +582,7 @@ async function submitCluster(): Promise<void> {
               v-model="apiEndpoint"
               data-testid="cluster-endpoint-input"
               type="url"
-              class="input input-sm font-mono"
+              class="input font-mono"
               :placeholder="authMode === 'in_cluster_sa' ? DEFAULT_IN_CLUSTER_ENDPOINT : 'https://10.0.0.10:6443'"
               :disabled="submitting"
             />
@@ -580,9 +590,7 @@ async function submitCluster(): Promise<void> {
 
           <template v-if="kind === 'kubernetes' && authMode === 'kubeconfig'">
             <div class="field-group">
-              <label :for="kubeconfigId" class="field-label">
-                Kubeconfig YAML {{ isEditMode && cluster?.has_credentials ? '(Leave blank to preserve encrypted credentials)' : '(Encrypted at rest)' }}
-              </label>
+              <label :for="kubeconfigId" class="field-label">Kubeconfig YAML</label>
               <textarea
                 :id="kubeconfigId"
                 v-model="kubeconfig"
@@ -594,12 +602,12 @@ async function submitCluster(): Promise<void> {
             </div>
 
             <div class="field-group">
-              <label :for="tokenId" class="field-label">ServiceAccount Bearer Token (Optional)</label>
+              <label :for="tokenId" class="field-label">ServiceAccount Bearer Token</label>
               <input
                 :id="tokenId"
                 v-model="bearerToken"
                 type="password"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 autocomplete="off"
                 :disabled="submitting"
               />
@@ -610,21 +618,21 @@ async function submitCluster(): Promise<void> {
             <div class="form-grid-2">
               <div class="field-group">
                 <label :for="eksNameId" class="field-label">EKS Cluster Name</label>
-                <input :id="eksNameId" v-model="eksClusterName" type="text" class="input input-sm font-mono" :disabled="submitting" required />
+                <input :id="eksNameId" v-model="eksClusterName" type="text" class="input font-mono" :disabled="submitting" required />
               </div>
               <div class="field-group">
                 <label :for="eksRegionId" class="field-label">AWS Region</label>
-                <input :id="eksRegionId" v-model="awsRegion" type="text" class="input input-sm font-mono" placeholder="us-east-1" :disabled="submitting" required />
+                <input :id="eksRegionId" v-model="awsRegion" type="text" class="input font-mono" placeholder="us-east-1" :disabled="submitting" required />
               </div>
             </div>
             <div class="form-grid-2">
               <div class="field-group">
-                <label :for="eksRoleId" class="field-label">Assume Role ARN (Optional)</label>
-                <input :id="eksRoleId" v-model="eksAssumeRoleArn" type="text" class="input input-sm font-mono" :disabled="submitting" />
+                <label :for="eksRoleId" class="field-label">Assume Role ARN</label>
+                <input :id="eksRoleId" v-model="eksAssumeRoleArn" type="text" class="input font-mono" :disabled="submitting" />
               </div>
               <div class="field-group">
-                <label :for="eksExtId" class="field-label">External ID (If Role ARN set)</label>
-                <input :id="eksExtId" v-model="eksExternalId" type="text" class="input input-sm font-mono" :disabled="submitting" />
+                <label :for="eksExtId" class="field-label">External ID</label>
+                <input :id="eksExtId" v-model="eksExternalId" type="text" class="input font-mono" :disabled="submitting" />
               </div>
             </div>
           </template>
@@ -633,7 +641,7 @@ async function submitCluster(): Promise<void> {
             v-if="kind === 'kubernetes' && (authMode === 'eks_sts' || authMode === 'in_cluster_sa')"
             class="field-group"
           >
-            <label :for="caPemId" class="field-label">Cluster CA Certificate PEM (Optional)</label>
+            <label :for="caPemId" class="field-label">Cluster CA Certificate PEM</label>
             <textarea
               :id="caPemId"
               v-model="caCertPem"
@@ -645,8 +653,8 @@ async function submitCluster(): Promise<void> {
           </div>
 
           <label v-if="isEditMode && cluster?.has_credentials" :for="clearCredsId" class="check-row">
-            <input :id="clearCredsId" v-model="clearCredentials" type="checkbox" :disabled="submitting" />
-            <span>Clear stored encrypted cluster credentials</span>
+            <input :id="clearCredsId" v-model="clearCredentials" type="checkbox" class="ui-switch" :disabled="submitting" />
+            <span>Clear stored cluster credentials</span>
           </label>
 
           <div v-if="needsMutationGate" class="gate-section">
@@ -664,14 +672,14 @@ async function submitCluster(): Promise<void> {
 
             <div class="field-group">
               <label :for="approvalIdAttr" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required by Policy' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="approvalIdAttr"
                 v-model="approvalRequestId"
                 data-testid="cluster-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000088"
                 autocomplete="off"
                 :disabled="submitting"
@@ -735,48 +743,51 @@ async function submitCluster(): Promise<void> {
 
 <style scoped>
 .cluster-dialog { width: min(640px, 95vw); }
-.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
-.cluster-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.mode-seg { width: fit-content; max-width: 100%; }
+.cluster-form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mode-seg { width: fit-content; max-width: 100%; min-height: 36px; padding: 2px; gap: 4px; }
+.mode-seg .segmented-btn { height: 30px; }
 .label-with-helper { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.textarea-field { height: auto; padding: 8px 10px; resize: vertical; }
+.textarea-field { height: auto; padding: 8px 12px; resize: vertical; }
 .helper-copy { font-size: 11px; color: var(--text-muted); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
+.check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
 .gate-section { display: flex; flex-direction: column; gap: 8px; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.gate-copy p { margin-top: 3px; }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.gate-copy p { margin-top: 4px; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .helper-payload {
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }
+  .mode-seg { min-height: 44px; padding: 4px; }
+  .mode-seg .segmented-btn { min-height: 34px; height: 34px; }
+  .check-row { min-height: 44px; }
 }
 </style>

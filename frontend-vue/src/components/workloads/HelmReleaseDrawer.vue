@@ -532,7 +532,7 @@ async function submitUninstall(): Promise<void> {
     <template v-if="release && isAdmin" #footer>
       <button
         type="button"
-        class="btn btn-danger btn-sm"
+        class="btn btn-danger"
         data-testid="helm-open-uninstall-btn"
         @click="openUninstallModal"
       >
@@ -547,7 +547,7 @@ async function submitUninstall(): Promise<void> {
       <section class="modal-dialog helm-modal" role="dialog" aria-modal="true" :aria-labelledby="rbTitleId">
         <header class="modal-head">
           <h2 :id="rbTitleId" class="modal-title">Rollback Helm Release</h2>
-          <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="rollbackSubmitting" @click="closeSubModals">
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="rollbackSubmitting" @click="closeSubModals">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -574,7 +574,7 @@ async function submitUninstall(): Promise<void> {
               v-model="rollbackApprovalId"
               data-testid="helm-rollback-approval-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="01935a7b-4f10-7000-8000-000000000088"
               :disabled="rollbackSubmitting"
             />
@@ -620,7 +620,7 @@ async function submitUninstall(): Promise<void> {
       <section class="modal-dialog helm-modal" role="dialog" aria-modal="true" :aria-labelledby="unTitleId">
         <header class="modal-head">
           <h2 :id="unTitleId" class="modal-title">Uninstall Helm Release</h2>
-          <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="uninstallSubmitting" @click="closeSubModals">
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="uninstallSubmitting" @click="closeSubModals">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -644,6 +644,7 @@ async function submitUninstall(): Promise<void> {
               v-model="uninstallKeepHistory"
               data-testid="helm-uninstall-keep-history"
               type="checkbox"
+              class="ui-switch"
               :disabled="uninstallSubmitting"
             />
             <span>Keep release revision history (<code>--keep-history</code>)</span>
@@ -658,7 +659,7 @@ async function submitUninstall(): Promise<void> {
               v-model="uninstallApprovalId"
               data-testid="helm-uninstall-approval-input"
               type="text"
-              class="input input-sm font-mono"
+              class="input font-mono"
               placeholder="01935a7b-4f10-7000-8000-000000000088"
               :disabled="uninstallSubmitting"
             />
@@ -700,60 +701,60 @@ async function submitUninstall(): Promise<void> {
 </template>
 
 <style scoped>
-.helm-stack { display: flex; flex-direction: column; gap: 14px; }
+.helm-stack { display: flex; flex-direction: column; gap: 16px; }
 .err-copy { flex: 1; }
 .muted-note { font-size: var(--text-caption); color: var(--text-muted); }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; word-break: break-word; text-align: right; }
-.code-section { display: flex; flex-direction: column; gap: 6px; }
+.code-section { display: flex; flex-direction: column; gap: 8px; }
 .section-cap { font-size: 11px; font-weight: 600; color: var(--text-muted); }
 .code-pre {
   margin: 0;
-  padding: 10px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
 }
-.res-list { display: flex; flex-direction: column; gap: 6px; }
-.res-pill-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); padding: 6px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); }
+.res-list { display: flex; flex-direction: column; gap: 8px; }
+.res-pill-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); }
 .rev-table-wrap { border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-md); overflow-x: auto; }
-.row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
-.diff-box { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-strong); }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.diff-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-strong); }
 .diff-box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--text-caption); }
 .diff-panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .diff-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .helm-modal { width: min(560px, 95vw); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-alert { margin-top: 10px; }
+.modal-alert { margin-top: 12px; }
 .gate-form { margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.warn-banner p { margin-top: 3px; }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
+.warn-banner p { margin-top: 4px; }
+.check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.helper-payload { width: 100%; padding: 8px 10px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 6px; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.helper-payload { width: 100%; padding: 8px 12px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 8px; }
 .helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
   .diff-panes { grid-template-columns: 1fr; }
 }

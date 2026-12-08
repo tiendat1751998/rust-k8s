@@ -28,8 +28,8 @@ pub use ha::{HaConfig, HaMode};
 pub use migrator_cli::MigratorCliConfig;
 pub use ops::{
     AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, CertRadarConfig, K8sSecurityConfig,
-    LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig, SloConfig,
-    TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
+    LlmRcaConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig,
+    SloConfig, TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
 };
 
 use crate::auth::RateLimitConfig;
@@ -158,6 +158,8 @@ pub struct AppConfig {
     pub rds: RdsConfig,
     pub k8s: K8sSecurityConfig,
     pub observability: ObservabilityConfig,
+    pub llm_rca: LlmRcaConfig,
+    pub telegram_webhook_secret_token: Option<SecretString>,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -362,6 +364,14 @@ impl fmt::Debug for AppConfig {
             .field("rds", &self.rds)
             .field("k8s", &self.k8s)
             .field("observability", &self.observability)
+            .field("llm_rca", &self.llm_rca)
+            .field(
+                "telegram_webhook_secret_token",
+                &self
+                    .telegram_webhook_secret_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -411,6 +421,19 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let rds = ops::parse_rds_config(map, aws.region.as_deref())?;
     let k8s = ops::parse_k8s_security(map)?;
     let observability = ops::parse_observability(map)?;
+    let allow_private_webhook_cidrs =
+        parse_private_webhook_cidrs(map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"))?;
+    let llm_rca = ops::parse_llm_rca(map, &allow_private_webhook_cidrs)?;
+    let telegram_webhook_secret_token = map
+        .remove("TELEGRAM_WEBHOOK_SECRET_TOKEN")
+        .and_then(trim_to_secret);
+    if let Some(ref secret) = telegram_webhook_secret_token {
+        let raw = secret.expose_secret();
+        ensure!(
+            raw.len() <= 256 && !raw.chars().any(char::is_control),
+            "TELEGRAM_WEBHOOK_SECRET_TOKEN must be 1..=256 printable characters"
+        );
+    }
 
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
@@ -441,9 +464,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         timings: ops::parse_timings(map)?,
         workspace_defaults: ops::parse_workspace_defaults(map)?,
         cert_radar: ops::parse_cert_radar(map)?,
-        allow_private_webhook_cidrs: parse_private_webhook_cidrs(
-            map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"),
-        )?,
+        allow_private_webhook_cidrs,
         s3_auditor_access_key_id: id,
         s3_auditor_secret_access_key: secret,
         s3_auditor_endpoint_url: endpoint,
@@ -461,6 +482,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         rds,
         k8s,
         observability,
+        llm_rca,
+        telegram_webhook_secret_token,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
         #[cfg(any(test, feature = "test-support"))]
@@ -794,6 +817,12 @@ mod tests {
         assert_eq!(defaults.retention.audit_events_days, 365);
         assert!((defaults.slo.default_target_pct - 99.9).abs() < f64::EPSILON);
         assert_eq!(defaults.slo.window_days, 30);
+        assert_eq!(defaults.timings.rca_sweep_interval, Duration::from_secs(10));
+        assert_eq!(defaults.timings.rca_llm_timeout, Duration::from_secs(15));
+        assert_eq!(
+            defaults.timings.pg_ha_inspect_timeout,
+            Duration::from_secs(15)
+        );
         assert_eq!(defaults.bootstrap.workspace_slug, "default");
         assert!(defaults.s3_auditor_access_key_id.is_none());
 

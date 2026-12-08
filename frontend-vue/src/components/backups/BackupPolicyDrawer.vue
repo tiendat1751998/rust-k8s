@@ -24,6 +24,15 @@ import type { HostSummaryDto } from '@/api/hosts';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { formatBytes, isAbortError } from '@/utils/format';
+import { FORM_SELECT_UI } from '@/utils/selectUi';
+
+const BACKUP_DRIVER = {
+  POSTGRES: 'postgres',
+  MYSQL: 'mysql',
+  MONGODB: 'mongodb',
+  VALKEY: 'valkey',
+  VOLUME_DIR: 'volume_dir',
+} as const satisfies Record<string, BackupDriver>;
 
 const DRIVER_DEFAULTS: Record<BackupDriver, { target: string; secret: string }> = {
   postgres: { target: 'app_prod', secret: 'env:PG_BACKUP_DSN' },
@@ -71,10 +80,13 @@ const gfsDailyId = `bp-gfs-d-${uid}`;
 const gfsWeeklyId = `bp-gfs-w-${uid}`;
 const gfsMonthlyId = `bp-gfs-m-${uid}`;
 const minFreeId = `bp-minfree-${uid}`;
+const validationErrId = `bp-valerr-${uid}`;
+
+const POLICY_NAME_REQUIRED_MSG = 'Policy name is required.';
 
 const name = ref('');
 const selectedNodeId = ref('');
-const driver = ref<BackupDriver>('postgres');
+const driver = ref<BackupDriver>(BACKUP_DRIVER.POSTGRES);
 const targetPathOrDb = ref('');
 const secretRef = ref('env:PG_BACKUP_DSN');
 const destKind = ref<BackupDestKind>('s3_worm');
@@ -99,11 +111,33 @@ const gfsWeekly = ref('');
 const gfsMonthly = ref('');
 const minFreeBytes = ref('');
 
+const nameTouched = ref(false);
 const targetDirty = ref(false);
 const secretDirty = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 let saveController: AbortController | null = null;
+
+const DRIVER_ITEMS: { label: string; value: BackupDriver }[] = [
+  { label: 'PostgreSQL', value: BACKUP_DRIVER.POSTGRES },
+  { label: 'MySQL / MariaDB', value: BACKUP_DRIVER.MYSQL },
+  { label: 'MongoDB', value: BACKUP_DRIVER.MONGODB },
+  { label: 'Valkey / Redis', value: BACKUP_DRIVER.VALKEY },
+  { label: 'Volume Directory', value: BACKUP_DRIVER.VOLUME_DIR },
+];
+
+const DEST_KIND_ITEMS: { label: string; value: BackupDestKind }[] = [
+  { label: 'S3 WORM', value: 's3_worm' },
+  { label: 'Local NFS', value: 'local_nfs' },
+];
+
+const nodeItems = computed<{ label: string; value: string }[]>(() => {
+  const items = props.hosts.map((h) => ({ label: h.hostname, value: h.id }));
+  if (props.policy && !props.hosts.some((h) => h.id === props.policy?.node_id)) {
+    items.unshift({ label: props.policy.node_id.slice(0, 8), value: props.policy.node_id });
+  }
+  return items;
+});
 
 function parseOptionalInt(raw: string): number | undefined {
   const trimmed = String(raw).trim();
@@ -121,6 +155,7 @@ watch(
       return;
     }
     errorMessage.value = null;
+    nameTouched.value = false;
     targetDirty.value = Boolean(pol);
     secretDirty.value = Boolean(pol);
     if (pol) {
@@ -159,7 +194,7 @@ watch(
     } else {
       name.value = '';
       selectedNodeId.value = props.hosts[0]?.id ?? '';
-      driver.value = 'postgres';
+      driver.value = BACKUP_DRIVER.POSTGRES;
       targetPathOrDb.value = DRIVER_DEFAULTS.postgres.target;
       secretRef.value = DRIVER_DEFAULTS.postgres.secret;
       destKind.value = 's3_worm';
@@ -193,10 +228,10 @@ watch(driver, (nextDriver) => {
     preferReplica.value = false;
     maxReplicaLagSecs.value = '';
   }
-  if (nextDriver !== 'mongodb') {
+  if (nextDriver !== BACKUP_DRIVER.MONGODB) {
     mongoOplog.value = false;
   }
-  if (nextDriver !== 'mysql') {
+  if (nextDriver !== BACKUP_DRIVER.MYSQL) {
     mysqlGtidPurgedOff.value = false;
     stripDefiner.value = false;
   }
@@ -213,24 +248,21 @@ watch(driver, (nextDriver) => {
 const supportsReplica = computed(() => driverSupportsReplica(driver.value));
 
 const targetFieldMeta = computed(() => {
-  if (driver.value === 'volume_dir') {
+  if (driver.value === BACKUP_DRIVER.VOLUME_DIR) {
     return {
-      label: 'Host Volume / Directory Path',
+      label: 'Host Path',
       placeholder: '/var/lib/app-data',
-      hint: 'Absolute host path only (e.g. /var/lib/app-data). Protected system directories (/etc, /usr, /var/run) and .. traversal are blocked.',
     };
   }
-  if (driver.value === 'valkey') {
+  if (driver.value === BACKUP_DRIVER.VALKEY) {
     return {
-      label: 'Valkey RDB Path or Container Target',
+      label: 'Valkey Target',
       placeholder: '/var/lib/valkey/dump.rdb',
-      hint: 'Host RDB (/var/lib/valkey/dump.rdb), systemd:<unit>:</abs/dump.rdb>, or docker:<container>:</abs/dump.rdb>.',
     };
   }
   return {
-    label: 'Database Name or Docker Target',
+    label: 'Database / Target',
     placeholder: 'app_prod or docker:db-ctr/app_prod',
-    hint: 'Host database name (app_prod) or Docker exec target docker:<container>/<db>. Pass credentials via env:VAR_NAME only.',
   };
 });
 
@@ -245,9 +277,9 @@ const builtDriverOptions = computed<BackupDriverOptions>(() => {
   return {
     prefer_replica: rep ? preferReplica.value : false,
     ...(lag !== undefined ? { max_replica_lag_secs: lag } : {}),
-    mongo_oplog: driver.value === 'mongodb' ? mongoOplog.value : false,
-    mysql_gtid_purged_off: driver.value === 'mysql' ? mysqlGtidPurgedOff.value : false,
-    strip_definer: driver.value === 'mysql' ? stripDefiner.value : false,
+    mongo_oplog: driver.value === BACKUP_DRIVER.MONGODB ? mongoOplog.value : false,
+    mysql_gtid_purged_off: driver.value === BACKUP_DRIVER.MYSQL ? mysqlGtidPurgedOff.value : false,
+    strip_definer: driver.value === BACKUP_DRIVER.MYSQL ? stripDefiner.value : false,
     ...(preservePreRestoreDefault.value !== undefined && preservePreRestoreDefault.value !== null
       ? { create_pre_restore_snapshot: preservePreRestoreDefault.value }
       : {}),
@@ -283,7 +315,7 @@ const gfsError = computed(() => validateRetentionPolicy(builtRetentionPolicy.val
 
 const validationError = computed(
   () =>
-    (!name.value.trim() ? 'Policy name is required.' : null) ??
+    (!name.value.trim() ? POLICY_NAME_REQUIRED_MSG : null) ??
     (!selectedNodeId.value ? 'Target edge node is required.' : null) ??
     targetError.value ??
     secretRefError.value ??
@@ -298,7 +330,15 @@ const validationError = computed(
     null,
 );
 
+const visibleValidationError = computed(() => {
+  if (validationError.value === POLICY_NAME_REQUIRED_MSG && !nameTouched.value) {
+    return null;
+  }
+  return validationError.value;
+});
+
 async function submitPolicy(): Promise<void> {
+  nameTouched.value = true;
   if (validationError.value || submitting.value) return;
   submitting.value = true;
   errorMessage.value = null;
@@ -363,7 +403,6 @@ onUnmounted(() => {
   <SlideOverDrawer
     :open="open"
     :title="policy ? 'Edit Backup Policy' : 'New Backup Policy'"
-    subtitle="Zero-knowledge X25519+AES-256-GCM policy across 5 drivers"
     width="min(580px, 100vw)"
     @close="emit('close')"
   >
@@ -379,33 +418,48 @@ onUnmounted(() => {
           v-model="name"
           data-testid="policy-name-input"
           type="text"
-          class="input input-sm"
+          class="input"
           placeholder="mysql-orders-nightly"
           maxlength="120"
+          :aria-invalid="nameTouched && !name.trim()"
+          :aria-describedby="visibleValidationError === POLICY_NAME_REQUIRED_MSG ? validationErrId : undefined"
           required
+          @input="nameTouched = true"
+          @blur="nameTouched = true"
         />
       </div>
 
       <div class="form-grid-2">
         <div class="field-group">
           <label :for="nodeId" class="field-label">Target Edge Node</label>
-          <select :id="nodeId" v-model="selectedNodeId" class="select select-sm">
-            <option v-if="hosts.length === 0 && !policy" value="" disabled>No enrolled nodes available</option>
-            <option v-if="policy && !hosts.some((h) => h.id === policy?.node_id)" :value="policy.node_id">
-              {{ policy.node_id.slice(0, 8) }}
-            </option>
-            <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.hostname }}</option>
-          </select>
+          <USelectMenu
+            :id="nodeId"
+            v-model="selectedNodeId"
+            :items="nodeItems"
+            value-key="value"
+            label-key="label"
+            placeholder="No enrolled nodes available"
+            :disabled="nodeItems.length === 0"
+            size="sm"
+            class="w-full"
+            :ui="{ ...FORM_SELECT_UI }"
+            aria-label="Target Edge Node"
+          />
         </div>
         <div class="field-group">
           <label :for="driverId" class="field-label">Driver</label>
-          <select :id="driverId" v-model="driver" data-testid="policy-driver-select" class="select select-sm">
-            <option value="postgres">PostgreSQL</option>
-            <option value="mysql">MySQL / MariaDB</option>
-            <option value="mongodb">MongoDB</option>
-            <option value="valkey">Valkey / Redis</option>
-            <option value="volume_dir">Volume Directory</option>
-          </select>
+          <USelect
+            :id="driverId"
+            v-model="driver"
+            :items="DRIVER_ITEMS"
+            value-key="value"
+            label-key="label"
+            data-testid="policy-driver-select"
+            size="sm"
+            class="w-full"
+            :ui="{ ...FORM_SELECT_UI }"
+            aria-label="Driver"
+          />
         </div>
       </div>
 
@@ -416,101 +470,101 @@ onUnmounted(() => {
           v-model="targetPathOrDb"
           data-testid="policy-target-input"
           type="text"
-          class="input input-sm font-mono"
+          class="input font-mono"
           :placeholder="targetFieldMeta.placeholder"
           :aria-invalid="Boolean(targetError)"
           :aria-describedby="targetError ? targetErrId : undefined"
           required
           @input="targetDirty = true"
         />
-        <span class="helper-copy">{{ targetFieldMeta.hint }}</span>
         <span v-if="targetError" :id="targetErrId" class="field-err">{{ targetError }}</span>
       </div>
 
       <div class="field-group">
-        <label :for="secretRefId" class="field-label">Secret Ref (env:VAR_NAME only)</label>
+        <label :for="secretRefId" class="field-label">Secret Ref</label>
         <input
           :id="secretRefId"
           v-model="secretRef"
           data-testid="policy-secret-ref-input"
           type="text"
-          class="input input-sm font-mono"
+          class="input font-mono"
           placeholder="env:PG_BACKUP_DSN"
           :aria-invalid="Boolean(secretRefError)"
           :aria-describedby="secretRefError ? secretRefErrId : undefined"
           @input="secretDirty = true"
         />
-        <span class="helper-copy">
-          Resolved from <code>/etc/k8s-agent/secrets.env</code> (0600) on target node; never paste raw passwords or DSNs here.
-        </span>
         <span v-if="secretRefError" :id="secretRefErrId" class="field-err">{{ secretRefError }}</span>
       </div>
 
-      <fieldset v-if="supportsReplica || driver === 'mongodb' || driver === 'mysql'" class="bp-fieldset">
+      <fieldset v-if="supportsReplica || driver === BACKUP_DRIVER.MONGODB || driver === BACKUP_DRIVER.MYSQL" class="bp-fieldset">
         <legend class="fieldset-legend">Driver &amp; Replica Options</legend>
 
         <template v-if="supportsReplica">
-          <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="preferReplicaId" class="setting-row-label">Prefer Replica / Standby</label>
-              <span class="helper-copy">Verify standby recovery/replication before dumping.</span>
-            </div>
-            <div class="setting-row-control">
-              <input :id="preferReplicaId" v-model="preferReplica" data-testid="policy-prefer-replica" type="checkbox" />
-            </div>
-          </div>
+          <label class="switch-card" :for="preferReplicaId">
+            <span class="setting-row-label">Prefer Replica / Standby</span>
+            <input
+              :id="preferReplicaId"
+              v-model="preferReplica"
+              data-testid="policy-prefer-replica"
+              type="checkbox"
+              class="ui-switch"
+            />
+          </label>
 
           <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="maxLagId" class="setting-row-label">Max Replica Lag (secs)</label>
-              <span class="helper-copy">Optional ceiling (1–86400s) before aborting stale replica reads.</span>
-            </div>
+            <label :for="maxLagId" class="setting-row-label">Max Replica Lag</label>
             <div class="setting-row-control">
-              <input
-                :id="maxLagId"
-                v-model="maxReplicaLagSecs"
-                data-testid="policy-max-replica-lag"
-                type="number"
-                min="1"
-                max="86400"
-                step="1"
-                placeholder="30"
-                class="input input-sm font-mono text-right num-compact"
-              />
+              <div class="input-unit-group is-compact num-compact">
+                <input
+                  :id="maxLagId"
+                  v-model="maxReplicaLagSecs"
+                  data-testid="policy-max-replica-lag"
+                  type="number"
+                  min="1"
+                  max="86400"
+                  step="1"
+                  placeholder="30"
+                  class="input font-mono text-right"
+                />
+                <span class="input-unit-addon">s</span>
+              </div>
             </div>
           </div>
         </template>
 
-        <div v-if="driver === 'mongodb'" class="setting-row-h">
-          <div class="setting-row-info">
-            <label :for="mongoOplogId" class="setting-row-label">Capture MongoDB Oplog</label>
-            <span class="helper-copy">Passes <code>--oplog</code> for point-in-time snapshot consistency.</span>
-          </div>
-          <div class="setting-row-control">
-            <input :id="mongoOplogId" v-model="mongoOplog" data-testid="policy-mongo-oplog" type="checkbox" />
-          </div>
-        </div>
+        <label v-if="driver === BACKUP_DRIVER.MONGODB" class="switch-card" :for="mongoOplogId">
+          <span class="setting-row-label">Capture MongoDB Oplog</span>
+          <input
+            :id="mongoOplogId"
+            v-model="mongoOplog"
+            data-testid="policy-mongo-oplog"
+            type="checkbox"
+            class="ui-switch"
+          />
+        </label>
 
-        <template v-if="driver === 'mysql'">
-          <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="mysqlGtidId" class="setting-row-label">Strip GTID Purged on Restore</label>
-              <span class="helper-copy">Applies <code>--set-gtid-purged=OFF</code> for clean cross-node restore.</span>
-            </div>
-            <div class="setting-row-control">
-              <input :id="mysqlGtidId" v-model="mysqlGtidPurgedOff" data-testid="policy-mysql-gtid-off" type="checkbox" />
-            </div>
-          </div>
+        <template v-if="driver === BACKUP_DRIVER.MYSQL">
+          <label class="switch-card" :for="mysqlGtidId">
+            <span class="setting-row-label">Strip GTID Purged on Restore</span>
+            <input
+              :id="mysqlGtidId"
+              v-model="mysqlGtidPurgedOff"
+              data-testid="policy-mysql-gtid-off"
+              type="checkbox"
+              class="ui-switch"
+            />
+          </label>
 
-          <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="stripDefinerId" class="setting-row-label">Strip DEFINER Clauses</label>
-              <span class="helper-copy">Removes privileged <code>DEFINER=</code> clauses during SQL restore.</span>
-            </div>
-            <div class="setting-row-control">
-              <input :id="stripDefinerId" v-model="stripDefiner" data-testid="policy-strip-definer" type="checkbox" />
-            </div>
-          </div>
+          <label class="switch-card" :for="stripDefinerId">
+            <span class="setting-row-label">Strip DEFINER Clauses</span>
+            <input
+              :id="stripDefinerId"
+              v-model="stripDefiner"
+              data-testid="policy-strip-definer"
+              type="checkbox"
+              class="ui-switch"
+            />
+          </label>
         </template>
       </fieldset>
 
@@ -520,66 +574,79 @@ onUnmounted(() => {
         <div class="form-grid-2">
           <div class="field-group">
             <label :for="destKindId" class="field-label">Destination Kind</label>
-            <select :id="destKindId" v-model="destKind" class="select select-sm">
-              <option value="s3_worm">S3 WORM</option>
-              <option value="local_nfs">Local NFS</option>
-            </select>
+            <USelect
+              :id="destKindId"
+              v-model="destKind"
+              :items="DEST_KIND_ITEMS"
+              value-key="value"
+              label-key="label"
+              size="sm"
+              class="w-full"
+              :ui="{ ...FORM_SELECT_UI }"
+              aria-label="Destination Kind"
+            />
           </div>
           <div class="field-group">
             <label :for="destUriId" class="field-label">Destination URI / Path</label>
-            <input :id="destUriId" v-model="destUri" type="text" class="input input-sm font-mono" :aria-invalid="Boolean(destUriError)" required />
+            <input :id="destUriId" v-model="destUri" type="text" class="input font-mono" :aria-invalid="Boolean(destUriError)" required />
           </div>
         </div>
 
         <div class="form-grid-3">
           <div class="field-group">
-            <label :for="cronId" class="field-label">Cron (5-field UTC)</label>
-            <input :id="cronId" v-model="cronExpr" type="text" class="input input-sm font-mono" :aria-invalid="Boolean(cronError)" placeholder="0 2 * * *" />
+            <label :for="cronId" class="field-label">Cron (UTC)</label>
+            <input :id="cronId" v-model="cronExpr" type="text" class="input font-mono" :aria-invalid="Boolean(cronError)" placeholder="0 2 * * *" />
           </div>
           <div class="field-group">
-            <label :for="timeoutId" class="field-label">Timeout (60–14400s)</label>
-            <input
-              :id="timeoutId"
-              v-model="timeoutSecs"
-              data-testid="policy-timeout-input"
-              type="number"
-              min="60"
-              max="14400"
-              step="1"
-              :aria-invalid="Boolean(timeoutError)"
-              class="input input-sm font-mono"
-            />
+            <label :for="timeoutId" class="field-label">Timeout</label>
+            <div class="input-unit-group">
+              <input
+                :id="timeoutId"
+                v-model="timeoutSecs"
+                data-testid="policy-timeout-input"
+                type="number"
+                min="60"
+                max="14400"
+                step="1"
+                :aria-invalid="Boolean(timeoutError)"
+                class="input font-mono text-right"
+              />
+              <span class="input-unit-addon">s</span>
+            </div>
           </div>
           <div class="field-group">
-            <label :for="bwlimitId" class="field-label">Bandwidth (kbps)</label>
-            <input
-              :id="bwlimitId"
-              v-model="bwlimitKbps"
-              data-testid="policy-bwlimit-input"
-              type="number"
-              min="256"
-              max="10485760"
-              step="1"
-              placeholder="Unlimited"
-              :aria-invalid="Boolean(bwlimitError)"
-              class="input input-sm font-mono"
-            />
+            <label :for="bwlimitId" class="field-label">Bandwidth</label>
+            <div class="input-unit-group">
+              <input
+                :id="bwlimitId"
+                v-model="bwlimitKbps"
+                data-testid="policy-bwlimit-input"
+                type="number"
+                min="256"
+                max="10485760"
+                step="1"
+                placeholder="Unlimited"
+                :aria-invalid="Boolean(bwlimitError)"
+                class="input font-mono text-right"
+              />
+              <span class="input-unit-addon">kbps</span>
+            </div>
           </div>
         </div>
 
         <div class="field-group">
-          <label :for="pubId" class="field-label">X25519 Recipient Public Key (32-byte hex or base64)</label>
-          <input :id="pubId" v-model="x25519PublicKey" type="text" class="input input-sm font-mono" :aria-invalid="Boolean(pubKeyError)" autocomplete="off" />
+          <label :for="pubId" class="field-label">X25519 Public Key</label>
+          <input :id="pubId" v-model="x25519PublicKey" type="text" class="input font-mono" placeholder="32-byte hex or base64" :aria-invalid="Boolean(pubKeyError)" autocomplete="off" />
         </div>
 
-        <div class="check-stack">
-          <label class="check-row" :for="autoVerifyId">
-            <input :id="autoVerifyId" v-model="autoVerify" data-testid="policy-auto-verify" type="checkbox" />
-            <span>Auto-verify K8SBK1 header &amp; SHA-256 digest after completion</span>
+        <div class="switch-grid-2">
+          <label class="switch-card" :for="autoVerifyId">
+            <span class="setting-row-label">Auto-verify SHA-256</span>
+            <input :id="autoVerifyId" v-model="autoVerify" data-testid="policy-auto-verify" type="checkbox" class="ui-switch" />
           </label>
-          <label class="check-row" :for="enabledId">
-            <input :id="enabledId" v-model="enabled" type="checkbox" />
-            <span>Policy Enabled</span>
+          <label class="switch-card" :for="enabledId">
+            <span class="setting-row-label">Policy Enabled</span>
+            <input :id="enabledId" v-model="enabled" type="checkbox" class="ui-switch" />
           </label>
         </div>
       </fieldset>
@@ -590,54 +657,55 @@ onUnmounted(() => {
         <div class="form-grid-4">
           <div class="field-group">
             <label :for="retId" class="field-label">Base Count</label>
-            <input :id="retId" v-model="retentionCount" type="number" min="1" max="10000" class="input input-sm font-mono" />
+            <input :id="retId" v-model="retentionCount" type="number" min="1" max="10000" class="input font-mono" />
           </div>
           <div class="field-group">
             <label :for="gfsDailyId" class="field-label">Daily (GFS)</label>
-            <input :id="gfsDailyId" v-model="gfsDaily" data-testid="policy-gfs-daily" type="number" min="1" max="3650" placeholder="7" class="input input-sm font-mono" />
+            <input :id="gfsDailyId" v-model="gfsDaily" data-testid="policy-gfs-daily" type="number" min="1" max="3650" placeholder="7" class="input font-mono" />
           </div>
           <div class="field-group">
             <label :for="gfsWeeklyId" class="field-label">Weekly (GFS)</label>
-            <input :id="gfsWeeklyId" v-model="gfsWeekly" data-testid="policy-gfs-weekly" type="number" min="1" max="3650" placeholder="4" class="input input-sm font-mono" />
+            <input :id="gfsWeeklyId" v-model="gfsWeekly" data-testid="policy-gfs-weekly" type="number" min="1" max="3650" placeholder="4" class="input font-mono" />
           </div>
           <div class="field-group">
             <label :for="gfsMonthlyId" class="field-label">Monthly (GFS)</label>
-            <input :id="gfsMonthlyId" v-model="gfsMonthly" data-testid="policy-gfs-monthly" type="number" min="1" max="3650" placeholder="12" class="input input-sm font-mono" />
+            <input :id="gfsMonthlyId" v-model="gfsMonthly" data-testid="policy-gfs-monthly" type="number" min="1" max="3650" placeholder="12" class="input font-mono" />
           </div>
         </div>
 
         <div class="setting-row-h">
           <div class="setting-row-info">
-            <label :for="minFreeId" class="setting-row-label">Minimum Free Disk Bytes</label>
-            <span class="helper-copy">
-              Optional staging headroom floor (default 1 GiB){{ minFreePreview ? ` · ${minFreePreview}` : '' }}.
-            </span>
+            <label :for="minFreeId" class="setting-row-label">Min Free Disk</label>
+            <span v-if="minFreePreview" class="range-tag font-mono">{{ minFreePreview }}</span>
           </div>
           <div class="setting-row-control">
-            <input
-              :id="minFreeId"
-              v-model="minFreeBytes"
-              data-testid="policy-min-free-bytes"
-              type="number"
-              min="1"
-              max="1125899906842624"
-              step="1"
-              placeholder="1073741824"
-              class="input input-sm font-mono text-right num-wide"
-            />
+            <div class="input-unit-group is-compact num-wide">
+              <input
+                :id="minFreeId"
+                v-model="minFreeBytes"
+                data-testid="policy-min-free-bytes"
+                type="number"
+                min="1"
+                max="1125899906842624"
+                step="1"
+                placeholder="1073741824"
+                class="input font-mono text-right"
+              />
+              <span class="input-unit-addon">B</span>
+            </div>
           </div>
         </div>
       </fieldset>
 
-      <p v-if="validationError" class="field-err" role="alert">{{ validationError }}</p>
+      <p v-if="visibleValidationError" :id="validationErrId" class="field-err" role="alert">{{ visibleValidationError }}</p>
     </form>
 
     <template #footer>
-      <button type="button" class="btn btn-secondary btn-sm" :disabled="submitting" @click="emit('close')">Cancel</button>
+      <button type="button" class="btn btn-secondary" :disabled="submitting" @click="emit('close')">Cancel</button>
       <button
         type="submit"
         form="backup-policy-form"
-        class="btn btn-primary btn-sm"
+        class="btn btn-primary"
         data-testid="policy-save-btn"
         :disabled="submitting || Boolean(validationError)"
       >
@@ -650,20 +718,20 @@ onUnmounted(() => {
 
 <style scoped>
 .drawer-alert { margin-bottom: 12px; }
-.bp-form { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.bp-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .bp-fieldset {
   margin: 0;
   padding: 0;
   border: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 .fieldset-legend {
   width: 100%;
-  padding: 0 0 6px;
-  margin-bottom: 2px;
+  padding: 0 0 8px;
+  margin-bottom: 4px;
   border-bottom: 1px solid var(--color-border-strong);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -672,34 +740,35 @@ onUnmounted(() => {
   letter-spacing: 0.06em;
   color: var(--text-muted);
 }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .form-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .setting-row-h {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--color-border-subtle);
+  padding: 8px 12px;
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-md);
 }
-.setting-row-h:last-child { border-bottom: 0; }
-.setting-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .setting-row-control { display: flex; justify-content: flex-end; align-items: center; }
-.num-compact { width: 110px; }
-.num-wide { width: 156px; }
-.helper-copy { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
-.check-stack { display: flex; flex-direction: column; gap: 6px; }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-body-sm); cursor: pointer; }
+.switch-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.range-tag { font-size: 11px; color: var(--text-muted); }
+.num-compact { width: 128px; }
+.num-wide { width: 172px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 @media (max-width: 767.98px) {
   .form-grid-2,
   .form-grid-3,
   .form-grid-4,
+  .switch-grid-2,
   .setting-row-h { grid-template-columns: 1fr; }
   .setting-row-control { justify-content: flex-start; }
   .num-compact,
-  .num-wide { width: 100%; text-align: left; }
+  .num-wide { width: 100%; }
 }
 </style>

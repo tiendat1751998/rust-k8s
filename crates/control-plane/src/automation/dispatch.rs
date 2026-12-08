@@ -8,10 +8,14 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::IntoResponse;
-use common::{AgentResponse, ErrorCode, InStreamRedactor, NodeId, PlaybookId, UserId, WorkspaceId};
+use common::{
+    AgentResponse, ErrorCode, InStreamRedactor, NodeId, PlaybookId, SystemdAction, UserId,
+    WorkspaceId,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::alerts::NotifierClient;
@@ -27,9 +31,11 @@ use crate::automation::playbooks::{PlaybookCommand, PlaybookDto, PlaybookTrigger
 use crate::backups::BackupTriggerKind;
 use crate::backups::runs::dispatch_backup_policy;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::ephemeral::try_acquire_lease_async;
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::inventory::k8s_rescue::{node_rescue_lease_key, release_lease_with_warn};
 use crate::workloads::docker::map_agent_err;
 
 pub const PLAYBOOK_RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,7 +87,63 @@ pub async fn execute_playbook_command(
             let detail = serde_json::to_value(run).ok();
             (Some("backup run dispatched".to_owned()), detail)
         }),
-        _ => {
+        PlaybookCommand::SystemdOp {
+            node_id, action, ..
+        } => match command.to_agent_command() {
+            None => Err(AppError::new(
+                ErrorCode::InternalError,
+                "playbook command missing agent dispatch target",
+            )),
+            Some((target_id, agent_cmd)) if *action == SystemdAction::Status => {
+                dispatch_agent_playbook_rpc(state, workspace_id, target_id, agent_cmd).await
+            }
+            Some((target_id, agent_cmd)) => {
+                let lease_key = node_rescue_lease_key(workspace_id, *node_id);
+                let lease_owner = Uuid::new_v4();
+                match try_acquire_lease_async(
+                    &state.pool,
+                    &lease_key,
+                    lease_owner,
+                    state.config.timings.k8s_rescue_lease_ttl,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        let spawn_state = state.clone();
+                        let spawn_key = lease_key;
+                        match tokio::spawn(async move {
+                            let rpc_res = dispatch_agent_playbook_rpc(
+                                &spawn_state,
+                                workspace_id,
+                                target_id,
+                                agent_cmd,
+                            )
+                            .await;
+                            release_lease_with_warn(&spawn_state.pool, &spawn_key, lease_owner)
+                                .await;
+                            rpc_res
+                        })
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => Err(AppError::new(
+                                ErrorCode::InternalError,
+                                format!("playbook systemd_op task interrupted: {err}"),
+                            )),
+                        }
+                    }
+                    Ok(false) => Err(AppError::new(
+                        ErrorCode::Conflict,
+                        "another node rescue or systemd mutation is currently in progress for this host",
+                    )),
+                    Err(err) => Err(err),
+                }
+            }
+        },
+        PlaybookCommand::RestartContainer { .. }
+        | PlaybookCommand::ScaleSwarmService { .. }
+        | PlaybookCommand::InspectHost { .. }
+        | PlaybookCommand::ReadJournal { .. } => {
             let (node_id, agent_cmd) = command.to_agent_command().ok_or_else(|| {
                 AppError::new(
                     ErrorCode::InternalError,

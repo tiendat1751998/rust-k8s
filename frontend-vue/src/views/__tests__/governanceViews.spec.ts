@@ -338,12 +338,20 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     await nextTick();
     const drawer = document.body.querySelector('.drawer-panel');
     expect(drawer?.querySelectorAll('textarea').length).toBe(0);
-    const cmdSelect = drawer?.querySelector<HTMLSelectElement>('[data-testid="playbook-command-select"]');
-    const options = Array.from(cmdSelect?.options ?? []).map((o) => o.value);
-    expect(options).toEqual(['restart_container', 'scale_swarm_service', 'run_backup', 'inspect_host', 'read_journal']);
-    expect(options).not.toContain('open_host_pty');
-    expect(options).not.toContain('run_restore');
-    expect(options).not.toContain('drain_node');
+    const cmdTrigger = drawer?.querySelector<HTMLElement>('[data-testid="playbook-command-select"]');
+    expect(cmdTrigger).not.toBeNull();
+    cmdTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await nextTick();
+    const optionLabels = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).map((o) =>
+      o.textContent?.trim() ?? '',
+    );
+    expect(optionLabels).toHaveLength(6);
+    expect(optionLabels).toContain('Systemd Service Op');
+    expect(optionLabels.some((t) => /host shell|pty/i.test(t))).toBe(false);
+    expect(optionLabels.some((t) => /restore/i.test(t))).toBe(false);
+    expect(optionLabels.some((t) => /drain/i.test(t))).toBe(false);
+    cmdTrigger?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await nextTick();
 
     document.body.querySelector<HTMLButtonElement>('[aria-label="Close drawer"]')?.click();
     await nextTick();
@@ -416,25 +424,26 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
     await router.push('/settings?tab=channels');
     const admWrapper = mount(SettingsView, { global: { plugins: [router] }, attachTo: document.body });
     await flushPromises();
-    expect(admWrapper.find('.settings-layout').exists()).toBe(true);
-    const railItems = admWrapper.findAll('.settings-rail-item');
-    expect(railItems).toHaveLength(4);
-    expect(admWrapper.find('[data-testid="settings-rail-channels"]').attributes('aria-current')).toBe('page');
-    expect(admWrapper.find('[data-testid="settings-rail-access"]').text()).toContain('1');
+    expect(admWrapper.find('[data-testid="settings-unified-layout"]').exists()).toBe(true);
+    expect(admWrapper.find('.settings-rail').exists()).toBe(false);
+    const settingsTabs = admWrapper.findAll('[role="tab"]');
+    expect(settingsTabs).toHaveLength(4);
+    expect(settingsTabs[2].attributes('aria-selected')).toBe('true');
+    expect(settingsTabs[1].text()).toContain('1');
 
     await admWrapper.find('[data-testid="save-channels-btn"]').trigger('click');
     await flushPromises();
     expect(captured.savedSettingsBody?.webhook_secret).toBe('****abcd');
     expect(captured.savedSettingsBody?.telegram_bot_token).toBe('****wxyz');
 
-    await admWrapper.find('[data-testid="settings-rail-access"]').trigger('click');
+    await settingsTabs[1].trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.query.tab).toBe('access');
     await admWrapper.find('[data-testid="remove-member-btn"]').trigger('click');
     await flushPromises();
     expect(admWrapper.find('[role="alert"]').text()).toContain('last workspace admin');
 
-    await admWrapper.find('[data-testid="settings-rail-audit"]').trigger('click');
+    await settingsTabs[3].trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.query.tab).toBe('audit');
     expect(admWrapper.text()).toContain('backup_run.restore_dispatched');

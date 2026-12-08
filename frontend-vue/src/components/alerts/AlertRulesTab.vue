@@ -1,9 +1,18 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { AlertRuleDto, AlertSeverity, NotifyChannelConfig } from '@/api/alerts';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import { alertMetricLabel, alertOperatorSymbol, capitalizeLabel, formatRelativeTime } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const RULE_SEVERITY_ITEMS: { label: string; value: 'all' | AlertSeverity }[] = [
+  { label: 'All Severities', value: 'all' },
+  { label: 'Critical', value: 'critical' },
+  { label: 'Warning', value: 'warning' },
+  { label: 'Info', value: 'info' },
+];
 
 const props = defineProps<{
   rules: AlertRuleDto[];
@@ -79,17 +88,18 @@ function severityBadgeClass(sev: AlertSeverity): string {
       @update:search="emit('update:search', $event)"
     >
       <template #filters>
-        <select
-          :value="severityFilter"
-          class="select select-sm sev-sel"
+        <USelect
+          :model-value="severityFilter"
+          :items="RULE_SEVERITY_ITEMS"
+          value-key="value"
+          label-key="label"
+          size="sm"
+          class="sev-sel"
+          :ui="{ ...PAGE_SELECT_UI }"
           aria-label="Rule severity filter"
-          @change="emit('update:severityFilter', ($event.target as HTMLSelectElement).value as 'all' | AlertSeverity)"
-        >
-          <option value="all">All Severities</option>
-          <option value="critical">Critical</option>
-          <option value="warning">Warning</option>
-          <option value="info">Info</option>
-        </select>
+          data-testid="rule-severity-filter"
+          @update:model-value="emit('update:severityFilter', ($event ?? 'all') as 'all' | AlertSeverity)"
+        />
       </template>
     </FilterToolbar>
 
@@ -98,14 +108,20 @@ function severityBadgeClass(sev: AlertSeverity): string {
       :rows="(filteredRules as unknown as Record<string, unknown>[])"
       :loading="loading"
       :error="error"
-      empty-title="No alert rules configured"
-      empty-description="Define threshold rules over CPU, memory, disk, load, or node offline windows."
       @retry="emit('retry')"
     >
-      <template #empty-actions>
-        <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
-          Create First Rule
-        </button>
+      <template #empty>
+        <EmptyState
+          icon="bell"
+          title="No alert rules configured"
+          description="Create metric threshold rules for node alerting."
+        >
+          <template v-if="isOperatorOrHigher" #actions>
+            <button type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
+              Create First Rule
+            </button>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-name="{ row }">
@@ -148,7 +164,7 @@ function severityBadgeClass(sev: AlertSeverity): string {
           :disabled="!isOperatorOrHigher || busyId === asRule(row).id"
           @click="emit('toggle-enabled', asRule(row))"
         >
-          <span class="switch-thumb" />
+          <span class="switch-track"><span class="switch-thumb" /></span>
         </button>
       </template>
 
@@ -235,21 +251,26 @@ function severityBadgeClass(sev: AlertSeverity): string {
 .sev-sel { width: auto; min-width: 130px; max-width: 100%; }
 .channel-list { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .sub-copy { font-size: var(--text-caption); color: var(--text-muted); overflow-wrap: anywhere; }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .load-more-row { display: flex; justify-content: center; }
 
 .switch-btn {
-  width: 36px;
-  height: 20px;
-  padding: 2px;
+  min-width: 36px;
+  min-height: 24px;
+  padding: 2px 0;
+  border: 0;
   border-radius: 999px;
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface-inset);
+  background: transparent;
   display: inline-flex;
   align-items: center;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  justify-content: center;
+}
+
+.switch-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .switch-btn:disabled {
@@ -257,7 +278,19 @@ function severityBadgeClass(sev: AlertSeverity): string {
   cursor: not-allowed;
 }
 
-.switch-btn.is-on {
+.switch-track {
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--bg-field);
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.switch-btn.is-on .switch-track {
   background-color: var(--color-primary);
   border-color: var(--color-primary);
   justify-content: flex-end;
@@ -268,11 +301,13 @@ function severityBadgeClass(sev: AlertSeverity): string {
   height: 14px;
   border-radius: 50%;
   background-color: var(--color-primary-contrast);
+  box-shadow: var(--shadow-xs);
 }
 
 @media (max-width: 767.98px) {
-  .mobile-actions .btn {
-    min-height: 36px;
+  .switch-btn {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

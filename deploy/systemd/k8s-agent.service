@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=AGENT_ENABLE_HOST_SHELL=false
+Environment=AGENT_ALLOWED_K8S_REMEDIATIONS=
+Environment=AGENT_K8S_PKI_DIR=/etc/kubernetes/pki
+Environment=AGENT_K8S_VAR_LIB_DIR=/var/lib/kubelet
+Environment=AGENT_CRICTL_ENDPOINT=
 EnvironmentFile=/etc/k8s-agent/secrets.env
 ExecStart=/usr/local/bin/k8s-agent
 Restart=always
@@ -27,6 +31,9 @@ ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/r
 # Operators enabling local_nfs, volume_dir restores, or opt-in Host PTY should add a drop-in via:
 #   sudo systemctl edit k8s-agent
 # setting e.g. ReadWritePaths=/srv/backups ... and/or ProtectHome=read-only (or false).
+# Operators enabling K8s node rescue remediations (renew_kubeadm_certs, prune_dead_containers)
+# should also configure AGENT_ALLOWED_K8S_REMEDIATIONS and add opt-in ReadWritePaths in the drop-in:
+# ReadWritePaths=/etc/kubernetes/pki /var/lib/kubelet /run/containerd/containerd.sock /run/crio/crio.sock
 
 [Install]
 WantedBy=multi-user.target

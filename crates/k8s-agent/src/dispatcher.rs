@@ -21,11 +21,13 @@ use crate::backup::{
     execute_run_backup_with_options, execute_run_restore_with_options,
 };
 use crate::baseline;
-use crate::config::{AgentConfig, LogArchiveAgentConfig};
+use crate::config::{AgentConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
 use crate::host_ops;
 use crate::k8s_relay::{K8sRelayConfig, K8sRelayProxy};
+#[cfg(any(test, feature = "test-support"))]
+use crate::k8s_rescue::K8sRescueOverrides;
 use crate::logs_archive::{ShipLogArchivesContext, ShippedLedger, ship_closed_rotated_archives};
 use crate::logs_coalesce::LogStreamHub;
 use crate::logs_query::{
@@ -261,6 +263,7 @@ pub struct AgentDispatcher {
     pub pty_command_override: Option<PtyCommandSpec>,
     pub pty_max_duration: Duration,
     proc_root: PathBuf,
+    root_mount: PathBuf,
     os_release_path: PathBuf,
     os_page_size: u64,
     telemetry: Arc<AgentTelemetryState>,
@@ -278,9 +281,14 @@ pub struct AgentDispatcher {
     backup_cfg: BackupRuntimeConfig,
     backup_sem: Arc<Semaphore>,
     k8s_relay: K8sRelayProxy,
+    k8s_rescue: K8sRescueAgentConfig,
     live_token: Arc<LiveAgentToken>,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub psql_override: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub k8s_rescue_overrides: Option<K8sRescueOverrides>,
 }
 
 impl AgentDispatcher {
@@ -348,6 +356,7 @@ impl AgentDispatcher {
             pty_command_override: None,
             pty_max_duration: config.pty_max_duration,
             proc_root: config.proc_root.clone(),
+            root_mount: config.root_mount.clone(),
             os_release_path: config.os_release_path.clone(),
             os_page_size: config.os_page_size,
             stream_hub: LogStreamHub::new(telemetry.clone()),
@@ -376,9 +385,14 @@ impl AgentDispatcher {
             },
             backup_sem: Arc::new(Semaphore::new(1)),
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
+            k8s_rescue: config.k8s_rescue.clone(),
             live_token: Arc::new(LiveAgentToken::from_config(config)),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            psql_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            k8s_rescue_overrides: None,
         }
     }
 
@@ -878,6 +892,108 @@ impl CommandHandler for AgentDispatcher {
                 }
             }
             AgentCommand::RotateAgentToken(req) => self.live_token.rotate_command(req).await,
+            AgentCommand::InspectPgReplication(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if self.psql_override.is_some()
+                    || !self.backup_cfg.secret_overrides.is_empty()
+                    || self.backup_cfg.secrets_env_path.is_some()
+                {
+                    return crate::pg_ha::inspect_pg_replication_with_options(
+                        req,
+                        self.backup_cfg.secrets_env_path.as_deref(),
+                        Some(&self.backup_cfg.secret_overrides),
+                        self.psql_override.as_deref(),
+                        None,
+                    )
+                    .await;
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                if let Some(secrets_path) = self.backup_cfg.secrets_env_path.as_deref() {
+                    return crate::pg_ha::inspect_pg_replication_with_secrets_path(
+                        req,
+                        Some(secrets_path),
+                    )
+                    .await;
+                }
+                crate::pg_ha::inspect_pg_replication(req).await
+            }
+            AgentCommand::PromotePgStandby(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if self.psql_override.is_some()
+                    || !self.backup_cfg.secret_overrides.is_empty()
+                    || self.backup_cfg.secrets_env_path.is_some()
+                {
+                    return crate::pg_ha::promote_pg_standby_with_options(
+                        req,
+                        self.backup_cfg.secrets_env_path.as_deref(),
+                        Some(&self.backup_cfg.secret_overrides),
+                        self.psql_override.as_deref(),
+                        None,
+                    )
+                    .await;
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                if let Some(secrets_path) = self.backup_cfg.secrets_env_path.as_deref() {
+                    return crate::pg_ha::promote_pg_standby_with_secrets_path(
+                        req,
+                        Some(secrets_path),
+                    )
+                    .await;
+                }
+                crate::pg_ha::promote_pg_standby(req).await
+            }
+            AgentCommand::InspectK8sNodeHealth(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let mut effective = self.k8s_rescue_overrides.clone().unwrap_or_default();
+                    if effective.systemctl_bin.is_none() {
+                        effective.systemctl_bin = self.systemctl_override.clone();
+                    }
+                    crate::k8s_rescue::inspect_k8s_node_health_with_overrides(
+                        req,
+                        &self.proc_root,
+                        &self.root_mount,
+                        &self.k8s_rescue,
+                        Some(&effective),
+                    )
+                    .await
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    crate::k8s_rescue::inspect_k8s_node_health(
+                        req,
+                        &self.proc_root,
+                        &self.root_mount,
+                        &self.k8s_rescue,
+                    )
+                    .await
+                }
+            }
+            AgentCommand::RemediateK8sNode(req) => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let mut effective = self.k8s_rescue_overrides.clone().unwrap_or_default();
+                    if effective.systemctl_bin.is_none() {
+                        effective.systemctl_bin = self.systemctl_override.clone();
+                    }
+                    crate::k8s_rescue::remediate_k8s_node_with_overrides(
+                        req,
+                        &self.k8s_rescue,
+                        &self.allowed_systemd_units,
+                        Some(&effective),
+                    )
+                    .await
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    crate::k8s_rescue::remediate_k8s_node(
+                        req,
+                        &self.k8s_rescue,
+                        &self.allowed_systemd_units,
+                    )
+                    .await
+                }
+            }
         }
     }
 

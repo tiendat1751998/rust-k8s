@@ -7,7 +7,7 @@ defineProps<{
 
 <template>
   <header class="view-header">
-    <div class="view-heading">
+    <div class="min-w-0">
       <h1 class="view-title">{{ title }}</h1>
       <p v-if="$slots.subtitle || description" class="view-desc">
         <slot name="subtitle">{{ description }}</slot>
@@ -18,9 +18,3 @@ defineProps<{
     </div>
   </header>
 </template>
-
-<style scoped>
-.view-heading {
-  min-width: 0;
-}
-</style>

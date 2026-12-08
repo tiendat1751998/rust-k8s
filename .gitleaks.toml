@@ -1,0 +1,66 @@
+title = "k8sagents-rust Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "k8sagents-token"
+description = "k8sagents-rust agent authentication or enrollment token"
+regex = '''\bk8s[ae]_[A-Za-z0-9_\-]{20,}\b'''
+keywords = ["k8sa_", "k8se_"]
+
+[[allowlists]]
+description = "Test-only directories (Rust integration suites and Vue __tests__ specs)"
+paths = [
+  '''^crates/[^/]+/tests/.*\.rs$''',
+  '''^frontend-vue/src/(?:.*/)?__tests__/.*\.spec\.ts$''',
+]
+
+[[allowlists]]
+description = "Exact PEM header boundary checks in codec.rs (no key material)"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^crates/k8s-agent/src/backup/codec\.rs$''',
+]
+regexes = [
+  '''(?:\.contains\("-----BEGIN PRIVATE KEY-----"\)|extract_pem_body\([^)]*"-----BEGIN PRIVATE KEY-----")''',
+]
+
+[[allowlists]]
+description = "Exact legacy synthetic test sentinels inside audited #[cfg(test)] src modules"
+condition = "AND"
+regexTarget = "match"
+paths = [
+  '''^crates/control-plane/src/alerts/rca\.rs$''',
+  '''^crates/control-plane/src/config/mod\.rs$''',
+  '''^crates/control-plane/src/config/ops\.rs$''',
+  '''^crates/control-plane/src/inventory/tokens\.rs$''',
+  '''^crates/k8s-agent/src/config/k8s\.rs$''',
+  '''^crates/k8s-agent/src/config/logs\.rs$''',
+  '''^crates/k8s-agent/src/config/mod\.rs$''',
+  '''^crates/k8s-agent/src/dispatcher\.rs$''',
+]
+regexes = [
+  '''^AKIAIOSFODNN7EXAMPLE$''',
+  '''^AKIATESTAUDITORKEY12$''',
+  '''^AKIAWRITEONLYAGENT01$''',
+  '''^sk-secret-key-9981$''',
+  '''^k8sa_01935a7b-4f10-7000-8000-000000000001_$''',
+  '''^k8sa_11111111-2222-4333-8444-555555555555_$''',
+  '''^k8sa_11111111-2222-4333-8444-555555555555_0123456789abcdef0123456789abcdef$''',
+  '''^k8sa_11111111-2222-4333-8444-555555555555_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+  '''^k8sa_00000000-0000-0000-0000-000000000001_00$''',
+]
+
+[[allowlists]]
+description = "Exact synthetic PEM log-redaction unit-test fixtures in logs_query.rs #[cfg(test)]"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^crates/k8s-agent/src/logs_query\.rs$''',
+]
+regexes = [
+  '''-----BEGIN RSA PRIVATE KEY-----MIIE_SINGLE_SECRET-----END RSA PRIVATE KEY-----''',
+  '''2026-11-23T08:01:02Z ERROR -----BEGIN RSA PRIVATE KEY-----''',
+]

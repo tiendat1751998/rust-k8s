@@ -1362,3 +1362,512 @@ fn pki_inspect_pem_certificates_extracts_subject_issuer_and_dates() {
     assert_eq!(certs[1].serial, signed_meta.serial);
     assert!(certs[1].not_after > certs[1].not_before);
 }
+
+#[test]
+fn pg_ha_wire_contracts_validate_secret_ref_pg_data_dir_wait_secs_and_roundtrip() {
+    use common::{
+        AgentCommand, AgentResponse, InspectPgReplicationRequest, PgReplicaPeerStat,
+        PgReplicationSnapshot, PromotePgStandbyRequest, PromotePgStandbyResult, SecretRefName,
+    };
+
+    // 1. SecretRefName MUST reject raw PostgreSQL DSNs (secrets never cross the wire).
+    assert!(
+        SecretRefName::parse(concat!("postgres", "://user:pass@10.0.0.1:5432/postgres")).is_err()
+    );
+    assert!(SecretRefName::parse("postgresql://localhost/db").is_err());
+    assert!(
+        serde_json::from_str::<InspectPgReplicationRequest>(concat!(
+            r#"{"dsn_secret_ref":"postgres"#,
+            r#"://user:pass@host/db"}"#,
+        ))
+        .is_err()
+    );
+    let dsn = SecretRefName::parse("env:PG_REPL_DSN").unwrap();
+
+    let inspect = AgentCommand::InspectPgReplication(InspectPgReplicationRequest {
+        dsn_secret_ref: dsn.clone(),
+    });
+    let rpc = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: inspect,
+    };
+    let wire = TunnelFrame::encode_rpc_request(&rpc)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = TunnelFrame::decode(&wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    match decoded.cmd {
+        AgentCommand::InspectPgReplication(inner) => {
+            assert_eq!(inner.dsn_secret_ref.as_str(), "env:PG_REPL_DSN");
+        }
+        other => panic!("expected InspectPgReplication, got {other:?}"),
+    }
+
+    // 2. Promote validation: wait_secs 5..=120 and safe absolute pg_data_dir <= 512 chars.
+    let valid_promote = PromotePgStandbyRequest {
+        dsn_secret_ref: dsn.clone(),
+        pg_data_dir: Some("/var/lib/postgresql/16/main".to_owned()),
+        wait_secs: 30,
+    };
+    valid_promote.validate().unwrap();
+
+    for bad_wait in [0_u16, 4, 121] {
+        let mut bad = valid_promote.clone();
+        bad.wait_secs = bad_wait;
+        assert!(bad.validate().is_err(), "wait_secs={bad_wait} must fail");
+    }
+    for bad_dir in [
+        "relative/pg/data".to_owned(),
+        "/var/lib/../etc".to_owned(),
+        "/var/lib/pg\0data".to_owned(),
+        "/var/lib/pg\ndata".to_owned(),
+        format!("/{}", "a".repeat(512)),
+    ] {
+        let mut bad = valid_promote.clone();
+        bad.pg_data_dir = Some(bad_dir.clone());
+        assert!(bad.validate().is_err(), "pg_data_dir={bad_dir:?} must fail");
+    }
+
+    let promote_wire = TunnelFrame::encode_rpc_request(&RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: AgentCommand::PromotePgStandby(valid_promote),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let decoded_promote = TunnelFrame::decode(&promote_wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    assert!(matches!(
+        decoded_promote.cmd,
+        AgentCommand::PromotePgStandby(_)
+    ));
+
+    // 3. Reject > 32 replica peer stats across RPC decode and roundtrip valid responses.
+    let snap = PgReplicationSnapshot {
+        is_in_recovery: false,
+        pg_version: "16.4".to_owned(),
+        current_or_receive_lsn: "0/16B2D80".to_owned(),
+        replay_lsn: Some("0/16B2D80".to_owned()),
+        replay_lag_bytes: 0,
+        wal_receiver_status: None,
+        replicas: vec![PgReplicaPeerStat {
+            application_name: "standby-01".to_owned(),
+            client_addr: Some("10.0.1.12".to_owned()),
+            state: "streaming".to_owned(),
+            sync_state: "async".to_owned(),
+            replay_lag_bytes: 1024,
+        }],
+        captured_at: Utc::now(),
+    };
+    let snap_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::PgReplication(snap.clone()),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let decoded_snap = TunnelFrame::decode(&snap_wire)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(
+        decoded_snap.resp,
+        AgentResponse::PgReplication(snap.clone())
+    );
+
+    let mut too_many_peers = snap;
+    too_many_peers.replicas = (0..33)
+        .map(|i| PgReplicaPeerStat {
+            application_name: format!("standby-{i}"),
+            client_addr: None,
+            state: "streaming".to_owned(),
+            sync_state: "async".to_owned(),
+            replay_lag_bytes: 0,
+        })
+        .collect();
+    let too_many_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::PgReplication(too_many_peers),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(
+        TunnelFrame::decode(&too_many_wire)
+            .unwrap()
+            .decode_rpc_response()
+            .is_err()
+    );
+
+    let promoted = PromotePgStandbyResult {
+        promoted: true,
+        post_promote_in_recovery: false,
+        timeline_or_lsn: Some("0/1700000".to_owned()),
+        message: "promoted".to_owned(),
+    };
+    let promoted_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::PgStandbyPromoted(promoted.clone()),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let decoded_promoted = TunnelFrame::decode(&promoted_wire)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(
+        decoded_promoted.resp,
+        AgentResponse::PgStandbyPromoted(promoted)
+    );
+}
+
+#[test]
+fn k8s_rescue_contracts_validate_bounds_four_eyes_denylist_and_roundtrip_wire_frames() {
+    use common::k8s_rescue::{
+        InspectK8sNodeHealthRequest, K8sCertHealthStatus, K8sCriContainerSummary,
+        K8sDiagnosticFinding, K8sDiskCheck, K8sFindingCode, K8sFindingSeverity, K8sJournalTail,
+        K8sNodeHealthSnapshot, K8sNodeRemediationResult, K8sPkiCertStatus, K8sPortProbe,
+        K8sRemediationAction, K8sServiceStatus, K8sSwapEntry, RemediateK8sNodeRequest,
+        is_permanently_denied_systemd_unit,
+    };
+
+    // 1. K8sRemediationAction allowlist names, 4-Eyes policy, serde tag & deny_unknown_fields.
+    let cases = [
+        (
+            K8sRemediationAction::RestartKubelet,
+            "restart_kubelet",
+            false,
+            r#"{"kind":"restart_kubelet"}"#,
+        ),
+        (
+            K8sRemediationAction::RestartContainerd,
+            "restart_containerd",
+            false,
+            r#"{"kind":"restart_containerd"}"#,
+        ),
+        (
+            K8sRemediationAction::RestartEtcd,
+            "restart_etcd",
+            true,
+            r#"{"kind":"restart_etcd"}"#,
+        ),
+        (
+            K8sRemediationAction::DisableSwap,
+            "disable_swap",
+            false,
+            r#"{"kind":"disable_swap"}"#,
+        ),
+        (
+            K8sRemediationAction::PruneDeadContainers {
+                include_unused_images: false,
+            },
+            "prune_dead_containers",
+            true,
+            r#"{"kind":"prune_dead_containers"}"#,
+        ),
+        (
+            K8sRemediationAction::PruneDeadContainers {
+                include_unused_images: true,
+            },
+            "prune_dead_containers",
+            true,
+            r#"{"kind":"prune_dead_containers","include_unused_images":true}"#,
+        ),
+        (
+            K8sRemediationAction::RenewKubeadmCerts { dry_run: true },
+            "renew_kubeadm_certs",
+            false,
+            r#"{"kind":"renew_kubeadm_certs","dry_run":true}"#,
+        ),
+        (
+            K8sRemediationAction::RenewKubeadmCerts { dry_run: false },
+            "renew_kubeadm_certs",
+            true,
+            r#"{"kind":"renew_kubeadm_certs"}"#,
+        ),
+    ];
+    for (action, allowlist, four_eyes, raw_json) in cases {
+        assert_eq!(action.as_allowlist_name(), allowlist);
+        assert_eq!(action.requires_four_eyes(), four_eyes);
+        let parsed: K8sRemediationAction = serde_json::from_str(raw_json).unwrap();
+        assert_eq!(parsed, action);
+        let roundtrip: K8sRemediationAction =
+            serde_json::from_str(&serde_json::to_string(&action).unwrap()).unwrap();
+        assert_eq!(roundtrip, action);
+    }
+    assert!(
+        serde_json::from_str::<K8sRemediationAction>(
+            r#"{"kind":"restart_kubelet","extra":"nope"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RemediateK8sNodeRequest>(
+            r#"{"action":{"kind":"restart_kubelet"},"extra":1}"#
+        )
+        .is_err()
+    );
+
+    // 2. InspectK8sNodeHealthRequest defaults to 50 and validates 1..=50.
+    let def_req: InspectK8sNodeHealthRequest = serde_json::from_str("{}").unwrap();
+    assert_eq!(def_req.journal_lines, 50);
+    def_req.validate().unwrap();
+    for bad_lines in [0_u16, 51, 200] {
+        let bad = InspectK8sNodeHealthRequest {
+            journal_lines: bad_lines,
+        };
+        assert!(bad.validate().is_err());
+        assert!(
+            serde_json::from_str::<AgentCommand>(&format!(
+                r#"{{"kind":"inspect_k8s_node_health","journal_lines":{bad_lines}}}"#
+            ))
+            .is_err()
+        );
+    }
+
+    // 3. Shared systemd permanent denylist parity with agent host_ops.
+    for denied in [
+        "k8s-agent.service",
+        "k8s-agent",
+        "SSHD@0.SOCKET",
+        "ssh.service",
+        "openssh.service",
+        "openssh-daemon.service",
+        "OpenSSH-Server@prod.Device",
+        "dbus.socket",
+        "reboot.target",
+        "poweroff.target",
+        "shutdown.target",
+        "halt.target",
+        "systemd-journald.service",
+        "systemd-udevd",
+    ] {
+        let unit = ValidatedUnitName::parse(denied).unwrap();
+        assert!(
+            is_permanently_denied_systemd_unit(&unit),
+            "expected {denied} to be permanently denied"
+        );
+    }
+    for allowed in [
+        "kubelet.service",
+        "containerd.service",
+        "etcd.service",
+        "docker.service",
+        "nginx@worker1.service",
+    ] {
+        let unit = ValidatedUnitName::parse(allowed).unwrap();
+        assert!(
+            !is_permanently_denied_systemd_unit(&unit),
+            "expected {allowed} to pass permanent denylist"
+        );
+    }
+
+    // 4. TunnelFrame wire roundtrip for both commands & responses + redaction + bounds enforcement.
+    let inspect_rpc = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: AgentCommand::InspectK8sNodeHealth(InspectK8sNodeHealthRequest { journal_lines: 25 }),
+    };
+    let inspect_wire = TunnelFrame::encode_rpc_request(&inspect_rpc)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded_inspect = TunnelFrame::decode(&inspect_wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    assert!(matches!(
+        decoded_inspect.cmd,
+        AgentCommand::InspectK8sNodeHealth(InspectK8sNodeHealthRequest { journal_lines: 25 })
+    ));
+
+    let remediate_rpc = RpcRequest {
+        id: Uuid::new_v4(),
+        cmd: AgentCommand::RemediateK8sNode(RemediateK8sNodeRequest {
+            action: K8sRemediationAction::RenewKubeadmCerts { dry_run: true },
+        }),
+    };
+    let rem_wire = TunnelFrame::encode_rpc_request(&remediate_rpc)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded_rem = TunnelFrame::decode(&rem_wire)
+        .unwrap()
+        .decode_rpc_request()
+        .unwrap();
+    assert!(matches!(
+        decoded_rem.cmd,
+        AgentCommand::RemediateK8sNode(RemediateK8sNodeRequest {
+            action: K8sRemediationAction::RenewKubeadmCerts { dry_run: true }
+        })
+    ));
+
+    let syn_bearer = format!("Authorization: Bearer {}", "tok_rescue_secret_xyz");
+    let mut snap = K8sNodeHealthSnapshot {
+        checked_at: Utc::now(),
+        services: vec![K8sServiceStatus {
+            unit: "kubelet.service".to_owned(),
+            active_state: "inactive".to_owned(),
+            sub_state: "dead".to_owned(),
+            installed: true,
+            detail: Some(syn_bearer.clone()),
+        }],
+        ports: vec![K8sPortProbe {
+            port: 10250,
+            label: "kubelet".to_owned(),
+            listening: false,
+            error: Some("connection refused".to_owned()),
+        }],
+        swap_active: true,
+        swap_entries: vec![K8sSwapEntry {
+            filename: "/swapfile".to_owned(),
+            swap_type: "file".to_owned(),
+            size_bytes: 2_147_483_648,
+            used_bytes: 1_048_576,
+            priority: -2,
+        }],
+        disk_checks: vec![K8sDiskCheck {
+            path: "/var/lib/kubelet".to_owned(),
+            total_bytes: 100_000_000_000,
+            available_bytes: 5_000_000_000,
+            used_pct: 95.0,
+            pressure: true,
+        }],
+        static_pods: vec![K8sCriContainerSummary {
+            id: "ctr-1".to_owned(),
+            name: "kube-apiserver-node1".to_owned(),
+            namespace: "kube-system".to_owned(),
+            state: "Exited".to_owned(),
+            is_control_plane: true,
+            created_at: Some("2026-12-04T08:00:00Z".to_owned()),
+        }],
+        crictl_available: true,
+        crictl_error: None,
+        pki_certs: vec![K8sPkiCertStatus {
+            file_name: "apiserver.crt".to_owned(),
+            subject: "CN=kube-apiserver".to_owned(),
+            not_after: Some(Utc::now()),
+            days_remaining: Some(5),
+            status: K8sCertHealthStatus::Critical,
+        }],
+        pki_dir_present: true,
+        journal_tails: vec![K8sJournalTail {
+            unit: "kubelet.service".to_owned(),
+            lines: vec![format!("failed handshake {syn_bearer}")],
+        }],
+        findings: vec![K8sDiagnosticFinding {
+            code: K8sFindingCode::KubeletInactive,
+            severity: K8sFindingSeverity::Critical,
+            summary: "kubelet service is inactive".to_owned(),
+            detail: Some(syn_bearer),
+            suggested_action: Some(K8sRemediationAction::RestartKubelet),
+        }],
+    };
+    snap.redact_in_place();
+    assert!(
+        !serde_json::to_string(&snap)
+            .unwrap()
+            .contains("tok_rescue_secret_xyz")
+    );
+
+    let snap_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::K8sNodeHealth(snap.clone()),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let decoded_snap = TunnelFrame::decode(&snap_wire)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(
+        decoded_snap.resp,
+        AgentResponse::K8sNodeHealth(snap.clone())
+    );
+
+    let mut bad_snap_swap = snap.clone();
+    bad_snap_swap.swap_entries = (0..33)
+        .map(|i| K8sSwapEntry {
+            filename: format!("/dev/zram{i}"),
+            swap_type: "partition".to_owned(),
+            size_bytes: 1024,
+            used_bytes: 0,
+            priority: -1,
+        })
+        .collect();
+    let bad_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::K8sNodeHealth(bad_snap_swap),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(
+        TunnelFrame::decode(&bad_wire)
+            .unwrap()
+            .decode_rpc_response()
+            .is_err()
+    );
+
+    let mut bad_tail = snap;
+    bad_tail.journal_tails[0].lines = (0..51).map(|i| format!("line {i}")).collect();
+    assert!(bad_tail.validate().is_err());
+
+    let mut rem_res = K8sNodeRemediationResult {
+        action: K8sRemediationAction::RenewKubeadmCerts { dry_run: true },
+        succeeded: true,
+        dry_run: true,
+        summary: "checked kubeadm cert renewal".to_owned(),
+        output: format!("line1\n{}=\"top_secret_val\"", "password"),
+        duration_ms: 142,
+        executed_at: Utc::now(),
+    };
+    rem_res.redact_in_place();
+    assert!(!rem_res.output.contains("top_secret_val"));
+    let rem_resp_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::K8sNodeRemediation(rem_res.clone()),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let decoded_rem_resp = TunnelFrame::decode(&rem_resp_wire)
+        .unwrap()
+        .decode_rpc_response()
+        .unwrap();
+    assert_eq!(
+        decoded_rem_resp.resp,
+        AgentResponse::K8sNodeRemediation(rem_res.clone())
+    );
+
+    let bad_rem_id = Uuid::new_v4();
+    let mut bad_rem = rem_res;
+    bad_rem.summary = String::new();
+    let bad_rem_wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: bad_rem_id,
+        resp: AgentResponse::K8sNodeRemediation(bad_rem),
+    })
+    .unwrap()
+    .encode()
+    .unwrap();
+    let bad_rem_frame = TunnelFrame::decode(&bad_rem_wire).unwrap();
+    assert!(matches!(
+        bad_rem_frame.decode_rpc_response(),
+        Err(DomainError::InvalidInput(_))
+    ));
+    let fast_err = bad_rem_frame.decode_rpc_response_or_rpc_error().unwrap();
+    assert_eq!(fast_err.id, bad_rem_id);
+    assert!(matches!(
+        fast_err.resp,
+        AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            ..
+        }
+    ));
+}

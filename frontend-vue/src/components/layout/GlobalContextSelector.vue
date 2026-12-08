@@ -1,46 +1,79 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { useAppStore } from '@/stores/appStore';
 
 const app = useAppStore();
 
-function onClusterChange(event: Event): void {
-  app.selectedClusterId = (event.target as HTMLSelectElement).value;
+const clusterOptions = computed(() => [
+  { id: 'all', label: 'cluster: all' },
+  ...app.availableClusters.map((c) => ({
+    id: c.id,
+    label: `cluster: ${c.name}`,
+  })),
+]);
+
+const namespaceOptions = computed(() => [
+  { id: 'all', label: 'ns: all' },
+  ...app.availableNamespaces.map((ns) => ({
+    id: ns,
+    label: `ns: ${ns}`,
+  })),
+]);
+
+function onClusterChange(nextId: unknown): void {
+  if (typeof nextId === 'string' && nextId.trim()) {
+    app.selectedClusterId = nextId;
+  }
 }
 
-function onNamespaceChange(event: Event): void {
-  app.selectedNamespace = (event.target as HTMLSelectElement).value;
+function onNamespaceChange(nextNs: unknown): void {
+  if (typeof nextNs === 'string' && nextNs.trim()) {
+    app.selectedNamespace = nextNs;
+  }
 }
 </script>
 
 <template>
   <div class="context-selector" aria-label="Operational Scope">
-    <label for="hud-cluster-select" class="sr-only">Cluster</label>
-    <select
+    <USelectMenu
       id="hud-cluster-select"
-      :value="app.selectedClusterId"
-      class="select select-sm context-pill font-mono"
+      :model-value="app.selectedClusterId"
+      :items="clusterOptions"
+      value-key="id"
+      label-key="label"
+      :search-input="app.availableClusters.length > 5"
+      size="xs"
+      color="neutral"
+      variant="outline"
       aria-label="Cluster selector"
-      @change="onClusterChange"
-    >
-      <option value="all">cluster: all</option>
-      <option v-for="c in app.availableClusters" :key="c.id" :value="c.id">
-        cluster: {{ c.name }}
-      </option>
-    </select>
+      class="context-pill font-mono text-xs"
+      :ui="{
+        base: 'h-8 min-h-8 max-w-[165px] justify-between rounded-lg bg-[var(--bg-btn-tonal)] border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-btn-tonal-hover)] hover:border-[var(--color-border-subtle)]',
+        content:
+          'z-[60] min-w-[180px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-drawer)]',
+      }"
+      @update:model-value="onClusterChange"
+    />
 
-    <label for="hud-namespace-select" class="sr-only">Namespace</label>
-    <select
+    <USelectMenu
       id="hud-namespace-select"
-      :value="app.selectedNamespace"
-      class="select select-sm context-pill namespace-pill font-mono"
+      :model-value="app.selectedNamespace"
+      :items="namespaceOptions"
+      value-key="id"
+      label-key="label"
+      :search-input="app.availableNamespaces.length > 5"
+      size="xs"
+      color="neutral"
+      variant="outline"
       aria-label="Namespace selector"
-      @change="onNamespaceChange"
-    >
-      <option value="all">ns: all</option>
-      <option v-for="ns in app.availableNamespaces" :key="ns" :value="ns">
-        ns: {{ ns }}
-      </option>
-    </select>
+      class="context-pill namespace-pill font-mono text-xs"
+      :ui="{
+        base: 'h-8 min-h-8 max-w-[155px] justify-between rounded-lg bg-[var(--bg-btn-tonal)] border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-btn-tonal-hover)] hover:border-[var(--color-border-subtle)]',
+        content:
+          'z-[60] min-w-[180px] rounded-xl bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-drawer)]',
+      }"
+      @update:model-value="onNamespaceChange"
+    />
   </div>
 </template>
 
@@ -48,25 +81,23 @@ function onNamespaceChange(event: Event): void {
 .context-selector {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .context-pill {
   width: auto;
-  max-width: 150px;
+  max-width: 165px;
 }
 
 @media (max-width: 1023.98px) {
   .context-selector {
-    gap: 4px;
+    gap: 8px;
     min-width: 0;
   }
 
   .context-pill {
-    max-width: 112px;
+    max-width: 118px;
     min-width: 0;
-    padding: 0 6px;
-    text-overflow: ellipsis;
   }
 }
 

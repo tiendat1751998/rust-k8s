@@ -5,6 +5,7 @@ pub mod channels;
 pub mod evaluator;
 pub mod incidents;
 pub mod notifiers;
+pub mod rca;
 pub mod rules;
 pub mod slo;
 
@@ -168,6 +169,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/incidents/{id}/resolve",
             post(incidents::resolve_incident),
+        )
+        .route(
+            "/api/v1/incidents/{id}/rca",
+            get(rca::get_incident_rca).post(rca::trigger_incident_rca),
+        )
+        .route(
+            "/api/v1/alerts/incidents/{id}/rca",
+            get(rca::get_incident_rca).post(rca::trigger_incident_rca),
         )
         .route("/api/v1/alerts/certs", get(cert_radar::list_certs))
         .route(

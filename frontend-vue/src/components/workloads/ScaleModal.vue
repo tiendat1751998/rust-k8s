@@ -84,7 +84,7 @@ async function submitScale(): Promise<void> {
       <section class="modal-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
           <h2 :id="titleId" class="modal-title">Scale Workload</h2>
-          <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" @click="emit('close')">
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" @click="emit('close')">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -100,7 +100,7 @@ async function submitScale(): Promise<void> {
 
         <form class="scale-form" @submit.prevent="submitScale">
           <div class="field-group">
-            <label :for="replicasInputId" class="field-label">Desired Replicas (0..=500)</label>
+            <label :for="replicasInputId" class="field-label">Desired Replicas (0–500)</label>
             <input
               :id="replicasInputId"
               v-model="replicasRaw"
@@ -133,9 +133,9 @@ async function submitScale(): Promise<void> {
 <style scoped>
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 6px; font-size: var(--text-caption); color: var(--text-muted); }
+.modal-sub { margin-top: 8px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
-.scale-form { margin-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+.scale-form { margin-top: 16px; display: flex; flex-direction: column; gap: 16px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>

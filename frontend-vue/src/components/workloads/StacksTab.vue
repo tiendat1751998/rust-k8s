@@ -14,9 +14,11 @@ import type { HostSummaryDto } from '@/api/hosts';
 import type { ContainerRegistryDto } from '@/api/registries';
 import { useAppStore } from '@/stores/appStore';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import StackInspectDrawer from '@/components/workloads/StackInspectDrawer.vue';
 import {
   capitalizeLabel,
@@ -24,6 +26,9 @@ import {
   formatUtcTimestamp,
   truncateDigest,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const props = withDefaults(
   defineProps<{
@@ -412,32 +417,41 @@ onUnmounted(() => {
       search-placeholder="Search Compose stacks, images, nodes..."
     >
       <template #filters>
-        <select
+        <USelectMenu
           v-model="nodeFilter"
-          class="select select-sm filter-sel"
+          :items="[{ value: 'all', label: 'All Docker Nodes' }, ...dockerNodes.map((n) => ({ value: n.id, label: n.hostname }))]"
+          value-key="value"
+          label-key="label"
+          :search-input="dockerNodes.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Filter stacks by Docker node"
           data-testid="stacks-node-filter"
-        >
-          <option value="all">All Docker Nodes</option>
-          <option v-for="n in dockerNodes" :key="n.id" :value="n.id">
-            {{ n.hostname }}
-          </option>
-        </select>
+          :ui="pageSelectUi"
+        />
 
-        <select
+        <USelectMenu
           v-model="statusFilter"
-          class="select select-sm filter-sel"
+          :items="[
+            { value: 'all', label: 'All Statuses' },
+            { value: 'running', label: 'Running' },
+            { value: 'reconciling', label: 'Reconciling' },
+            { value: 'degraded', label: 'Degraded' },
+            { value: 'failed', label: 'Failed' },
+            { value: 'pending', label: 'Pending' },
+            { value: 'stopped', label: 'Stopped' },
+          ]"
+          value-key="value"
+          label-key="label"
+          :search-input="false"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Filter stacks by status"
           data-testid="stacks-status-filter"
-        >
-          <option value="all">All Statuses</option>
-          <option value="running">Running</option>
-          <option value="reconciling">Reconciling</option>
-          <option value="degraded">Degraded</option>
-          <option value="failed">Failed</option>
-          <option value="pending">Pending</option>
-          <option value="stopped">Stopped</option>
-        </select>
+          :ui="pageSelectUi"
+        />
       </template>
     </FilterToolbar>
 
@@ -447,21 +461,29 @@ onUnmounted(() => {
       :loading="loading"
       :error="error"
       empty-title="No Docker Compose stacks"
-      empty-description="Deploy a validated Compose v3 stack onto an enrolled Docker or Swarm node."
+      empty-description="Deploy a Compose stack onto a Docker node."
       @retry="emit('refresh')"
     >
-      <template #empty-actions>
-        <button
-          v-if="isOperatorOrHigher && dockerNodes.length > 0"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="emit('open-deploy')"
+      <template #empty>
+        <EmptyState
+          icon="layers"
+          title="No Docker Compose stacks"
+          description="Deploy a Compose stack onto a Docker node."
         >
-          Deploy First Compose Stack
-        </button>
-        <router-link v-else to="/hosts" class="btn btn-secondary btn-sm">
-          Go to Nodes &amp; Clusters
-        </router-link>
+          <template #actions>
+            <button
+              v-if="isOperatorOrHigher && dockerNodes.length > 0"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="emit('open-deploy')"
+            >
+              Deploy First Compose Stack
+            </button>
+            <router-link v-else to="/hosts" class="btn btn-secondary btn-sm">
+              Go to Nodes &amp; Clusters
+            </router-link>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-name="{ row }">
@@ -505,8 +527,9 @@ onUnmounted(() => {
       </template>
 
       <template #cell-spec_sha256="{ row }">
-        <span :title="asStack(row).spec_sha256">
-          {{ truncateDigest(asStack(row).spec_sha256, 12) }}
+        <span class="inline-flex items-center gap-2" :title="asStack(row).spec_sha256">
+          <span>{{ truncateDigest(asStack(row).spec_sha256, 12) }}</span>
+          <CopyButton :value="asStack(row).spec_sha256" size="xs" aria-label="Copy Spec SHA-256" />
         </span>
       </template>
 
@@ -584,7 +607,7 @@ onUnmounted(() => {
             {{ asStack(row).last_error }}
           </p>
         </div>
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asStack(row)">Inspect</button>
           <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="emit('edit-deploy', asStack(row))">Edit</button>
           <button
@@ -629,7 +652,7 @@ onUnmounted(() => {
             <h2 :id="delTitleId" class="modal-title">Delete Compose Stack</h2>
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="btn btn-ghost icon-btn"
               aria-label="Close modal"
               :disabled="deleteSubmitting"
               @click="closeDeleteModal"
@@ -654,10 +677,11 @@ onUnmounted(() => {
                 :id="delVolId"
                 v-model="deleteRemoveVolumes"
                 type="checkbox"
+                class="ui-switch"
                 data-testid="stack-delete-volumes-checkbox"
                 :disabled="deleteSubmitting"
               />
-              <span>Also remove named Docker volumes (destructive — requires Admin + Step-Up TOTP)</span>
+              <span>Also remove named Docker volumes</span>
             </label>
 
             <div v-if="deleteRemoveVolumes" class="warn-banner" role="status">
@@ -670,13 +694,13 @@ onUnmounted(() => {
 
             <div v-if="deleteRemoveVolumes" class="field-group">
               <label :for="delAprId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="delAprId"
                 v-model="deleteApprovalId"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="deleteSubmitting"
@@ -724,7 +748,7 @@ onUnmounted(() => {
             <h2 :id="recTitleId" class="modal-title">Authorize Bind-Mount Reconcile</h2>
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="btn btn-ghost icon-btn"
               aria-label="Close modal"
               :disabled="reconcileSubmitting"
               @click="closeBindReconcileModal"
@@ -745,14 +769,13 @@ onUnmounted(() => {
 
           <form class="confirm-form" data-testid="stack-bind-reconcile-form" @submit.prevent="submitBindReconcile">
             <div class="field-group">
-              <span class="field-label">Private Container Registries (Optional Ephemeral Auth)</span>
-              <p v-if="registries.length === 0" class="helper-copy">
-                No workspace registries configured — public registries only.
-              </p>
+              <span class="field-label">Private Container Registries</span>
+              <p v-if="registries.length === 0" class="helper-copy">Public registries only.</p>
               <div v-else class="reg-checklist">
                 <label v-for="reg in registries" :key="reg.id" class="reg-check-item">
                   <input
                     type="checkbox"
+                    class="ui-switch"
                     :data-testid="`reconcile-registry-${reg.id}`"
                     :checked="reconcileRegistryIds.includes(reg.id)"
                     :disabled="reconcileSubmitting"
@@ -767,14 +790,14 @@ onUnmounted(() => {
 
             <div class="field-group">
               <label :for="recAprId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="recAprId"
                 v-model="reconcileApprovalId"
                 data-testid="reconcile-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="reconcileSubmitting"
@@ -845,15 +868,15 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.tab-stack { display: flex; flex-direction: column; gap: 14px; }
+.tab-stack { display: flex; flex-direction: column; gap: 16px; }
 .filter-sel { width: auto; min-width: 145px; }
 .stk-name-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.stk-name-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stk-name-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .err-inline-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .err-toggle-btn { color: var(--color-status-offline); padding-left: 0; }
 .err-detail-box {
   margin: 0;
-  padding: 6px 8px;
+  padding: 8px;
   max-width: 360px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-offline-bg);
@@ -863,21 +886,22 @@ onUnmounted(() => {
   white-space: pre-wrap;
   word-break: break-word;
 }
-.row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
+.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
 .confirm-dialog { width: min(500px, 95vw); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-copy { margin-top: 8px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.modal-alert { margin-top: 10px; }
-.confirm-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.check-row { display: inline-flex; align-items: flex-start; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
+.modal-alert { margin-top: 12px; }
+.confirm-form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.check-row { display: inline-flex; min-height: 24px; align-items: flex-start; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
@@ -891,26 +915,31 @@ onUnmounted(() => {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
 }
-.reg-check-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); cursor: pointer; }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.reg-check-item { display: flex; min-height: 24px; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); cursor: pointer; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .helper-payload {
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 767.98px) {
+  .check-row,
+  .reg-check-item { min-height: 44px; align-items: center; }
+  .mobile-actions { justify-content: flex-start; }
+}
 </style>

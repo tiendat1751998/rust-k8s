@@ -20,6 +20,7 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -32,6 +33,9 @@ import {
   isAbortError,
   truncateDigest,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const props = withDefaults(
   defineProps<{
@@ -123,17 +127,35 @@ watch(
   { immediate: true },
 );
 
+const DRIFT_STATUS = {
+  IN_SYNC: 'in_sync',
+  DRIFTED: 'drifted',
+  ERROR: 'error',
+} as const;
+
+const FILTER_ALL = 'all' as const;
+
 const summaryItems = computed<SummaryStripItem[]>(() => {
-  const inSync = baselines.value.filter((b) => b.drift_status === 'in_sync').length;
-  const drifted = baselines.value.filter((b) => b.drift_status === 'drifted').length;
-  const errors = baselines.value.filter((b) => b.drift_status === 'error').length;
+  const total = baselines.value.length;
+  const inSync = baselines.value.filter((b) => b.drift_status === DRIFT_STATUS.IN_SYNC).length;
+  const drifted = baselines.value.filter((b) => b.drift_status === DRIFT_STATUS.DRIFTED).length;
+  const errors = baselines.value.filter((b) => b.drift_status === DRIFT_STATUS.ERROR).length;
   return [
-    { key: 'total', label: 'Baselines', value: baselines.value.length, tone: 'neutral' },
+    {
+      key: 'total',
+      label: 'Baselines',
+      value: total,
+      tone: 'neutral',
+      icon: 'lucide:shield-check',
+    },
     {
       key: 'in_sync',
       label: 'In Sync',
       value: inSync,
       tone: inSync > 0 ? 'success' : 'neutral',
+      icon: 'check-circle',
+      ratio: total > 0 ? Math.round((inSync / total) * 100) : null,
+      ratioTone: 'emerald',
     },
     {
       key: 'drifted',
@@ -141,6 +163,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       value: drifted,
       tone: drifted > 0 ? 'warning' : 'neutral',
       pill: drifted > 0,
+      icon: 'alert-triangle',
     },
     {
       key: 'errors',
@@ -148,6 +171,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       value: errors,
       tone: errors > 0 ? 'danger' : 'neutral',
       pill: errors > 0,
+      icon: 'alert-circle',
     },
   ];
 });
@@ -358,34 +382,51 @@ defineExpose({ loadDrift });
 
     <div v-if="canOperate" class="card capture-bar">
       <div class="capture-fields">
-        <div class="field-group">
-          <label for="drift-capture-kind" class="field-label">Target Kind</label>
-          <select
-            id="drift-capture-kind"
+        <div class="capture-field">
+          <span class="field-label">Target Kind</span>
+          <USelectMenu
+            :id="'drift-capture-kind'"
             v-model="captureKind"
-            class="select select-sm filter-sel"
+            :items="[
+              { value: 'node', label: 'Linux / Agent Node' },
+              { value: 'cluster', label: 'Kubernetes Cluster' },
+            ]"
+            value-key="value"
+            label-key="label"
+            :search-input="false"
+            size="sm"
+            color="neutral"
+            variant="outline"
             aria-label="Drift target kind"
             :disabled="checking"
-          >
-            <option value="node">Linux / Agent Node</option>
-            <option value="cluster">Kubernetes Cluster</option>
-          </select>
+            :ui="{
+              ...PAGE_SELECT_UI,
+              base: `${PAGE_SELECT_UI.base} min-w-[165px] max-md:h-11 max-md:min-h-11`,
+            }"
+          />
         </div>
 
-        <div class="field-group capture-target">
-          <label for="drift-capture-target" class="field-label">Target</label>
-          <select
-            id="drift-capture-target"
+        <div class="capture-field capture-target">
+          <span class="field-label">Target</span>
+          <USelectMenu
+            :id="'drift-capture-target'"
             v-model="captureTargetId"
-            class="select select-sm"
+            :items="targetChoices.map((t) => ({ value: t.id, label: t.label }))"
+            value-key="value"
+            label-key="label"
+            :search-input="targetChoices.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
+            :placeholder="captureKind === 'node' ? 'No nodes enrolled' : 'No Kubernetes clusters registered'"
             aria-label="Drift target selector"
             :disabled="checking || targetChoices.length === 0"
-          >
-            <option v-if="targetChoices.length === 0" value="">
-              {{ captureKind === 'node' ? 'No nodes enrolled' : 'No Kubernetes clusters registered' }}
-            </option>
-            <option v-for="t in targetChoices" :key="t.id" :value="t.id">{{ t.label }}</option>
-          </select>
+            :ui="{
+              ...PAGE_SELECT_UI,
+              base: `${PAGE_SELECT_UI.base} w-full max-md:h-11 max-md:min-h-11`,
+              content: 'z-[60] min-w-[220px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
+            }"
+          />
         </div>
       </div>
 
@@ -407,26 +448,40 @@ defineExpose({ loadDrift });
       search-placeholder="Search baselines by target name or SHA-256..."
     >
       <template #filters>
-        <select
+        <USelectMenu
           v-model="kindFilter"
-          class="select select-sm filter-sel"
+          :items="[
+            { value: 'all', label: 'All Targets' },
+            { value: 'node', label: 'Nodes' },
+            { value: 'cluster', label: 'Clusters' },
+          ]"
+          value-key="value"
+          label-key="label"
+          :search-input="false"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Drift target kind filter"
-        >
-          <option value="all">All Targets</option>
-          <option value="node">Nodes</option>
-          <option value="cluster">Clusters</option>
-        </select>
-        <select
+          :ui="pageSelectUi"
+        />
+        <USelectMenu
           v-model="statusFilter"
-          class="select select-sm filter-sel"
+          :items="[
+            { value: 'all', label: 'All Statuses' },
+            { value: 'in_sync', label: 'In Sync' },
+            { value: 'drifted', label: 'Drifted' },
+            { value: 'pending', label: 'Pending' },
+            { value: 'error', label: 'Error' },
+          ]"
+          value-key="value"
+          label-key="label"
+          :search-input="false"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Drift status filter"
-        >
-          <option value="all">All Statuses</option>
-          <option value="in_sync">In Sync</option>
-          <option value="drifted">Drifted</option>
-          <option value="pending">Pending</option>
-          <option value="error">Error</option>
-        </select>
+          :ui="pageSelectUi"
+        />
       </template>
       <template #actions>
         <button
@@ -447,18 +502,25 @@ defineExpose({ loadDrift });
       :loading="loading"
       :error="errorMessage"
       empty-title="No configuration drift baselines"
-      empty-description="Capture an initial baseline snapshot from an enrolled agent node or Kubernetes cluster."
+      empty-description="Capture a baseline from a node or cluster."
       @retry="loadDrift"
     >
-      <template #empty-actions>
-        <button
-          v-if="search || kindFilter !== 'all' || statusFilter !== 'all'"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="clearFilters"
+      <template #empty>
+        <EmptyState
+          icon="lucide:shield-check"
+          title="No configuration drift baselines"
+          description="Capture a baseline from a node or cluster."
         >
-          Clear Filters
-        </button>
+          <template v-if="search || kindFilter !== FILTER_ALL || statusFilter !== FILTER_ALL" #actions>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="clearFilters"
+            >
+              Clear Filters
+            </button>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-target="{ row }">
@@ -593,24 +655,28 @@ defineExpose({ loadDrift });
 }
 .err-copy { flex: 1; }
 .capture-bar {
-  padding: 12px;
+  padding: 12px 16px;
+  border-radius: var(--rounded-xl);
+  background-color: var(--surface-2);
+  box-shadow: var(--shadow-card-specular);
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
   min-width: 0;
 }
-.capture-fields { display: flex; align-items: flex-end; gap: 10px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.capture-fields { display: flex; align-items: flex-end; gap: 12px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.capture-field { display: flex; flex-direction: column; gap: 8px; }
 .capture-target { flex: 1; min-width: 200px; }
 .filter-sel { width: auto; min-width: 132px; max-width: 100%; }
 .cell-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .sub-copy { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
-.status-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.status-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .m-title { min-width: 0; overflow-wrap: anywhere; }
-.m-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
+.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); min-width: 0; }
 .m-actions { justify-content: flex-start; }
 
 @media (max-width: 767.98px) {

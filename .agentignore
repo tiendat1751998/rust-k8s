@@ -1,0 +1,48 @@
+# k8sagents-rust — Bulk Agent Context & Scanner Exclusion Rules
+# Excludes noisy build, lockfile, cache, worktree, archive, QA artifact,
+# IaC state, and secret paths from bulk agent search and indexing.
+
+# --- Rust Build & Cargo Lockfiles ---
+target/
+**/*.rs.bk
+Cargo.lock
+
+# --- Frontend / Node Artifacts ---
+frontend-vue/node_modules/
+frontend-vue/dist/
+frontend-vue/.vite/
+frontend-vue/coverage/
+frontend-vue/package-lock.json
+
+# --- Python, Temp & Log Artifacts ---
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+*.tmp
+*.bak
+
+# --- Git Worktrees, Scratch & Archives ---
+.worktrees/
+.superpowers/
+.agents/memory/archive/
+docs/qa-evidence/
+
+# --- Terraform / IaC State & Plugin Caches ---
+**/.terraform/
+*.tfstate
+*.tfstate.*
+
+# --- Secrets, Env Files & Key Material (Defense-in-Depth) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.age
+*.jks
+secrets.env
+*.tfvars
+!*.tfvars.example

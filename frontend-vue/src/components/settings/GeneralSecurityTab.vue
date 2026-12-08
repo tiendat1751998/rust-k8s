@@ -344,9 +344,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="gen-stack">
+  <div class="gen-stack config-container">
     <section v-if="isAdmin && settings" class="card settings-card">
-      <h2 class="card-title">Workspace Preferences &amp; X25519 Backup Key</h2>
+      <header class="settings-card-head">
+        <div class="settings-card-title-row">
+          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
+          <h2 class="card-title">Workspace Preferences &amp; X25519 Backup Key</h2>
+        </div>
+      </header>
 
       <div v-if="wsNotice" class="notice-banner" role="status">{{ wsNotice }}</div>
       <div v-if="wsError" class="alert-banner" role="alert">{{ wsError }}</div>
@@ -356,12 +361,11 @@ onUnmounted(() => {
           <div class="setting-row-h is-wide">
             <div class="setting-row-info">
               <span class="setting-row-label">Workspace ID</span>
-              <span class="helper-copy">Row-level isolation scope injected on tenant API calls.</span>
             </div>
             <div class="setting-row-control is-wide">
               <div class="copy-row">
-                <code class="input input-sm font-mono readonly-box">{{ settings.workspace_id }}</code>
-                <button type="button" class="btn btn-secondary btn-sm" @click="copyWorkspaceId">
+                <code class="input font-mono readonly-box">{{ settings.workspace_id }}</code>
+                <button type="button" class="btn btn-secondary" @click="copyWorkspaceId">
                   <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
                   <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
                 </button>
@@ -372,17 +376,15 @@ onUnmounted(() => {
           <div class="setting-row-h is-wide">
             <div class="setting-row-info">
               <label :for="wsNameId" class="setting-row-label">Workspace Name</label>
-              <span class="helper-copy">Displayed in the sidebar workspace switcher across sessions.</span>
             </div>
             <div class="setting-row-control is-wide">
-              <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input input-sm" maxlength="120" required />
+              <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
             </div>
           </div>
 
           <div class="setting-row-h is-wide">
             <div class="setting-row-info">
-              <span class="setting-row-label">Partition Retention Summary</span>
-              <span class="helper-copy">Active database retention horizons for telemetry and audit records.</span>
+              <span class="setting-row-label">Partition Retention</span>
             </div>
             <div class="setting-row-control is-wide">
               <div class="retention-pills font-mono">
@@ -396,7 +398,6 @@ onUnmounted(() => {
           <div class="setting-row-h is-wide">
             <div class="setting-row-info">
               <label :for="pubKeyId" class="setting-row-label">Workspace X25519 Backup Public Key</label>
-              <span class="helper-copy">32-byte hex or base64 public key; the private recovery key stays strictly offline.</span>
               <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
             </div>
             <div class="setting-row-control is-wide">
@@ -405,8 +406,9 @@ onUnmounted(() => {
                 v-model="x25519PublicKey"
                 :name="pubKeyId"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 autocomplete="off"
+                placeholder="32-byte hex or base64 public key"
                 :aria-invalid="Boolean(keyError)"
                 :aria-describedby="keyError ? pubKeyErrId : undefined"
               />
@@ -417,74 +419,84 @@ onUnmounted(() => {
         <fieldset class="setting-fieldset">
           <legend class="fieldset-legend">SLO &amp; Governance Controls</legend>
 
-          <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="sloTargetId" class="setting-row-label">SLO Availability Target (%)</label>
-              <span class="helper-copy">Effective availability objective (&gt; 0 to 100%).</span>
-              <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+          <div class="slo-grid">
+            <div class="setting-row-h">
+              <div class="setting-row-info">
+                <label :for="sloTargetId" class="setting-row-label">SLO Availability Target</label>
+                <span class="setting-range font-mono">0.001–100%</span>
+                <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+              </div>
+              <div class="setting-row-control">
+                <div class="input-unit-group is-compact">
+                  <input
+                    :id="sloTargetId"
+                    v-model="sloTargetPct"
+                    :name="sloTargetId"
+                    type="number"
+                    step="any"
+                    min="0.001"
+                    max="100"
+                    required
+                    class="input font-mono text-right tier3-num-input"
+                    data-testid="slo-target-input"
+                    :aria-invalid="Boolean(sloTargetError)"
+                    :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
+                  />
+                  <span class="input-unit-addon">%</span>
+                </div>
+              </div>
             </div>
-            <div class="setting-row-control">
-              <input
-                :id="sloTargetId"
-                v-model="sloTargetPct"
-                :name="sloTargetId"
-                type="number"
-                step="any"
-                min="0.001"
-                max="100"
-                required
-                class="input input-sm font-mono text-right tier3-num-input"
-                data-testid="slo-target-input"
-                :aria-invalid="Boolean(sloTargetError)"
-                :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
-              />
-            </div>
-          </div>
 
-          <div class="setting-row-h">
-            <div class="setting-row-info">
-              <label :for="sloWindowId" class="setting-row-label">SLO Rolling Window (days)</label>
-              <span class="helper-copy">Evaluation horizon in days (1–365).</span>
-              <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
-            </div>
-            <div class="setting-row-control">
-              <input
-                :id="sloWindowId"
-                v-model="sloWindowDays"
-                :name="sloWindowId"
-                type="number"
-                step="1"
-                min="1"
-                max="365"
-                required
-                class="input input-sm font-mono text-right tier3-num-input"
-                data-testid="slo-window-input"
-                :aria-invalid="Boolean(sloWindowError)"
-                :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
-              />
+            <div class="setting-row-h">
+              <div class="setting-row-info">
+                <label :for="sloWindowId" class="setting-row-label">SLO Rolling Window</label>
+                <span class="setting-range font-mono">1–365d</span>
+                <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+              </div>
+              <div class="setting-row-control">
+                <div class="input-unit-group is-compact">
+                  <input
+                    :id="sloWindowId"
+                    v-model="sloWindowDays"
+                    :name="sloWindowId"
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="365"
+                    required
+                    class="input font-mono text-right tier3-num-input"
+                    data-testid="slo-window-input"
+                    :aria-invalid="Boolean(sloWindowError)"
+                    :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
+                  />
+                  <span class="input-unit-addon">d</span>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="guard-checks">
-            <div class="guard-check">
+            <div class="switch-card">
+              <label :for="requireMfaId" class="switch-card-label">Require Workspace MFA (TOTP)</label>
               <input
                 :id="requireMfaId"
                 v-model="requireMfa"
                 :name="requireMfaId"
                 type="checkbox"
+                class="ui-switch"
                 data-testid="require-mfa-checkbox"
               />
-              <label :for="requireMfaId" class="guard-label">Require Workspace MFA (TOTP) for all members</label>
             </div>
-            <div class="guard-check">
+            <div class="switch-card">
+              <label :for="requireFourEyesId" class="switch-card-label">Require 4-Eyes Dual-Admin Approval</label>
               <input
                 :id="requireFourEyesId"
                 v-model="requireFourEyes"
                 :name="requireFourEyesId"
                 type="checkbox"
+                class="ui-switch"
                 data-testid="require-four-eyes-checkbox"
               />
-              <label :for="requireFourEyesId" class="guard-label">Require 4-Eyes Dual-Admin Approval on high-risk actions</label>
             </div>
           </div>
         </fieldset>
@@ -492,10 +504,10 @@ onUnmounted(() => {
         <fieldset v-for="group in tier3Fieldsets" :key="group.id" class="setting-fieldset">
           <legend class="fieldset-legend">{{ group.legend }}</legend>
           <div class="policy-rows">
-            <div v-for="spec in group.specs" :key="spec.key" class="setting-row-h">
+            <div v-for="spec in group.specs" :key="spec.key" class="setting-row-h" :title="spec.hint">
               <div class="setting-row-info">
                 <label :for="tier3Ids[spec.key].inputId" class="setting-row-label">{{ spec.label }}</label>
-                <span class="helper-copy">{{ spec.hint }}</span>
+                <span class="setting-range font-mono">{{ spec.min }}–{{ spec.max }}{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
                 <span
                   v-if="tier3Errors[spec.key]"
                   :id="tier3Ids[spec.key].errId"
@@ -506,20 +518,23 @@ onUnmounted(() => {
                 </span>
               </div>
               <div class="setting-row-control">
-                <input
-                  :id="tier3Ids[spec.key].inputId"
-                  v-model="tier3Values[spec.key]"
-                  :name="tier3Ids[spec.key].inputId"
-                  type="number"
-                  step="1"
-                  :min="spec.min"
-                  :max="spec.max"
-                  required
-                  class="input input-sm font-mono text-right tier3-num-input"
-                  :data-testid="`setting-${spec.key}`"
-                  :aria-invalid="Boolean(tier3Errors[spec.key])"
-                  :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
-                />
+                <div class="input-unit-group is-compact">
+                  <input
+                    :id="tier3Ids[spec.key].inputId"
+                    v-model="tier3Values[spec.key]"
+                    :name="tier3Ids[spec.key].inputId"
+                    type="number"
+                    step="1"
+                    :min="spec.min"
+                    :max="spec.max"
+                    required
+                    class="input font-mono text-right tier3-num-input"
+                    :data-testid="`setting-${spec.key}`"
+                    :aria-invalid="Boolean(tier3Errors[spec.key])"
+                    :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
+                  />
+                  <span class="input-unit-addon">{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
+                </div>
               </div>
             </div>
           </div>
@@ -528,11 +543,8 @@ onUnmounted(() => {
         <div v-if="settings.require_four_eyes" class="setting-row-h is-wide">
           <div class="setting-row-info">
             <label :for="approvalReqId" class="setting-row-label">
-              4-Eyes Approval Request ID (optional UUID)
+              4-Eyes Approval Request ID (optional)
             </label>
-            <span class="helper-copy">
-              Sent as <code>X-Approval-Request-Id</code> when relaxing security policies under 4-Eyes governance; leave blank for operational edits.
-            </span>
             <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
               {{ approvalReqError }}
             </span>
@@ -543,8 +555,8 @@ onUnmounted(() => {
               v-model="approvalRequestId"
               :name="approvalReqId"
               type="text"
-              class="input input-sm font-mono"
-              placeholder="01935a7b-4f10-7000-8000-000000000042"
+              class="input font-mono"
+              placeholder="Optional 4-Eyes UUID"
               autocomplete="off"
               data-testid="approval-request-id-input"
               :aria-invalid="Boolean(approvalReqError)"
@@ -562,7 +574,7 @@ onUnmounted(() => {
         <div class="form-actions">
           <button
             type="submit"
-            class="btn btn-primary btn-sm"
+            class="btn btn-primary"
             :disabled="savingWs || !wsName.trim() || hasValidationErrors"
           >
             <span v-if="savingWs" class="spinner" aria-hidden="true" />
@@ -573,28 +585,28 @@ onUnmounted(() => {
     </section>
 
     <section class="card settings-card">
-      <div class="sec-head">
-        <div>
+      <header class="sec-head settings-card-head">
+        <div class="settings-card-title-row">
+          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
           <h2 class="card-title">Personal Two-Factor Authentication (TOTP)</h2>
-          <p class="helper-copy">Required for Step-Up verification on Host PTY, Node Drain, and Live Backup Restore.</p>
         </div>
         <StatusDot
           :status="auth.user?.totp_enabled ? 'enabled' : 'pending'"
           :label="auth.user?.totp_enabled ? 'Enabled' : 'Not Enrolled'"
         />
-      </div>
+      </header>
 
       <div v-if="totpNotice" class="notice-banner" role="status">{{ totpNotice }}</div>
       <div v-if="totpError" class="alert-banner" role="alert">{{ totpError }}</div>
 
       <div v-if="!auth.user?.totp_enabled" class="form-actions">
-        <button type="button" class="btn btn-primary btn-sm" data-testid="enroll-totp-btn" @click="emit('open-enroll')">
+        <button type="button" class="btn btn-primary" data-testid="enroll-totp-btn" @click="emit('open-enroll')">
           Enroll 2FA
         </button>
       </div>
 
       <div v-else class="disable-wrap">
-        <button v-if="!disableOpen" type="button" class="btn btn-danger btn-sm" @click="disableOpen = true">
+        <button v-if="!disableOpen" type="button" class="btn btn-danger" @click="disableOpen = true">
           Disable 2FA
         </button>
         <form v-else class="setting-form" @submit.prevent="submitDisableTotp">
@@ -609,8 +621,8 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="form-actions">
-            <button type="button" class="btn btn-secondary btn-sm" @click="disableOpen = false">Cancel</button>
-            <button type="submit" class="btn btn-danger btn-sm" :disabled="disablingTotp">
+            <button type="button" class="btn btn-secondary" @click="disableOpen = false">Cancel</button>
+            <button type="submit" class="btn btn-danger" :disabled="disablingTotp">
               Confirm Disable 2FA
             </button>
           </div>
@@ -621,29 +633,78 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.gen-stack { display: flex; flex-direction: column; gap: 16px; max-width: 100%; width: 100%; min-width: 0; }
-.settings-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.card-title { font-size: var(--text-title-sm); font-weight: 600; }
-.setting-form { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
-.setting-section,
-.policy-rows { display: flex; flex-direction: column; min-width: 0; }
-.setting-row { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.setting-row-h {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 160px;
-  align-items: start;
+.gen-stack { display: flex; flex-direction: column; gap: 16px; width: 100%; min-width: 0; }
+.settings-card {
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
   gap: 16px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--color-border-subtle);
+  background-color: var(--surface-2);
+  border-radius: var(--rounded-xl);
+  box-shadow: var(--shadow-card-specular);
   min-width: 0;
 }
-.setting-row-h:last-child { border-bottom: 0; }
-.setting-row-h.is-wide { grid-template-columns: minmax(0, 1fr) minmax(240px, 340px); }
-.setting-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.settings-card-head {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.settings-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--rounded-sm);
+  background-color: var(--bg-tonal-subtle);
+  border: 1px solid var(--color-border-subtle);
+  color: var(--text-secondary);
+}
+.card-title { font-size: var(--text-title-sm); font-weight: 600; color: var(--text-primary); }
+.setting-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.setting-section { display: flex; flex-direction: column; min-width: 0; }
+.slo-grid,
+.policy-rows {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  min-width: 0;
+  margin-top: 4px;
+}
+.setting-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setting-row-h {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-md);
+  min-width: 0;
+}
+.setting-row-h.is-wide {
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 430px);
+  gap: 16px;
+  padding: 12px 0;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+}
+.setting-row-h.is-wide:last-child { border-bottom: 0; }
+.setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
+.setting-range { font-size: 11px; color: var(--text-muted); line-height: 1.3; }
 .setting-row-control { display: flex; justify-content: flex-end; min-width: 0; }
 .setting-row-control.is-wide { display: block; width: 100%; }
-.tier3-num-input { width: 150px; max-width: 100%; text-align: right; }
+.tier3-num-input { width: 100%; min-width: 0; text-align: right; }
 .totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .setting-fieldset {
   min-width: 0;
@@ -653,13 +714,13 @@ onUnmounted(() => {
   border: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
 }
 .fieldset-legend {
   width: 100%;
   padding: 0 0 8px;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--color-border-strong);
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--color-border-subtle);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
@@ -667,17 +728,20 @@ onUnmounted(() => {
   letter-spacing: 0.06em;
   color: var(--text-muted);
 }
-.guard-checks { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 4px; font-size: var(--text-body-sm); }
-.guard-check { display: inline-flex; align-items: center; gap: 8px; }
-.guard-label { cursor: pointer; color: var(--text-primary); }
+.guard-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 8px 0 4px;
+  min-width: 0;
+}
 .copy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.readonly-box { display: flex; align-items: center; overflow-x: auto; min-width: 0; }
-.retention-pills { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-.helper-copy { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
-.field-err { font-size: var(--text-caption); color: var(--color-status-offline); margin-top: 2px; }
+.readonly-box { display: flex; align-items: center; white-space: nowrap; overflow-x: auto; overflow-y: hidden; min-width: 0; }
+.retention-pills { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.field-err { font-size: var(--text-caption); color: var(--color-status-offline); margin-top: 4px; }
 .sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.form-actions { display: flex; justify-content: flex-start; gap: 8px; padding-top: 4px; }
-.notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.form-actions { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.notice-banner { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); }
 .downgrade-hint {
   padding: 8px 12px;
   border-radius: var(--rounded-md);
@@ -686,15 +750,28 @@ onUnmounted(() => {
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.disable-wrap { display: flex; flex-direction: column; gap: 10px; }
-@media (max-width: 767.98px) {
-  .setting-row-h.is-wide { grid-template-columns: 1fr; gap: 8px; }
-  .retention-pills { justify-content: flex-start; }
-  .totp-disable-grid { grid-template-columns: 1fr; }
+.disable-wrap { display: flex; flex-direction: column; gap: 12px; }
+@media (max-width: 1023.98px) {
+  .setting-row-h,
+  .setting-row-h.is-wide {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    align-items: stretch;
+  }
+  .setting-row-h:not(.is-wide) .setting-row-control {
+    justify-content: flex-start;
+    width: 100%;
+  }
+  .retention-pills {
+    justify-content: flex-start;
+  }
+  .guard-checks {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
-@media (max-width: 639.98px) {
-  .setting-row-h { grid-template-columns: 1fr; gap: 8px; }
-  .setting-row-control { justify-content: flex-start; }
-  .tier3-num-input { width: 100%; text-align: left; }
+@media (max-width: 767.98px) {
+  .slo-grid,
+  .policy-rows,
+  .totp-disable-grid { grid-template-columns: 1fr; }
 }
 </style>

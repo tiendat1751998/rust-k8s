@@ -120,7 +120,7 @@ async function copyRecoveryCodes(): Promise<void> {
       <section class="modal-dialog totp-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
           <h2 :id="titleId" class="modal-title">Enroll Two-Factor Authentication (TOTP)</h2>
-          <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" @click="handleClose">
+          <button type="button" class="btn btn-ghost btn-xs icon-btn" aria-label="Close modal" @click="handleClose">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -208,17 +208,17 @@ async function copyRecoveryCodes(): Promise<void> {
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-alert { margin-top: 12px; }
 .loading-box { margin-top: 16px; display: flex; align-items: center; gap: 8px; color: var(--text-secondary); }
-.totp-stack { margin-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+.totp-stack { margin-top: 16px; display: flex; flex-direction: column; gap: 16px; }
 .secret-card, .recovery-card { padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 8px; }
-.secret-head, .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.secret-head, .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .shield-icon { color: var(--color-primary); }
 .kv-item { display: flex; flex-direction: column; gap: 4px; }
-.code-box { padding: 6px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; }
+.code-box { padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; }
 .uri-wrap { word-break: break-all; }
-.rec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.rec-pill { padding: 5px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; text-align: center; }
+.rec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.rec-pill { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; text-align: center; }
 .notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .verify-form { display: flex; flex-direction: column; gap: 12px; }
 .otp-input { text-align: center; font-size: var(--text-title-sm); letter-spacing: 0.35em; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>

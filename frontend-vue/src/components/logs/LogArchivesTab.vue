@@ -8,7 +8,9 @@ import {
   type LogArchiveDto,
 } from '@/api/logs';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import LogArchiveQueryDrawer from '@/components/logs/LogArchiveQueryDrawer.vue';
@@ -19,6 +21,9 @@ import {
   isAbortError,
   truncateDigest,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const props = defineProps<{
   hosts: HostSummaryDto[];
@@ -92,10 +97,10 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
   const totalCompressed = visibleArchives.value.reduce((acc, a) => acc + Math.max(0, a.compressed_bytes), 0);
   const totalRaw = visibleArchives.value.reduce((acc, a) => acc + Math.max(0, a.raw_bytes), 0);
   return [
-    { key: 'count', label: 'Indexed Archives', value: visibleArchives.value.length, tone: 'neutral' },
-    { key: 'lines', label: 'Archived Lines', value: totalLines.toLocaleString('en-US'), tone: 'neutral' },
-    { key: 'comp', label: 'Compressed Size', value: formatBytes(totalCompressed), tone: 'neutral' },
-    { key: 'raw', label: 'Raw Uncompressed', value: formatBytes(totalRaw), tone: 'neutral' },
+    { key: 'count', label: 'Indexed Archives', value: visibleArchives.value.length, tone: 'neutral', icon: 'lucide:archive' },
+    { key: 'lines', label: 'Archived Lines', value: totalLines.toLocaleString('en-US'), tone: 'neutral', icon: 'file-text' },
+    { key: 'comp', label: 'Compressed Size', value: formatBytes(totalCompressed), tone: 'neutral', icon: 'database' },
+    { key: 'raw', label: 'Raw Uncompressed', value: formatBytes(totalRaw), tone: 'neutral', icon: 'hard-drive' },
   ];
 });
 
@@ -243,35 +248,37 @@ defineExpose({ refresh: () => loadArchives(false) });
 
     <FilterToolbar v-model:search="search" search-placeholder="Search source, bucket, object key, SHA-256...">
       <template #filters>
-        <label :for="nodeSelectId" class="sr-only">Node filter</label>
-        <select
+        <USelectMenu
           :id="nodeSelectId"
           v-model="selectedNodeId"
-          class="select select-sm filter-sel font-mono"
+          :items="[{ value: 'all', label: 'All Nodes' }, ...hosts.map((h) => ({ value: h.id, label: `${h.hostname} (${capitalizeLabel(h.status)})` }))]"
+          value-key="value"
+          label-key="label"
+          :search-input="hosts.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Archive node filter"
           data-testid="archives-node-select"
-          @change="loadArchives(false)"
-        >
-          <option value="all">All Nodes</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">
-            {{ h.hostname }} ({{ capitalizeLabel(h.status) }})
-          </option>
-        </select>
+          :ui="pageSelectUi"
+          @update:model-value="loadArchives(false)"
+        />
 
-        <label :for="sourceSelectId" class="sr-only">Source filter</label>
-        <select
+        <USelectMenu
           :id="sourceSelectId"
           v-model="selectedSource"
-          class="select select-sm filter-sel font-mono"
+          :items="[{ value: 'all', label: 'All Sources' }, ...discoveredSources.map((s) => ({ value: s, label: s }))]"
+          value-key="value"
+          label-key="label"
+          :search-input="discoveredSources.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Archive source filter"
           data-testid="archives-source-select"
-          @change="loadArchives(false)"
-        >
-          <option value="all">All Sources</option>
-          <option v-for="s in discoveredSources" :key="s" :value="s">
-            {{ s }}
-          </option>
-        </select>
+          :ui="pageSelectUi"
+          @update:model-value="loadArchives(false)"
+        />
       </template>
 
       <template #actions>
@@ -323,16 +330,37 @@ defineExpose({ refresh: () => loadArchives(false) });
       :loading="loading"
       :error="loadError"
       empty-title="No S3 Cold Log Archives Indexed"
-      empty-description="Ship rotated .gz or .zst log segments from an enrolled node to browse and search cold S3 archives."
+      empty-description="Ship rotated log segments to search S3 archives."
       @retry="loadArchives(false)"
     >
+      <template #empty>
+        <EmptyState
+          icon="lucide:archive"
+          title="No S3 Cold Log Archives Indexed"
+          description="Ship rotated log segments to search S3 archives."
+        >
+          <template v-if="isOperatorOrHigher && effectiveShipNodeId" #actions>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="shipping"
+              @click="handleShipArchives"
+            >
+              Ship Rotated Logs
+            </button>
+          </template>
+        </EmptyState>
+      </template>
       <template #cell-node_id="{ row }">
         {{ hostLabelFor(asArchive(row).node_id) }}
       </template>
 
       <template #cell-source="{ row }">
-        <span class="truncate source-col" :title="asArchive(row).source">
-          {{ asArchive(row).source }}
+        <span class="inline-flex items-center gap-2 min-w-0">
+          <span class="truncate source-col" :title="`s3://${asArchive(row).bucket}/${asArchive(row).object_key}`">
+            {{ asArchive(row).source }}
+          </span>
+          <CopyButton :value="`s3://${asArchive(row).bucket}/${asArchive(row).object_key}`" size="xs" aria-label="Copy S3 archive URI" />
         </span>
       </template>
 
@@ -358,8 +386,9 @@ defineExpose({ refresh: () => loadArchives(false) });
       </template>
 
       <template #cell-sha256_hex="{ row }">
-        <span :title="asArchive(row).sha256_hex">
-          {{ truncateDigest(asArchive(row).sha256_hex, 12) }}
+        <span class="inline-flex items-center gap-2" :title="asArchive(row).sha256_hex">
+          <span>{{ truncateDigest(asArchive(row).sha256_hex, 12) }}</span>
+          <CopyButton :value="asArchive(row).sha256_hex" size="xs" aria-label="Copy SHA-256 digest" />
         </span>
       </template>
 
@@ -502,9 +531,9 @@ defineExpose({ refresh: () => loadArchives(false) });
 .m-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 12px;
+  gap: 8px 12px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 

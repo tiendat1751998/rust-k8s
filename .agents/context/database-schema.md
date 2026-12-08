@@ -1,6 +1,6 @@
-# PostgreSQL 16 Database Schema (30 Logical Tables across Migrations `0001..0013` LIVE on `HEAD`)
+# PostgreSQL 16 Database Schema (33 Logical Tables across Migrations `0001..0014` LIVE on `HEAD`)
 
-> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`), **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`), **Stage 3 `M1` migration `0009_stage3_m1_enterprise_backups.sql`** (extending `backup_policies` + `backup_runs` while preserving `24` tables), **Stage 3 `M2` migration `0010_stage3_m2_docker_stacks_and_registries.sql`** (adding `docker_stacks` + `container_registries` -> `26` tables, `17` `FORCE`-RLS tables), **Stage 3 `M3` migration `0011_stage3_m3_k8s_nat_relay_and_helm.sql`** (extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa` while preserving `26` tables), **Stage 3 `M4` migration `0012_stage3_m4_logs_archive_and_otel_spans.sql`** (adding `log_archives` + daily-partitioned `otel_spans` -> `28` tables, `19` `FORCE`-RLS tables), and **Stage 3 `M5` migration `0013_stage3_m5_cert_radar_drift_and_rotation.sql`** (adding `cert_radar_endpoints` + `config_drift_baselines` + `nodes.{prev_agent_token_hash,prev_token_expires_at}` + `auth_sessions.rotated_from_id` -> **`30` logical tables**, **`21` `FORCE`-RLS tables**; upcoming `M6` `0014` expands `30 -> 33` tables / `24` `FORCE`-RLS) across **3 crates** (`crates/common`, `crates/control-plane`, `crates/k8s-agent`; **2 binaries**), **8 core domain modules** (`auth`, `inventory`, `workloads`, `telemetry`, `logs`, `alerts`, `backups`, `automation`) + Stage-1 **`approvals`**, **`ha`**, **`aws`**, **`crypto`**, **`observability`**, and **9 frontend routes** (`/login` + **8 operational sidebar screens**: `/`, `/hosts`, `/workloads`, `/logs`, `/alerts`, `/backups`, `/automation`, `/settings`).
+> Authoritative DDL reference for `sqlx::migrate!` (`--migrate-only` via `k8sagents_migrator`). Covers **`14` Phase-1 core tables** (`4` global identity + `10` workspace-scoped RLS/partitioned, `0001..0005`), **`10` Stage-1 HA & Zero-Trust tables** (`7` logged + `3` `UNLOGGED`, `0006..0008`), **Stage 3 `M1` `0009`** (extending `backup_policies` + `backup_runs`), **Stage 3 `M2` `0010`** (`docker_stacks` + `container_registries` -> `26` tables, `17` `FORCE`-RLS), **Stage 3 `M3` `0011`** (extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa`), **Stage 3 `M4` `0012`** (`log_archives` + daily-partitioned `otel_spans` -> `28` tables, `19` `FORCE`-RLS), **Stage 3 `M5` `0013`** (`cert_radar_endpoints` + `config_drift_baselines` + `nodes.{prev_agent_token_hash,prev_token_expires_at}` + `auth_sessions.rotated_from_id` -> `30` tables, `21` `FORCE`-RLS), and **Stage 3 `M6` `0014_stage3_m6_db_ha_and_incident_rca.sql`** (`pg_ha_clusters` + `incident_rca_reports` + `gitops_webhook_endpoints` + `workspace_members.telegram_user_id` -> **`33` logical tables**, **`24` `FORCE`-RLS tables**; Stage 3 `M7` adds `0` SQL migrations and reuses `UNLOGGED ephemeral_tokens` `k8s_rescue_lease` CAS) across **3 crates** (**2 binaries**), **8 core + 5 Stage-1 backend modules**, and **9 frontend routes**.
 
 ## 1. Global Identity & RBAC Tables (1–4)
 
@@ -498,12 +498,80 @@ CREATE UNIQUE INDEX idx_config_drift_baselines_ws_cluster
   ON config_drift_baselines (workspace_id, cluster_id) WHERE cluster_id IS NOT NULL;
 ```
 
-## 6. Row-Level Security (RLS) & Partition Retention Policy
+### 5.8 Stage 3 `M6` PG Streaming Replication HA, Incident RCA & GitOps/Telegram 4-Eyes (`0014` LIVE on `HEAD`, Tables 31–33, RLS)
 
-DDL migrations run as schema owner `k8sagents_migrator` (`--migrate-only` or startup), while `control-plane` connects at runtime as least-privilege role `app_user` (`NOBYPASSRLS`) so `app_user` cannot bypass RLS or re-grant revoked permissions. `ENABLE` + `FORCE ROW LEVEL SECURITY` protects all **21 workspace-scoped tables** (`0001..0013` LIVE): the **10 Phase-1 tables** (`clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **5 Stage-1 tables** (`workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`), **2 Stage 3 `M2` tables** (`docker_stacks`, `container_registries`), **2 Stage 3 `M4` tables** (`log_archives`, daily-partitioned `otel_spans`), and **2 Stage 3 `M5` tables** (`cert_radar_endpoints`, `config_drift_baselines`; upcoming `0014` `M6` expands to **`24` RLS tables** via `pg_ha_clusters` + `incident_rca_reports` + `gitops_webhook_endpoints`). Wrapping `current_setting` in `SELECT` ensures PostgreSQL evaluates the workspace ID once per query instead of per row:
+Migration `0014_stage3_m6_db_ha_and_incident_rca.sql` extends `workspace_members` (`telegram_user_id BIGINT CHECK (telegram_user_id IS NULL OR telegram_user_id > 0)` + partial unique `(workspace_id, telegram_user_id)`) and adds **3 workspace-scoped tables** with `ENABLE` + `FORCE ROW LEVEL SECURITY` (`*_ws_isolation`) and `SELECT, INSERT, UPDATE, DELETE` grants for `app_user` (`30 -> 33` logical PG16 tables; `21 -> 24` `FORCE`-RLS tables):
 
 ```sql
--- Example applied uniformly across all 21 workspace-scoped RLS tables (owned by k8sagents_migrator; queried by app_user NOBYPASSRLS)
+-- 31. pg_ha_clusters (Managed PostgreSQL streaming replication topologies & CAS failover lease)
+CREATE TABLE pg_ha_clusters (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id     UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+  primary_node_id  UUID NOT NULL REFERENCES nodes(id) ON DELETE RESTRICT,
+  standby_node_ids JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(standby_node_ids) = 'array'),
+  dsn_secret_ref   TEXT NOT NULL CHECK (dsn_secret_ref LIKE 'env:%' AND char_length(dsn_secret_ref) BETWEEN 5 AND 128),
+  pg_data_dir      TEXT CHECK (pg_data_dir IS NULL OR (pg_data_dir LIKE '/%' AND char_length(pg_data_dir) <= 512)),
+  max_lag_bytes    BIGINT NOT NULL DEFAULT 16777216 CHECK (max_lag_bytes >= 0),
+  status           TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (status IN ('healthy', 'degraded', 'failover_in_progress', 'unreachable', 'unknown')),
+  last_telemetry   JSONB,
+  last_error       TEXT,
+  locked_until     TIMESTAMPTZ,
+  checked_at       TIMESTAMPTZ,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (workspace_id, name)
+);
+
+-- 32. incident_rca_reports (Bounded async root-cause analysis reports, UNIQUE per incident)
+CREATE TABLE incident_rca_reports (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id       UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  incident_id        UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+  status             TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+  engine             TEXT NOT NULL DEFAULT 'deterministic' CHECK (engine IN ('deterministic', 'llm')),
+  root_cause_summary TEXT,
+  timeline_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+  evidence_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
+  remediation_steps  JSONB NOT NULL DEFAULT '[]'::jsonb,
+  error_message      TEXT,
+  locked_until       TIMESTAMPTZ,
+  requested_by       UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at       TIMESTAMPTZ,
+  UNIQUE (workspace_id, incident_id)
+);
+
+-- 33. gitops_webhook_endpoints (EnvelopeCipher v2 HMAC-SHA256 webhook triggers)
+CREATE TABLE gitops_webhook_endpoints (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id       UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name               TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
+  target_kind        TEXT NOT NULL CHECK (target_kind IN ('docker_stack', 'k8s_cluster', 'playbook')),
+  target_id          UUID NOT NULL,
+  secret_hmac_enc    BYTEA NOT NULL,
+  secret_key_version SMALLINT NOT NULL DEFAULT 1,
+  require_approval   BOOLEAN NOT NULL DEFAULT true,
+  is_enabled         BOOLEAN NOT NULL DEFAULT true,
+  created_by         UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  last_delivery_at   TIMESTAMPTZ,
+  last_status        TEXT,
+  last_error         TEXT,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (workspace_id, name)
+);
+```
+
+> **Stage 3 `M7` (`0` SQL Migrations)**: Kubernetes Node & Kubelet Rescue reuses existing `UNLOGGED` table **`ephemeral_tokens`** (`kind = 'k8s_rescue_lease'`, hashed key `k8s_rescue_lease:{ws}:{node}`) for cross-replica CAS node-mutation locking with fenced owner release (`try_acquire_lease_async` / `release_lease_async` in `crates/control-plane/src/ephemeral.rs`), preserving all `33` logical PG16 tables and `24` `FORCE`-RLS policies.
+
+## 6. Row-Level Security (RLS) & Partition Retention Policy
+
+DDL migrations run as schema owner `k8sagents_migrator` (`--migrate-only` or startup), while `control-plane` connects at runtime as least-privilege role `app_user` (`NOBYPASSRLS`) so `app_user` cannot bypass RLS or re-grant revoked permissions. `ENABLE` + `FORCE ROW LEVEL SECURITY` protects all **24 workspace-scoped tables** (`0001..0014` LIVE): the **10 Phase-1 tables** (`clusters`, `nodes`, `node_metrics_raw`, `node_metrics_1m`, `alert_rules`, `incidents`, `backup_policies`, `backup_runs`, `automation_playbooks`, `audit_events`), **5 Stage-1 tables** (`workspace_invitations`, `change_requests`, `enroll_tokens`, `node_certificates`, `audit_chain_state`), **2 Stage 3 `M2` tables** (`docker_stacks`, `container_registries`), **2 Stage 3 `M4` tables** (`log_archives`, daily-partitioned `otel_spans`), **2 Stage 3 `M5` tables** (`cert_radar_endpoints`, `config_drift_baselines`), and **3 Stage 3 `M6` tables** (`pg_ha_clusters`, `incident_rca_reports`, `gitops_webhook_endpoints`). Wrapping `current_setting` in `SELECT` ensures PostgreSQL evaluates the workspace ID once per query instead of per row:
+
+```sql
+-- Example applied uniformly across all 24 workspace-scoped RLS tables (owned by k8sagents_migrator; queried by app_user NOBYPASSRLS)
 ALTER TABLE nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE nodes FORCE ROW LEVEL SECURITY;
 CREATE POLICY nodes_ws_isolation ON nodes
@@ -526,6 +594,6 @@ REVOKE DELETE, TRUNCATE ON audit_chain_state FROM app_user;
 
 The `control-plane` maintenance loop (and EKS `partition-cronjob` via `--migrate-only`) pre-creates partitions 3 days/2 months ahead; background workers claim due `backup_policies` / `automation_playbooks` rows via `FOR UPDATE SKIP LOCKED` (gated by advisory leadership in `HA_MODE=cluster`).
 
-## 7. Stage 3 Schema Evolution (`0009`–`0013` LIVE on `HEAD` -> `0014` Next for `M6`)
+## 7. Stage 3 Schema Evolution (`0001..0014` LIVE on `main@456aa68`)
 
-On `HEAD`, **13 SQLx migrations (`0001..0013`) and `30` logical PostgreSQL 16 tables** (`21` `FORCE`-RLS tables) are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust tables + `2` Stage 3 `M2` tables [`docker_stacks`, `container_registries`] + `2` Stage 3 `M4` tables [`log_archives`, daily-partitioned `otel_spans`] + `2` Stage 3 `M5` tables [`cert_radar_endpoints`, `config_drift_baselines`], with `0009_stage3_m1_enterprise_backups.sql` extending `backup_policies`/`backup_runs`, `0010_stage3_m2_docker_stacks_and_registries.sql` expanding `24 -> 26`, `0011_stage3_m3_k8s_nat_relay_and_helm.sql` extending `clusters.{connection_mode,relay_node_id}` & `in_cluster_sa`, `0012_stage3_m4_logs_archive_and_otel_spans.sql` expanding `26 -> 28` logical tables / `17 -> 19` `FORCE`-RLS, and `0013_stage3_m5_cert_radar_drift_and_rotation.sql` adding `cert_radar_endpoints`, `config_drift_baselines`, `nodes.{prev_agent_token_hash,prev_token_expires_at}`, and `auth_sessions.rotated_from_id` -> `30` tables / `21` `FORCE`-RLS). Next in **Stage 3 `M6`** (`DEC-022`), migration **`0014_stage3_m6_db_ha_and_incident_rca.sql`** will add **`pg_ha_clusters`**, **`incident_rca_reports`**, and **`gitops_webhook_endpoints`** plus `workspace_members.telegram_user_id`, expanding **`30 -> 33` logical PG16 tables** and **`21 -> 24` `FORCE`-RLS** tables under `app_user` `NOBYPASSRLS`.
+On `main@456aa68`, **14 SQLx migrations (`0001..0014`) and `33` logical PostgreSQL 16 tables** (`24` `FORCE`-RLS tables) are implemented and live (`14` Phase-1 core + `10` Stage-1 HA/Zero-Trust + `2` `M2` [`docker_stacks`, `container_registries`] + `2` `M4` [`log_archives`, daily-partitioned `otel_spans`] + `2` `M5` [`cert_radar_endpoints`, `config_drift_baselines`] + `3` `M6` [`pg_ha_clusters`, `incident_rca_reports`, `gitops_webhook_endpoints`, plus `workspace_members.telegram_user_id`]). **Stage 3 `M7`** (`37a8644`, `ccffc73`, `456aa68`) adds **`0` SQL migrations** and reuses `UNLOGGED ephemeral_tokens` (`k8s_rescue_lease`) for CAS locking.

@@ -1,4 +1,6 @@
-@import './assets/css/tokens.css';
-@import './assets/css/base.css';
-@import './assets/css/primitives.css';
-@import './assets/css/shell.css';
+@import "tailwindcss";
+@import "@nuxt/ui";
+@import "./assets/css/tokens.css";
+@import "./assets/css/base.css";
+@import "./assets/css/primitives.css";
+@import "./assets/css/shell.css";

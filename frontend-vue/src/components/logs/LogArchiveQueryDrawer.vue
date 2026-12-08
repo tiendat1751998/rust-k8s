@@ -7,6 +7,7 @@ import {
   type LogArchiveDto,
 } from '@/api/logs';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import {
   formatBytes,
@@ -15,6 +16,12 @@ import {
   splitRedactedSegments,
   truncateDigest,
 } from '@/utils/format';
+import { FORM_SELECT_UI } from '@/utils/selectUi';
+
+const formSelectUi = {
+  ...FORM_SELECT_UI,
+  base: `${FORM_SELECT_UI.base} max-md:h-11 max-md:min-h-11`,
+};
 
 type ArchiveLevelOption = 'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE';
 
@@ -139,7 +146,10 @@ onUnmounted(() => {
       <dl class="kv-grid">
         <div class="kv-row kv-row-stacked">
           <dt>Bucket &amp; Object Key</dt>
-          <dd class="font-mono kv-uri-val">s3://{{ archive.bucket }}/{{ archive.object_key }}</dd>
+          <dd class="font-mono kv-uri-val inline-flex items-center gap-2 flex-wrap">
+            <span>s3://{{ archive.bucket }}/{{ archive.object_key }}</span>
+            <CopyButton :value="`s3://${archive.bucket}/${archive.object_key}`" size="xs" aria-label="Copy S3 archive URI" />
+          </dd>
         </div>
         <div class="kv-row">
           <dt>Window</dt>
@@ -162,31 +172,37 @@ onUnmounted(() => {
             :id="qInputId"
             v-model="queryText"
             type="search"
-            class="input input-sm font-mono"
+            class="input font-mono"
             placeholder="Search message, pod, trace ID..."
             data-testid="archive-query-q-input"
           />
         </div>
         <div class="level-field">
-          <label :for="lvlSelectId" class="sr-only">Log level filter</label>
-          <select
+          <USelectMenu
             :id="lvlSelectId"
             v-model="levelFilter"
-            class="select select-sm"
+            :items="[
+              { value: 'ALL', label: 'All Levels' },
+              { value: 'ERROR', label: 'Error' },
+              { value: 'WARN', label: 'Warn' },
+              { value: 'INFO', label: 'Info' },
+              { value: 'DEBUG', label: 'Debug' },
+              { value: 'TRACE', label: 'Trace' },
+            ]"
+            value-key="value"
+            label-key="label"
+            :search-input="false"
+            size="sm"
+            color="neutral"
+            variant="outline"
             aria-label="Archive log level filter"
             data-testid="archive-query-level-select"
-          >
-            <option value="ALL">All Levels</option>
-            <option value="ERROR">Error</option>
-            <option value="WARN">Warn</option>
-            <option value="INFO">Info</option>
-            <option value="DEBUG">Debug</option>
-            <option value="TRACE">Trace</option>
-          </select>
+            :ui="formSelectUi"
+          />
         </div>
         <button
           type="submit"
-          class="btn btn-primary btn-sm"
+          class="btn btn-primary"
           :disabled="loading"
           data-testid="archive-query-submit-btn"
         >
@@ -251,7 +267,7 @@ onUnmounted(() => {
 .archive-drawer-stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -267,7 +283,7 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--color-border-subtle);
   font-size: var(--text-caption);
   min-width: 0;
@@ -359,7 +375,7 @@ onUnmounted(() => {
 .archive-line-row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
+  gap: 12px;
   padding: 2px 12px;
   border-bottom: 1px solid var(--color-border-subtle);
 }

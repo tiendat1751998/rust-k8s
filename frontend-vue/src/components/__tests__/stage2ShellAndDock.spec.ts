@@ -23,6 +23,19 @@ function jsonRes(body: unknown, status = 200): Response {
   });
 }
 
+async function selectWorkspaceOption(
+  wrapper: ReturnType<typeof mount>,
+  workspaceName: string,
+): Promise<void> {
+  await wrapper.find('#sidebar-workspace-select').trigger('click');
+  await flushPromises();
+  const options = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'));
+  const target = options.find((opt) => opt.textContent?.includes(workspaceName));
+  expect(target).toBeDefined();
+  target?.click();
+  await flushPromises();
+}
+
 class StubWebSocket {
   static instances: StubWebSocket[] = [];
   readonly url: string;
@@ -75,7 +88,7 @@ describe('Stage 2 Wave 2.1B Shell, Icons, Notification Center, Dynamic Ctrl+K & 
     document.body.innerHTML = '';
   });
 
-  it('renders lucide-vue-next icons cleanly across all Stage 2 icon names and unknown fallback', () => {
+  it('renders @iconify/vue lucide icons cleanly across all Stage 2 icon names and unknown fallback', () => {
     const names = [
       'overview',
       'hosts',
@@ -211,8 +224,7 @@ describe('Stage 2 Wave 2.1B Shell, Icons, Notification Center, Dynamic Ctrl+K & 
     expect(wrapper.find('#hud-namespace-select').exists()).toBe(true);
 
     // Switching workspace resets cluster & namespace to 'all'
-    await wrapper.find<HTMLSelectElement>('#sidebar-workspace-select').setValue(WS_SECONDARY);
-    await flushPromises();
+    await selectWorkspaceOption(wrapper, 'Staging Edge');
     expect(auth.workspaceId).toBe(WS_SECONDARY);
     expect(app.selectedClusterId).toBe('all');
     expect(app.selectedNamespace).toBe('all');
@@ -535,8 +547,7 @@ describe('Stage 2 Wave 2.1B Shell, Icons, Notification Center, Dynamic Ctrl+K & 
 
     // Switching workspace closes ALL live WebSockets and clears dock
     const activeSockets = [...StubWebSocket.instances];
-    await wrapper.find<HTMLSelectElement>('#sidebar-workspace-select').setValue(WS_SECONDARY);
-    await flushPromises();
+    await selectWorkspaceOption(wrapper, 'Secondary WS');
     expect(terminalStore.tabs).toHaveLength(0);
     expect(terminalStore.dockMode).toBe('hidden');
     expect(activeSockets.every((s) => s.closedCount >= 1)).toBe(true);

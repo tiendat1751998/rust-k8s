@@ -27,11 +27,15 @@ import { useAppStore } from '@/stores/appStore';
 import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
-import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 import ScaleModal from '@/components/workloads/ScaleModal.vue';
 import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
@@ -62,11 +66,27 @@ const WORKBENCH_SECTIONS: { id: WorkloadsSection; label: string }[] = [
   { id: 'images', label: 'Images & Registries' },
 ];
 
-const K8S_SUBVIEWS: { id: K8sSubView; label: string }[] = [
-  { id: 'resources', label: 'Resources' },
-  { id: 'helm', label: 'Helm Releases' },
+const K8S_SUBVIEWS: { id: Exclude<K8sSubView, 'resources'>; label: string }[] = [
+  { id: 'helm', label: 'Helm' },
   { id: 'topology', label: 'Topology' },
   { id: 'rbac', label: 'RBAC' },
+];
+
+const MENU_UI = {
+  content: 'z-[60] min-w-[160px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
+};
+
+const EXPLORER_KIND_ITEMS = [
+  { value: 'all', label: 'All Kinds' },
+  { value: 'pod', label: 'Pods' },
+  { value: 'service', label: 'Services' },
+  { value: 'configmap', label: 'ConfigMaps' },
+];
+
+const STATUS_ITEMS = [
+  { value: 'all', label: 'All Statuses' },
+  { value: 'healthy', label: 'Healthy' },
+  { value: 'degraded', label: 'Degraded' },
 ];
 
 function resolveInitialSection(sectionQuery: unknown, tabQuery: unknown): WorkloadsSection {
@@ -266,36 +286,90 @@ const visibleRows = computed(() => {
   });
 });
 
+const STACK_HEALTH = {
+  RUNNING: 'running',
+  FAILED: 'failed',
+  DEGRADED: 'degraded',
+} as const;
+
+const NODE_ONLINE = 'online' as const;
+
 const summaryItems = computed<SummaryStripItem[]>(() => {
   if (activeSection.value === 'stacks') {
-    const runningStacks = stacks.value.filter((s) => s.status.toLowerCase() === 'running').length;
+    const totalStacks = stacks.value.length;
+    const runningStacks = stacks.value.filter((s) => s.status.toLowerCase() === STACK_HEALTH.RUNNING).length;
     const failedStacks = stacks.value.filter((s) => {
       const st = s.status.toLowerCase();
-      return st === 'failed' || st === 'degraded';
+      return st === STACK_HEALTH.FAILED || st === STACK_HEALTH.DEGRADED;
     }).length;
     return [
-      { key: 'stk-total', label: 'Compose Stacks', value: stacks.value.length, tone: 'neutral' },
-      { key: 'stk-run', label: 'Running Stacks', value: runningStacks, tone: runningStacks > 0 ? 'success' : 'neutral' },
-      { key: 'stk-fail', label: 'Degraded / Failed', value: failedStacks, tone: failedStacks > 0 ? 'danger' : 'neutral' },
-      { key: 'stk-nodes', label: 'Docker Nodes', value: dockerNodes.value.length, tone: 'neutral' },
+      { key: 'stk-total', label: 'Compose Stacks', value: totalStacks, tone: 'neutral', icon: 'layers' },
+      {
+        key: 'stk-run',
+        label: 'Running Stacks',
+        value: runningStacks,
+        tone: runningStacks > 0 ? 'success' : 'neutral',
+        icon: 'check-circle',
+        ratio: totalStacks > 0 ? Math.round((runningStacks / totalStacks) * 100) : null,
+        ratioTone: 'emerald',
+      },
+      {
+        key: 'stk-fail',
+        label: 'Degraded / Failed',
+        value: failedStacks,
+        tone: failedStacks > 0 ? 'danger' : 'neutral',
+        icon: 'alert-triangle',
+      },
+      { key: 'stk-nodes', label: 'Docker Nodes', value: dockerNodes.value.length, tone: 'neutral', icon: 'server' },
     ];
   }
   if (activeSection.value === 'resources' || activeSection.value === 'images') {
-    const onlineDocker = dockerNodes.value.filter((n) => n.status === 'online' || n.tunnel_connected).length;
+    const totalDocker = dockerNodes.value.length;
+    const onlineDocker = dockerNodes.value.filter((n) => n.status === NODE_ONLINE || n.tunnel_connected).length;
     return [
-      { key: 'd-nodes', label: 'Docker Nodes Online', value: `${onlineDocker} / ${dockerNodes.value.length}`, tone: onlineDocker > 0 ? 'success' : 'neutral' },
-      { key: 'd-regs', label: 'Private Registries', value: registries.value.length, tone: 'neutral' },
-      { key: 'd-stacks', label: 'Compose Stacks', value: stacks.value.length, tone: 'neutral' },
-      { key: 'd-ctr', label: 'Docker & Swarm', value: containers.value.length, tone: 'neutral' },
+      {
+        key: 'd-nodes',
+        label: 'Docker Nodes Online',
+        value: `${onlineDocker} / ${totalDocker}`,
+        tone: onlineDocker > 0 ? 'success' : 'neutral',
+        icon: 'server',
+        subtitle: totalDocker > 0 && totalDocker - onlineDocker > 0 ? `${onlineDocker} online · ${totalDocker - onlineDocker} offline` : undefined,
+        ratio: totalDocker > 0 ? Math.round((onlineDocker / totalDocker) * 100) : null,
+        ratioTone: 'emerald',
+      },
+      { key: 'd-regs', label: 'Private Registries', value: registries.value.length, tone: 'neutral', icon: 'lock' },
+      { key: 'd-stacks', label: 'Compose Stacks', value: stacks.value.length, tone: 'neutral', icon: 'layers' },
+      { key: 'd-ctr', label: 'Docker & Swarm', value: containers.value.length, tone: 'neutral', icon: 'lucide:container' },
     ];
   }
+  const totalItems = items.value.length;
   const running = items.value.filter((w) => isHealthyStatus(w.status)).length;
-  const degraded = items.value.length - running;
+  const degraded = totalItems - running;
   return [
-    { key: 'running', label: 'Running', value: running, tone: 'success' },
-    { key: 'degraded', label: 'Degraded / Failed', value: degraded, tone: degraded > 0 ? 'danger' : 'neutral' },
-    { key: 'k8s', label: 'K8s Deployments', value: k8sConfigured.value ? deployments.value.length : '--', tone: 'neutral' },
-    { key: 'docker', label: 'Docker & Swarm', value: containers.value.length, tone: 'neutral' },
+    {
+      key: 'running',
+      label: 'Running',
+      value: running,
+      tone: 'success',
+      icon: 'check-circle',
+      ratio: totalItems > 0 ? Math.round((running / totalItems) * 100) : null,
+      ratioTone: 'emerald',
+    },
+    {
+      key: 'degraded',
+      label: 'Degraded / Failed',
+      value: degraded,
+      tone: degraded > 0 ? 'danger' : 'neutral',
+      icon: 'alert-triangle',
+    },
+    {
+      key: 'k8s',
+      label: 'K8s Deployments',
+      value: k8sConfigured.value ? deployments.value.length : '--',
+      tone: 'neutral',
+      icon: 'network',
+    },
+    { key: 'docker', label: 'Docker & Swarm', value: containers.value.length, tone: 'neutral', icon: 'lucide:container' },
   ];
 });
 
@@ -308,33 +382,91 @@ const tabs = computed(() => [
 const activeColumns = computed<TableColumn[]>(() => {
   if (activeTab.value === 'containers') {
     return [
-      { key: 'name', label: 'Container / Service' },
-      { key: 'node_name', label: 'Host Node', mono: true },
-      { key: 'runtime', label: 'Runtime' },
-      { key: 'status', label: 'State' },
-      { key: 'image', label: 'Image', mono: true },
+      { key: 'name', label: 'Container / Service', sortable: true },
+      { key: 'node_name', label: 'Host Node', mono: true, sortable: true },
+      { key: 'runtime', label: 'Runtime', sortable: true },
+      { key: 'status', label: 'State', sortable: true },
+      { key: 'image', label: 'Image', mono: true, sortable: true },
       { key: 'actions', label: 'Actions', align: 'right' },
     ];
   }
   if (activeTab.value === 'explorer') {
     return [
-      { key: 'name', label: 'Resource' },
-      { key: 'kind', label: 'Kind' },
-      { key: 'node_name', label: 'Node', mono: true },
-      { key: 'status', label: 'Status' },
-      { key: 'image', label: 'Image / Endpoint', mono: true },
+      { key: 'name', label: 'Resource', sortable: true },
+      { key: 'kind', label: 'Kind', sortable: true },
+      { key: 'node_name', label: 'Node', mono: true, sortable: true },
+      { key: 'status', label: 'Status', sortable: true },
+      { key: 'image', label: 'Image / Endpoint', mono: true, sortable: true },
       { key: 'actions', label: 'Actions', align: 'right' },
     ];
   }
   return [
-    { key: 'name', label: 'Deployment' },
-    { key: 'ready', label: 'Ready', align: 'right', mono: true },
-    { key: 'image', label: 'Image', mono: true },
-    { key: 'status', label: 'Status' },
-    { key: 'age', label: 'Age', mono: true },
+    { key: 'name', label: 'Deployment', sortable: true },
+    { key: 'replicas_desired', label: 'Ready', align: 'right', mono: true, sortable: true },
+    { key: 'image', label: 'Image', mono: true, sortable: true },
+    { key: 'status', label: 'Status', sortable: true },
+    { key: 'created_at', label: 'Age', mono: true, sortable: true },
     { key: 'actions', label: 'Actions', align: 'right' },
   ];
 });
+
+const namespaceItems = computed(() => [
+  { value: 'all', label: 'All Namespaces' },
+  ...availableNamespaces.value.map((ns) => ({ value: ns, label: ns })),
+]);
+
+function selectWorkloadTab(tabId: string): void {
+  if (tabId === 'deployments' || tabId === 'containers' || tabId === 'explorer') {
+    activeTab.value = tabId;
+  }
+  void selectK8sSubView('resources');
+}
+
+function workloadMenuItems(w: WorkloadSummary) {
+  const items: {
+    label: string;
+    icon: string;
+    disabled?: boolean;
+    onSelect: () => void;
+  }[] = [];
+  if (canScale(w)) {
+    items.push({
+      label: 'Scale',
+      icon: 'lucide:sliders-horizontal',
+      onSelect: () => {
+        scaleTarget.value = w;
+      },
+    });
+  }
+  if (canRestart(w)) {
+    items.push({
+      label: 'Restart',
+      icon: 'lucide:rotate-cw',
+      onSelect: () => void handleRestart(w),
+    });
+  }
+  if (canRollback(w)) {
+    items.push({
+      label: 'Rollback',
+      icon: 'lucide:undo-2',
+      onSelect: () => void handleRollback(w),
+    });
+  }
+  if (canExec(w)) {
+    items.push({
+      label: 'Exec WS',
+      icon: 'lucide:terminal',
+      disabled: openingExecId.value === w.id,
+      onSelect: () => void handleOpenExec(w),
+    });
+  }
+  items.push({
+    label: 'Logs',
+    icon: 'lucide:scroll-text',
+    onSelect: () => void router.push(logsRouteFor(w)),
+  });
+  return [items];
+}
 
 const showK8sUnconfigured = computed(
   () => !loading.value && !k8sConfigured.value && activeTab.value !== 'containers',
@@ -641,10 +773,7 @@ onUnmounted(() => {
 
 <template>
   <div class="view-container">
-    <PageHeader
-      title="Workloads"
-      description="Unified Kubernetes Deployments, Docker Compose Stacks, Volumes, Networks, Images, and Encrypted Container Registries."
-    >
+    <PageHeader title="Workloads">
       <template #actions>
         <button
           v-if="activeSection === 'workloads' && k8sSubView === 'resources' && auth.isOperatorOrHigher && activeTab !== 'containers' && k8sConfigured"
@@ -729,7 +858,25 @@ onUnmounted(() => {
 
     <!-- Section 1: Unified Workloads + K8s Workbench -->
     <template v-if="activeSection === 'workloads'">
-      <div class="k8s-subview-row">
+      <div class="workloads-subbar">
+        <div class="subbar-tabs" role="tablist" aria-label="Workload Views">
+          <button
+            v-for="tab in tabs"
+            :key="tab.id"
+            type="button"
+            role="tab"
+            class="subbar-tab"
+            :aria-selected="k8sSubView === 'resources' && activeTab === tab.id"
+            :data-testid="`wl-tab-${tab.id}`"
+            @click="selectWorkloadTab(tab.id)"
+          >
+            <span>{{ tab.label }}</span>
+            <span class="badge badge-neutral font-mono">{{ tab.count }}</span>
+          </button>
+        </div>
+
+        <span class="subbar-sep" aria-hidden="true" />
+
         <div class="segmented-control workbench-switcher" role="group" aria-label="Kubernetes Workbench Views">
           <button
             v-for="sub in K8S_SUBVIEWS"
@@ -747,55 +894,106 @@ onUnmounted(() => {
       </div>
 
       <template v-if="k8sSubView === 'resources'">
-        <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
-
         <FilterToolbar v-model:search="search" search-placeholder="Search workloads, images, namespaces...">
           <template #filters>
-            <select v-if="activeTab !== 'containers'" v-model="app.selectedNamespace" class="select select-sm filter-sel font-mono" aria-label="Namespace filter">
-              <option value="all">All Namespaces</option>
-              <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
-            </select>
-            <select v-if="activeTab === 'explorer'" v-model="explorerKind" class="select select-sm filter-sel" aria-label="Resource kind filter">
-              <option value="all">All Kinds</option><option value="pod">Pods</option><option value="service">Services</option><option value="configmap">ConfigMaps</option>
-            </select>
-            <select v-model="statusFilter" class="select select-sm filter-sel" aria-label="Status filter">
-              <option value="all">All Statuses</option><option value="healthy">Healthy</option><option value="degraded">Degraded</option>
-            </select>
+            <USelectMenu
+              v-if="activeTab !== 'containers'"
+              v-model="app.selectedNamespace"
+              :items="namespaceItems"
+              value-key="value"
+              label-key="label"
+              :search-input="availableNamespaces.length > 5"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="Namespace filter"
+              data-testid="wl-namespace-filter"
+              :ui="pageSelectUi"
+            />
+            <USelectMenu
+              v-if="activeTab === 'explorer'"
+              v-model="explorerKind"
+              :items="EXPLORER_KIND_ITEMS"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="Resource kind filter"
+              data-testid="wl-kind-filter"
+              :ui="pageSelectUi"
+            />
+            <USelectMenu
+              v-model="statusFilter"
+              :items="STATUS_ITEMS"
+              value-key="value"
+              label-key="label"
+              :search-input="false"
+              size="sm"
+              color="neutral"
+              variant="outline"
+              aria-label="Status filter"
+              data-testid="wl-status-filter"
+              :ui="pageSelectUi"
+            />
           </template>
         </FilterToolbar>
 
-        <div v-if="showK8sUnconfigured" class="card k8s-empty">
-          <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
-          <p class="empty-sub">Attach a direct LAN Kubernetes API (:6443) or kubeconfig in Nodes &amp; Clusters to manage Deployments and Pods.</p>
-          <router-link to="/hosts?tab=clusters" class="btn btn-primary btn-sm">Configure Cluster</router-link>
-        </div>
+        <EmptyState
+          v-if="showK8sUnconfigured"
+          icon="server"
+          title="No Kubernetes Cluster Configured"
+          description="Attach a Kubernetes cluster in Nodes & Clusters."
+        >
+          <template #actions>
+            <router-link to="/hosts?tab=clusters" class="btn btn-primary btn-sm">Configure Cluster</router-link>
+          </template>
+        </EmptyState>
 
-        <OperationalTable v-else :columns="activeColumns" :rows="(visibleRows as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No workloads found" empty-description="Attach a Kubernetes cluster or Docker edge node in Nodes & Clusters." @retry="loadAllWorkloads">
+        <OperationalTable v-else :columns="activeColumns" :rows="(visibleRows as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No workloads found" empty-description="Attach a Kubernetes cluster or Docker host." @retry="loadAllWorkloads">
           <template #empty-actions>
             <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
           </template>
           <template #cell-name="{ row }">
             <div class="wl-name-cell">
-              <span class="font-semibold">{{ asWorkload(row).name }}</span>
+              <div class="wl-id-row">
+                <span class="font-semibold">{{ asWorkload(row).name }}</span>
+                <CopyButton :value="asWorkload(row).name" size="xs" aria-label="Copy workload name" />
+              </div>
               <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
             </div>
           </template>
           <template #cell-kind="{ row }"><span class="badge badge-k8s">{{ workloadKindLabel(asWorkload(row).kind) }}</span></template>
           <template #cell-runtime="{ row }"><span class="badge" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ runtimeLabel(asWorkload(row).runtime) }}</span></template>
-          <template #cell-ready="{ row }">
+          <template #cell-replicas_desired="{ row }">
             {{ asWorkload(row).replicas_desired !== null ? `${asWorkload(row).replicas_ready ?? 0} / ${asWorkload(row).replicas_desired}` : '--' }}
           </template>
-          <template #cell-image="{ row }"><span class="truncate img-col">{{ asWorkload(row).image ?? '--' }}</span></template>
+          <template #cell-image="{ row }">
+            <div class="wl-id-row">
+              <span class="truncate img-col">{{ asWorkload(row).image ?? '--' }}</span>
+              <CopyButton v-if="asWorkload(row).image" :value="asWorkload(row).image!" size="xs" aria-label="Copy container image" />
+            </div>
+          </template>
           <template #cell-status="{ row }"><StatusDot :status="asWorkload(row).status" /></template>
-          <template #cell-age="{ row }">{{ formatRelativeTime(asWorkload(row).created_at) }}</template>
+          <template #cell-created_at="{ row }">{{ formatRelativeTime(asWorkload(row).created_at) }}</template>
           <template #cell-actions="{ row }">
             <div class="row-actions">
               <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
-              <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" data-testid="wl-scale-btn" @click="scaleTarget = asWorkload(row)">Scale</button>
-              <button v-if="canRestart(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRestart(asWorkload(row))">Restart</button>
-              <button v-if="canRollback(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="handleRollback(asWorkload(row))">Rollback</button>
-              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec WS</button>
-              <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
+              <UDropdownMenu
+                :items="workloadMenuItems(asWorkload(row))"
+                :content="{ align: 'end', sideOffset: 6 }"
+                :ui="MENU_UI"
+              >
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs icon-btn"
+                  :aria-label="`Actions for ${asWorkload(row).name}`"
+                  :data-testid="`wl-actions-menu-${asWorkload(row).id}`"
+                >
+                  <BaseIcon name="lucide:more-vertical" :size="14" />
+                </button>
+              </UDropdownMenu>
             </div>
           </template>
           <template #mobile-card="{ row }">
@@ -804,7 +1002,7 @@ onUnmounted(() => {
               <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
               <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
             </div>
-            <div class="row-actions">
+            <div class="row-actions mobile-card-actions">
               <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
               <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
               <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
@@ -924,18 +1122,26 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.workbench-nav-row, .k8s-subview-row { display: flex; align-items: center; min-width: 0; max-width: 100%; }
-.workbench-switcher { max-width: 100%; }
+.workbench-nav-row { display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.workloads-subbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--color-border-subtle); padding-bottom: 8px; min-width: 0; }
+.subbar-tabs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.subbar-tab { display: inline-flex; align-items: center; height: 32px; gap: 8px; padding: 0 12px; border-radius: 999px; border: none; background: transparent; color: var(--text-secondary); font-size: var(--text-body-sm); font-weight: 500; cursor: pointer; transition: color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease; }
+.subbar-tab:hover { color: var(--text-primary); background-color: var(--bg-tonal-subtle); }
+.subbar-tab[aria-selected='true'] { color: var(--text-primary); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); font-weight: 600; }
+.subbar-sep { width: 1px; height: 18px; background-color: var(--color-border-subtle); }
+.workbench-switcher { max-width: 100%; box-shadow: var(--shadow-xs); }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
-.filter-sel { width: auto; min-width: 120px; }
-.k8s-empty { padding: 28px 18px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.wl-name-cell { display: flex; flex-direction: column; gap: 2px; }
+.wl-name-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wl-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .sub-ns { font-size: 11px; color: var(--text-muted); }
-.img-col { display: inline-block; max-width: 240px; vertical-align: middle; }
-.row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.img-col { display: inline-block; max-width: 220px; vertical-align: middle; }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }
+.mobile-card-actions { flex-wrap: wrap; justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
+@media (max-width: 767.98px) {
+  .subbar-sep { display: none; }
+  .subbar-tab { height: 44px; min-height: 44px; }
+}
 </style>

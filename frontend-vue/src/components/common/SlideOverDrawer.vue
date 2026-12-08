@@ -64,25 +64,31 @@ onUnmounted(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="drawer-backdrop" @click.self="closeDrawer">
+    <div v-if="open" class="drawer-backdrop z-[40]" @click.self="closeDrawer">
       <aside
-        class="drawer-panel"
+        class="drawer-panel bg-[var(--bg-elevated)]"
         :style="{ width }"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"
       >
-        <header class="drawer-header">
-          <div class="drawer-heading">
-            <h2 :id="titleId" class="drawer-title">{{ title }}</h2>
-            <p v-if="subtitle" class="drawer-subtitle">{{ subtitle }}</p>
+        <header
+          class="flex items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] px-6 py-4"
+        >
+          <div class="min-w-0">
+            <h2 :id="titleId" class="text-base font-semibold text-[var(--text-primary)]">
+              {{ title }}
+            </h2>
+            <p v-if="subtitle" class="mt-1 text-xs text-[var(--text-muted)]">
+              {{ subtitle }}
+            </p>
           </div>
-          <div class="drawer-head-actions">
+          <div class="flex shrink-0 items-center gap-2">
             <slot name="header-extra" />
             <button
               ref="closeBtnRef"
               type="button"
-              class="btn btn-ghost btn-sm"
+              class="btn btn-ghost btn-sm icon-btn w-8 h-8 max-md:h-11 max-md:w-11"
               aria-label="Close drawer"
               @click="closeDrawer"
             >
@@ -91,62 +97,17 @@ onUnmounted(() => {
           </div>
         </header>
 
-        <div class="drawer-body">
+        <div class="flex-1 overflow-y-auto px-6 py-4">
           <slot />
         </div>
 
-        <footer v-if="$slots.footer" class="drawer-footer">
+        <footer
+          v-if="$slots.footer"
+          class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] px-6 py-3"
+        >
           <slot name="footer" />
         </footer>
       </aside>
     </div>
   </Teleport>
 </template>
-
-<style scoped>
-.drawer-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--color-border-subtle);
-}
-
-.drawer-heading {
-  min-width: 0;
-}
-
-.drawer-title {
-  font-size: var(--text-title-sm);
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.drawer-subtitle {
-  margin-top: 2px;
-  font-size: var(--text-caption);
-  color: var(--text-muted);
-}
-
-.drawer-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.drawer-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 20px;
-}
-
-.drawer-footer {
-  padding: 12px 20px;
-  border-top: 1px solid var(--color-border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-</style>

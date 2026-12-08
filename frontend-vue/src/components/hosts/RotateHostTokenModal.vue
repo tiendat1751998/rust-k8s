@@ -313,16 +313,11 @@ async function handleRevokePrevToken(): Promise<void> {
         data-testid="rotate-host-token-dialog"
       >
         <header class="modal-head">
-          <div>
-            <h2 :id="titleId" class="modal-title">Rotate Agent Token · {{ host.hostname }}</h2>
-            <p class="modal-sub">
-              Zero-downtime dual-hash grace rotation (60s–86400s). Existing tunnel stays connected during grace window.
-            </p>
-          </div>
+          <h2 :id="titleId" class="modal-title">Rotate Agent Token · {{ host.hostname }}</h2>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost icon-btn"
             aria-label="Close modal"
             :disabled="submitting || revokingPrev"
             @click="handleClose"
@@ -372,22 +367,25 @@ async function handleRevokePrevToken(): Promise<void> {
 
           <div class="field-group">
             <label :for="graceId" class="field-label">
-              Custom Grace Window Seconds ({{ MIN_TOKEN_GRACE_SECS }}–{{ MAX_TOKEN_GRACE_SECS }})
+              Custom Grace Window ({{ MIN_TOKEN_GRACE_SECS }}–{{ MAX_TOKEN_GRACE_SECS }})
             </label>
-            <input
-              :id="graceId"
-              v-model="graceSecsRaw"
-              data-testid="host-rotate-grace-input"
-              type="number"
-              :min="MIN_TOKEN_GRACE_SECS"
-              :max="MAX_TOKEN_GRACE_SECS"
-              step="1"
-              class="input input-sm font-mono"
-              :disabled="submitting"
-              :aria-invalid="Boolean(graceError)"
-              :aria-describedby="graceError ? graceErrId : undefined"
-              required
-            />
+            <div class="input-unit-group">
+              <input
+                :id="graceId"
+                v-model="graceSecsRaw"
+                data-testid="host-rotate-grace-input"
+                type="number"
+                :min="MIN_TOKEN_GRACE_SECS"
+                :max="MAX_TOKEN_GRACE_SECS"
+                step="1"
+                class="input font-mono"
+                :disabled="submitting"
+                :aria-invalid="Boolean(graceError)"
+                :aria-describedby="graceError ? graceErrId : undefined"
+                required
+              />
+              <span class="input-unit-addon font-mono">s</span>
+            </div>
             <span v-if="graceError" :id="graceErrId" class="field-err">{{ graceError }}</span>
           </div>
 
@@ -458,14 +456,14 @@ async function handleRevokePrevToken(): Promise<void> {
 
             <div class="field-group">
               <label :for="approvalId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="approvalId"
                 v-model="approvalRequestId"
                 data-testid="host-rotate-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000088"
                 autocomplete="off"
                 :disabled="submitting"
@@ -477,9 +475,7 @@ async function handleRevokePrevToken(): Promise<void> {
           </div>
 
           <div class="cutoff-strip">
-            <span class="sub-copy">
-              Need immediate cutoff of a previously rotated token before grace expires?
-            </span>
+            <span class="sub-copy">Revoke previous token immediately before grace expires.</span>
             <button
               type="button"
               class="btn btn-danger btn-xs"
@@ -549,7 +545,7 @@ async function handleRevokePrevToken(): Promise<void> {
           <div class="modal-actions">
             <button
               type="button"
-              class="btn btn-danger btn-sm"
+              class="btn btn-danger"
               data-testid="revoke-prev-token-btn"
               :disabled="revokingPrev"
               @click="handleRevokePrevToken"
@@ -559,7 +555,7 @@ async function handleRevokePrevToken(): Promise<void> {
             </button>
             <button
               type="button"
-              class="btn btn-primary btn-sm"
+              class="btn btn-primary"
               data-testid="host-rotate-done-btn"
               :disabled="revokingPrev"
               @click="handleClose"
@@ -575,9 +571,8 @@ async function handleRevokePrevToken(): Promise<void> {
 
 <style scoped>
 .rotate-dialog { width: min(560px, 95vw); }
-.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
 .notice-banner {
@@ -590,27 +585,27 @@ async function handleRevokePrevToken(): Promise<void> {
   border: 1px solid var(--color-border-subtle);
   font-size: var(--text-caption);
 }
-.rot-form, .issued-box { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.rot-form, .issued-box { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .is-preset-active { border-color: var(--focus-ring); background-color: var(--color-primary-subtle); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .four-eyes-toggle-row { display: flex; justify-content: flex-start; }
-.four-eyes-panel { padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .warn-banner {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.gate-copy p { margin-top: 3px; }
-.approval-actions-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gate-copy p { margin-top: 4px; }
+.approval-actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .created-apr-box {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--color-status-online-bg);
   border: 1px solid var(--color-border-subtle);
@@ -626,7 +621,7 @@ async function handleRevokePrevToken(): Promise<void> {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--color-border-subtle);
 }
 .issued-meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -635,7 +630,7 @@ async function handleRevokePrevToken(): Promise<void> {
 .token-code {
   flex: 1;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);

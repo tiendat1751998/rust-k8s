@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::error::AppError;
+
 /// Distinct single-use ephemeral token domains enforcing cross-kind rejection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EphemeralTokenKind {
@@ -250,6 +252,58 @@ impl EphemeralTokenStore {
                 .flatten();
         cnt.and_then(|v| usize::try_from(v).ok()).unwrap_or(0)
     }
+}
+
+const K8S_RESCUE_LEASE_KIND: &str = "k8s_rescue_lease";
+
+/// Atomically acquires or takes over an expired node lease in `ephemeral_tokens` using CAS.
+/// Returns `Ok(true)` if `owner_id` holds the lease, or `Ok(false)` if an unexpired peer lease exists.
+pub async fn try_acquire_lease_async(
+    pool: &PgPool,
+    key: &str,
+    owner_id: Uuid,
+    ttl: Duration,
+) -> Result<bool, AppError> {
+    let ttl_secs = validate_insert_args(key, ttl)?;
+    let digest = token_digest(key);
+    let payload = serde_json::json!({ "owner_id": owner_id });
+    let row = sqlx::query(
+        "INSERT INTO ephemeral_tokens (token_hash, kind, payload, expires_at) \
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4)) \
+         ON CONFLICT (token_hash) DO UPDATE \
+             SET payload = EXCLUDED.payload, \
+                 expires_at = EXCLUDED.expires_at \
+             WHERE ephemeral_tokens.kind = $2 \
+               AND ephemeral_tokens.expires_at <= now() \
+         RETURNING token_hash",
+    )
+    .bind(&digest[..])
+    .bind(K8S_RESCUE_LEASE_KIND)
+    .bind(sqlx::types::Json(payload))
+    .bind(ttl_secs)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Releases a node lease ONLY when `owner_id` matches the stored owner (fenced delete).
+pub async fn release_lease_async(pool: &PgPool, key: &str, owner_id: Uuid) -> Result<(), AppError> {
+    if key.trim().is_empty() {
+        return Err(
+            DomainError::InvalidInput("ephemeral lease key must not be empty".to_owned()).into(),
+        );
+    }
+    let digest = token_digest(key);
+    sqlx::query(
+        "DELETE FROM ephemeral_tokens \
+         WHERE token_hash = $1 AND kind = $2 AND payload->>'owner_id' = $3",
+    )
+    .bind(&digest[..])
+    .bind(K8S_RESCUE_LEASE_KIND)
+    .bind(owner_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ import {
 } from '@/api/workloads';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import { runtimeLabel, workloadKindLabel } from '@/utils/format';
 
 const props = defineProps<{
@@ -154,7 +155,15 @@ onUnmounted(() => {
 
       <template v-else-if="activeTab === 'overview'">
         <dl class="kv-grid">
-          <div class="kv-row"><dt>ID</dt><dd class="font-mono">{{ workload.id }}</dd></div>
+          <div class="kv-row">
+            <dt>ID</dt>
+            <dd class="font-mono">
+              <span class="inline-flex items-center gap-2">
+                <span>{{ workload.id }}</span>
+                <CopyButton :value="workload.id" size="xs" aria-label="Copy workload ID" />
+              </span>
+            </dd>
+          </div>
           <div class="kv-row"><dt>Status</dt><dd><StatusDot :status="detail?.status ?? workload.status" /></dd></div>
           <div class="kv-row"><dt>Namespace</dt><dd class="font-mono">{{ workload.namespace ?? '--' }}</dd></div>
           <div class="kv-row"><dt>Node</dt><dd class="font-mono">{{ workload.node_name ?? '--' }}</dd></div>
@@ -194,7 +203,7 @@ onUnmounted(() => {
             ...(workload.namespace ? { namespace: workload.namespace } : {}),
           },
         }"
-        class="btn btn-primary btn-sm"
+        class="btn btn-primary"
       >
         Open in Log Stream
       </router-link>
@@ -203,21 +212,21 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.insp-stack { display: flex; flex-direction: column; gap: 14px; }
+.insp-stack { display: flex; flex-direction: column; gap: 16px; }
 .loading-copy, .muted-note { font-size: var(--text-caption); color: var(--text-muted); }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; word-break: break-all; text-align: right; }
 .env-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-.env-row { padding: 6px 8px; background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-sm); word-break: break-all; }
+.env-row { padding: 8px; background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-sm); word-break: break-all; }
 .json-pre {
   margin: 0;
-  padding: 10px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
   max-height: 460px;
   overflow: auto;
   white-space: pre-wrap;

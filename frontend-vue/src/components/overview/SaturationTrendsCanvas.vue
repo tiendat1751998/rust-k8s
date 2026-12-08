@@ -5,8 +5,10 @@ export const UPLOT_MAX_POINTS = 720;
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import uPlot from 'uplot';
-import type { NodeMetricPoint } from '@/api/telemetry';
+import type { MetricsRange, NodeMetricPoint } from '@/api/telemetry';
 import { useAppStore } from '@/stores/appStore';
+import EmptyState from '@/components/common/EmptyState.vue';
+import MetricBar from '@/components/common/MetricBar.vue';
 import { computeRatioPct, formatPct, formatRateBytes, formatRttMs } from '@/utils/format';
 
 interface NormalizedPoint {
@@ -26,13 +28,21 @@ const props = withDefaults(
     title?: string;
     windowLabel?: string;
     compact?: boolean;
+    range?: MetricsRange;
+    ranges?: MetricsRange[];
   }>(),
   {
     title: '15-Minute Fleet Saturation',
     windowLabel: '15m',
     compact: false,
+    range: undefined,
+    ranges: undefined,
   },
 );
+
+const emit = defineEmits<{
+  'update:range': [range: MetricsRange];
+}>();
 
 const app = useAppStore();
 const chartHostRef = ref<HTMLElement | null>(null);
@@ -299,80 +309,162 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="trends-legend font-mono" aria-label="Series latest telemetry">
-        <span class="leg-item">
-          <span class="swatch-cpu status-dot-6px" />
-          <span class="leg-k">CPU</span>
-          <strong class="leg-v">{{ formatPct(latestPoint?.cpu_pct) }}</strong>
-        </span>
-        <span class="leg-item">
-          <span class="swatch-mem status-dot-6px" />
-          <span class="leg-k">Mem</span>
-          <strong class="leg-v">{{ formatPct(latestMemPct) }}</strong>
-        </span>
-        <span class="leg-item">
-          <span class="swatch-disk status-dot-6px" />
-          <span class="leg-k">Disk</span>
-          <strong class="leg-v">{{ formatPct(latestDiskPct) }}</strong>
-        </span>
-        <span class="leg-item">
-          <span class="swatch-net status-dot-6px" />
-          <span class="leg-k">Net</span>
-          <strong class="leg-v">{{ formatRateBytes(latestNetRate) }}</strong>
-        </span>
+      <div class="trends-head-right">
+        <div
+          v-if="ranges && ranges.length > 0"
+          class="trends-range-pills"
+          role="group"
+          aria-label="Trend window range"
+        >
+          <button
+            v-for="r in ranges"
+            :key="r"
+            type="button"
+            class="range-pill-btn font-mono"
+            :class="{ 'is-active': range === r }"
+            :aria-pressed="range === r"
+            :data-testid="`trends-range-${r}`"
+            @click="emit('update:range', r)"
+          >
+            {{ r }}
+          </button>
+        </div>
+
+        <div class="trends-legend font-mono" aria-label="Series latest telemetry">
+          <span class="leg-item">
+            <span class="swatch-cpu status-dot-6px" />
+            <span class="leg-k">CPU</span>
+            <strong class="leg-v">{{ formatPct(latestPoint?.cpu_pct) }}</strong>
+          </span>
+          <span class="leg-item">
+            <span class="swatch-mem status-dot-6px" />
+            <span class="leg-k">Mem</span>
+            <strong class="leg-v">{{ formatPct(latestMemPct) }}</strong>
+          </span>
+          <span class="leg-item">
+            <span class="swatch-disk status-dot-6px" />
+            <span class="leg-k">Disk</span>
+            <strong class="leg-v">{{ formatPct(latestDiskPct) }}</strong>
+          </span>
+          <span class="leg-item">
+            <span class="swatch-net status-dot-6px" />
+            <span class="leg-k">Net</span>
+            <strong class="leg-v">{{ formatRateBytes(latestNetRate) }}</strong>
+          </span>
+        </div>
       </div>
     </header>
 
-    <div v-if="!hasEnoughSamples" class="trends-empty">
-      No telemetry samples in the last {{ windowLabel }} window.
+    <div class="trends-body">
+      <EmptyState
+        v-if="!hasEnoughSamples"
+        compact
+        icon="activity"
+        title="Awaiting telemetry samples"
+        :description="`No telemetry samples in the last ${windowLabel} window.`"
+      />
+      <template v-else>
+        <div class="desktop-chart">
+          <div
+            ref="chartHostRef"
+            class="trends-uplot-host"
+            :class="{ 'is-compact': compact }"
+            aria-label="CPU, Memory, Disk, and Network saturation trend lines"
+          />
+        </div>
+        <div class="mobile-spark-grid font-mono">
+          <div class="spark-item">
+            <span class="spark-lbl">CPU</span>
+            <MetricBar :value="latestPoint?.cpu_pct ?? null" label="CPU" :segments="6" show-value />
+          </div>
+          <div class="spark-item">
+            <span class="spark-lbl">Memory</span>
+            <MetricBar :value="latestMemPct" label="Memory" :segments="6" show-value tone="teal" />
+          </div>
+          <div class="spark-item">
+            <span class="spark-lbl">Disk</span>
+            <MetricBar :value="latestDiskPct" label="Disk" :segments="6" show-value />
+          </div>
+          <div class="spark-item spark-item-net">
+            <span class="spark-lbl">Network</span>
+            <strong>{{ formatRateBytes(latestNetRate) }}</strong>
+          </div>
+        </div>
+      </template>
     </div>
-    <template v-else>
-      <div class="desktop-chart">
-        <div
-          ref="chartHostRef"
-          class="trends-uplot-host"
-          :class="{ 'is-compact': compact }"
-          aria-label="CPU, Memory, Disk, and Network saturation trend lines"
-        />
-      </div>
-      <div class="mobile-spark-grid font-mono">
-        <div class="spark-item"><span>CPU</span><strong>{{ formatPct(latestPoint?.cpu_pct) }}</strong></div>
-        <div class="spark-item"><span>Mem</span><strong>{{ formatPct(latestMemPct) }}</strong></div>
-        <div class="spark-item"><span>Disk</span><strong>{{ formatPct(latestDiskPct) }}</strong></div>
-        <div class="spark-item"><span>Net</span><strong>{{ formatRateBytes(latestNetRate) }}</strong></div>
-      </div>
-    </template>
   </section>
 </template>
 
 <style scoped>
-.trends-card { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.trends-card {
+  padding: 0;
+  border-radius: var(--rounded-xl);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
 .trends-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
+  gap: 8px 16px;
   flex-wrap: wrap;
-  padding-bottom: 8px;
+  padding: 12px 16px;
+  background-color: var(--surface-1);
   border-bottom: 1px solid var(--color-border-subtle);
 }
 .trends-title-group {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
   min-width: 0;
 }
+.trends-head-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
 .trends-title { font-size: var(--text-body-sm); font-weight: 600; color: var(--text-primary); }
-.trends-legend { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--text-secondary); }
+.trends-range-pills {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 999px;
+  background-color: var(--bg-field);
+  border: 1px solid var(--color-border-subtle);
+}
+.range-pill-btn {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.range-pill-btn:hover:not(.is-active) { color: var(--text-primary); }
+.range-pill-btn.is-active {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card-specular);
+  font-weight: 600;
+}
+.trends-legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--text-secondary); }
 .leg-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--surface-1);
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-card);
   border: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-xs);
 }
 .leg-k { color: var(--text-muted); }
 .leg-v { color: var(--text-primary); font-weight: 600; }
@@ -381,14 +473,22 @@ onUnmounted(() => {
 .swatch-disk { background-color: var(--chart-disk); }
 .swatch-net { background-color: var(--chart-net); }
 
-.trends-stats { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 11px; }
-.stat-pill { display: inline-flex; align-items: center; gap: 5px; }
-.stat-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.trends-stats { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; }
+.stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--color-border-subtle);
+}
+.stat-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .stat-v { color: var(--text-primary); font-weight: 600; }
 .stat-v.is-ok { color: var(--color-status-online); }
 .stat-v.is-warn { color: var(--color-status-warning); }
 
-.trends-empty { padding: 18px 8px; text-align: center; font-size: var(--text-caption); color: var(--text-muted); }
+.trends-body { padding: 12px 16px; }
 .desktop-chart { width: 100%; min-width: 0; overflow: hidden; }
 .trends-uplot-host { width: 100%; min-height: 140px; }
 .trends-uplot-host.is-compact { min-height: 110px; }
@@ -398,6 +498,14 @@ onUnmounted(() => {
 @media (max-width: 767.98px) {
   .desktop-chart,
   .trends-legend { display: none; }
+  .trends-range-pills {
+    min-height: 44px;
+    padding: 4px;
+  }
+  .range-pill-btn {
+    min-height: 34px;
+    height: 34px;
+  }
   .mobile-spark-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -405,12 +513,22 @@ onUnmounted(() => {
   }
   .spark-item {
     display: flex;
-    justify-content: space-between;
-    padding: 8px 10px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 12px;
     border-radius: var(--rounded-md);
     background-color: var(--surface-1);
     border: 1px solid var(--color-border-subtle);
     font-size: var(--text-caption);
+  }
+  .spark-item-net {
+    justify-content: space-between;
+  }
+  .spark-lbl {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
   }
 }
 </style>

@@ -22,10 +22,18 @@ import {
 import type { HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
+import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
+const pageSelectUi = { ...PAGE_SELECT_UI };
+
+const PUBLIC_REG_SENTINEL = '__public__';
 
 export type ImagesSubMode = 'registries' | 'images';
 
@@ -103,7 +111,7 @@ const regDeleteError = ref<string | null>(null);
 
 const pullModalOpen = ref(false);
 const pullImageRef = ref('');
-const pullRegistryId = ref('');
+const pullRegistryId = ref(PUBLIC_REG_SENTINEL);
 const pullSubmitting = ref(false);
 const pullError = ref<string | null>(null);
 
@@ -315,7 +323,7 @@ function closeDeleteRegistry(): void {
 function openPullImage(): void {
   if (!props.isOperatorOrHigher || !selectedNodeId.value) return;
   pullImageRef.value = '';
-  pullRegistryId.value = '';
+  pullRegistryId.value = PUBLIC_REG_SENTINEL;
   pullError.value = null;
   pullModalOpen.value = true;
 }
@@ -465,7 +473,7 @@ async function submitPullImage(): Promise<void> {
     const res = await pullDockerImage({
       node_id: selectedNodeId.value,
       image: pullImageRef.value.trim(),
-      registry_id: pullRegistryId.value || null,
+      registry_id: pullRegistryId.value === PUBLIC_REG_SENTINEL ? null : pullRegistryId.value || null,
     });
     pullModalOpen.value = false;
     emit('notice', `Pulled image "${res.data.repo_tags[0] ?? pullImageRef.value.trim()}".`);
@@ -675,17 +683,20 @@ defineExpose({
           </button>
         </div>
 
-        <select
+        <USelectMenu
           v-if="subMode === 'images' && dockerNodes.length > 0"
           v-model="selectedNodeId"
-          class="select select-sm filter-sel"
+          :items="dockerNodes.map((n) => ({ value: n.id, label: `${n.hostname} (${n.tunnel_connected ? 'Online' : 'Offline'})` }))"
+          value-key="value"
+          label-key="label"
+          :search-input="dockerNodes.length > 5"
+          size="sm"
+          color="neutral"
+          variant="outline"
           aria-label="Docker node selector for images"
           data-testid="images-node-select"
-        >
-          <option v-for="n in dockerNodes" :key="n.id" :value="n.id">
-            {{ n.hostname }} ({{ n.status === 'online' ? 'Online' : 'Offline' }})
-          </option>
-        </select>
+          :ui="pageSelectUi"
+        />
       </template>
 
       <template #actions>
@@ -710,22 +721,20 @@ defineExpose({
       :loading="registriesLoading"
       :error="registriesError"
       empty-title="No container registries configured"
-      empty-description="Store encrypted private registry credentials (AES-256-GCM EnvelopeCipher) for stack deployments and node image pulls."
+      empty-description="Add private registry credentials for deployments and pulls."
       @retry="emit('registries-changed')"
     >
-      <template #empty-actions>
-        <button
-          v-if="isAdmin"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          @click="openCreateRegistry"
-        >
-          Add Container Registry
-        </button>
+      <template #empty>
+        <EmptyState icon="lock" title="No container registries configured" description="Add private registry credentials for deployments and pulls.">
+          <template v-if="isAdmin" #actions><button type="button" class="btn btn-secondary btn-sm" @click="openCreateRegistry">Add Container Registry</button></template>
+        </EmptyState>
       </template>
 
       <template #cell-name="{ row }">
-        <span class="font-semibold">{{ asRegistry(row).name }}</span>
+        <span class="inline-flex items-center gap-2">
+          <span class="font-semibold">{{ asRegistry(row).name }}</span>
+          <CopyButton :value="asRegistry(row).server_address" size="xs" aria-label="Copy registry address" />
+        </span>
       </template>
       <template #cell-username="{ row }">
         {{ asRegistry(row).username ?? '--' }}
@@ -767,7 +776,7 @@ defineExpose({
           <span>{{ asRegistry(row).server_address }}</span>
           <span>{{ asRegistry(row).has_credentials ? 'Configured' : 'Anonymous' }}</span>
         </div>
-        <div v-if="isAdmin" class="row-actions">
+        <div v-if="isAdmin" class="row-actions mobile-actions">
           <button type="button" class="btn btn-secondary btn-xs" @click="openEditRegistry(asRegistry(row))">Edit / Rotate</button>
           <button type="button" class="btn btn-danger btn-xs" @click="openDeleteRegistry(asRegistry(row))">Delete</button>
         </div>
@@ -776,13 +785,9 @@ defineExpose({
 
     <!-- Node Images -->
     <template v-else>
-      <div v-if="dockerNodes.length === 0" class="card empty-nodes-card">
-        <h2 class="empty-head">No Docker or Swarm Nodes Enrolled</h2>
-        <p class="empty-sub">
-          Enroll a Docker or Docker Swarm node in Nodes &amp; Clusters to inspect and pull node images.
-        </p>
-        <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
-      </div>
+      <EmptyState v-if="dockerNodes.length === 0" icon="lucide:container" title="No Docker or Swarm Nodes Enrolled" description="Enroll a Docker host in Nodes & Clusters.">
+        <template #actions><router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link></template>
+      </EmptyState>
 
       <OperationalTable
         v-else
@@ -791,18 +796,13 @@ defineExpose({
         :loading="imagesLoading"
         :error="imagesError"
         empty-title="No images cached on node"
-        empty-description="Pull a public or private registry image onto this Docker node."
+        empty-description="Pull an image onto this Docker node."
         @retry="loadImages"
       >
-        <template #empty-actions>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="openPullImage"
-          >
-            Pull Image
-          </button>
+        <template #empty>
+          <EmptyState icon="lucide:box" title="No images cached on node" description="Pull an image onto this Docker node.">
+            <template v-if="isOperatorOrHigher" #actions><button type="button" class="btn btn-secondary btn-sm" @click="openPullImage">Pull Image</button></template>
+          </EmptyState>
         </template>
 
         <template #cell-repo_tags="{ row }">
@@ -818,8 +818,9 @@ defineExpose({
           </div>
         </template>
         <template #cell-id="{ row }">
-          <span :title="asImage(row).id">
-            {{ truncateDigest(asImage(row).id.replace(/^sha256:/, ''), 12) }}
+          <span class="inline-flex items-center gap-2" :title="asImage(row).id">
+            <span>{{ truncateDigest(asImage(row).id.replace(/^sha256:/, ''), 12) }}</span>
+            <CopyButton :value="asImage(row).id" size="xs" aria-label="Copy image ID" />
           </span>
         </template>
         <template #cell-size_bytes="{ row }">
@@ -849,7 +850,7 @@ defineExpose({
             <span>{{ truncateDigest(asImage(row).id.replace(/^sha256:/, ''), 12) }}</span>
             <span>{{ formatImageCreated(asImage(row).created_at) }}</span>
           </div>
-          <div v-if="isAdmin" class="row-actions">
+          <div v-if="isAdmin" class="row-actions mobile-actions">
             <button
               type="button"
               class="btn btn-danger btn-xs"
@@ -870,7 +871,7 @@ defineExpose({
             <h2 :id="regTitleId" class="modal-title">
               {{ editingRegistry ? `Edit Registry · ${editingRegistry.name}` : 'Add Container Registry' }}
             </h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="regSubmitting" @click="closeRegModal">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="regSubmitting" @click="closeRegModal">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -883,40 +884,40 @@ defineExpose({
             <div class="form-grid-2">
               <div class="field-group">
                 <label :for="regNameId" class="field-label">Registry Name</label>
-                <input :id="regNameId" v-model="regName" data-testid="registry-name-input" type="text" class="input input-sm" placeholder="ghcr-prod" required />
+                <input :id="regNameId" v-model="regName" data-testid="registry-name-input" type="text" class="input" placeholder="ghcr-prod" required />
                 <span v-if="regNameErr" class="field-err">{{ regNameErr }}</span>
               </div>
               <div class="field-group">
-                <label :for="regAddrId" class="field-label">Server Address (host[:port] or https://)</label>
-                <input :id="regAddrId" v-model="regAddr" data-testid="registry-address-input" type="text" class="input input-sm font-mono" placeholder="ghcr.io" required />
+                <label :for="regAddrId" class="field-label">Server Address</label>
+                <input :id="regAddrId" v-model="regAddr" data-testid="registry-address-input" type="text" class="input font-mono" placeholder="ghcr.io" required />
                 <span v-if="regAddrErr" class="field-err">{{ regAddrErr }}</span>
               </div>
             </div>
 
             <div class="form-grid-2">
               <div class="field-group">
-                <label :for="regUserId" class="field-label">Username (Optional)</label>
-                <input :id="regUserId" v-model="regUser" data-testid="registry-username-input" type="text" class="input input-sm font-mono" placeholder="ci-robot" />
+                <label :for="regUserId" class="field-label">Username</label>
+                <input :id="regUserId" v-model="regUser" data-testid="registry-username-input" type="text" class="input font-mono" placeholder="ci-robot" />
                 <span v-if="regUserErr" class="field-err">{{ regUserErr }}</span>
               </div>
               <div class="field-group">
                 <label :for="regSecId" class="field-label">
-                  {{ editingRegistry ? 'Rotate Secret / PAT (Leave blank to keep)' : 'Secret / PAT (Optional)' }}
+                  {{ editingRegistry ? 'Rotate Secret / PAT' : 'Secret / PAT' }}
                 </label>
-                <div class="secret-wrap">
+                <div class="input-secret-group">
                   <input
                     :id="regSecId"
                     v-model="regSecret"
                     data-testid="registry-secret-input"
                     :type="revealSecret ? 'text' : 'password'"
-                    class="input input-sm font-mono secret-input"
+                    class="input font-mono"
                     autocomplete="off"
                     :disabled="regClearCreds || regSubmitting"
                     placeholder="Never displayed after save"
                   />
                   <button
                     type="button"
-                    class="btn btn-ghost btn-xs reveal-btn"
+                    class="input-secret-btn"
                     :aria-label="revealSecret ? 'Hide secret' : 'Reveal secret'"
                     @click="revealSecret = !revealSecret"
                   >
@@ -928,13 +929,13 @@ defineExpose({
             </div>
 
             <label v-if="editingRegistry && editingRegistry.has_credentials" :for="regClrId" class="check-row">
-              <input :id="regClrId" v-model="regClearCreds" type="checkbox" :disabled="regSubmitting" />
-              <span>Clear stored credentials (revert to anonymous pull)</span>
+              <input :id="regClrId" v-model="regClearCreds" type="checkbox" class="ui-switch" :disabled="regSubmitting" />
+              <span>Clear stored credentials</span>
             </label>
 
             <label :for="regTlsId" class="check-row">
-              <input :id="regTlsId" v-model="regTlsVerify" data-testid="registry-tls-checkbox" type="checkbox" :disabled="regSubmitting" />
-              <span>Verify TLS certificates (recommended)</span>
+              <input :id="regTlsId" v-model="regTlsVerify" data-testid="registry-tls-checkbox" type="checkbox" class="ui-switch" :disabled="regSubmitting" />
+              <span>Verify TLS certificates</span>
             </label>
 
             <div v-if="regRequiresPrivilegedGate" class="warn-banner" role="status">
@@ -947,14 +948,14 @@ defineExpose({
 
             <div v-if="regRequiresPrivilegedGate" class="field-group">
               <label :for="regAprId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="regAprId"
                 v-model="regApprovalId"
                 data-testid="registry-approval-id-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="regSubmitting"
@@ -981,7 +982,7 @@ defineExpose({
         <section class="modal-dialog confirm-dialog" role="dialog" aria-modal="true" :aria-labelledby="regDelTitleId">
           <header class="modal-head">
             <h2 :id="regDelTitleId" class="modal-title">Delete Container Registry</h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="regDeleteSubmitting" @click="closeDeleteRegistry">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="regDeleteSubmitting" @click="closeDeleteRegistry">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -998,13 +999,13 @@ defineExpose({
           <form class="reg-form" data-testid="registry-delete-form" @submit.prevent="submitDeleteRegistry">
             <div class="field-group">
               <label :for="regDelAprId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="regDelAprId"
                 v-model="regDeleteApprovalId"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="regDeleteSubmitting"
@@ -1031,7 +1032,7 @@ defineExpose({
         <section class="modal-dialog confirm-dialog" role="dialog" aria-modal="true" :aria-labelledby="pullTitleId">
           <header class="modal-head">
             <h2 :id="pullTitleId" class="modal-title">Pull Docker Image</h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="pullSubmitting" @click="closePullImage">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="pullSubmitting" @click="closePullImage">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -1043,16 +1044,13 @@ defineExpose({
           <form class="reg-form" data-testid="pull-image-form" @submit.prevent="submitPullImage">
             <div class="field-group">
               <label :for="pullImgId" class="field-label">Image Reference</label>
-              <input :id="pullImgId" v-model="pullImageRef" data-testid="pull-image-ref-input" type="text" class="input input-sm font-mono" placeholder="nginx:1.27-alpine" required />
+              <input :id="pullImgId" v-model="pullImageRef" data-testid="pull-image-ref-input" type="text" class="input font-mono" placeholder="nginx:1.27-alpine" required />
               <span v-if="pullImageErr" class="field-err">{{ pullImageErr }}</span>
             </div>
 
             <div class="field-group">
-              <label :for="pullRegId" class="field-label">Private Registry (Optional)</label>
-              <select :id="pullRegId" v-model="pullRegistryId" data-testid="pull-image-registry-select" class="select select-sm">
-                <option value="">None (Public Registry)</option>
-                <option v-for="r in registries" :key="r.id" :value="r.id">{{ r.name }} ({{ r.server_address }})</option>
-              </select>
+              <span class="field-label">Private Registry</span>
+              <USelectMenu :id="pullRegId" v-model="pullRegistryId" :items="[{ value: PUBLIC_REG_SENTINEL, label: 'None (Public Registry)' }, ...registries.map((r) => ({ value: r.id, label: `${r.name} (${r.server_address})` }))]" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" data-testid="pull-image-registry-select" aria-label="Private Registry" :ui="modalSelectUi" />
             </div>
 
             <div class="modal-actions">
@@ -1075,7 +1073,7 @@ defineExpose({
             <h2 :id="imgConfTitleId" class="modal-title">
               {{ pendingImageAction.kind === 'remove_image' ? `Remove Image · ${pendingImageAction.label}` : 'Prune Docker Images' }}
             </h2>
-            <button type="button" class="btn btn-ghost btn-xs" aria-label="Close modal" :disabled="imgSubmitting" @click="closeImageConfirm">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="imgSubmitting" @click="closeImageConfirm">
               <BaseIcon name="x" :size="16" />
             </button>
           </header>
@@ -1090,23 +1088,23 @@ defineExpose({
 
           <form class="reg-form" data-testid="image-confirm-form" @submit.prevent="submitImageConfirm">
             <label v-if="pendingImageAction.kind === 'remove_image'" :for="imgForceId" class="check-row">
-              <input :id="imgForceId" v-model="imgForce" type="checkbox" :disabled="imgSubmitting" />
+              <input :id="imgForceId" v-model="imgForce" type="checkbox" class="ui-switch" :disabled="imgSubmitting" />
               <span>Force removal</span>
             </label>
             <label v-else :for="imgDangId" class="check-row">
-              <input :id="imgDangId" v-model="imgDanglingOnly" type="checkbox" :disabled="imgSubmitting" />
-              <span>Dangling images only (untagged layers)</span>
+              <input :id="imgDangId" v-model="imgDanglingOnly" type="checkbox" class="ui-switch" :disabled="imgSubmitting" />
+              <span>Dangling images only</span>
             </label>
 
             <div class="field-group">
               <label :for="imgAprId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional UUID' }})
+                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
               </label>
               <input
                 :id="imgAprId"
                 v-model="imgApprovalId"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="01935a7b-4f10-7000-8000-000000000042"
                 autocomplete="off"
                 :disabled="imgSubmitting"
@@ -1120,10 +1118,7 @@ defineExpose({
 
             <div class="modal-actions">
               <button type="button" class="btn btn-secondary" :disabled="imgSubmitting" @click="closeImageConfirm">Cancel</button>
-              <button type="submit" class="btn btn-danger" :disabled="imgSubmitting || Boolean(imgAprErr)">
-                <span v-if="imgSubmitting" class="spinner" aria-hidden="true" />
-                <span>Confirm</span>
-              </button>
+              <button type="submit" class="btn btn-danger" :disabled="imgSubmitting || Boolean(imgAprErr)"><span v-if="imgSubmitting" class="spinner" aria-hidden="true" /><span>Confirm</span></button>
             </div>
           </form>
         </section>
@@ -1133,43 +1128,29 @@ defineExpose({
 </template>
 
 <style scoped>
-.tab-stack { display: flex; flex-direction: column; gap: 14px; }
-.filter-sel { width: auto; min-width: 150px; }
-.empty-nodes-card { padding: 28px 18px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.row-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
-.tag-chips { display: flex; flex-direction: column; gap: 2px; }
+.tab-stack, .tag-chips, .reg-form { display: flex; flex-direction: column; }
+.tab-stack { gap: 16px; }
+.tag-chips { gap: 2px; }
+.reg-form { margin-top: 16px; gap: 12px; }
+.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
+.m-head, .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
 .tag-text { font-size: var(--text-caption); word-break: break-all; }
 .reg-dialog { width: min(600px, 95vw); }
 .confirm-dialog { width: min(500px, 95vw); }
-.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-copy { margin-top: 8px; font-size: var(--text-body-sm); color: var(--text-secondary); }
-.modal-alert { margin-top: 10px; }
-.reg-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.secret-wrap { position: relative; }
-.secret-input { padding-right: 36px; }
-.reveal-btn { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
-.warn-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-status-warning-bg);
-  border: 1px solid var(--color-status-warning-border);
-  color: var(--color-status-warning);
-  font-size: var(--text-caption);
-}
+.modal-alert { margin-top: 12px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
+.warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .helper-copy { font-size: 11px; color: var(--text-muted); word-break: break-all; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
-  .form-grid-2 { grid-template-columns: 1fr; }
+  .form-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .check-row { min-height: 44px; }
+  .mobile-actions { justify-content: flex-start; }
 }
 </style>

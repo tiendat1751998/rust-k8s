@@ -19,6 +19,9 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { isAbortError, truncateDigest } from '@/utils/format';
+import { MODAL_SELECT_UI } from '@/utils/selectUi';
+
+const modalSelectUi = { ...MODAL_SELECT_UI };
 
 const SAMPLE_COMPOSE_YAML = `services:
   web:
@@ -367,18 +370,13 @@ async function handleSubmitDeploy(): Promise<void> {
         :aria-labelledby="titleId"
       >
         <header class="modal-head">
-          <div>
-            <h2 :id="titleId" class="modal-title">
-              {{ initialStack ? `Update Stack · ${initialStack.name}` : 'Deploy Docker Compose Stack' }}
-            </h2>
-            <p class="modal-sub">
-              Pure-Rust Compose validator enforces fail-closed security policy before reconciling on agent.
-            </p>
-          </div>
+          <h2 :id="titleId" class="modal-title">
+            {{ initialStack ? `Update Stack · ${initialStack.name}` : 'Deploy Docker Compose Stack' }}
+          </h2>
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost icon-btn"
             aria-label="Close modal"
             :disabled="submitting || previewing"
             @click="handleClose"
@@ -400,20 +398,23 @@ async function handleSubmitDeploy(): Promise<void> {
         <form class="deploy-form" data-testid="stack-deploy-form" @submit.prevent="handleSubmitDeploy">
           <div class="form-grid-2">
             <div class="field-group">
-              <label :for="nodeIdAttr" class="field-label">Target Docker / Swarm Node</label>
-              <select
+              <span class="field-label">Target Docker / Swarm Node</span>
+              <USelectMenu
                 :id="nodeIdAttr"
                 v-model="targetNodeId"
+                :items="dockerNodes.map((node) => ({ value: node.id, label: `${node.hostname} (${node.tunnel_connected ? 'Online' : 'Offline'})` }))"
+                value-key="value"
+                label-key="label"
+                :search-input="dockerNodes.length > 5"
+                size="sm"
+                color="neutral"
+                variant="outline"
+                placeholder="Select Docker node..."
                 data-testid="stack-node-select"
-                class="select select-sm"
+                aria-label="Target Docker / Swarm Node"
                 :disabled="Boolean(initialStack) || submitting || previewing"
-                required
-              >
-                <option value="" disabled>Select Docker node...</option>
-                <option v-for="node in dockerNodes" :key="node.id" :value="node.id">
-                  {{ node.hostname }} ({{ node.status === 'online' ? 'Online' : 'Offline' }})
-                </option>
-              </select>
+                :ui="modalSelectUi"
+              />
             </div>
 
             <div class="field-group">
@@ -423,7 +424,7 @@ async function handleSubmitDeploy(): Promise<void> {
                 v-model="stackName"
                 data-testid="stack-name-input"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="edge-proxy"
                 :readonly="Boolean(initialStack)"
                 :disabled="submitting || previewing"
@@ -436,10 +437,8 @@ async function handleSubmitDeploy(): Promise<void> {
           </div>
 
           <div class="field-group">
-            <span class="field-label">Private Container Registries (Optional Ephemeral Auth)</span>
-            <p v-if="registries.length === 0" class="helper-copy">
-              No workspace registries configured — public registries only.
-            </p>
+            <span class="field-label">Private Container Registries</span>
+            <p v-if="registries.length === 0" class="helper-copy">Public registries only.</p>
             <div v-else class="reg-checklist">
               <label
                 v-for="reg in registries"
@@ -448,6 +447,7 @@ async function handleSubmitDeploy(): Promise<void> {
               >
                 <input
                   type="checkbox"
+                  class="ui-switch"
                   :data-testid="`stack-registry-${reg.id}`"
                   :checked="selectedRegistryIds.includes(reg.id)"
                   :disabled="submitting || previewing"
@@ -558,14 +558,14 @@ async function handleSubmitDeploy(): Promise<void> {
             <div v-if="activeBindMounts" class="four-eyes-box">
               <div class="field-group">
                 <label :for="approvalIdAttr" class="field-label">
-                  4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required by Policy' : ' — Optional UUID' }})
+                  4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
                 </label>
                 <input
                   :id="approvalIdAttr"
                   v-model="approvalRequestId"
                   data-testid="stack-approval-id-input"
                   type="text"
-                  class="input input-sm font-mono"
+                  class="input font-mono"
                   placeholder="01935a7b-4f10-7000-8000-000000000042"
                   autocomplete="off"
                   :disabled="submitting"
@@ -649,13 +649,12 @@ async function handleSubmitDeploy(): Promise<void> {
 
 <style scoped>
 .stack-deploy-dialog { width: min(740px, 96vw); }
-.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 3px; font-size: var(--text-caption); color: var(--text-muted); }
 .modal-alert { margin-top: 12px; }
 .err-copy { flex: 1; }
-.deploy-form { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.deploy-form { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .helper-copy { font-size: 11px; color: var(--text-muted); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .reg-checklist {
@@ -663,14 +662,14 @@ async function handleSubmitDeploy(): Promise<void> {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
 }
-.reg-check-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); cursor: pointer; }
-.yaml-area { height: auto; min-height: 180px; padding: 10px; font-size: 12px; line-height: 1.45; resize: vertical; }
+.reg-check-item { display: flex; min-height: 24px; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); cursor: pointer; }
+.yaml-area { height: auto; min-height: 180px; padding: 12px; font-size: 12px; line-height: 1.45; resize: vertical; }
 .preview-panel {
   padding: 12px;
   border-radius: var(--rounded-md);
@@ -678,19 +677,19 @@ async function handleSubmitDeploy(): Promise<void> {
   border: 1px solid var(--color-border-strong);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.preview-meta, .diff-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--text-caption); }
-.preview-services { display: flex; flex-direction: column; gap: 6px; }
+.preview-meta, .diff-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); }
+.preview-services { display: flex; flex-direction: column; gap: 8px; }
 .preview-svc-row {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-card);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 .preview-svc-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-caption); }
 .preview-res-line { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -698,29 +697,29 @@ async function handleSubmitDeploy(): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.bind-copy p { margin-top: 3px; }
+.bind-copy p { margin-top: 4px; }
 .four-eyes-box { display: flex; flex-direction: column; gap: 8px; }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .helper-payload {
   width: 100%;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-sm);
   background-color: var(--bg-terminal);
   border: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }

@@ -90,17 +90,10 @@ function onKeydown(event: KeyboardEvent, currentIdx: number): void {
       <span>{{ tab.label }}</span>
       <span
         v-if="tab.count !== undefined && tab.count !== null"
-        class="tab-count font-mono"
+        class="font-mono text-xs tabular-nums text-[var(--text-muted)]"
       >
         ({{ tab.count }})
       </span>
     </button>
   </div>
 </template>
-
-<style scoped>
-.tab-count {
-  font-size: var(--text-caption);
-  color: var(--text-muted);
-}
-</style>

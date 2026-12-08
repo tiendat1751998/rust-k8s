@@ -354,20 +354,30 @@ describe('Stage 3 M5-C DevSecOps Cert Radar, Drift Baselines & Grace Rotation UI
     expect(wrapper.text()).toContain('edge-sec-01 (mTLS)');
     expect(wrapper.text()).toContain('prod-k8s (ca)');
 
-    // Filter by status = critical and source = node_cert, and search by serial
-    await wrapper.find('select[aria-label="Certificate status filter"]').setValue('critical');
-    await nextTick();
+    // Filter by status = critical and source = node_cert via <USelect> keyboard-open + option selection
+    const selectNuxtFilter = async (selector: string, optionText: string) => {
+      const trigger = wrapper.find(selector);
+      expect(trigger.exists()).toBe(true);
+      await trigger.trigger('keydown', { key: 'Enter' });
+      await nextTick();
+      const option = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.trim() === optionText,
+      );
+      expect(option).toBeDefined();
+      option?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flushPromises();
+    };
+
+    await selectNuxtFilter('[data-testid="cert-status-filter"]', 'Critical');
     expect(wrapper.findAll('table.operational-table tbody tr')).toHaveLength(1);
     expect(wrapper.find('table.operational-table').text()).toContain('Public Gateway');
 
-    await wrapper.find('select[aria-label="Certificate status filter"]').setValue('all');
-    await wrapper.find('select[aria-label="Certificate source filter"]').setValue('node_cert');
-    await nextTick();
+    await selectNuxtFilter('[data-testid="cert-status-filter"]', 'All Statuses');
+    await selectNuxtFilter('[data-testid="cert-source-filter"]', 'Node mTLS');
     expect(wrapper.findAll('table.operational-table tbody tr')).toHaveLength(1);
     expect(wrapper.find('table.operational-table').text()).toContain('edge-sec-01 (mTLS)');
 
-    await wrapper.find('select[aria-label="Certificate source filter"]').setValue('all');
-    await nextTick();
+    await selectNuxtFilter('[data-testid="cert-source-filter"]', 'All Sources');
     expect(wrapper.findAll('table.operational-table tbody tr')).toHaveLength(3);
 
     // Open AddCertEndpointModal -> rejects http:// client-side, surfaces 409 preserving input, then saves https://
@@ -431,11 +441,11 @@ describe('Stage 3 M5-C DevSecOps Cert Radar, Drift Baselines & Grace Rotation UI
     expect(wrapper.find('.notice-banner').text()).toContain('Removed monitored endpoint "Public Gateway"');
     expect(wrapper.find('table.operational-table').text()).not.toContain('Public Gateway');
 
-    // Switch back to Active Triage & Rules preserves ?tab=triage and existing 3 UnderlineTabs
-    await wrapper.find('[data-testid="alerts-view-triage"]').trigger('click');
+    // Unified 4-tab bar: click Incidents tab -> syncs ?tab=incidents
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(4);
+    await wrapper.findAll('[role="tab"]')[0].trigger('click');
     await flushPromises();
-    expect(router.currentRoute.value.query.tab).toBe('triage');
-    expect(wrapper.findAll('[role="tab"]')).toHaveLength(3);
+    expect(router.currentRoute.value.query.tab).toBe('incidents');
 
     wrapper.unmount();
   });

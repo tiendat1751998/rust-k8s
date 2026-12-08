@@ -1,76 +1,134 @@
-:root {
+@theme {
+  --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'Segoe UI Mono', Consolas, Menlo, monospace;
+}
+
+:root,
+.dark {
   color-scheme: dark;
 
-  /* 4-Tier Obsidian/Zinc Surface Ladder (WCAG 2.2 AA Dark default) */
-  --surface-0: #09090b;
-  --surface-1: #101013;
-  --surface-2: #141418;
-  --surface-3: #1c1c22;
+  /* UI v4 Obsidian & Porcelain 2026 — Obsidian Dark Surface Ladder (WCAG 2.2 AA) */
+  --surface-0: #06070a;
+  --surface-workspace: #0c0d11;
+  --surface-1: #0f1117;
+  --surface-2: #12141a;
+  --surface-3: #171a22;
 
   --bg-app: var(--surface-0);
   --bg-canvas: var(--surface-0);
+  --bg-workspace: var(--surface-workspace);
   --bg-terminal: var(--surface-0);
-  --bg-sidebar: var(--surface-1);
+  --bg-sidebar: var(--surface-0);
   --bg-surface: var(--surface-1);
-  --color-surface-inset: var(--surface-1);
+  --bg-field: #090a0e;
+  --color-surface-inset: var(--bg-field);
   --bg-card: var(--surface-2);
   --bg-elevated: var(--surface-3);
-  --bg-card-hover: #19191f;
-  --color-surface-active: #23232b;
-  --bg-backdrop: rgba(0, 0, 0, 0.72);
+  --bg-card-hover: #181b24;
+
+  --color-surface-active: rgba(255, 255, 255, 0.08);
+  --bg-tonal-subtle: rgba(255, 255, 255, 0.04);
+  --bg-btn-tonal: rgba(255, 255, 255, 0.06);
+  --bg-btn-tonal-hover: rgba(255, 255, 255, 0.11);
+  --bg-hud-translucent: rgba(12, 13, 17, 0.92);
+  --bg-mobile-nav: rgba(12, 13, 17, 0.96);
+  --bg-card-translucent: rgba(18, 20, 26, 0.78);
+  --bg-backdrop: rgba(3, 4, 7, 0.72);
+  --bg-meter-track: rgba(255, 255, 255, 0.075);
 
   /* Hairline & Interactive Borders */
   --color-border-subtle: rgba(255, 255, 255, 0.07);
+  --color-border-row: rgba(255, 255, 255, 0.045);
   --color-border-strong: rgba(255, 255, 255, 0.13);
-  --border-interactive: rgba(255, 255, 255, 0.14);
-  --border-interactive-hover: rgba(255, 255, 255, 0.24);
+  --border-interactive: rgba(255, 255, 255, 0.11);
+  --border-interactive-hover: rgba(255, 255, 255, 0.22);
+  --border-glow-sky: rgba(56, 189, 248, 0.32);
 
-  /* Brand & Interactive */
-  --color-primary: #4f46e5;
-  --color-primary-hover: #4338ca;
-  --color-primary-contrast: #ffffff;
-  --color-primary-subtle: rgba(99, 102, 241, 0.14);
-  --focus-ring: #818cf8;
+  /* Brand & Interactive (Sky + Teal; ZERO purple/indigo/violet) */
+  --color-primary: #0ea5e9;
+  --color-primary-hover: #38bdf8;
+  --color-primary-contrast: #04070c;
+  --color-primary-subtle: rgba(14, 165, 233, 0.12);
+  --bg-btn-primary: linear-gradient(180deg, #38bdf8 0%, #0ea5e9 100%);
+  --bg-btn-primary-hover: linear-gradient(180deg, #7dd3fc 0%, #38bdf8 100%);
+  --bg-btn-primary-disabled: rgba(14, 165, 233, 0.14);
+  --text-btn-primary-disabled: rgba(125, 211, 252, 0.58);
+  --color-accent-teal: #14b8a6;
+  --focus-ring: #38bdf8;
   --focus-ring-width: 2px;
+  --focus-halo: 0 0 0 3px rgba(56, 189, 248, 0.16);
 
-  /* Typography Colors (>= 4.5:1 WCAG AA) */
-  --text-primary: #f4f4f5;
-  --text-secondary: #a1a1aa;
-  --text-muted: #8b8b95;
+  /* Typography Colors (>= 4.5:1 WCAG AA on #0c0d11 / #12141a) */
+  --text-primary: #f4f6fa;
+  --text-secondary: #a3abb8;
+  --text-muted: #858e9e;
 
-  /* Canonical Semantic Statuses ONLY (online, warning, offline) */
+  /* Canonical Semantic Statuses */
   --color-status-online: #34d399;
-  --color-status-online-bg: rgba(52, 211, 153, 0.12);
+  --color-status-online-bg: rgba(16, 185, 129, 0.12);
   --color-status-warning: #fbbf24;
-  --color-status-warning-bg: rgba(251, 191, 36, 0.12);
-  --color-status-warning-border: rgba(251, 191, 36, 0.28);
-  --color-status-offline: #f87171;
-  --color-status-offline-bg: rgba(248, 113, 113, 0.12);
-  --color-status-offline-border: rgba(248, 113, 113, 0.28);
+  --color-status-warning-bg: rgba(245, 158, 11, 0.12);
+  --color-status-warning-border: rgba(245, 158, 11, 0.28);
+  --color-status-offline: #fb7185;
+  --color-status-offline-bg: rgba(244, 63, 94, 0.12);
+  --color-status-offline-border: rgba(244, 63, 94, 0.28);
 
-  /* Chart Telemetry Series */
-  --chart-cpu: #818cf8;
-  --chart-mem: #34d399;
-  --chart-disk: #fbbf24;
-  --chart-net: #38bdf8;
+  /* Semantic Pill Tokens */
+  --bg-pill-sky: rgba(56, 189, 248, 0.12);
+  --border-pill-sky: rgba(56, 189, 248, 0.28);
+  --fg-pill-sky: #7dd3fc;
+
+  --bg-pill-teal: rgba(20, 184, 166, 0.12);
+  --border-pill-teal: rgba(20, 184, 166, 0.28);
+  --fg-pill-teal: #5eead4;
+
+  --bg-pill-emerald: rgba(16, 185, 129, 0.12);
+  --border-pill-emerald: rgba(16, 185, 129, 0.28);
+  --fg-pill-emerald: #34d399;
+
+  --bg-pill-amber: rgba(245, 158, 11, 0.12);
+  --border-pill-amber: rgba(245, 158, 11, 0.28);
+  --fg-pill-amber: #fbbf24;
+
+  --bg-pill-rose: rgba(244, 63, 94, 0.12);
+  --border-pill-rose: rgba(244, 63, 94, 0.28);
+  --fg-pill-rose: #fb7185;
+
+  --bg-pill-neutral: rgba(255, 255, 255, 0.05);
+  --border-pill-neutral: rgba(255, 255, 255, 0.11);
+  --fg-pill-neutral: #a3abb8;
+
+  /* Chart Telemetry Series (uPlot) */
+  --chart-cpu: #38bdf8;
+  --chart-mem: #14b8a6;
+  --chart-disk: #f59e0b;
+  --chart-net: #06b6d4;
   --chart-grid: rgba(255, 255, 255, 0.07);
-  --chart-axis: #8b8b95;
+  --chart-axis: #858e9e;
 
   /* Runtime Classification Tokens */
-  --color-badge-k8s-fg: #818cf8;
-  --color-badge-k8s-bg: rgba(129, 140, 248, 0.12);
-  --color-badge-k8s-border: rgba(129, 140, 248, 0.26);
+  --color-badge-k8s-fg: #38bdf8;
+  --color-badge-k8s-bg: rgba(56, 189, 248, 0.12);
+  --color-badge-k8s-border: rgba(56, 189, 248, 0.28);
   --color-badge-agent-fg: #34d399;
   --color-badge-agent-text: #34d399;
-  --color-badge-agent-bg: rgba(52, 211, 153, 0.1);
-  --color-badge-agent-border: rgba(52, 211, 153, 0.24);
-  --color-badge-docker-fg: #38bdf8;
-  --color-badge-docker-bg: rgba(56, 189, 248, 0.1);
-  --color-badge-docker-border: rgba(56, 189, 248, 0.24);
+  --color-badge-agent-bg: rgba(16, 185, 129, 0.12);
+  --color-badge-agent-border: rgba(16, 185, 129, 0.28);
+  --color-badge-docker-fg: #22d3ee;
+  --color-badge-docker-bg: rgba(34, 211, 238, 0.12);
+  --color-badge-docker-border: rgba(34, 211, 238, 0.28);
 
-  /* Elevation Shadows */
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-elevated: 0 16px 40px rgba(0, 0, 0, 0.62);
+  /* Ambient Patterns & Elevation Shadows */
+  --bg-dot-grid: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+  --bg-hero-glow: radial-gradient(ellipse 75% 58% at 24% 18%, rgba(14, 165, 233, 0.15) 0%, rgba(20, 184, 166, 0.07) 42%, transparent 74%);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.38);
+  --shadow-workspace: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 20px 52px -12px rgba(0, 0, 0, 0.72);
+  --shadow-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-elevated: 0 16px 40px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-drawer: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 24px 64px rgba(0, 0, 0, 0.78);
+  --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 2px rgba(0, 0, 0, 0.42);
+  --shadow-nav-active: inset 0 1px 0 rgba(56, 189, 248, 0.16), 0 1px 3px rgba(0, 0, 0, 0.36);
 
   /* Typography Families & Scale */
   --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -83,19 +141,20 @@
   --text-body-md: 14px;
   --text-body-sm: 13px;
   --text-caption: 12px;
-  --text-desc-fluid: clamp(11.5px, 2.5vw, 13px);
-  --text-tag-fluid: clamp(9.5px, 2vw, 11px);
+  --text-desc-fluid: clamp(12px, 2.5vw, 13px);
+  --text-tag-fluid: clamp(10px, 2vw, 11px);
 
   /* Geometry, Layout & Layering */
-  --sidebar-width: 232px;
-  --sidebar-collapsed-width: 64px;
-  --topbar-height: 50px;
+  --sidebar-width: 236px;
+  --sidebar-collapsed-width: 60px;
+  --topbar-height: 48px;
   --mobile-bar-height: 56px;
   --dock-header-height: 36px;
 
-  --rounded-sm: 5px;
-  --rounded-md: 6px;
-  --rounded-lg: 8px;
+  --rounded-sm: 6px;
+  --rounded-md: 8px;
+  --rounded-lg: 12px;
+  --rounded-xl: 16px;
 
   --z-sticky: 10;
   --z-dock: 30;
@@ -103,78 +162,254 @@
   --z-drawer: 40;
   --z-modal: 100;
   --z-stepup: 140;
+
+  /* Static @nuxt/ui v4 Theme Variables (CSP style-src 'self' compliant — zero runtime <style> tags) */
+  --ui-radius: 0.5rem;
+  --ui-bg: #06070a;
+  --ui-bg-muted: #0f1117;
+  --ui-bg-elevated: #12141a;
+  --ui-bg-accented: #171a22;
+  --ui-bg-inverted: #f4f6fa;
+  --ui-border: rgba(255, 255, 255, 0.07);
+  --ui-border-muted: rgba(255, 255, 255, 0.045);
+  --ui-border-accented: rgba(255, 255, 255, 0.13);
+  --ui-border-inverted: #f4f6fa;
+  --ui-text: #e2e6ef;
+  --ui-text-highlighted: #f4f6fa;
+  --ui-text-toned: #c8d0dc;
+  --ui-text-muted: #a3abb8;
+  --ui-text-dimmed: #858e9e;
+  --ui-text-inverted: #04070c;
+
+  --ui-primary: #0ea5e9;
+  --ui-secondary: #14b8a6;
+  --ui-info: #38bdf8;
+  --ui-success: #10b981;
+  --ui-warning: #f59e0b;
+  --ui-error: #f43f5e;
+
+  --ui-color-primary-50: #f0f9ff;
+  --ui-color-primary-100: #e0f2fe;
+  --ui-color-primary-200: #bae6fd;
+  --ui-color-primary-300: #7dd3fc;
+  --ui-color-primary-400: #38bdf8;
+  --ui-color-primary-500: #0ea5e9;
+  --ui-color-primary-600: #0284c7;
+  --ui-color-primary-700: #0369a1;
+  --ui-color-primary-800: #075985;
+  --ui-color-primary-900: #0c4a6e;
+  --ui-color-primary-950: #082f49;
+
+  --ui-color-secondary-400: #2dd4bf;
+  --ui-color-secondary-500: #14b8a6;
+  --ui-color-secondary-600: #0d9488;
+
+  --ui-color-info-400: #38bdf8;
+  --ui-color-info-500: #0ea5e9;
+  --ui-color-info-600: #0284c7;
+
+  --ui-color-success-400: #34d399;
+  --ui-color-success-500: #10b981;
+  --ui-color-success-600: #059669;
+
+  --ui-color-warning-400: #fbbf24;
+  --ui-color-warning-500: #f59e0b;
+  --ui-color-warning-600: #d97706;
+
+  --ui-color-error-400: #fb7185;
+  --ui-color-error-500: #f43f5e;
+  --ui-color-error-600: #e11d48;
+
+  --ui-color-neutral-50: #f4f6fa;
+  --ui-color-neutral-100: #e7ebf2;
+  --ui-color-neutral-200: #cfd6e3;
+  --ui-color-neutral-300: #a3abb8;
+  --ui-color-neutral-400: #858e9e;
+  --ui-color-neutral-500: #667085;
+  --ui-color-neutral-600: #475467;
+  --ui-color-neutral-700: #2c3340;
+  --ui-color-neutral-800: #171a22;
+  --ui-color-neutral-900: #12141a;
+  --ui-color-neutral-950: #06070a;
+
+  --ui-chart-1: #38bdf8;
+  --ui-chart-2: #14b8a6;
+  --ui-chart-3: #06b6d4;
+  --ui-chart-4: #f59e0b;
+  --ui-chart-5: #f43f5e;
+  --ui-chart-6: #a3abb8;
 }
 
-[data-theme="light"] {
+[data-theme="light"],
+.light {
   color-scheme: light;
 
-  /* 4-Tier Crisp Zinc Surface Ladder (WCAG 2.2 AA Light parity) */
-  --surface-0: #fafafa;
-  --surface-1: #f4f4f5;
+  /* UI v4 Porcelain Light Surface Ladder */
+  --surface-0: #eef1f5;
+  --surface-workspace: #ffffff;
+  --surface-1: #f8fafc;
   --surface-2: #ffffff;
   --surface-3: #ffffff;
 
   --bg-app: var(--surface-0);
   --bg-canvas: var(--surface-0);
+  --bg-workspace: var(--surface-workspace);
   --bg-terminal: var(--surface-0);
-  --bg-sidebar: var(--surface-1);
+  --bg-sidebar: var(--surface-0);
   --bg-surface: var(--surface-1);
-  --color-surface-inset: var(--surface-1);
+  --bg-field: #f1f4f8;
+  --color-surface-inset: var(--bg-field);
   --bg-card: var(--surface-2);
   --bg-elevated: var(--surface-3);
-  --bg-card-hover: #f4f4f5;
-  --color-surface-active: #e4e4e7;
-  --bg-backdrop: rgba(9, 9, 11, 0.45);
+  --bg-card-hover: #f4f6fa;
+
+  --color-surface-active: rgba(12, 18, 30, 0.07);
+  --bg-tonal-subtle: rgba(12, 18, 30, 0.035);
+  --bg-btn-tonal: rgba(12, 18, 30, 0.055);
+  --bg-btn-tonal-hover: rgba(12, 18, 30, 0.095);
+  --bg-hud-translucent: rgba(255, 255, 255, 0.94);
+  --bg-mobile-nav: rgba(255, 255, 255, 0.97);
+  --bg-card-translucent: rgba(255, 255, 255, 0.82);
+  --bg-backdrop: rgba(12, 18, 30, 0.42);
+  --bg-meter-track: rgba(12, 18, 30, 0.085);
 
   /* Hairline & Interactive Borders */
-  --color-border-subtle: #e4e4e7;
-  --color-border-strong: #d4d4d8;
-  --border-interactive: #d4d4d8;
-  --border-interactive-hover: #a1a1aa;
+  --color-border-subtle: rgba(12, 18, 30, 0.08);
+  --color-border-row: rgba(12, 18, 30, 0.055);
+  --color-border-strong: rgba(12, 18, 30, 0.14);
+  --border-interactive: rgba(12, 18, 30, 0.13);
+  --border-interactive-hover: rgba(12, 18, 30, 0.24);
+  --border-glow-sky: rgba(2, 132, 199, 0.28);
 
-  /* Brand & Interactive (>= 8:1 white text contrast) */
-  --color-primary: #4338ca;
-  --color-primary-hover: #3730a3;
+  /* Brand & Interactive (#0369a1 achieves 5.24-5.93:1 WCAG AA across all Light surfaces and #ffffff ink; ZERO purple/indigo) */
+  --color-primary: #0369a1;
+  --color-primary-hover: #075985;
   --color-primary-contrast: #ffffff;
-  --color-primary-subtle: rgba(67, 56, 202, 0.08);
-  --focus-ring: #4f46e5;
+  --color-primary-subtle: rgba(3, 105, 161, 0.09);
+  --bg-btn-primary: linear-gradient(180deg, #0369a1 0%, #2563eb 100%);
+  --bg-btn-primary-hover: linear-gradient(180deg, #075985 0%, #1d4ed8 100%);
+  --bg-btn-primary-disabled: rgba(3, 105, 161, 0.12);
+  --text-btn-primary-disabled: rgba(3, 105, 161, 0.58);
+  --color-accent-teal: #0f766e;
+  --focus-ring: #0369a1;
+  --focus-halo: 0 0 0 3px rgba(3, 105, 161, 0.15);
 
   /* Typography Colors (>= 4.5:1 WCAG AA) */
-  --text-primary: #09090b;
-  --text-secondary: #3f3f46;
-  --text-muted: #52525b;
+  --text-primary: #0b0f17;
+  --text-secondary: #3f4756;
+  --text-muted: #5a6375;
 
-  /* Canonical Semantic Statuses (>= 4.5:1 AA on white/zinc) */
+  /* Canonical Semantic Statuses */
   --color-status-online: #047857;
-  --color-status-online-bg: rgba(4, 120, 87, 0.08);
-  --color-status-warning: #b45309;
-  --color-status-warning-bg: rgba(180, 83, 9, 0.08);
-  --color-status-warning-border: rgba(180, 83, 9, 0.24);
+  --color-status-online-bg: rgba(5, 150, 105, 0.09);
+  --color-status-warning: #92400e;
+  --color-status-warning-bg: rgba(217, 119, 6, 0.09);
+  --color-status-warning-border: rgba(217, 119, 6, 0.28);
   --color-status-offline: #be123c;
-  --color-status-offline-bg: rgba(190, 18, 60, 0.08);
-  --color-status-offline-border: rgba(190, 18, 60, 0.24);
+  --color-status-offline-bg: rgba(225, 29, 72, 0.09);
+  --color-status-offline-border: rgba(225, 29, 72, 0.28);
+
+  /* Semantic Pill Tokens */
+  --bg-pill-sky: rgba(3, 105, 161, 0.09);
+  --border-pill-sky: rgba(3, 105, 161, 0.22);
+  --fg-pill-sky: #0369a1;
+
+  --bg-pill-teal: rgba(15, 118, 110, 0.09);
+  --border-pill-teal: rgba(15, 118, 110, 0.22);
+  --fg-pill-teal: #0f766e;
+
+  --bg-pill-emerald: rgba(5, 150, 105, 0.09);
+  --border-pill-emerald: rgba(5, 150, 105, 0.22);
+  --fg-pill-emerald: #047857;
+
+  --bg-pill-amber: rgba(217, 119, 6, 0.09);
+  --border-pill-amber: rgba(217, 119, 6, 0.24);
+  --fg-pill-amber: #92400e;
+
+  --bg-pill-rose: rgba(225, 29, 72, 0.09);
+  --border-pill-rose: rgba(225, 29, 72, 0.24);
+  --fg-pill-rose: #be123c;
+
+  --bg-pill-neutral: rgba(12, 18, 30, 0.045);
+  --border-pill-neutral: rgba(12, 18, 30, 0.11);
+  --fg-pill-neutral: #4b5563;
 
   /* Chart Telemetry Series */
-  --chart-cpu: #4f46e5;
-  --chart-mem: #059669;
+  --chart-cpu: #0284c7;
+  --chart-mem: #0f766e;
   --chart-disk: #d97706;
-  --chart-net: #0284c7;
-  --chart-grid: rgba(9, 9, 11, 0.06);
-  --chart-axis: #52525b;
+  --chart-net: #0891b2;
+  --chart-grid: rgba(12, 18, 30, 0.07);
+  --chart-axis: #5a6375;
 
   /* Runtime Classification Tokens */
-  --color-badge-k8s-fg: #4338ca;
-  --color-badge-k8s-bg: rgba(67, 56, 202, 0.08);
-  --color-badge-k8s-border: rgba(67, 56, 202, 0.22);
+  --color-badge-k8s-fg: #0369a1;
+  --color-badge-k8s-bg: rgba(3, 105, 161, 0.08);
+  --color-badge-k8s-border: rgba(3, 105, 161, 0.24);
   --color-badge-agent-fg: #047857;
   --color-badge-agent-text: #047857;
   --color-badge-agent-bg: rgba(4, 120, 87, 0.08);
-  --color-badge-agent-border: rgba(4, 120, 87, 0.22);
-  --color-badge-docker-fg: #0369a1;
-  --color-badge-docker-bg: rgba(3, 105, 161, 0.08);
-  --color-badge-docker-border: rgba(3, 105, 161, 0.22);
+  --color-badge-agent-border: rgba(4, 120, 87, 0.24);
+  --color-badge-docker-fg: #0e7490;
+  --color-badge-docker-bg: rgba(14, 116, 144, 0.08);
+  --color-badge-docker-border: rgba(14, 116, 144, 0.24);
 
-  /* Elevation Shadows */
-  --shadow-xs: 0 1px 2px rgba(9, 9, 11, 0.04);
-  --shadow-elevated: 0 16px 36px rgba(9, 9, 11, 0.12);
+  /* Ambient Patterns & Elevation Shadows */
+  --bg-dot-grid: radial-gradient(rgba(12, 18, 30, 0.085) 1px, transparent 1px);
+  --bg-hero-glow: radial-gradient(ellipse 75% 58% at 24% 18%, rgba(2, 132, 199, 0.11) 0%, rgba(15, 118, 110, 0.05) 44%, transparent 74%);
+
+  --shadow-xs: 0 1px 2px rgba(12, 18, 30, 0.05);
+  --shadow-workspace: 0 1px 3px rgba(12, 18, 30, 0.05), 0 14px 36px -12px rgba(12, 18, 30, 0.10);
+  --shadow-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(12, 18, 30, 0.045);
+  --shadow-elevated: 0 16px 38px rgba(12, 18, 30, 0.12), 0 2px 6px rgba(12, 18, 30, 0.04);
+  --shadow-drawer: 0 22px 54px rgba(12, 18, 30, 0.16), 0 2px 8px rgba(12, 18, 30, 0.05);
+  --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 2px rgba(2, 132, 199, 0.22);
+  --shadow-nav-active: 0 1px 2px rgba(2, 132, 199, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+
+  /* Light @nuxt/ui v4 Theme Variables */
+  --ui-bg: #eef1f5;
+  --ui-bg-muted: #f8fafc;
+  --ui-bg-elevated: #ffffff;
+  --ui-bg-accented: #f1f4f8;
+  --ui-bg-inverted: #0b0f17;
+  --ui-border: rgba(12, 18, 30, 0.08);
+  --ui-border-muted: rgba(12, 18, 30, 0.055);
+  --ui-border-accented: rgba(12, 18, 30, 0.14);
+  --ui-border-inverted: #0b0f17;
+  --ui-text: #3f4756;
+  --ui-text-highlighted: #0b0f17;
+  --ui-text-toned: #1e2430;
+  --ui-text-muted: #5a6375;
+  --ui-text-dimmed: #5a6375;
+  --ui-text-inverted: #ffffff;
+
+  --ui-primary: #0369a1;
+  --ui-secondary: #0f766e;
+  --ui-info: #0369a1;
+  --ui-success: #047857;
+  --ui-warning: #92400e;
+  --ui-error: #be123c;
+
+  --ui-color-primary-50: #f0f9ff;
+  --ui-color-primary-100: #e0f2fe;
+  --ui-color-primary-200: #bae6fd;
+  --ui-color-primary-300: #7dd3fc;
+  --ui-color-primary-400: #38bdf8;
+  --ui-color-primary-500: #0369a1;
+  --ui-color-primary-600: #075985;
+  --ui-color-primary-700: #0c4a6e;
+  --ui-color-primary-800: #082f49;
+  --ui-color-primary-900: #06253b;
+  --ui-color-primary-950: #041d2e;
+
+  --ui-color-secondary-400: #14b8a6;
+  --ui-color-secondary-500: #0f766e;
+  --ui-color-secondary-600: #115e59;
+
+  --ui-chart-1: #0284c7;
+  --ui-chart-2: #0f766e;
+  --ui-chart-3: #0891b2;
+  --ui-chart-4: #d97706;
+  --ui-chart-5: #e11d48;
+  --ui-chart-6: #5a6375;
 }

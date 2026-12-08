@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
+import ui from '@nuxt/ui/vue-plugin';
 import { CANONICAL_ROUTES, createAppRouter } from '@/router';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
@@ -296,7 +297,7 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
       return jsonRes({ data: [], meta: { request_id: 'r-x' } });
     });
 
-    const shell = mount(AppShell, { global: { plugins: [router] }, attachTo: document.body });
+    const shell = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
     // Cluster row shows Tunnel Relay badge + relay node hostname
@@ -310,7 +311,12 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     setField('[data-testid="cluster-name-input"]', 'private-eks-02');
     document.body.querySelector<HTMLButtonElement>('[data-testid="cluster-mode-agent_tunnel"]')?.click();
     await nextTick();
-    setField('[data-testid="cluster-relay-select"]', NODE_RELAY);
+    document.body.querySelector<HTMLElement>('[data-testid="cluster-relay-select"]')?.click();
+    await flushPromises();
+    Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find((o) => o.textContent?.includes('edge-relay-01'))
+      ?.click();
+    await flushPromises();
     document.body.querySelector<HTMLButtonElement>('[data-testid="cluster-auth-in_cluster_sa"]')?.click();
     await nextTick();
 
@@ -338,8 +344,14 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     });
 
     // Edit existing cluster -> fails once preserving dirty name, then succeeds via PUT
-    await hostsView.findAll('[data-testid="cluster-edit-btn"]')[0].trigger('click');
-    await nextTick();
+    await hostsView
+      .find('[data-testid^="cluster-actions-menu-"]')
+      .trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+      .find((m) => m.textContent?.includes('Edit Cluster'))
+      ?.click();
+    await flushPromises();
     setField('[data-testid="cluster-name-input"]', 'nat-eks-renamed');
     await nextTick();
 
@@ -812,7 +824,7 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
         selectedNamespace: 'apps',
         workspaceId: WS_A,
       },
-      global: { plugins: [router] },
+      global: { plugins: [router, ui] },
       attachTo: document.body,
     });
     await flushPromises();
@@ -824,7 +836,12 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     await rbacWrap.find('[data-testid="rbac-mode-sar"]').trigger('click');
     await nextTick();
     await rbacWrap.find('[data-testid="rbac-sar-ns-input"]').setValue('apps');
-    await rbacWrap.find('[data-testid="rbac-sar-verb-select"]').setValue('get');
+    await rbacWrap.find('[data-testid="rbac-sar-verb-select"]').trigger('click');
+    await flushPromises();
+    Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find((o) => o.textContent?.trim() === 'get')
+      ?.click();
+    await flushPromises();
     await rbacWrap.find('[data-testid="rbac-sar-resource-input"]').setValue('configmaps');
     await rbacWrap.find('[data-testid="rbac-sar-sa-input"]').setValue('web-sa');
     await rbacWrap.find('[data-testid="rbac-sar-form"]').trigger('submit');
@@ -841,7 +858,12 @@ describe('Stage 3 M3-C K8s Multi-Doc Diff/SSA, Helm v3, Topology DAG, RBAC & Tun
     expect(rbacWrap.find('[data-testid="rbac-sar-verdict"]').text()).toContain('Allowed by RoleBinding read-cm');
 
     // Denied SAR
-    await rbacWrap.find('[data-testid="rbac-sar-verb-select"]').setValue('delete');
+    await rbacWrap.find('[data-testid="rbac-sar-verb-select"]').trigger('click');
+    await flushPromises();
+    Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find((o) => o.textContent?.trim() === 'delete')
+      ?.click();
+    await flushPromises();
     await rbacWrap.find('[data-testid="rbac-sar-form"]').trigger('submit');
     await flushPromises();
     expect(rbacWrap.find('[data-testid="rbac-sar-verdict"]').text()).toContain('Denied');

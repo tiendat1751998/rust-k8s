@@ -14,6 +14,7 @@ import {
 import type { HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const props = withDefaults(
   defineProps<{
@@ -64,6 +65,18 @@ const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 let awaitingStepUp = false;
 let previousFocused: HTMLElement | null = null;
+
+const targetNodeItems = computed<{ label: string; value: string }[]>(() => {
+  const sourceId = props.policy?.node_id ?? props.run?.node_id;
+  const items = props.hosts.map((h) => ({
+    label: `${h.hostname}${h.id === sourceId ? ' (Source)' : ''}`,
+    value: h.id,
+  }));
+  if (props.run && sourceId && !props.hosts.some((h) => h.id === sourceId)) {
+    items.unshift({ label: `${sourceId.slice(0, 8)} (Source Node)`, value: sourceId });
+  }
+  return items;
+});
 
 function defaultPreRestoreForPolicy(pol: BackupPolicyDto | null): boolean {
   if (!pol) return true;
@@ -279,7 +292,7 @@ async function submitModal(): Promise<void> {
           <button
             ref="closeBtnRef"
             type="button"
-            class="btn btn-ghost btn-xs"
+            class="btn btn-ghost btn-xs icon-btn"
             aria-label="Close modal"
             :disabled="submitting"
             @click="handleClose"
@@ -288,7 +301,7 @@ async function submitModal(): Promise<void> {
           </button>
         </header>
 
-        <p class="modal-sub font-mono">Run {{ run.id }} · {{ run.artifact_uri ?? '--' }}</p>
+        <p class="modal-sub font-mono">Run {{ run.id.slice(0, 8) }}</p>
 
         <div v-if="errorMessage" class="alert-banner modal-alert" role="alert">
           <BaseIcon name="alert-circle" :size="16" /><span>{{ errorMessage }}</span>
@@ -316,33 +329,29 @@ async function submitModal(): Promise<void> {
             <template v-else>
               <div class="form-grid-2">
                 <div class="field-group">
-                  <label :for="nodeSelectId" class="field-label">Target Node (Cross-Node Allowed)</label>
-                  <select
+                  <label :for="nodeSelectId" class="field-label">Target Node</label>
+                  <USelect
                     :id="nodeSelectId"
                     v-model="targetNodeId"
+                    :items="targetNodeItems"
+                    value-key="value"
+                    label-key="label"
                     data-testid="restore-target-node"
-                    class="select select-sm"
-                  >
-                    <option
-                      v-if="run && !hosts.some((h) => h.id === (policy?.node_id ?? run?.node_id))"
-                      :value="policy?.node_id ?? run.node_id"
-                    >
-                      {{ (policy?.node_id ?? run.node_id).slice(0, 8) }} (Source Node)
-                    </option>
-                    <option v-for="h in hosts" :key="h.id" :value="h.id">
-                      {{ h.hostname }}{{ h.id === (policy?.node_id ?? run?.node_id) ? ' (Source)' : '' }}
-                    </option>
-                  </select>
+                    size="sm"
+                    class="w-full"
+                    :ui="{ ...MODAL_SELECT_UI }"
+                    aria-label="Target Node"
+                  />
                 </div>
 
                 <div class="field-group">
-                  <label :for="overrideId" class="field-label">Clone Target Override (Optional)</label>
+                  <label :for="overrideId" class="field-label">Clone Target Override</label>
                   <input
                     :id="overrideId"
                     v-model="targetOverride"
                     data-testid="restore-target-override"
                     type="text"
-                    class="input input-sm font-mono"
+                    class="input font-mono"
                     :placeholder="policy?.target_path_or_db ?? 'Leave blank for in-place'"
                     :aria-invalid="Boolean(targetOverrideError)"
                     :aria-describedby="targetOverrideError ? overrideErrId : undefined"
@@ -351,14 +360,15 @@ async function submitModal(): Promise<void> {
               </div>
               <span v-if="targetOverrideError" :id="overrideErrId" class="field-err">{{ targetOverrideError }}</span>
 
-              <label v-if="!dryRun" class="check-row" :for="preSnapId">
+              <label v-if="!dryRun" class="switch-card" :for="preSnapId">
+                <span>Create Pre-Restore Safety Snapshot</span>
                 <input
                   :id="preSnapId"
                   v-model="createPreRestoreSnapshot"
                   data-testid="restore-pre-snapshot-checkbox"
                   type="checkbox"
+                  class="ui-switch"
                 />
-                <span>Create Pre-Restore Safety Snapshot before live overwrite (enables 1-Click Rollback)</span>
               </label>
             </template>
           </fieldset>
@@ -400,13 +410,13 @@ async function submitModal(): Promise<void> {
             </div>
 
             <div class="field-group">
-              <label :for="srefId" class="field-label">Secret Ref Override (Optional env:VAR_NAME)</label>
+              <label :for="srefId" class="field-label">Secret Ref Override</label>
               <input
                 :id="srefId"
                 v-model="secretRefOverride"
                 data-testid="restore-secret-ref"
                 type="text"
-                class="input input-sm font-mono"
+                class="input font-mono"
                 placeholder="env:PG_RESTORE_DSN"
                 :aria-invalid="Boolean(secretRefError)"
                 :aria-describedby="secretRefError ? srefErrId : undefined"
@@ -415,46 +425,45 @@ async function submitModal(): Promise<void> {
             </div>
 
             <div class="field-group">
-              <label :for="privKeyId" class="field-label">Transient X25519 Private Key (Never Stored)</label>
-              <div class="key-wrap">
+              <label :for="privKeyId" class="field-label">X25519 Private Key</label>
+              <div class="input-secret-group">
                 <input
                   :id="privKeyId"
                   v-model="x25519PrivateKey"
                   data-testid="restore-private-key"
                   :type="revealKey ? 'text' : 'password'"
-                  class="input input-sm font-mono key-input"
+                  class="input font-mono"
                   autocomplete="off"
-                  placeholder="64-char hex or base64 X25519 private key"
+                  placeholder="64-char hex or base64 (never stored)"
                   :aria-invalid="Boolean(privKeyError)"
                   :aria-describedby="privKeyError ? privKeyErrId : undefined"
                 />
                 <button
                   type="button"
-                  class="btn btn-ghost btn-xs reveal-btn"
+                  class="input-secret-btn"
                   :aria-label="revealKey ? 'Hide private key' : 'Reveal private key'"
+                  :aria-pressed="revealKey"
                   @click="revealKey = !revealKey"
                 >
-                  <BaseIcon :name="revealKey ? 'eye-off' : 'eye'" :size="15" />
+                  <BaseIcon :name="revealKey ? 'eye-off' : 'eye'" :size="14" />
                 </button>
               </div>
-              <span class="sub-copy">Held strictly in local component memory and wiped immediately on submit or close.</span>
               <span v-if="privKeyError" :id="privKeyErrId" class="field-err">{{ privKeyError }}</span>
             </div>
 
             <div v-if="showFourEyesInput" class="field-group">
-              <label :for="approvalId" class="field-label">4-Eyes Approval Request ID (X-Approval-Request-Id)</label>
+              <label :for="approvalId" class="field-label">4-Eyes Approval Request ID</label>
               <input
                 :id="approvalId"
                 v-model="approvalRequestId"
                 data-testid="restore-approval-request-id"
                 type="text"
-                class="input input-sm font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
+                class="input font-mono"
+                placeholder="Approved 4-Eyes Request UUID"
                 autocomplete="off"
                 :aria-invalid="Boolean(approvalError)"
                 :aria-describedby="approvalError ? approvalErrId : undefined"
               />
-              <span class="sub-copy">Required by workspace 4-Eyes governance for live restore and rollback execution.</span>
               <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
             </div>
           </fieldset>
@@ -493,18 +502,18 @@ async function submitModal(): Promise<void> {
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-sub { margin-top: 4px; font-size: 11px; color: var(--text-muted); word-break: break-all; }
 .modal-alert { margin-top: 12px; }
-.rst-form { margin-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+.rst-form { margin-top: 16px; display: flex; flex-direction: column; gap: 16px; }
 .layer-fieldset {
   margin: 0;
   padding: 0;
   border: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .layer-legend {
   width: 100%;
-  padding: 0 0 6px;
+  padding: 0 0 8px;
   border-bottom: 1px solid var(--color-border-strong);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -513,12 +522,12 @@ async function submitModal(): Promise<void> {
   letter-spacing: 0.05em;
   color: var(--text-muted);
 }
-.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .rollback-summary {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
+  gap: 8px;
+  padding: 12px;
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
   border: 1px solid var(--color-border-subtle);
@@ -528,8 +537,8 @@ async function submitModal(): Promise<void> {
 .radio-card {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px;
+  gap: 12px;
+  padding: 12px;
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--rounded-md);
   background-color: var(--bg-surface);
@@ -539,7 +548,7 @@ async function submitModal(): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-radius: var(--rounded-md);
   background-color: var(--color-status-warning-bg);
   border: 1px solid var(--color-status-warning-border);
@@ -553,13 +562,9 @@ async function submitModal(): Promise<void> {
   gap: 8px;
   flex-wrap: wrap;
 }
-.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.key-wrap { position: relative; }
-.key-input { padding-right: 38px; }
-.reveal-btn { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }
 }

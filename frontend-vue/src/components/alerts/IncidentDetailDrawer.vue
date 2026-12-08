@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import type { IncidentDto } from '@/api/alerts';
 import { useAuthStore } from '@/stores/authStore';
+import CopyButton from '@/components/common/CopyButton.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import IncidentRcaPanel from '@/components/alerts/IncidentRcaPanel.vue';
 import { capitalizeLabel, formatActorReference, formatUtcTimestamp } from '@/utils/format';
 
 const auth = useAuthStore();
@@ -64,7 +66,10 @@ function ackActor(actorId: string | null) {
         </div>
         <div class="kv-row">
           <dt>Fingerprint</dt>
-          <dd class="font-mono">{{ incident.fingerprint }}</dd>
+          <dd class="font-mono fp-copy-wrap">
+            <span>{{ incident.fingerprint }}</span>
+            <CopyButton :value="incident.fingerprint" size="xs" aria-label="Copy incident fingerprint" />
+          </dd>
         </div>
         <div class="kv-row">
           <dt>Fired At</dt>
@@ -84,18 +89,23 @@ function ackActor(actorId: string | null) {
           <dd class="font-mono">{{ formatUtcTimestamp(incident.resolved_at) }}</dd>
         </div>
       </dl>
+
+      <IncidentRcaPanel
+        :incident="incident"
+        :is-operator-or-higher="isOperatorOrHigher"
+      />
     </div>
 
     <template v-if="incident" #footer>
       <router-link
         :to="incident.node_id ? { path: '/logs', query: { node: incident.node_id } } : { path: '/logs' }"
-        class="btn btn-secondary btn-sm"
+        class="btn btn-secondary"
       >
         View Target Logs
       </router-link>
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
+        class="btn btn-secondary"
         data-testid="drawer-incident-ack-btn"
         :disabled="!isOperatorOrHigher || incident.status !== 'open' || busy"
         @click="emit('ack', incident)"
@@ -104,7 +114,7 @@ function ackActor(actorId: string | null) {
       </button>
       <button
         type="button"
-        class="btn btn-primary btn-sm"
+        class="btn btn-primary"
         data-testid="drawer-incident-resolve-btn"
         :disabled="!isOperatorOrHigher || incident.status === 'resolved' || busy"
         @click="emit('resolve', incident)"
@@ -116,13 +126,23 @@ function ackActor(actorId: string | null) {
 </template>
 
 <style scoped>
-.detail-stack { display: flex; flex-direction: column; gap: 14px; }
-.badge-row { display: flex; align-items: center; gap: 8px; }
-.summary-box { padding: 12px; display: flex; flex-direction: column; gap: 6px; }
-.section-cap { font-size: 11px; color: var(--text-muted); font-weight: 600; }
-.summary-text { font-size: var(--text-body-sm); color: var(--text-primary); }
+.detail-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.badge-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.summary-box {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background-color: var(--surface-2);
+  border-radius: var(--rounded-lg);
+  box-shadow: var(--shadow-card-specular);
+}
+.section-cap { font-size: 11px; color: var(--text-muted); font-weight: 600; letter-spacing: 0.05em; }
+.summary-text { font-size: var(--text-body-sm); color: var(--text-primary); line-height: 1.5; overflow-wrap: anywhere; }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
-.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-row); font-size: var(--text-caption); }
+.kv-row:last-child { border-bottom: 0; padding-bottom: 0; }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; color: var(--text-primary); text-align: right; word-break: break-all; }
+.fp-copy-wrap { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 </style>

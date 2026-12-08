@@ -257,6 +257,25 @@ pub async fn delete_host(
     .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let referenced_by_pg_ha: bool = sqlx::query_scalar(
+        "SELECT EXISTS(\
+            SELECT 1 FROM pg_ha_clusters \
+            WHERE workspace_id = $1 \
+              AND (primary_node_id = $2 OR standby_node_ids @> jsonb_build_array($2::text))\
+        )",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .bind(node_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    if referenced_by_pg_ha {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "host is still referenced by a PostgreSQL HA cluster; remove it from PG HA first",
+        ));
+    }
+
     let deleted_hostname: Option<String> = sqlx::query_scalar(
         "DELETE FROM nodes WHERE id = $1 AND workspace_id = $2 RETURNING hostname",
     )

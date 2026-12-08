@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { ClusterSummaryDto } from '@/api/hosts';
 import { listHelmReleases, type HelmReleaseSummaryDto } from '@/api/k8sExtended';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
@@ -12,6 +13,9 @@ import {
   helmStatusTone,
   isAbortError,
 } from '@/utils/format';
+import { PAGE_SELECT_UI } from '@/utils/selectUi';
+
+const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const props = withDefaults(
   defineProps<{
@@ -191,34 +195,48 @@ defineExpose({ refresh: loadReleases });
 
 <template>
   <div class="helm-tab">
-    <div v-if="k8sClusters.length === 0" class="empty-k8s-panel">
-      <h2 class="empty-head">No Kubernetes Cluster Configured</h2>
-      <p class="empty-sub">Register a Direct (:6443 / EKS) or Agent Tunnel Relay Kubernetes cluster in Nodes &amp; Clusters to inspect Helm v3 releases.</p>
-      <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
-    </div>
+    <EmptyState
+      v-if="k8sClusters.length === 0"
+      icon="layers"
+      title="No Kubernetes Cluster Configured"
+      description="Configure a Kubernetes cluster in Nodes & Clusters."
+    >
+      <template #actions>
+        <router-link to="/hosts?tab=clusters" class="btn btn-secondary btn-sm">Configure Cluster</router-link>
+      </template>
+    </EmptyState>
 
     <template v-else>
       <FilterToolbar v-model:search="search" search-placeholder="Search Helm releases or charts...">
         <template #filters>
-          <select
+          <USelectMenu
             v-model="targetClusterId"
+            :items="k8sClusters.map((c) => ({ value: c.id, label: c.name }))"
+            value-key="value"
+            label-key="label"
+            :search-input="k8sClusters.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="helm-cluster-select"
-            class="select select-sm filter-sel"
             aria-label="Helm cluster filter"
-            @change="loadReleases"
-          >
-            <option v-for="c in k8sClusters" :key="c.id" :value="c.id">{{ c.name }}</option>
-          </select>
-          <select
+            :ui="pageSelectUi"
+            @update:model-value="loadReleases"
+          />
+          <USelectMenu
             v-model="namespaceFilter"
+            :items="[{ value: 'all', label: 'All Namespaces' }, ...availableNamespaces.map((ns) => ({ value: ns, label: ns }))]"
+            value-key="value"
+            label-key="label"
+            :search-input="availableNamespaces.length > 5"
+            size="sm"
+            color="neutral"
+            variant="outline"
             data-testid="helm-ns-select"
-            class="select select-sm filter-sel font-mono"
             aria-label="Helm namespace filter"
-            @change="loadReleases"
-          >
-            <option value="all">All Namespaces</option>
-            <option v-for="ns in availableNamespaces" :key="ns" :value="ns">{{ ns }}</option>
-          </select>
+            :ui="pageSelectUi"
+            @update:model-value="loadReleases"
+          />
         </template>
       </FilterToolbar>
 
@@ -229,9 +247,16 @@ defineExpose({ refresh: loadReleases });
         :loading="loading"
         :error="loadError"
         empty-title="No Helm v3 releases found"
-        empty-description="No sh.helm.release.v1 Secrets matched the selected cluster and namespace."
+        empty-description="No Helm releases match this cluster and namespace."
         @retry="loadReleases"
       >
+        <template #empty>
+          <EmptyState
+            icon="lucide:package"
+            title="No Helm v3 releases found"
+            description="No Helm releases match this cluster and namespace."
+          />
+        </template>
         <template #cell-name="{ row }">
           <span class="font-semibold">{{ asRelease(row).name }}</span>
         </template>
@@ -275,20 +300,6 @@ defineExpose({ refresh: loadReleases });
 </template>
 
 <style scoped>
-.helm-tab { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.filter-sel { width: auto; min-width: 140px; }
+.helm-tab { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .sub-cap { font-size: 11px; color: var(--text-muted); }
-.empty-k8s-panel {
-  padding: 28px 18px;
-  background-color: var(--surface-1);
-  border: 1px dashed var(--color-border-strong);
-  border-radius: var(--rounded-lg);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-}
-.empty-head { font-size: var(--text-title-sm); font-weight: 600; }
-.empty-sub { max-width: 520px; font-size: var(--text-body-sm); color: var(--text-secondary); }
 </style>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { BackupPolicyDto } from '@/api/backups';
+import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import { backupDestLabel, backupDriverLabel } from '@/utils/format';
@@ -87,14 +88,20 @@ function driverMetaTags(pol: BackupPolicyDto): string {
       :rows="(filteredPolicies as unknown as Record<string, unknown>[])"
       :loading="loading"
       :error="error"
-      empty-title="No backup policies configured"
-      empty-description="Define encrypted PostgreSQL, MySQL/MariaDB, MongoDB, Valkey, or Volume Directory policies referencing env:VAR_NAME secrets."
       @retry="emit('retry')"
     >
-      <template #empty-actions>
-        <button v-if="isAdmin" type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
-          New Backup Policy
-        </button>
+      <template #empty>
+        <EmptyState
+          icon="shield"
+          title="No backup policies configured"
+          description="Create encrypted policies using env:* secret refs."
+        >
+          <template v-if="isAdmin" #actions>
+            <button type="button" class="btn btn-secondary btn-sm" @click="emit('create')">
+              New Backup Policy
+            </button>
+          </template>
+        </EmptyState>
       </template>
 
       <template #cell-name="{ row }">
@@ -136,11 +143,11 @@ function driverMetaTags(pol: BackupPolicyDto): string {
           :disabled="!isAdmin || busyPolicyId === asPolicy(row).id"
           @click="emit('toggle-enabled', asPolicy(row))"
         >
-          <span class="switch-thumb" />
+          <span class="switch-track"><span class="switch-thumb" /></span>
         </button>
       </template>
       <template #cell-actions="{ row }">
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button
             v-if="isOperatorOrHigher"
             type="button"
@@ -178,7 +185,7 @@ function driverMetaTags(pol: BackupPolicyDto): string {
           {{ backupDriverLabel(asPolicy(row).driver) }} · {{ backupDestLabel(asPolicy(row).dest_kind) }} · {{ asPolicy(row).cron_expr }}
         </div>
         <div class="sub-copy font-mono">{{ asPolicy(row).target_path_or_db }} · {{ formatGfsSummary(asPolicy(row)) }}</div>
-        <div class="row-actions">
+        <div class="row-actions mobile-actions">
           <button
             v-if="isOperatorOrHigher"
             type="button"
@@ -208,15 +215,25 @@ function driverMetaTags(pol: BackupPolicyDto): string {
 
 <style scoped>
 .tab-stack { display: flex; flex-direction: column; gap: 12px; }
-.cell-col { display: flex; flex-direction: column; gap: 2px; }
+.cell-col { display: flex; flex-direction: column; gap: 4px; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.mobile-actions { justify-content: flex-start; }
 .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .switch-btn {
+  min-width: 36px; min-height: 24px; padding: 2px 0; border: 0; border-radius: 999px;
+  background: transparent; display: inline-flex; align-items: center; justify-content: center;
+}
+.switch-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
+.switch-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.switch-track {
   width: 36px; height: 20px; padding: 2px; border-radius: 999px;
-  border: 1px solid var(--color-border-strong); background-color: var(--color-surface-inset);
+  border: 1px solid var(--color-border-strong); background-color: var(--bg-field);
   display: inline-flex; align-items: center; transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.switch-btn.is-on { background-color: var(--color-primary); border-color: var(--color-primary); justify-content: flex-end; }
-.switch-thumb { width: 14px; height: 14px; border-radius: 50%; background-color: var(--color-primary-contrast); }
+.switch-btn.is-on .switch-track { background-color: var(--color-primary); border-color: var(--color-primary); justify-content: flex-end; }
+.switch-thumb { width: 14px; height: 14px; border-radius: 50%; background-color: var(--color-primary-contrast); box-shadow: var(--shadow-xs); }
+@media (max-width: 767.98px) {
+  .switch-btn { min-width: 44px; min-height: 44px; }
+}
 </style>

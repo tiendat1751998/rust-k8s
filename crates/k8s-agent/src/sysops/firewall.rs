@@ -1,6 +1,7 @@
 //! Host firewall inspection & UFW rule mutation with unconditional anti-lockout guard and SHA-256 fingerprint CAS.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -504,22 +505,29 @@ fn parse_ufw_rule_body(
     );
     let rule_fingerprint = sha256_hex(canonical.as_bytes());
 
+    let raw_sanitized = sanitize_single_line(body, 512);
+    if raw_sanitized.is_empty() {
+        return None;
+    }
+    let from_sanitized = sanitize_single_line(&from_clean, 128);
+    let to_sanitized = sanitize_single_line(&to_clean, 128);
+
     Some(FirewallRuleDto {
         number: Some(number),
         action,
         direction,
         protocol,
         port_spec,
-        from: if from_clean.is_empty() {
+        from: if from_sanitized.is_empty() {
             "Anywhere".to_owned()
         } else {
-            sanitize_single_line(&from_clean, 128)
+            from_sanitized
         },
-        to: (!to_clean.is_empty()).then(|| sanitize_single_line(&to_clean, 128)),
+        to: (!to_sanitized.is_empty()).then_some(to_sanitized),
         interface,
         v6,
         comment,
-        raw: sanitize_single_line(body, 512),
+        raw: raw_sanitized,
         rule_fingerprint,
         protected,
     })
@@ -622,25 +630,86 @@ fn strip_interface_clause(segment: &str) -> (String, Option<String>) {
         if idx + 2 < tokens.len() {
             kept.extend_from_slice(&tokens[idx + 2..]);
         }
-        return (kept.join(" "), Some(sanitize_single_line(iface, 64)));
+        let clean_iface = sanitize_single_line(iface, 64);
+        return (
+            kept.join(" "),
+            (!clean_iface.is_empty()).then_some(clean_iface),
+        );
     }
     (segment.to_owned(), None)
 }
 
+fn is_ip_or_cidr(tok: &str) -> bool {
+    if tok.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((ip_part, prefix_part)) = tok.split_once('/')
+        && !prefix_part.contains('/')
+        && let Ok(ip) = ip_part.parse::<IpAddr>()
+        && let Ok(prefix) = prefix_part.parse::<u8>()
+    {
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        return prefix <= max_prefix;
+    }
+    false
+}
+
 fn parse_to_port_and_proto(to_clean: &str) -> (String, FirewallProtocol) {
-    let first = to_clean.split_whitespace().next().unwrap_or("any");
+    let tokens: Vec<&str> = to_clean.split_whitespace().collect();
+    if tokens.is_empty() {
+        return ("any".to_owned(), FirewallProtocol::Any);
+    }
+
+    let remaining = if is_ip_or_cidr(tokens[0]) {
+        &tokens[1..]
+    } else {
+        &tokens[..]
+    };
+    let Some(&first) = remaining.first() else {
+        // Destination IP/CIDR without a port restriction covers ALL ports — fail-safe as "any".
+        return ("any".to_owned(), FirewallProtocol::Any);
+    };
     if first.eq_ignore_ascii_case("anywhere") || first.eq_ignore_ascii_case("any") {
         return ("any".to_owned(), FirewallProtocol::Any);
     }
-    if let Some((port_part, proto_part)) = first.rsplit_once('/') {
-        let proto = match proto_part.to_ascii_lowercase().as_str() {
-            "tcp" => FirewallProtocol::Tcp,
-            "udp" => FirewallProtocol::Udp,
-            _ => FirewallProtocol::Any,
+    if remaining.len() == 1
+        || first.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || first.contains('/')
+    {
+        if let Some((port_part, proto_part)) = first.rsplit_once('/') {
+            let proto = match proto_part.to_ascii_lowercase().as_str() {
+                "tcp" => FirewallProtocol::Tcp,
+                "udp" => FirewallProtocol::Udp,
+                _ => FirewallProtocol::Any,
+            };
+            let clean_port = sanitize_single_line(port_part, 64);
+            let spec = if clean_port.is_empty() {
+                "any".to_owned()
+            } else {
+                clean_port
+            };
+            return (spec, proto);
+        }
+        let clean = sanitize_single_line(first, 64);
+        let spec = if clean.is_empty() {
+            "any".to_owned()
+        } else {
+            clean
         };
-        return (sanitize_single_line(port_part, 64), proto);
+        return (spec, FirewallProtocol::Any);
     }
-    (sanitize_single_line(first, 64), FirewallProtocol::Any)
+
+    // Preserve multi-word UFW application profiles such as "Nginx Full", "Apache Secure", "WWW Full".
+    let joined = sanitize_single_line(&remaining.join(" "), 64);
+    let spec = if joined.is_empty() {
+        "any".to_owned()
+    } else {
+        joined
+    };
+    (spec, FirewallProtocol::Any)
 }
 
 fn rule_covers_protected_port(
@@ -651,18 +720,31 @@ fn rule_covers_protected_port(
     if !matches!(proto, FirewallProtocol::Tcp | FirewallProtocol::Any) {
         return false;
     }
-    let lower = port_spec.trim().to_ascii_lowercase();
-    if lower == "any" || lower == "anywhere" {
+    let normalized = port_spec
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "any" || normalized == "anywhere" {
         return !protected_tcp_ports.is_empty();
     }
-    if lower == "ssh" || lower == "openssh" {
+    if normalized == "ssh" || normalized == "openssh" {
         return protected_tcp_ports.contains(&22);
     }
-    if lower == "https" {
+    if matches!(
+        normalized.as_str(),
+        "https"
+            | "nginx full"
+            | "nginx https"
+            | "apache full"
+            | "apache secure"
+            | "www full"
+            | "www secure"
+    ) {
         return protected_tcp_ports.contains(&443);
     }
     let protected_slice: Vec<u16> = protected_tcp_ports.iter().copied().collect();
-    for part in lower.split(',') {
+    for part in normalized.split(',') {
         let p = part.trim();
         if let Ok((start, end)) = validate_firewall_port_spec(p)
             && port_range_overlaps_protected(start, end, proto, &protected_slice).is_some()
@@ -710,7 +792,14 @@ pub fn parse_nft_ruleset(raw: &str, protected_tcp_ports: &BTreeSet<u16>) -> Vec<
         } else {
             FirewallProtocol::Any
         };
-        let port_spec = extract_nft_dport(&lower).unwrap_or_else(|| "any".to_owned());
+        let port_spec = extract_nft_dport(&lower)
+            .map(|p| sanitize_single_line(&p, 64))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "any".to_owned());
+        let raw_sanitized = sanitize_single_line(trimmed, 512);
+        if raw_sanitized.is_empty() {
+            continue;
+        }
         let protected = rule_covers_protected_port(&port_spec, protocol, protected_tcp_ports);
         let fp = sha256_hex(format!("nft|v1|{trimmed}").as_bytes());
         out.push(FirewallRuleDto {
@@ -724,7 +813,7 @@ pub fn parse_nft_ruleset(raw: &str, protected_tcp_ports: &BTreeSet<u16>) -> Vec<
             interface: None,
             v6: lower.contains("ip6 "),
             comment: None,
-            raw: sanitize_single_line(trimmed, 512),
+            raw: raw_sanitized,
             rule_fingerprint: fp,
             protected,
         });
@@ -784,11 +873,17 @@ pub fn parse_iptables_rules(
                     i += 2;
                 }
                 "--dport" | "--dports" if i + 1 < tokens.len() => {
-                    port_spec = sanitize_single_line(tokens[i + 1], 64);
+                    let clean = sanitize_single_line(tokens[i + 1], 64);
+                    if !clean.is_empty() {
+                        port_spec = clean;
+                    }
                     i += 2;
                 }
                 "-s" if i + 1 < tokens.len() => {
-                    from = sanitize_single_line(tokens[i + 1], 128);
+                    let clean = sanitize_single_line(tokens[i + 1], 128);
+                    if !clean.is_empty() {
+                        from = clean;
+                    }
                     i += 2;
                 }
                 "-j" if i + 1 < tokens.len() => {
@@ -802,6 +897,11 @@ pub fn parse_iptables_rules(
                 _ => i += 1,
             }
         }
+        let raw_sanitized = sanitize_single_line(trimmed, 512);
+        if raw_sanitized.is_empty() {
+            continue;
+        }
+        let to_sanitized = sanitize_single_line(chain, 64);
         let protected = rule_covers_protected_port(&port_spec, protocol, protected_tcp_ports);
         let fp = sha256_hex(format!("ipt|v1|{trimmed}").as_bytes());
         out.push(FirewallRuleDto {
@@ -811,11 +911,11 @@ pub fn parse_iptables_rules(
             protocol,
             port_spec,
             from,
-            to: Some(sanitize_single_line(chain, 64)),
+            to: (!to_sanitized.is_empty()).then_some(to_sanitized),
             interface: None,
             v6: false,
             comment: None,
-            raw: sanitize_single_line(trimmed, 512),
+            raw: raw_sanitized,
             rule_fingerprint: fp,
             protected,
         });

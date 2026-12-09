@@ -13,6 +13,8 @@ use common::{
 
 use crate::host_telemetry::{ParsedPidStat, parse_proc_pid_stat};
 
+use super::sanitize_single_line;
+
 const CRITICAL_PROCESS_NAMES: &[&str] = &[
     "init",
     "systemd",
@@ -29,6 +31,18 @@ pub fn is_protected_process_comm(comm: &str) -> bool {
     CRITICAL_PROCESS_NAMES.contains(&lower.as_str())
         || lower.starts_with("systemd-")
         || lower.starts_with("openssh")
+        || lower.starts_with("dbus-")
+        || lower.starts_with("sshd")
+}
+
+/// Sanitizes `/proc/<pid>/stat` process `comm` into a safe single-line label with `"unknown"` fallback.
+pub fn sanitize_process_name(raw: &str) -> String {
+    let cleaned = sanitize_single_line(raw, 256);
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Validates critical PID denylist + `/proc/<pid>/stat` `start_time_ticks` CAS, then delivers POSIX signal via `rustix`.
@@ -102,6 +116,7 @@ fn verify_target_process(
     req: SignalHostProcessRequest,
 ) -> Result<(ParsedPidStat, u64), (ErrorCode, String)> {
     let parsed = read_pid_stat(proc_root, req.pid)?;
+    let safe_name = sanitize_process_name(&parsed.name);
     if parsed.pid <= 1
         || parsed.pid == std::process::id()
         || parsed.pid == 2
@@ -111,8 +126,8 @@ fn verify_target_process(
         return Err((
             ErrorCode::Forbidden,
             format!(
-                "signaling kernel thread or protected PID {} (`{}`) is permanently forbidden",
-                parsed.pid, parsed.name
+                "signaling kernel thread or protected PID {} (`{safe_name}`) is permanently forbidden",
+                parsed.pid
             ),
         ));
     }
@@ -120,8 +135,8 @@ fn verify_target_process(
         return Err((
             ErrorCode::Forbidden,
             format!(
-                "signaling critical daemon `{}` (PID {}) is permanently forbidden",
-                parsed.name, parsed.pid
+                "signaling critical daemon `{safe_name}` (PID {}) is permanently forbidden",
+                parsed.pid
             ),
         ));
     }
@@ -183,7 +198,7 @@ fn verify_and_signal_blocking(proc_root: &Path, req: SignalHostProcessRequest) -
         match kill_process(rustix_pid, rustix_sig) {
             Ok(()) => AgentResponse::HostProcessSignaled(HostProcessSignaled {
                 pid: req.pid,
-                name: parsed.name,
+                name: sanitize_process_name(&parsed.name),
                 signal: req.signal,
                 start_time_ticks: actual_ticks,
                 signaled_at: Utc::now(),

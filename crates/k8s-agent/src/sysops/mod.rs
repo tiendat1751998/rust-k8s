@@ -2,6 +2,7 @@
 
 pub mod firewall;
 pub mod nginx;
+pub mod nginx_parse;
 pub mod packages;
 pub mod process;
 pub mod schedules;
@@ -305,8 +306,10 @@ pub(crate) async fn run_sysops_command(
         }
     };
 
-    let out_raw = InStreamRedactor::redact_str(&String::from_utf8_lossy(&out_bytes));
-    let err_raw = InStreamRedactor::redact_str(&String::from_utf8_lossy(&err_bytes));
+    let out_raw =
+        InStreamRedactor::redact_str(&String::from_utf8_lossy(&out_bytes)).replace('\0', "");
+    let err_raw =
+        InStreamRedactor::redact_str(&String::from_utf8_lossy(&err_bytes)).replace('\0', "");
     let (stdout, out_redacted_trunc) = cap_utf8_str(&out_raw, MAX_SYSOPS_OUTPUT_BYTES);
     let (stderr, err_redacted_trunc) = cap_utf8_str(&err_raw, MAX_SYSOPS_OUTPUT_BYTES);
 

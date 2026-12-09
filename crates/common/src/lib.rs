@@ -73,7 +73,7 @@ pub use sysops::{
     validate_cron_command, validate_cron_schedule, validate_cron_username,
     validate_debian_package_name, validate_firewall_comment, validate_firewall_port_spec,
     validate_firewall_rule_fingerprint, validate_firewall_source_cidr, validate_managed_cron_slug,
-    validate_nginx_vhost_name,
+    validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
 };
 pub use systemd_units::{
     DEFAULT_SYSTEMD_UNITS_LIMIT, ListSystemdUnitsRequest, MAX_SYSTEMD_SEARCH_LEN,

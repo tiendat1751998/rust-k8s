@@ -47,7 +47,8 @@ pub use nginx::{
     ApplyHostNginxVhostRequest, DeleteHostNginxVhostRequest, HostNginxSnapshot,
     HostNginxVhostApplied, HostNginxVhostContent, HostNginxVhostDeleted, InspectHostNginxRequest,
     NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed, NginxRevisionChangeKind,
-    NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest, validate_nginx_vhost_name,
+    NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest,
+    validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
 };
 pub use packages::{
     AptUpgradeMode, HostPackageUpdateDto, HostPackagesOpResult, HostPackagesSnapshot,

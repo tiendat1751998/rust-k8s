@@ -11,37 +11,33 @@ use chrono::{DateTime, Utc};
 use common::{
     AgentResponse, ApplyHostNginxVhostRequest, DeleteHostNginxVhostRequest, ErrorCode,
     HostNginxSnapshot, HostNginxVhostApplied, HostNginxVhostContent, HostNginxVhostDeleted,
-    InStreamRedactor, MAX_NGINX_VHOST_BYTES, MAX_NGINX_VHOSTS, MAX_SYSOPS_RESPONSE_FRAME_BYTES,
-    NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed, NginxRevisionChangeKind,
-    NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest, inspect_pem_certificates,
-    sha256_hex, validate_nginx_vhost_name,
+    InStreamRedactor, MAX_NGINX_VHOST_BYTES, MAX_NGINX_VHOSTS, MAX_SYSOPS_OUTPUT_BYTES,
+    MAX_SYSOPS_RESPONSE_FRAME_BYTES, NginxConfigTestFailed, NginxRevisionChangeKind,
+    NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest, sha256_hex,
+    validate_nginx_vhost_name,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::config::SysOpsAgentConfig;
 use crate::config::sysops::{
-    NGINX_CERT_CRITICAL_DAYS, NGINX_CERT_MAX_BYTES, NGINX_CERT_WARN_DAYS,
     NGINX_RELOAD_STEP_TIMEOUT, NGINX_TEST_STEP_TIMEOUT, SYSOPS_DEFAULT_FILE_MODE,
 };
 
+pub use super::nginx_parse::{
+    ParsedNginxDirectives, inspect_ssl_cert_pem_path, parse_nginx_version,
+    parse_nginx_vhost_directives,
+};
 use super::{
-    SysOpsCmdError, busy_err, combine_bounded_output, run_sysops_command, sanitize_single_line,
+    SysOpsCmdError, busy_err, cap_utf8_str, combine_bounded_output, run_sysops_command,
+    sanitize_single_line, truncate_utf8_bytes,
 };
 
 const NGINX_TMP_PREFIX: &str = ".k8sagents-tmp-";
 
-/// Parsed non-secret directive summary extracted from a single Nginx vhost file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedNginxDirectives {
-    pub server_names: Vec<String>,
-    pub listens: Vec<String>,
-    pub proxy_passes: Vec<String>,
-    pub ssl_cert_paths: Vec<String>,
-}
-
 struct ReadVhostBytes {
     bytes: Vec<u8>,
+    mode_bits: u32,
     modified_at: Option<DateTime<Utc>>,
 }
 
@@ -217,15 +213,17 @@ pub async fn apply_host_nginx_vhost(
             let layout = snapshot.layout;
             let path_str = snapshot.target_path.to_string_lossy().into_owned();
             let (rolled_back, restore_error) = restore_snapshot_async(snapshot).await;
-            return AgentResponse::NginxConfigTestFailed(NginxConfigTestFailed {
+            let mut failed = NginxConfigTestFailed {
                 name: req.name,
                 layout,
                 path: path_str,
                 exit_code: res.exit_code,
-                stderr: stderr_out,
+                stderr: sanitize_output_block(&stderr_out),
                 rolled_back,
                 restore_error,
-            });
+            };
+            bound_nginx_test_failed(&mut failed);
+            return AgentResponse::NginxConfigTestFailed(failed);
         }
         Err(err) => {
             let layout = snapshot.layout;
@@ -238,15 +236,17 @@ pub async fn apply_host_nginx_vhost(
                 }
                 SysOpsCmdError::Spawn(m) => m,
             };
-            return AgentResponse::NginxConfigTestFailed(NginxConfigTestFailed {
+            let mut failed = NginxConfigTestFailed {
                 name: req.name,
                 layout,
                 path: path_str,
                 exit_code: -1,
-                stderr: err_msg,
+                stderr: sanitize_output_block(&err_msg),
                 rolled_back,
                 restore_error,
-            });
+            };
+            bound_nginx_test_failed(&mut failed);
+            return AgentResponse::NginxConfigTestFailed(failed);
         }
     };
 
@@ -256,7 +256,7 @@ pub async fn apply_host_nginx_vhost(
     let reload_args = vec!["reload".to_owned(), "nginx".to_owned()];
     match run_sysops_command(cfg, systemctl, &reload_args, &[], reload_timeout).await {
         Ok(res) if res.success => {
-            let applied = HostNginxVhostApplied {
+            let mut applied = HostNginxVhostApplied {
                 name: req.name,
                 layout: snapshot.layout,
                 path: snapshot.target_path.to_string_lossy().into_owned(),
@@ -265,10 +265,11 @@ pub async fn apply_host_nginx_vhost(
                 sha256: new_sha256,
                 previous_sha256: snapshot.prev_sha256,
                 bytes_written: req.content.len() as u64,
-                test_output,
+                test_output: sanitize_output_block(&test_output),
                 reloaded: true,
                 applied_at: Utc::now(),
             };
+            bound_nginx_applied(&mut applied);
             AgentResponse::HostNginxVhostApplied(applied)
         }
         Ok(res) => {
@@ -354,15 +355,17 @@ pub async fn delete_host_nginx_vhost(
             let layout = snapshot.layout;
             let path_str = snapshot.target_path.to_string_lossy().into_owned();
             let (rolled_back, restore_error) = restore_snapshot_async(snapshot).await;
-            return AgentResponse::NginxConfigTestFailed(NginxConfigTestFailed {
+            let mut failed = NginxConfigTestFailed {
                 name: req.name,
                 layout,
                 path: path_str,
                 exit_code: res.exit_code,
-                stderr: stderr_out,
+                stderr: sanitize_output_block(&stderr_out),
                 rolled_back,
                 restore_error,
-            });
+            };
+            bound_nginx_test_failed(&mut failed);
+            return AgentResponse::NginxConfigTestFailed(failed);
         }
         Err(err) => {
             let layout = snapshot.layout;
@@ -375,15 +378,17 @@ pub async fn delete_host_nginx_vhost(
                 }
                 SysOpsCmdError::Spawn(m) => m,
             };
-            return AgentResponse::NginxConfigTestFailed(NginxConfigTestFailed {
+            let mut failed = NginxConfigTestFailed {
                 name: req.name,
                 layout,
                 path: path_str,
                 exit_code: -1,
-                stderr: err_msg,
+                stderr: sanitize_output_block(&err_msg),
                 rolled_back,
                 restore_error,
-            });
+            };
+            bound_nginx_test_failed(&mut failed);
+            return AgentResponse::NginxConfigTestFailed(failed);
         }
     };
 
@@ -392,15 +397,19 @@ pub async fn delete_host_nginx_vhost(
     let systemctl = systemctl_program(cfg);
     let reload_args = vec!["reload".to_owned(), "nginx".to_owned()];
     match run_sysops_command(cfg, systemctl, &reload_args, &[], reload_timeout).await {
-        Ok(res) if res.success => AgentResponse::HostNginxVhostDeleted(HostNginxVhostDeleted {
-            name: req.name,
-            layout: snapshot.layout,
-            path: snapshot.target_path.to_string_lossy().into_owned(),
-            previous_sha256: prev_sha,
-            test_output,
-            reloaded: true,
-            deleted_at: Utc::now(),
-        }),
+        Ok(res) if res.success => {
+            let mut deleted = HostNginxVhostDeleted {
+                name: req.name,
+                layout: snapshot.layout,
+                path: snapshot.target_path.to_string_lossy().into_owned(),
+                previous_sha256: prev_sha,
+                test_output: sanitize_output_block(&test_output),
+                reloaded: true,
+                deleted_at: Utc::now(),
+            };
+            bound_nginx_deleted(&mut deleted);
+            AgentResponse::HostNginxVhostDeleted(deleted)
+        }
         Ok(res) => {
             let (reload_err, _) = combine_bounded_output(&res.stderr, &res.stdout);
             let (rolled_back, restore_error) = restore_snapshot_async(snapshot).await;
@@ -451,9 +460,19 @@ fn format_rollback_note(rolled_back: bool, restore_error: Option<&str>) -> Strin
 async fn restore_snapshot_async(snapshot: VhostRollbackSnapshot) -> (bool, Option<String>) {
     match tokio::task::spawn_blocking(move || restore_vhost_snapshot_blocking(&snapshot)).await {
         Ok(Ok(())) => (true, None),
-        Ok(Err(err)) => (false, Some(err)),
-        Err(err) => (false, Some(format!("rollback worker join failed: {err}"))),
+        Ok(Err(err)) => (false, Some(sanitize_output_block(&err))),
+        Err(err) => (
+            false,
+            Some(sanitize_output_block(&format!(
+                "rollback worker join failed: {err}"
+            ))),
+        ),
     }
+}
+
+fn sanitize_output_block(raw: &str) -> String {
+    let redacted = InStreamRedactor::redact_str(raw).replace('\0', "");
+    cap_utf8_str(&redacted, MAX_SYSOPS_OUTPUT_BYTES).0
 }
 
 fn detect_nginx_layout(nginx_dir: &Path) -> NginxVhostLayout {
@@ -548,7 +567,10 @@ fn collect_vhosts_from_dir(
             *truncated = true;
             break;
         }
-        let Ok(ReadVhostBytes { bytes, modified_at }) = read_regular_vhost_bytes(&path) else {
+        let Ok(ReadVhostBytes {
+            bytes, modified_at, ..
+        }) = read_regular_vhost_bytes(&path)
+        else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
@@ -583,7 +605,22 @@ fn read_vhost_blocking(
     req: &ReadHostNginxVhostRequest,
 ) -> Result<HostNginxVhostContent, (ErrorCode, String)> {
     let (layout, target_path, enabled_path) = resolve_vhost_paths(nginx_dir, &req.name, req.layout);
+    if layout == NginxVhostLayout::ConfD && !req.name.ends_with(".conf") {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("nginx conf.d vhost `{}` must end with `.conf`", req.name),
+        ));
+    }
     let ReadVhostBytes { bytes, .. } = read_regular_vhost_bytes(&target_path)?;
+    if bytes.contains(&0) {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!(
+                "nginx vhost `{}` contains NUL bytes and cannot be edited as UTF-8 text",
+                target_path.display()
+            ),
+        ));
+    }
     let content = String::from_utf8(bytes.clone()).map_err(|_| {
         (
             ErrorCode::InvalidInput,
@@ -604,7 +641,7 @@ fn read_vhost_blocking(
         Some(ep) => fs::symlink_metadata(ep).is_ok(),
         None => true,
     };
-    Ok(HostNginxVhostContent {
+    let vhost_content = HostNginxVhostContent {
         name: req.name.clone(),
         layout,
         path: target_path.to_string_lossy().into_owned(),
@@ -616,7 +653,11 @@ fn read_vhost_blocking(
         listens: directives.listens,
         proxy_passes: directives.proxy_passes,
         ssl_certs,
-    })
+    };
+    vhost_content
+        .validate()
+        .map_err(|err| (ErrorCode::InvalidInput, err.to_string()))?;
+    Ok(vhost_content)
 }
 
 fn stage_apply_vhost_blocking(
@@ -624,6 +665,12 @@ fn stage_apply_vhost_blocking(
     req: &ApplyHostNginxVhostRequest,
 ) -> Result<(VhostRollbackSnapshot, NginxRevisionChangeKind, String), (ErrorCode, String)> {
     let (layout, target_path, enabled_path) = resolve_vhost_paths(nginx_dir, &req.name, req.layout);
+    if layout == NginxVhostLayout::ConfD && !req.name.ends_with(".conf") {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("nginx conf.d vhost `{}` must end with `.conf`", req.name),
+        ));
+    }
     if layout == NginxVhostLayout::ConfD && !req.enabled {
         return Err((
             ErrorCode::InvalidInput,
@@ -699,6 +746,12 @@ fn stage_delete_vhost_blocking(
     req: &DeleteHostNginxVhostRequest,
 ) -> Result<VhostRollbackSnapshot, (ErrorCode, String)> {
     let (layout, target_path, enabled_path) = resolve_vhost_paths(nginx_dir, &req.name, req.layout);
+    if layout == NginxVhostLayout::ConfD && !req.name.ends_with(".conf") {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("nginx conf.d vhost `{}` must end with `.conf`", req.name),
+        ));
+    }
     let snapshot = capture_rollback_snapshot(layout, &target_path, enabled_path.as_deref())?;
     if !snapshot.existed {
         return Err((
@@ -738,37 +791,16 @@ fn capture_rollback_snapshot(
     target_path: &Path,
     enabled_path: Option<&Path>,
 ) -> Result<VhostRollbackSnapshot, (ErrorCode, String)> {
-    let (existed, prev_bytes, prev_mode, prev_sha256) = match fs::symlink_metadata(target_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err((
-                    ErrorCode::Forbidden,
-                    format!(
-                        "refusing to modify symlink or non-regular vhost `{}`",
-                        target_path.display()
-                    ),
-                ));
-            }
-            let ReadVhostBytes { bytes, .. } = read_regular_vhost_bytes(target_path)?;
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o0777
-            };
-            #[cfg(not(unix))]
-            let mode = SYSOPS_DEFAULT_FILE_MODE;
+    let (existed, prev_bytes, prev_mode, prev_sha256) = match read_regular_vhost_bytes(target_path)
+    {
+        Ok(ReadVhostBytes {
+            bytes, mode_bits, ..
+        }) => {
             let sha = sha256_hex(&bytes);
-            (true, bytes, mode, Some(sha))
+            (true, bytes, mode_bits, Some(sha))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            (false, Vec::new(), SYSOPS_DEFAULT_FILE_MODE, None)
-        }
-        Err(err) => {
-            return Err((
-                ErrorCode::InternalError,
-                format!("failed inspecting vhost `{}`: {err}", target_path.display()),
-            ));
-        }
+        Err((ErrorCode::NotFound, _)) => (false, Vec::new(), SYSOPS_DEFAULT_FILE_MODE, None),
+        Err(err) => return Err(err),
     };
 
     let (prev_enabled, _prev_symlink_target) = match enabled_path {
@@ -818,123 +850,278 @@ fn capture_rollback_snapshot(
     })
 }
 
+fn restore_enabled_state_blocking(
+    snapshot: &VhostRollbackSnapshot,
+    ep: &Path,
+) -> Result<(), String> {
+    if snapshot.prev_enabled {
+        #[cfg(unix)]
+        {
+            let link_target = snapshot
+                .prev_symlink_target
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let name = snapshot
+                        .target_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    format!("../sites-available/{name}")
+                });
+            create_or_replace_symlink_unix(ep, &link_target).map_err(|(_, m)| m)
+        }
+        #[cfg(not(unix))]
+        {
+            let name = snapshot
+                .target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            set_enabled_link_blocking(ep, name, &snapshot.target_path).map_err(|(_, m)| m)
+        }
+    } else if fs::symlink_metadata(ep).is_ok() {
+        remove_enabled_link_blocking(ep).map_err(|(_, m)| m)
+    } else {
+        Ok(())
+    }
+}
+
 fn restore_vhost_snapshot_blocking(snapshot: &VhostRollbackSnapshot) -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
+
     if snapshot.existed {
-        atomic_write_file_blocking(
+        // Restore target file BEFORE symlink so Nginx never observes a dangling link.
+        if let Err((_, msg)) = atomic_write_file_blocking(
             &snapshot.target_path,
             &snapshot.prev_bytes,
             snapshot.prev_mode,
-        )
-        .map_err(|(_, m)| m)?;
-    } else if fs::symlink_metadata(&snapshot.target_path).is_ok() {
-        unlink_regular_file_blocking(&snapshot.target_path).map_err(|(_, m)| m)?;
-    }
-
-    if let Some(ref ep) = snapshot.enabled_path {
-        if snapshot.prev_enabled {
-            #[cfg(unix)]
-            {
-                let link_target = snapshot
-                    .prev_symlink_target
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        let name = snapshot
-                            .target_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        format!("../sites-available/{name}")
-                    });
-                create_or_replace_symlink_unix(ep, &link_target).map_err(|(_, m)| m)?;
-            }
-            #[cfg(not(unix))]
-            {
-                let name = snapshot
-                    .target_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                set_enabled_link_blocking(ep, name, &snapshot.target_path).map_err(|(_, m)| m)?;
-            }
-        } else if fs::symlink_metadata(ep).is_ok() {
-            remove_enabled_link_blocking(ep).map_err(|(_, m)| m)?;
+        ) {
+            errs.push(msg);
+        }
+        if let Some(ref ep) = snapshot.enabled_path
+            && let Err(msg) = restore_enabled_state_blocking(snapshot, ep)
+        {
+            errs.push(msg);
+        }
+    } else {
+        // New vhost rollback: remove sites-enabled symlink FIRST so Nginx never includes a broken file.
+        if let Some(ref ep) = snapshot.enabled_path
+            && let Err(msg) = restore_enabled_state_blocking(snapshot, ep)
+        {
+            errs.push(msg);
+        }
+        if fs::symlink_metadata(&snapshot.target_path).is_ok()
+            && let Err((_, msg)) = unlink_regular_file_blocking(&snapshot.target_path)
+        {
+            errs.push(msg);
         }
     }
-    Ok(())
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
 }
 
 fn read_regular_vhost_bytes(path: &Path) -> Result<ReadVhostBytes, (ErrorCode, String)> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            (
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+        use rustix::io::Errno;
+
+        let Some(parent_dir) = path.parent() else {
+            return Err((
+                ErrorCode::InvalidInput,
+                "nginx vhost lacks parent directory".to_owned(),
+            ));
+        };
+        let Some(file_name) = path.file_name() else {
+            return Err((
+                ErrorCode::InvalidInput,
+                "nginx vhost lacks filename".to_owned(),
+            ));
+        };
+        let dir_fd = openat(
+            CWD,
+            parent_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| match err {
+            Errno::NOENT => (
                 ErrorCode::NotFound,
                 format!("nginx vhost `{}` not found", path.display()),
-            )
-        } else {
-            (
+            ),
+            Errno::LOOP | Errno::NOTDIR | Errno::ACCESS | Errno::PERM => (
+                ErrorCode::Forbidden,
+                format!(
+                    "refusing to open nginx dir `{}`: {err}",
+                    parent_dir.display()
+                ),
+            ),
+            other => (
                 ErrorCode::InternalError,
-                format!("failed statting vhost `{}`: {err}", path.display()),
-            )
-        }
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err((
-            ErrorCode::Forbidden,
-            format!(
-                "refusing to read symlink or non-regular file `{}`",
-                path.display()
+                format!(
+                    "failed opening nginx dir `{}`: {other}",
+                    parent_dir.display()
+                ),
             ),
-        ));
-    }
-    if meta.len() > MAX_NGINX_VHOST_BYTES as u64 {
-        return Err((
-            ErrorCode::InvalidInput,
-            format!(
-                "nginx vhost `{}` exceeds maximum {MAX_NGINX_VHOST_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
-    let file = File::open(path).map_err(|err| {
-        (
-            ErrorCode::InternalError,
-            format!("failed opening vhost `{}`: {err}", path.display()),
+        })?;
+        let fd = openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
         )
-    })?;
-    let mut buf = Vec::new();
-    file.take(MAX_NGINX_VHOST_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| {
+        .map_err(|err| match err {
+            Errno::NOENT => (
+                ErrorCode::NotFound,
+                format!("nginx vhost `{}` not found", path.display()),
+            ),
+            Errno::LOOP | Errno::ISDIR => (
+                ErrorCode::Forbidden,
+                format!(
+                    "refusing to read symlink or non-regular file `{}`",
+                    path.display()
+                ),
+            ),
+            Errno::ACCESS | Errno::PERM => (
+                ErrorCode::Forbidden,
+                format!(
+                    "permission denied reading vhost `{}`: {err}",
+                    path.display()
+                ),
+            ),
+            other => (
+                ErrorCode::InternalError,
+                format!("failed opening vhost `{}`: {other}", path.display()),
+            ),
+        })?;
+        let st = fstat(&fd).map_err(|err| {
             (
                 ErrorCode::InternalError,
-                format!("failed reading vhost `{}`: {err}", path.display()),
+                format!("failed fstatting vhost `{}`: {err}", path.display()),
             )
         })?;
-    if buf.len() > MAX_NGINX_VHOST_BYTES {
-        return Err((
-            ErrorCode::InvalidInput,
-            format!("nginx vhost exceeds {MAX_NGINX_VHOST_BYTES} bytes"),
-        ));
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err((
+                ErrorCode::Forbidden,
+                format!(
+                    "refusing to read symlink or non-regular file `{}`",
+                    path.display()
+                ),
+            ));
+        }
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|err| {
+            (
+                ErrorCode::InternalError,
+                format!("failed reading vhost metadata `{}`: {err}", path.display()),
+            )
+        })?;
+        if meta.len() > MAX_NGINX_VHOST_BYTES as u64 {
+            return Err((
+                ErrorCode::InvalidInput,
+                format!(
+                    "nginx vhost `{}` exceeds maximum {MAX_NGINX_VHOST_BYTES} bytes",
+                    path.display()
+                ),
+            ));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_NGINX_VHOST_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| {
+                (
+                    ErrorCode::InternalError,
+                    format!("failed reading vhost `{}`: {err}", path.display()),
+                )
+            })?;
+        if buf.len() > MAX_NGINX_VHOST_BYTES {
+            return Err((
+                ErrorCode::InvalidInput,
+                format!("nginx vhost exceeds {MAX_NGINX_VHOST_BYTES} bytes"),
+            ));
+        }
+        Ok(ReadVhostBytes {
+            bytes: buf,
+            mode_bits: meta.permissions().mode() & 0o0777,
+            modified_at: DateTime::from_timestamp(meta.mtime(), 0),
+        })
     }
-    #[cfg(unix)]
-    let modified_at = {
-        use std::os::unix::fs::MetadataExt;
-        DateTime::from_timestamp(meta.mtime(), 0)
-    };
-    #[cfg(not(unix))]
-    let modified_at = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .and_then(|s| DateTime::from_timestamp(s, 0));
 
-    Ok(ReadVhostBytes {
-        bytes: buf,
-        modified_at,
-    })
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                (
+                    ErrorCode::NotFound,
+                    format!("nginx vhost `{}` not found", path.display()),
+                )
+            } else {
+                (
+                    ErrorCode::InternalError,
+                    format!("failed statting vhost `{}`: {err}", path.display()),
+                )
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err((
+                ErrorCode::Forbidden,
+                format!(
+                    "refusing to read symlink or non-regular file `{}`",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.len() > MAX_NGINX_VHOST_BYTES as u64 {
+            return Err((
+                ErrorCode::InvalidInput,
+                format!(
+                    "nginx vhost `{}` exceeds maximum {MAX_NGINX_VHOST_BYTES} bytes",
+                    path.display()
+                ),
+            ));
+        }
+        let file = File::open(path).map_err(|err| {
+            (
+                ErrorCode::InternalError,
+                format!("failed opening vhost `{}`: {err}", path.display()),
+            )
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_NGINX_VHOST_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| {
+                (
+                    ErrorCode::InternalError,
+                    format!("failed reading vhost `{}`: {err}", path.display()),
+                )
+            })?;
+        if buf.len() > MAX_NGINX_VHOST_BYTES {
+            return Err((
+                ErrorCode::InvalidInput,
+                format!("nginx vhost exceeds {MAX_NGINX_VHOST_BYTES} bytes"),
+            ));
+        }
+        let modified_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|s| DateTime::from_timestamp(s, 0));
+
+        Ok(ReadVhostBytes {
+            bytes: buf,
+            mode_bits: SYSOPS_DEFAULT_FILE_MODE,
+            modified_at,
+        })
+    }
 }
 
 fn atomic_write_file_blocking(
@@ -1298,183 +1485,52 @@ fn remove_enabled_link_blocking(enabled_path: &Path) -> Result<(), (ErrorCode, S
     }
 }
 
-/// Parses `nginx version: nginx/1.24.0 (...)` from `nginx -v` stderr.
-pub fn parse_nginx_version(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("nginx version:") {
-            let v = sanitize_single_line(rest, 256);
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-/// Parses `server_name`, `listen`, scrubbed `proxy_pass`, and public `ssl_certificate` paths (NEVER `ssl_certificate_key`!).
-pub fn parse_nginx_vhost_directives(content: &str) -> ParsedNginxDirectives {
-    let mut out = ParsedNginxDirectives::default();
-
-    for raw_line in content.lines() {
-        let stripped = strip_nginx_comment(raw_line);
-        for stmt in stripped.split(';') {
-            let tokens: Vec<&str> = stmt.split_whitespace().collect();
-            if tokens.len() < 2 {
-                continue;
-            }
-            let directive = tokens[0].trim_start_matches('{').trim_start_matches('}');
-            let args = &tokens[1..];
-            match directive {
-                "server_name" => {
-                    for &tok in args {
-                        let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-                        if !clean.is_empty()
-                            && out.server_names.len() < 32
-                            && !out.server_names.iter().any(|s| s == clean)
-                        {
-                            out.server_names.push(sanitize_single_line(clean, 256));
-                        }
-                    }
-                }
-                "listen" => {
-                    let joined = args
-                        .iter()
-                        .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}')))
-                        .filter(|t| !t.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !joined.is_empty()
-                        && out.listens.len() < 16
-                        && !out.listens.iter().any(|l| l == &joined)
-                    {
-                        out.listens.push(sanitize_single_line(&joined, 128));
-                    }
-                }
-                "proxy_pass" => {
-                    let target = args[0].trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-                    if !target.is_empty() && out.proxy_passes.len() < 32 {
-                        let scrubbed = InStreamRedactor::redact_str(target);
-                        let cleaned = sanitize_single_line(&scrubbed, 256);
-                        if !out.proxy_passes.iter().any(|p| p == &cleaned) {
-                            out.proxy_passes.push(cleaned);
-                        }
-                    }
-                }
-                "ssl_certificate" => {
-                    // Strictly `ssl_certificate` ONLY — NEVER `ssl_certificate_key`.
-                    let cert_path = args[0].trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-                    if !cert_path.is_empty()
-                        && out.ssl_cert_paths.len() < 8
-                        && !out.ssl_cert_paths.iter().any(|p| p == cert_path)
-                    {
-                        out.ssl_cert_paths
-                            .push(sanitize_single_line(cert_path, 512));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    out
-}
-
-fn strip_nginx_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-/// Inspects a public PEM certificate referenced by `ssl_certificate` via `common::inspect_pem_certificates`,
-/// refusing any file containing private key material or exceeding `64 KiB`.
-pub fn inspect_ssl_cert_pem_path(cert_path: &str, now: DateTime<Utc>) -> NginxCertStatusDto {
-    let clean_path = sanitize_single_line(cert_path, 512);
-    let path = Path::new(cert_path);
-    let abs_ok = cert_path.starts_with('/') || path.is_absolute();
-    if !abs_ok || cert_path.contains('\0') || cert_path.split(['/', '\\']).any(|seg| seg == "..") {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    }
-
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return invalid_cert_dto(clean_path, NginxCertHealthStatus::Missing);
-        }
-        Err(_) => return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid),
-    };
-    if !meta.is_file() || meta.len() > NGINX_CERT_MAX_BYTES {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    }
-
-    let Ok(file) = File::open(path) else {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    };
-    let mut buf = Vec::new();
-    if file
-        .take(NGINX_CERT_MAX_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-        || (buf.len() as u64) > NGINX_CERT_MAX_BYTES
-    {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    }
-    // Never inspect files that contain private key material.
-    let pem_text = String::from_utf8_lossy(&buf);
-    if pem_text.contains("PRIVATE KEY-----") {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    }
-
-    let Ok(certs) = inspect_pem_certificates(&buf) else {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    };
-    let Some(leaf) = certs.into_iter().min_by_key(|c| c.not_after) else {
-        return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
-    };
-    let days = (leaf.not_after - now).num_seconds().div_euclid(86_400);
-    let health = if days < 0 {
-        NginxCertHealthStatus::Expired
-    } else if days <= NGINX_CERT_CRITICAL_DAYS {
-        NginxCertHealthStatus::Critical
-    } else if days <= NGINX_CERT_WARN_DAYS {
-        NginxCertHealthStatus::ExpiringSoon
-    } else {
-        NginxCertHealthStatus::Ok
-    };
-
-    NginxCertStatusDto {
-        cert_path: clean_path,
-        subject: Some(sanitize_single_line(&leaf.subject, 512)),
-        not_after: Some(leaf.not_after),
-        days_remaining: Some(days),
-        status: health,
-    }
-}
-
-fn invalid_cert_dto(cert_path: String, status: NginxCertHealthStatus) -> NginxCertStatusDto {
-    NginxCertStatusDto {
-        cert_path,
-        subject: None,
-        not_after: None,
-        days_remaining: None,
-        status,
-    }
-}
-
 fn bound_nginx_snapshot(snap: &mut HostNginxSnapshot) {
     while serde_json::to_vec(snap).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
         if snap.vhosts.len() > 1 {
             let next_len = snap.vhosts.len() / 2;
             snap.vhosts.truncate(next_len);
             snap.truncated = true;
+        } else {
+            break;
+        }
+    }
+}
+
+fn bound_nginx_test_failed(failed: &mut NginxConfigTestFailed) {
+    while serde_json::to_vec(failed).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
+        if let Some(ref mut err) = failed.restore_error
+            && err.len() > 256
+        {
+            let next_len = err.len() / 2;
+            *err = truncate_utf8_bytes(err, next_len);
+            continue;
+        }
+        if failed.stderr.len() > 256 {
+            let next_len = failed.stderr.len() / 2;
+            failed.stderr = truncate_utf8_bytes(&failed.stderr, next_len);
+        } else {
+            break;
+        }
+    }
+}
+
+fn bound_nginx_applied(applied: &mut HostNginxVhostApplied) {
+    while serde_json::to_vec(applied).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
+        if applied.test_output.len() > 256 {
+            let next_len = applied.test_output.len() / 2;
+            applied.test_output = truncate_utf8_bytes(&applied.test_output, next_len);
+        } else {
+            break;
+        }
+    }
+}
+
+fn bound_nginx_deleted(deleted: &mut HostNginxVhostDeleted) {
+    while serde_json::to_vec(deleted).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
+        if deleted.test_output.len() > 256 {
+            let next_len = deleted.test_output.len() / 2;
+            deleted.test_output = truncate_utf8_bytes(&deleted.test_output, next_len);
         } else {
             break;
         }

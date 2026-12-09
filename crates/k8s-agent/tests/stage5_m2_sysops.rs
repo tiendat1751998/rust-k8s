@@ -34,6 +34,7 @@ use k8s_agent::sysops::firewall::{
 };
 use k8s_agent::sysops::nginx::{inspect_ssl_cert_pem_path, parse_nginx_vhost_directives};
 use k8s_agent::sysops::packages::parse_apt_upgradable;
+use k8s_agent::sysops::process::{is_protected_process_comm, sanitize_process_name};
 use k8s_agent::sysops::schedules::{parse_cron_file, parse_systemctl_timers};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -1509,4 +1510,397 @@ async fn adversarial_apt_cron_nginx_inputs_and_heartbeat_sysops_flag() {
     let disabled_cfg = AgentConfig::from_vars(base_sysops_vars(dir.path(), false)).unwrap();
     assert!(!disabled_cfg.sysops.is_any_enabled());
     assert!(cfg.sysops.is_any_enabled());
+}
+
+#[test]
+fn p1_ufw_destination_ip_and_multiword_profile_anti_lockout_and_dto_validation() {
+    let protected: BTreeSet<u16> = [22, 443, 8080, 8443].into_iter().collect();
+    let sample = "\
+Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] 10.0.0.5 22/tcp            ALLOW IN    Anywhere
+[ 2] 2001:db8::1 443/tcp (v6)   ALLOW IN    Anywhere (v6)
+[ 3] 10.0.0.5                   ALLOW IN    10.0.0.0/8
+[ 4] Nginx Full                 ALLOW IN    Anywhere
+[ 5] Apache Secure              ALLOW IN    Anywhere
+[ 6] WWW Full                   ALLOW IN    Anywhere
+[ 7] 10.0.0.0/24 80/tcp         ALLOW IN    Anywhere
+[ 8] /tcp                       ALLOW IN    Anywhere
+";
+    let (active, rules, truncated) = parse_ufw_status_numbered(sample, &protected);
+    assert!(active);
+    assert!(!truncated);
+    assert_eq!(rules.len(), 8);
+
+    for rule in &rules {
+        rule.validate().unwrap();
+    }
+
+    assert_eq!(rules[0].port_spec, "22");
+    assert_eq!(rules[0].protocol, FirewallProtocol::Tcp);
+    assert!(rules[0].protected);
+
+    assert_eq!(rules[1].port_spec, "443");
+    assert_eq!(rules[1].protocol, FirewallProtocol::Tcp);
+    assert!(rules[1].v6);
+    assert!(rules[1].protected);
+
+    assert_eq!(rules[2].port_spec, "any");
+    assert_eq!(rules[2].protocol, FirewallProtocol::Any);
+    assert!(rules[2].protected);
+
+    assert_eq!(rules[3].port_spec, "Nginx Full");
+    assert!(rules[3].protected);
+
+    assert_eq!(rules[4].port_spec, "Apache Secure");
+    assert!(rules[4].protected);
+
+    assert_eq!(rules[5].port_spec, "WWW Full");
+    assert!(rules[5].protected);
+
+    assert_eq!(rules[6].port_spec, "80");
+    assert_eq!(rules[6].protocol, FirewallProtocol::Tcp);
+    assert!(!rules[6].protected);
+
+    assert_eq!(rules[7].port_spec, "any");
+    assert!(rules[7].protected);
+}
+
+#[tokio::test]
+async fn p1_critical_process_prefixes_and_name_sanitization() {
+    for protected_name in [
+        "dbus-broker-lau",
+        "dbus-daemon",
+        "sshd-session",
+        "sshd-auth",
+        "sshd",
+        "systemd-journald",
+        "openssh-server",
+    ] {
+        assert!(
+            is_protected_process_comm(protected_name),
+            "expected protected: {protected_name}"
+        );
+    }
+    assert!(!is_protected_process_comm("nginx"));
+    assert!(!is_protected_process_comm("postgres"));
+
+    assert_eq!(sanitize_process_name("\x07\n\t "), "unknown");
+    assert_eq!(sanitize_process_name("worker\n01"), "worker 01");
+
+    let dir = TempDirGuard::new("sysops-proc-prefix");
+    let cfg = AgentConfig::from_vars(base_sysops_vars(dir.path(), true)).unwrap();
+    let proc_dir = dir.path().join("proc");
+
+    for (pid, comm) in [(41001_u32, "dbus-broker-lau"), (41002_u32, "sshd-session")] {
+        fs::create_dir_all(proc_dir.join(pid.to_string())).unwrap();
+        fs::write(
+            proc_dir.join(pid.to_string()).join("stat"),
+            format!(
+                "{pid} ({comm}) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 55555 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+    for pid in [41001_u32, 41002_u32] {
+        let resp = disp
+            .handle_command(
+                0,
+                AgentCommand::SignalHostProcess(SignalHostProcessRequest {
+                    pid,
+                    expected_start_time_ticks: 55555,
+                    signal: HostProcessSignal::Sigterm,
+                }),
+                tx.clone(),
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "expected Forbidden for pid {pid}, got {resp:?}"
+        );
+    }
+}
+
+#[test]
+fn p1_cron_special_schedules_at_reboot_and_at_daily() {
+    let raw = "\
+# Special schedules
+@reboot root /usr/local/bin/boot.sh --flag
+@daily   www-data /usr/bin/true
+@hourly\tpostgres\t/usr/local/bin/check --quiet
+";
+    let jobs = parse_cron_file("/etc/cron.d/special", None, raw);
+    assert_eq!(jobs.len(), 3);
+
+    assert_eq!(jobs[0].schedule, "@reboot");
+    assert_eq!(jobs[0].user, "root");
+    assert_eq!(jobs[0].command, "/usr/local/bin/boot.sh --flag");
+
+    assert_eq!(jobs[1].schedule, "@daily");
+    assert_eq!(jobs[1].user, "www-data");
+    assert_eq!(jobs[1].command, "/usr/bin/true");
+
+    assert_eq!(jobs[2].schedule, "@hourly");
+    assert_eq!(jobs[2].user, "postgres");
+    assert_eq!(jobs[2].command, "/usr/local/bin/check --quiet");
+}
+
+#[tokio::test]
+async fn p1_p2_p3_nginx_bounds_nul_confd_single_line_blocks_and_ws_default_port() {
+    // P3 #4: Single-line block directives split on '{' and '}' as well as ';'.
+    let single_line =
+        "server { listen 80; server_name one.local; proxy_pass http://127.0.0.1:8080; }";
+    let parsed = parse_nginx_vhost_directives(single_line);
+    assert_eq!(parsed.listens, vec!["80"]);
+    assert_eq!(parsed.server_names, vec!["one.local"]);
+    assert_eq!(parsed.proxy_passes, vec!["http://127.0.0.1:8080"]);
+
+    // P3: ws:// and http:// CONTROL_PLANE_URL without explicit port protect TCP port 80.
+    let dir = TempDirGuard::new("sysops-p1p2p3");
+    let mut ws_vars = base_sysops_vars(dir.path(), true);
+    for (k, v) in &mut ws_vars {
+        if k == "CONTROL_PLANE_URL" {
+            *v = "ws://127.0.0.1/agent/ws".to_owned();
+        }
+    }
+    let ws_cfg = AgentConfig::from_vars(ws_vars).unwrap();
+    assert!(ws_cfg.sysops.protected_firewall_tcp_ports.contains(&80));
+
+    // P2 #3: Auto-detected conf.d layout rejects non-.conf filenames.
+    let confd_only = TempDirGuard::new("sysops-confd-only");
+    let mut confd_vars = base_sysops_vars(confd_only.path(), true);
+    let confd_nginx = confd_only.path().join("nginx_confd");
+    fs::create_dir_all(confd_nginx.join("conf.d")).unwrap();
+    for (k, v) in &mut confd_vars {
+        if k == "AGENT_SYSOPS_NGINX_DIR" {
+            *v = confd_nginx.to_string_lossy().into_owned();
+        }
+    }
+    let confd_cfg = AgentConfig::from_vars(confd_vars).unwrap();
+    let confd_disp = AgentDispatcher::from_config(&confd_cfg);
+    let (tx, _rx) = mpsc::channel(8);
+
+    let bad_confd = confd_disp
+        .handle_command(
+            0,
+            AgentCommand::ApplyHostNginxVhost(ApplyHostNginxVhostRequest {
+                name: "missing_suffix".into(),
+                layout: None,
+                content: "server { listen 80; }\n".into(),
+                enabled: true,
+                expected_sha256: None,
+            }),
+            tx.clone(),
+        )
+        .await;
+    assert!(matches!(
+        bad_confd,
+        AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            ..
+        }
+    ));
+
+    // P1 #3: read_host_nginx_vhost rejects NUL bytes AND 6x JSON-escaped frame overflow (> 1 MiB).
+    let cfg = AgentConfig::from_vars(base_sysops_vars(dir.path(), true)).unwrap();
+    let avail = dir.path().join("nginx").join("sites-available");
+    fs::write(
+        avail.join("has_zero_byte.conf"),
+        b"server {\0 listen 80; }\n",
+    )
+    .unwrap();
+    // 200 KiB of 0x01 control bytes expands 6x to ~1.2 MiB when JSON-escaped (\u0001).
+    fs::write(avail.join("ctrl.conf"), vec![0x01_u8; 200 * 1024]).unwrap();
+
+    let disp = AgentDispatcher::from_config(&cfg);
+    for bad_name in ["has_zero_byte.conf", "ctrl.conf"] {
+        let resp = disp
+            .handle_command(
+                0,
+                AgentCommand::ReadHostNginxVhost(ReadHostNginxVhostRequest {
+                    name: bad_name.into(),
+                    layout: Some(NginxVhostLayout::SitesAvailable),
+                }),
+                tx.clone(),
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "expected InvalidInput reading {bad_name}, got {resp:?}"
+        );
+    }
+
+    // P1 #3: nginx -t emitting NUL bytes + 256 KiB of 6x-escaped control chars + secret stays bounded & valid.
+    #[cfg(feature = "test-support")]
+    {
+        let secret = synthetic_bearer_secret();
+        let noisy_nginx_src = format!(
+            r#"
+use std::io::Write;
+fn main() {{
+    let mut err = std::io::stderr();
+    let _ = write!(err, "Authorization: Bearer {secret}\0\n");
+    let block = vec![0x01_u8; 260 * 1024];
+    let _ = err.write_all(&block);
+    std::process::exit(1);
+}}
+"#
+        );
+        let noisy_nginx = compile_rust_shim(dir.path(), "nginx_noisy_err", &noisy_nginx_src);
+        let mut noisy_vars = base_sysops_vars(dir.path(), true);
+        noisy_vars.push((
+            "AGENT_SYSOPS_NGINX_BIN".to_owned(),
+            noisy_nginx.to_string_lossy().into_owned(),
+        ));
+        let noisy_cfg = AgentConfig::from_vars(noisy_vars).unwrap();
+        let noisy_disp = AgentDispatcher::from_config(&noisy_cfg);
+
+        let resp = noisy_disp
+            .handle_command(
+                0,
+                AgentCommand::ApplyHostNginxVhost(ApplyHostNginxVhostRequest {
+                    name: "noisy.conf".into(),
+                    layout: Some(NginxVhostLayout::SitesAvailable),
+                    content: "server { listen 80; }\n".into(),
+                    enabled: true,
+                    expected_sha256: None,
+                }),
+                tx.clone(),
+            )
+            .await;
+        match resp {
+            AgentResponse::NginxConfigTestFailed(ref failed) => {
+                assert!(failed.rolled_back);
+                assert!(!failed.stderr.contains('\0'));
+                assert!(!failed.stderr.contains(&secret));
+                failed.validate().unwrap();
+                assert!(!dir.path().join("nginx/sites-enabled/noisy.conf").exists());
+                assert!(!dir.path().join("nginx/sites-available/noisy.conf").exists());
+                let wire = TunnelFrame::encode_rpc_response(&RpcResponse {
+                    id: Uuid::new_v4(),
+                    resp: resp.clone(),
+                })
+                .unwrap()
+                .encode()
+                .unwrap();
+                assert!(wire.len() <= MAX_TUNNEL_FRAME_BYTES);
+            }
+            other => panic!("expected NginxConfigTestFailed, got {other:?}"),
+        }
+
+        // P2 #2: reboot-required.pkgs capped at 64 KiB and filters control-char-only lines after sanitize.
+        let reboot_path = dir.path().join("reboot-required");
+        fs::write(&reboot_path, "*** System restart required ***\n").unwrap();
+        let mut pkgs_payload = String::from("\x07\x08\nlinux-image-6.8\n   \n");
+        pkgs_payload.push_str(&"openssl\n".repeat(12_000)); // > 64 KiB
+        fs::write(format!("{}.pkgs", reboot_path.display()), pkgs_payload).unwrap();
+
+        let apt_noop_src = r#"
+fn main() {
+    println!("Listing... Done");
+}
+"#;
+        let apt_noop = compile_rust_shim(dir.path(), "apt_noop", apt_noop_src);
+        let mut pkg_vars = base_sysops_vars(dir.path(), true);
+        pkg_vars.push((
+            "AGENT_SYSOPS_APT_BIN".to_owned(),
+            apt_noop.to_string_lossy().into_owned(),
+        ));
+        let pkg_cfg = AgentConfig::from_vars(pkg_vars).unwrap();
+        let pkg_disp = AgentDispatcher::from_config(&pkg_cfg);
+        let list_resp = pkg_disp
+            .handle_command(
+                0,
+                AgentCommand::ListHostPackages(ListHostPackagesRequest {}),
+                tx,
+            )
+            .await;
+        match list_resp {
+            AgentResponse::HostPackagesSnapshot(snap) => {
+                assert!(snap.reboot_required);
+                assert!(snap.reboot_required_pkgs.iter().all(|p| !p.is_empty()));
+                assert_eq!(snap.reboot_required_pkgs[0], "linux-image-6.8");
+                snap.validate().unwrap();
+            }
+            other => panic!("expected HostPackagesSnapshot, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unix_real_child_signal_host_process_delivers_sigterm() {
+    struct ChildKillGuard(Option<std::process::Child>);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep child");
+    let pid = child.id();
+    let mut guard = ChildKillGuard(Some(child));
+
+    let stat_raw = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read /proc/<pid>/stat");
+    let parsed = parse_proc_pid_stat(&stat_raw).expect("parse /proc/<pid>/stat");
+    let ticks = parsed.start_time_ticks.expect("start_time_ticks present");
+
+    let dir = TempDirGuard::new("sysops-real-sig");
+    let mut vars = base_sysops_vars(dir.path(), true);
+    for (k, v) in &mut vars {
+        if k == "AGENT_PROC_ROOT" {
+            *v = "/proc".to_owned();
+        }
+    }
+    let cfg = AgentConfig::from_vars(vars).unwrap();
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+
+    let resp = disp
+        .handle_command(
+            0,
+            AgentCommand::SignalHostProcess(SignalHostProcessRequest {
+                pid,
+                expected_start_time_ticks: ticks,
+                signal: HostProcessSignal::Sigterm,
+            }),
+            tx,
+        )
+        .await;
+    match resp {
+        AgentResponse::HostProcessSignaled(sig) => {
+            assert_eq!(sig.pid, pid);
+            assert_eq!(sig.signal, HostProcessSignal::Sigterm);
+            assert_eq!(sig.start_time_ticks, ticks);
+            assert!(!sig.name.is_empty());
+        }
+        other => panic!("expected HostProcessSignaled, got {other:?}"),
+    }
+
+    let mut child = guard.0.take().unwrap();
+    let status = child.wait().expect("reap signaled child");
+    assert!(!status.success(), "child should terminate from SIGTERM");
 }

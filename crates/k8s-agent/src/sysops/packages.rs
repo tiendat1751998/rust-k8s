@@ -160,7 +160,7 @@ pub async fn upgrade_host_packages(
                 }
             }
             if sec_pkgs.is_empty() {
-                return AgentResponse::HostPackagesOpResult(HostPackagesOpResult {
+                let mut op = HostPackagesOpResult {
                     mode: Some(req.mode),
                     upgraded_packages: Vec::new(),
                     exit_code: 0,
@@ -169,7 +169,9 @@ pub async fn upgrade_host_packages(
                     output_truncated: false,
                     reboot_required: pre_snap.reboot_required,
                     snapshot: pre_snap,
-                });
+                };
+                bound_packages_op(&mut op);
+                return AgentResponse::HostPackagesOpResult(op);
             }
             sec_pkgs
         }
@@ -275,23 +277,70 @@ async fn collect_packages_snapshot(
     }
 }
 
+const MAX_REBOOT_PKGS_BYTES: u64 = 64 * 1024;
+
 fn read_reboot_required(reboot_path: &Path) -> (bool, Vec<String>) {
     let exists = std::fs::symlink_metadata(reboot_path).is_ok();
     if !exists {
         return (false, Vec::new());
     }
     let pkgs_path = Path::new(&format!("{}.pkgs", reboot_path.display())).to_path_buf();
-    let pkgs = match std::fs::read_to_string(&pkgs_path) {
-        Ok(raw) => raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(MAX_APT_LIST_PACKAGES)
-            .map(|l| sanitize_single_line(l, 128))
-            .collect(),
-        Err(_) => Vec::new(),
+    let Some(raw) = read_bounded_regular_text(&pkgs_path, MAX_REBOOT_PKGS_BYTES) else {
+        return (true, Vec::new());
     };
+    let pkgs = raw
+        .lines()
+        .map(|l| sanitize_single_line(l, 128))
+        .filter(|s| !s.is_empty())
+        .take(MAX_APT_LIST_PACKAGES)
+        .collect();
     (true, pkgs)
+}
+
+fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+
+        let parent = path.parent()?;
+        let name = path.file_name()?;
+        let dir_fd = openat(
+            CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let fd = openat(
+            &dir_fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?;
+        let st = fstat(&fd).ok()?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return None;
+        }
+        let file = std::fs::File::from(fd);
+        let mut buf = Vec::new();
+        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
 }
 
 /// Parses `apt list --upgradable` output into `(packages, total_upgradable, security_upgradable, truncated)`.

@@ -198,6 +198,20 @@ pub fn validate_nginx_vhost_name(raw: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Validates an Nginx vhost name together with its layout (`conf.d` files must end with `.conf`).
+pub fn validate_nginx_vhost_for_layout(
+    name: &str,
+    layout: Option<NginxVhostLayout>,
+) -> Result<(), DomainError> {
+    validate_nginx_vhost_name(name)?;
+    if layout == Some(NginxVhostLayout::ConfD) && !name.ends_with(".conf") {
+        return Err(DomainError::InvalidInput(format!(
+            "nginx conf.d vhost `{name}` must end with `.conf`"
+        )));
+    }
+    Ok(())
+}
+
 /// Public PEM X.509 certificate health metadata extracted from `ssl_certificate` directives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,7 +260,7 @@ pub struct NginxVhostSummaryDto {
 
 impl NginxVhostSummaryDto {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, Some(self.layout))?;
         validate_single_line_field("path", &self.path, 1, 512)?;
         validate_sha256_hex(&self.sha256)?;
         if self.size_bytes > MAX_NGINX_VHOST_BYTES as u64 {
@@ -318,7 +332,7 @@ pub struct ReadHostNginxVhostRequest {
 
 impl ReadHostNginxVhostRequest {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)
+        validate_nginx_vhost_for_layout(&self.name, self.layout)
     }
 }
 
@@ -345,7 +359,7 @@ pub struct HostNginxVhostContent {
 
 impl HostNginxVhostContent {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, Some(self.layout))?;
         validate_single_line_field("path", &self.path, 1, 512)?;
         validate_sha256_hex(&self.sha256)?;
         if self.content.len() > MAX_NGINX_VHOST_BYTES || self.content.contains('\0') {
@@ -376,7 +390,7 @@ pub struct ApplyHostNginxVhostRequest {
 
 impl ApplyHostNginxVhostRequest {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, self.layout)?;
         if self.content.is_empty()
             || self.content.len() > MAX_NGINX_VHOST_BYTES
             || self.content.contains('\0')
@@ -405,7 +419,7 @@ pub struct DeleteHostNginxVhostRequest {
 
 impl DeleteHostNginxVhostRequest {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, self.layout)?;
         if let Some(ref sha) = self.expected_sha256 {
             validate_sha256_hex(sha)?;
         }
@@ -433,7 +447,7 @@ pub struct HostNginxVhostApplied {
 
 impl HostNginxVhostApplied {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, Some(self.layout))?;
         validate_single_line_field("path", &self.path, 1, 512)?;
         validate_sha256_hex(&self.sha256)?;
         if let Some(ref prev) = self.previous_sha256 {
@@ -459,7 +473,7 @@ pub struct HostNginxVhostDeleted {
 
 impl HostNginxVhostDeleted {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, Some(self.layout))?;
         validate_single_line_field("path", &self.path, 1, 512)?;
         validate_sha256_hex(&self.previous_sha256)?;
         validate_output_block("test_output", &self.test_output)?;
@@ -483,7 +497,7 @@ pub struct NginxConfigTestFailed {
 
 impl NginxConfigTestFailed {
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_nginx_vhost_name(&self.name)?;
+        validate_nginx_vhost_for_layout(&self.name, Some(self.layout))?;
         validate_single_line_field("path", &self.path, 1, 512)?;
         validate_output_block("stderr", &self.stderr)?;
         if let Some(ref err) = self.restore_error {

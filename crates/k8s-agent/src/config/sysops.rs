@@ -179,8 +179,16 @@ pub(crate) fn parse_sysops_config(
             && port > 0
         {
             protected_firewall_tcp_ports.insert(port);
-        } else if uri.scheme_str() == Some("wss") {
-            protected_firewall_tcp_ports.insert(443);
+        } else {
+            match uri.scheme_str() {
+                Some("wss" | "https") => {
+                    protected_firewall_tcp_ports.insert(443);
+                }
+                Some("ws" | "http") => {
+                    protected_firewall_tcp_ports.insert(80);
+                }
+                _ => {}
+            }
         }
     }
     for port in parse_port_list(

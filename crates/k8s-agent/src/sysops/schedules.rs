@@ -268,7 +268,7 @@ fn upsert_managed_cron_blocking(
             ));
         }
 
-        let mut guard = CronTempGuard::new(tmp_path.clone());
+        let mut guard = CronTempGuard::new(tmp_path);
         let mode = super::mode_from_u32(SYSOPS_DEFAULT_FILE_MODE);
         let fd = openat(
             &dir_fd,
@@ -605,10 +605,8 @@ pub fn parse_cron_file(
 
 fn parse_system_cron_line(line: &str) -> Option<(String, String, String)> {
     if line.starts_with('@') {
-        let mut parts = line.splitn(3, |c: char| c.is_ascii_whitespace());
-        let sched = parts.next()?.trim();
-        let rest1 = parts.next()?.trim_start();
-        let (user, cmd) = split_first_word_and_rest(rest1)?;
+        let (sched, after_sched) = split_first_word_and_rest(line)?;
+        let (user, cmd) = split_first_word_and_rest(after_sched)?;
         return Some((sched.to_owned(), user.to_owned(), cmd.to_owned()));
     }
     let mut rest = line;

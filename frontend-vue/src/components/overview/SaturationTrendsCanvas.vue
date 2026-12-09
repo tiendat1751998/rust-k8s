@@ -39,6 +39,22 @@ interface NormalizedPoint {
   net: number | null;
 }
 
+interface CursorWithLock extends uPlot.Cursor {
+  _lock?: boolean;
+}
+
+interface TooltipSeriesRow {
+  key: SeriesKey;
+  label: string;
+  swatchClass: string;
+  value: string;
+}
+
+const TOOLTIP_TOP_MIN = 6;
+const TOOLTIP_TOP_RESERVE = 112;
+const TOOLTIP_FLIP_MIN_X = 160;
+const TOOLTIP_FLIP_RATIO = 0.55;
+
 const props = withDefaults(
   defineProps<{
     points: NodeMetricPoint[];
@@ -88,6 +104,11 @@ const seriesVisible = reactive<Record<SeriesKey, boolean>>({
   [SERIES_KEY.DISK]: true,
   [SERIES_KEY.NET]: true,
 });
+const activeIdx = ref<number | null>(null);
+const isPinned = ref(false);
+const tooltipLeft = ref(0);
+const tooltipTop = ref(0);
+const tooltipFlipLeft = ref(false);
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
@@ -141,6 +162,80 @@ const latestNetRate = computed(() => {
   return Math.max(0, (rx ?? 0) + (tx ?? 0));
 });
 
+const activePoint = computed<NormalizedPoint | null>(() => {
+  const idx = activeIdx.value;
+  if (idx === null || idx < 0 || idx >= normalizedPoints.value.length) return null;
+  return normalizedPoints.value[idx] ?? null;
+});
+
+const displayCpuPct = computed(() =>
+  activePoint.value ? activePoint.value.cpu : (latestPoint.value?.cpu_pct ?? null),
+);
+const displayMemPct = computed(() =>
+  activePoint.value ? activePoint.value.mem : latestMemPct.value,
+);
+const displayDiskPct = computed(() =>
+  activePoint.value ? activePoint.value.disk : latestDiskPct.value,
+);
+const displayNetRate = computed(() =>
+  activePoint.value ? activePoint.value.net : latestNetRate.value,
+);
+
+const tooltipStyle = computed(() => ({
+  left: `${tooltipLeft.value}px`,
+  top: `${tooltipTop.value}px`,
+}));
+
+const tooltipRows = computed<TooltipSeriesRow[]>(() => {
+  const pt = activePoint.value;
+  if (!pt) return [];
+  const rows: TooltipSeriesRow[] = [];
+  if (seriesVisible.cpu) {
+    rows.push({
+      key: SERIES_KEY.CPU,
+      label: 'CPU',
+      swatchClass: 'swatch-cpu',
+      value: formatPct(pt.cpu),
+    });
+  }
+  if (seriesVisible.mem) {
+    rows.push({
+      key: SERIES_KEY.MEM,
+      label: 'Memory',
+      swatchClass: 'swatch-mem',
+      value: formatPct(pt.mem),
+    });
+  }
+  if (seriesVisible.disk) {
+    rows.push({
+      key: SERIES_KEY.DISK,
+      label: 'Disk',
+      swatchClass: 'swatch-disk',
+      value: formatPct(pt.disk),
+    });
+  }
+  if (seriesVisible.net) {
+    rows.push({
+      key: SERIES_KEY.NET,
+      label: 'Network',
+      swatchClass: 'swatch-net',
+      value: formatRateBytes(pt.net),
+    });
+  }
+  return rows;
+});
+
+function formatTooltipTimestamp(tsSec: number): string {
+  const d = new Date(tsSec * 1000);
+  if (Number.isNaN(d.getTime())) return '--:--:--';
+  const mon = d.toLocaleString('en-US', { month: 'short' });
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${mon} ${day}, ${hh}:${mm}:${ss}`;
+}
+
 function readCssToken(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
   if (!styles) return fallback;
   const val = styles.getPropertyValue(name).trim();
@@ -157,10 +252,98 @@ function readChartTokens() {
     mem: readCssToken(styles, '--chart-mem', 'currentColor'),
     disk: readCssToken(styles, '--chart-disk', 'currentColor'),
     net: readCssToken(styles, '--chart-net', 'currentColor'),
+    pointFill: readCssToken(styles, '--surface-2', 'var(--surface-2)'),
     grid: readCssToken(styles, '--chart-grid', 'currentColor'),
     axis: readCssToken(styles, '--chart-axis', 'currentColor'),
     mono: readCssToken(styles, '--font-mono', 'monospace'),
   };
+}
+
+type ChartTokens = ReturnType<typeof readChartTokens>;
+
+function resolveSeriesStroke(tokens: ChartTokens, seriesIdx: number): string {
+  switch (seriesIdx) {
+    case SERIES_INDEX.cpu:
+      return tokens.cpu;
+    case SERIES_INDEX.mem:
+      return tokens.mem;
+    case SERIES_INDEX.disk:
+      return tokens.disk;
+    case SERIES_INDEX.net:
+      return tokens.net;
+    default:
+      return tokens.axis;
+  }
+}
+
+function resetTooltipState(): void {
+  activeIdx.value = null;
+  isPinned.value = false;
+}
+
+function unlockAndClearPlotCursor(): void {
+  if (!uplotInstance) return;
+  const cursor = uplotInstance.cursor as CursorWithLock;
+  cursor._lock = false;
+  uplotInstance.setCursor({ left: -10, top: -10 });
+}
+
+function unpinTooltip(): void {
+  if (!isPinned.value && activeIdx.value === null) return;
+  resetTooltipState();
+  unlockAndClearPlotCursor();
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && isPinned.value) {
+    unpinTooltip();
+  }
+}
+
+function handleSetCursor(u: uPlot): void {
+  const cursor = u.cursor as CursorWithLock;
+  const locked = Boolean(cursor.lock && cursor._lock);
+  const idx = cursor.idx;
+  const cursorLeft = cursor.left;
+  const cursorTop = cursor.top;
+  const pointsLen = normalizedPoints.value.length;
+
+  if (
+    typeof idx === 'number' &&
+    idx >= 0 &&
+    idx < pointsLen &&
+    typeof cursorLeft === 'number' &&
+    Number.isFinite(cursorLeft) &&
+    cursorLeft >= 0
+  ) {
+    activeIdx.value = idx;
+    isPinned.value = locked;
+
+    const pxRatio =
+      typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const overLeft = u.over?.offsetLeft || Number.parseFloat(u.over?.style.left ?? '') || 0;
+    const overTop = u.over?.offsetTop || Number.parseFloat(u.over?.style.top ?? '') || 0;
+    const overWidth =
+      u.over?.clientWidth || (u.bbox?.width ? u.bbox.width / pxRatio : u.width);
+    const overHeight =
+      u.over?.clientHeight || (u.bbox?.height ? u.bbox.height / pxRatio : chartHeight.value);
+
+    tooltipFlipLeft.value = cursorLeft > Math.max(overWidth * TOOLTIP_FLIP_RATIO, TOOLTIP_FLIP_MIN_X);
+    tooltipLeft.value = Math.max(0, Math.round(overLeft + cursorLeft));
+
+    const rawTop =
+      typeof cursorTop === 'number' && Number.isFinite(cursorTop) && cursorTop >= 0
+        ? overTop + cursorTop - 16
+        : overTop + TOOLTIP_TOP_MIN;
+    const maxTop = Math.max(TOOLTIP_TOP_MIN, overTop + overHeight - TOOLTIP_TOP_RESERVE);
+    tooltipTop.value = Math.round(Math.min(maxTop, Math.max(TOOLTIP_TOP_MIN, rawTop)));
+    return;
+  }
+
+  if (!locked) {
+    isPinned.value = false;
+    activeIdx.value = null;
+  }
 }
 
 function parseCssColorRgb(rawColor: string): [number, number, number] | null {
@@ -215,6 +398,7 @@ function buildAlignedData(items: NormalizedPoint[]): uPlot.AlignedData {
 }
 
 function destroyPlot(): void {
+  resetTooltipState();
   if (uplotInstance) {
     uplotInstance.destroy();
     uplotInstance = null;
@@ -249,6 +433,10 @@ function syncChart(forceRebuild = false): void {
   }
 
   const alignedData = buildAlignedData(normalizedPoints.value);
+  if (activeIdx.value !== null && activeIdx.value >= normalizedPoints.value.length) {
+    resetTooltipState();
+    unlockAndClearPlotCursor();
+  }
   if (uplotInstance && !forceRebuild) {
     uplotInstance.setData(alignedData);
     return;
@@ -266,8 +454,17 @@ function syncChart(forceRebuild = false): void {
       show: true,
       x: true,
       y: true,
-      points: { show: true, size: 6 },
+      lock: true,
+      points: {
+        size: 8,
+        width: 2,
+        stroke: (_u, seriesIdx) => resolveSeriesStroke(tokens, seriesIdx),
+        fill: () => tokens.pointFill,
+      },
       drag: { x: false, y: false },
+    },
+    hooks: {
+      setCursor: [(u) => handleSetCursor(u)],
     },
     scales: {
       x: { time: true },
@@ -379,6 +576,7 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener('keydown', onWindowKeydown);
   await nextTick();
   if (chartHostRef.value) {
     attachResizeObserver(chartHostRef.value);
@@ -387,6 +585,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeydown);
   disconnectResizeObserver();
   destroyPlot();
 });
@@ -453,7 +652,7 @@ onUnmounted(() => {
           >
             <span class="swatch-cpu status-dot-6px" />
             <span class="leg-k">CPU</span>
-            <strong class="leg-v">{{ formatPct(latestPoint?.cpu_pct) }}</strong>
+            <strong class="leg-v">{{ formatPct(displayCpuPct) }}</strong>
           </button>
           <button
             type="button"
@@ -465,7 +664,7 @@ onUnmounted(() => {
           >
             <span class="swatch-mem status-dot-6px" />
             <span class="leg-k">Mem</span>
-            <strong class="leg-v">{{ formatPct(latestMemPct) }}</strong>
+            <strong class="leg-v">{{ formatPct(displayMemPct) }}</strong>
           </button>
           <button
             type="button"
@@ -477,7 +676,7 @@ onUnmounted(() => {
           >
             <span class="swatch-disk status-dot-6px" />
             <span class="leg-k">Disk</span>
-            <strong class="leg-v">{{ formatPct(latestDiskPct) }}</strong>
+            <strong class="leg-v">{{ formatPct(displayDiskPct) }}</strong>
           </button>
           <button
             type="button"
@@ -489,7 +688,7 @@ onUnmounted(() => {
           >
             <span class="swatch-net status-dot-6px" />
             <span class="leg-k">Net</span>
-            <strong class="leg-v">{{ formatRateBytes(latestNetRate) }}</strong>
+            <strong class="leg-v">{{ formatRateBytes(displayNetRate) }}</strong>
           </button>
         </div>
       </div>
@@ -511,6 +710,32 @@ onUnmounted(() => {
             :class="{ 'is-compact': compact }"
             aria-label="CPU, Memory, Disk, and Network saturation trend lines"
           />
+          <div
+            v-if="activePoint"
+            class="trends-tooltip font-mono"
+            :class="{ 'is-flipped': tooltipFlipLeft, 'is-pinned': isPinned }"
+            :style="tooltipStyle"
+            data-testid="trends-chart-tooltip"
+            role="status"
+          >
+            <div class="tooltip-head">
+              <span class="tooltip-ts tabular-nums">{{ formatTooltipTimestamp(activePoint.tsSec) }}</span>
+              <span v-if="isPinned" class="tooltip-pin-badge">Pinned</span>
+            </div>
+            <div v-if="tooltipRows.length > 0" class="tooltip-rows">
+              <div v-for="row in tooltipRows" :key="row.key" class="tooltip-row">
+                <span class="tooltip-series">
+                  <span class="status-dot-6px" :class="row.swatchClass" aria-hidden="true" />
+                  <span class="tooltip-lbl">{{ row.label }}</span>
+                </span>
+                <strong class="tooltip-val tabular-nums">{{ row.value }}</strong>
+              </div>
+            </div>
+            <div v-else class="tooltip-empty">All series hidden</div>
+            <div class="tooltip-hint">
+              {{ isPinned ? 'Click to release · Esc' : 'Click point to pin' }}
+            </div>
+          </div>
         </div>
         <div class="mobile-spark-grid font-mono">
           <div class="spark-item">
@@ -539,7 +764,7 @@ onUnmounted(() => {
 .trends-card {
   padding: 0;
   border-radius: var(--rounded-xl);
-  overflow: hidden;
+  overflow: visible;
   display: flex;
   flex-direction: column;
 }
@@ -552,6 +777,8 @@ onUnmounted(() => {
   padding: 12px 16px;
   background-color: var(--surface-1);
   border-bottom: 1px solid var(--color-border-subtle);
+  border-top-left-radius: calc(var(--rounded-xl) - 1px);
+  border-top-right-radius: calc(var(--rounded-xl) - 1px);
 }
 .trends-title-group {
   display: flex;
@@ -645,10 +872,103 @@ onUnmounted(() => {
 .stat-v.is-warn { color: var(--color-status-warning); }
 
 .trends-body { padding: 12px 16px; }
-.desktop-chart { width: 100%; min-width: 0; overflow: hidden; }
-.trends-uplot-host { width: 100%; min-height: 184px; }
+.desktop-chart { position: relative; width: 100%; min-width: 0; overflow: visible; }
+.trends-uplot-host { width: 100%; max-width: 100%; min-height: 184px; }
 .trends-uplot-host.is-compact { min-height: 128px; }
 .trends-uplot-host :deep(.uplot) { width: 100%; font-family: var(--font-mono); color: var(--text-secondary); }
+.trends-uplot-host :deep(.u-cursor-x) { border-right-color: var(--border-interactive-hover); }
+.trends-uplot-host :deep(.u-cursor-y) { border-bottom-color: var(--color-border-strong); }
+.trends-tooltip {
+  position: absolute;
+  z-index: var(--z-popover);
+  pointer-events: none;
+  min-width: 176px;
+  max-width: 228px;
+  padding: 8px 10px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-chart-tooltip);
+  border: 1px solid var(--border-chart-tooltip);
+  box-shadow: var(--shadow-chart-tooltip);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.35;
+  transform: translateX(14px);
+  transition: border-color 0.14s ease;
+}
+.trends-tooltip.is-flipped {
+  transform: translateX(calc(-100% - 14px));
+}
+.trends-tooltip.is-pinned {
+  border-color: var(--color-primary);
+}
+.tooltip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.tooltip-ts {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.tooltip-pin-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--bg-pill-sky);
+  border: 1px solid var(--border-pill-sky);
+  color: var(--fg-pill-sky);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.tooltip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tooltip-series {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+.tooltip-lbl {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.tooltip-val {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.tooltip-empty {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+.tooltip-hint {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid var(--color-border-row);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 .mobile-spark-grid { display: none; }
 
 @media (max-width: 767.98px) {

@@ -24,6 +24,8 @@ import {
 
 export type NodeSummary = NodeMetricsSummary;
 
+const HOST_MAP_SCROLL_THRESHOLD = 12;
+
 const NODE_STATUS = { ONLINE: 'online', DEGRADED: 'degraded', OFFLINE: 'offline' } as const;
 const HOST_MAP_POSTURE = {
   HEALTHY: 'healthy',
@@ -161,7 +163,10 @@ const tiles = computed<HostMapTile[]>(() =>
       </div>
     </header>
 
-    <div class="hostmap-body">
+    <div
+      class="hostmap-body"
+      :class="{ 'is-scrollable-fleet': tiles.length > HOST_MAP_SCROLL_THRESHOLD }"
+    >
       <div v-if="loading && nodes.length === 0" class="hostmap-skeleton-grid" aria-busy="true">
         <USkeleton
           v-for="n in 4"
@@ -256,7 +261,8 @@ const tiles = computed<HostMapTile[]>(() =>
 .fill-by-label { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .hostmap-legend { display: inline-flex; align-items: center; gap: 10px; font-size: 10.5px; color: var(--text-muted); }
 .legend-chip { display: inline-flex; align-items: center; gap: 4px; }
-.hostmap-body { padding: 12px 16px; flex: 1; max-height: 280px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--color-border-strong) transparent; }
+.hostmap-body { padding: 12px 16px; flex: 1; overflow: visible; max-height: none; }
+.hostmap-body.is-scrollable-fleet { max-height: 360px; overflow-y: auto; overscroll-behavior: auto; scrollbar-width: auto; scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
 .hostmap-skeleton-grid,
 .hostmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
 .hostmap-tile {

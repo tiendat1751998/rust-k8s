@@ -11,6 +11,7 @@ import type { NodeMetricPoint, NodeMetricsSummary } from '@/api/telemetry';
 import type { WorkspaceSettingsDto } from '@/api/settings';
 import CompactSummaryStrip from '@/components/common/CompactSummaryStrip.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
+import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import FleetHostMapCard, { HOST_MAP_METRIC } from '@/components/overview/FleetHostMapCard.vue';
 import SaturationTrendsCanvas, {
   computePctScaleRange,
@@ -588,5 +589,226 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
     await flushPromises();
     expect(loginWrap.findAll('.capability-badge')).toHaveLength(4);
     loginWrap.unmount();
+  });
+
+  it('SaturationTrendsCanvas renders 4 .u-cursor-pt DOM dots with zero canvas Path2D.arc calls, tracks hover tooltip, pins/unpins via click and Escape, and handles null/hidden/shrink edge cases', async () => {
+    let arcCalls = 0;
+    const origPath2D = globalThis.Path2D;
+    vi.stubGlobal(
+      'Path2D',
+      class TrackedPath2D extends origPath2D {
+        arc(...args: Parameters<Path2D['arc']>) {
+          arcCalls += 1;
+          return super.arc(...args);
+        }
+      },
+    );
+
+    document.documentElement.style.setProperty('--chart-cpu', '#38bdf8');
+    document.documentElement.style.setProperty('--chart-mem', '#10b981');
+    document.documentElement.style.setProperty('--chart-disk', '#f59e0b');
+    document.documentElement.style.setProperty('--chart-net', '#2dd4bf');
+    document.documentElement.style.setProperty('--surface-2', '#132038');
+
+    try {
+      const pts: NodeMetricPoint[] = [
+        {
+          ts: new Date(Date.UTC(2026, 11, 9, 4, 0, 0)).toISOString(),
+          cpu_pct: 12.5,
+          cpu_max_pct: null,
+          mem_used_bytes: 4 * 1024 ** 3, // 25.0%
+          mem_max_bytes: null,
+          mem_total_bytes: 16 * 1024 ** 3,
+          disk_used_bytes: 30 * 1024 ** 3, // 30.0%
+          disk_total_bytes: 100 * 1024 ** 3,
+          net_rx_bytes_sec: 10_240,
+          net_tx_bytes_sec: 5_120, // 15.0 KiB/s
+          load_1m: 0.3,
+          sample_count: 1,
+        },
+        {
+          ts: new Date(Date.UTC(2026, 11, 9, 4, 1, 0)).toISOString(),
+          cpu_pct: 48.2,
+          cpu_max_pct: null,
+          mem_used_bytes: 8 * 1024 ** 3, // 50.0%
+          mem_max_bytes: null,
+          mem_total_bytes: 16 * 1024 ** 3,
+          disk_used_bytes: 42 * 1024 ** 3, // 42.0%
+          disk_total_bytes: 100 * 1024 ** 3,
+          net_rx_bytes_sec: 20_480,
+          net_tx_bytes_sec: 10_240, // 30.0 KiB/s
+          load_1m: 0.6,
+          sample_count: 1,
+        },
+        {
+          ts: new Date(Date.UTC(2026, 11, 9, 4, 2, 0)).toISOString(),
+          cpu_pct: 71.4,
+          cpu_max_pct: null,
+          mem_used_bytes: 12 * 1024 ** 3, // 75.0%
+          mem_max_bytes: null,
+          mem_total_bytes: 16 * 1024 ** 3,
+          disk_used_bytes: 55 * 1024 ** 3, // 55.0%
+          disk_total_bytes: 100 * 1024 ** 3,
+          net_rx_bytes_sec: null,
+          net_tx_bytes_sec: null, // '--' null boundary
+          load_1m: 0.9,
+          sample_count: 1,
+        },
+      ];
+
+      const wrap = mount(SaturationTrendsCanvas, {
+        props: {
+          points: pts,
+          connectedAgents: 3,
+          tunnelHealthy: true,
+          avgRttMs: 11,
+          range: '15m',
+          ranges: ['15m', '1h', '6h', '24h'],
+        },
+        attachTo: document.body,
+      });
+      await flushPromises();
+
+      // 1. All 4 uPlot cursor intersection DOM dots exist while canvas Path2D.arc stays 0
+      const over = wrap.find('.u-over').element as HTMLElement;
+      expect(over).toBeTruthy();
+      expect(over.querySelectorAll('.u-cursor-pt').length).toBeGreaterThanOrEqual(4);
+      expect(arcCalls).toBe(0);
+
+      // Tooltip hidden before hover; legend initially shows latest point (point 2: 71.4%)
+      expect(wrap.find('[data-testid="trends-chart-tooltip"]').exists()).toBe(false);
+      expect(wrap.find('.trends-legend').text()).toContain('71.4%');
+
+      // 2. Hover left edge (point 0) -> tooltip appears with exact formatted values & legend updates dynamically
+      over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      const tooltip = () => wrap.find('[data-testid="trends-chart-tooltip"]');
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).not.toContain('is-pinned');
+      expect(tooltip().text()).toContain('12.5%');
+      expect(tooltip().text()).toContain('25.0%');
+      expect(tooltip().text()).toContain('30.0%');
+      expect(tooltip().text()).toContain('15.0 KiB/s');
+      expect(tooltip().text()).toContain('Click point to pin');
+      expect(wrap.find('.trends-legend').text()).toContain('12.5%');
+
+      // 3. Click (mousedown + mouseup button 0) on .u-over pins tooltip & resists mouseleave
+      over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).toContain('is-pinned');
+      expect(tooltip().text()).toContain('Pinned');
+      expect(tooltip().text()).toContain('Click to release');
+
+      over.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).toContain('is-pinned');
+
+      // 4. Toggling Disk off hides Disk row in tooltip; toggling all off renders cleanly
+      const legendBtns = wrap.findAll('.trends-legend button.legend-toggle-btn');
+      await legendBtns[2].trigger('click'); // hide Disk
+      expect(tooltip().text()).not.toContain('30.0%');
+      expect(tooltip().text()).toContain('CPU');
+      await legendBtns[0].trigger('click');
+      await legendBtns[1].trigger('click');
+      await legendBtns[3].trigger('click');
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().text()).toContain('All series hidden');
+      // Restore all series
+      for (const btn of legendBtns) {
+        await btn.trigger('click');
+      }
+
+      // 5. Second click releases pin; mouseleave then dismisses tooltip & restores latest legend readout
+      over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).not.toContain('is-pinned');
+      expect(tooltip().text()).not.toContain('Pinned');
+
+      over.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(false);
+      expect(wrap.find('.trends-legend').text()).toContain('71.4%');
+
+      // 6. Hover right edge (point 2 with null network) -> flips left, formats '--' cleanly, pin -> Escape releases & unlocks hover
+      const overWidth = parseFloat(over.style.width) || 520;
+      over.dispatchEvent(new MouseEvent('mousemove', { clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).toContain('is-flipped');
+      expect(tooltip().text()).toContain('71.4%');
+      expect(tooltip().text()).toContain('--');
+      const cursorPts = Array.from(over.querySelectorAll<HTMLElement>('.u-cursor-pt'));
+      expect(cursorPts.every((pt) => pt.style.borderWidth === '2px' && pt.style.borderColor.length > 0)).toBe(true);
+
+      over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
+      over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().classes()).toContain('is-pinned');
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(false);
+
+      // Hover after Escape works immediately (proves uPlot cursor._lock was unlocked)
+      over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).not.toContain('is-pinned');
+
+      // 7. Theme/compact rebuild & shrinking below 2 samples resets tooltip cleanly without runtime <style>
+      const app = useAppStore();
+      app.setTheme(THEME_MODE.LIGHT);
+      await flushPromises();
+      expect(tooltip().exists()).toBe(false);
+      expect(document.head.querySelectorAll('style')).toHaveLength(0);
+
+      await wrap.setProps({ points: [pts[0]] });
+      await flushPromises();
+      expect(tooltip().exists()).toBe(false);
+
+      wrap.unmount();
+      // Dispatching Escape after unmount must not throw (listener cleaned up)
+      expect(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).not.toThrow();
+    } finally {
+      document.documentElement.style.removeProperty('--chart-cpu');
+      document.documentElement.style.removeProperty('--chart-mem');
+      document.documentElement.style.removeProperty('--chart-disk');
+      document.documentElement.style.removeProperty('--chart-net');
+      document.documentElement.style.removeProperty('--surface-2');
+    }
+  });
+
+  it('FleetHostMapCard avoids nested scroll capture for <= 12 nodes, enables .is-scrollable-fleet for > 12 nodes, and SlideOverDrawer guards scroll containment', async () => {
+    const makeFleet = (count: number): NodeMetricsSummary[] =>
+      Array.from({ length: count }, (_, idx) =>
+        makeNode(`11111111-1111-4222-8333-4444444400${String(idx + 1).padStart(2, '0')}`, `host-${idx + 1}`),
+      );
+
+    const wrap = mount(FleetHostMapCard, {
+      props: { nodes: makeFleet(3), loading: false },
+    });
+    expect(wrap.find('.hostmap-body').classes()).not.toContain('is-scrollable-fleet');
+
+    await wrap.setProps({ nodes: makeFleet(12) });
+    expect(wrap.find('.hostmap-body').classes()).not.toContain('is-scrollable-fleet');
+
+    await wrap.setProps({ nodes: makeFleet(13) });
+    expect(wrap.find('.hostmap-body').classes()).toContain('is-scrollable-fleet');
+    wrap.unmount();
+
+    const drawer = mount(SlideOverDrawer, {
+      props: { open: true, title: 'Scroll Guard Check' },
+      attachTo: document.body,
+    });
+    await nextTick();
+    const drawerBody = document.body.querySelector<HTMLElement>('.drawer-panel > div');
+    expect(drawerBody?.classList.contains('min-h-0')).toBe(true);
+    expect(drawerBody?.classList.contains('overscroll-contain')).toBe(true);
+    drawer.unmount();
   });
 });

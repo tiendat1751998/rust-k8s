@@ -17,9 +17,10 @@ use common::{
     CreateHostDirRequest, DeleteHostPathRequest, HOST_FILE_CHUNK_BYTES, HostDirListing,
     HostFileChunk, HostFileEntryDto, HostFileEntryKind, HostFileWriteResult, ListHostDirRequest,
     MAX_HOST_DIR_ENTRIES, MAX_HOST_FILE_PATH_LEN, MAX_HOST_FILE_TRANSFER_BYTES,
-    ReadHostFileChunkRequest, WriteHostFileRequest,
+    MAX_TUNNEL_FRAME_BYTES, ReadHostFileChunkRequest, WriteHostFileRequest,
 };
 use memchr::memchr;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -44,6 +45,7 @@ use std::os::unix::ffi::OsStrExt;
 const HASH_BUF_BYTES: usize = 64 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 const MAX_DIR_SCAN_COLLECT: usize = MAX_HOST_DIR_ENTRIES * 4;
+const LISTING_FRAME_RESERVE_BYTES: usize = 2048;
 
 /// RAII cleanup guard unlinking a sibling `.k8sagents-tmp-*` file on any error/drop path.
 pub(crate) struct TempFileGuard {
@@ -243,12 +245,49 @@ fn list_dir_blocking(jail: &HostFileJail, raw_path: &str) -> Result<HostDirListi
         (total_entries as usize) > MAX_HOST_DIR_ENTRIES || entries.len() > MAX_HOST_DIR_ENTRIES;
     entries.truncate(MAX_HOST_DIR_ENTRIES);
 
-    Ok(HostDirListing {
+    let mut listing = HostDirListing {
         path: canon_dir.to_string_lossy().into_owned(),
         entries,
         truncated,
         total_entries,
-    })
+    };
+    enforce_listing_frame_bound(&mut listing);
+    Ok(listing)
+}
+
+#[derive(Serialize)]
+struct HostDirListingRef<'a> {
+    path: &'a str,
+    entries: &'a [HostFileEntryDto],
+    truncated: bool,
+    total_entries: u32,
+}
+
+/// Ensures serialized `HostDirListing` always fits cleanly inside `MAX_TUNNEL_FRAME_BYTES`.
+fn enforce_listing_frame_bound(listing: &mut HostDirListing) {
+    let limit = MAX_TUNNEL_FRAME_BYTES.saturating_sub(LISTING_FRAME_RESERVE_BYTES);
+    if serde_json::to_vec(listing).is_ok_and(|b| b.len() <= limit) {
+        return;
+    }
+
+    let mut low = 0_usize;
+    let mut high = listing.entries.len();
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let probe = HostDirListingRef {
+            path: &listing.path,
+            entries: &listing.entries[..mid],
+            truncated: true,
+            total_entries: listing.total_entries,
+        };
+        if serde_json::to_vec(&probe).is_ok_and(|b| b.len() <= limit) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    listing.entries.truncate(low);
+    listing.truncated = true;
 }
 
 pub(crate) async fn read_chunk(
@@ -325,20 +364,20 @@ pub(crate) async fn write_file_atomic(
     jail: HostFileJail,
     req: WriteHostFileRequest,
 ) -> Result<HostFileWriteResult, HostFileError> {
-    let raw_bytes = B64
-        .decode(req.content_b64.as_bytes())
-        .map_err(|err| HostFileError::InvalidInput(format!("invalid base64 content: {err}")))?;
-    if raw_bytes.len() > HOST_FILE_CHUNK_BYTES {
-        return Err(HostFileError::InvalidInput(format!(
-            "single-RPC write size {} exceeds {HOST_FILE_CHUNK_BYTES} bytes; use staged upload",
-            raw_bytes.len()
-        )));
-    }
-    tokio::task::spawn_blocking(move || write_file_atomic_blocking(&jail, &req, &raw_bytes))
-        .await
-        .map_err(|err| {
-            HostFileError::Io(io::Error::other(format!("write_file join failed: {err}")))
-        })?
+    tokio::task::spawn_blocking(move || {
+        let raw_bytes = B64
+            .decode(req.content_b64.as_bytes())
+            .map_err(|err| HostFileError::InvalidInput(format!("invalid base64 content: {err}")))?;
+        if raw_bytes.len() > HOST_FILE_CHUNK_BYTES {
+            return Err(HostFileError::InvalidInput(format!(
+                "single-RPC write size {} exceeds {HOST_FILE_CHUNK_BYTES} bytes; use staged upload",
+                raw_bytes.len()
+            )));
+        }
+        write_file_atomic_blocking(&jail, &req, &raw_bytes)
+    })
+    .await
+    .map_err(|err| HostFileError::Io(io::Error::other(format!("write_file join failed: {err}"))))?
 }
 
 fn write_file_atomic_blocking(
@@ -491,6 +530,7 @@ pub(crate) fn commit_temp_to_target_blocking(
                 if create_backup {
                     existing_file.seek(SeekFrom::Start(0))?;
                     let bak = create_backup_unix(
+                        jail,
                         &parent_fd,
                         &canon_target,
                         &target_name,
@@ -583,6 +623,7 @@ pub(crate) fn commit_temp_to_target_blocking(
                             ));
                         }
                         let bak_path = parent_dir.join(&bak_name);
+                        jail.check_child_allowed_for_delete(&bak_path)?;
                         if let Ok(bmeta) = fs::symlink_metadata(&bak_path)
                             && (is_symlink_or_reparse(&bmeta) || bmeta.is_dir())
                         {
@@ -634,6 +675,7 @@ pub(crate) fn commit_temp_to_target_blocking(
 
 #[cfg(unix)]
 fn create_backup_unix(
+    jail: &HostFileJail,
     parent_fd: &OwnedFd,
     canon_target: &Path,
     target_name: &OsStr,
@@ -650,6 +692,7 @@ fn create_backup_unix(
         HostFileError::Forbidden("target lacks parent directory for backup".to_owned())
     })?;
     let bak_path = parent_dir.join(&bak_name);
+    jail.check_child_allowed_for_delete(&bak_path)?;
     if let Some(st) = super::jail::statat_nofollow(parent_fd, OsStr::new(&bak_name), &bak_path)? {
         let ft = FileType::from_raw_mode(st.st_mode);
         if ft != FileType::RegularFile {

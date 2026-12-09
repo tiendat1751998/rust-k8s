@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::{
     AgentConfig, SAFE_SCRIPT_HOME_UNIX, SAFE_SCRIPT_LANG, SAFE_SCRIPT_PATH_UNIX, SCRIPT_KILL_GRACE,
-    SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
+    SCRIPT_PGID_POLL_INTERVAL, SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
 };
 use crate::host_files::HostFileJail;
 
@@ -340,28 +340,49 @@ async fn terminate_child_and_reap(child: &mut Child) {
             .and_then(|raw| i32::try_from(raw).ok())
             .and_then(rustix::process::Pid::from_raw)
         {
+            let grace_deadline = Instant::now() + SCRIPT_KILL_GRACE;
             if let Err(err) =
                 rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM)
             {
                 tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGTERM process group failed");
             }
-            if tokio::time::timeout(SCRIPT_KILL_GRACE, child.wait())
-                .await
-                .is_ok()
-            {
-                return;
+
+            let wait_budget = grace_deadline.saturating_duration_since(Instant::now());
+            let child_reaped = matches!(
+                tokio::time::timeout(wait_budget, child.wait()).await,
+                Ok(Ok(_))
+            );
+
+            if child_reaped {
+                loop {
+                    match rustix::process::test_kill_process_group(pgid) {
+                        Err(rustix::io::Errno::SRCH) => return,
+                        Ok(()) | Err(_) => {
+                            let remaining =
+                                grace_deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(remaining.min(SCRIPT_PGID_POLL_INTERVAL)).await;
+                        }
+                    }
+                }
             }
+
             if let Err(err) =
                 rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
             {
                 tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGKILL process group failed");
+            }
+            if child_reaped {
+                return;
             }
         }
     }
 
     #[cfg(not(unix))]
     {
-        let _ = SCRIPT_KILL_GRACE;
+        let _ = (SCRIPT_KILL_GRACE, SCRIPT_PGID_POLL_INTERVAL);
     }
 
     if let Err(err) = child.kill().await {

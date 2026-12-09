@@ -38,6 +38,9 @@ const PERMANENT_DENIED_PATHS: &[&str] = &[
     "/root/.ssh",
 ];
 
+/// Glob-prefix permanent denylist blocking backup/temp siblings (e.g. `/etc/shadow.bak`, `/etc/shadow~`, `/etc/sudoers.rpmsave`).
+const PERMANENT_DENIED_PATH_PREFIXES: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers"];
+
 #[cfg(windows)]
 const WINDOWS_DENIED_PATHS: &[&str] = &[
     "c:/windows",
@@ -155,6 +158,7 @@ impl HostFileJail {
         self.check_canonical_denylist(&norm_target, for_delete)?;
 
         let mut matched: Option<(PathBuf, PathBuf)> = None;
+        let mut saw_canonical_only_match = false;
         for root in &self.allowed_roots {
             let Ok(canon_root) = canonicalize_with_ancestor(root) else {
                 continue;
@@ -172,15 +176,15 @@ impl HostFileJail {
                 })?;
 
                 // Ensure raw lexical path also stayed beneath this root (no outside symlink hop).
+                // If an earlier root overlaps canonically with a later symlinked root, keep checking remaining roots.
                 let norm_raw = normalize_for_compare(raw_path);
                 let norm_raw_root = normalize_for_compare(root);
-                let lexical_rel = strip_prefix_norm(&norm_raw, &norm_raw_root)
+                let Some(lexical_rel) = strip_prefix_norm(&norm_raw, &norm_raw_root)
                     .or_else(|| strip_prefix_norm(&norm_raw, &norm_root))
-                    .ok_or_else(|| {
-                        HostFileError::Forbidden(format!(
-                            "path `{raw}` traversed symlink outside configured root"
-                        ))
-                    })?;
+                else {
+                    saw_canonical_only_match = true;
+                    continue;
+                };
 
                 check_no_denied_components(&lexical_rel)?;
                 check_no_denied_components(&rel)?;
@@ -192,9 +196,11 @@ impl HostFileJail {
         }
 
         let Some((canon_root, rel_path)) = matched else {
-            return Err(HostFileError::Forbidden(format!(
-                "path `{raw}` escapes configured AGENT_ALLOWED_FILE_ROOTS"
-            )));
+            return Err(HostFileError::Forbidden(if saw_canonical_only_match {
+                format!("path `{raw}` traversed symlink outside configured root")
+            } else {
+                format!("path `{raw}` escapes configured AGENT_ALLOWED_FILE_ROOTS")
+            }));
         };
 
         if for_delete {
@@ -428,6 +434,15 @@ impl HostFileJail {
                 )));
             }
         }
+        for prefix in PERMANENT_DENIED_PATH_PREFIXES {
+            if slash_path_matches_glob_prefix(&norm, prefix)
+                || (for_delete && slash_path_matches_prefix(prefix, &norm))
+            {
+                return Err(HostFileError::Forbidden(format!(
+                    "path `{raw}` matches permanently forbidden prefix `{prefix}*`"
+                )));
+            }
+        }
         #[cfg(windows)]
         {
             let lower = norm.to_ascii_lowercase();
@@ -478,6 +493,22 @@ impl HostFileJail {
                 {
                     return Err(HostFileError::Forbidden(format!(
                         "path `{}` is permanently forbidden",
+                        norm_path.display()
+                    )));
+                }
+            }
+        }
+        for prefix in PERMANENT_DENIED_PATH_PREFIXES {
+            let prefix_path = Path::new(prefix);
+            let prefix_canon = canonicalize_with_ancestor(prefix_path)
+                .map(|p| normalize_slash_str(&normalize_for_compare(&p).to_string_lossy()))
+                .unwrap_or_else(|_| (*prefix).to_owned());
+            for d in [*prefix, prefix_canon.as_str()] {
+                if slash_path_matches_glob_prefix(&norm_str, d)
+                    || (for_delete && slash_path_matches_prefix(d, &norm_str))
+                {
+                    return Err(HostFileError::Forbidden(format!(
+                        "path `{}` matches permanently forbidden prefix `{prefix}*`",
                         norm_path.display()
                     )));
                 }
@@ -683,10 +714,32 @@ pub(crate) fn normalize_for_compare(path: &Path) -> PathBuf {
 
 fn normalize_slash_str(raw: &str) -> String {
     let replaced = raw.replace('\\', "/");
-    if replaced == "/" {
-        "/".to_owned()
+    let leading_slash = replaced.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+
+    if parts.is_empty() {
+        return if leading_slash {
+            "/".to_owned()
+        } else {
+            String::new()
+        };
+    }
+
+    let joined = parts.join("/");
+    #[cfg(windows)]
+    if raw.starts_with("\\\\") {
+        return format!("//{joined}");
+    }
+    if leading_slash {
+        format!("/{joined}")
     } else {
-        replaced.trim_end_matches('/').to_owned()
+        joined
     }
 }
 
@@ -703,6 +756,19 @@ fn slash_path_matches_prefix(candidate: &str, prefix: &str) -> bool {
             || candidate
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn slash_path_matches_glob_prefix(candidate: &str, prefix: &str) -> bool {
+    #[cfg(windows)]
+    {
+        candidate
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(prefix)
     }
 }
 

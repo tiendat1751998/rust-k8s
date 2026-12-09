@@ -11,8 +11,9 @@ use common::{
     AbortHostFileWriteRequest, AgentCommand, AgentResponse, AppendHostFileChunkRequest,
     BeginHostFileWriteRequest, CommitHostFileWriteRequest, CreateHostDirRequest,
     DeleteHostPathRequest, ErrorCode, FrameKind, HOST_FILE_CHUNK_BYTES, HostFileEntryKind,
-    ListHostDirRequest, MAX_CONCURRENT_FILE_SESSIONS, MAX_HOST_FILE_TRANSFER_BYTES,
-    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_STREAM_BYTES, ReadHostFileChunkRequest, RunHostScriptRequest,
+    ListHostDirRequest, MAX_CONCURRENT_FILE_SESSIONS, MAX_HOST_DIR_ENTRIES,
+    MAX_HOST_FILE_TRANSFER_BYTES, MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_STREAM_BYTES,
+    MAX_TUNNEL_FRAME_BYTES, ReadHostFileChunkRequest, RpcResponse, RunHostScriptRequest,
     ScriptShellKind, ScriptTargetStatus, TunnelFrame, WorkspaceId, WriteHostFileRequest,
 };
 use futures_util::StreamExt;
@@ -656,10 +657,21 @@ async fn class2_file_jail_blocks_traversal_denylist_dynamic_paths_symlinks_and_d
         "/run/secrets/db_pass".to_owned(),
         "/etc/shadow".to_owned(),
         "/etc/shadow-".to_owned(),
+        "/etc/shadow.bak".to_owned(),
+        "/etc/shadow~".to_owned(),
+        "/etc/shadow.old".to_owned(),
         "/etc/gshadow".to_owned(),
         "/etc/gshadow-".to_owned(),
+        "/etc/gshadow.old".to_owned(),
+        "/etc/gshadow.bak".to_owned(),
         "/etc/sudoers".to_owned(),
+        "/etc/sudoers.bak".to_owned(),
+        "/etc/sudoers.rpmsave".to_owned(),
+        "/etc/sudoers.tmp".to_owned(),
         "/etc/sudoers.d/admin".to_owned(),
+        "/etc//shadow".to_owned(),
+        "/etc/./shadow".to_owned(),
+        "/etc//sudoers.bak".to_owned(),
         "/etc/k8s-agent/token".to_owned(),
         "/var/lib/k8s-agent/certs/client.crt".to_owned(),
         "/root/.ssh/authorized_keys".to_owned(),
@@ -1361,4 +1373,250 @@ async fn class1_heartbeat_reports_file_manager_and_script_runner_flags() {
     let hb = server_task.await.unwrap();
     assert!(!hb.file_manager_enabled);
     assert!(hb.script_runner_enabled);
+}
+
+#[tokio::test]
+async fn class1_host_dir_listing_enforces_max_tunnel_frame_bytes_bound() {
+    // Use a short temp prefix + 177-byte filenames (total path ~244 chars < 260 Windows MAX_PATH)
+    // so 2,000 serialized entries exceed MAX_TUNNEL_FRAME_BYTES (~1.15 MiB > 1 MiB) before bounding.
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let root_path = std::env::temp_dir().join(format!("s5d_{short_id}"));
+    let dir_path = root_path.join("nested_frame_cap");
+    fs::create_dir_all(&dir_path).unwrap();
+    let _guard = TempDirGuard(root_path.clone());
+
+    let pad = "a".repeat(165);
+    let total_files = MAX_HOST_DIR_ENTRIES;
+    for idx in 0..total_files {
+        let name = format!("f_{idx:05}_{pad}.txt");
+        fs::write(dir_path.join(name), b"x").unwrap();
+    }
+
+    let cfg = build_config(&[(
+        "AGENT_ALLOWED_FILE_ROOTS",
+        root_path.to_string_lossy().into_owned(),
+    )]);
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    let resp = disp
+        .handle_command_with_context(
+            0,
+            AgentCommand::ListHostDir(ListHostDirRequest {
+                path: dir_path.to_string_lossy().into_owned(),
+            }),
+            tx,
+            &streams,
+        )
+        .await;
+    let listing = match resp {
+        AgentResponse::HostDirListing(l) => l,
+        other => panic!("expected HostDirListing, got {other:?}"),
+    };
+    assert!(
+        listing.truncated,
+        "oversized JSON listing must set truncated=true"
+    );
+    assert_eq!(listing.total_entries, total_files as u32);
+    assert!(
+        listing.entries.len() < total_files,
+        "frame bound must trim entries below {total_files}, got {}",
+        listing.entries.len()
+    );
+    assert!(!listing.entries.is_empty());
+
+    let frame = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::HostDirListing(listing),
+    })
+    .expect("HostDirListing must fit inside MAX_TUNNEL_FRAME_BYTES");
+    let wire = frame.encode().expect("TunnelFrame::encode must succeed");
+    assert!(wire.len() <= MAX_TUNNEL_FRAME_BYTES);
+}
+
+#[tokio::test]
+async fn class2_backup_denylist_double_slash_normalization_and_overlapping_symlink_root() {
+    let tmp = TempDirGuard::new("s5m1_p2_hardening");
+    let real_root = tmp.path().join("real_root");
+    let alias_root = tmp.path().join("alias_root");
+    fs::create_dir_all(&real_root).unwrap();
+
+    // Create symlink (Unix) or directory junction (Windows) pointing alias_root -> real_root.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &alias_root.to_string_lossy(),
+                &real_root.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed on Windows");
+    }
+
+    let ok_file = real_root.join("app.conf");
+    fs::write(&ok_file, b"k=v\n").unwrap();
+
+    // Place a dynamically denied file at `guarded.conf.bak` inside real_root.
+    let guarded = real_root.join("guarded.conf");
+    let guarded_bak = real_root.join("guarded.conf.bak");
+    fs::write(&guarded, b"orig=1\n").unwrap();
+    fs::write(&guarded_bak, b"ca-cert-do-not-clobber\n").unwrap();
+
+    // Earlier canonical root overlaps later symlinked/junction root in AGENT_ALLOWED_FILE_ROOTS!
+    let cfg = build_config(&[
+        (
+            "AGENT_ALLOWED_FILE_ROOTS",
+            format!("{},{}", real_root.display(), alias_root.display()),
+        ),
+        (
+            "AGENT_CA_CERT_PATH",
+            guarded_bak.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    // 1. Overlapping symlinked allowed root succeeds when canonical root appears earlier.
+    let alias_read = disp
+        .handle_command_with_context(
+            0,
+            AgentCommand::ReadHostFileChunk(ReadHostFileChunkRequest {
+                path: alias_root.join("app.conf").to_string_lossy().into_owned(),
+                offset: 0,
+                length: 64,
+            }),
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(
+        matches!(alias_read, AgentResponse::HostFileChunk(_)),
+        "expected symlinked allowed root to succeed, got {alias_read:?}"
+    );
+
+    // 2. Normalized double-slash and `/./` inside allowed root succeeds cleanly.
+    let clean_double = format!("{}//app.conf", real_root.display());
+    let clean_dot = format!("{}/./app.conf", real_root.display());
+    for ok_path in [clean_double, clean_dot] {
+        let r = disp
+            .handle_command_with_context(
+                0,
+                AgentCommand::ReadHostFileChunk(ReadHostFileChunkRequest {
+                    path: ok_path.clone(),
+                    offset: 0,
+                    length: 64,
+                }),
+                tx.clone(),
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(r, AgentResponse::HostFileChunk(_)),
+            "expected `{ok_path}` to read cleanly, got {r:?}"
+        );
+    }
+
+    // 3. `create_backup: true` MUST NOT clobber a dynamically denied `.bak` path.
+    let bak_denied = disp
+        .handle_command_with_context(
+            0,
+            AgentCommand::WriteHostFile(WriteHostFileRequest {
+                path: guarded.to_string_lossy().into_owned(),
+                content_b64: B64.encode(b"new=2\n"),
+                expected_sha256: None,
+                create_backup: true,
+                mode: None,
+            }),
+            tx,
+            &streams,
+        )
+        .await;
+    assert!(
+        matches!(
+            bak_denied,
+            AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected Forbidden when .bak hits dynamic denylist, got {bak_denied:?}"
+    );
+    assert_eq!(fs::read(&guarded_bak).unwrap(), b"ca-cert-do-not-clobber\n");
+    assert_eq!(fs::read(&guarded).unwrap(), b"orig=1\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn class3_unix_timeout_kills_sigterm_trapping_grandchild() {
+    let tmp = TempDirGuard::new("s5m1_pgid_gc");
+    let root = tmp.path();
+    let pid_file = root.join("grandchild.pid");
+
+    let cfg = build_config(&[
+        (
+            "AGENT_ALLOWED_FILE_ROOTS",
+            root.to_string_lossy().into_owned(),
+        ),
+        ("AGENT_ENABLE_SCRIPT_RUNNER", "true".to_owned()),
+    ]);
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    // Parent shell exits immediately on SIGTERM, while grandchild traps SIGTERM and sleeps 60s.
+    let script = format!(
+        "sh -c 'trap \"\" TERM; echo $$ > \"{}\"; exec sleep 60' &\nwait",
+        pid_file.display()
+    );
+    let resp = disp
+        .handle_command_with_context(
+            0,
+            AgentCommand::RunHostScript(RunHostScriptRequest {
+                run_id: Uuid::new_v4(),
+                shell: ScriptShellKind::Sh,
+                script,
+                timeout_secs: 1,
+                working_dir: Some(root.to_string_lossy().into_owned()),
+            }),
+            tx,
+            &streams,
+        )
+        .await;
+    let outcome = match resp {
+        AgentResponse::HostScriptResult(o) => o,
+        other => panic!("expected HostScriptResult on timeout, got {other:?}"),
+    };
+    assert_eq!(outcome.status, ScriptTargetStatus::TimedOut);
+    assert!(outcome.timed_out);
+
+    let pid_raw: i32 = fs::read_to_string(&pid_file)
+        .expect("grandchild pid file must exist")
+        .trim()
+        .parse()
+        .expect("grandchild pid must be integer");
+    let pid = rustix::process::Pid::from_raw(pid_raw).expect("valid grandchild pid");
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    let mut dead = false;
+    while Instant::now() < reap_deadline {
+        if matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        ) {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dead,
+        "SIGTERM-trapping grandchild pid {pid_raw} survived timeout teardown"
+    );
 }

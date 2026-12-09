@@ -18,6 +18,8 @@ pub const MAX_SCRIPT_MAX_CONCURRENT: usize = 16;
 
 /// Grace period between `SIGTERM` and `SIGKILL` sent to the child process group.
 pub const SCRIPT_KILL_GRACE: Duration = Duration::from_secs(common::SCRIPT_KILL_GRACE_SECS);
+/// Poll interval while waiting for surviving process-group grandchildren to exit after `SIGTERM`.
+pub const SCRIPT_PGID_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bounded drain budget for stdout/stderr pipes after child termination.
 pub const SCRIPT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 

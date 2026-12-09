@@ -54,6 +54,20 @@ impl Drop for StagedSessionInner {
     }
 }
 
+enum AppendBlockingOutcome {
+    Written {
+        file: File,
+        hasher: Sha256,
+        next_total: u64,
+    },
+    Rejected {
+        file: File,
+        hasher: Sha256,
+        err: HostFileError,
+    },
+    IoFailed(io::Error),
+}
+
 struct RegistryEntry {
     temp_path: PathBuf,
     deadline: Instant,
@@ -186,16 +200,6 @@ impl StagedUploadManager {
     ) -> Result<HostFileWriteStaged, HostFileError> {
         self.evict_expired();
 
-        let raw_chunk = B64
-            .decode(req.data_b64.as_bytes())
-            .map_err(|err| HostFileError::InvalidInput(format!("invalid base64 chunk: {err}")))?;
-        if raw_chunk.is_empty() || raw_chunk.len() > HOST_FILE_CHUNK_BYTES {
-            return Err(HostFileError::InvalidInput(format!(
-                "chunk size {} must be 1..={HOST_FILE_CHUNK_BYTES} bytes",
-                raw_chunk.len()
-            )));
-        }
-
         let session_arc = {
             let guard = self
                 .sessions
@@ -227,40 +231,88 @@ impl StagedUploadManager {
                 req.offset, sess.bytes_received
             )));
         }
-        let next_total = sess
-            .bytes_received
-            .checked_add(raw_chunk.len() as u64)
-            .ok_or_else(|| HostFileError::InvalidInput("staged file size overflow".to_owned()))?;
-        if next_total > sess.total_size || next_total > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
-            return Err(HostFileError::InvalidInput(format!(
-                "appended chunk exceeds declared total_size ({} bytes)",
-                sess.total_size
-            )));
-        }
 
         let mut file = sess.file.take().ok_or_else(|| {
             HostFileError::Conflict("staged upload session is already finalized".to_owned())
         })?;
-        let chunk_for_io = raw_chunk.clone();
-        let write_res = tokio::task::spawn_blocking(move || {
-            file.write_all(&chunk_for_io)?;
-            Ok::<File, io::Error>(file)
+        let mut hasher = std::mem::replace(&mut sess.hasher, Sha256::new());
+        let data_b64 = req.data_b64;
+        let bytes_received = sess.bytes_received;
+        let total_size = sess.total_size;
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let raw_chunk = match B64.decode(data_b64.as_bytes()) {
+                Ok(b) => b,
+                Err(err) => {
+                    return AppendBlockingOutcome::Rejected {
+                        file,
+                        hasher,
+                        err: HostFileError::InvalidInput(format!("invalid base64 chunk: {err}")),
+                    };
+                }
+            };
+            if raw_chunk.is_empty() || raw_chunk.len() > HOST_FILE_CHUNK_BYTES {
+                return AppendBlockingOutcome::Rejected {
+                    file,
+                    hasher,
+                    err: HostFileError::InvalidInput(format!(
+                        "chunk size {} must be 1..={HOST_FILE_CHUNK_BYTES} bytes",
+                        raw_chunk.len()
+                    )),
+                };
+            }
+            let Some(next_total) = bytes_received.checked_add(raw_chunk.len() as u64) else {
+                return AppendBlockingOutcome::Rejected {
+                    file,
+                    hasher,
+                    err: HostFileError::InvalidInput("staged file size overflow".to_owned()),
+                };
+            };
+            if next_total > total_size || next_total > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
+                return AppendBlockingOutcome::Rejected {
+                    file,
+                    hasher,
+                    err: HostFileError::InvalidInput(format!(
+                        "appended chunk exceeds declared total_size ({total_size} bytes)"
+                    )),
+                };
+            }
+            if let Err(io_err) = file.write_all(&raw_chunk) {
+                drop(file);
+                return AppendBlockingOutcome::IoFailed(io_err);
+            }
+            hasher.update(&raw_chunk);
+            AppendBlockingOutcome::Written {
+                file,
+                hasher,
+                next_total,
+            }
         })
         .await
         .map_err(|err| HostFileError::Io(io::Error::other(format!("append join failed: {err}"))))?;
 
-        match write_res {
-            Ok(returned_file) => {
-                sess.file = Some(returned_file);
+        let next_total = match outcome {
+            AppendBlockingOutcome::Written {
+                file,
+                hasher,
+                next_total,
+            } => {
+                sess.file = Some(file);
+                sess.hasher = hasher;
+                next_total
             }
-            Err(io_err) => {
+            AppendBlockingOutcome::Rejected { file, hasher, err } => {
+                sess.file = Some(file);
+                sess.hasher = hasher;
+                return Err(err);
+            }
+            AppendBlockingOutcome::IoFailed(io_err) => {
                 drop(sess);
                 self.remove_entry(req.upload_id);
                 return Err(HostFileError::Io(io_err));
             }
-        }
+        };
 
-        sess.hasher.update(&raw_chunk);
         sess.bytes_received = next_total;
         let new_deadline = Instant::now() + STAGED_FILE_TTL;
         let new_expires = Utc::now() + ChronoDuration::seconds(STAGED_FILE_TTL_SECS as i64);
@@ -340,8 +392,9 @@ impl StagedUploadManager {
 
         tokio::task::spawn_blocking(move || {
             let mut guard = TempFileGuard::new(temp_path.clone());
-            file.sync_all()?;
+            let sync_res = file.sync_all();
             drop(file);
+            sync_res?;
             let res = commit_temp_to_target_blocking(
                 &jail,
                 CommitTempParams {

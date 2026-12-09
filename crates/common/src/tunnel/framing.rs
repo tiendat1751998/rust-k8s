@@ -552,6 +552,20 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::CreateHostDir(r) => return r.validate(),
         AgentCommand::DeleteHostPath(r) => return r.validate(),
         AgentCommand::RunHostScript(r) => return r.validate(),
+        AgentCommand::SignalHostProcess(r) => return r.validate(),
+        AgentCommand::InspectHostFirewall(r) => return r.validate(),
+        AgentCommand::AddFirewallRule(r) => return r.validate(),
+        AgentCommand::DeleteFirewallRule(r) => return r.validate(),
+        AgentCommand::ListHostPackages(r) => return r.validate(),
+        AgentCommand::RefreshAptIndex(r) => return r.validate(),
+        AgentCommand::UpgradeHostPackages(r) => return r.validate(),
+        AgentCommand::ListHostSchedules(r) => return r.validate(),
+        AgentCommand::UpsertManagedCronJob(r) => return r.validate(),
+        AgentCommand::DeleteManagedCronJob(r) => return r.validate(),
+        AgentCommand::InspectHostNginx(r) => return r.validate(),
+        AgentCommand::ReadHostNginxVhost(r) => return r.validate(),
+        AgentCommand::ApplyHostNginxVhost(r) => return r.validate(),
+        AgentCommand::DeleteHostNginxVhost(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

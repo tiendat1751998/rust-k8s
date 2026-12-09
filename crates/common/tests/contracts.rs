@@ -168,6 +168,7 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         swarm_active: Some(false),
         script_runner_enabled: false,
         file_manager_enabled: true,
+        sysops_enabled: false,
     };
     let hb_wire = TunnelFrame::encode_heartbeat(&hb)
         .unwrap()
@@ -294,6 +295,7 @@ fn all_agent_response_variants_roundtrip_serde() {
                 state: "S".into(),
                 rss_bytes: 8192,
                 cpu_pct: Some(0.1),
+                start_time_ticks: Some(10),
             }],
         },
         AgentResponse::Error {
@@ -2026,6 +2028,346 @@ fn stage5_m1_wire_contracts_roundtrip_and_preserve_legacy_heartbeat() {
             cancelled: false,
         }),
     ];
+    for resp in resps {
+        let rpc = RpcResponse {
+            id: Uuid::new_v4(),
+            resp,
+        };
+        let wire = TunnelFrame::encode_rpc_response(&rpc)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let decoded = TunnelFrame::decode(&wire)
+            .unwrap()
+            .decode_rpc_response()
+            .unwrap();
+        assert_eq!(decoded, rpc);
+    }
+}
+
+#[test]
+fn stage5_m2_sysops_wire_contracts_roundtrip_and_enforce_validators() {
+    use common::*;
+
+    assert_eq!(MAX_SYSOPS_OUTPUT_BYTES, 256 * 1024);
+    assert_eq!(MAX_NGINX_VHOST_BYTES, 256 * 1024);
+    assert_eq!(MAX_APT_UPGRADE_PACKAGES, 50);
+    assert_eq!(MAX_APT_LIST_PACKAGES, 500);
+    assert_eq!(MAX_FIREWALL_RULES, 256);
+    assert_eq!(MAX_SYSTEMD_TIMERS, 256);
+    assert_eq!(MAX_CRON_JOBS, 128);
+    assert_eq!(MAX_NGINX_VHOSTS, 128);
+    assert_eq!(PROTECTED_FIREWALL_TCP_PORTS, &[22, 443, 8080, 8443]);
+    assert_eq!(LINUX_PF_KTHREAD, 0x0020_0000);
+
+    // Legacy heartbeat omitting sysops_enabled must default to false.
+    let legacy_hb: TunnelHeartbeat = serde_json::from_value(serde_json::json!({
+        "agent_version": "0.1.0",
+        "os_arch": "x86_64",
+        "host_shell_enabled": false,
+        "dropped_logs_total": 0
+    }))
+    .unwrap();
+    assert!(!legacy_hb.sysops_enabled);
+
+    // Validators: positive + negative checks.
+    assert!(validate_debian_package_name("openssl").is_ok());
+    assert!(validate_debian_package_name("libssl3t64:amd64").is_ok());
+    assert!(validate_debian_package_name("g++").is_ok());
+    for bad in ["", "a", "-evil", "--option", "foo;rm", "UPPER", "pkg:a:b"] {
+        assert!(validate_debian_package_name(bad).is_err(), "pkg={bad}");
+    }
+
+    assert!(validate_managed_cron_slug("db-vacuum-01").is_ok());
+    for bad in ["", "bad.slug", "-lead", "UPPER", "a/b", "a_b"] {
+        assert!(validate_managed_cron_slug(bad).is_err(), "slug={bad}");
+    }
+
+    assert!(validate_cron_username("root").is_ok());
+    assert!(validate_cron_username("_apt").is_ok());
+    for bad in ["", "0root", "Root", "a:b", "a b"] {
+        assert!(validate_cron_username(bad).is_err(), "user={bad}");
+    }
+
+    assert!(validate_cron_command(r"/usr/bin/date +\%Y-\%m-\%d").is_ok());
+    for bad in ["", "echo 100%", "echo \\\\%", "echo hi\nid", "echo\0hi"] {
+        assert!(validate_cron_command(bad).is_err(), "cmd={bad}");
+    }
+
+    assert!(validate_cron_schedule("*/5 0-23 1,15 * 1-5").is_ok());
+    for bad in [
+        "* * * *",
+        "* * * * * *",
+        "60 * * * *",
+        "*/0 * * * *",
+        "5-2 * * * *",
+    ] {
+        assert!(validate_cron_schedule(bad).is_err(), "sched={bad}");
+    }
+
+    assert!(validate_nginx_vhost_name("app.example.com.conf").is_ok());
+    for bad in [
+        "",
+        ".hidden",
+        "../evil",
+        "a/b.conf",
+        "a\\b.conf",
+        "-dash.conf",
+    ] {
+        assert!(validate_nginx_vhost_name(bad).is_err(), "vhost={bad}");
+    }
+
+    let fp = "b".repeat(64);
+    let now = Utc::now();
+    let cmds = vec![
+        AgentCommand::SignalHostProcess(SignalHostProcessRequest {
+            pid: 4242,
+            expected_start_time_ticks: 99_123,
+            signal: HostProcessSignal::Sigterm,
+        }),
+        AgentCommand::InspectHostFirewall(InspectHostFirewallRequest {}),
+        AgentCommand::AddFirewallRule(AddFirewallRuleRequest {
+            action: FirewallRuleAction::Allow,
+            direction: FirewallDirection::In,
+            protocol: FirewallProtocol::Tcp,
+            port_spec: "80".into(),
+            from_cidr: Some("10.0.0.0/8".into()),
+            comment: Some("web".into()),
+        }),
+        AgentCommand::DeleteFirewallRule(DeleteFirewallRuleRequest {
+            rule_number: 2,
+            expected_rule_fingerprint: fp.clone(),
+        }),
+        AgentCommand::ListHostPackages(ListHostPackagesRequest {}),
+        AgentCommand::RefreshAptIndex(RefreshAptIndexRequest {}),
+        AgentCommand::UpgradeHostPackages(UpgradeHostPackagesRequest {
+            mode: AptUpgradeMode::SelectedPackages,
+            packages: vec!["openssl".into(), "curl:amd64".into()],
+        }),
+        AgentCommand::ListHostSchedules(ListHostSchedulesRequest {}),
+        AgentCommand::UpsertManagedCronJob(UpsertManagedCronJobRequest {
+            slug: "nightly-clean".into(),
+            schedule: "30 2 * * *".into(),
+            user: "root".into(),
+            command: "/usr/local/bin/clean-tmp".into(),
+            enabled: true,
+            comment: Some("nightly cleanup".into()),
+        }),
+        AgentCommand::DeleteManagedCronJob(DeleteManagedCronJobRequest {
+            slug: "nightly-clean".into(),
+        }),
+        AgentCommand::InspectHostNginx(InspectHostNginxRequest {}),
+        AgentCommand::ReadHostNginxVhost(ReadHostNginxVhostRequest {
+            name: "app.conf".into(),
+            layout: Some(NginxVhostLayout::SitesAvailable),
+        }),
+        AgentCommand::ApplyHostNginxVhost(ApplyHostNginxVhostRequest {
+            name: "app.conf".into(),
+            layout: Some(NginxVhostLayout::SitesAvailable),
+            content: "server { listen 80; server_name app.local; }\n".into(),
+            enabled: true,
+            expected_sha256: Some(fp.clone()),
+        }),
+        AgentCommand::DeleteHostNginxVhost(DeleteHostNginxVhostRequest {
+            name: "app.conf".into(),
+            layout: Some(NginxVhostLayout::SitesAvailable),
+            expected_sha256: Some(fp.clone()),
+        }),
+    ];
+    assert_eq!(cmds.len(), 14);
+    for cmd in cmds {
+        let req = RpcRequest {
+            id: Uuid::new_v4(),
+            cmd,
+        };
+        let wire = TunnelFrame::encode_rpc_request(&req)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let decoded = TunnelFrame::decode(&wire)
+            .unwrap()
+            .decode_rpc_request()
+            .unwrap();
+        assert_eq!(decoded.id, req.id);
+    }
+
+    let fw_snap = HostFirewallSnapshot {
+        checked_at: now,
+        backend: FirewallBackend::Ufw,
+        active: true,
+        writable: true,
+        default_incoming: Some("deny".into()),
+        default_outgoing: Some("allow".into()),
+        protected_tcp_ports: vec![22, 443, 8080, 8443],
+        rules: vec![FirewallRuleDto {
+            number: Some(1),
+            action: FirewallRuleAction::Allow,
+            direction: FirewallDirection::In,
+            protocol: FirewallProtocol::Tcp,
+            port_spec: "22".into(),
+            from: "Anywhere".into(),
+            to: Some("22/tcp".into()),
+            interface: None,
+            v6: false,
+            comment: Some("SSH".into()),
+            raw: "22/tcp ALLOW IN Anywhere".into(),
+            rule_fingerprint: fp.clone(),
+            protected: true,
+        }],
+        raw_ruleset: None,
+        truncated: false,
+    };
+    let pkg_snap = HostPackagesSnapshot {
+        checked_at: now,
+        apt_available: true,
+        upgradable: vec![HostPackageUpdateDto {
+            name: "openssl".into(),
+            current_version: "3.0.13-1".into(),
+            candidate_version: "3.0.13-2".into(),
+            arch: "amd64".into(),
+            suite: "noble-security".into(),
+            is_security: true,
+        }],
+        total_upgradable: 1,
+        security_upgradable: 1,
+        truncated: false,
+        reboot_required: false,
+        reboot_required_pkgs: Vec::new(),
+    };
+    let cert_dto = NginxCertStatusDto {
+        cert_path: "/etc/ssl/certs/app.pem".into(),
+        subject: Some("CN=app.local".into()),
+        not_after: Some(now),
+        days_remaining: Some(45),
+        status: NginxCertHealthStatus::Ok,
+    };
+    let resps = vec![
+        AgentResponse::HostProcessSignaled(HostProcessSignaled {
+            pid: 4242,
+            name: "worker".into(),
+            signal: HostProcessSignal::Sigterm,
+            start_time_ticks: 99_123,
+            signaled_at: now,
+        }),
+        AgentResponse::HostFirewallSnapshot(fw_snap.clone()),
+        AgentResponse::FirewallRuleMutated(FirewallRuleMutated {
+            backend: FirewallBackend::Ufw,
+            summary: "Rule added".into(),
+            output: "Rule added\n".into(),
+            snapshot: fw_snap,
+        }),
+        AgentResponse::HostPackagesSnapshot(pkg_snap.clone()),
+        AgentResponse::HostPackagesOpResult(HostPackagesOpResult {
+            mode: Some(AptUpgradeMode::SelectedPackages),
+            upgraded_packages: vec!["openssl".into()],
+            exit_code: 0,
+            duration_ms: 1500,
+            output: "upgraded openssl\n".into(),
+            output_truncated: false,
+            reboot_required: false,
+            snapshot: pkg_snap,
+        }),
+        AgentResponse::HostSchedulesSnapshot(HostSchedulesSnapshot {
+            checked_at: now,
+            timers: vec![SystemdTimerDto {
+                unit: "apt-daily.timer".into(),
+                activates: "apt-daily.service".into(),
+                next_run: Some("Thu 2026-12-10 06:00:00 UTC".into()),
+                left: Some("6h left".into()),
+                last_run: None,
+                passed: None,
+            }],
+            cron_jobs: vec![CronJobDto {
+                source_file: "/etc/cron.d/k8sagents-nightly-clean".into(),
+                slug: Some("nightly-clean".into()),
+                managed: true,
+                enabled: true,
+                schedule: "30 2 * * *".into(),
+                user: "root".into(),
+                command: "/usr/local/bin/clean-tmp".into(),
+                comment: Some("nightly cleanup".into()),
+            }],
+            timers_truncated: false,
+            cron_truncated: false,
+        }),
+        AgentResponse::ManagedCronJobDto(ManagedCronJobDto {
+            slug: "nightly-clean".into(),
+            file_path: "/etc/cron.d/k8sagents-nightly-clean".into(),
+            schedule: "30 2 * * *".into(),
+            user: "root".into(),
+            command: "/usr/local/bin/clean-tmp".into(),
+            enabled: true,
+            comment: Some("nightly cleanup".into()),
+            sha256: fp.clone(),
+            updated_at: now,
+        }),
+        AgentResponse::HostNginxSnapshot(HostNginxSnapshot {
+            checked_at: now,
+            installed: true,
+            active: true,
+            version: Some("nginx/1.24.0".into()),
+            layout: NginxVhostLayout::SitesAvailable,
+            vhosts: vec![NginxVhostSummaryDto {
+                name: "app.conf".into(),
+                layout: NginxVhostLayout::SitesAvailable,
+                path: "/etc/nginx/sites-available/app.conf".into(),
+                enabled: true,
+                size_bytes: 48,
+                sha256: fp.clone(),
+                server_names: vec!["app.local".into()],
+                listens: vec!["80".into()],
+                proxy_passes: vec!["http://127.0.0.1:8080".into()],
+                ssl_certs: vec![cert_dto.clone()],
+                modified_at: Some(now),
+            }],
+            truncated: false,
+        }),
+        AgentResponse::HostNginxVhostContent(HostNginxVhostContent {
+            name: "app.conf".into(),
+            layout: NginxVhostLayout::SitesAvailable,
+            path: "/etc/nginx/sites-available/app.conf".into(),
+            enabled: true,
+            content: "server { listen 80; }\n".into(),
+            sha256: fp.clone(),
+            size_bytes: 22,
+            server_names: vec!["app.local".into()],
+            listens: vec!["80".into()],
+            proxy_passes: Vec::new(),
+            ssl_certs: vec![cert_dto],
+        }),
+        AgentResponse::HostNginxVhostApplied(HostNginxVhostApplied {
+            name: "app.conf".into(),
+            layout: NginxVhostLayout::SitesAvailable,
+            path: "/etc/nginx/sites-available/app.conf".into(),
+            enabled: true,
+            change_kind: NginxRevisionChangeKind::Update,
+            sha256: fp.clone(),
+            previous_sha256: Some("a".repeat(64)),
+            bytes_written: 22,
+            test_output: "syntax is ok\n".into(),
+            reloaded: true,
+            applied_at: now,
+        }),
+        AgentResponse::HostNginxVhostDeleted(HostNginxVhostDeleted {
+            name: "app.conf".into(),
+            layout: NginxVhostLayout::SitesAvailable,
+            path: "/etc/nginx/sites-available/app.conf".into(),
+            previous_sha256: fp,
+            test_output: "syntax is ok\n".into(),
+            reloaded: true,
+            deleted_at: now,
+        }),
+        AgentResponse::NginxConfigTestFailed(NginxConfigTestFailed {
+            name: "app.conf".into(),
+            layout: NginxVhostLayout::SitesAvailable,
+            path: "/etc/nginx/sites-available/app.conf".into(),
+            exit_code: 1,
+            stderr: "nginx: [emerg] unexpected end of file".into(),
+            rolled_back: true,
+            restore_error: None,
+        }),
+    ];
+    assert_eq!(resps.len(), 12);
     for resp in resps {
         let rpc = RpcResponse {
             id: Uuid::new_v4(),

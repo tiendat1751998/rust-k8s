@@ -226,6 +226,7 @@ fn spawn_loopback_pg_agent(
             swarm_active: Some(false),
             script_runner_enabled: false,
             file_manager_enabled: false,
+            sysops_enabled: false,
         })
         .unwrap();
         let _ = write
@@ -254,6 +255,7 @@ fn spawn_loopback_pg_agent(
                                 swarm_active: Some(false),
                                 script_runner_enabled: false,
                                 file_manager_enabled: false,
+                                sysops_enabled: false,
                             }).unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;
                         }

@@ -20,6 +20,7 @@ pub mod redactor;
 pub mod s3;
 pub mod script_runner;
 pub mod ssrf;
+pub mod sysops;
 pub mod systemd_units;
 pub mod tunnel;
 
@@ -53,6 +54,26 @@ pub use k8s_discovery::{
     InspectK8sClusterDiscoveryRequest, K8sClusterDiscoverySnapshot,
     MAX_K8S_DISCOVERY_CA_CERT_BYTES, MAX_K8S_DISCOVERY_JSON_BYTES, MAX_K8S_DISCOVERY_NOTES,
     contains_forbidden_discovery_secret, validate_public_ca_pem_only,
+};
+pub use sysops::{
+    AddFirewallRuleRequest, ApplyHostNginxVhostRequest, AptUpgradeMode, CronJobDto,
+    DeleteFirewallRuleRequest, DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest,
+    FirewallBackend, FirewallDirection, FirewallProtocol, FirewallRuleAction, FirewallRuleDto,
+    FirewallRuleMutated, HostFirewallSnapshot, HostNginxSnapshot, HostNginxVhostApplied,
+    HostNginxVhostContent, HostNginxVhostDeleted, HostPackageUpdateDto, HostPackagesOpResult,
+    HostPackagesSnapshot, HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot,
+    InspectHostFirewallRequest, InspectHostNginxRequest, LINUX_PF_KTHREAD, ListHostPackagesRequest,
+    ListHostSchedulesRequest, MANAGED_CRON_FILE_PREFIX, MAX_APT_LIST_PACKAGES,
+    MAX_APT_UPGRADE_PACKAGES, MAX_CRON_JOBS, MAX_FIREWALL_RULES, MAX_NGINX_VHOST_BYTES,
+    MAX_NGINX_VHOSTS, MAX_SYSOPS_OUTPUT_BYTES, MAX_SYSOPS_RESPONSE_FRAME_BYTES, MAX_SYSTEMD_TIMERS,
+    ManagedCronJobDto, NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed,
+    NginxRevisionChangeKind, NginxVhostLayout, NginxVhostSummaryDto, PROTECTED_FIREWALL_TCP_PORTS,
+    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest, SystemdTimerDto,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest, port_range_overlaps_protected,
+    validate_cron_command, validate_cron_schedule, validate_cron_username,
+    validate_debian_package_name, validate_firewall_comment, validate_firewall_port_spec,
+    validate_firewall_rule_fingerprint, validate_firewall_source_cidr, validate_managed_cron_slug,
+    validate_nginx_vhost_name,
 };
 pub use systemd_units::{
     DEFAULT_SYSTEMD_UNITS_LIMIT, ListSystemdUnitsRequest, MAX_SYSTEMD_SEARCH_LEN,

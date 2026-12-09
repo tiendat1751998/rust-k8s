@@ -34,6 +34,15 @@ ReadWritePaths=-/run/docker.sock -/var/run/docker.sock -/run/systemd/private -/r
 # Operators enabling K8s node rescue remediations (renew_kubeadm_certs, prune_dead_containers)
 # should also configure AGENT_ALLOWED_K8S_REMEDIATIONS and add opt-in ReadWritePaths in the drop-in:
 # ReadWritePaths=/etc/kubernetes/pki /var/lib/kubelet /run/containerd/containerd.sock /run/crio/crio.sock
+#
+# Stage 5 M2 Linux System Ops (fail-closed by default: AGENT_ENABLE_SYSOPS=false):
+# Profile A (Nginx + Cron + Firewall UFW only — keeps APT package writes read-only):
+#   Environment=AGENT_ENABLE_SYSOPS=true
+#   Environment=AGENT_SYSOPS_ALLOW_APT=false
+#   ReadWritePaths=/etc/cron.d /etc/nginx /etc/ufw /var/log/ufw.log
+# Profile B (Full SysOps incl. non-interactive APT upgrades — requires dpkg/apt write paths):
+#   Environment=AGENT_ENABLE_SYSOPS=true
+#   ReadWritePaths=/etc/cron.d /etc/nginx /etc/ufw /var/lib/apt /var/cache/apt /var/lib/dpkg /var/log/apt /usr /etc /lib /var/run
 
 [Install]
 WantedBy=multi-user.target

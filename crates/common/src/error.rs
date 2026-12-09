@@ -25,6 +25,7 @@ pub enum ErrorCode {
     NotFound,
     Conflict,
     TunnelAlreadyActive,
+    UnprocessableEntity,
     RateLimited,
     AgentUnreachable,
     UpstreamTimeout,
@@ -45,6 +46,7 @@ impl ErrorCode {
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
             Self::TunnelAlreadyActive => "TUNNEL_ALREADY_ACTIVE",
+            Self::UnprocessableEntity => "UNPROCESSABLE_ENTITY",
             Self::RateLimited => "RATE_LIMITED",
             Self::AgentUnreachable => "AGENT_UNREACHABLE",
             Self::UpstreamTimeout => "UPSTREAM_TIMEOUT",
@@ -59,6 +61,7 @@ impl ErrorCode {
             Self::Forbidden | Self::StepUpRequired | Self::HostShellDisabled => 403,
             Self::NotFound => 404,
             Self::Conflict | Self::TunnelAlreadyActive => 409,
+            Self::UnprocessableEntity => 422,
             Self::RateLimited => 429,
             Self::AgentUnreachable => 502,
             Self::UpstreamTimeout => 504,
@@ -101,6 +104,8 @@ pub enum DomainError {
     Conflict(String),
     #[error("agent tunnel already active")]
     TunnelAlreadyActive,
+    #[error("unprocessable entity: {0}")]
+    UnprocessableEntity(String),
     #[error("rate limited")]
     RateLimited,
     #[error("agent unreachable: {0}")]
@@ -127,6 +132,7 @@ impl DomainError {
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::TunnelAlreadyActive => ErrorCode::TunnelAlreadyActive,
+            Self::UnprocessableEntity(_) => ErrorCode::UnprocessableEntity,
             Self::RateLimited => ErrorCode::RateLimited,
             Self::AgentUnreachable(_) => ErrorCode::AgentUnreachable,
             Self::UpstreamTimeout(_) => ErrorCode::UpstreamTimeout,
@@ -356,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn all_fifteen_error_codes_serialize_and_map_status() {
+    fn all_sixteen_error_codes_serialize_and_map_status() {
         let cases = [
             (ErrorCode::InvalidInput, "INVALID_INPUT", 400),
             (ErrorCode::InvalidCursor, "INVALID_CURSOR", 400),
@@ -369,13 +375,14 @@ mod tests {
             (ErrorCode::NotFound, "NOT_FOUND", 404),
             (ErrorCode::Conflict, "CONFLICT", 409),
             (ErrorCode::TunnelAlreadyActive, "TUNNEL_ALREADY_ACTIVE", 409),
+            (ErrorCode::UnprocessableEntity, "UNPROCESSABLE_ENTITY", 422),
             (ErrorCode::RateLimited, "RATE_LIMITED", 429),
             (ErrorCode::AgentUnreachable, "AGENT_UNREACHABLE", 502),
             (ErrorCode::UpstreamTimeout, "UPSTREAM_TIMEOUT", 504),
             (ErrorCode::InternalError, "INTERNAL_ERROR", 500),
         ];
 
-        assert_eq!(cases.len(), 15);
+        assert_eq!(cases.len(), 16);
         for (code, expected_str, expected_status) in cases {
             assert_eq!(code.as_str(), expected_str);
             assert_eq!(code.http_status_code(), expected_status);

@@ -208,8 +208,9 @@ pub fn parse_proc_stat_line(line: &str, page_size_bytes: u64) -> Option<HostProc
     let pid: u32 = line[..open].trim().parse().ok()?;
     let name = line[open + 1..close].to_owned();
     let rest: Vec<&str> = line[close + 1..].split_whitespace().collect();
-    // Fields after `(comm)`: index 0 is `state` (field 3), index 21 is `rss` pages (field 24).
+    // Fields after `(comm)`: index 0 is `state` (field 3), index 19 is `starttime` (field 22), index 21 is `rss` pages (field 24).
     let state = (*rest.first()?).to_owned();
+    let start_time_ticks: Option<u64> = rest.get(19).and_then(|s| s.parse().ok());
     let rss_pages: u64 = rest.get(21).and_then(|s| s.parse().ok()).unwrap_or(0);
 
     Some(HostProcessInfo {
@@ -218,6 +219,7 @@ pub fn parse_proc_stat_line(line: &str, page_size_bytes: u64) -> Option<HostProc
         state,
         rss_bytes: rss_pages.saturating_mul(page_size_bytes),
         cpu_pct: None,
+        start_time_ticks,
     })
 }
 

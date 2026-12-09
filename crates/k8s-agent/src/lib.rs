@@ -30,6 +30,7 @@ pub mod mtls;
 pub mod pg_ha;
 pub mod pty_session;
 pub mod script_runner;
+pub mod sysops;
 pub mod systemd_units;
 pub mod telemetry_proc;
 pub mod token_rotation;

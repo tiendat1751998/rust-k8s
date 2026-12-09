@@ -163,6 +163,8 @@ pub struct HostProcessTelemetryDto {
     pub rss_bytes: u64,
     #[serde(default)]
     pub cmdline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

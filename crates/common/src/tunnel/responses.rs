@@ -16,6 +16,11 @@ use crate::k8s_rescue::{K8sNodeHealthSnapshot, K8sNodeRemediationResult};
 use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
 use crate::pg_ha::{PgReplicationSnapshot, PromotePgStandbyResult};
 use crate::script_runner::HostScriptOutcome;
+use crate::sysops::{
+    FirewallRuleMutated, HostFirewallSnapshot, HostNginxSnapshot, HostNginxVhostApplied,
+    HostNginxVhostContent, HostNginxVhostDeleted, HostPackagesOpResult, HostPackagesSnapshot,
+    HostProcessSignaled, HostSchedulesSnapshot, ManagedCronJobDto, NginxConfigTestFailed,
+};
 use crate::systemd_units::SystemdUnitsSnapshot;
 
 use super::dtos::{
@@ -116,6 +121,18 @@ pub enum AgentResponse {
     HostFileWritten(HostFileWriteResult),
     HostFileWriteStaged(HostFileWriteStaged),
     HostScriptResult(HostScriptOutcome),
+    HostProcessSignaled(HostProcessSignaled),
+    HostFirewallSnapshot(HostFirewallSnapshot),
+    FirewallRuleMutated(FirewallRuleMutated),
+    HostPackagesSnapshot(HostPackagesSnapshot),
+    HostPackagesOpResult(HostPackagesOpResult),
+    HostSchedulesSnapshot(HostSchedulesSnapshot),
+    ManagedCronJobDto(ManagedCronJobDto),
+    HostNginxSnapshot(HostNginxSnapshot),
+    HostNginxVhostContent(HostNginxVhostContent),
+    HostNginxVhostApplied(HostNginxVhostApplied),
+    HostNginxVhostDeleted(HostNginxVhostDeleted),
+    NginxConfigTestFailed(NginxConfigTestFailed),
     Error {
         code: ErrorCode,
         message: String,
@@ -143,6 +160,18 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::HostFileWritten(res) => res.validate(),
         AgentResponse::HostFileWriteStaged(staged) => staged.validate(),
         AgentResponse::HostScriptResult(outcome) => outcome.validate(),
+        AgentResponse::HostProcessSignaled(res) => res.validate(),
+        AgentResponse::HostFirewallSnapshot(snap) => snap.validate(),
+        AgentResponse::FirewallRuleMutated(res) => res.validate(),
+        AgentResponse::HostPackagesSnapshot(snap) => snap.validate(),
+        AgentResponse::HostPackagesOpResult(res) => res.validate(),
+        AgentResponse::HostSchedulesSnapshot(snap) => snap.validate(),
+        AgentResponse::ManagedCronJobDto(job) => job.validate(),
+        AgentResponse::HostNginxSnapshot(snap) => snap.validate(),
+        AgentResponse::HostNginxVhostContent(content) => content.validate(),
+        AgentResponse::HostNginxVhostApplied(applied) => applied.validate(),
+        AgentResponse::HostNginxVhostDeleted(deleted) => deleted.validate(),
+        AgentResponse::NginxConfigTestFailed(failed) => failed.validate(),
         _ => Ok(()),
     }
 }

@@ -270,6 +270,7 @@ fn sample_deep_telemetry(secret: &str) -> HostDeepTelemetrySnapshot {
             cpu_pct: 4.5,
             rss_bytes: 256 * 1024 * 1024,
             cmdline: format!("kube-apiserver --token={secret}"),
+            start_time_ticks: Some(1234),
         }],
         thermal_zones: Vec::new(),
         containers: vec![ContainerLiveStatsDto {
@@ -316,6 +317,7 @@ fn spawn_stage4_loopback_agent(
             swarm_active: Some(false),
             script_runner_enabled: false,
             file_manager_enabled: false,
+            sysops_enabled: false,
         })
         .unwrap();
         let _ = write
@@ -345,6 +347,7 @@ fn spawn_stage4_loopback_agent(
                                 swarm_active: Some(false),
                                 script_runner_enabled: false,
                                 file_manager_enabled: false,
+                                sysops_enabled: false,
                             })
                             .unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;

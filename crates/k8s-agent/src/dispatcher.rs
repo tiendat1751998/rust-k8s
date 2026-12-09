@@ -42,6 +42,9 @@ use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 use crate::pty_session::PtyCommandSpec;
 use crate::pty_session::{self, PtyOpenOpts};
 use crate::script_runner::ScriptRunner;
+use crate::sysops::HostSysOpsService;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sysops::SysOpsBinOverrides;
 use crate::token_rotation::LiveAgentToken;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -290,6 +293,7 @@ pub struct AgentDispatcher {
     live_token: Arc<LiveAgentToken>,
     host_files: HostFileService,
     script_runner: ScriptRunner,
+    sysops: HostSysOpsService,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -399,6 +403,7 @@ impl AgentDispatcher {
                 config,
                 crate::host_files::HostFileJail::from_agent_config(config),
             ),
+            sysops: HostSysOpsService::from_agent_config(config),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -461,6 +466,13 @@ impl AgentDispatcher {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_k8s_relay_config(mut self, relay_cfg: K8sRelayConfig) -> Self {
         self.k8s_relay = K8sRelayProxy::new(relay_cfg);
+        self
+    }
+
+    /// Overrides CLI binaries used by [`HostSysOpsService`] in isolated integration tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_sysops_bin_overrides(mut self, overrides: SysOpsBinOverrides) -> Self {
+        self.sysops.set_bin_overrides(overrides);
         self
     }
 
@@ -1060,6 +1072,20 @@ impl CommandHandler for AgentDispatcher {
                     .await
             }
             AgentCommand::CancelScriptRun { run_id } => self.script_runner.cancel_run(run_id),
+            AgentCommand::SignalHostProcess(req) => self.sysops.signal_process(req).await,
+            AgentCommand::InspectHostFirewall(req) => self.sysops.inspect_firewall(req).await,
+            AgentCommand::AddFirewallRule(req) => self.sysops.add_firewall_rule(req).await,
+            AgentCommand::DeleteFirewallRule(req) => self.sysops.delete_firewall_rule(req).await,
+            AgentCommand::ListHostPackages(req) => self.sysops.list_packages(req).await,
+            AgentCommand::RefreshAptIndex(req) => self.sysops.refresh_apt_index(req).await,
+            AgentCommand::UpgradeHostPackages(req) => self.sysops.upgrade_packages(req).await,
+            AgentCommand::ListHostSchedules(req) => self.sysops.list_schedules(req).await,
+            AgentCommand::UpsertManagedCronJob(req) => self.sysops.upsert_managed_cron(req).await,
+            AgentCommand::DeleteManagedCronJob(req) => self.sysops.delete_managed_cron(req).await,
+            AgentCommand::InspectHostNginx(req) => self.sysops.inspect_nginx(req).await,
+            AgentCommand::ReadHostNginxVhost(req) => self.sysops.read_nginx_vhost(req).await,
+            AgentCommand::ApplyHostNginxVhost(req) => self.sysops.apply_nginx_vhost(req).await,
+            AgentCommand::DeleteHostNginxVhost(req) => self.sysops.delete_nginx_vhost(req).await,
         }
     }
 

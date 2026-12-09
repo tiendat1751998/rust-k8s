@@ -25,6 +25,13 @@ use crate::k8s_relay::K8sApiProxyRequest;
 use crate::k8s_rescue::{InspectK8sNodeHealthRequest, RemediateK8sNodeRequest};
 use crate::pg_ha::{InspectPgReplicationRequest, PromotePgStandbyRequest};
 use crate::script_runner::RunHostScriptRequest;
+use crate::sysops::{
+    AddFirewallRuleRequest, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
+    DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, InspectHostFirewallRequest,
+    InspectHostNginxRequest, ListHostPackagesRequest, ListHostSchedulesRequest,
+    ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest,
+};
 use crate::systemd_units::ListSystemdUnitsRequest;
 
 use super::dtos::{
@@ -255,6 +262,20 @@ pub enum AgentCommand {
     CancelScriptRun {
         run_id: Uuid,
     },
+    SignalHostProcess(SignalHostProcessRequest),
+    InspectHostFirewall(InspectHostFirewallRequest),
+    AddFirewallRule(AddFirewallRuleRequest),
+    DeleteFirewallRule(DeleteFirewallRuleRequest),
+    ListHostPackages(ListHostPackagesRequest),
+    RefreshAptIndex(RefreshAptIndexRequest),
+    UpgradeHostPackages(UpgradeHostPackagesRequest),
+    ListHostSchedules(ListHostSchedulesRequest),
+    UpsertManagedCronJob(UpsertManagedCronJobRequest),
+    DeleteManagedCronJob(DeleteManagedCronJobRequest),
+    InspectHostNginx(InspectHostNginxRequest),
+    ReadHostNginxVhost(ReadHostNginxVhostRequest),
+    ApplyHostNginxVhost(ApplyHostNginxVhostRequest),
+    DeleteHostNginxVhost(DeleteHostNginxVhostRequest),
 }
 
 #[derive(Deserialize)]
@@ -479,6 +500,20 @@ enum AgentCommandDef {
     CancelScriptRun {
         run_id: Uuid,
     },
+    SignalHostProcess(SignalHostProcessRequest),
+    InspectHostFirewall(InspectHostFirewallRequest),
+    AddFirewallRule(AddFirewallRuleRequest),
+    DeleteFirewallRule(DeleteFirewallRuleRequest),
+    ListHostPackages(ListHostPackagesRequest),
+    RefreshAptIndex(RefreshAptIndexRequest),
+    UpgradeHostPackages(UpgradeHostPackagesRequest),
+    ListHostSchedules(ListHostSchedulesRequest),
+    UpsertManagedCronJob(UpsertManagedCronJobRequest),
+    DeleteManagedCronJob(DeleteManagedCronJobRequest),
+    InspectHostNginx(InspectHostNginxRequest),
+    ReadHostNginxVhost(ReadHostNginxVhostRequest),
+    ApplyHostNginxVhost(ApplyHostNginxVhostRequest),
+    DeleteHostNginxVhost(DeleteHostNginxVhostRequest),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

@@ -1,0 +1,405 @@
+//! Stage 5 M2 Linux System Ops facade (`HostSysOpsService`) and shell-free bounded subprocess runner.
+
+pub mod firewall;
+pub mod nginx;
+pub mod packages;
+pub mod process;
+pub mod schedules;
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{
+    AddFirewallRuleRequest, AgentResponse, ApplyHostNginxVhostRequest, DeleteFirewallRuleRequest,
+    DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest, ErrorCode, InStreamRedactor,
+    InspectHostFirewallRequest, InspectHostNginxRequest, ListHostPackagesRequest,
+    ListHostSchedulesRequest, MAX_SYSOPS_OUTPUT_BYTES, ReadHostNginxVhostRequest,
+    RefreshAptIndexRequest, SignalHostProcessRequest, UpgradeHostPackagesRequest,
+    UpsertManagedCronJobRequest,
+};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::config::SysOpsBinOverrides;
+use crate::config::sysops::SYSOPS_SAFE_LC_ALL;
+#[cfg(unix)]
+use crate::config::sysops::SYSOPS_SAFE_PATH_UNIX;
+use crate::config::{AgentConfig, SysOpsAgentConfig};
+
+const MAX_ERR_DETAIL_BYTES: usize = 1024;
+
+/// Cohesive edge-agent SysOps service coordinating feature gates and per-subsystem concurrency locks.
+pub struct HostSysOpsService {
+    pub(crate) cfg: SysOpsAgentConfig,
+    pub(crate) proc_root: PathBuf,
+    pub(crate) apt_sem: Arc<Semaphore>,
+    pub(crate) nginx_sem: Arc<Semaphore>,
+    pub(crate) ufw_sem: Arc<Semaphore>,
+    pub(crate) cron_sem: Arc<Semaphore>,
+}
+
+impl HostSysOpsService {
+    pub fn from_agent_config(config: &AgentConfig) -> Self {
+        Self {
+            cfg: config.sysops.clone(),
+            proc_root: config.proc_root.clone(),
+            apt_sem: Arc::new(Semaphore::new(1)),
+            nginx_sem: Arc::new(Semaphore::new(1)),
+            ufw_sem: Arc::new(Semaphore::new(1)),
+            cron_sem: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_bin_overrides(&mut self, overrides: SysOpsBinOverrides) {
+        self.cfg.bin_overrides = overrides;
+    }
+
+    pub async fn signal_process(&self, req: SignalHostProcessRequest) -> AgentResponse {
+        if !self.cfg.allow_signal {
+            return disabled_err("process signaling");
+        }
+        process::signal_host_process(&self.proc_root, req).await
+    }
+
+    pub async fn inspect_firewall(&self, _req: InspectHostFirewallRequest) -> AgentResponse {
+        if !self.cfg.allow_firewall {
+            return disabled_err("firewall");
+        }
+        firewall::inspect_host_firewall(&self.cfg).await
+    }
+
+    pub async fn add_firewall_rule(&self, req: AddFirewallRuleRequest) -> AgentResponse {
+        if !self.cfg.allow_firewall {
+            return disabled_err("firewall");
+        }
+        firewall::add_firewall_rule(&self.cfg, &self.ufw_sem, req).await
+    }
+
+    pub async fn delete_firewall_rule(&self, req: DeleteFirewallRuleRequest) -> AgentResponse {
+        if !self.cfg.allow_firewall {
+            return disabled_err("firewall");
+        }
+        firewall::delete_firewall_rule(&self.cfg, &self.ufw_sem, req).await
+    }
+
+    pub async fn list_packages(&self, _req: ListHostPackagesRequest) -> AgentResponse {
+        if !self.cfg.allow_apt {
+            return disabled_err("apt packages");
+        }
+        packages::list_host_packages(&self.cfg).await
+    }
+
+    pub async fn refresh_apt_index(&self, _req: RefreshAptIndexRequest) -> AgentResponse {
+        if !self.cfg.allow_apt {
+            return disabled_err("apt packages");
+        }
+        packages::refresh_apt_index(&self.cfg, &self.apt_sem).await
+    }
+
+    pub async fn upgrade_packages(&self, req: UpgradeHostPackagesRequest) -> AgentResponse {
+        if !self.cfg.allow_apt {
+            return disabled_err("apt packages");
+        }
+        packages::upgrade_host_packages(&self.cfg, &self.apt_sem, req).await
+    }
+
+    pub async fn list_schedules(&self, _req: ListHostSchedulesRequest) -> AgentResponse {
+        if !self.cfg.allow_cron {
+            return disabled_err("schedules");
+        }
+        schedules::list_host_schedules(&self.cfg).await
+    }
+
+    pub async fn upsert_managed_cron(&self, req: UpsertManagedCronJobRequest) -> AgentResponse {
+        if !self.cfg.allow_cron {
+            return disabled_err("schedules");
+        }
+        schedules::upsert_managed_cron(&self.cfg, &self.cron_sem, req).await
+    }
+
+    pub async fn delete_managed_cron(&self, req: DeleteManagedCronJobRequest) -> AgentResponse {
+        if !self.cfg.allow_cron {
+            return disabled_err("schedules");
+        }
+        schedules::delete_managed_cron(&self.cfg, &self.cron_sem, req).await
+    }
+
+    pub async fn inspect_nginx(&self, _req: InspectHostNginxRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx::inspect_host_nginx(&self.cfg).await
+    }
+
+    pub async fn read_nginx_vhost(&self, req: ReadHostNginxVhostRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx::read_host_nginx_vhost(&self.cfg, req).await
+    }
+
+    pub async fn apply_nginx_vhost(&self, req: ApplyHostNginxVhostRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx::apply_host_nginx_vhost(&self.cfg, &self.nginx_sem, req).await
+    }
+
+    pub async fn delete_nginx_vhost(&self, req: DeleteHostNginxVhostRequest) -> AgentResponse {
+        if !self.cfg.allow_nginx {
+            return disabled_err("nginx");
+        }
+        nginx::delete_host_nginx_vhost(&self.cfg, &self.nginx_sem, req).await
+    }
+}
+
+fn disabled_err(subsystem: &str) -> AgentResponse {
+    AgentResponse::Error {
+        code: ErrorCode::Forbidden,
+        message: format!("host sysops `{subsystem}` is disabled (AGENT_ENABLE_SYSOPS is false)"),
+    }
+}
+
+pub(crate) fn busy_err(subsystem: &str) -> AgentResponse {
+    AgentResponse::Error {
+        code: ErrorCode::Conflict,
+        message: format!("another `{subsystem}` operation is already in progress on this host"),
+    }
+}
+
+pub(crate) struct SysOpsCmdResult {
+    pub exit_code: i32,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+pub(crate) enum SysOpsCmdError {
+    NotFound(String),
+    Timeout(Duration),
+    Spawn(String),
+}
+
+impl SysOpsCmdError {
+    pub(crate) fn into_err(self, program: &str) -> (ErrorCode, String) {
+        match self {
+            Self::NotFound(msg) => (ErrorCode::AgentUnreachable, msg),
+            Self::Timeout(d) => (
+                ErrorCode::UpstreamTimeout,
+                format!("{program} timed out after {}s", d.as_secs()),
+            ),
+            Self::Spawn(msg) => (
+                ErrorCode::InternalError,
+                truncate_utf8_bytes(&msg, MAX_ERR_DETAIL_BYTES),
+            ),
+        }
+    }
+
+    pub(crate) fn into_response(self, program: &str) -> AgentResponse {
+        let (code, message) = self.into_err(program);
+        AgentResponse::Error { code, message }
+    }
+}
+
+struct TaskAbortGuard<T>(Option<JoinHandle<T>>);
+
+impl<T> TaskAbortGuard<T> {
+    async fn join(&mut self) -> Option<T> {
+        match self.0.take() {
+            Some(handle) => handle.await.ok(),
+            None => None,
+        }
+    }
+}
+
+impl<T> Drop for TaskAbortGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Runs a shell-free subprocess with `.env_clear()`, minimal safe PATH/LC_ALL, `.kill_on_drop(true)`,
+/// bounded `AsyncReadExt::take(MAX_SYSOPS_OUTPUT_BYTES)` stdout/stderr capture, redaction, and explicit reaping on timeout.
+pub(crate) async fn run_sysops_command(
+    cfg: &SysOpsAgentConfig,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<SysOpsCmdResult, SysOpsCmdError> {
+    if timeout.is_zero() {
+        return Err(SysOpsCmdError::Timeout(timeout));
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .env("LC_ALL", SYSOPS_SAFE_LC_ALL)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        let _ = cfg;
+        cmd.env("PATH", SYSOPS_SAFE_PATH_UNIX);
+    }
+    #[cfg(windows)]
+    {
+        cmd.env("SYSTEMROOT", &cfg.windows_system_root);
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(SysOpsCmdError::NotFound(format!(
+                "RUNTIME_UNAVAILABLE: {program} is not installed"
+            )));
+        }
+        Err(err) => {
+            return Err(SysOpsCmdError::Spawn(InStreamRedactor::redact_str(
+                &format!("failed to spawn {program}: {err}"),
+            )));
+        }
+    };
+
+    let mut out_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stdout.take()))));
+    let mut err_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stderr.take()))));
+
+    let waited = tokio::time::timeout(timeout, async {
+        let exit = child.wait().await?;
+        let (out_bytes, out_trunc) = out_task.join().await.unwrap_or_default();
+        let (err_bytes, err_trunc) = err_task.join().await.unwrap_or_default();
+        Ok::<_, std::io::Error>((exit, out_bytes, out_trunc, err_bytes, err_trunc))
+    })
+    .await;
+
+    let (exit, out_bytes, out_trunc, err_bytes, err_trunc) = match waited {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return Err(SysOpsCmdError::Spawn(InStreamRedactor::redact_str(
+                &format!("{program} wait failed: {err}"),
+            )));
+        }
+        Err(_) => {
+            drop((out_task, err_task));
+            if let Err(err) = child.kill().await {
+                tracing::debug!(program, error = %err, "kill timed-out sysops child failed");
+            }
+            if let Err(err) = child.wait().await {
+                tracing::debug!(program, error = %err, "reap timed-out sysops child failed");
+            }
+            return Err(SysOpsCmdError::Timeout(timeout));
+        }
+    };
+
+    let out_raw = InStreamRedactor::redact_str(&String::from_utf8_lossy(&out_bytes));
+    let err_raw = InStreamRedactor::redact_str(&String::from_utf8_lossy(&err_bytes));
+    let (stdout, out_redacted_trunc) = cap_utf8_str(&out_raw, MAX_SYSOPS_OUTPUT_BYTES);
+    let (stderr, err_redacted_trunc) = cap_utf8_str(&err_raw, MAX_SYSOPS_OUTPUT_BYTES);
+
+    Ok(SysOpsCmdResult {
+        exit_code: exit.code().unwrap_or(-1),
+        success: exit.success(),
+        stdout,
+        stderr,
+        truncated: out_trunc || err_trunc || out_redacted_trunc || err_redacted_trunc,
+    })
+}
+
+async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {
+    let Some(mut reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let cap = MAX_SYSOPS_OUTPUT_BYTES;
+    let mut buf = Vec::with_capacity(4096);
+    {
+        let mut limited = (&mut reader).take(cap as u64 + 1);
+        if let Err(err) = limited.read_to_end(&mut buf).await {
+            tracing::debug!(error = %err, "sysops command pipe read failed");
+        }
+    }
+    let truncated = buf.len() > cap;
+    if truncated {
+        buf.truncate(cap);
+        // Drain remaining output into a fixed scratch buffer so apt-get/dpkg never receives SIGPIPE.
+        let mut discard = [0u8; 8192];
+        loop {
+            match reader.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+    (buf, truncated)
+}
+
+pub(crate) fn combine_bounded_output(stdout: &str, stderr: &str) -> (String, bool) {
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+    cap_utf8_str(&combined, MAX_SYSOPS_OUTPUT_BYTES)
+}
+
+pub(crate) fn cap_utf8_str(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_owned(), false);
+    }
+    (truncate_utf8_bytes(s, max_bytes), true)
+}
+
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+pub(crate) fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = InStreamRedactor::redact_str(raw)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_utf8_bytes(cleaned.trim(), max_bytes)
+}
+
+#[cfg(unix)]
+pub(crate) fn mode_from_u32(bits: u32) -> rustix::fs::Mode {
+    use rustix::fs::Mode;
+    let mut m = Mode::empty();
+    for (flag, val) in [
+        (Mode::RUSR, 0o0400),
+        (Mode::WUSR, 0o0200),
+        (Mode::XUSR, 0o0100),
+        (Mode::RGRP, 0o0040),
+        (Mode::WGRP, 0o0020),
+        (Mode::XGRP, 0o0010),
+        (Mode::ROTH, 0o0004),
+        (Mode::WOTH, 0o0002),
+        (Mode::XOTH, 0o0001),
+    ] {
+        if (bits & val) != 0 {
+            m |= flag;
+        }
+    }
+    m
+}

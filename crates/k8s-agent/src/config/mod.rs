@@ -7,6 +7,7 @@ pub mod k8s_rescue;
 mod logs;
 pub mod pg_ha;
 pub mod script_runner;
+pub mod sysops;
 pub mod token_file;
 
 use core::fmt;
@@ -55,6 +56,9 @@ pub use script_runner::{
     MIN_SCRIPT_MAX_CONCURRENT, SAFE_SCRIPT_HOME_UNIX, SAFE_SCRIPT_LANG, SAFE_SCRIPT_PATH_UNIX,
     SCRIPT_KILL_GRACE, SCRIPT_PGID_POLL_INTERVAL, SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
 };
+pub use sysops::SysOpsAgentConfig;
+#[cfg(any(test, feature = "test-support"))]
+pub use sysops::SysOpsBinOverrides;
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
 pub const DEFAULT_DOCKER_SOCK_PATH: &str = "/var/run/docker.sock";
@@ -111,6 +115,7 @@ pub struct AgentConfig {
     pub k8s_rescue: K8sRescueAgentConfig,
     pub host_files: HostFilesAgentConfig,
     pub script_runner: ScriptRunnerAgentConfig,
+    pub sysops: SysOpsAgentConfig,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -238,6 +243,7 @@ impl AgentConfig {
         let k8s_rescue = k8s_rescue::parse_k8s_rescue_config(&mut map)?;
         let host_files = host_files::parse_host_files_config(&mut map)?;
         let script_runner = script_runner::parse_script_runner_config(&mut map)?;
+        let sysops = sysops::parse_sysops_config(&mut map, &control_plane_url)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
@@ -335,6 +341,7 @@ impl AgentConfig {
             k8s_rescue,
             host_files,
             script_runner,
+            sysops,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -409,6 +416,7 @@ impl fmt::Debug for AgentConfig {
             .field("k8s_rescue", &self.k8s_rescue)
             .field("host_files", &self.host_files)
             .field("script_runner", &self.script_runner)
+            .field("sysops", &self.sysops)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

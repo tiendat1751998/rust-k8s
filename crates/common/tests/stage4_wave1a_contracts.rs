@@ -78,6 +78,7 @@ fn sample_deep_telemetry() -> HostDeepTelemetrySnapshot {
             cpu_pct: 7.5,
             rss_bytes: 512 * 1024 * 1024,
             cmdline: "kube-apiserver --authorization-mode=Node,RBAC".to_owned(),
+            start_time_ticks: Some(420),
         }],
         thermal_zones: vec![HostThermalZoneDto {
             label: "x86_pkg_temp".to_owned(),

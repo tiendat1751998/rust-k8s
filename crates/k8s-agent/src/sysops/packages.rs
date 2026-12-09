@@ -1,0 +1,419 @@
+//! Non-interactive Debian/Ubuntu APT package inspection, index refresh, and bounded upgrades.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
+use common::{
+    AgentResponse, AptUpgradeMode, ErrorCode, HostPackageUpdateDto, HostPackagesOpResult,
+    HostPackagesSnapshot, MAX_APT_LIST_PACKAGES, MAX_APT_UPGRADE_PACKAGES,
+    MAX_SYSOPS_RESPONSE_FRAME_BYTES, UpgradeHostPackagesRequest, validate_debian_package_name,
+};
+use tokio::sync::Semaphore;
+
+use crate::config::SysOpsAgentConfig;
+use crate::config::sysops::DPKG_LOCK_TIMEOUT_ARG;
+
+use super::{
+    SysOpsCmdError, busy_err, combine_bounded_output, run_sysops_command, sanitize_single_line,
+    truncate_utf8_bytes,
+};
+
+const APT_NONINTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("NEEDRESTART_MODE", "l"),
+    ("APT_LISTCHANGES_FRONTEND", "none"),
+];
+
+fn apt_program(cfg: &SysOpsAgentConfig) -> &str {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ref b) = cfg.bin_overrides.apt_bin {
+        return b.as_str();
+    }
+    let _ = cfg;
+    "apt"
+}
+
+fn apt_get_program(cfg: &SysOpsAgentConfig) -> &str {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ref b) = cfg.bin_overrides.apt_get_bin {
+        return b.as_str();
+    }
+    let _ = cfg;
+    "apt-get"
+}
+
+/// Lists upgradable APT packages and checks `/var/run/reboot-required` (+ `.pkgs`).
+pub async fn list_host_packages(cfg: &SysOpsAgentConfig) -> AgentResponse {
+    match collect_packages_snapshot(cfg).await {
+        Ok(snap) => AgentResponse::HostPackagesSnapshot(snap),
+        Err((code, message)) => AgentResponse::Error { code, message },
+    }
+}
+
+/// Runs shell-free `apt-get update` under `apt_sem(1)` with non-interactive env and dpkg lock 409 mapping.
+pub async fn refresh_apt_index(cfg: &SysOpsAgentConfig, apt_sem: &Arc<Semaphore>) -> AgentResponse {
+    let Ok(_permit) = apt_sem.try_acquire() else {
+        return busy_err("apt");
+    };
+    let started = Instant::now();
+    let apt_get = apt_get_program(cfg);
+    let args = vec![
+        "update".to_owned(),
+        "-o".to_owned(),
+        DPKG_LOCK_TIMEOUT_ARG.to_owned(),
+    ];
+    let cmd_res = match run_sysops_command(
+        cfg,
+        apt_get,
+        &args,
+        APT_NONINTERACTIVE_ENV,
+        cfg.apt_timeout,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return err.into_response(apt_get),
+    };
+    let (output, combined_trunc) = combine_bounded_output(&cmd_res.stdout, &cmd_res.stderr);
+    if !cmd_res.success {
+        return map_apt_failure("apt-get update", cmd_res.exit_code, &output);
+    }
+
+    let snapshot = match collect_packages_snapshot(cfg).await {
+        Ok(s) => s,
+        Err((code, message)) => return AgentResponse::Error { code, message },
+    };
+    let mut op = HostPackagesOpResult {
+        mode: None,
+        upgraded_packages: Vec::new(),
+        exit_code: cmd_res.exit_code,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        output,
+        output_truncated: cmd_res.truncated || combined_trunc,
+        reboot_required: snapshot.reboot_required,
+        snapshot,
+    };
+    bound_packages_op(&mut op);
+    AgentResponse::HostPackagesOpResult(op)
+}
+
+/// Runs bounded shell-free `apt-get install --only-upgrade -y ... -- <validated pkgs>` under `apt_sem(1)`.
+pub async fn upgrade_host_packages(
+    cfg: &SysOpsAgentConfig,
+    apt_sem: &Arc<Semaphore>,
+    req: UpgradeHostPackagesRequest,
+) -> AgentResponse {
+    if let Err(err) = req.validate() {
+        return AgentResponse::Error {
+            code: err.error_code(),
+            message: err.to_string(),
+        };
+    }
+
+    let Ok(_permit) = apt_sem.try_acquire() else {
+        return busy_err("apt");
+    };
+    let started = Instant::now();
+
+    let target_pkgs: Vec<String> = match req.mode {
+        AptUpgradeMode::SelectedPackages => {
+            let mut seen = HashSet::new();
+            let mut deduped = Vec::new();
+            for pkg in &req.packages {
+                if let Err(err) = validate_debian_package_name(pkg) {
+                    return AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    };
+                }
+                if seen.insert(pkg.clone()) {
+                    deduped.push(pkg.clone());
+                }
+            }
+            deduped
+        }
+        AptUpgradeMode::SecurityOnly => {
+            let pre_snap = match collect_packages_snapshot(cfg).await {
+                Ok(s) => s,
+                Err((code, message)) => return AgentResponse::Error { code, message },
+            };
+            if !pre_snap.apt_available {
+                return AgentResponse::Error {
+                    code: ErrorCode::AgentUnreachable,
+                    message: "RUNTIME_UNAVAILABLE: apt is not installed on this host".to_owned(),
+                };
+            }
+            let mut sec_pkgs = Vec::new();
+            let mut seen = HashSet::new();
+            for item in &pre_snap.upgradable {
+                if item.is_security
+                    && validate_debian_package_name(&item.name).is_ok()
+                    && seen.insert(item.name.clone())
+                {
+                    sec_pkgs.push(item.name.clone());
+                    if sec_pkgs.len() >= MAX_APT_UPGRADE_PACKAGES {
+                        break;
+                    }
+                }
+            }
+            if sec_pkgs.is_empty() {
+                return AgentResponse::HostPackagesOpResult(HostPackagesOpResult {
+                    mode: Some(req.mode),
+                    upgraded_packages: Vec::new(),
+                    exit_code: 0,
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    output: "no security package upgrades available".to_owned(),
+                    output_truncated: false,
+                    reboot_required: pre_snap.reboot_required,
+                    snapshot: pre_snap,
+                });
+            }
+            sec_pkgs
+        }
+    };
+
+    let mut args = vec![
+        "install".to_owned(),
+        "--only-upgrade".to_owned(),
+        "-y".to_owned(),
+        "-o".to_owned(),
+        DPKG_LOCK_TIMEOUT_ARG.to_owned(),
+        "-o".to_owned(),
+        "Dpkg::Options::=--force-confdef".to_owned(),
+        "-o".to_owned(),
+        "Dpkg::Options::=--force-confold".to_owned(),
+        "--".to_owned(),
+    ];
+    args.extend(target_pkgs.iter().cloned());
+
+    let apt_get = apt_get_program(cfg);
+    let cmd_res = match run_sysops_command(
+        cfg,
+        apt_get,
+        &args,
+        APT_NONINTERACTIVE_ENV,
+        cfg.apt_timeout,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return err.into_response(apt_get),
+    };
+    let (output, combined_trunc) = combine_bounded_output(&cmd_res.stdout, &cmd_res.stderr);
+    if !cmd_res.success {
+        return map_apt_failure("apt-get install --only-upgrade", cmd_res.exit_code, &output);
+    }
+
+    let snapshot = match collect_packages_snapshot(cfg).await {
+        Ok(s) => s,
+        Err((code, message)) => return AgentResponse::Error { code, message },
+    };
+    let mut op = HostPackagesOpResult {
+        mode: Some(req.mode),
+        upgraded_packages: target_pkgs,
+        exit_code: cmd_res.exit_code,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        output,
+        output_truncated: cmd_res.truncated || combined_trunc,
+        reboot_required: snapshot.reboot_required,
+        snapshot,
+    };
+    bound_packages_op(&mut op);
+    AgentResponse::HostPackagesOpResult(op)
+}
+
+async fn collect_packages_snapshot(
+    cfg: &SysOpsAgentConfig,
+) -> Result<HostPackagesSnapshot, (ErrorCode, String)> {
+    let reboot_path = cfg.reboot_required_path.clone();
+    let (reboot_required, reboot_required_pkgs) =
+        tokio::task::spawn_blocking(move || read_reboot_required(&reboot_path))
+            .await
+            .unwrap_or((false, Vec::new()));
+
+    let apt = apt_program(cfg);
+    let args = vec!["list".to_owned(), "--upgradable".to_owned()];
+    match run_sysops_command(cfg, apt, &args, APT_NONINTERACTIVE_ENV, cfg.fast_timeout).await {
+        Ok(res) if res.success => {
+            let (upgradable, total_upgradable, security_upgradable, truncated) =
+                parse_apt_upgradable(&res.stdout);
+            let mut snap = HostPackagesSnapshot {
+                checked_at: Utc::now(),
+                apt_available: true,
+                upgradable,
+                total_upgradable,
+                security_upgradable,
+                truncated: truncated || res.truncated,
+                reboot_required,
+                reboot_required_pkgs,
+            };
+            bound_packages_snapshot(&mut snap);
+            Ok(snap)
+        }
+        Err(SysOpsCmdError::NotFound(_)) => Ok(HostPackagesSnapshot {
+            checked_at: Utc::now(),
+            apt_available: false,
+            upgradable: Vec::new(),
+            total_upgradable: 0,
+            security_upgradable: 0,
+            truncated: false,
+            reboot_required,
+            reboot_required_pkgs,
+        }),
+        Ok(res) => {
+            let (detail, _) = combine_bounded_output(&res.stdout, &res.stderr);
+            Err(map_apt_failure_err(
+                "apt list --upgradable",
+                res.exit_code,
+                &detail,
+            ))
+        }
+        Err(err) => Err(err.into_err(apt)),
+    }
+}
+
+fn read_reboot_required(reboot_path: &Path) -> (bool, Vec<String>) {
+    let exists = std::fs::symlink_metadata(reboot_path).is_ok();
+    if !exists {
+        return (false, Vec::new());
+    }
+    let pkgs_path = Path::new(&format!("{}.pkgs", reboot_path.display())).to_path_buf();
+    let pkgs = match std::fs::read_to_string(&pkgs_path) {
+        Ok(raw) => raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(MAX_APT_LIST_PACKAGES)
+            .map(|l| sanitize_single_line(l, 128))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    (true, pkgs)
+}
+
+/// Parses `apt list --upgradable` output into `(packages, total_upgradable, security_upgradable, truncated)`.
+pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, bool) {
+    let mut pkgs = Vec::new();
+    let mut total: u32 = 0;
+    let mut security: u32 = 0;
+    let mut truncated = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Listing")
+            || trimmed.starts_with("WARNING:")
+            || !trimmed.contains('/')
+        {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(name_suite) = parts.next() else {
+            continue;
+        };
+        let Some((name, suite)) = name_suite.split_once('/') else {
+            continue;
+        };
+        let Some(candidate) = parts.next() else {
+            continue;
+        };
+        let Some(arch) = parts.next() else {
+            continue;
+        };
+        let current = extract_upgradable_from(trimmed).unwrap_or_else(|| "unknown".to_owned());
+        let is_security = suite.to_ascii_lowercase().contains("-security");
+
+        total = total.saturating_add(1);
+        if is_security {
+            security = security.saturating_add(1);
+        }
+        if pkgs.len() < MAX_APT_LIST_PACKAGES {
+            pkgs.push(HostPackageUpdateDto {
+                name: sanitize_single_line(name, 128),
+                current_version: sanitize_single_line(&current, 128),
+                candidate_version: sanitize_single_line(candidate, 128),
+                arch: sanitize_single_line(arch, 32),
+                suite: sanitize_single_line(suite, 128),
+                is_security,
+            });
+        } else {
+            truncated = true;
+        }
+    }
+
+    (pkgs, total, security, truncated)
+}
+
+fn extract_upgradable_from(line: &str) -> Option<String> {
+    let marker = "[upgradable from:";
+    let idx = line.find(marker)?;
+    let rest = &line[idx + marker.len()..];
+    let end = rest.find(']')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+fn is_dpkg_lock_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("could not get lock")
+        || lower.contains("frontend lock")
+        || lower.contains("unable to acquire the dpkg")
+        || lower.contains("is another process using it")
+}
+
+fn map_apt_failure_err(op: &str, exit_code: i32, output: &str) -> (ErrorCode, String) {
+    if is_dpkg_lock_error(output) {
+        return (
+            ErrorCode::Conflict,
+            format!(
+                "{op} blocked by concurrent dpkg/apt lock: {}",
+                sanitize_single_line(output, 512)
+            ),
+        );
+    }
+    (
+        ErrorCode::InternalError,
+        format!(
+            "{op} failed (exit {exit_code}): {}",
+            sanitize_single_line(output, 512)
+        ),
+    )
+}
+
+fn map_apt_failure(op: &str, exit_code: i32, output: &str) -> AgentResponse {
+    let (code, message) = map_apt_failure_err(op, exit_code, output);
+    AgentResponse::Error { code, message }
+}
+
+fn bound_packages_snapshot(snap: &mut HostPackagesSnapshot) {
+    while serde_json::to_vec(snap).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
+        if snap.upgradable.len() > 1 {
+            let next_len = snap.upgradable.len() / 2;
+            snap.upgradable.truncate(next_len);
+            snap.truncated = true;
+        } else {
+            break;
+        }
+    }
+}
+
+fn bound_packages_op(op: &mut HostPackagesOpResult) {
+    while serde_json::to_vec(op).is_ok_and(|b| b.len() > MAX_SYSOPS_RESPONSE_FRAME_BYTES) {
+        if op.output.len() > 1024 {
+            let next_len = op.output.len() / 2;
+            op.output = truncate_utf8_bytes(&op.output, next_len);
+            op.output_truncated = true;
+            continue;
+        }
+        if op.snapshot.upgradable.len() > 1 {
+            let next_len = op.snapshot.upgradable.len() / 2;
+            op.snapshot.upgradable.truncate(next_len);
+            op.snapshot.truncated = true;
+        } else {
+            break;
+        }
+    }
+}

@@ -33,6 +33,8 @@ pub struct TunnelHeartbeat {
     pub script_runner_enabled: bool,
     #[serde(default)]
     pub file_manager_enabled: bool,
+    #[serde(default)]
+    pub sysops_enabled: bool,
 }
 
 /// Scrubbed live log chunk carried inside `FrameKind::StreamData` for `AgentCommand::StreamLogs`.
@@ -84,6 +86,8 @@ pub struct HostProcessInfo {
     pub state: String,
     pub rss_bytes: u64,
     pub cpu_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

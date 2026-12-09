@@ -89,9 +89,12 @@ pub struct ParsedPidStat {
     pub pid: u32,
     pub name: String,
     pub state: String,
+    pub ppid: u32,
+    pub flags: u64,
     pub threads: u32,
     pub utime_ticks: u64,
     pub stime_ticks: u64,
+    pub start_time_ticks: Option<u64>,
     pub rss_pages: u64,
 }
 
@@ -399,18 +402,24 @@ pub fn parse_proc_pid_stat(line: &str) -> Option<ParsedPidStat> {
     let name = line[open + 1..close].chars().take(128).collect();
     let rest: Vec<&str> = line[close + 1..].split_whitespace().collect();
     let state = (*rest.first()?).to_owned();
+    let ppid = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let flags = rest.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
     let utime_ticks = rest.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
     let stime_ticks = rest.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
     let threads = rest.get(17).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let start_time_ticks = rest.get(19).and_then(|s| s.parse().ok());
     let rss_pages = rest.get(21).and_then(|s| s.parse().ok()).unwrap_or(0);
 
     Some(ParsedPidStat {
         pid,
         name,
         state,
+        ppid,
+        flags,
         threads,
         utime_ticks,
         stime_ticks,
+        start_time_ticks,
         rss_pages,
     })
 }
@@ -743,6 +752,7 @@ fn collect_top_processes(
                 cpu_pct,
                 rss_bytes,
                 cmdline,
+                start_time_ticks: parsed.start_time_ticks,
             }
         })
         .collect()

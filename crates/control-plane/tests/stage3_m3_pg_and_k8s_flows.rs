@@ -172,6 +172,7 @@ fn spawn_k8s_proxy_loopback_agent(
             swarm_active: Some(false),
             script_runner_enabled: false,
             file_manager_enabled: false,
+            sysops_enabled: false,
         })
         .unwrap();
         let _ = write

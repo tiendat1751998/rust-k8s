@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { ApiError } from '@/api/client';
 import {
   fetchHostDeepTelemetry,
   type ContainerLiveStatsDto,
@@ -8,10 +10,19 @@ import {
   type HostProcessTelemetryDto,
 } from '@/api/hosts';
 import type { HostSummaryDto } from '@/api/hosts';
+import {
+  ACTION_HOST_PROCESS_SIGNAL,
+  HOST_PROCESS_SIGNAL,
+  buildProcessSignalApprovalPayload,
+  isProtectedProcessClient,
+  signalHostProcess,
+  type HostProcessSignal,
+} from '@/api/sysops';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import {
@@ -41,6 +52,11 @@ const NIC_OPER = { UP: 'up', DOWN: 'down' } as const;
 const CONTAINER_STATE = { RUNNING: 'running' } as const;
 const THERMAL_WARN_C = 75;
 const THERMAL_CRIT_C = 90;
+const QUICK_PROCESS_SIGNALS: readonly HostProcessSignal[] = [
+  HOST_PROCESS_SIGNAL.SIGHUP,
+  HOST_PROCESS_SIGNAL.SIGTERM,
+  HOST_PROCESS_SIGNAL.SIGKILL,
+];
 
 const props = defineProps<{
   open: boolean;
@@ -59,15 +75,44 @@ const procSearch = ref('');
 const loading = ref(false);
 const errorMessage = ref<string | null>(null);
 const snapshot = ref<HostDeepTelemetrySnapshot | null>(null);
+const signalTarget = ref<{ proc: HostProcessTelemetryDto; signal: HostProcessSignal } | null>(null);
+const signalApprovalId = ref('');
+const signalSubmitting = ref(false);
+const signalError = ref<string | null>(null);
+const signalConflict = ref(false);
+const signalNotice = ref<string | null>(null);
 
 let controller: AbortController | null = null;
-let loadEpoch = 0;
+let signalController: AbortController | null = null;
+let awaitingStepUp = false;
+
+function cancelStepUpIfWaiting(): void {
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    app.cancelStepUp();
+  }
+}
+
+function abortSignalOp(): void {
+  signalController?.abort();
+  signalController = null;
+  signalSubmitting.value = false;
+  cancelStepUpIfWaiting();
+}
+
+function resetSignalState(): void {
+  abortSignalOp();
+  signalTarget.value = null;
+  signalApprovalId.value = '';
+  signalError.value = null;
+  signalConflict.value = false;
+}
 
 function abortInFlight(): void {
-  loadEpoch += 1;
   controller?.abort();
   controller = null;
   loading.value = false;
+  resetSignalState();
 }
 
 const memPct = computed(() =>
@@ -132,17 +177,116 @@ function nicTone(operState: string): 'online' | 'offline' | 'neutral' {
   return 'neutral';
 }
 
+const signalApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.host || !signalTarget.value) return null;
+  const ticks = signalTarget.value.proc.start_time_ticks;
+  if (typeof ticks !== 'number') return null;
+  return buildProcessSignalApprovalPayload(
+    props.host.id,
+    signalTarget.value.proc.pid,
+    ticks,
+    signalTarget.value.signal,
+  );
+});
+
+const canConfirmSignal = computed(() => {
+  if (!props.host || !signalTarget.value || signalSubmitting.value) return false;
+  if (typeof signalTarget.value.proc.start_time_ticks !== 'number') return false;
+  if (auth.canBypassFourEyes) return true;
+  return APPROVAL_UUID_REGEX.test(signalApprovalId.value.trim());
+});
+
+function processSignalDisabledReason(proc: HostProcessTelemetryDto): string | undefined {
+  if (isProtectedProcessClient(proc)) {
+    return `Protected critical host process (${proc.name}, PID ${proc.pid}) — signaling is permanently blocked.`;
+  }
+  if (typeof proc.start_time_ticks !== 'number') {
+    return 'Agent did not report start_time_ticks for PID-reuse-safe signaling.';
+  }
+  return undefined;
+}
+
+function openSignalConfirm(proc: HostProcessTelemetryDto, signal: HostProcessSignal): void {
+  if (!auth.isAdmin || processSignalDisabledReason(proc) || signalSubmitting.value) return;
+  signalTarget.value = { proc, signal };
+  signalApprovalId.value = '';
+  signalError.value = null;
+  signalConflict.value = false;
+  signalNotice.value = null;
+}
+
+function closeSignalConfirm(): void {
+  if (signalSubmitting.value) return;
+  resetSignalState();
+}
+
+async function confirmProcessSignal(): Promise<void> {
+  if (!props.host || !signalTarget.value || !canConfirmSignal.value) return;
+  const targetHost = props.host;
+  const { proc, signal } = signalTarget.value;
+  const ticks = proc.start_time_ticks;
+  if (typeof ticks !== 'number') return;
+
+  signalController?.abort();
+  const ctrl = new AbortController();
+  signalController = ctrl;
+  signalSubmitting.value = true;
+  signalError.value = null;
+  signalConflict.value = false;
+
+  try {
+    awaitingStepUp = true;
+    let stepUpToken: string | null = null;
+    try {
+      stepUpToken = await app.requestStepUp({
+        actionSummary: `Send ${signal} to ${proc.name} (PID ${proc.pid}) on ${targetHost.hostname}`,
+        resourceId: targetHost.id,
+        action: ACTION_HOST_PROCESS_SIGNAL,
+        targetId: targetHost.id,
+      });
+    } finally {
+      awaitingStepUp = false;
+    }
+    if (!stepUpToken || ctrl.signal.aborted) return;
+
+    const res = await signalHostProcess(
+      targetHost.id,
+      proc.pid,
+      { expected_start_time_ticks: ticks, signal },
+      {
+        stepUpToken,
+        approvalRequestId: signalApprovalId.value.trim() || undefined,
+        signal: ctrl.signal,
+      },
+    );
+    if (ctrl.signal.aborted || signalController !== ctrl) return;
+    signalTarget.value = null;
+    signalApprovalId.value = '';
+    signalNotice.value = `Delivered ${res.data.signal} to ${res.data.name} (PID ${res.data.pid}).`;
+    void loadTelemetry(true);
+  } catch (err) {
+    if (isAbortError(err) || signalController !== ctrl) return;
+    signalConflict.value = err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT');
+    signalError.value = err instanceof Error ? err.message : `Failed to send ${signal} to PID ${proc.pid}.`;
+  } finally {
+    if (signalController === ctrl) {
+      signalController = null;
+      signalSubmitting.value = false;
+    }
+  }
+}
+
 async function loadTelemetry(force = false): Promise<void> {
   if (!props.open || !props.host) return;
   if (loading.value && !force) return;
-  abortInFlight();
+  controller?.abort();
+  controller = null;
   if (!props.host.tunnel_connected) {
     loading.value = false;
     snapshot.value = null;
     errorMessage.value = 'Agent tunnel is disconnected — deep host inspection requires an active tunnel.';
     return;
   }
-  const myEpoch = loadEpoch;
   const ctrl = new AbortController();
   controller = ctrl;
   const targetId = props.host.id;
@@ -155,25 +299,32 @@ async function loadTelemetry(force = false): Promise<void> {
       include_containers: true,
       signal: ctrl.signal,
     });
-    if (myEpoch !== loadEpoch || ctrl.signal.aborted || props.host?.id !== targetId) return;
+    if (controller !== ctrl || ctrl.signal.aborted || props.host?.id !== targetId) return;
     snapshot.value = res.data;
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== loadEpoch) return;
+    if (isAbortError(err) || controller !== ctrl) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to collect deep host telemetry.';
   } finally {
-    if (myEpoch === loadEpoch) loading.value = false;
+    if (controller === ctrl) {
+      loading.value = false;
+    }
   }
 }
 
 function handleClose(): void {
+  if (signalSubmitting.value) return;
   abortInFlight();
   emit('close');
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open && !app.stepUpPrompt) {
+  if (event.key === 'Escape' && props.open && !signalSubmitting.value && !app.stepUpPrompt) {
     event.preventDefault();
-    handleClose();
+    if (signalTarget.value) {
+      closeSignalConfirm();
+    } else {
+      handleClose();
+    }
   }
 }
 
@@ -185,6 +336,8 @@ watch(
       procSearch.value = '';
       snapshot.value = null;
       errorMessage.value = null;
+      signalNotice.value = null;
+      resetSignalState();
       window.addEventListener('keydown', onKeydown);
       void loadTelemetry(true);
     } else {
@@ -242,7 +395,7 @@ onUnmounted(() => {
               <BaseIcon v-else name="refresh" :size="13" />
               <span>Refresh</span>
             </button>
-            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close telemetry modal" @click="handleClose">
+            <button type="button" class="btn btn-ghost icon-btn" aria-label="Close telemetry modal" :disabled="signalSubmitting" @click="handleClose">
               <BaseIcon name="x" :size="16" />
             </button>
           </div>
@@ -389,6 +542,99 @@ onUnmounted(() => {
           </template>
 
           <template v-else-if="snapshot && activeTab === TELEMETRY_TAB.PROCESSES">
+            <div v-if="signalNotice" class="notice-banner" role="status" data-testid="proc-signal-notice">
+              <span>{{ signalNotice }}</span>
+              <button type="button" class="btn btn-ghost btn-xs" @click="signalNotice = null">Dismiss</button>
+            </div>
+
+            <section
+              v-if="signalTarget"
+              class="panel-card proc-confirm-card"
+              data-testid="proc-signal-confirm-panel"
+              aria-label="Confirm process signal"
+            >
+              <div class="proc-confirm-head">
+                <div class="head-title-row">
+                  <span
+                    class="badge font-mono"
+                    :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'badge-rose' : 'badge-amber'"
+                  >
+                    {{ signalTarget.signal }}
+                  </span>
+                  <strong class="spec-val">
+                    Signal {{ signalTarget.proc.name }} (PID {{ signalTarget.proc.pid }})
+                  </strong>
+                  <span class="sub-copy font-mono">
+                    ticks:{{ signalTarget.proc.start_time_ticks }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost icon-btn"
+                  aria-label="Cancel process signal"
+                  :disabled="signalSubmitting"
+                  @click="closeSignalConfirm"
+                >
+                  <BaseIcon name="x" :size="14" />
+                </button>
+              </div>
+              <p class="sub-copy">
+                {{
+                  signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL
+                    ? 'SIGKILL terminates the process immediately without graceful cleanup. PID start_time_ticks CAS prevents signaling a reused PID.'
+                    : signalTarget.signal === HOST_PROCESS_SIGNAL.SIGHUP
+                      ? 'SIGHUP requests a graceful configuration reload when supported by the daemon.'
+                      : 'SIGTERM requests graceful shutdown with PID start_time_ticks CAS protection.'
+                }}
+              </p>
+              <div v-if="signalError" class="alert-banner" role="alert" data-testid="proc-signal-error">
+                <BaseIcon name="alert-circle" :size="15" />
+                <span class="flex-1">{{ signalError }}</span>
+                <button
+                  v-if="signalConflict"
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  :disabled="loading || signalSubmitting"
+                  @click="closeSignalConfirm(); loadTelemetry(true)"
+                >
+                  Refresh Processes
+                </button>
+              </div>
+              <FourEyesApprovalBar
+                v-model="signalApprovalId"
+                :action-kind="ACTION_HOST_PROCESS_SIGNAL"
+                :target-id="host.id"
+                :target-label="`${host.hostname} PID ${signalTarget.proc.pid}`"
+                :payload="signalApprovalPayload"
+                :mandatory="true"
+                :reason="`Send ${signalTarget.signal} to ${signalTarget.proc.name} (PID ${signalTarget.proc.pid}) on ${host.hostname}`"
+                input-test-id="proc-signal-approval-input"
+                queue-btn-test-id="proc-signal-queue-approval-btn"
+                :disabled="signalSubmitting"
+              />
+              <div class="proc-confirm-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="signalSubmitting"
+                  @click="closeSignalConfirm"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="signalTarget.signal === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-primary'"
+                  data-testid="proc-signal-confirm-btn"
+                  :disabled="!canConfirmSignal"
+                  @click="confirmProcessSignal"
+                >
+                  <span v-if="signalSubmitting" class="spinner" aria-hidden="true" />
+                  <span>{{ signalSubmitting ? 'Signaling...' : `Send ${signalTarget.signal}` }}</span>
+                </button>
+              </div>
+            </section>
+
             <div class="proc-toolbar">
               <input v-model="procSearch" type="search" class="input input-sm proc-search" placeholder="Filter processes by PID, name, or command..." aria-label="Filter processes" />
               <div class="segmented-control" role="group" aria-label="Sort processes">
@@ -423,6 +669,7 @@ onUnmounted(() => {
                     <th scope="col">CPU %</th>
                     <th scope="col">RSS</th>
                     <th scope="col">Command</th>
+                    <th v-if="auth.isAdmin" scope="col" class="text-right">Signal</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -443,6 +690,23 @@ onUnmounted(() => {
                         <span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span>
                         <template v-else>{{ seg.text }}</template>
                       </template>
+                    </td>
+                    <td v-if="auth.isAdmin" class="num-td">
+                      <div class="proc-actions">
+                        <button
+                          v-for="sig in QUICK_PROCESS_SIGNALS"
+                          :key="sig"
+                          type="button"
+                          class="btn btn-xs font-mono"
+                          :class="sig === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-secondary'"
+                          :data-testid="`proc-signal-btn-${p.pid}-${sig}`"
+                          :disabled="Boolean(processSignalDisabledReason(p)) || signalSubmitting"
+                          :title="processSignalDisabledReason(p) ?? `Send ${sig} to PID ${p.pid}`"
+                          @click="openSignalConfirm(p, sig)"
+                        >
+                          {{ sig.replace('SIG', '') }}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
@@ -650,6 +914,11 @@ onUnmounted(() => {
 .mem-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-row); }
 .mem-kv-grid > div { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); }
 .proc-search { width: min(340px, 100%); }
+.proc-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.proc-confirm-card { border-color: var(--color-status-warning-border); gap: 10px; }
+.proc-confirm-head, .proc-confirm-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.proc-confirm-actions { justify-content: flex-end; }
+.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .meter-td { min-width: 120px; white-space: nowrap; }
 .meter-cell { display: flex; align-items: center; gap: 8px; }
 .meter-cell :deep(.metric-bar-root) { width: auto; flex: 1 1 56px; min-width: 48px; max-width: 96px; }

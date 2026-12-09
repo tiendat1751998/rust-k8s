@@ -47,6 +47,7 @@ import K8sRemediateModal from '@/components/hosts/K8sRemediateModal.vue';
 import HostDeepTelemetryModal from '@/components/hosts/HostDeepTelemetryModal.vue';
 import HostSystemdDrawer from '@/components/hosts/HostSystemdDrawer.vue';
 import HostFileManagerPanel from '@/components/hosts/HostFileManagerPanel.vue';
+import HostSysOpsPanel from '@/components/hosts/sysops/HostSysOpsPanel.vue';
 import ClusterDoctorTab from '@/components/hosts/ClusterDoctorTab.vue';
 import { DEFAULT_SYSTEMD_UNITS, type RescueModalTarget } from '@/api/k8sRescue';
 import {
@@ -71,6 +72,7 @@ const HOSTS_TAB = {
   DRIFT: 'drift',
   PG_HA: 'pg-ha',
   DOCTOR: 'doctor',
+  SYSOPS: 'sysops',
 } as const;
 
 type HostsTab = (typeof HOSTS_TAB)[keyof typeof HOSTS_TAB];
@@ -120,6 +122,7 @@ function normalizeHostsTab(raw: unknown): HostsTab {
   if (raw === HOSTS_TAB.DRIFT) return HOSTS_TAB.DRIFT;
   if (raw === HOSTS_TAB.PG_HA) return HOSTS_TAB.PG_HA;
   if (raw === HOSTS_TAB.DOCTOR) return HOSTS_TAB.DOCTOR;
+  if (raw === HOSTS_TAB.SYSOPS) return HOSTS_TAB.SYSOPS;
   return HOSTS_TAB.HOSTS;
 }
 
@@ -169,6 +172,8 @@ const remediateTarget = ref<RescueModalTarget | null>(null);
 const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
 const filesTabRef = ref<InstanceType<typeof HostFileManagerPanel> | null>(null);
 const filesTargetNodeId = ref<string | undefined>(undefined);
+const sysopsTabRef = ref<InstanceType<typeof HostSysOpsPanel> | null>(null);
+const sysopsTargetNodeId = ref<string | undefined>(undefined);
 const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
 
 const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
@@ -266,6 +271,7 @@ const tabs = computed(() => [
   { id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length },
   { id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' },
   { id: HOSTS_TAB.FILES, label: 'Files' },
+  { id: HOSTS_TAB.SYSOPS, label: 'System Ops' },
 ]);
 
 const hostColumns: TableColumn[] = [
@@ -392,6 +398,13 @@ async function openHostFiles(host: HostSummaryDto): Promise<void> {
   activeTab.value = HOSTS_TAB.FILES;
 }
 
+async function openHostSysOps(host: HostSummaryDto): Promise<void> {
+  detailHost.value = null;
+  sysopsTargetNodeId.value = host.id;
+  await router.replace({ query: { ...route.query, tab: HOSTS_TAB.SYSOPS, node: host.id } });
+  activeTab.value = HOSTS_TAB.SYSOPS;
+}
+
 function openRescueWorkbench(
   host: HostSummaryDto,
   opts?: { tab?: RescueEvidenceTab; unit?: string; checkSystemd?: boolean },
@@ -417,6 +430,7 @@ function hostMenuItems(host: HostSummaryDto) {
     { label: 'Deep Telemetry', icon: 'lucide:cpu', onSelect: () => { telemetryHost.value = host; } },
     { label: 'Systemd Services', icon: 'lucide:sliders-horizontal', onSelect: () => { systemdHost.value = host; } },
     ...(auth.isAdmin ? [{ label: 'Browse Files', icon: 'lucide:folder-open', onSelect: () => openHostFiles(host) }] : []),
+    { label: 'System Ops', icon: 'lucide:wrench', onSelect: () => openHostSysOps(host) },
     { label: 'Host PTY', icon: 'lucide:terminal', disabled: ptyDisabled, onSelect: () => void handleOpenPty(host) },
     { label: 'Tail Logs', icon: 'lucide:scroll-text', onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }) },
   ];
@@ -691,6 +705,7 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
 
 function handleRefresh(): void {
   if (activeTab.value === HOSTS_TAB.FILES) { void filesTabRef.value?.refreshDir(); return; }
+  if (activeTab.value === HOSTS_TAB.SYSOPS) { void sysopsTabRef.value?.refresh(); return; }
   if (activeTab.value === HOSTS_TAB.DRIFT) { void driftTabRef.value?.loadDrift(); return; }
   if (activeTab.value === HOSTS_TAB.PG_HA) { void loadPgHaClusters(); return; }
   if (activeTab.value === HOSTS_TAB.DOCTOR) { void doctorTabRef.value?.handleRunDoctor(); return; }
@@ -708,6 +723,7 @@ watch(
     enrollModalOpen.value = false; clusterModalOpen.value = false; editingCluster.value = null;
     pgHaModalOpen.value = false; editingPgHaCluster.value = null; promoteTargetCluster.value = null;
     detailHost.value = null; telemetryHost.value = null; systemdHost.value = null;
+    filesTargetNodeId.value = undefined; sysopsTargetNodeId.value = undefined;
     rotateTokenHost.value = null; rescueHost.value = null; remediateHost.value = null; remediateTarget.value = null;
     void loadInventory();
     if (activeTab.value === HOSTS_TAB.PG_HA) void loadPgHaClusters();
@@ -980,6 +996,15 @@ onUnmounted(() => {
       :workspace-id="auth.workspaceId"
     />
 
+    <HostSysOpsPanel
+      v-else-if="activeTab === HOSTS_TAB.SYSOPS"
+      ref="sysopsTabRef"
+      :hosts="hosts"
+      :is-admin="auth.isAdmin"
+      :initial-node-id="sysopsTargetNodeId"
+      :workspace-id="auth.workspaceId"
+    />
+
     <ConfigDriftTab
       v-else-if="activeTab === HOSTS_TAB.DRIFT"
       ref="driftTabRef"
@@ -1036,6 +1061,7 @@ onUnmounted(() => {
       @open-telemetry="telemetryHost = $event"
       @open-systemd="systemdHost = $event"
       @open-files="openHostFiles"
+      @open-sysops="openHostSysOps"
       @shell-updated="handleShellUpdated"
       @drain="handleDrainHost"
       @rotate-token="rotateTokenHost = $event; detailHost = null"

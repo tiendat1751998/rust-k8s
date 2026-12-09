@@ -39,6 +39,7 @@ const emit = defineEmits<{
   'open-telemetry': [host: HostSummaryDto];
   'open-systemd': [host: HostSummaryDto];
   'open-files': [host: HostSummaryDto];
+  'open-sysops': [host: HostSummaryDto];
   'shell-updated': [approved: boolean];
   drain: [host: HostSummaryDto];
   'rotate-token': [host: HostSummaryDto];
@@ -140,6 +141,12 @@ function triggerSystemd(): void {
 function triggerFiles(): void {
   if (!props.host) return;
   emit('open-files', props.host);
+  emit('close');
+}
+
+function triggerSysOps(): void {
+  if (!props.host) return;
+  emit('open-sysops', props.host);
   emit('close');
 }
 
@@ -305,6 +312,18 @@ const ptyDisabledReason = computed(() => {
           </dd>
         </div>
         <div class="kv-row">
+          <dt>System Ops</dt>
+          <dd class="font-mono">
+            <span
+              class="badge"
+              :class="host.sysops_enabled ? 'badge-agent' : 'badge-neutral'"
+              data-testid="detail-sysops-badge"
+            >
+              {{ host.sysops_enabled ? 'Enabled' : 'Disabled' }}
+            </span>
+          </dd>
+        </div>
+        <div class="kv-row">
           <dt>Last Heartbeat</dt>
           <dd class="font-mono">{{ formatRelativeTime(host.last_heartbeat_at) }}</dd>
         </div>
@@ -360,6 +379,15 @@ const ptyDisabledReason = computed(() => {
           >
             <BaseIcon name="lucide:folder-open" :size="13" />
             <span>Files</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="detail-open-sysops-btn"
+            @click="triggerSysOps()"
+          >
+            <BaseIcon name="wrench" :size="13" />
+            <span>System Ops</span>
           </button>
           <button
             type="button"

@@ -15,8 +15,8 @@ const PUBLIC_PROBE_PATHS = new Set(['/healthz', '/readyz', '/api/v1/auth/oidc/pr
 export type ErrorCode =
   | 'INVALID_INPUT' | 'INVALID_CURSOR' | 'UNAUTHORIZED' | 'TOKEN_EXPIRED'
   | 'MFA_REQUIRED' | 'FORBIDDEN' | 'STEP_UP_REQUIRED' | 'HOST_SHELL_DISABLED'
-  | 'NOT_FOUND' | 'CONFLICT' | 'TUNNEL_ALREADY_ACTIVE' | 'RATE_LIMITED'
-  | 'AGENT_UNREACHABLE' | 'UPSTREAM_TIMEOUT' | 'INTERNAL_ERROR';
+  | 'NOT_FOUND' | 'CONFLICT' | 'TUNNEL_ALREADY_ACTIVE' | 'UNPROCESSABLE_ENTITY'
+  | 'RATE_LIMITED' | 'AGENT_UNREACHABLE' | 'UPSTREAM_TIMEOUT' | 'INTERNAL_ERROR';
 
 export interface EnvelopeMeta {
   request_id: string;
@@ -192,7 +192,12 @@ function buildError(response: Response, payload: unknown): ApiError {
   }
   return new ApiError({
     status: response.status,
-    code: response.status === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+    code:
+      response.status === 429
+        ? 'RATE_LIMITED'
+        : response.status === 422
+          ? 'UNPROCESSABLE_ENTITY'
+          : 'INTERNAL_ERROR',
     message: `Request failed with status ${response.status}`,
     retryAfterSeconds,
   });

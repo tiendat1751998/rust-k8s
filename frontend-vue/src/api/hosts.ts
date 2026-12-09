@@ -31,6 +31,7 @@ export interface HostSummaryDto {
   host_shell_approved?: boolean;
   script_runner_enabled?: boolean;
   file_manager_enabled?: boolean;
+  sysops_enabled?: boolean;
   last_heartbeat_at: string | null;
   checked_at: string | null;
   metadata: Record<string, unknown>;
@@ -443,6 +444,7 @@ export interface HostProcessTelemetryDto {
   cpu_pct: number;
   rss_bytes: number;
   cmdline: string;
+  start_time_ticks?: number | null;
 }
 
 export interface HostThermalZoneDto {

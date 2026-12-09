@@ -3,6 +3,11 @@ import {
   type ApprovalHelperBundle,
 } from '@/api/approvals';
 import { apiClient, type ApiEnvelope } from '@/api/client';
+import type {
+  K8sFindingSeverity,
+  K8sNodeHealthSnapshot,
+  K8sRemediationAction,
+} from '@/api/k8sRescue';
 import type { NodeStatus, RuntimeKind } from '@/api/telemetry';
 
 export type ClusterKind = 'kubernetes' | 'docker_swarm';
@@ -21,7 +26,9 @@ export interface HostSummaryDto {
   status: NodeStatus;
   agent_version: string | null;
   os_arch: string | null;
+  agent_shell_enabled?: boolean;
   host_shell_enabled: boolean;
+  host_shell_approved?: boolean;
   last_heartbeat_at: string | null;
   checked_at: string | null;
   metadata: Record<string, unknown>;
@@ -365,6 +372,337 @@ export async function testCluster(
     `/api/v1/clusters/${encodeURIComponent(clusterId)}/test`,
     { method: 'POST' },
   );
+}
+
+export interface HostShellApprovalResponse {
+  node_id: string;
+  host_shell_approved: boolean;
+  host_shell_enabled: boolean;
+}
+
+export const LISTENING_PROTO = {
+  TCP: 'tcp',
+  TCP6: 'tcp6',
+  UDP: 'udp',
+  UDP6: 'udp6',
+} as const;
+
+export type ListeningProto = (typeof LISTENING_PROTO)[keyof typeof LISTENING_PROTO];
+
+export interface HostMountTelemetryDto {
+  device: string;
+  mount_point: string;
+  fs_type: string;
+  read_only: boolean;
+  total_bytes: number;
+  used_bytes: number;
+  available_bytes: number;
+  inodes_total: number;
+  inodes_used: number;
+}
+
+export interface HostDiskIoDto {
+  device: string;
+  reads_completed: number;
+  writes_completed: number;
+  read_bytes: number;
+  write_bytes: number;
+  io_ms: number;
+}
+
+export interface HostNicTelemetryDto {
+  name: string;
+  oper_state: string;
+  mtu: number;
+  speed_mbps?: number | null;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_errs: number;
+  tx_errs: number;
+  rx_drop: number;
+  tx_drop: number;
+}
+
+export interface HostListeningPortDto {
+  protocol: ListeningProto | string;
+  bind_addr: string;
+  port: number;
+  inode: number;
+}
+
+export interface HostProcessTelemetryDto {
+  pid: number;
+  uid: number;
+  name: string;
+  state: string;
+  threads: number;
+  cpu_pct: number;
+  rss_bytes: number;
+  cmdline: string;
+}
+
+export interface HostThermalZoneDto {
+  label: string;
+  temp_celsius: number;
+}
+
+export interface ContainerLiveStatsDto {
+  container_id: string;
+  name: string;
+  image: string;
+  state: string;
+  cpu_pct: number;
+  mem_usage_bytes: number;
+  mem_limit_bytes: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  block_read_bytes: number;
+  block_write_bytes: number;
+  pids: number;
+}
+
+export interface HostDeepTelemetrySnapshot {
+  checked_at: string;
+  cpu_model: string;
+  logical_cores: number;
+  per_core_pct: number[];
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  uptime_secs: number;
+  kernel_version: string;
+  os_pretty_name: string;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
+  mem_available_bytes: number;
+  mem_buffers_bytes: number;
+  mem_cached_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  mounts: HostMountTelemetryDto[];
+  disk_io: HostDiskIoDto[];
+  network_interfaces: HostNicTelemetryDto[];
+  listening_ports: HostListeningPortDto[];
+  top_processes: HostProcessTelemetryDto[];
+  thermal_zones: HostThermalZoneDto[];
+  containers: ContainerLiveStatsDto[];
+  docker_available: boolean;
+}
+
+export interface SystemdUnitSummaryDto {
+  unit: string;
+  load_state: string;
+  active_state: string;
+  sub_state: string;
+  description: string;
+  denied: boolean;
+  mutation_allowed: boolean;
+}
+
+export interface SystemdUnitsSnapshot {
+  checked_at: string;
+  total_matched: number;
+  truncated: boolean;
+  units: SystemdUnitSummaryDto[];
+}
+
+export interface K8sClusterDiscoverySnapshot {
+  checked_at: string;
+  kubeconfig_found: boolean;
+  source_path?: string | null;
+  api_server_url?: string | null;
+  ca_cert_pem?: string | null;
+  apiserver_port_listening: boolean;
+  detected_lan_ip?: string | null;
+  suggested_cluster_name: string;
+  notes: string[];
+}
+
+export const CLUSTER_DOCTOR_FINDING_CODE = {
+  CONTROL_PLANE_API_UNREACHABLE: 'control_plane_api_unreachable',
+  ETCD_QUORUM_RISK: 'etcd_quorum_risk',
+  PKI_EXPIRY_DRIFT: 'pki_expiry_drift',
+  SWAP_ACTIVE: 'swap_active',
+  DISK_PRESSURE: 'disk_pressure',
+  CONTROL_PLANE_SERVICE_INACTIVE: 'control_plane_service_inactive',
+  CNI_OR_COREDNS_UNHEALTHY: 'cni_or_coredns_unhealthy',
+  NODE_UNREACHABLE: 'node_unreachable',
+  CLUSTER_HEALTHY: 'cluster_healthy',
+} as const;
+
+export type ClusterDoctorFindingCode =
+  (typeof CLUSTER_DOCTOR_FINDING_CODE)[keyof typeof CLUSTER_DOCTOR_FINDING_CODE];
+
+export const RUNBOOK_STEP_KIND = {
+  PRE_CHECK: 'pre_check',
+  GUARDED_ACTION: 'guarded_action',
+  POST_CHECK: 'post_check',
+} as const;
+
+export type RunbookStepKind =
+  (typeof RUNBOOK_STEP_KIND)[keyof typeof RUNBOOK_STEP_KIND];
+
+export interface ClusterDoctorRequest {
+  cluster_id?: string | null;
+  node_ids?: string[];
+}
+
+export interface ClusterDoctorFindingDto {
+  code: ClusterDoctorFindingCode | string;
+  severity: K8sFindingSeverity | string;
+  title: string;
+  detail: string;
+  affected_nodes: string[];
+}
+
+export interface GuidedRunbookStepDto {
+  step_order: number;
+  step_kind: RunbookStepKind | string;
+  title: string;
+  description: string;
+  target_node_id?: string | null;
+  target_hostname?: string | null;
+  remediation_action?: K8sRemediationAction | null;
+  systemd_unit?: string | null;
+  requires_step_up: boolean;
+  requires_four_eyes: boolean;
+}
+
+export interface GuidedRunbookDto {
+  summary: string;
+  steps: GuidedRunbookStepDto[];
+}
+
+export interface ClusterDoctorNodeReport {
+  node_id: string;
+  hostname: string;
+  reachable: boolean;
+  error?: string | null;
+  snapshot?: K8sNodeHealthSnapshot | null;
+}
+
+export interface ClusterApiPlaneSummary {
+  cluster_id: string;
+  api_plane_reachable: boolean;
+  error?: string | null;
+  not_ready_nodes: string[];
+  unhealthy_pods: string[];
+  warning_events: string[];
+}
+
+export interface ClusterDoctorReportDto {
+  checked_at: string;
+  cluster_id?: string | null;
+  total_nodes: number;
+  reachable_nodes: number;
+  unreachable_nodes: number;
+  api_plane?: ClusterApiPlaneSummary | null;
+  nodes: ClusterDoctorNodeReport[];
+  findings: ClusterDoctorFindingDto[];
+  runbook: GuidedRunbookDto;
+}
+
+export function buildHostShellApprovalPayload(
+  nodeId: string,
+  approved: boolean,
+): { node_id: string; approved: boolean } {
+  return { node_id: nodeId, approved };
+}
+
+export function buildHostPtyApprovalPayload(nodeId: string): { node_id: string } {
+  return { node_id: nodeId };
+}
+
+export async function approveHostShell(
+  nodeId: string,
+  approved: boolean,
+  stepUpToken?: string,
+  approvalRequestId?: string,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<HostShellApprovalResponse>> {
+  const cleanReason = reason?.trim();
+  return apiClient.request<HostShellApprovalResponse>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/shell-approval`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        approved,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+      }),
+      signal,
+      stepUpToken,
+      approvalRequestId: approvalRequestId?.trim() || undefined,
+      stepUpAction: 'host.shell_approval',
+      stepUpTargetId: nodeId,
+      stepUpSummary: approved ? 'Approve Host Shell (PTY)' : 'Revoke Host Shell (PTY)',
+    },
+  );
+}
+
+export async function fetchHostDeepTelemetry(
+  nodeId: string,
+  opts?: {
+    process_limit?: number;
+    include_containers?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<ApiEnvelope<HostDeepTelemetrySnapshot>> {
+  const params = new URLSearchParams();
+  if (opts?.process_limit !== undefined) {
+    params.set('process_limit', String(Math.min(50, Math.max(1, Math.trunc(opts.process_limit)))));
+  }
+  if (opts?.include_containers !== undefined) {
+    params.set('include_containers', String(Boolean(opts.include_containers)));
+  }
+  const qs = params.toString();
+  return apiClient.request<HostDeepTelemetrySnapshot>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/telemetry/deep${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal: opts?.signal },
+  );
+}
+
+export async function fetchHostSystemdUnits(
+  nodeId: string,
+  opts?: { search?: string; limit?: number; signal?: AbortSignal },
+): Promise<ApiEnvelope<SystemdUnitsSnapshot>> {
+  const params = new URLSearchParams();
+  const cleanSearch = opts?.search?.trim();
+  if (cleanSearch) params.set('search', cleanSearch);
+  if (opts?.limit !== undefined) {
+    params.set('limit', String(Math.min(300, Math.max(1, Math.trunc(opts.limit)))));
+  }
+  const qs = params.toString();
+  return apiClient.request<SystemdUnitsSnapshot>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/systemd/units${qs ? `?${qs}` : ''}`,
+    { method: 'GET', signal: opts?.signal },
+  );
+}
+
+export async function discoverHostK8sCluster(
+  nodeId: string,
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<K8sClusterDiscoverySnapshot>> {
+  return apiClient.request<K8sClusterDiscoverySnapshot>(
+    `/api/v1/hosts/${encodeURIComponent(nodeId)}/k8s-discovery`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function runClusterDoctor(
+  payload: ClusterDoctorRequest = {},
+  signal?: AbortSignal,
+): Promise<ApiEnvelope<ClusterDoctorReportDto>> {
+  const body: ClusterDoctorRequest = {};
+  if (payload.cluster_id) body.cluster_id = payload.cluster_id;
+  if (payload.node_ids && payload.node_ids.length > 0) body.node_ids = payload.node_ids;
+  return apiClient.request<ClusterDoctorReportDto>('/api/v1/hosts/cluster-doctor', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  });
 }
 
 export async function deleteCluster(

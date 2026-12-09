@@ -837,7 +837,11 @@ describe('Stage 3 M7-C K8s Node Rescue Workbench & Playbook SystemdOp', () => {
     // Direct K8sRemediateModal prevents double-submit while Step-Up / RPC is in-flight
     let stepUpResolve!: (token: string | null) => void;
     let remCount = 0;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/approvals')) {
+        return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-apr' } }));
+      }
       remCount += 1;
       return new Promise<Response>(() => undefined);
     });

@@ -2,7 +2,6 @@
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   APPROVAL_UUID_REGEX,
-  createApproval,
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
 } from '@/api/approvals';
@@ -14,9 +13,7 @@ import {
   RESCUE_MODAL_TARGET,
   STEP_UP_ACTION,
   SYSTEMD_ACTION,
-  buildHostSystemdStopApprovalHelper,
   buildHostSystemdStopApprovalPayload,
-  buildK8sRescueApprovalHelper,
   buildK8sRescueApprovalPayload,
   formatRescueModalCommandPreview,
   isAllowlistForbiddenError,
@@ -29,9 +26,10 @@ import {
 import type { HostSummaryDto } from '@/api/hosts';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
-import { splitRedactedSegments } from '@/utils/format';
+import { runtimeLabel, splitRedactedSegments } from '@/utils/format';
 
 const props = withDefaults(
   defineProps<{ open: boolean; host: HostSummaryDto | null; target: RescueModalTarget | null; requireFourEyes?: boolean }>(),
@@ -44,13 +42,11 @@ const app = useAppStore();
 const auth = useAuthStore();
 const uid = useId();
 const titleId = `k8s-rem-title-${uid}`;
-const approvalInputId = `k8s-rem-apr-${uid}`;
 
 const approvalRequestId = ref('');
 const includeUnusedImages = ref(false);
 const helperExpanded = ref(false);
 const fourEyesRequired = ref(false);
-const queueingApproval = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const allowlistForbidden = ref(false);
@@ -100,13 +96,23 @@ const allowlistEnvHint = computed(() => {
   return `Requires ${AGENT_ALLOWED_SYSTEMD_UNITS} allowlist (if set) on ${props.host?.hostname ?? 'node'} and non-denylisted unit.`;
 });
 
-const approvalHelper = computed(() => {
-  if (!props.host || !effectiveTarget.value) return null;
+const fourEyesActionKind = computed(() => {
+  if (!effectiveTarget.value) return '';
   if (effectiveTarget.value.kind === RESCUE_MODAL_TARGET.K8S) {
-    return buildK8sRescueApprovalHelper(props.host.id, effectiveTarget.value.action);
+    return FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE;
   }
   return effectiveTarget.value.action === SYSTEMD_ACTION.STOP
-    ? buildHostSystemdStopApprovalHelper(props.host.id, effectiveTarget.value.unit)
+    ? FOUR_EYES_ACTION.HOST_SYSTEMD_STOP
+    : '';
+});
+
+const fourEyesPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.host || !effectiveTarget.value) return null;
+  if (effectiveTarget.value.kind === RESCUE_MODAL_TARGET.K8S) {
+    return buildK8sRescueApprovalPayload(props.host.id, effectiveTarget.value.action);
+  }
+  return effectiveTarget.value.action === SYSTEMD_ACTION.STOP
+    ? buildHostSystemdStopApprovalPayload(props.host.id, effectiveTarget.value.unit)
     : null;
 });
 
@@ -117,7 +123,7 @@ const approvalError = computed(() => {
 });
 
 const canSubmit = computed(() => {
-  if (!props.host || !effectiveTarget.value || submitting.value || queueingApproval.value) return false;
+  if (!props.host || !effectiveTarget.value || submitting.value) return false;
   if (mandatoryFourEyes.value && !APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim())) return false;
   return approvalError.value === null;
 });
@@ -127,7 +133,6 @@ function onKeydown(event: KeyboardEvent): void {
     event.key === 'Escape' &&
     props.open &&
     !submitting.value &&
-    !queueingApproval.value &&
     !awaitingStepUp &&
     !app.stepUpPrompt &&
     !document.body.querySelector('.stepup-backdrop')
@@ -191,36 +196,9 @@ onUnmounted(() => {
 });
 
 function handleClose(): void {
-  if (submitting.value || queueingApproval.value) return;
+  if (submitting.value) return;
   opController?.abort();
   emit('close');
-}
-
-async function handleQueueApproval(): Promise<void> {
-  if (!props.host || !effectiveTarget.value || queueingApproval.value || submitting.value) return;
-  queueingApproval.value = true;
-  errorMessage.value = null;
-  allowlistForbidden.value = false;
-  try {
-    const target = effectiveTarget.value;
-    const isK8s = target.kind === RESCUE_MODAL_TARGET.K8S;
-    const actionKind = isK8s ? FOUR_EYES_ACTION.K8S_RESCUE_REMEDIATE : FOUR_EYES_ACTION.HOST_SYSTEMD_STOP;
-    const payload =
-      target.kind === RESCUE_MODAL_TARGET.K8S
-        ? buildK8sRescueApprovalPayload(props.host.id, target.action)
-        : buildHostSystemdStopApprovalPayload(props.host.id, target.unit);
-    const res = await createApproval({
-      action_kind: actionKind,
-      target_id: props.host.id,
-      payload,
-      reason: `${target.label} on ${props.host.hostname}`,
-    });
-    approvalRequestId.value = res.data.id;
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to queue 4-Eyes approval request.';
-  } finally {
-    queueingApproval.value = false;
-  }
 }
 
 async function handleSubmit(): Promise<void> {
@@ -309,9 +287,9 @@ function handleReInspect(): void {
               <span v-if="mandatoryFourEyes" class="badge badge-rose">4-Eyes + Step-Up</span>
               <span v-else class="badge badge-neutral">Step-Up TOTP</span>
             </div>
-            <p class="modal-sub font-mono">{{ host.hostname }} · {{ host.id }}</p>
+            <p class="modal-sub">{{ host.hostname }} · {{ runtimeLabel(host.runtime_kind) }}</p>
           </div>
-          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="submitting || queueingApproval" @click="handleClose">
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" :disabled="submitting" @click="handleClose">
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -359,36 +337,30 @@ function handleReInspect(): void {
             <span>Also prune unused container images</span>
           </label>
 
-          <div v-if="!showFourEyesSection && approvalHelper" class="helper-toggle-only">
-            <button type="button" class="btn btn-ghost btn-xs" data-testid="k8s-remediate-toggle-helper" @click="helperExpanded = true">Canonical 4-Eyes Payload (Optional)</button>
+          <div v-if="!showFourEyesSection && fourEyesPayload" class="helper-toggle-only">
+            <button type="button" class="btn btn-ghost btn-xs" data-testid="k8s-remediate-toggle-helper" @click="helperExpanded = true">
+              4-Eyes Approval &amp; Canonical Payload (Optional)
+            </button>
           </div>
 
-          <div v-if="showFourEyesSection" class="four-eyes-box">
-            <div class="approval-label-row">
-              <label :for="approvalInputId" class="field-label">{{ mandatoryFourEyes ? 'Mandatory 4-Eyes Approval Request ID (UUID)' : 'Optional 4-Eyes Approval Request ID (UUID)' }}</label>
-              <button v-if="approvalHelper" type="button" class="btn btn-ghost btn-xs" data-testid="k8s-remediate-toggle-helper" @click="helperExpanded = !helperExpanded">
-                {{ helperExpanded ? 'Hide 4-Eyes Payload' : 'Canonical 4-Eyes Payload' }}
-              </button>
-            </div>
-            <div class="approval-input-row">
-              <input :id="approvalInputId" v-model="approvalRequestId" type="text" class="input font-mono flex-1" data-testid="k8s-remediate-approval-id-input" placeholder="xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx" :disabled="submitting" :required="mandatoryFourEyes" />
-              <button v-if="approvalHelper" type="button" class="btn btn-secondary" data-testid="k8s-remediate-queue-approval-btn" :disabled="queueingApproval || submitting" @click="handleQueueApproval">
-                {{ queueingApproval ? 'Queueing...' : 'Queue Approval Request' }}
-              </button>
-            </div>
-            <span v-if="approvalError && approvalRequestId.trim()" class="field-err">{{ approvalError }}</span>
-
-            <div v-if="helperExpanded && approvalHelper" class="helper-box" data-testid="k8s-remediate-approval-helper">
-              <div class="helper-head">
-                <span class="font-mono text-[11px]">action_kind={{ approvalHelper.action_kind }} · target_id={{ approvalHelper.target_id }}</span>
-                <CopyButton :value="approvalHelper.canonical_json" label="Copy Payload JSON" size="xs" />
-              </div>
-              <pre class="helper-pre font-mono">{{ approvalHelper.canonical_json }}</pre>
-            </div>
-          </div>
+          <FourEyesApprovalBar
+            v-if="showFourEyesSection && fourEyesActionKind"
+            v-model="approvalRequestId"
+            :action-kind="fourEyesActionKind"
+            :target-id="host.id"
+            :target-label="host.hostname"
+            :payload="fourEyesPayload"
+            :mandatory="mandatoryFourEyes"
+            :reason="`${effectiveTarget.label} on ${host.hostname}`"
+            input-test-id="k8s-remediate-approval-id-input"
+            queue-btn-test-id="k8s-remediate-queue-approval-btn"
+            toggle-helper-test-id="k8s-remediate-toggle-helper"
+            helper-test-id="k8s-remediate-approval-helper"
+            :disabled="submitting"
+          />
 
           <div class="modal-actions">
-            <button type="button" class="btn btn-secondary" :disabled="submitting || queueingApproval" @click="handleClose">Cancel</button>
+            <button type="button" class="btn btn-secondary" :disabled="submitting" @click="handleClose">Cancel</button>
             <button type="submit" class="btn" :class="mandatoryFourEyes ? 'btn-danger' : 'btn-primary'" data-testid="k8s-remediate-submit" :disabled="!canSubmit">
               <span v-if="submitting" class="spinner" aria-hidden="true" /><span>Authorize &amp; Execute (Step-Up)</span>
             </button>
@@ -401,22 +373,20 @@ function handleReInspect(): void {
 
 <style scoped>
 .k8s-rem-modal { width: min(640px, 95vw); display: flex; flex-direction: column; gap: 12px; }
-.modal-head, .preview-head, .approval-label-row, .helper-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.modal-head, .preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .modal-head { align-items: flex-start; }
-.title-row, .result-head, .approval-input-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.title-row, .result-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
-.modal-sub { margin-top: 2px; font-size: var(--text-caption); color: var(--text-muted); word-break: break-all; }
+.modal-sub { margin-top: 2px; font-size: var(--text-caption); color: var(--text-muted); }
 .desc-copy { font-size: var(--text-body-sm); color: var(--text-secondary); }
-.preview-box, .four-eyes-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); }
+.preview-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); }
 .preview-code { font-size: 12px; color: var(--text-primary); word-break: break-word; }
 .err-stack, .rem-form, .result-panel { display: flex; flex-direction: column; gap: 12px; flex: 1; }
 .err-stack { gap: 4px; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-body-sm); cursor: pointer; }
 .helper-toggle-only { display: flex; justify-content: flex-start; }
-.helper-box { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
-.helper-pre, .terminal-pre { margin: 0; padding: 8px 12px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.terminal-pre { margin: 0; padding: 8px 12px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .redacted-chip { display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }
-.field-err { font-size: 11px; color: var(--color-status-offline); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 </style>

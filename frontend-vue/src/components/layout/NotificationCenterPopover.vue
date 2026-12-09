@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { ackIncident, listIncidents, type IncidentDto } from '@/api/alerts';
-import { listApprovals, type ChangeRequestDto } from '@/api/approvals';
+import {
+  APPROVAL_STATUS,
+  approveApproval,
+  formatApprovalActionLabel,
+  listApprovals,
+  rejectApproval,
+  type ChangeRequestDto,
+} from '@/api/approvals';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { formatRelativeTime, isAbortError } from '@/utils/format';
@@ -18,6 +25,7 @@ const actionError = ref<string | null>(null);
 const incidents = ref<IncidentDto[]>([]);
 const approvals = ref<ChangeRequestDto[]>([]);
 const ackingIds = ref<Set<string>>(new Set());
+const decidingApprovalIds = ref<Set<string>>(new Set());
 
 const triggerRef = ref<HTMLButtonElement | null>(null);
 let activeController: AbortController | null = null;
@@ -75,7 +83,7 @@ async function refreshNotifications(): Promise<void> {
       hasLoaded.value = true;
     }
     if (canViewApprovals && aprRes && Array.isArray(aprRes.data)) {
-      approvals.value = aprRes.data.filter((item) => item.status === 'pending');
+      approvals.value = aprRes.data.filter((item) => item.status === APPROVAL_STATUS.PENDING);
       hasLoaded.value = true;
     } else if (!canViewApprovals) {
       approvals.value = [];
@@ -116,6 +124,47 @@ async function handleAck(incidentId: string): Promise<void> {
     doneBusy.delete(incidentId);
     ackingIds.value = doneBusy;
   }
+}
+
+function canPeerApprove(apr: ChangeRequestDto): boolean {
+  return Boolean(auth.isAdmin && apr.requested_by !== auth.user?.id);
+}
+
+async function handleApprovalDecision(
+  apr: ChangeRequestDto,
+  approve: boolean,
+): Promise<void> {
+  if (!auth.isAdmin || decidingApprovalIds.value.has(apr.id)) return;
+  if (approve && apr.requested_by === auth.user?.id) return;
+  const nextBusy = new Set(decidingApprovalIds.value);
+  nextBusy.add(apr.id);
+  decidingApprovalIds.value = nextBusy;
+  actionError.value = null;
+
+  try {
+    if (approve) {
+      await approveApproval(apr.id);
+    } else {
+      await rejectApproval(apr.id);
+    }
+    approvals.value = approvals.value.filter((item) => item.id !== apr.id);
+  } catch (err) {
+    actionError.value =
+      err instanceof Error && err.message
+        ? err.message
+        : approve
+          ? 'Unable to approve 4-Eyes request.'
+          : 'Unable to reject 4-Eyes request.';
+  } finally {
+    const doneBusy = new Set(decidingApprovalIds.value);
+    doneBusy.delete(apr.id);
+    decidingApprovalIds.value = doneBusy;
+  }
+}
+
+function openInboxDrawer(): void {
+  closePopover(false);
+  app.openApprovalsInbox();
 }
 
 function focusTrigger(): void {
@@ -337,34 +386,68 @@ onUnmounted(() => {
               <li
                 v-for="apr in approvals"
                 :key="apr.id"
-                class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-3 py-2"
+                class="flex flex-col gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] px-3 py-2"
               >
-                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                <div class="flex min-w-0 items-center justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-2">
                     <span class="status-dot-6px dot-warning" aria-hidden="true" />
-                    <span class="truncate font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                      {{ apr.action_kind }}
+                    <span class="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                      {{ formatApprovalActionLabel(apr.action_kind) }}
                     </span>
                   </div>
-                  <div class="flex justify-between gap-2 text-[12px] text-[var(--text-muted)]">
-                    <span class="truncate font-mono">{{ apr.target_id }}</span>
-                    <span class="font-mono tabular-nums">
-                      expires {{ formatRelativeTime(apr.expires_at) }}
-                    </span>
-                  </div>
+                  <span class="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                    expires {{ formatRelativeTime(apr.expires_at) }}
+                  </span>
                 </div>
-                <span class="badge badge-amber font-mono">pending</span>
+                <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                  <span class="truncate font-mono">{{ apr.action_kind }} · {{ apr.target_id }}</span>
+                </div>
+                <div class="flex flex-wrap items-center justify-end gap-2">
+                  <template v-if="canPeerApprove(apr)">
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-xs"
+                      :data-testid="`notif-approve-${apr.id}`"
+                      :disabled="decidingApprovalIds.has(apr.id)"
+                      @click="handleApprovalDecision(apr, true)"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-xs"
+                      :data-testid="`notif-reject-${apr.id}`"
+                      :disabled="decidingApprovalIds.has(apr.id)"
+                      @click="handleApprovalDecision(apr, false)"
+                    >
+                      Reject
+                    </button>
+                  </template>
+                  <span v-else class="badge badge-amber font-mono">
+                    {{ apr.requested_by === auth.user?.id ? 'Awaiting 2nd Admin' : 'pending' }}
+                  </span>
+                </div>
               </li>
             </ul>
           </div>
         </div>
 
         <footer
-          class="flex justify-end border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-4 py-2"
+          class="flex items-center justify-between gap-2 border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-4 py-2"
         >
+          <button
+            v-if="auth.isOperatorOrHigher"
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-testid="open-approvals-inbox-btn"
+            @click="openInboxDrawer"
+          >
+            <BaseIcon name="shield" :size="13" />
+            <span>Open Approvals Inbox</span>
+          </button>
           <router-link
             to="/alerts"
-            class="inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-primary)] hover:underline"
+            class="ml-auto inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-primary)] hover:underline"
             @click="closePopover(false)"
           >
             <span>View all alerts</span>

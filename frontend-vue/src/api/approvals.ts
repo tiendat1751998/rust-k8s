@@ -74,12 +74,63 @@ export async function computeCanonicalSha256Hex(value: unknown): Promise<string 
   }
 }
 
+export const APPROVAL_STATUS = {
+  PENDING: 'pending',
+  APPROVED: 'approved',
+  REJECTED: 'rejected',
+  CONSUMED: 'consumed',
+  EXPIRED: 'expired',
+} as const;
+
 export type ApprovalActionStatus =
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'consumed'
-  | 'expired';
+  (typeof APPROVAL_STATUS)[keyof typeof APPROVAL_STATUS];
+
+const APPROVAL_ACTION_LABELS: Record<string, string> = {
+  'host.pty': 'Host PTY Session',
+  'host.shell_approval': 'Approve Host Shell',
+  'host.drain': 'Drain Node',
+  'host.rotate_token': 'Rotate Host Token',
+  'host.systemd_stop': 'Stop Systemd Service',
+  'host.k8s_rescue': 'K8s Node Rescue',
+  'backup.restore': 'Live Backup Restore',
+  'backup.rollback': 'Backup Rollback',
+  'backup_policy.delete': 'Delete Backup Policy',
+  'member.promote_admin': 'Promote Admin',
+  'member.invite_admin': 'Invite Admin',
+  'member.add_admin': 'Add Admin',
+  'member.bind_telegram': 'Bind Telegram 4-Eyes',
+  'settings.security_downgrade': 'Security Policy Downgrade',
+  'automation.playbook.trigger': 'Trigger Playbook',
+  'k8s.kube_system.mutate': 'K8s Privileged Apply',
+  'docker.stack.bind_mount': 'Stack Bind Mount',
+  'docker.stack.remove_volumes': 'Remove Stack Volumes',
+  'docker.volume.remove': 'Remove Volume',
+  'docker.volume.prune': 'Prune Volumes',
+  'docker.network.prune': 'Prune Networks',
+  'docker.container.remove': 'Remove Container',
+  'docker.image.remove': 'Remove Image',
+  'docker.image.prune': 'Prune Images',
+  'registry.mutate': 'Update Registry',
+  'registry.delete': 'Delete Registry',
+  'cluster.mutate': 'Mutate Cluster',
+  'helm.rollback': 'Helm Rollback',
+  'helm.uninstall': 'Helm Uninstall',
+  'drift.accept_baseline': 'Accept Drift Baseline',
+  'apikey.rotate': 'Rotate API Key',
+  'pg.promote': 'PG Standby Promote',
+  'gitops.sync': 'GitOps Sync',
+};
+
+export function formatApprovalActionLabel(actionKind: string | null | undefined): string {
+  if (!actionKind) return 'Change Request';
+  const clean = actionKind.trim().toLowerCase();
+  if (APPROVAL_ACTION_LABELS[clean]) return APPROVAL_ACTION_LABELS[clean];
+  return clean
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
 
 export interface ChangeRequestDto {
   id: string;
@@ -98,6 +149,8 @@ export interface ChangeRequestDto {
 
 export interface ListApprovalsFilter {
   status?: ApprovalActionStatus;
+  action_kind?: string;
+  target_id?: string;
   limit?: number;
   cursor?: string;
 }
@@ -130,6 +183,8 @@ export async function listApprovals(
   if (filter.cursor) params.set('cursor', filter.cursor);
   params.set('limit', String(Math.min(100, Math.max(1, filter.limit ?? 50))));
   if (filter.status) params.set('status', filter.status);
+  if (filter.action_kind?.trim()) params.set('action_kind', filter.action_kind.trim());
+  if (filter.target_id?.trim()) params.set('target_id', filter.target_id.trim());
   return apiClient.request<ChangeRequestDto[]>(`/api/v1/approvals?${params.toString()}`, {
     method: 'GET',
     signal,

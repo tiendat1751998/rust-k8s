@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
-import { computeCanonicalSha256Hex, validateOptionalApprovalUuid } from '@/api/approvals';
+import { validateOptionalApprovalUuid } from '@/api/approvals';
 import {
   buildClusterMutateApprovalHelper,
   createCluster,
   DEFAULT_IN_CLUSTER_ENDPOINT,
+  discoverHostK8sCluster,
   updateCluster,
   type ClusterAuthMode,
   type ClusterConnectionMode,
@@ -12,13 +13,31 @@ import {
   type ClusterSummaryDto,
   type CreateClusterRequest,
   type HostSummaryDto,
+  type K8sClusterDiscoverySnapshot,
   type UpdateClusterRequest,
 } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import { runtimeLabel, truncateDigest } from '@/utils/format';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import { isAbortError, runtimeLabel } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
+
+const CLUSTER_KIND_ENUM = {
+  KUBERNETES: 'kubernetes',
+  DOCKER_SWARM: 'docker_swarm',
+} as const;
+
+const CLUSTER_CONN_ENUM = {
+  DIRECT: 'direct',
+  AGENT_TUNNEL: 'agent_tunnel',
+} as const;
+
+const CLUSTER_AUTH_ENUM = {
+  KUBECONFIG: 'kubeconfig',
+  EKS_STS: 'eks_sts',
+  IN_CLUSTER_SA: 'in_cluster_sa',
+} as const;
 
 const modalSelectUi = { ...MODAL_SELECT_UI };
 
@@ -58,15 +77,13 @@ const eksRoleId = `cluster-eks-role-${uid}`;
 const eksExtId = `cluster-eks-ext-${uid}`;
 const caPemId = `cluster-ca-${uid}`;
 const clearCredsId = `cluster-clr-${uid}`;
-const approvalIdAttr = `cluster-apr-${uid}`;
-const approvalErrId = `cluster-apr-err-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 const name = ref('');
-const kind = ref<ClusterKind>('kubernetes');
-const connectionMode = ref<ClusterConnectionMode>('direct');
+const kind = ref<ClusterKind>(CLUSTER_KIND_ENUM.KUBERNETES);
+const connectionMode = ref<ClusterConnectionMode>(CLUSTER_CONN_ENUM.DIRECT);
 const relayNodeId = ref('');
-const authMode = ref<ClusterAuthMode>('kubeconfig');
+const authMode = ref<ClusterAuthMode>(CLUSTER_AUTH_ENUM.KUBECONFIG);
 const apiEndpoint = ref('');
 const kubeconfig = ref('');
 const bearerToken = ref('');
@@ -78,22 +95,37 @@ const caCertPem = ref('');
 const clearCredentials = ref(false);
 const approvalRequestId = ref('');
 
+const discoverHostId = ref('');
+const discovering = ref(false);
+const discoverySnapshot = ref<K8sClusterDiscoverySnapshot | null>(null);
+const discoveryNotice = ref<string | null>(null);
+
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
-const helperSha256 = ref<string | null>(null);
-const helperExpanded = ref(false);
-const copiedField = ref<'json' | 'sha' | null>(null);
 
 let awaitingStepUp = false;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
+let discoverController: AbortController | null = null;
 let previousFocused: HTMLElement | null = null;
 
 const isEditMode = computed(() => Boolean(props.cluster));
 
 const sortedHosts = computed(() => {
-  const rank = (h: HostSummaryDto): number => (h.status === 'online' || h.tunnel_connected ? 0 : 1);
+  const rank = (h: HostSummaryDto): number => (h.tunnel_connected ? 0 : 1);
   return [...props.hosts].sort((a, b) => rank(a) - rank(b) || a.hostname.localeCompare(b.hostname));
 });
+
+const k8sHosts = computed(() =>
+  sortedHosts.value.filter((h) => h.runtime_kind === CLUSTER_KIND_ENUM.KUBERNETES),
+);
+
+const showCaCertInput = computed(
+  () =>
+    kind.value === CLUSTER_KIND_ENUM.KUBERNETES &&
+    (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS ||
+      authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA ||
+      Boolean(caCertPem.value.trim()) ||
+      Boolean(bearerToken.value.trim())),
+);
 
 const needsMutationGate = computed(
   () =>
@@ -146,43 +178,44 @@ const approvalHelper = computed(() => {
   });
 });
 
-watch(
-  () => approvalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr) {
-      helperSha256.value = null;
-      return;
-    }
-    helperSha256.value = await computeCanonicalSha256Hex(JSON.parse(jsonStr) as Record<string, unknown>);
-  },
-);
+const approvalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!approvalHelper.value) return null;
+  return JSON.parse(approvalHelper.value.canonical_json) as Record<string, unknown>;
+});
 
 function pickDefaultRelayId(): string {
-  const firstOnline = sortedHosts.value.find((h) => h.status === 'online' || h.tunnel_connected);
+  const firstOnline = sortedHosts.value.find((h) => h.tunnel_connected);
   return firstOnline?.id ?? sortedHosts.value[0]?.id ?? '';
 }
 
 function resetForm(): void {
+  discoverController?.abort();
+  discoverController = null;
+  discovering.value = false;
+  discoverySnapshot.value = null;
+  discoveryNotice.value = null;
   const c = props.cluster;
   if (c) {
     name.value = c.name;
     kind.value = c.kind;
-    connectionMode.value = c.connection_mode ?? 'direct';
-    relayNodeId.value = c.relay_node_id ?? (c.connection_mode === 'agent_tunnel' ? pickDefaultRelayId() : '');
-    authMode.value = c.auth_mode ?? 'kubeconfig';
+    connectionMode.value = c.connection_mode ?? CLUSTER_CONN_ENUM.DIRECT;
+    relayNodeId.value =
+      c.relay_node_id ?? (c.connection_mode === CLUSTER_CONN_ENUM.AGENT_TUNNEL ? pickDefaultRelayId() : '');
+    authMode.value = c.auth_mode ?? CLUSTER_AUTH_ENUM.KUBECONFIG;
     apiEndpoint.value = c.api_endpoint ?? '';
     eksClusterName.value = c.eks_cluster_name ?? '';
     awsRegion.value = c.aws_region ?? '';
   } else {
     name.value = '';
-    kind.value = 'kubernetes';
-    connectionMode.value = 'direct';
+    kind.value = CLUSTER_KIND_ENUM.KUBERNETES;
+    connectionMode.value = CLUSTER_CONN_ENUM.DIRECT;
     relayNodeId.value = '';
-    authMode.value = 'kubeconfig';
+    authMode.value = CLUSTER_AUTH_ENUM.KUBECONFIG;
     apiEndpoint.value = '';
     eksClusterName.value = '';
     awsRegion.value = '';
   }
+  discoverHostId.value = k8sHosts.value[0]?.id ?? '';
   kubeconfig.value = '';
   bearerToken.value = '';
   eksAssumeRoleArn.value = '';
@@ -190,8 +223,46 @@ function resetForm(): void {
   caCertPem.value = '';
   clearCredentials.value = false;
   approvalRequestId.value = '';
-  helperExpanded.value = false;
   errorMessage.value = null;
+}
+
+async function handleAutoDiscover(): Promise<void> {
+  const targetHostId = discoverHostId.value || k8sHosts.value[0]?.id || '';
+  if (!targetHostId || discovering.value || submitting.value) return;
+  discoverController?.abort();
+  const ctrl = new AbortController();
+  discoverController = ctrl;
+  discovering.value = true;
+  errorMessage.value = null;
+  discoveryNotice.value = null;
+  try {
+    const res = await discoverHostK8sCluster(targetHostId, ctrl.signal);
+    if (ctrl.signal.aborted) return;
+    const snap = res.data;
+    discoverySnapshot.value = snap;
+    kind.value = CLUSTER_KIND_ENUM.KUBERNETES;
+    connectionMode.value = CLUSTER_CONN_ENUM.AGENT_TUNNEL;
+    relayNodeId.value = targetHostId;
+    if (snap.api_server_url) {
+      apiEndpoint.value = snap.api_server_url;
+    }
+    if (snap.ca_cert_pem) {
+      caCertPem.value = snap.ca_cert_pem;
+    }
+    if (snap.suggested_cluster_name && !name.value.trim()) {
+      name.value = snap.suggested_cluster_name;
+    }
+    discoveryNotice.value = snap.kubeconfig_found
+      ? `Discovered public cluster endpoint & CA from ${snap.source_path ?? 'host kubeconfig'} (no private keys transferred).`
+      : `Probed node (${snap.apiserver_port_listening ? ':6443 listening' : ':6443 closed'}) — provide credentials or choose In-Cluster ServiceAccount.`;
+  } catch (err) {
+    if (isAbortError(err)) return;
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to auto-discover cluster metadata from host.';
+  } finally {
+    if (discoverController === ctrl) {
+      discovering.value = false;
+    }
+  }
 }
 
 function selectConnectionMode(mode: ClusterConnectionMode): void {
@@ -221,20 +292,6 @@ function handleKindChange(): void {
     connectionMode.value = 'direct';
     relayNodeId.value = '';
     authMode.value = 'kubeconfig';
-  }
-}
-
-async function copyHelperText(kindField: 'json' | 'sha', text: string | null | undefined): Promise<void> {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedField.value = kindField;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
   }
 }
 
@@ -287,7 +344,7 @@ watch(
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
+  discoverController?.abort();
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -348,18 +405,19 @@ async function submitCluster(): Promise<void> {
         auth_mode: authMode.value,
         ...(cleanEp ? { api_endpoint: cleanEp } : {}),
       };
-      if (authMode.value === 'kubeconfig') {
+      if (authMode.value === CLUSTER_AUTH_ENUM.KUBECONFIG) {
         if (kubeconfig.value.trim()) payload.kubeconfig = kubeconfig.value.trim();
         if (bearerToken.value.trim()) payload.bearer_token = bearerToken.value.trim();
+        if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
         if (clearCredentials.value) payload.clear_credentials = true;
-      } else if (authMode.value === 'eks_sts') {
+      } else if (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS) {
         payload.eks_cluster_name = eksClusterName.value.trim();
         payload.aws_region = awsRegion.value.trim();
         if (eksAssumeRoleArn.value.trim()) payload.eks_assume_role_arn = eksAssumeRoleArn.value.trim();
         if (eksExternalId.value.trim()) payload.eks_external_id = eksExternalId.value.trim();
         if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
         if (clearCredentials.value) payload.clear_credentials = true;
-      } else if (authMode.value === 'in_cluster_sa') {
+      } else if (authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA) {
         if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
         if (clearCredentials.value) payload.clear_credentials = true;
       }
@@ -373,17 +431,18 @@ async function submitCluster(): Promise<void> {
         auth_mode: authMode.value,
         ...(cleanEp ? { api_endpoint: cleanEp } : {}),
       };
-      if (kind.value === 'kubernetes') {
-        if (authMode.value === 'kubeconfig') {
+      if (kind.value === CLUSTER_KIND_ENUM.KUBERNETES) {
+        if (authMode.value === CLUSTER_AUTH_ENUM.KUBECONFIG) {
           if (kubeconfig.value.trim()) payload.kubeconfig = kubeconfig.value.trim();
           if (bearerToken.value.trim()) payload.bearer_token = bearerToken.value.trim();
-        } else if (authMode.value === 'eks_sts') {
+          if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
+        } else if (authMode.value === CLUSTER_AUTH_ENUM.EKS_STS) {
           payload.eks_cluster_name = eksClusterName.value.trim();
           payload.aws_region = awsRegion.value.trim();
           if (eksAssumeRoleArn.value.trim()) payload.eks_assume_role_arn = eksAssumeRoleArn.value.trim();
           if (eksExternalId.value.trim()) payload.eks_external_id = eksExternalId.value.trim();
           if (caCertPem.value.trim()) payload.ca_cert_pem = caCertPem.value.trim();
-        } else if (authMode.value === 'in_cluster_sa' && caCertPem.value.trim()) {
+        } else if (authMode.value === CLUSTER_AUTH_ENUM.IN_CLUSTER_SA && caCertPem.value.trim()) {
           payload.ca_cert_pem = caCertPem.value.trim();
         }
       }
@@ -428,6 +487,54 @@ async function submitCluster(): Promise<void> {
         </div>
 
         <form class="cluster-form" data-testid="cluster-form" @submit.prevent="submitCluster">
+          <div
+            v-if="!isEditMode && kind === CLUSTER_KIND_ENUM.KUBERNETES && k8sHosts.length > 0"
+            class="discover-bar"
+            data-testid="cluster-autodiscover-bar"
+          >
+            <div class="discover-head">
+              <div class="discover-title-row">
+                <BaseIcon name="sparkles" :size="14" />
+                <span class="field-label">1-Click Auto-Discover from Enrolled K8s Host</span>
+              </div>
+              <span class="helper-copy">Reads public endpoint &amp; CA only (zero private keys)</span>
+            </div>
+            <div class="discover-controls">
+              <USelectMenu
+                v-model="discoverHostId"
+                :items="k8sHosts.map((host) => ({
+                  value: host.id,
+                  label: `${host.hostname} (${host.tunnel_connected ? 'Online' : 'Offline'})`,
+                }))"
+                value-key="value"
+                label-key="label"
+                :search-input="k8sHosts.length > 5"
+                size="sm"
+                color="neutral"
+                variant="outline"
+                data-testid="cluster-discover-host-select"
+                aria-label="Kubernetes host to discover"
+                :disabled="discovering || submitting"
+                :ui="modalSelectUi"
+              />
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-testid="cluster-autodiscover-btn"
+                :disabled="discovering || submitting || !discoverHostId"
+                @click="handleAutoDiscover"
+              >
+                <span v-if="discovering" class="spinner" aria-hidden="true" />
+                <BaseIcon v-else name="search" :size="14" />
+                <span>{{ discovering ? 'Discovering...' : 'Auto-Discover from Host' }}</span>
+              </button>
+            </div>
+            <p v-if="discoveryNotice" class="discover-notice" role="status">{{ discoveryNotice }}</p>
+            <ul v-if="discoverySnapshot && discoverySnapshot.notes.length > 0" class="discover-notes">
+              <li v-for="(note, idx) in discoverySnapshot.notes" :key="idx">{{ note }}</li>
+            </ul>
+          </div>
+
           <div class="form-grid-2">
             <div class="field-group">
               <label :for="nameId" class="field-label">Cluster Name</label>
@@ -637,14 +744,12 @@ async function submitCluster(): Promise<void> {
             </div>
           </template>
 
-          <div
-            v-if="kind === 'kubernetes' && (authMode === 'eks_sts' || authMode === 'in_cluster_sa')"
-            class="field-group"
-          >
+          <div v-if="showCaCertInput" class="field-group">
             <label :for="caPemId" class="field-label">Cluster CA Certificate PEM</label>
             <textarea
               :id="caPemId"
               v-model="caCertPem"
+              data-testid="cluster-ca-pem-input"
               rows="3"
               class="input textarea-field font-mono"
               placeholder="-----BEGIN CERTIFICATE-----"
@@ -664,61 +769,25 @@ async function submitCluster(): Promise<void> {
                 <strong>Step-Up &amp; 4-Eyes Policy Gate</strong>
                 <p>
                   {{ isEditMode ? 'Updating cluster topology or credentials' : 'Registering an Agent Tunnel Relay cluster' }}
-                  requires <strong>Admin</strong> role, <strong>30s Step-Up TOTP</strong> (<code>cluster.mutate</code>),
-                  and optional 4-Eyes <code>X-Approval-Request-Id</code>.
+                  requires <strong>Admin</strong> role and <strong>30s Step-Up TOTP</strong> (<code>cluster.mutate</code>).
                 </p>
               </div>
             </div>
 
-            <div class="field-group">
-              <label :for="approvalIdAttr" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="approvalIdAttr"
-                v-model="approvalRequestId"
-                data-testid="cluster-approval-id-input"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000088"
-                autocomplete="off"
-                :disabled="submitting"
-                :aria-invalid="Boolean(approvalError)"
-                :aria-describedby="approvalError ? approvalErrId : undefined"
-              />
-              <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-            </div>
-
-            <div v-if="approvalHelper" class="helper-wrap">
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                data-testid="cluster-toggle-approval-helper"
-                @click="helperExpanded = !helperExpanded"
-              >
-                {{ helperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper
-              </button>
-              <div v-if="helperExpanded" class="helper-payload">
-                <div class="helper-row">
-                  <span>Action: <code>{{ approvalHelper.action_kind }}</code></span>
-                  <span>Target: <code>{{ approvalHelper.target_id }}</code></span>
-                </div>
-                <pre class="helper-json font-mono">{{ approvalHelper.canonical_json }}</pre>
-                <div class="helper-actions">
-                  <button type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('json', approvalHelper.canonical_json)">
-                    {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                  </button>
-                  <button
-                    v-if="helperSha256"
-                    type="button"
-                    class="btn btn-secondary btn-xs"
-                    @click="copyHelperText('sha', helperSha256)"
-                  >
-                    {{ copiedField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(helperSha256, 10)})` }}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <FourEyesApprovalBar
+              v-model="approvalRequestId"
+              action-kind="cluster.mutate"
+              :target-id="approvalHelper?.target_id || name.trim() || 'cluster'"
+              :target-label="name.trim() || cluster?.name || 'cluster'"
+              :payload="approvalPayload"
+              :mandatory="requireFourEyes"
+              :reason="isEditMode ? `Update cluster ${name.trim()}` : `Register relay cluster ${name.trim()}`"
+              input-test-id="cluster-approval-id-input"
+              queue-btn-test-id="cluster-queue-approval-btn"
+              toggle-helper-test-id="cluster-toggle-approval-helper"
+              helper-test-id="cluster-approval-helper"
+              :disabled="submitting"
+            />
           </div>
 
           <div class="modal-actions">
@@ -769,20 +838,27 @@ async function submitCluster(): Promise<void> {
   font-size: var(--text-caption);
 }
 .gate-copy p { margin-top: 4px; }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-.helper-payload {
-  width: 100%;
-  padding: 8px 12px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--bg-terminal);
-  border: 1px solid var(--color-border-subtle);
+.discover-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 12px;
+  border-radius: var(--rounded-md);
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
 }
-.helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
-.helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.discover-head,
+.discover-title-row,
+.discover-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.discover-head { justify-content: space-between; }
+.discover-controls > :first-child { flex: 1; min-width: 200px; }
+.discover-notice { margin: 0; font-size: var(--text-caption); color: var(--fg-pill-emerald); }
+.discover-notes { margin: 0; padding-left: 16px; font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 2px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }

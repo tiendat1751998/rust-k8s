@@ -17,6 +17,7 @@ import { useAppStore } from '@/stores/appStore';
 import { isAbortError } from '@/utils/format';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,8 +43,6 @@ const sloTargetErrId = `set-slotgt-err-${uid}`;
 const sloWindowErrId = `set-slowin-err-${uid}`;
 const requireMfaId = `set-reqmfa-${uid}`;
 const requireFourEyesId = `set-req4eyes-${uid}`;
-const approvalReqId = `set-approvalid-${uid}`;
-const approvalReqErrId = `set-approvalid-err-${uid}`;
 const disPwId = `set-dispw-${uid}`;
 const disCodeId = `set-discode-${uid}`;
 
@@ -216,6 +215,30 @@ const isSecurityDowngrade = computed(() => {
     if (spec.downgradeOn === 'decrease' && next < prev) return true;
   }
   return false;
+});
+
+const securityDowngradePayload = computed<Record<string, unknown> | null>(() => {
+  const s = props.settings;
+  if (!s) return null;
+  const ttlMap: Record<string, number> = {};
+  for (const spec of TIER3_SETTINGS_SPECS) {
+    if (spec.downgradeOn === 'none') continue;
+    const next = parseTier3Integer(tier3Values[spec.key]);
+    if (next === null || !Number.isInteger(next)) continue;
+    const prev = s[spec.key] ?? spec.defaultValue;
+    if ((spec.downgradeOn === 'increase' && next > prev) || (spec.downgradeOn === 'decrease' && next < prev)) {
+      ttlMap[spec.key] = next;
+    }
+  }
+  const hasTtlDowngrade = Object.keys(ttlMap).length > 0;
+  const out: Record<string, unknown> = { ...ttlMap };
+  if (requireFourEyes.value !== Boolean(s.require_four_eyes) || !hasTtlDowngrade) {
+    out.require_four_eyes = requireFourEyes.value;
+  }
+  if (requireMfa.value !== Boolean(s.require_mfa) || !hasTtlDowngrade) {
+    out.require_mfa = requireMfa.value;
+  }
+  return out;
 });
 
 async function copyWorkspaceId(): Promise<void> {
@@ -523,29 +546,20 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="settings.require_four_eyes" class="setting-row-h is-wide">
-              <div class="setting-row-info">
-                <label :for="approvalReqId" class="setting-row-label">
-                  4-Eyes Approval Request ID (optional)
-                </label>
-                <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
-                  {{ approvalReqError }}
-                </span>
-              </div>
-              <div class="setting-row-control is-wide">
-                <input
-                  :id="approvalReqId"
-                  v-model="approvalRequestId"
-                  :name="approvalReqId"
-                  type="text"
-                  class="input font-mono"
-                  placeholder="Optional 4-Eyes UUID"
-                  autocomplete="off"
-                  data-testid="approval-request-id-input"
-                  :aria-invalid="Boolean(approvalReqError)"
-                  :aria-describedby="approvalReqError ? approvalReqErrId : undefined"
-                />
-              </div>
+            <div v-if="settings.require_four_eyes" class="fe-panel-row">
+              <FourEyesApprovalBar
+                v-model="approvalRequestId"
+                action-kind="settings.security_downgrade"
+                :target-id="settings.workspace_id"
+                :target-label="settings.name"
+                :payload="securityDowngradePayload"
+                :mandatory="isSecurityDowngrade"
+                :reason="`Workspace security policy update for ${settings.name}`"
+                input-test-id="approval-request-id-input"
+                queue-btn-test-id="settings-queue-approval-btn"
+                toggle-helper-test-id="settings-toggle-helper"
+                :disabled="savingWs"
+              />
             </div>
           </fieldset>
         </div>
@@ -844,6 +858,7 @@ onUnmounted(() => {
   }
 }
 .setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fe-panel-row { padding: 12px 16px; border-bottom: 1px solid var(--color-border-row); }
 .setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .setting-range { font-size: 11px; color: var(--text-muted); line-height: 1.3; }
 .setting-row-control { display: flex; justify-content: flex-end; min-width: 0; }

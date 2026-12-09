@@ -1,10 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import type { PlaybookDto } from '@/api/automation';
-import {
-  APPROVAL_UUID_REGEX,
-  createApproval,
-} from '@/api/approvals';
+import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import {
   ACTION_GITOPS_SYNC,
   GITOPS_TARGET_KIND,
@@ -22,6 +19,7 @@ import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import CreateGitOpsWebhookModal from '@/components/automation/CreateGitOpsWebhookModal.vue';
@@ -44,7 +42,6 @@ const TARGET_KIND_FILTER_ITEMS: { label: string; value: string }[] = [
 
 const execTitleId = `gitops-exec-title-${useId()}`;
 const execShaId = `gitops-exec-sha-${useId()}`;
-const execApprovalId = `gitops-exec-app-${useId()}`;
 const execRawId = `gitops-exec-raw-${useId()}`;
 
 const webhooks = ref<GitopsWebhookDto[]>([]);
@@ -61,9 +58,7 @@ const payloadShaInput = ref('');
 const approvalIdInput = ref('');
 const rawPayloadHelper = ref('');
 const execSubmitting = ref(false);
-const execQueueBusy = ref(false);
 const execError = ref<string | null>(null);
-const queuedApprovalNotice = ref<string | null>(null);
 
 let controller: AbortController | null = null;
 let loadEpoch = 0;
@@ -211,14 +206,12 @@ function openExecuteModal(wh: GitopsWebhookDto): void {
   approvalIdInput.value = '';
   rawPayloadHelper.value = '';
   execError.value = null;
-  queuedApprovalNotice.value = null;
 }
 
 function closeExecuteModal(): void {
   if (execSubmitting.value) return;
   executingWebhook.value = null;
   execError.value = null;
-  queuedApprovalNotice.value = null;
 }
 
 async function computeDigestFromRaw(): Promise<void> {
@@ -250,30 +243,10 @@ const syncHelperJson = computed(() => {
   );
 });
 
-async function handleQueueSyncApproval(): Promise<void> {
-  if (!executingWebhook.value || execQueueBusy.value) return;
+const validPayloadSha = computed<string | null>(() => {
   const sha = validateSha256Hex(payloadShaInput.value);
-  if (!sha.ok) {
-    execError.value = sha.error;
-    return;
-  }
-  execQueueBusy.value = true;
-  execError.value = null;
-  try {
-    const res = await createApproval({
-      action_kind: ACTION_GITOPS_SYNC,
-      target_id: executingWebhook.value.id,
-      payload_sha256: sha.value,
-      reason: `GitOps sync for ${executingWebhook.value.name}`,
-    });
-    approvalIdInput.value = res.data.id;
-    queuedApprovalNotice.value = `Queued 4-Eyes Change Request ${res.data.id}. Have a peer admin approve it before executing.`;
-  } catch (err) {
-    execError.value = err instanceof Error ? err.message : 'Failed to queue 4-Eyes approval request.';
-  } finally {
-    execQueueBusy.value = false;
-  }
-}
+  return sha.ok ? sha.value : null;
+});
 
 async function submitExecuteSync(): Promise<void> {
   if (!executingWebhook.value || execValidationError.value || execSubmitting.value) return;
@@ -525,10 +498,6 @@ defineExpose({ loadWebhooks });
             <span>{{ execError }}</span>
           </div>
 
-          <div v-if="queuedApprovalNotice" class="notice-banner modal-alert" role="status">
-            <span>{{ queuedApprovalNotice }}</span>
-          </div>
-
           <form class="exec-form" data-testid="gitops-exec-form" @submit.prevent="submitExecuteSync">
             <div class="helper-box">
               <div class="reveal-head">
@@ -568,28 +537,19 @@ defineExpose({ loadWebhooks });
               />
             </div>
 
-            <div class="field-group">
-              <div class="reveal-head">
-                <label :for="execApprovalId" class="field-label">X-Approval-Request-Id (Approved 4-Eyes UUID)</label>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  :disabled="execQueueBusy"
-                  @click="handleQueueSyncApproval"
-                >
-                  {{ execQueueBusy ? 'Queueing...' : 'Queue 4-Eyes Request' }}
-                </button>
-              </div>
-              <input
-                :id="execApprovalId"
-                v-model="approvalIdInput"
-                data-testid="gitops-exec-approval-input"
-                type="text"
-                class="input font-mono"
-                placeholder="Approved 4-Eyes Change Request UUID"
-                required
-              />
-            </div>
+            <FourEyesApprovalBar
+              v-model="approvalIdInput"
+              :action-kind="ACTION_GITOPS_SYNC"
+              :target-id="executingWebhook.id"
+              :target-label="executingWebhook.name"
+              :payload-sha256="validPayloadSha"
+              :mandatory="true"
+              :reason="`GitOps sync for ${executingWebhook.name}`"
+              input-test-id="gitops-exec-approval-input"
+              queue-btn-test-id="gitops-queue-approval-btn"
+              toggle-helper-test-id="gitops-toggle-helper"
+              :disabled="execSubmitting || !validPayloadSha"
+            />
 
             <p v-if="execValidationError" class="field-err" role="alert">{{ execValidationError }}</p>
 

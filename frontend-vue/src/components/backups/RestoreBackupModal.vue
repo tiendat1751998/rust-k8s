@@ -14,6 +14,7 @@ import {
 import type { HostSummaryDto } from '@/api/hosts';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const props = withDefaults(
@@ -49,8 +50,6 @@ const srefId = `rst-sref-${uid}`;
 const srefErrId = `rst-sref-err-${uid}`;
 const privKeyId = `rst-priv-${uid}`;
 const privKeyErrId = `rst-priv-err-${uid}`;
-const approvalId = `rst-app-${uid}`;
-const approvalErrId = `rst-app-err-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 const targetNodeId = ref('');
@@ -164,6 +163,26 @@ const showLiveOverwriteWarning = computed(() => {
 const showFourEyesInput = computed(() =>
   Boolean(props.requireFourEyes && (isRollbackMode.value || !dryRun.value)),
 );
+
+const restoreApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.run || !showFourEyesInput.value) return null;
+  const sref = secretRefOverride.value.trim() || null;
+  if (isRollbackMode.value) {
+    return {
+      action: 'rollback',
+      source_run_id: props.run.id,
+      pre_restore_run_id: props.run.pre_restore_run_id ?? null,
+      secret_ref: sref,
+    };
+  }
+  return {
+    dry_run: false,
+    secret_ref: sref,
+    target_node_id: isCrossNode.value ? targetNodeId.value : null,
+    target_path_or_db_override: targetOverride.value.trim() || null,
+    create_pre_restore_snapshot: createPreRestoreSnapshot.value,
+  };
+});
 
 const effectiveRollbackTarget = computed(() => {
   const metaTarget = props.run?.run_metadata?.effective_target_path_or_db;
@@ -451,21 +470,20 @@ async function submitModal(): Promise<void> {
               <span v-if="privKeyError" :id="privKeyErrId" class="field-err">{{ privKeyError }}</span>
             </div>
 
-            <div v-if="showFourEyesInput" class="field-group">
-              <label :for="approvalId" class="field-label">4-Eyes Approval Request ID</label>
-              <input
-                :id="approvalId"
-                v-model="approvalRequestId"
-                data-testid="restore-approval-request-id"
-                type="text"
-                class="input font-mono"
-                placeholder="Approved 4-Eyes Request UUID"
-                autocomplete="off"
-                :aria-invalid="Boolean(approvalError)"
-                :aria-describedby="approvalError ? approvalErrId : undefined"
-              />
-              <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-            </div>
+            <FourEyesApprovalBar
+              v-if="showFourEyesInput"
+              v-model="approvalRequestId"
+              :action-kind="isRollbackMode ? 'backup.rollback' : 'backup.restore'"
+              :target-id="run.id"
+              :target-label="`Run ${run.id.slice(0, 8)}`"
+              :payload="restoreApprovalPayload"
+              :mandatory="true"
+              :reason="isRollbackMode ? `Rollback backup run ${run.id.slice(0, 8)}` : `Live restore backup run ${run.id.slice(0, 8)}`"
+              input-test-id="restore-approval-request-id"
+              queue-btn-test-id="restore-queue-approval-btn"
+              toggle-helper-test-id="restore-toggle-helper"
+              :disabled="submitting"
+            />
           </fieldset>
 
           <!-- Layer 3: Step-Up Gate Summary -->

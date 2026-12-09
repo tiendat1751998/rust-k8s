@@ -11,6 +11,7 @@ import TopHud from './TopHud.vue';
 import MobileBottomBar from './MobileBottomBar.vue';
 import CommandPaletteModal from './CommandPaletteModal.vue';
 import TerminalBottomDock from './TerminalBottomDock.vue';
+import ApprovalsInboxDrawer from './ApprovalsInboxDrawer.vue';
 import StepUpTotpModal from '@/components/common/StepUpTotpModal.vue';
 
 const route = useRoute();
@@ -80,6 +81,11 @@ onUnmounted(() => {
     <CommandPaletteModal
       :open="app.commandPaletteOpen"
       @close="app.closeCommandPalette()"
+    />
+
+    <ApprovalsInboxDrawer
+      :open="app.approvalsInboxOpen"
+      @close="app.closeApprovalsInbox()"
     />
 
     <StepUpTotpModal

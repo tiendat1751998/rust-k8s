@@ -1,15 +1,11 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import {
-  computeCanonicalSha256Hex,
-  createApproval,
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
-  type ChangeRequestDto,
 } from '@/api/approvals';
 import {
   acceptDriftBaseline,
-  buildDriftAcceptApprovalHelper,
   buildDriftAcceptApprovalPayload,
   parseDriftDiffEntries,
   type DriftBaselineDto,
@@ -17,6 +13,7 @@ import {
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import {
@@ -26,7 +23,6 @@ import {
   formatActorReference,
   formatRelativeTime,
   formatUtcTimestamp,
-  truncateDigest,
 } from '@/utils/format';
 
 const props = withDefaults(
@@ -52,23 +48,15 @@ const emit = defineEmits<{
 
 const app = useAppStore();
 const auth = useAuthStore();
-const uid = useId();
-const approvalInputId = `drift-apr-${uid}`;
-const approvalErrId = `drift-apr-err-${uid}`;
 
 const snapshotView = ref<'diff' | 'baseline' | 'observed'>('diff');
 const approvalRequestId = ref('');
 const fourEyesRequired = ref(false);
 const helperExpanded = ref(false);
-const helperSha256 = ref<string | null>(null);
-const createdApproval = ref<ChangeRequestDto | null>(null);
-const creatingApproval = ref(false);
 const accepting = ref(false);
 const errorMessage = ref<string | null>(null);
-const copiedField = ref<'json' | 'sha' | 'apr' | null>(null);
 
 let awaitingStepUp = false;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 const diffEntries = computed(() =>
   props.baseline ? parseDriftDiffEntries(props.baseline.last_diff_json) : [],
@@ -89,9 +77,9 @@ const showFourEyesSection = computed(
 
 const approvalError = computed(() => validateOptionalApprovalUuid(approvalRequestId.value));
 
-const approvalHelper = computed(() => {
+const driftApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!props.baseline?.last_observed_sha256) return null;
-  return buildDriftAcceptApprovalHelper(
+  return buildDriftAcceptApprovalPayload(
     props.baseline.id,
     props.baseline.last_observed_sha256,
   );
@@ -101,26 +89,11 @@ const approvedByDisplay = computed(() =>
   formatActorReference(props.baseline?.approved_by, auth.user),
 );
 
-watch(
-  () => approvalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr) {
-      helperSha256.value = null;
-      return;
-    }
-    helperSha256.value = await computeCanonicalSha256Hex(
-      JSON.parse(jsonStr) as Record<string, unknown>,
-    );
-  },
-  { immediate: true },
-);
-
 function resetLocalState(): void {
   snapshotView.value = 'diff';
   approvalRequestId.value = '';
   fourEyesRequired.value = props.fourEyesPrompt;
   helperExpanded.value = props.fourEyesPrompt;
-  createdApproval.value = null;
   errorMessage.value = props.initialError ?? null;
 }
 
@@ -138,7 +111,6 @@ watch(
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
   if (awaitingStepUp) {
     awaitingStepUp = false;
     app.cancelStepUp();
@@ -149,44 +121,6 @@ function formatDiffVal(val: unknown): string {
   if (val === null || val === undefined) return 'null';
   if (typeof val === 'string') return val;
   return JSON.stringify(val);
-}
-
-async function copyText(kind: 'json' | 'sha' | 'apr', value: string | null | undefined): Promise<void> {
-  if (!value) return;
-  try {
-    await navigator.clipboard.writeText(value);
-    copiedField.value = kind;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
-  }
-}
-
-async function handleCreateApproval(): Promise<void> {
-  if (!props.baseline?.last_observed_sha256 || creatingApproval.value) return;
-  creatingApproval.value = true;
-  errorMessage.value = null;
-  try {
-    const payload = buildDriftAcceptApprovalPayload(
-      props.baseline.id,
-      props.baseline.last_observed_sha256,
-    );
-    const res = await createApproval({
-      action_kind: 'drift.accept_baseline',
-      target_id: props.baseline.id,
-      payload,
-      reason: `Accept observed drift baseline for ${props.baseline.target_name}`,
-    });
-    createdApproval.value = res.data;
-  } catch (err) {
-    errorMessage.value =
-      err instanceof Error ? err.message : 'Failed to queue 4-Eyes approval request.';
-  } finally {
-    creatingApproval.value = false;
-  }
 }
 
 async function handleAcceptBaseline(): Promise<void> {
@@ -373,82 +307,20 @@ async function handleAcceptBaseline(): Promise<void> {
           </button>
         </div>
 
-        <div v-if="showFourEyesSection" class="card four-eyes-panel">
-          <div class="warn-banner" role="status">
-            <BaseIcon name="shield" :size="16" />
-            <div class="gate-copy">
-              <strong>4-Eyes Baseline Promotion Gate</strong>
-              <p>
-                Submit a change request for peer admin approval, or paste an approved <code>X-Approval-Request-Id</code> UUID below.
-              </p>
-            </div>
-          </div>
-
-          <div class="approval-actions-row">
-            <button
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="drift-create-approval-btn"
-              :disabled="creatingApproval"
-              @click="handleCreateApproval"
-            >
-              <span v-if="creatingApproval" class="spinner" aria-hidden="true" />
-              <span>{{ creatingApproval ? 'Submitting...' : 'Submit 4-Eyes Approval Request' }}</span>
-            </button>
-            <button
-              v-if="approvalHelper"
-              type="button"
-              class="btn btn-ghost btn-xs"
-              @click="copyText('json', approvalHelper.canonical_json)"
-            >
-              {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-            </button>
-            <button
-              v-if="helperSha256"
-              type="button"
-              class="btn btn-ghost btn-xs"
-              @click="copyText('sha', helperSha256)"
-            >
-              {{ copiedField === 'sha' ? 'Copied SHA' : `SHA ${truncateDigest(helperSha256, 10)}` }}
-            </button>
-          </div>
-
-          <div v-if="createdApproval" class="created-apr-box" role="status">
-            <span class="font-semibold">4-Eyes Request Queued ({{ createdApproval.status }})</span>
-            <div class="apr-id-row">
-              <code class="font-mono">{{ createdApproval.id }}</code>
-              <button
-                type="button"
-                class="btn btn-secondary btn-xs"
-                @click="copyText('apr', createdApproval.id)"
-              >
-                {{ copiedField === 'apr' ? 'Copied' : 'Copy ID' }}
-              </button>
-            </div>
-            <span class="sub-copy">
-              A second workspace admin must approve this request before baseline promotion can consume it.
-            </span>
-          </div>
-
-          <div class="field-group">
-            <label :for="approvalInputId" class="field-label">
-              4-Eyes Approval Request ID (X-Approval-Request-Id)
-            </label>
-            <input
-              :id="approvalInputId"
-              v-model="approvalRequestId"
-              data-testid="drift-approval-id-input"
-              type="text"
-              class="input font-mono"
-              placeholder="01935a7b-4f10-7000-8000-000000000099"
-              autocomplete="off"
-              :disabled="accepting"
-              :aria-invalid="Boolean(approvalError)"
-              :aria-describedby="approvalError ? approvalErrId : undefined"
-            />
-            <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-          </div>
-        </div>
+        <FourEyesApprovalBar
+          v-if="showFourEyesSection"
+          v-model="approvalRequestId"
+          action-kind="drift.accept_baseline"
+          :target-id="baseline.id"
+          :target-label="baseline.target_name"
+          :payload="driftApprovalPayload"
+          :mandatory="requireFourEyes || fourEyesPrompt || fourEyesRequired"
+          :reason="`Accept observed drift baseline for ${baseline.target_name}`"
+          input-test-id="drift-approval-id-input"
+          queue-btn-test-id="drift-create-approval-btn"
+          toggle-helper-test-id="drift-toggle-helper"
+          :disabled="accepting"
+        />
       </div>
     </div>
 
@@ -510,31 +382,4 @@ async function handleAcceptBaseline(): Promise<void> {
 }
 .accept-gate { display: flex; flex-direction: column; gap: 8px; }
 .gate-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
-.warn-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-status-warning-bg);
-  border: 1px solid var(--color-status-warning-border);
-  color: var(--color-status-warning);
-  font-size: var(--text-caption);
-}
-.gate-copy p { margin-top: 4px; }
-.approval-actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.created-apr-box {
-  padding: 8px 12px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--color-status-online-bg);
-  border: 1px solid var(--color-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--text-caption);
-}
-.apr-id-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.apr-id-row code { overflow-wrap: anywhere; }
-.field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 </style>

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { APPROVAL_STATUS, computeCanonicalSha256Hex, listApprovals } from '@/api/approvals';
 import {
+  buildHostPtyApprovalPayload,
   deleteCluster,
   deleteHost,
   drainHost,
@@ -42,8 +44,21 @@ import PgHaClusterModal from '@/components/hosts/PgHaClusterModal.vue';
 import PromotePgStandbyModal from '@/components/hosts/PromotePgStandbyModal.vue';
 import K8sNodeRescueDrawer, { type RescueEvidenceTab } from '@/components/hosts/K8sNodeRescueDrawer.vue';
 import K8sRemediateModal from '@/components/hosts/K8sRemediateModal.vue';
+import HostDeepTelemetryModal from '@/components/hosts/HostDeepTelemetryModal.vue';
+import HostSystemdDrawer from '@/components/hosts/HostSystemdDrawer.vue';
+import ClusterDoctorTab from '@/components/hosts/ClusterDoctorTab.vue';
 import { DEFAULT_SYSTEMD_UNITS, type RescueModalTarget } from '@/api/k8sRescue';
-import { buildWsUrl, computeRatioPct, formatMemoryPair, formatPct, formatRelativeTime, formatRttMs, isAbortError } from '@/utils/format';
+import {
+  buildWsUrl,
+  computeRatioPct,
+  formatMemoryPair,
+  formatPct,
+  formatRelativeTime,
+  formatRttMs,
+  isAbortError,
+  runtimeBadgeClass,
+  runtimeLabel,
+} from '@/utils/format';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const pageSelectUi = { ...PAGE_SELECT_UI };
@@ -53,6 +68,7 @@ const HOSTS_TAB = {
   CLUSTERS: 'clusters',
   DRIFT: 'drift',
   PG_HA: 'pg-ha',
+  DOCTOR: 'doctor',
 } as const;
 
 type HostsTab = (typeof HOSTS_TAB)[keyof typeof HOSTS_TAB];
@@ -100,6 +116,7 @@ function normalizeHostsTab(raw: unknown): HostsTab {
   if (raw === HOSTS_TAB.CLUSTERS) return HOSTS_TAB.CLUSTERS;
   if (raw === HOSTS_TAB.DRIFT) return HOSTS_TAB.DRIFT;
   if (raw === HOSTS_TAB.PG_HA) return HOSTS_TAB.PG_HA;
+  if (raw === HOSTS_TAB.DOCTOR) return HOSTS_TAB.DOCTOR;
   return HOSTS_TAB.HOSTS;
 }
 
@@ -134,8 +151,11 @@ const pgHaModalOpen = ref(false);
 const editingPgHaCluster = ref<PgHaClusterDto | null>(null);
 const promoteTargetCluster = ref<PgHaClusterDto | null>(null);
 const detailHost = ref<HostSummaryDto | null>(null);
+const telemetryHost = ref<HostSummaryDto | null>(null);
+const systemdHost = ref<HostSummaryDto | null>(null);
 const rotateTokenHost = ref<HostSummaryDto | null>(null);
 const rescueHost = ref<HostSummaryDto | null>(null);
+const remediateHost = ref<HostSummaryDto | null>(null);
 const rescueDrawerOpts = ref<{ tab: RescueEvidenceTab; unit: string; checkSystemd: boolean }>({
   tab: 'pods',
   unit: DEFAULT_SYSTEMD_UNITS[0],
@@ -144,6 +164,9 @@ const rescueDrawerOpts = ref<{ tab: RescueEvidenceTab; unit: string; checkSystem
 const rescueDrawerRef = ref<InstanceType<typeof K8sNodeRescueDrawer> | null>(null);
 const remediateTarget = ref<RescueModalTarget | null>(null);
 const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
+const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
+
+const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
 
 let controller: AbortController | null = null;
 let pgHaController: AbortController | null = null;
@@ -223,61 +246,11 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
   const memPct = computeRatioPct(overview.value?.total_mem_used_bytes, overview.value?.total_mem_total_bytes);
   const healthyClusters = clusters.value.filter((c) => c.status === CLUSTER_HEALTHY).length;
   return [
-    {
-      key: 'hosts',
-      label: 'Hosts Online',
-      value: `${online} / ${total}`,
-      tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning',
-      accent: 'emerald',
-      icon: 'server',
-      subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined,
-      ratio: total > 0 ? Math.round((online / total) * 100) : null,
-      ratioTone: 'emerald',
-    },
-    {
-      key: 'rtt',
-      label: 'Avg Tunnel RTT',
-      value: formatRttMs(avgRttMs.value),
-      tone: 'neutral',
-      accent: 'teal',
-      icon: 'activity',
-    },
-    {
-      key: 'cpu',
-      label: 'Fleet CPU',
-      value: formatPct(overview.value?.avg_cpu_pct),
-      tone: 'neutral',
-      accent: 'sky',
-      icon: 'cpu',
-      ratio: overview.value?.avg_cpu_pct ?? null,
-      ratioTone: 'auto',
-    },
-    {
-      key: 'mem',
-      label: 'Fleet Memory',
-      value: formatPct(memPct),
-      tone: 'neutral',
-      accent: 'emerald',
-      icon: 'hard-drive',
-      subtitle: overview.value?.total_mem_total_bytes
-        ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes)
-        : undefined,
-      ratio: memPct,
-      ratioTone: 'auto',
-    },
-    {
-      key: 'clusters',
-      label: 'Clusters',
-      value: clusters.value.length,
-      tone: 'neutral',
-      accent: 'sky',
-      icon: 'layers',
-      subtitle: clusters.value.length > 0
-        ? `${healthyClusters} healthy · ${pgHaClusters.value.length} PG HA`
-        : pgHaClusters.value.length > 0
-          ? `${pgHaClusters.value.length} PG HA`
-          : undefined,
-    },
+    { key: 'hosts', label: 'Hosts Online', value: `${online} / ${total}`, tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning', accent: 'emerald', icon: 'server', subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined, ratio: total > 0 ? Math.round((online / total) * 100) : null, ratioTone: 'emerald' },
+    { key: 'rtt', label: 'Avg Tunnel RTT', value: formatRttMs(avgRttMs.value), tone: 'neutral', accent: 'teal', icon: 'activity' },
+    { key: 'cpu', label: 'Fleet CPU', value: formatPct(overview.value?.avg_cpu_pct), tone: 'neutral', accent: 'sky', icon: 'cpu', ratio: overview.value?.avg_cpu_pct ?? null, ratioTone: 'auto' },
+    { key: 'mem', label: 'Fleet Memory', value: formatPct(memPct), tone: 'neutral', accent: 'emerald', icon: 'hard-drive', subtitle: overview.value?.total_mem_total_bytes ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes) : undefined, ratio: memPct, ratioTone: 'auto' },
+    { key: 'clusters', label: 'Clusters', value: clusters.value.length, tone: 'neutral', accent: 'sky', icon: 'layers', subtitle: clusters.value.length > 0 ? `${healthyClusters} healthy · ${pgHaClusters.value.length} PG HA` : pgHaClusters.value.length > 0 ? `${pgHaClusters.value.length} PG HA` : undefined },
   ];
 });
 
@@ -286,6 +259,7 @@ const tabs = computed(() => [
   { id: HOSTS_TAB.CLUSTERS, label: 'Kubernetes & Swarm Clusters', count: clusters.value.length },
   { id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' },
   { id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length },
+  { id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' },
 ]);
 
 const hostColumns: TableColumn[] = [
@@ -317,13 +291,6 @@ const hostNamesById = computed(() => {
 const asHost = (row: Record<string, unknown>): HostSummaryDto => row as unknown as HostSummaryDto;
 const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as unknown as ClusterSummaryDto;
 
-const RUNTIME_LABELS: Record<string, string> = {
-  bare_metal: 'Linux',
-  docker: 'Docker',
-  docker_swarm: 'Swarm',
-  kubernetes: 'Kubernetes',
-};
-
 const CLUSTER_KIND_LABELS: Record<string, string> = {
   kubernetes: 'Kubernetes',
   docker_swarm: 'Swarm',
@@ -334,20 +301,6 @@ const AUTH_MODE_LABELS: Record<string, string> = {
   in_cluster_sa: 'In-Cluster SA',
   eks_iam: 'AWS EKS IAM',
 };
-
-const RUNTIME_BADGE_MAP: Record<string, string> = {
-  kubernetes: 'badge-k8s',
-  docker: 'badge-docker',
-  docker_swarm: 'badge-docker',
-};
-
-function runtimeLabel(kind: string): string {
-  return RUNTIME_LABELS[kind] ?? kind;
-}
-
-function runtimeBadgeClass(kind: string): string {
-  return RUNTIME_BADGE_MAP[kind] ?? 'badge-agent';
-}
 
 function clusterKindLabel(kind: string): string {
   return CLUSTER_KIND_LABELS[kind] ?? kind;
@@ -435,46 +388,25 @@ function openRescueWorkbench(
   rescueHost.value = host;
 }
 
+function openRemediateModal(host: HostSummaryDto, target: RescueModalTarget): void {
+  remediateHost.value = host;
+  remediateTarget.value = target;
+}
+
 function hostMenuItems(host: HostSummaryDto) {
   const ptyDisabled = Boolean(ptyDisabledTooltip(host)) || openingPtyHostId.value === host.id;
-  const items: {
-    label: string;
-    icon: string;
-    disabled?: boolean;
-    color?: 'error';
-    onSelect: () => void;
-  }[] = [
-    {
-      label: 'Rescue & Diagnostics',
-      icon: 'lucide:stethoscope',
-      onSelect: () => openRescueWorkbench(host),
-    },
-    {
-      label: 'Host PTY',
-      icon: 'lucide:terminal',
-      disabled: ptyDisabled,
-      onSelect: () => void handleOpenPty(host),
-    },
-    {
-      label: 'Tail Logs',
-      icon: 'lucide:scroll-text',
-      onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }),
-    },
+  const items: { label: string; icon: string; disabled?: boolean; color?: 'error'; onSelect: () => void }[] = [
+    { label: 'Rescue & Diagnostics', icon: 'lucide:stethoscope', onSelect: () => openRescueWorkbench(host) },
+    { label: 'Deep Telemetry', icon: 'lucide:cpu', onSelect: () => { telemetryHost.value = host; } },
+    { label: 'Systemd Services', icon: 'lucide:sliders-horizontal', onSelect: () => { systemdHost.value = host; } },
+    { label: 'Host PTY', icon: 'lucide:terminal', disabled: ptyDisabled, onSelect: () => void handleOpenPty(host) },
+    { label: 'Tail Logs', icon: 'lucide:scroll-text', onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }) },
   ];
   if (auth.isOperatorOrHigher) {
-    items.push({
-      label: 'Drain Node',
-      icon: 'lucide:arrow-down-to-line',
-      onSelect: () => void handleDrainHost(host),
-    });
+    items.push({ label: 'Drain Node', icon: 'lucide:arrow-down-to-line', onSelect: () => void handleDrainHost(host) });
   }
   if (auth.isAdmin) {
-    items.push({
-      label: 'Delete Host',
-      icon: 'lucide:trash-2',
-      color: 'error',
-      onSelect: () => void handleDeleteHost(host),
-    });
+    items.push({ label: 'Delete Host', icon: 'lucide:trash-2', color: 'error', onSelect: () => void handleDeleteHost(host) });
   }
   return [items];
 }
@@ -641,7 +573,23 @@ async function runStepUp(
   }
 }
 
-async function handleOpenPty(host: HostSummaryDto): Promise<void> {
+async function resolveApprovedPtyTicket(hostId: string): Promise<string | undefined> {
+  try {
+    const sha = await computeCanonicalSha256Hex(buildHostPtyApprovalPayload(hostId));
+    const res = await listApprovals({ action_kind: 'host.pty', target_id: hostId, limit: 20 });
+    const match = (res.data ?? []).find((req) => {
+      if (req.status !== APPROVAL_STATUS.APPROVED) return false;
+      if (req.expires_at && Date.parse(req.expires_at) <= Date.now()) return false;
+      if (sha && req.payload_sha256 && req.payload_sha256.toLowerCase() !== sha.toLowerCase()) return false;
+      return true;
+    });
+    return match?.id;
+  } catch {
+    return undefined;
+  }
+}
+
+async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string): Promise<void> {
   if (!host.host_shell_enabled || !auth.isAdmin || openingPtyHostId.value === host.id) {
     return;
   }
@@ -650,11 +598,14 @@ async function handleOpenPty(host: HostSummaryDto): Promise<void> {
     await runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
       const workspaceId = requireWorkspaceId(auth.workspaceId);
       const ticket = await apiClient.getWsTicket('pty', host.id, token);
-      const params = new URLSearchParams({
-        workspace_id: workspaceId,
-        cols: '120',
-        rows: '36',
-      });
+      const params = new URLSearchParams({ workspace_id: workspaceId, cols: '120', rows: '36' });
+      let approvalId = explicitApprovalId?.trim() || undefined;
+      if (!approvalId && requireFourEyes.value) {
+        approvalId = await resolveApprovedPtyTicket(host.id);
+      }
+      if (approvalId) {
+        params.set('approval_request_id', approvalId);
+      }
       terminalStore.openSession({
         id: `pty:${host.id}`,
         kind: 'pty',
@@ -669,6 +620,19 @@ async function handleOpenPty(host: HostSummaryDto): Promise<void> {
     });
   } finally {
     openingPtyHostId.value = null;
+  }
+}
+
+async function handleShellUpdated(approved: boolean): Promise<void> {
+  if (detailHost.value) {
+    const cur = detailHost.value;
+    const agentEnabled = Boolean(cur.agent_shell_enabled ?? cur.host_shell_enabled);
+    detailHost.value = { ...cur, host_shell_approved: approved, host_shell_enabled: approved && agentEnabled };
+  }
+  await loadInventory();
+  if (detailHost.value) {
+    const refreshed = hosts.value.find((h) => h.id === detailHost.value?.id);
+    if (refreshed) detailHost.value = refreshed;
   }
 }
 
@@ -708,14 +672,9 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
 }
 
 function handleRefresh(): void {
-  if (activeTab.value === HOSTS_TAB.DRIFT) {
-    void driftTabRef.value?.loadDrift();
-    return;
-  }
-  if (activeTab.value === HOSTS_TAB.PG_HA) {
-    void loadPgHaClusters();
-    return;
-  }
+  if (activeTab.value === HOSTS_TAB.DRIFT) { void driftTabRef.value?.loadDrift(); return; }
+  if (activeTab.value === HOSTS_TAB.PG_HA) { void loadPgHaClusters(); return; }
+  if (activeTab.value === HOSTS_TAB.DOCTOR) { void doctorTabRef.value?.handleRunDoctor(); return; }
   void loadInventory();
 }
 
@@ -723,32 +682,16 @@ watch(
   () => auth.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
-    loadEpoch += 1;
-    pgHaEpoch += 1;
-    controller?.abort();
-    pgHaController?.abort();
-    hosts.value = [];
-    clusters.value = [];
-    pgHaClusters.value = [];
-    overview.value = null;
-    requireFourEyes.value = false;
-    actionNotice.value = null;
-    errorMessage.value = null;
-    pgHaError.value = null;
-    enrollModalOpen.value = false;
-    clusterModalOpen.value = false;
-    editingCluster.value = null;
-    pgHaModalOpen.value = false;
-    editingPgHaCluster.value = null;
-    promoteTargetCluster.value = null;
-    detailHost.value = null;
-    rotateTokenHost.value = null;
-    rescueHost.value = null;
-    remediateTarget.value = null;
+    loadEpoch += 1; pgHaEpoch += 1;
+    controller?.abort(); pgHaController?.abort();
+    hosts.value = []; clusters.value = []; pgHaClusters.value = []; overview.value = null;
+    requireFourEyes.value = false; actionNotice.value = null; errorMessage.value = null; pgHaError.value = null;
+    enrollModalOpen.value = false; clusterModalOpen.value = false; editingCluster.value = null;
+    pgHaModalOpen.value = false; editingPgHaCluster.value = null; promoteTargetCluster.value = null;
+    detailHost.value = null; telemetryHost.value = null; systemdHost.value = null;
+    rotateTokenHost.value = null; rescueHost.value = null; remediateHost.value = null; remediateTarget.value = null;
     void loadInventory();
-    if (activeTab.value === HOSTS_TAB.PG_HA) {
-      void loadPgHaClusters();
-    }
+    if (activeTab.value === HOSTS_TAB.PG_HA) void loadPgHaClusters();
   },
 );
 
@@ -1021,7 +964,7 @@ onUnmounted(() => {
     />
 
     <PgHaTab
-      v-else
+      v-else-if="activeTab === HOSTS_TAB.PG_HA"
       :clusters="pgHaClusters"
       :hosts="hosts"
       :loading="pgHaLoading"
@@ -1037,41 +980,39 @@ onUnmounted(() => {
       @delete="handleDeletePgHa"
     />
 
-    <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
-    <ClusterModal
-      :open="clusterModalOpen"
+    <ClusterDoctorTab
+      v-else
+      ref="doctorTabRef"
       :hosts="hosts"
-      :cluster="editingCluster"
-      :require-four-eyes="requireFourEyes"
-      @close="clusterModalOpen = false; editingCluster = null"
-      @saved="loadInventory"
-    />
-    <PgHaClusterModal
-      :open="pgHaModalOpen"
-      :editing="editingPgHaCluster"
-      :hosts="hosts"
+      :clusters="clusters"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
       :workspace-id="auth.workspaceId"
-      @close="pgHaModalOpen = false; editingPgHaCluster = null"
-      @saved="handlePgHaSaved"
+      @open-rescue="openRescueWorkbench"
+      @remediate="openRemediateModal($event.host, $event.target)"
     />
-    <PromotePgStandbyModal
-      :open="Boolean(promoteTargetCluster)"
-      :cluster="promoteTargetCluster"
-      :hosts="hosts"
-      @close="promoteTargetCluster = null"
-      @promoted="handlePgHaPromoted"
-    />
+
+    <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
+    <ClusterModal :open="clusterModalOpen" :hosts="hosts" :cluster="editingCluster" :require-four-eyes="requireFourEyes" @close="clusterModalOpen = false; editingCluster = null" @saved="loadInventory" />
+    <PgHaClusterModal :open="pgHaModalOpen" :editing="editingPgHaCluster" :hosts="hosts" :workspace-id="auth.workspaceId" @close="pgHaModalOpen = false; editingPgHaCluster = null" @saved="handlePgHaSaved" />
+    <PromotePgStandbyModal :open="Boolean(promoteTargetCluster)" :cluster="promoteTargetCluster" :hosts="hosts" @close="promoteTargetCluster = null" @promoted="handlePgHaPromoted" />
     <HostDetailDrawer
       :open="Boolean(detailHost)"
       :host="detailHost"
       :is-admin="auth.isAdmin"
       :is-operator-or-higher="auth.isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
       @close="detailHost = null"
       @open-pty="handleOpenPty"
       @open-rescue="openRescueWorkbench"
+      @open-telemetry="telemetryHost = $event"
+      @open-systemd="systemdHost = $event"
+      @shell-updated="handleShellUpdated"
       @drain="handleDrainHost"
       @rotate-token="rotateTokenHost = $event; detailHost = null"
     />
+    <HostDeepTelemetryModal :open="Boolean(telemetryHost)" :host="telemetryHost" @close="telemetryHost = null" />
+    <HostSystemdDrawer :open="Boolean(systemdHost)" :host="systemdHost" :is-admin="auth.isAdmin" :is-operator-or-higher="auth.isOperatorOrHigher" @close="systemdHost = null" @remediate="systemdHost && openRemediateModal(systemdHost, $event)" />
     <K8sNodeRescueDrawer
       ref="rescueDrawerRef"
       :open="Boolean(rescueHost)"
@@ -1082,25 +1023,11 @@ onUnmounted(() => {
       :initial-tab="rescueDrawerOpts.tab"
       :initial-journal-unit="rescueDrawerOpts.unit"
       :auto-check-systemd="rescueDrawerOpts.checkSystemd"
-      @close="rescueHost = null; remediateTarget = null"
-      @remediate="remediateTarget = $event"
+      @close="rescueHost = null; remediateTarget = null; remediateHost = null"
+      @remediate="openRemediateModal(rescueHost!, $event)"
     />
-    <K8sRemediateModal
-      :open="Boolean(remediateTarget)"
-      :host="rescueHost"
-      :target="remediateTarget"
-      :require-four-eyes="requireFourEyes"
-      @close="remediateTarget = null"
-      @completed="loadInventory"
-      @re-inspect="rescueDrawerRef?.inspectHealth()"
-    />
-    <RotateHostTokenModal
-      :open="Boolean(rotateTokenHost)"
-      :host="rotateTokenHost"
-      :require-four-eyes="requireFourEyes"
-      @close="rotateTokenHost = null"
-      @rotated="loadInventory"
-    />
+    <K8sRemediateModal :open="Boolean(remediateTarget)" :host="activeRemediateHost" :target="remediateTarget" :require-four-eyes="requireFourEyes" @close="remediateTarget = null; remediateHost = null" @completed="loadInventory" @re-inspect="rescueDrawerRef?.inspectHealth()" />
+    <RotateHostTokenModal :open="Boolean(rotateTokenHost)" :host="rotateTokenHost" :require-four-eyes="requireFourEyes" @close="rotateTokenHost = null" @rotated="loadInventory" />
   </div>
 </template>
 

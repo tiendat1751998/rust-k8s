@@ -1,31 +1,115 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { HostSummaryDto } from '@/api/hosts';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import { isFourEyesApprovalRequiredError } from '@/api/approvals';
+import {
+  approveHostShell,
+  buildHostPtyApprovalPayload,
+  buildHostShellApprovalPayload,
+  type HostSummaryDto,
+} from '@/api/hosts';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { DEFAULT_SYSTEMD_UNITS } from '@/api/k8sRescue';
 import type { RescueEvidenceTab } from '@/components/hosts/K8sNodeRescueDrawer.vue';
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import { formatRelativeTime, formatRttMs, runtimeBadgeClass, runtimeLabel } from '@/utils/format';
 
-const props = defineProps<{
-  open: boolean;
-  host: HostSummaryDto | null;
-  isAdmin: boolean;
-  isOperatorOrHigher: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    host: HostSummaryDto | null;
+    isAdmin: boolean;
+    isOperatorOrHigher: boolean;
+    requireFourEyes?: boolean;
+  }>(),
+  { requireFourEyes: false },
+);
 
 const emit = defineEmits<{
   close: [];
-  'open-pty': [host: HostSummaryDto];
+  'open-pty': [host: HostSummaryDto, approvalRequestId?: string];
   'open-rescue': [
     host: HostSummaryDto,
     opts?: { tab?: RescueEvidenceTab; unit?: string; checkSystemd?: boolean },
   ];
+  'open-telemetry': [host: HostSummaryDto];
+  'open-systemd': [host: HostSummaryDto];
+  'shell-updated': [approved: boolean];
   drain: [host: HostSummaryDto];
   'rotate-token': [host: HostSummaryDto];
 }>();
+
+const app = useAppStore();
+const auth = useAuthStore();
+
+const shellSubmitting = ref(false);
+const shellError = ref<string | null>(null);
+const shellNotice = ref<string | null>(null);
+const shellApprovalId = ref('');
+const shellFourEyesRequired = ref(false);
+const ptyApprovalId = ref('');
+let awaitingStepUp = false;
+
+const agentShellEnabled = computed(() =>
+  Boolean(props.host?.agent_shell_enabled ?? props.host?.host_shell_enabled),
+);
+
+const hostShellApproved = computed(() =>
+  Boolean(props.host?.host_shell_approved ?? props.host?.host_shell_enabled),
+);
+
+const effectivePtyEnabled = computed(() =>
+  Boolean(props.host?.host_shell_enabled || (agentShellEnabled.value && hostShellApproved.value)),
+);
+
+const shellApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.host) return null;
+  return buildHostShellApprovalPayload(props.host.id, !hostShellApproved.value);
+});
+
+const ptyApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!props.host) return null;
+  return buildHostPtyApprovalPayload(props.host.id);
+});
+
+const showShellFourEyes = computed(
+  () => props.isAdmin && (props.requireFourEyes || shellFourEyesRequired.value),
+);
+
+const showPtyFourEyes = computed(
+  () => props.isAdmin && props.requireFourEyes && effectivePtyEnabled.value,
+);
+
+function resetLocalState(): void {
+  shellError.value = null;
+  shellNotice.value = null;
+  shellApprovalId.value = '';
+  shellFourEyesRequired.value = false;
+  ptyApprovalId.value = '';
+}
+
+watch(
+  [() => props.open, () => props.host?.id, () => auth.workspaceId],
+  ([isOpen]) => {
+    resetLocalState();
+    if (!isOpen && awaitingStepUp) {
+      awaitingStepUp = false;
+      app.cancelStepUp();
+    }
+  },
+  { immediate: true },
+);
+
+onUnmounted(() => {
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    app.cancelStepUp();
+  }
+});
 
 function triggerRescue(opts?: {
   tab?: RescueEvidenceTab;
@@ -37,9 +121,69 @@ function triggerRescue(opts?: {
   emit('close');
 }
 
+function triggerTelemetry(): void {
+  if (!props.host) return;
+  emit('open-telemetry', props.host);
+  emit('close');
+}
+
+function triggerSystemd(): void {
+  if (!props.host) return;
+  emit('open-systemd', props.host);
+  emit('close');
+}
+
+async function handleToggleShellApproval(): Promise<void> {
+  if (!props.host || !props.isAdmin || shellSubmitting.value) return;
+  const host = props.host;
+  const nextApproved = !hostShellApproved.value;
+  shellSubmitting.value = true;
+  shellError.value = null;
+  shellNotice.value = null;
+
+  try {
+    awaitingStepUp = true;
+    let stepUpToken: string | null = null;
+    try {
+      stepUpToken = await app.requestStepUp({
+        actionSummary: `${nextApproved ? 'Approve' : 'Revoke'} Host Shell (${host.hostname})`,
+        resourceId: host.id,
+        action: 'host.shell_approval',
+        targetId: host.id,
+      });
+    } finally {
+      awaitingStepUp = false;
+    }
+    if (!stepUpToken) return;
+
+    const cleanApproval = shellApprovalId.value.trim() || undefined;
+    await approveHostShell(host.id, nextApproved, stepUpToken, cleanApproval);
+    shellNotice.value = nextApproved
+      ? `Approved Host Shell PTY access for ${host.hostname}.`
+      : `Revoked Host Shell PTY access for ${host.hostname}.`;
+    shellApprovalId.value = '';
+    emit('shell-updated', nextApproved);
+  } catch (err) {
+    if (isFourEyesApprovalRequiredError(err)) {
+      shellFourEyesRequired.value = true;
+    }
+    shellError.value = err instanceof Error ? err.message : 'Failed to update host shell approval.';
+  } finally {
+    shellSubmitting.value = false;
+  }
+}
+
+function handleOpenPtyClick(): void {
+  if (!props.host || ptyDisabledReason.value) return;
+  emit('open-pty', props.host, ptyApprovalId.value.trim() || undefined);
+}
+
 const ptyDisabledReason = computed(() => {
-  if (!props.host?.host_shell_enabled) {
+  if (!agentShellEnabled.value) {
     return 'Host PTY is disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
+  }
+  if (!hostShellApproved.value && !props.host?.host_shell_enabled) {
+    return 'Host PTY requires Admin Approval — click Approve Host Shell above';
   }
   if (!props.isAdmin) {
     return 'Admin role required for Host PTY';
@@ -96,8 +240,32 @@ const ptyDisabledReason = computed(() => {
           <dd class="font-mono">{{ host.dropped_logs_total ?? '--' }}</dd>
         </div>
         <div class="kv-row">
-          <dt>Host Shell (PTY)</dt>
-          <dd class="font-mono">{{ host.host_shell_enabled ? 'Enabled (TOTP-gated)' : 'Disabled' }}</dd>
+          <dt>Agent Host Shell</dt>
+          <dd class="font-mono">
+            <span class="badge" :class="agentShellEnabled ? 'badge-agent' : 'badge-neutral'">
+              {{ agentShellEnabled ? 'Enabled on node' : 'Disabled in agent env' }}
+            </span>
+          </dd>
+        </div>
+        <div class="kv-row">
+          <dt>Admin Approval</dt>
+          <dd class="shell-approval-dd font-mono">
+            <span class="badge" :class="hostShellApproved ? 'badge-agent' : 'badge-amber'">
+              {{ hostShellApproved ? 'Approved' : 'Not Approved' }}
+            </span>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="btn btn-xs"
+              :class="hostShellApproved ? 'btn-danger' : 'btn-primary'"
+              data-testid="detail-toggle-shell-approval-btn"
+              :disabled="shellSubmitting"
+              @click="handleToggleShellApproval"
+            >
+              <span v-if="shellSubmitting" class="spinner" aria-hidden="true" />
+              <span>{{ hostShellApproved ? 'Revoke Host Shell' : 'Approve Host Shell' }}</span>
+            </button>
+          </dd>
         </div>
         <div class="kv-row">
           <dt>Last Heartbeat</dt>
@@ -108,11 +276,62 @@ const ptyDisabledReason = computed(() => {
           <dd class="font-mono">{{ formatRelativeTime(host.checked_at) }}</dd>
         </div>
         </dl>
+
+        <div v-if="shellNotice" class="notice-banner" role="status">{{ shellNotice }}</div>
+        <div v-if="shellError" class="alert-banner" role="alert">
+          <BaseIcon name="alert-circle" :size="15" />
+          <span>{{ shellError }}</span>
+        </div>
+
+        <FourEyesApprovalBar
+          v-if="showShellFourEyes"
+          v-model="shellApprovalId"
+          action-kind="host.shell_approval"
+          :target-id="host.id"
+          :target-label="host.hostname"
+          :payload="shellApprovalPayload"
+          :mandatory="requireFourEyes || shellFourEyesRequired"
+          :reason="`${hostShellApproved ? 'Revoke' : 'Approve'} Host Shell on ${host.hostname}`"
+          input-test-id="detail-shell-approval-id-input"
+          queue-btn-test-id="detail-shell-queue-approval-btn"
+          :disabled="shellSubmitting"
+        />
+
+        <FourEyesApprovalBar
+          v-if="showPtyFourEyes"
+          v-model="ptyApprovalId"
+          action-kind="host.pty"
+          :target-id="host.id"
+          :target-label="host.hostname"
+          :payload="ptyApprovalPayload"
+          :mandatory="true"
+          :reason="`Open Host PTY session on ${host.hostname}`"
+          input-test-id="detail-pty-approval-id-input"
+          queue-btn-test-id="detail-pty-queue-approval-btn"
+        />
       </section>
 
       <div class="card detail-section-card diag-strip" aria-label="Quick Diagnostics & Systemd">
         <h3 class="meta-label diag-heading font-mono">Quick Diagnostics &amp; Systemd</h3>
         <div class="diag-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="detail-deep-telemetry-btn"
+            @click="triggerTelemetry()"
+          >
+            <BaseIcon name="cpu" :size="13" />
+            <span>Deep Telemetry</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="detail-systemd-manager-btn"
+            @click="triggerSystemd()"
+          >
+            <BaseIcon name="sliders" :size="13" />
+            <span>Systemd Manager</span>
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -182,9 +401,10 @@ const ptyDisabledReason = computed(() => {
       <button
         type="button"
         class="btn btn-primary btn-sm"
+        data-testid="drawer-open-pty-btn"
         :disabled="Boolean(ptyDisabledReason)"
         :title="ptyDisabledReason"
-        @click="emit('open-pty', host)"
+        @click="handleOpenPtyClick"
       >
         Open Host PTY
       </button>
@@ -209,6 +429,8 @@ const ptyDisabledReason = computed(() => {
 .kv-row:last-child { padding-bottom: 0; border-bottom: 0; }
 .kv-row dt { color: var(--text-muted); }
 .kv-row dd { margin: 0; color: var(--text-primary); text-align: right; }
+.shell-approval-dd { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .meta-block { display: flex; flex-direction: column; gap: 8px; }
 .diag-strip { display: flex; flex-direction: column; gap: 8px; }
 .diag-heading { text-transform: uppercase; }

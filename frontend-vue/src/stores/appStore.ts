@@ -45,6 +45,7 @@ export const useAppStore = defineStore('app', () => {
   const sidebarCollapsed = ref<boolean>(false);
   const mobileSidebarOpen = ref<boolean>(false);
   const commandPaletteOpen = ref<boolean>(false);
+  const approvalsInboxOpen = ref<boolean>(false);
   const selectedClusterId = ref<string>('all');
   const selectedNamespace = ref<string>('all');
   const availableClusters = ref<{ id: string; name: string }[]>([]);
@@ -92,12 +93,21 @@ export const useAppStore = defineStore('app', () => {
     commandPaletteOpen.value = false;
   }
 
+  function openApprovalsInbox(): void {
+    approvalsInboxOpen.value = true;
+  }
+
+  function closeApprovalsInbox(): void {
+    approvalsInboxOpen.value = false;
+  }
+
   function resetWorkspaceContext(): void {
     selectedClusterId.value = 'all';
     selectedNamespace.value = 'all';
     availableClusters.value = [];
     availableNamespaces.value = [];
     alertCount.value = 0;
+    approvalsInboxOpen.value = false;
   }
 
   function requestStepUp(opts: {
@@ -159,6 +169,7 @@ export const useAppStore = defineStore('app', () => {
     sidebarCollapsed,
     mobileSidebarOpen,
     commandPaletteOpen,
+    approvalsInboxOpen,
     selectedClusterId,
     selectedNamespace,
     availableClusters,
@@ -173,6 +184,8 @@ export const useAppStore = defineStore('app', () => {
     closeMobileSidebar,
     openCommandPalette,
     closeCommandPalette,
+    openApprovalsInbox,
+    closeApprovalsInbox,
     resetWorkspaceContext,
     requestStepUp,
     submitStepUpCode,

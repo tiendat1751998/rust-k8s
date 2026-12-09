@@ -13,6 +13,8 @@ import StatusDot from '@/components/common/StatusDot.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import HostDeepTelemetryModal from '@/components/hosts/HostDeepTelemetryModal.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
 import {
   capitalizeLabel,
@@ -48,8 +50,33 @@ const loading = ref(false);
 const seriesError = ref<string | null>(null);
 const points = ref<NodeMetricPoint[]>([]);
 const hostInfo = ref<HostSummaryDto | null>(null);
+const deepTelemetryOpen = ref(false);
 
 let controller: AbortController | null = null;
+
+const telemetryHost = computed<HostSummaryDto | null>(() => {
+  if (hostInfo.value) return hostInfo.value;
+  if (!props.node) return null;
+  return {
+    id: props.node.node_id,
+    workspace_id: '',
+    cluster_id: null,
+    hostname: props.node.hostname,
+    runtime_kind: props.node.runtime_kind as HostSummaryDto['runtime_kind'],
+    status: props.node.status as HostSummaryDto['status'],
+    agent_version: null,
+    os_arch: null,
+    host_shell_enabled: false,
+    last_heartbeat_at: props.node.checked_at,
+    checked_at: props.node.checked_at,
+    metadata: {},
+    tunnel_connected: props.node.status !== NODE_STATUS.OFFLINE,
+    tunnel_rtt_ms: props.node.tunnel_rtt_ms,
+    dropped_logs_total: null,
+    created_at: '',
+    updated_at: '',
+  };
+});
 
 const nodeWorkloads = computed(() => {
   if (!props.node) return [];
@@ -102,6 +129,7 @@ watch(
     if (isOpen && props.node) {
       void loadDetails();
     } else {
+      deepTelemetryOpen.value = false;
       controller?.abort();
     }
   },
@@ -157,7 +185,18 @@ onUnmounted(() => {
       />
 
       <section class="diag-section-card" aria-label="Node resource saturation">
-        <h3 class="section-heading font-mono">RESOURCE SATURATION</h3>
+        <div class="section-head-row">
+          <h3 class="section-heading font-mono">RESOURCE SATURATION</h3>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="diag-deep-telemetry-btn"
+            @click="deepTelemetryOpen = true"
+          >
+            <BaseIcon name="cpu" :size="13" />
+            <span>Deep Telemetry</span>
+          </button>
+        </div>
         <div class="diag-meters">
           <div class="diag-meter-tile">
             <span class="diag-meter-lbl font-mono">CPU</span>
@@ -261,6 +300,12 @@ onUnmounted(() => {
       </router-link>
     </template>
   </SlideOverDrawer>
+
+  <HostDeepTelemetryModal
+    :open="deepTelemetryOpen"
+    :host="telemetryHost"
+    @close="deepTelemetryOpen = false"
+  />
 </template>
 
 <style scoped>
@@ -297,6 +342,7 @@ onUnmounted(() => {
 .kv-item:last-child { padding-bottom: 0; border-bottom: 0; }
 .kv-item dt { color: var(--text-muted); }
 .kv-item dd { margin: 0; color: var(--text-primary); text-align: right; }
+.section-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .section-heading { font-size: 11px; color: var(--text-muted); font-weight: 600; letter-spacing: 0.05em; }
 .wl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .wl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-md); font-size: var(--text-caption); }

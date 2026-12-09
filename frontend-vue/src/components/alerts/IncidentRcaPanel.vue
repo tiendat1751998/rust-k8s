@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, getCurrentInstance, onUnmounted, ref, watch } from 'vue';
 import type { IncidentDto } from '@/api/alerts';
 import {
   ALERT_SEVERITY_LEVEL,
@@ -108,6 +108,26 @@ const remediationSteps = computed<string[]>(() =>
 const remediationCopyText = computed(() =>
   remediationSteps.value.map((step, idx) => `${idx + 1}. ${step}`).join('\n'),
 );
+
+const instance = getCurrentInstance();
+
+const doctorHref = computed(() => {
+  const nodeId = props.incident.node_id?.trim();
+  if (!nodeId) return null;
+  return `/hosts?tab=doctor&node=${encodeURIComponent(nodeId)}`;
+});
+
+function navigateToDoctor(event: MouseEvent): void {
+  const nodeId = props.incident.node_id?.trim();
+  if (!nodeId) return;
+  const router = instance?.appContext.config.globalProperties.$router as
+    | { push?: (to: { path: string; query: Record<string, string> }) => Promise<unknown> | void }
+    | undefined;
+  if (router?.push) {
+    event.preventDefault();
+    void router.push({ path: '/hosts', query: { tab: 'doctor', node: nodeId } });
+  }
+}
 
 function schedulePollIfActive(myEpoch: number): void {
   clearPollTimer();
@@ -289,6 +309,16 @@ onUnmounted(() => {
         <span v-if="report?.completed_at" class="rca-timestamp font-mono">
           {{ formatUtcTimestamp(report.completed_at) }}
         </span>
+        <a
+          v-if="doctorHref"
+          :href="doctorHref"
+          class="btn btn-secondary btn-xs"
+          data-testid="rca-open-doctor-link"
+          @click="navigateToDoctor"
+        >
+          <BaseIcon name="lucide:stethoscope" :size="12" />
+          <span>Open Cluster Doctor / Node Rescue</span>
+        </a>
         <button
           v-if="report?.status === RCA_STATUS.COMPLETED && isOperatorOrHigher"
           type="button"

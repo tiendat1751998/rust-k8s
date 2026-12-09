@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
-import { APPROVAL_UUID_REGEX, createApproval } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX } from '@/api/approvals';
 import {
   DEFAULT_PROMOTE_WAIT_SECS,
   MAX_PG_PROMOTE_WAIT_SECS,
   MIN_PG_PROMOTE_WAIT_SECS,
-  buildPgPromoteApprovalHelper,
   buildPgPromoteApprovalPayload,
   promotePgHaCluster,
   validatePromoteWaitSecs,
@@ -13,7 +12,7 @@ import {
 } from '@/api/pgHa';
 import type { HostSummaryDto } from '@/api/hosts';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { useAppStore } from '@/stores/appStore';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
@@ -35,8 +34,6 @@ const app = useAppStore();
 const standbyNodeId = ref('');
 const waitSecs = ref<number>(DEFAULT_PROMOTE_WAIT_SECS);
 const approvalRequestId = ref('');
-const showApprovalHelper = ref(false);
-const queueingApproval = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 
@@ -69,7 +66,6 @@ watch(
     }
     window.addEventListener('keydown', onKeydown);
     errorMessage.value = null;
-    showApprovalHelper.value = false;
     approvalRequestId.value = '';
     waitSecs.value = DEFAULT_PROMOTE_WAIT_SECS;
     standbyNodeId.value = props.cluster?.standby_node_ids[0] ?? '';
@@ -84,9 +80,9 @@ onUnmounted(() => {
 const waitError = computed(() => validatePromoteWaitSecs(waitSecs.value));
 const approvalValid = computed(() => APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim()));
 
-const approvalHelper = computed(() => {
+const promoteApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!props.cluster || !standbyNodeId.value) return null;
-  return buildPgPromoteApprovalHelper(props.cluster, standbyNodeId.value);
+  return buildPgPromoteApprovalPayload(props.cluster, standbyNodeId.value);
 });
 
 const canSubmit = computed(() => {
@@ -101,25 +97,6 @@ function handleClose(): void {
   if (submitting.value) return;
   app.cancelStepUp();
   emit('close');
-}
-
-async function handleQueueApproval(): Promise<void> {
-  if (!props.cluster || !standbyNodeId.value || queueingApproval.value) return;
-  queueingApproval.value = true;
-  errorMessage.value = null;
-  try {
-    const res = await createApproval({
-      action_kind: 'pg.promote',
-      target_id: props.cluster.id,
-      payload: buildPgPromoteApprovalPayload(props.cluster, standbyNodeId.value),
-      reason: `Promote standby ${standbyNodeId.value} on cluster ${props.cluster.name}`,
-    });
-    approvalRequestId.value = res.data.id;
-  } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to queue 4-Eyes approval request.';
-  } finally {
-    queueingApproval.value = false;
-  }
 }
 
 async function handleSubmit(): Promise<void> {
@@ -224,52 +201,20 @@ async function handleSubmit(): Promise<void> {
             </div>
           </div>
 
-          <div class="field-group">
-            <div class="approval-label-row">
-              <label for="pg-promote-approval-id" class="field-label">Mandatory 4-Eyes Approval Request ID (UUID)</label>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                data-testid="pg-ha-toggle-approval-helper"
-                @click="showApprovalHelper = !showApprovalHelper"
-              >
-                {{ showApprovalHelper ? 'Hide 4-Eyes Payload' : 'Canonical 4-Eyes Payload' }}
-              </button>
-            </div>
-
-            <input
-              id="pg-promote-approval-id"
-              v-model="approvalRequestId"
-              type="text"
-              class="input font-mono"
-              data-testid="pg-ha-approval-id-input"
-              placeholder="xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx"
-              :disabled="submitting"
-              required
-            />
-            <span v-if="approvalRequestId.trim() && !approvalValid" class="field-err">
-              Enter a valid 4-Eyes approval UUID before promoting.
-            </span>
-          </div>
-
-          <div v-if="showApprovalHelper && approvalHelper" class="helper-box" data-testid="pg-ha-approval-helper">
-            <div class="helper-head">
-              <span class="font-mono text-xs">action_kind={{ approvalHelper.action_kind }} · target_id={{ approvalHelper.target_id }}</span>
-              <div class="helper-btns">
-                <CopyButton :value="approvalHelper.canonical_json" size="sm" label="Copy Payload JSON" />
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  data-testid="pg-ha-queue-approval-btn"
-                  :disabled="queueingApproval || submitting"
-                  @click="handleQueueApproval"
-                >
-                  {{ queueingApproval ? 'Submitting...' : 'Submit 4-Eyes Request' }}
-                </button>
-              </div>
-            </div>
-            <pre class="helper-pre font-mono">{{ approvalHelper.canonical_json }}</pre>
-          </div>
+          <FourEyesApprovalBar
+            v-model="approvalRequestId"
+            action-kind="pg.promote"
+            :target-id="cluster.id"
+            :target-label="cluster.name"
+            :payload="promoteApprovalPayload"
+            :mandatory="true"
+            :reason="`Promote standby ${standbyNodeId} on cluster ${cluster.name}`"
+            input-test-id="pg-ha-approval-id-input"
+            queue-btn-test-id="pg-ha-queue-approval-btn"
+            toggle-helper-test-id="pg-ha-toggle-approval-helper"
+            helper-test-id="pg-ha-approval-helper"
+            :disabled="submitting"
+          />
 
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" :disabled="submitting" @click="handleClose">
@@ -296,12 +241,7 @@ async function handleSubmit(): Promise<void> {
 .split-brain-banner { display: flex; align-items: flex-start; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning); color: var(--text-primary); font-size: 12px; line-height: 1.45; }
 .pg-promote-form { display: flex; flex-direction: column; gap: 12px; }
 .form-row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.approval-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.helper-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); }
-.helper-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.helper-btns { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-.helper-pre { margin: 0; padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
 .field-err { font-size: 11px; color: var(--color-status-offline); }
 
 @media (max-width: 639.98px) {

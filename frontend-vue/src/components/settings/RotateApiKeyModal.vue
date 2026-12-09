@@ -1,14 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
 import {
-  computeCanonicalSha256Hex,
-  createApproval,
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
-  type ChangeRequestDto,
 } from '@/api/approvals';
 import {
-  buildApiKeyRotateApprovalHelper,
   buildApiKeyRotateApprovalPayload,
   DEFAULT_TOKEN_GRACE_SECS,
   MAX_TOKEN_GRACE_SECS,
@@ -23,11 +19,11 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import {
   formatChronoUtcRfc3339,
   formatRelativeTime,
   formatUtcTimestamp,
-  truncateDigest,
 } from '@/utils/format';
 
 const props = withDefaults(
@@ -54,8 +50,6 @@ const graceId = `rot-ak-grace-${uid}`;
 const graceErrId = `rot-ak-grace-err-${uid}`;
 const expiresId = `rot-ak-exp-${uid}`;
 const expiresErrId = `rot-ak-exp-err-${uid}`;
-const approvalId = `rot-ak-apr-${uid}`;
-const approvalErrId = `rot-ak-apr-err-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 const graceSecsRaw = ref(String(DEFAULT_TOKEN_GRACE_SECS));
@@ -63,17 +57,12 @@ const expiresAtLocal = ref('');
 const approvalRequestId = ref('');
 const fourEyesRequired = ref(false);
 const helperExpanded = ref(false);
-const helperSha256 = ref<string | null>(null);
-const createdApproval = ref<ChangeRequestDto | null>(null);
-const creatingApproval = ref(false);
 
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const rotatedResult = ref<RotatedApiKeyResponse | null>(null);
-const copiedField = ref<'key' | 'json' | 'sha' | 'apr' | null>(null);
 
 let awaitingStepUp = false;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 let previousFocused: HTMLElement | null = null;
 
 const parsedGraceSecs = computed(() => {
@@ -110,34 +99,18 @@ const showFourEyesSection = computed(
   () => props.requireFourEyes || fourEyesRequired.value || helperExpanded.value,
 );
 
-const approvalHelper = computed(() => {
+const apiKeyApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!props.apiKey || graceError.value || expiresError.value) return null;
-  return buildApiKeyRotateApprovalHelper(
+  return buildApiKeyRotateApprovalPayload(
     props.apiKey.id,
     parsedGraceSecs.value,
     parsedExpiresAtUtc.value,
   );
 });
 
-watch(
-  () => approvalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr) {
-      helperSha256.value = null;
-      return;
-    }
-    helperSha256.value = await computeCanonicalSha256Hex(
-      JSON.parse(jsonStr) as Record<string, unknown>,
-    );
-  },
-  { immediate: true },
-);
-
 function wipeTransientSecrets(): void {
   rotatedResult.value = null;
-  createdApproval.value = null;
   approvalRequestId.value = '';
-  copiedField.value = null;
 }
 
 function resetModal(): void {
@@ -198,7 +171,6 @@ watch(
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -206,48 +178,6 @@ onUnmounted(() => {
   }
   resetModal();
 });
-
-async function copyText(
-  kind: 'key' | 'json' | 'sha' | 'apr',
-  val: string | null | undefined,
-): Promise<void> {
-  if (!val) return;
-  try {
-    await navigator.clipboard.writeText(val);
-    copiedField.value = kind;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
-  }
-}
-
-async function handleCreateApproval(): Promise<void> {
-  if (!props.apiKey || graceError.value || expiresError.value || creatingApproval.value) return;
-  creatingApproval.value = true;
-  errorMessage.value = null;
-  try {
-    const payload = buildApiKeyRotateApprovalPayload(
-      props.apiKey.id,
-      parsedGraceSecs.value,
-      parsedExpiresAtUtc.value,
-    );
-    const res = await createApproval({
-      action_kind: 'apikey.rotate',
-      target_id: props.apiKey.id,
-      payload,
-      reason: `Rotate API key '${props.apiKey.label}' with ${parsedGraceSecs.value}s grace window`,
-    });
-    createdApproval.value = res.data;
-  } catch (err) {
-    errorMessage.value =
-      err instanceof Error ? err.message : 'Failed to queue 4-Eyes approval request.';
-  } finally {
-    creatingApproval.value = false;
-  }
-}
 
 async function handleRotate(): Promise<void> {
   if (!props.apiKey || submitting.value || validationError.value) return;
@@ -419,81 +349,20 @@ async function handleRotate(): Promise<void> {
             </button>
           </div>
 
-          <div v-if="showFourEyesSection" class="card four-eyes-panel">
-            <div class="warn-banner" role="status">
-              <BaseIcon name="shield" :size="16" />
-              <div class="gate-copy">
-                <strong>Step-Up &amp; 4-Eyes Policy Gate</strong>
-                <p>
-                  Requires 30s Step-Up TOTP (<code>apikey.rotate</code>) and optional 4-Eyes approval when enforced.
-                </p>
-              </div>
-            </div>
-
-            <div v-if="approvalHelper" class="helper-box">
-              <div class="approval-actions-row">
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  data-testid="apikey-create-approval-btn"
-                  :disabled="creatingApproval || Boolean(graceError) || Boolean(expiresError)"
-                  @click="handleCreateApproval"
-                >
-                  <span v-if="creatingApproval" class="spinner" aria-hidden="true" />
-                  <span>Submit 4-Eyes Approval Request</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  @click="copyText('json', approvalHelper.canonical_json)"
-                >
-                  {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                </button>
-                <button
-                  v-if="helperSha256"
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  @click="copyText('sha', helperSha256)"
-                >
-                  {{ copiedField === 'sha' ? 'Copied SHA' : `SHA ${truncateDigest(helperSha256, 10)}` }}
-                </button>
-              </div>
-              <pre class="helper-json font-mono">{{ approvalHelper.canonical_json }}</pre>
-            </div>
-
-            <div v-if="createdApproval" class="created-apr-box" role="status">
-              <span class="font-semibold">4-Eyes Request Queued ({{ createdApproval.status }})</span>
-              <div class="apr-id-row">
-                <code class="font-mono">{{ createdApproval.id }}</code>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  @click="copyText('apr', createdApproval.id)"
-                >
-                  {{ copiedField === 'apr' ? 'Copied' : 'Copy ID' }}
-                </button>
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label :for="approvalId" class="field-label">
-                4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required' : ' — Optional' }})
-              </label>
-              <input
-                :id="approvalId"
-                v-model="approvalRequestId"
-                data-testid="apikey-approval-id-input"
-                type="text"
-                class="input font-mono"
-                placeholder="Optional 4-Eyes UUID"
-                autocomplete="off"
-                :disabled="submitting"
-                :aria-invalid="Boolean(approvalError)"
-                :aria-describedby="approvalError ? approvalErrId : undefined"
-              />
-              <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-            </div>
-          </div>
+          <FourEyesApprovalBar
+            v-if="showFourEyesSection"
+            v-model="approvalRequestId"
+            action-kind="apikey.rotate"
+            :target-id="apiKey.id"
+            :target-label="apiKey.label"
+            :payload="apiKeyApprovalPayload"
+            :mandatory="requireFourEyes || fourEyesRequired"
+            :reason="`Rotate API key '${apiKey.label}' with ${parsedGraceSecs}s grace window`"
+            input-test-id="apikey-approval-id-input"
+            queue-btn-test-id="apikey-create-approval-btn"
+            toggle-helper-test-id="apikey-toggle-helper"
+            :disabled="submitting || Boolean(graceError) || Boolean(expiresError)"
+          />
 
           <div class="modal-actions">
             <button
@@ -573,42 +442,6 @@ async function handleRotate(): Promise<void> {
 .exp-row { display: flex; align-items: center; gap: 8px; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .four-eyes-toggle-row { display: flex; justify-content: flex-start; }
-.four-eyes-panel { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
-.warn-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-status-warning-bg);
-  border: 1px solid var(--color-status-warning-border);
-  color: var(--color-status-warning);
-  font-size: var(--text-caption);
-}
-.gate-copy p { margin-top: 4px; }
-.helper-box { display: flex; flex-direction: column; gap: 8px; }
-.approval-actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.helper-json {
-  margin: 0;
-  padding: 8px 12px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--bg-terminal);
-  border: 1px solid var(--color-border-subtle);
-  font-size: 11px;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-.created-apr-box {
-  padding: 8px 12px;
-  border-radius: var(--rounded-sm);
-  background-color: var(--color-status-online-bg);
-  border: 1px solid var(--color-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--text-caption);
-}
-.apr-id-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .issued-meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .issued-note { font-size: var(--text-body-sm); color: var(--text-secondary); }
 .token-reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

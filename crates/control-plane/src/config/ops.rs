@@ -151,6 +151,27 @@ pub struct CertRadarConfig {
     pub custom_test_root_der: Option<Vec<u8>>,
 }
 
+/// Multi-host script runner fan-out, global concurrency cap, and stale-run reconciler cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptRunnerConfig {
+    pub fanout_max_concurrency: usize,
+    pub max_concurrent_runs: usize,
+    pub stale_reconcile_interval: Duration,
+    pub rpc_wire_margin: Duration,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ScriptRunnerConfig {
+    pub const fn for_test() -> Self {
+        Self {
+            fanout_max_concurrency: 8,
+            max_concurrent_runs: 16,
+            stale_reconcile_interval: Duration::from_secs(60),
+            rpc_wire_margin: Duration::from_secs(15),
+        }
+    }
+}
+
 /// Optional OpenAI-compatible incident RCA enrichment endpoint (`LLM_RCA_*`).
 #[derive(Clone)]
 pub struct LlmRcaConfig {
@@ -839,6 +860,22 @@ pub(super) fn parse_observability(
     })
 }
 
+pub(super) fn parse_script_runner(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<ScriptRunnerConfig> {
+    Ok(ScriptRunnerConfig {
+        fanout_max_concurrency: parse_range(map, "SCRIPT_FANOUT_MAX_CONCURRENCY", 8_usize, 1, 32)?,
+        max_concurrent_runs: parse_range(map, "SCRIPT_MAX_CONCURRENT_RUNS", 16_usize, 1, 64)?,
+        stale_reconcile_interval: parse_secs(
+            map,
+            "SCRIPT_STALE_RECONCILE_INTERVAL_SECS",
+            60,
+            3_600,
+        )?,
+        rpc_wire_margin: Duration::from_secs(15),
+    })
+}
+
 pub(super) fn parse_llm_rca(
     map: &mut HashMap<String, String>,
     allow_private_webhook_cidrs: &[IpCidr],
@@ -1204,6 +1241,44 @@ mod tests {
             let mut bad_map = HashMap::from([(k.to_owned(), v.to_owned())]);
             assert!(
                 parse_timings(&mut bad_map).is_err(),
+                "{k}={v} must fail fast"
+            );
+        }
+    }
+
+    #[test]
+    fn script_runner_config_parses_defaults_custom_and_rejects_out_of_bounds() {
+        let def = parse_script_runner(&mut HashMap::new()).unwrap();
+        assert_eq!(def.fanout_max_concurrency, 8);
+        assert_eq!(def.max_concurrent_runs, 16);
+        assert_eq!(def.stale_reconcile_interval, Duration::from_secs(60));
+
+        let mut custom = HashMap::from([
+            ("SCRIPT_FANOUT_MAX_CONCURRENCY".to_owned(), "12".to_owned()),
+            ("SCRIPT_MAX_CONCURRENT_RUNS".to_owned(), "24".to_owned()),
+            (
+                "SCRIPT_STALE_RECONCILE_INTERVAL_SECS".to_owned(),
+                "30".to_owned(),
+            ),
+        ]);
+        let parsed = parse_script_runner(&mut custom).unwrap();
+        assert_eq!(parsed.fanout_max_concurrency, 12);
+        assert_eq!(parsed.max_concurrent_runs, 24);
+        assert_eq!(parsed.stale_reconcile_interval, Duration::from_secs(30));
+
+        for (k, v) in [
+            ("SCRIPT_FANOUT_MAX_CONCURRENCY", "0"),
+            ("SCRIPT_FANOUT_MAX_CONCURRENCY", "33"),
+            ("SCRIPT_FANOUT_MAX_CONCURRENCY", "abc"),
+            ("SCRIPT_MAX_CONCURRENT_RUNS", "0"),
+            ("SCRIPT_MAX_CONCURRENT_RUNS", "65"),
+            ("SCRIPT_MAX_CONCURRENT_RUNS", "-1"),
+            ("SCRIPT_STALE_RECONCILE_INTERVAL_SECS", "0"),
+            ("SCRIPT_STALE_RECONCILE_INTERVAL_SECS", "3601"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(
+                parse_script_runner(&mut bad).is_err(),
                 "{k}={v} must fail fast"
             );
         }

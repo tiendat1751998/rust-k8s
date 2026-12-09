@@ -1,6 +1,7 @@
 //! 4-Eyes Change Approval workflow (`POST/GET /api/v1/approvals*`) & strict payload-hash enforcement.
 
 pub mod dto;
+pub mod governance;
 pub mod handlers;
 pub mod service;
 
@@ -15,14 +16,21 @@ pub use dto::{
     ACTION_DOCKER_IMAGE_PRUNE, ACTION_DOCKER_IMAGE_REMOVE, ACTION_DOCKER_NETWORK_PRUNE,
     ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES, ACTION_DOCKER_VOLUME_PRUNE,
     ACTION_DOCKER_VOLUME_REMOVE, ACTION_DRIFT_ACCEPT, ACTION_GITOPS_SYNC, ACTION_HELM_ROLLBACK,
-    ACTION_HELM_UNINSTALL, ACTION_HOST_DRAIN, ACTION_HOST_PTY, ACTION_HOST_ROTATE_TOKEN,
-    ACTION_HOST_SHELL_APPROVAL, ACTION_HOST_SYSTEMD_STOP, ACTION_K8S_KUBE_SYSTEM_MUTATE,
-    ACTION_K8S_RESCUE_REMEDIATE, ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_BIND_TELEGRAM,
-    ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PG_PROMOTE,
-    ACTION_PLAYBOOK_TRIGGER, ACTION_REGISTRY_DELETE, ACTION_REGISTRY_MUTATE,
-    ACTION_SETTINGS_SECURITY_DOWNGRADE, ApprovalActionStatus, ChangeRequestDto,
+    ACTION_HELM_UNINSTALL, ACTION_HOST_DRAIN, ACTION_HOST_FILE_MUTATE, ACTION_HOST_PTY,
+    ACTION_HOST_ROTATE_TOKEN, ACTION_HOST_SHELL_APPROVAL, ACTION_HOST_SYSTEMD_STOP,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_RESCUE_REMEDIATE, ACTION_MEMBER_ADD_ADMIN,
+    ACTION_MEMBER_BIND_TELEGRAM, ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN,
+    ACTION_PG_PROMOTE, ACTION_PLAYBOOK_TRIGGER, ACTION_REGISTRY_DELETE, ACTION_REGISTRY_MUTATE,
+    ACTION_SCRIPT_RUN, ACTION_SETTINGS_SECURITY_DOWNGRADE, ApprovalActionStatus, ChangeRequestDto,
     CreateApprovalRequest, X_APPROVAL_REQUEST_ID_HEADER, canonical_payload_sha256,
     merge_ws_approval_header,
+};
+pub use governance::{
+    GovernanceApprovalAudit, consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_four_eyes_if_enabled_with_governance,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance, count_active_workspace_admins,
+    count_active_workspace_admins_in_tx, load_workspace_governance_mode,
+    load_workspace_governance_mode_in_tx, solo_admin_bypasses_four_eyes,
 };
 pub use service::{
     ConsumedApprovalAudit, consume_four_eyes_defer_audit_in_tx, consume_four_eyes_if_enabled,

@@ -8,10 +8,13 @@ pub mod invitations;
 pub mod members;
 pub mod playbooks;
 pub mod runner;
+pub mod script_runner;
+pub mod scripts;
 pub mod settings;
 pub mod telegram_bot;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post, put};
 use tokio::task::JoinHandle;
 
@@ -108,6 +111,34 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/automation/telegram/webhook",
             post(telegram_bot::handle_telegram_webhook),
+        )
+        .route(
+            "/api/v1/automation/scripts/templates",
+            get(scripts::list_script_templates)
+                .post(scripts::create_script_template)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/automation/scripts/templates/{id}",
+            put(scripts::update_script_template)
+                .delete(scripts::delete_script_template)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/automation/scripts/run",
+            post(scripts::run_script).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/automation/scripts/runs",
+            get(scripts::list_script_runs),
+        )
+        .route(
+            "/api/v1/automation/scripts/runs/{id}",
+            get(scripts::get_script_run),
+        )
+        .route(
+            "/api/v1/automation/scripts/runs/{id}/cancel",
+            post(scripts::cancel_script_run),
         )
 }
 

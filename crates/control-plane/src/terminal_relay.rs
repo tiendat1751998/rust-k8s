@@ -47,8 +47,9 @@ pub fn extract_ws_protocol_ticket<'a>(
 }
 
 use crate::AppState;
+use crate::auth::jwt::consume_ws_ticket_detailed;
 use crate::auth::rbac::parse_workspace_header;
-use crate::auth::{AuthUser, WorkspaceRole, WsScope, consume_ws_ticket};
+use crate::auth::{AuthUser, WorkspaceRole, WsScope};
 use crate::error::AppError;
 use crate::http::ws_keepalive::{
     WS_PING_INTERVAL, WS_PING_SEND_TIMEOUT, WS_PONG_TIMEOUT, WsKeepalive, WsKeepaliveAction,
@@ -110,6 +111,39 @@ pub fn verify_ws_ticket_target(
     }
 }
 
+/// Verified WebSocket ticket principal, role, target binding, and governance/step-up proof flags.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedWsTicket {
+    pub auth_user: AuthUser,
+    pub role: WorkspaceRole,
+    pub step_up_verified: bool,
+    pub solo_admin_authorized: bool,
+    pub target_id: Option<String>,
+}
+
+/// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership and user status.
+pub async fn authenticate_ws_ticket_detailed_pg(
+    state: &AppState,
+    ticket: Option<&str>,
+    scope: WsScope,
+    workspace_id: WorkspaceId,
+) -> Result<AuthenticatedWsTicket, AppError> {
+    let raw_ticket = ticket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
+
+    let consumed = consume_ws_ticket_detailed(state, raw_ticket, scope, workspace_id).await?;
+    let role = resolve_member_role_pg(state, &consumed.auth_user, workspace_id).await?;
+    Ok(AuthenticatedWsTicket {
+        auth_user: consumed.auth_user,
+        role,
+        step_up_verified: consumed.step_up_verified,
+        solo_admin_authorized: consumed.solo_admin_authorized,
+        target_id: consumed.target_id,
+    })
+}
+
 /// Consumes a single-use scoped WS ticket and verifies PostgreSQL workspace membership and user status.
 pub async fn authenticate_ws_ticket_and_role_pg(
     state: &AppState,
@@ -117,16 +151,38 @@ pub async fn authenticate_ws_ticket_and_role_pg(
     scope: WsScope,
     workspace_id: WorkspaceId,
 ) -> Result<(AuthUser, WorkspaceRole, bool, Option<String>), AppError> {
-    let raw_ticket = ticket
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "missing WebSocket ticket"))?;
+    let auth = authenticate_ws_ticket_detailed_pg(state, ticket, scope, workspace_id).await?;
+    Ok((
+        auth.auth_user,
+        auth.role,
+        auth.step_up_verified,
+        auth.target_id,
+    ))
+}
 
-    let (auth_user, step_up_verified, target_id) =
-        consume_ws_ticket(state, raw_ticket, scope, workspace_id).await?;
-
-    let role = resolve_member_role_pg(state, &auth_user, workspace_id).await?;
-    Ok((auth_user, role, step_up_verified, target_id))
+/// Verifies either TOTP `step_up_verified` OR current `SoloDevops` Admin authorization for Exec/PTY WS.
+pub async fn require_ws_step_up_or_solo_admin(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    role: WorkspaceRole,
+    step_up_verified: bool,
+    solo_admin_authorized: bool,
+    action_label: &str,
+) -> Result<bool, AppError> {
+    if step_up_verified {
+        return Ok(true);
+    }
+    if solo_admin_authorized && role == WorkspaceRole::Admin {
+        let mode =
+            crate::approvals::load_workspace_governance_mode(&state.pool, workspace_id).await?;
+        if mode == common::GovernanceMode::SoloDevops {
+            return Ok(false);
+        }
+    }
+    Err(AppError::new(
+        ErrorCode::StepUpRequired,
+        format!("recent Step-Up MFA verification is required for {action_label}"),
+    ))
 }
 
 async fn resolve_member_role_pg(

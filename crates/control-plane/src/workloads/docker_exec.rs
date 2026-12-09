@@ -24,9 +24,9 @@ use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
 use crate::terminal_relay::{
-    RelayTimeoutMode, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg,
+    AuthenticatedWsTicket, RelayTimeoutMode, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_detailed_pg,
     extract_ws_protocol_ticket, relay_ws_to_agent_stream_recorded_fenced,
-    resolve_ws_workspace_id_strict, verify_ws_ticket_target,
+    require_ws_step_up_or_solo_admin, resolve_ws_workspace_id_strict, verify_ws_ticket_target,
 };
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
@@ -94,9 +94,14 @@ async fn exec_container_ws_with_timeout(
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-    let (auth_user, role, step_up, ticket_target) =
-        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
-            .await?;
+    let AuthenticatedWsTicket {
+        auth_user,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        target_id: ticket_target,
+    } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+        .await?;
     verify_ws_ticket_target(ticket_target.as_deref(), &[container_id.trim()])?;
 
     if !role.satisfies(WorkspaceRole::Operator) {
@@ -105,12 +110,15 @@ async fn exec_container_ws_with_timeout(
             "operator or admin role is required for container exec",
         ));
     }
-    if !step_up {
-        return Err(AppError::new(
-            ErrorCode::StepUpRequired,
-            "recent Step-Up MFA verification is required for container exec",
-        ));
-    }
+    let used_totp_step_up = require_ws_step_up_or_solo_admin(
+        &state,
+        workspace_id,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        "container exec",
+    )
+    .await?;
 
     let (idle_timeout, hard_cap) = match idle_override {
         Some(override_idle) => (override_idle, state.config.terminal.max_duration),
@@ -176,6 +184,7 @@ async fn exec_container_ws_with_timeout(
                 actor_user_id: actor_uid,
                 request_id: meta.request_id,
                 ip_addr: meta.ip_addr,
+                step_up: used_totp_step_up,
                 action: "exec.opened",
                 target_id: &target_id,
                 metadata: json!({ "runtime": "docker", "node_id": node_id, "container_id": container_id_audit }),
@@ -236,6 +245,7 @@ async fn exec_container_ws_with_timeout(
                 actor_user_id: actor_uid,
                 request_id: meta.request_id,
                 ip_addr: meta.ip_addr,
+                step_up: used_totp_step_up,
                 action: "exec.closed",
                 target_id: &target_id,
                 metadata: close_meta,

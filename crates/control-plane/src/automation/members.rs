@@ -71,16 +71,20 @@ pub async fn add_member(
         || email_norm.as_deref().unwrap_or_default().to_owned(),
         |uid| uid.to_string(),
     );
-    if is_admin_add {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &headers,
-            auth.user_id,
-            ws.workspace_id,
-            Some((ACTION_MEMBER_ADD_ADMIN, &bind_target)),
+    let peeked_step_up = if is_admin_add {
+        Some(
+            StepUpVerified::peek_with_governance(
+                &state,
+                &headers,
+                &auth,
+                ws,
+                Some((ACTION_MEMBER_ADD_ADMIN, &bind_target)),
+            )
+            .await?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
 
     // Total lock order: (1) workspace_members -> (2) change_requests -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
@@ -157,25 +161,26 @@ pub async fn add_member(
     .fetch_one(&mut *tx)
     .await?;
 
-    let four_eyes_audit = if is_admin_add {
+    let (four_eyes_audit, step_up_used) = if is_admin_add {
         let payload_sha256 = canonical_payload_sha256(
             &serde_json::json!({ "role": "admin", "target": &bind_target }),
         );
         consume_admin_role_guards_in_tx(
             &mut tx,
             &state,
+            &auth,
             ws,
-            auth.user_id,
             ACTION_MEMBER_ADD_ADMIN,
             &bind_target,
             &payload_sha256,
             req_id.as_uuid(),
             ip_addr,
             &headers,
+            peeked_step_up.is_some_and(|s| s.used_totp),
         )
         .await?
     } else {
-        None
+        (None, false)
     };
 
     let dto = WorkspaceMemberDto {
@@ -201,7 +206,7 @@ pub async fn add_member(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: is_admin_add,
+            step_up: step_up_used,
             action: "workspace_member.added",
             target_type: "workspace_member",
             target_id: &target_id.to_string(),
@@ -275,16 +280,20 @@ pub async fn update_member_role(
         let promoted_to_admin =
             prev_role != WorkspaceRole::Admin && req.role == WorkspaceRole::Admin;
         let target_str = target_id.to_string();
-        if promoted_to_admin {
-            StepUpVerified::peek_for_action_from_headers(
-                &state.ephemeral_tokens,
-                &headers,
-                auth.user_id,
-                ws.workspace_id,
-                Some((ACTION_MEMBER_PROMOTE_ADMIN, &target_str)),
+        let peeked_promote = if promoted_to_admin {
+            Some(
+                StepUpVerified::peek_with_governance(
+                    &state,
+                    &headers,
+                    &auth,
+                    ws,
+                    Some((ACTION_MEMBER_PROMOTE_ADMIN, &target_str)),
+                )
+                .await?,
             )
-            .await?;
-        }
+        } else {
+            None
+        };
         sqlx::query(
             "UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2",
         )
@@ -297,25 +306,26 @@ pub async fn update_member_role(
         let revoked = revoke_workspace_user_sessions(&mut *tx, ws.workspace_id, target_id).await?;
         dto.role = req.role;
 
-        let four_eyes_audit = if promoted_to_admin {
+        let (four_eyes_audit, step_up_used) = if promoted_to_admin {
             let payload_sha256 = canonical_payload_sha256(
                 &serde_json::json!({ "role": "admin", "user_id": target_id }),
             );
             consume_admin_role_guards_in_tx(
                 &mut tx,
                 &state,
+                &auth,
                 ws,
-                auth.user_id,
                 ACTION_MEMBER_PROMOTE_ADMIN,
                 &target_str,
                 &payload_sha256,
                 req_id.as_uuid(),
                 ip_addr,
                 &headers,
+                peeked_promote.is_some_and(|s| s.used_totp),
             )
             .await?
         } else {
-            None
+            (None, false)
         };
 
         if let Some(audit) = four_eyes_audit {
@@ -330,7 +340,7 @@ pub async fn update_member_role(
                 workspace_id: ws.workspace_id,
                 actor_user_id: Some(auth.user_id),
                 request_id: req_id.as_uuid(),
-                step_up: promoted_to_admin,
+                step_up: step_up_used,
                 action: "workspace_member.role_updated",
                 target_type: "workspace_member",
                 target_id: &target_str,

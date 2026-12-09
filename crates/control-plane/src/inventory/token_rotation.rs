@@ -23,7 +23,8 @@ use sqlx::Row;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_HOST_ROTATE_TOKEN, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_HOST_ROTATE_TOKEN, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{StepUpVerified, WorkspaceRole, sha256_hex};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -86,11 +87,11 @@ pub async fn rotate_host_token(
     let node_id: NodeId = raw_id.parse()?;
     let target_binding = node_id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_HOST_ROTATE_TOKEN, &target_binding)),
     )
     .await?;
@@ -124,18 +125,19 @@ pub async fn rotate_host_token(
         "node_id": node_id,
         "grace_secs": payload.grace_secs,
     }));
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_HOST_ROTATE_TOKEN,
         &target_binding,
         &approval_sha,
-        true,
+        peeked.used_totp,
     )
     .await
     {
@@ -165,18 +167,21 @@ pub async fn rotate_host_token(
     .execute(&mut *tx)
     .await?;
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = match StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_HOST_ROTATE_TOKEN, &target_binding)),
     )
     .await
     {
-        tx.rollback().await?;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &mut tx,
@@ -185,7 +190,7 @@ pub async fn rotate_host_token(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "host.rotate_token",
             target_type: "node",
             target_id: &target_binding,
@@ -251,11 +256,11 @@ pub async fn revoke_prev_host_token(
     let node_id: NodeId = raw_id.parse()?;
     let target_binding = node_id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("host.revoke_prev_token", &target_binding)),
     )
     .await?;
@@ -285,18 +290,21 @@ pub async fn revoke_prev_host_token(
     .execute(&mut *tx)
     .await?;
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = match StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("host.revoke_prev_token", &target_binding)),
     )
     .await
     {
-        tx.rollback().await?;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &mut tx,
@@ -305,7 +313,7 @@ pub async fn revoke_prev_host_token(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "host.revoke_prev_token",
             target_type: "node",
             target_id: &target_binding,

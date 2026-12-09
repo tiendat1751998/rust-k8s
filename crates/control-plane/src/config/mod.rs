@@ -29,7 +29,7 @@ pub use migrator_cli::MigratorCliConfig;
 pub use ops::{
     AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, CertRadarConfig, K8sSecurityConfig,
     LlmRcaConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig,
-    SloConfig, TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
+    ScriptRunnerConfig, SloConfig, TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
 };
 
 use crate::auth::RateLimitConfig;
@@ -159,6 +159,7 @@ pub struct AppConfig {
     pub k8s: K8sSecurityConfig,
     pub observability: ObservabilityConfig,
     pub llm_rca: LlmRcaConfig,
+    pub script_runner: ScriptRunnerConfig,
     pub telegram_webhook_secret_token: Option<SecretString>,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
@@ -365,6 +366,7 @@ impl fmt::Debug for AppConfig {
             .field("k8s", &self.k8s)
             .field("observability", &self.observability)
             .field("llm_rca", &self.llm_rca)
+            .field("script_runner", &self.script_runner)
             .field(
                 "telegram_webhook_secret_token",
                 &self
@@ -424,6 +426,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let allow_private_webhook_cidrs =
         parse_private_webhook_cidrs(map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"))?;
     let llm_rca = ops::parse_llm_rca(map, &allow_private_webhook_cidrs)?;
+    let script_runner = ops::parse_script_runner(map)?;
     let telegram_webhook_secret_token = map
         .remove("TELEGRAM_WEBHOOK_SECRET_TOKEN")
         .and_then(trim_to_secret);
@@ -483,6 +486,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         k8s,
         observability,
         llm_rca,
+        script_runner,
         telegram_webhook_secret_token,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,

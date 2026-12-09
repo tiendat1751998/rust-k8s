@@ -9,7 +9,7 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use common::ErrorCode;
+use common::{ErrorCode, GovernanceMode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ use sqlx::Row;
 use subtle::ConstantTimeEq;
 
 use crate::auth::AuthRuntime;
-use crate::auth::jwt::{WsScope, issue_ws_ticket_with_ttl};
+use crate::auth::jwt::{WsScope, issue_ws_ticket_with_governance};
 use crate::auth::lockout::record_failed_auth_audit;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
@@ -128,10 +128,192 @@ fn verify_step_up_payload(
     Ok(StepUpVerified {
         user_id,
         workspace_id,
+        used_totp: true,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepUpPolicyInputs {
+    pub header_present: bool,
+    pub governance_mode: GovernanceMode,
+    pub user_totp_enabled: bool,
+    pub workspace_require_mfa: bool,
+    pub role: WorkspaceRole,
+    pub has_interactive_session: bool,
+    pub allow_single_admin_transition: bool,
+}
+
+/// Pure fail-closed decision matrix for whether a request MUST present & verify `X-Step-Up-Token`.
+pub(crate) fn requires_totp_step_up(inputs: StepUpPolicyInputs) -> bool {
+    if inputs.header_present
+        || inputs.user_totp_enabled
+        || inputs.workspace_require_mfa
+        || inputs.role != WorkspaceRole::Admin
+        || !inputs.has_interactive_session
+    {
+        return true;
+    }
+    if inputs.governance_mode == GovernanceMode::SoloDevops {
+        return false;
+    }
+    !inputs.allow_single_admin_transition
+}
+
+async fn load_step_up_policy_inputs(
+    state: &AppState,
+    headers: &HeaderMap,
+    auth: &AuthUser,
+    ws: WorkspaceContext,
+    allow_single_admin_transition: bool,
+) -> Result<StepUpPolicyInputs, AppError> {
+    let header_present = headers.contains_key(&X_STEP_UP_TOKEN_HEADER);
+    let row = sqlx::query(
+        "SELECT u.totp_enabled, w.governance_mode, \
+                COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa \
+         FROM users u, workspaces w \
+         WHERE u.id = $1 AND w.id = $2",
+    )
+    .bind(auth.user_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        AppError::new(
+            ErrorCode::StepUpRequired,
+            "fresh 30s TOTP verification required for this operation",
+        )
+    })?;
+
+    let user_totp_enabled: bool = row.try_get("totp_enabled")?;
+    let governance_mode: GovernanceMode = row.try_get::<String, _>("governance_mode")?.parse()?;
+    let workspace_require_mfa: bool = row.try_get("require_mfa")?;
+    Ok(StepUpPolicyInputs {
+        header_present,
+        governance_mode,
+        user_totp_enabled,
+        workspace_require_mfa,
+        role: ws.role,
+        has_interactive_session: auth.session_id.is_some(),
+        allow_single_admin_transition,
     })
 }
 
 impl StepUpVerified {
+    /// Governance-aware non-destructive `X-Step-Up-Token` validation.
+    ///
+    /// Enforces strict TOTP step-up whenever ANY of the following holds:
+    /// (a) `X-Step-Up-Token` header is present (never ignores invalid tokens),
+    /// (b) workspace is in `team_four_eyes`, (c) `users.totp_enabled == true`,
+    /// (d) `workspace.require_mfa == true`, (e) `ws.role != Admin`, or
+    /// (f) `auth.session_id.is_none()` (API keys NEVER bypass Step-Up).
+    pub async fn peek_with_governance(
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        Self::check_with_governance_inner(state, headers, auth, ws, expected_binding, false, false)
+            .await
+    }
+
+    /// Governance-aware atomic `X-Step-Up-Token` consumption with honest `used_totp` reporting.
+    pub async fn consume_with_governance(
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        Self::check_with_governance_inner(state, headers, auth, ws, expected_binding, true, false)
+            .await
+    }
+
+    /// Governance-aware peek specifically permitting single-Admin `team_four_eyes -> solo_devops`
+    /// bootstrap transition when `totp_enabled == false && !require_mfa && interactive_session`.
+    pub async fn peek_for_governance_transition(
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+        allow_single_admin_transition: bool,
+    ) -> Result<Self, AppError> {
+        Self::check_with_governance_inner(
+            state,
+            headers,
+            auth,
+            ws,
+            expected_binding,
+            false,
+            allow_single_admin_transition,
+        )
+        .await
+    }
+
+    /// Governance-aware consume specifically permitting single-Admin `team_four_eyes -> solo_devops`
+    /// bootstrap transition when `totp_enabled == false && !require_mfa && interactive_session`.
+    pub async fn consume_for_governance_transition(
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+        allow_single_admin_transition: bool,
+    ) -> Result<Self, AppError> {
+        Self::check_with_governance_inner(
+            state,
+            headers,
+            auth,
+            ws,
+            expected_binding,
+            true,
+            allow_single_admin_transition,
+        )
+        .await
+    }
+
+    async fn check_with_governance_inner(
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+        consume: bool,
+        allow_single_admin_transition: bool,
+    ) -> Result<Self, AppError> {
+        let inputs =
+            load_step_up_policy_inputs(state, headers, auth, ws, allow_single_admin_transition)
+                .await?;
+        if requires_totp_step_up(inputs) {
+            if consume {
+                Self::consume_for_action_from_headers(
+                    &state.ephemeral_tokens,
+                    headers,
+                    auth.user_id,
+                    ws.workspace_id,
+                    expected_binding,
+                )
+                .await
+            } else {
+                Self::peek_for_action_from_headers(
+                    &state.ephemeral_tokens,
+                    headers,
+                    auth.user_id,
+                    ws.workspace_id,
+                    expected_binding,
+                )
+                .await
+            }
+        } else {
+            Ok(Self {
+                user_id: auth.user_id,
+                workspace_id: ws.workspace_id,
+                used_totp: false,
+            })
+        }
+    }
+
     /// Non-destructively validates `X-Step-Up-Token` before DB precondition/uniqueness checks.
     pub async fn peek_for_action_from_headers(
         store: &EphemeralTokenStore,
@@ -359,7 +541,7 @@ pub async fn ws_ticket(
     headers: HeaderMap,
     Json(payload): Json<WsTicketRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let (step_up_verified, target_id) = match payload.scope {
+    let (step_up_verified, solo_admin_authorized, target_id) = match payload.scope {
         WsScope::Logs => {
             ws.require(WorkspaceRole::Viewer)?;
             let target_id = payload
@@ -368,7 +550,7 @@ pub async fn ws_ticket(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            (false, target_id)
+            (false, false, target_id)
         }
         WsScope::Exec => {
             ws.require(WorkspaceRole::Operator)?;
@@ -384,15 +566,15 @@ pub async fn ws_ticket(
                     )
                 })?
                 .to_owned();
-            let _verified = StepUpVerified::consume_for_action_from_headers(
-                &state.ephemeral_tokens,
+            let verified = StepUpVerified::consume_with_governance(
+                &state,
                 &headers,
-                auth.user_id,
-                ws.workspace_id,
+                &auth,
+                ws,
                 Some(("workload.exec", &tid)),
             )
             .await?;
-            (true, Some(tid))
+            (verified.used_totp, !verified.used_totp, Some(tid))
         }
         WsScope::Pty => {
             ws.require(WorkspaceRole::Admin)?;
@@ -408,21 +590,21 @@ pub async fn ws_ticket(
                     )
                 })?
                 .to_owned();
-            let _verified = StepUpVerified::consume_for_action_from_headers(
-                &state.ephemeral_tokens,
+            let verified = StepUpVerified::consume_with_governance(
+                &state,
                 &headers,
-                auth.user_id,
-                ws.workspace_id,
+                &auth,
+                ws,
                 Some(("host.pty", &tid)),
             )
             .await?;
-            (true, Some(tid))
+            (verified.used_totp, !verified.used_totp, Some(tid))
         }
     };
 
     let policy = load_effective_workspace_policy_for_state(&state, ws.workspace_id).await?;
     let ws_ticket_ttl_secs = policy.ws_ticket_ttl_secs;
-    let ticket = issue_ws_ticket_with_ttl(
+    let ticket = issue_ws_ticket_with_governance(
         &state,
         auth.user_id,
         auth.is_superadmin,
@@ -430,6 +612,7 @@ pub async fn ws_ticket(
         auth.ws_session_id(),
         payload.scope,
         step_up_verified,
+        solo_admin_authorized,
         target_id.as_deref(),
         ws_ticket_ttl_secs,
     )
@@ -446,4 +629,70 @@ pub async fn ws_ticket(
             }),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_up_governance_policy_enforces_all_six_strict_conditions() {
+        let solo_admin_no_mfa = StepUpPolicyInputs {
+            header_present: false,
+            governance_mode: GovernanceMode::SoloDevops,
+            user_totp_enabled: false,
+            workspace_require_mfa: false,
+            role: WorkspaceRole::Admin,
+            has_interactive_session: true,
+            allow_single_admin_transition: false,
+        };
+        assert!(!requires_totp_step_up(solo_admin_no_mfa));
+
+        // (a) Header present -> ALWAYS validate strictly (never ignore invalid token)
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            header_present: true,
+            ..solo_admin_no_mfa
+        }));
+        // (b) TeamFourEyes -> ALWAYS require Step-Up
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            governance_mode: GovernanceMode::TeamFourEyes,
+            ..solo_admin_no_mfa
+        }));
+        // (c) User has TOTP enabled -> ALWAYS require Step-Up even in SoloDevops
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            user_totp_enabled: true,
+            ..solo_admin_no_mfa
+        }));
+        // (d) Workspace requires MFA -> ALWAYS require Step-Up even in SoloDevops
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            workspace_require_mfa: true,
+            ..solo_admin_no_mfa
+        }));
+        // (e) Non-Admin role -> NEVER bypasses Step-Up even in SoloDevops
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            role: WorkspaceRole::Operator,
+            ..solo_admin_no_mfa
+        }));
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            role: WorkspaceRole::Viewer,
+            ..solo_admin_no_mfa
+        }));
+        // (f) API key (`session_id.is_none()`) -> NEVER bypasses Step-Up even in SoloDevops
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            has_interactive_session: false,
+            ..solo_admin_no_mfa
+        }));
+        // Single-admin bootstrap transition allows TeamFourEyes -> SoloDevops only when no TOTP/MFA & interactive Admin
+        assert!(!requires_totp_step_up(StepUpPolicyInputs {
+            governance_mode: GovernanceMode::TeamFourEyes,
+            allow_single_admin_transition: true,
+            ..solo_admin_no_mfa
+        }));
+        assert!(requires_totp_step_up(StepUpPolicyInputs {
+            governance_mode: GovernanceMode::TeamFourEyes,
+            user_totp_enabled: true,
+            allow_single_admin_transition: true,
+            ..solo_admin_no_mfa
+        }));
+    }
 }

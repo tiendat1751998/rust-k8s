@@ -13,10 +13,11 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256, consume_four_eyes_if_enabled,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256,
+    consume_four_eyes_if_enabled_with_governance,
 };
 use crate::auth::profile::ClientIp;
-use crate::auth::{AuthUser, WorkspaceContext};
+use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -225,6 +226,7 @@ pub async fn check_kube_system_four_eyes(
     state: &AppState,
     workspace_id: WorkspaceId,
     actor_user_id: UserId,
+    actor_role: WorkspaceRole,
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
@@ -250,10 +252,11 @@ pub async fn check_kube_system_four_eyes(
     };
     payload_obj.insert("cluster_id".to_owned(), serde_json::json!(cid));
     let payload_sha256 = canonical_payload_sha256(&Value::Object(payload_obj));
-    consume_four_eyes_if_enabled(
+    consume_four_eyes_if_enabled_with_governance(
         state,
         workspace_id,
         actor_user_id,
+        actor_role,
         request_id,
         ip_addr,
         headers,
@@ -272,6 +275,7 @@ pub struct ExecWsAudit<'a> {
     pub actor_user_id: UserId,
     pub request_id: Option<Uuid>,
     pub ip_addr: Option<IpAddr>,
+    pub step_up: bool,
     pub action: &'a str,
     pub target_id: &'a str,
     pub metadata: Value,
@@ -290,7 +294,7 @@ pub async fn record_exec_ws_audit(
             workspace_id: audit.workspace_id,
             actor_user_id: Some(audit.actor_user_id),
             request_id: audit.request_id,
-            step_up: true,
+            step_up: audit.step_up,
             action: audit.action,
             target_type: "workload",
             target_id: audit.target_id,

@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::approvals::{
     ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx, consume_four_eyes_if_enabled,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_four_eyes_if_enabled_with_governance,
 };
 use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -551,6 +552,7 @@ async fn authorize_k8s_mutation(
         state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -836,16 +838,18 @@ pub async fn apply_k8s_workload(
         .unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()))
         .to_string();
 
+    let mut used_totp_step_up = false;
     if has_privileged {
         ctx.ws.require(WorkspaceRole::Admin)?;
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let peek = StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("k8s.kube_system_mutate", &target_cid)),
         )
         .await?;
+        used_totp_step_up = peek.used_totp;
     }
 
     let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id)
@@ -862,18 +866,19 @@ pub async fn apply_k8s_workload(
         }
         let approval_sha = canonical_payload_sha256(&Value::Object(approval_obj));
         let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-        let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+        let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_K8S_KUBE_SYSTEM_MUTATE,
             &target_cid,
             &approval_sha,
-            true,
+            used_totp_step_up,
         )
         .await
         {
@@ -883,17 +888,22 @@ pub async fn apply_k8s_workload(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("k8s.kube_system_mutate", &target_cid)),
         )
         .await
         {
-            let _ = tx1.rollback().await;
-            return Err(err);
+            Ok(step_up) => {
+                used_totp_step_up = step_up.used_totp;
+            }
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
         }
         if let Some(audit) = approval_audit {
             audit
@@ -918,7 +928,7 @@ pub async fn apply_k8s_workload(
     audit_if_pg(
         &state,
         &ctx,
-        has_privileged,
+        used_totp_step_up,
         "workload.applied",
         &target_summary,
         json!({
@@ -951,11 +961,11 @@ pub async fn drain_host(
     ctx.ws.require(WorkspaceRole::Operator)?;
     let node_id: NodeId = raw_id.parse()?;
     let target_binding = node_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_HOST_DRAIN, &target_binding)),
     )
     .await?;
@@ -982,26 +992,27 @@ pub async fn drain_host(
         ));
     }
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_HOST_DRAIN, &target_binding)),
     )
     .await?;
     let drain_payload = canonical_payload_sha256(&json!({ "node_id": node_id }));
-    consume_four_eyes_if_enabled(
+    consume_four_eyes_if_enabled_with_governance(
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &headers,
         ACTION_HOST_DRAIN,
         &node_id.to_string(),
         &drain_payload,
-        true,
+        step_up.used_totp,
     )
     .await?;
 
@@ -1034,7 +1045,7 @@ pub async fn drain_host(
     audit_if_pg(
         &state,
         &ctx,
-        true,
+        step_up.used_totp,
         "host.drained",
         &node_id.to_string(),
         json!({ "runtime_kind": runtime_kind.as_str(), "hostname": hostname }),

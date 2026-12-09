@@ -256,3 +256,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage4_ops_and_governance"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m1_governance_files_scripts"
+required-features = ["test-support"]

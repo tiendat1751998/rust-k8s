@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_PG_PROMOTE, canonical_payload_sha256, consume_mandatory_four_eyes_defer_audit_in_tx,
+    ACTION_PG_PROMOTE, canonical_payload_sha256,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -322,11 +323,11 @@ pub async fn create_pg_ha_cluster(
         req.max_lag_bytes,
     )?;
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_CREATE_CLUSTER, &name)),
     )
     .await?;
@@ -356,11 +357,11 @@ pub async fn create_pg_ha_cluster(
     .fetch_one(&mut *tx)
     .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_CREATE_CLUSTER, &name)),
     )
     .await?;
@@ -381,7 +382,7 @@ pub async fn create_pg_ha_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "pg_ha.created",
             target_type: "pg_ha_cluster",
             target_id: &cluster_id.to_string(),
@@ -419,11 +420,11 @@ pub async fn update_pg_ha_cluster(
     let req = map_json_rejection(payload)?;
     let cluster_id_str = id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_UPDATE_CLUSTER, &cluster_id_str)),
     )
     .await?;
@@ -492,11 +493,11 @@ pub async fn update_pg_ha_cluster(
     .execute(&mut *tx)
     .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_UPDATE_CLUSTER, &cluster_id_str)),
     )
     .await?;
@@ -512,7 +513,7 @@ pub async fn update_pg_ha_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "pg_ha.updated",
             target_type: "pg_ha_cluster",
             target_id: &cluster_id_str,
@@ -548,11 +549,11 @@ pub async fn delete_pg_ha_cluster(
     ws.require(WorkspaceRole::Admin)?;
     let cluster_id_str = id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_DELETE_CLUSTER, &cluster_id_str)),
     )
     .await?;
@@ -583,11 +584,11 @@ pub async fn delete_pg_ha_cluster(
         .execute(&mut *tx)
         .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_DELETE_CLUSTER, &cluster_id_str)),
     )
     .await?;
@@ -599,7 +600,7 @@ pub async fn delete_pg_ha_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "pg_ha.deleted",
             target_type: "pg_ha_cluster",
             target_id: &cluster_id_str,
@@ -883,11 +884,11 @@ pub async fn promote_pg_ha_cluster(
     let cluster_id_str = id.to_string();
 
     // LES-012 step 1: Peek Step-Up BEFORE TX/4-Eyes validation so 403/404/409 preserves Step-Up token.
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_PG_PROMOTE, &cluster_id_str)),
     )
     .await?;
@@ -936,25 +937,26 @@ pub async fn promote_pg_ha_cluster(
             "pg_data_dir": &pg_data_dir,
         }));
 
-        let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx(
+        let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             ws.workspace_id,
             auth.user_id,
+            ws.role,
             req_id.as_uuid(),
             ip_addr,
             &headers,
             ACTION_PG_PROMOTE,
             &cluster_id_str,
             &payload_sha256,
-            true,
+            peeked.used_totp,
         )
         .await?;
 
-        let _step_up = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let step_up = StepUpVerified::consume_with_governance(
+            &state,
             &headers,
-            auth.user_id,
-            ws.workspace_id,
+            &auth,
+            ws,
             Some((ACTION_PG_PROMOTE, &cluster_id_str)),
         )
         .await?;
@@ -983,7 +985,7 @@ pub async fn promote_pg_ha_cluster(
                 workspace_id: ws.workspace_id,
                 actor_user_id: Some(auth.user_id),
                 request_id: req_id.as_uuid(),
-                step_up: true,
+                step_up: step_up.used_totp,
                 action: "pg_ha.promote_started",
                 target_type: "pg_ha_cluster",
                 target_id: &cluster_id_str,

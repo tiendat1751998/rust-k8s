@@ -5,6 +5,7 @@ pub mod cluster_doctor;
 pub mod cluster_eks;
 pub mod clusters;
 pub mod drift;
+pub mod host_files;
 pub mod host_inspector;
 pub mod hosts;
 pub mod k8s_rescue;
@@ -26,6 +27,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
@@ -158,6 +160,14 @@ pub fn rest_router() -> Router<AppState> {
             post(k8s_rescue::host_systemd_op),
         )
         .route(
+            "/api/v1/hosts/{id}/files",
+            get(host_files::list_host_dir).delete(host_files::delete_host_path),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/mkdir",
+            post(host_files::create_host_dir),
+        )
+        .route(
             "/api/v1/hosts/{id}/revoke-cert",
             post(pki::revoke_host_cert),
         )
@@ -228,6 +238,20 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/pg-ha/{id}/promote",
             post(pg_ha::promote_pg_ha_cluster),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/content",
+            get(host_files::read_host_file_content)
+                .put(host_files::write_host_file_content)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/download",
+            get(host_files::download_host_file),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/upload",
+            post(host_files::upload_host_file).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
 }
 

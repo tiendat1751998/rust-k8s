@@ -21,7 +21,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::notifiers::dispatch_telegram_approval_prompt;
 use crate::alerts::rules::map_json_rejection;
-use crate::approvals::{ACTION_GITOPS_SYNC, consume_mandatory_four_eyes_defer_audit_in_tx};
+use crate::approvals::{
+    ACTION_GITOPS_SYNC, consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::execute_playbook_command;
@@ -336,11 +338,11 @@ pub async fn create_webhook(
     let name = validate_webhook_name(&req.name)?;
     let target_kind = validate_target_kind(&req.target_kind)?;
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_GITOPS_CREATE_WEBHOOK, &name)),
     )
     .await?;
@@ -377,11 +379,11 @@ pub async fn create_webhook(
     .fetch_one(&mut *tx)
     .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_GITOPS_CREATE_WEBHOOK, &name)),
     )
     .await?;
@@ -394,7 +396,7 @@ pub async fn create_webhook(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "gitops.webhook.created",
             target_type: "gitops_webhook",
             target_id: &dto.id.to_string(),
@@ -892,10 +894,11 @@ pub async fn execute_webhook(
         None
     };
 
-    let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx(
+    let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         ws.workspace_id,
         auth.user_id,
+        ws.role,
         req_id.as_uuid(),
         ip_addr,
         &headers,
@@ -905,7 +908,7 @@ pub async fn execute_webhook(
         false,
     )
     .await?;
-    let approval_id = approval_audit.approval_id;
+    let approval_id = approval_audit.approval_id();
 
     sqlx::query(
         "UPDATE gitops_webhook_endpoints \
@@ -967,7 +970,7 @@ pub async fn execute_webhook(
             status: "executed".to_owned(),
             target_kind,
             target_id,
-            approval_request_id: Some(approval_id),
+            approval_request_id: approval_id,
         },
     ))
 }

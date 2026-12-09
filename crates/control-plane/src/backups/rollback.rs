@@ -12,7 +12,8 @@ use sqlx::Row as _;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_BACKUP_ROLLBACK, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_BACKUP_ROLLBACK, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -65,11 +66,11 @@ pub async fn rollback_run(
     let override_secret_ref = normalize_optional_secret_ref(req.secret_ref.as_deref())?;
 
     let rollback_target = source_run_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_ROLLBACK, &rollback_target)),
     )
     .await?;
@@ -331,26 +332,27 @@ pub async fn rollback_run(
         "pre_restore_run_id": pre_restore_run_id,
         "secret_ref": override_secret_ref.as_ref().map(SecretRefName::as_str),
     }));
-    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ws.workspace_id,
         auth.user_id,
+        ws.role,
         req_id.as_uuid(),
         ip_addr,
         &headers,
         ACTION_BACKUP_ROLLBACK,
         &rollback_target,
         &payload_sha256,
-        true,
+        peeked.used_totp,
     )
     .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_ROLLBACK, &rollback_target)),
     )
     .await?;
@@ -367,7 +369,7 @@ pub async fn rollback_run(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "backup_run.rollback_dispatched",
             target_type: "backup_run",
             target_id: &rollback_run_id.to_string(),

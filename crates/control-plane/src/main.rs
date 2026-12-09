@@ -122,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         control_plane::alerts::cert_radar::spawn_cert_radar_worker(&state),
         control_plane::alerts::rca::spawn_rca_worker(&state),
         control_plane::automation::spawn_runner(&state),
+        control_plane::automation::scripts::spawn_stale_run_reconciler(&state),
     ];
     background_handles.extend(spawn_backup_workers(&state));
     if let Some(siem_handle) = control_plane::automation::spawn_audit_siem_worker(&state) {

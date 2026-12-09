@@ -48,6 +48,8 @@ pub const ACTION_APIKEY_ROTATE: &str = "apikey.rotate";
 pub const ACTION_PG_PROMOTE: &str = "pg.promote";
 pub const ACTION_GITOPS_SYNC: &str = "gitops.sync";
 pub const ACTION_MEMBER_BIND_TELEGRAM: &str = "member.bind_telegram";
+pub const ACTION_HOST_FILE_MUTATE: &str = "host.file_mutate";
+pub const ACTION_SCRIPT_RUN: &str = "automation.script_run";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

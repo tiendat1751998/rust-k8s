@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled,
+    ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled_with_governance,
     merge_ws_approval_header,
 };
 use crate::auth::profile::ClientIp;
@@ -33,8 +33,9 @@ use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
 use crate::terminal_relay::{
-    RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg,
-    extract_ws_protocol_ticket, relay_ws_to_agent_stream_recorded_fenced,
+    AuthenticatedWsTicket, RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1,
+    authenticate_ws_ticket_detailed_pg, extract_ws_protocol_ticket,
+    relay_ws_to_agent_stream_recorded_fenced, require_ws_step_up_or_solo_admin,
     resolve_ws_workspace_id_strict, verify_ws_ticket_target,
 };
 
@@ -155,13 +156,19 @@ async fn host_pty_ws_with_timeout(
     } = target;
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-    let (auth_user, role, step_up_verified, ticket_target) =
-        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Pty, workspace_id)
-            .await?;
+    let AuthenticatedWsTicket {
+        auth_user,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        target_id: ticket_target,
+    } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Pty, workspace_id)
+        .await?;
     let expected_target = node_id.to_string();
     verify_ws_ticket_target(ticket_target.as_deref(), &[&expected_target])?;
 
-    // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true.
+    // Gate 1: Target host must exist in workspace AND opt in via AGENT_ENABLE_HOST_SHELL=true
+    // (plus host_shell_approved in team_four_eyes, or solo_devops 1-click admin mode).
     let host_shell_enabled = lookup_node_host_shell(&state, workspace_id, node_id).await?;
     if !host_shell_enabled {
         return Err(AppError::new(
@@ -178,28 +185,32 @@ async fn host_pty_ws_with_timeout(
         ));
     }
 
-    // Gate 3: Fresh 30s Step-Up TOTP verification required.
-    if !step_up_verified {
-        return Err(AppError::new(
-            ErrorCode::StepUpRequired,
-            "recent Step-Up MFA verification is required for interactive host PTY",
-        ));
-    }
+    // Gate 3: Fresh 30s Step-Up TOTP verification (or active SoloDevops Admin authorization).
+    let used_totp_step_up = require_ws_step_up_or_solo_admin(
+        &state,
+        workspace_id,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        "interactive host PTY",
+    )
+    .await?;
 
-    // Gate 4: 4-Eyes peer approval when enabled on the workspace (supports WS ?approval_request_id= fallback).
+    // Gate 4: 4-Eyes peer approval when enabled on the workspace (bypassed for SoloDevops Admin).
     let effective_headers = merge_ws_approval_header(&headers, query.approval_request_id)?;
     let pty_payload_sha256 = canonical_payload_sha256(&serde_json::json!({ "node_id": node_id }));
-    consume_four_eyes_if_enabled(
+    consume_four_eyes_if_enabled_with_governance(
         &state,
         workspace_id,
         auth_user.user_id,
+        role,
         meta.request_id,
         meta.ip_addr,
         &effective_headers,
         ACTION_HOST_PTY,
         &node_id.to_string(),
         &pty_payload_sha256,
-        true,
+        used_totp_step_up,
     )
     .await?;
 
@@ -256,12 +267,9 @@ async fn host_pty_ws_with_timeout(
 
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ws_guard = ws_guard;
-        if let Err(err) = record_audit_entry(
-            &state,
-            build_pty_open_audit(workspace_id, user_id, meta, node_id, &target_id),
-        )
-        .await
-        {
+        let mut open_audit = build_pty_open_audit(workspace_id, user_id, meta, node_id, &target_id);
+        open_audit.step_up = used_totp_step_up;
+        if let Err(err) = record_audit_entry(&state, open_audit).await {
             tracing::error!(error = ?err, node_id = %node_id, "aborting host PTY: host.pty.opened audit persistence failed");
             if let Err(ws_err) = socket.send(Message::Close(None)).await {
                 tracing::trace!(error = %ws_err, "failed sending WS close after open audit failure");
@@ -272,33 +280,37 @@ async fn host_pty_ws_with_timeout(
             return;
         }
 
-    let mut recorder = state
-        .config
-        .terminal
-        .recordings_s3_uri
-        .as_ref()
-        .map(|_| PtyRecorder::new(cols, rows, format!("host-pty:{node_id}")));
-    let outcome = relay_ws_to_agent_stream_recorded_fenced(
-        socket,
-        stream,
-        RelayTimeoutMode::IdleAndHardCap { idle, hard_cap },
-        cancel,
-        recorder.as_mut(),
-        crate::ws_registry::WsFencingTarget {
-            pool: state.pool.clone(),
-            workspace_id,
-            user_id,
-            session_id,
-            host_pty_node_id: Some(node_id),
-        },
-    )
-    .await;
-    let uploaded = finalize_and_upload_recording(&state, workspace_id, "host-pty", session_uuid, recorder).await;
-    let mut close_audit = build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome);
-    attach_recording_metadata(&mut close_audit.metadata, uploaded.as_ref());
-    if let Err(err) = record_audit_entry(&state, close_audit).await {
-        tracing::error!(error = ?err, node_id = %node_id, "failed to record host.pty.closed audit event");
-    }
+        let mut recorder = state
+            .config
+            .terminal
+            .recordings_s3_uri
+            .as_ref()
+            .map(|_| PtyRecorder::new(cols, rows, format!("host-pty:{node_id}")));
+        let outcome = relay_ws_to_agent_stream_recorded_fenced(
+            socket,
+            stream,
+            RelayTimeoutMode::IdleAndHardCap { idle, hard_cap },
+            cancel,
+            recorder.as_mut(),
+            crate::ws_registry::WsFencingTarget {
+                pool: state.pool.clone(),
+                workspace_id,
+                user_id,
+                session_id,
+                host_pty_node_id: Some(node_id),
+            },
+        )
+        .await;
+        let uploaded =
+            finalize_and_upload_recording(&state, workspace_id, "host-pty", session_uuid, recorder)
+                .await;
+        let mut close_audit =
+            build_pty_close_audit(workspace_id, user_id, meta, node_id, &target_id, outcome);
+        close_audit.step_up = used_totp_step_up;
+        attach_recording_metadata(&mut close_audit.metadata, uploaded.as_ref());
+        if let Err(err) = record_audit_entry(&state, close_audit).await {
+            tracing::error!(error = ?err, node_id = %node_id, "failed to record host.pty.closed audit event");
+        }
     }))
 }
 
@@ -309,8 +321,10 @@ async fn lookup_node_host_shell(
 ) -> Result<bool, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let enabled: Option<bool> = sqlx::query_scalar(
-        "SELECT (host_shell_enabled AND host_shell_approved) \
-         FROM nodes WHERE id = $1 AND workspace_id = $2",
+        "SELECT (n.host_shell_enabled AND (n.host_shell_approved OR w.governance_mode = 'solo_devops')) \
+         FROM nodes n \
+         JOIN workspaces w ON w.id = n.workspace_id \
+         WHERE n.id = $1 AND n.workspace_id = $2",
     )
     .bind(node_id.as_uuid())
     .bind(workspace_id.as_uuid())

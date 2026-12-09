@@ -24,7 +24,7 @@ use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_REGISTRY_DELETE, ACTION_REGISTRY_MUTATE, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -431,16 +431,19 @@ pub async fn create_registry(
         .map(validate_registry_secret)
         .transpose()?;
 
-    if !req.tls_verify {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+    let peek_totp = if !req.tls_verify {
+        StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("registry.create_insecure", &name)),
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     let id = Uuid::new_v4();
     let sealed = match secret {
@@ -494,18 +497,19 @@ pub async fn create_registry(
             "username": username,
             "tls_verify": false,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_REGISTRY_MUTATE,
             &name,
             &approval_sha,
-            true,
+            peek_totp,
         )
         .await
         {
@@ -515,19 +519,22 @@ pub async fn create_registry(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let used_totp = match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("registry.create_insecure", &name)),
         )
         .await
         {
-            let _ = tx.rollback().await;
-            return Err(err);
-        }
-        (true, audit)
+            Ok(s) => s.used_totp,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        (used_totp, audit)
     } else {
         (false, None)
     };
@@ -626,16 +633,19 @@ pub async fn update_registry(
         || req.clear_credentials;
     let target_binding = id.to_string();
 
-    if requires_privileged_gate {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+    let peek_totp = if requires_privileged_gate {
+        StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("registry.rotate", &target_binding)),
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     let (final_enc, final_ver) = if let Some(sec) = new_secret {
         let sealed = state
@@ -697,18 +707,19 @@ pub async fn update_registry(
             "rotated_secret": req.secret.is_some(),
             "cleared_credentials": req.clear_credentials,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_REGISTRY_MUTATE,
             &target_binding,
             &approval_sha,
-            true,
+            peek_totp,
         )
         .await
         {
@@ -718,19 +729,22 @@ pub async fn update_registry(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let used_totp = match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("registry.rotate", &target_binding)),
         )
         .await
         {
-            let _ = tx.rollback().await;
-            return Err(err);
-        }
-        (true, audit)
+            Ok(s) => s.used_totp,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        (used_totp, audit)
     } else {
         (false, None)
     };
@@ -776,14 +790,15 @@ pub async fn delete_registry(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let target_binding = id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peek_totp = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("registry.delete", &target_binding)),
     )
-    .await?;
+    .await?
+    .used_totp;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let name: Option<String> = sqlx::query_scalar(
@@ -802,18 +817,19 @@ pub async fn delete_registry(
     };
 
     let approval_sha = canonical_payload_sha256(&json!({ "registry_id": id }));
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_REGISTRY_DELETE,
         &target_binding,
         &approval_sha,
-        true,
+        peek_totp,
     )
     .await
     {
@@ -823,18 +839,21 @@ pub async fn delete_registry(
             return Err(err);
         }
     };
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let used_totp = match StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("registry.delete", &target_binding)),
     )
     .await
     {
-        let _ = tx.rollback().await;
-        return Err(err);
-    }
+        Ok(s) => s.used_totp,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &mut tx,
@@ -843,7 +862,7 @@ pub async fn delete_registry(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: used_totp,
             action: "registry.deleted",
             target_type: "container_registry",
             target_id: &target_binding,

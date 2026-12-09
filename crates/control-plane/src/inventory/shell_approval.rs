@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::{ErrorCode, NodeId, UserId, WorkspaceId};
+use common::{ErrorCode, GovernanceMode, NodeId, UserId, WorkspaceId};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_HOST_SHELL_APPROVAL, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_HOST_SHELL_APPROVAL, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance, load_workspace_governance_mode_in_tx,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -65,11 +66,11 @@ pub async fn update_host_shell_approval(
         }
     }
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.shell_approval", &node_target)),
     )
     .await?;
@@ -91,30 +92,32 @@ pub async fn update_host_shell_approval(
         "node_id": node_id,
         "approved": payload.approved,
     }));
-    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ws.workspace_id,
         auth.user_id,
+        ws.role,
         req_id.as_uuid(),
         ip_addr,
         &headers,
         ACTION_HOST_SHELL_APPROVAL,
         &node_target,
         &payload_sha,
-        true,
+        peeked.used_totp,
     )
     .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.shell_approval", &node_target)),
     )
     .await?;
 
+    let governance_mode = load_workspace_governance_mode_in_tx(&mut tx, ws.workspace_id).await?;
     let updated = sqlx::query(
         "UPDATE nodes SET host_shell_approved = $3, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
@@ -140,13 +143,14 @@ pub async fn update_host_shell_approval(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action,
             target_type: "node",
             target_id: &node_target,
             metadata: serde_json::json!({
                 "approved": approved,
                 "agent_reported_enabled": agent_enabled,
+                "governance_mode": governance_mode.as_str(),
                 "reason": payload.reason.as_deref().map(str::trim),
             }),
             ip_addr,
@@ -190,7 +194,8 @@ pub async fn update_host_shell_approval(
         HostShellApprovalResponse {
             node_id,
             host_shell_approved: approved,
-            host_shell_enabled: agent_enabled && approved,
+            host_shell_enabled: agent_enabled
+                && (approved || governance_mode == GovernanceMode::SoloDevops),
         },
     ))
 }
@@ -345,15 +350,18 @@ async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError>
 
     for (ws_id, node_id) in state.active_ws.active_host_pty_pairs() {
         let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-        let approved: Option<bool> = sqlx::query_scalar(
-            "SELECT host_shell_approved FROM nodes WHERE id = $1 AND workspace_id = $2",
+        let allowed: Option<bool> = sqlx::query_scalar(
+            "SELECT (n.host_shell_enabled AND (n.host_shell_approved OR w.governance_mode = 'solo_devops')) \
+             FROM nodes n \
+             JOIN workspaces w ON w.id = n.workspace_id \
+             WHERE n.id = $1 AND n.workspace_id = $2",
         )
         .bind(node_id.as_uuid())
         .bind(ws_id.as_uuid())
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        if approved != Some(true) {
+        if allowed != Some(true) {
             state
                 .tunnel_hub
                 .set_host_shell_approved(ws_id, node_id, false);

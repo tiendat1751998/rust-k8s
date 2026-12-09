@@ -21,7 +21,8 @@ use crate::AlertSeverity;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
@@ -441,11 +442,12 @@ pub async fn trigger_playbook(
     }
     let payload_sha256 =
         canonical_payload_sha256(&serde_json::json!({ "playbook_id": playbook_id }));
-    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ws.workspace_id,
         auth.user_id,
+        ws.role,
         req_id.as_uuid(),
         ip_addr,
         &headers,

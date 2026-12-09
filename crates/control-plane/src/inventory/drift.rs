@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_DRIFT_ACCEPT, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_DRIFT_ACCEPT, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -675,11 +676,11 @@ pub async fn accept_drift_baseline(
     ctx.ws.require(WorkspaceRole::Operator)?;
     let target_binding = id.to_string();
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_DRIFT_ACCEPT, &target_binding)),
     )
     .await?;
@@ -755,18 +756,19 @@ pub async fn accept_drift_baseline(
         "baseline_id": id,
         "observed_sha256": obs_sha,
     }));
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_DRIFT_ACCEPT,
         &target_binding,
         &approval_sha,
-        true,
+        peeked.used_totp,
     )
     .await
     {
@@ -799,18 +801,21 @@ pub async fn accept_drift_baseline(
     let fp = format!("config-drift:{target_kind}:{target_uuid}");
     let resolved_ids = resolve_drift_incident_in_tx(&mut tx, ctx.ws.workspace_id, &fp).await?;
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = match StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_DRIFT_ACCEPT, &target_binding)),
     )
     .await
     {
-        tx.rollback().await?;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &mut tx,
@@ -819,7 +824,7 @@ pub async fn accept_drift_baseline(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "drift.baseline.accept",
             target_type: "config_drift_baseline",
             target_id: &target_binding,

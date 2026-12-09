@@ -27,8 +27,9 @@ use crate::inventory::pty_recording::{
     PtyRecorder, attach_recording_metadata, finalize_and_upload_recording,
 };
 use crate::terminal_relay::{
-    WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
-    resolve_ws_workspace_id_strict, verify_ws_ticket_target,
+    AuthenticatedWsTicket, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_detailed_pg,
+    extract_ws_protocol_ticket, require_ws_step_up_or_solo_admin, resolve_ws_workspace_id_strict,
+    verify_ws_ticket_target,
 };
 use crate::workloads::k8s::{
     K8sResourceKind, parse_k8s_target, resolve_workspace_k8s_client_pg, validate_k8s_dns_label,
@@ -102,9 +103,14 @@ async fn exec_k8s_ws_with_timeout(
 ) -> Result<Response, AppError> {
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
-    let (auth_user, role, step_up, ticket_target) =
-        authenticate_ws_ticket_and_role_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
-            .await?;
+    let AuthenticatedWsTicket {
+        auth_user,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        target_id: ticket_target,
+    } = authenticate_ws_ticket_detailed_pg(&state, Some(ticket), WsScope::Exec, workspace_id)
+        .await?;
 
     if !role.satisfies(WorkspaceRole::Operator) {
         return Err(AppError::new(
@@ -112,12 +118,15 @@ async fn exec_k8s_ws_with_timeout(
             "operator or admin role is required for pod exec",
         ));
     }
-    if !step_up {
-        return Err(AppError::new(
-            ErrorCode::StepUpRequired,
-            "recent Step-Up MFA verification is required for pod exec",
-        ));
-    }
+    let used_totp_step_up = require_ws_step_up_or_solo_admin(
+        &state,
+        workspace_id,
+        role,
+        step_up_verified,
+        solo_admin_authorized,
+        "pod exec",
+    )
+    .await?;
 
     let target = parse_k8s_target(
         &raw_id,
@@ -171,6 +180,7 @@ async fn exec_k8s_ws_with_timeout(
         &state,
         workspace_id,
         auth_user.user_id,
+        role,
         meta.request_id,
         meta.ip_addr,
         &effective_headers,
@@ -179,7 +189,7 @@ async fn exec_k8s_ws_with_timeout(
         &target.namespace,
         &target.name,
         json!({ "action": "exec", "cmd": &cmd_vec, "container": &container }),
-        step_up,
+        used_totp_step_up,
     )
     .await?;
 
@@ -217,6 +227,7 @@ async fn exec_k8s_ws_with_timeout(
                 actor_user_id: actor_uid,
                 request_id: meta.request_id,
                 ip_addr: meta.ip_addr,
+                step_up: used_totp_step_up,
                 action: "exec.opened",
                 target_id: &target_id,
                 metadata: json!({
@@ -272,6 +283,7 @@ async fn exec_k8s_ws_with_timeout(
                 actor_user_id: actor_uid,
                 request_id: meta.request_id,
                 ip_addr: meta.ip_addr,
+                step_up: used_totp_step_up,
                 action: "exec.closed",
                 target_id: &target_id,
                 metadata: close_meta,

@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::{ErrorCode, WorkspaceId};
+use common::{ErrorCode, GovernanceMode, WorkspaceId};
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{PgConnection, PgPool, Row};
@@ -18,8 +18,10 @@ use crate::alerts::channels::{
 };
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_SETTINGS_SECURITY_DOWNGRADE, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    ACTION_SETTINGS_SECURITY_DOWNGRADE, GovernanceApprovalAudit, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_mandatory_four_eyes_defer_audit_in_tx, count_active_workspace_admins,
+    count_active_workspace_admins_in_tx,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -335,6 +337,8 @@ pub fn mask_workspace_settings_with_policy(
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
         require_mfa: policy.require_mfa,
         require_four_eyes: policy.require_four_eyes,
+        governance_mode: GovernanceMode::TeamFourEyes,
+        active_admin_count: 0,
         retention: RetentionPolicySummary::from_config(retention),
         slo_target_pct,
         slo_window_days,
@@ -668,25 +672,27 @@ pub async fn get_settings(
     ws: WorkspaceContext,
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
-    let row = sqlx::query("SELECT name, settings FROM workspaces WHERE id = $1")
+    let row = sqlx::query("SELECT name, settings, governance_mode FROM workspaces WHERE id = $1")
         .bind(ws.workspace_id.as_uuid())
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "workspace not found"))?;
     let name: String = row.try_get("name")?;
     let settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
+    let governance_mode: GovernanceMode = row.try_get::<String, _>("governance_mode")?.parse()?;
+    let active_admin_count = count_active_workspace_admins(&state.pool, ws.workspace_id).await?;
     let policy = EffectiveWorkspacePolicy::resolve(&settings.0, &state.config);
-    Ok(ok_json(
-        &req_id,
-        mask_workspace_settings_with_policy(
-            ws.workspace_id,
-            &name,
-            &settings.0,
-            &state.config.retention,
-            &state.config.slo,
-            &policy,
-        ),
-    ))
+    let mut dto = mask_workspace_settings_with_policy(
+        ws.workspace_id,
+        &name,
+        &settings.0,
+        &state.config.retention,
+        &state.config.slo,
+        &policy,
+    );
+    dto.governance_mode = governance_mode;
+    dto.active_admin_count = active_admin_count;
+    Ok(ok_json(&req_id, dto))
 }
 
 /// `PUT /api/v1/settings` (`admin`).
@@ -704,33 +710,51 @@ pub async fn update_settings(
     let req = map_json_rejection(payload)?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let Some(row) = sqlx::query("SELECT name, settings, updated_at FROM workspaces WHERE id = $1")
-        .bind(ws.workspace_id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await?
+    let Some(row) = sqlx::query(
+        "SELECT name, settings, governance_mode, updated_at FROM workspaces WHERE id = $1",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?
     else {
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
     };
+    let init_admin_count = count_active_workspace_admins_in_tx(&mut tx, ws.workspace_id).await?;
     tx.commit().await?;
 
     let cur_name: String = row.try_get("name")?;
     let cur_settings: sqlx::types::Json<serde_json::Value> = row.try_get("settings")?;
+    let init_mode: GovernanceMode = row.try_get::<String, _>("governance_mode")?.parse()?;
     let prev_updated_at: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
 
     let init_policy = EffectiveWorkspacePolicy::resolve(&cur_settings.0, &state.config);
-    let init_downgrade = request_looks_like_downgrade(&init_policy, &req);
+    let init_gov_downgrade = init_mode == GovernanceMode::TeamFourEyes
+        && req.governance_mode == Some(GovernanceMode::SoloDevops);
+    let init_four_eyes_downgrade =
+        init_policy.require_four_eyes && req.require_four_eyes == Some(false);
+    let init_other_downgrade = (init_policy.require_mfa && req.require_mfa == Some(false))
+        || request_has_ttl_or_retention_downgrade(&init_policy, &req);
+    let init_downgrade = init_gov_downgrade || init_four_eyes_downgrade || init_other_downgrade;
+    let init_single_admin_unblock = init_admin_count <= 1
+        && (init_gov_downgrade || init_four_eyes_downgrade)
+        && !init_other_downgrade;
     let ws_target = ws.workspace_id.to_string();
-    if init_downgrade {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &headers,
-            auth.user_id,
-            ws.workspace_id,
-            Some((ACTION_SETTINGS_SECURITY_DOWNGRADE, &ws_target)),
+    let peeked_step_up = if init_downgrade {
+        Some(
+            StepUpVerified::peek_for_governance_transition(
+                &state,
+                &headers,
+                &auth,
+                ws,
+                Some((ACTION_SETTINGS_SECURITY_DOWNGRADE, &ws_target)),
+                init_single_admin_unblock,
+            )
+            .await?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
 
     let next_name = match req.name.as_deref() {
         Some(raw) => {
@@ -757,11 +781,12 @@ pub async fn update_settings(
 
     // Strict total lock order: (1) workspaces FOR UPDATE -> (2) change_requests -> (3) audit_chain_state.
     let mut tx2 = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let Some(locked_row) =
-        sqlx::query("SELECT settings, updated_at FROM workspaces WHERE id = $1 FOR UPDATE")
-            .bind(ws.workspace_id.as_uuid())
-            .fetch_optional(&mut *tx2)
-            .await?
+    let Some(locked_row) = sqlx::query(
+        "SELECT settings, governance_mode, updated_at FROM workspaces WHERE id = $1 FOR UPDATE",
+    )
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx2)
+    .await?
     else {
         tx2.rollback().await?;
         return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
@@ -775,55 +800,94 @@ pub async fn update_settings(
         ));
     }
     let locked_settings: sqlx::types::Json<serde_json::Value> = locked_row.try_get("settings")?;
+    let cur_mode: GovernanceMode = locked_row
+        .try_get::<String, _>("governance_mode")?
+        .parse()?;
+    let next_mode = req.governance_mode.unwrap_or(cur_mode);
+    let active_admin_count = count_active_workspace_admins_in_tx(&mut tx2, ws.workspace_id).await?;
     let cur_policy = EffectiveWorkspacePolicy::resolve(&locked_settings.0, &state.config);
     let next_policy = EffectiveWorkspacePolicy::resolve(&next_settings, &state.config);
-    let is_downgrade = policy_is_security_downgrade(&cur_policy, &next_policy);
+    let is_gov_downgrade =
+        cur_mode == GovernanceMode::TeamFourEyes && next_mode == GovernanceMode::SoloDevops;
+    let is_four_eyes_downgrade = cur_policy.require_four_eyes && !next_policy.require_four_eyes;
+    let is_other_downgrade = (cur_policy.require_mfa && !next_policy.require_mfa)
+        || has_ttl_or_retention_downgrade(&cur_policy, &next_policy);
+    let is_downgrade = is_gov_downgrade || is_four_eyes_downgrade || is_other_downgrade;
+    let single_admin_unblock = active_admin_count <= 1
+        && (is_gov_downgrade || is_four_eyes_downgrade)
+        && !is_other_downgrade;
+    let peeked_totp = peeked_step_up.is_some_and(|s| s.used_totp);
 
-    let four_eyes_audit = if is_downgrade {
-        if cur_policy.require_four_eyes {
-            let payload_sha256 = canonical_payload_sha256(&build_security_downgrade_payload(
-                &cur_policy,
-                &next_policy,
-            ));
-            consume_four_eyes_defer_audit_in_tx(
+    let four_eyes_audit: Option<GovernanceApprovalAudit> = if !is_downgrade || single_admin_unblock
+    {
+        None
+    } else {
+        let payload_sha256 = canonical_payload_sha256(&build_security_downgrade_payload_with_mode(
+            &cur_policy,
+            &next_policy,
+            cur_mode,
+            next_mode,
+        ));
+        if is_gov_downgrade {
+            Some(GovernanceApprovalAudit::Consumed(
+                consume_mandatory_four_eyes_defer_audit_in_tx(
+                    &mut tx2,
+                    ws.workspace_id,
+                    auth.user_id,
+                    req_id.as_uuid(),
+                    ip_addr,
+                    &headers,
+                    ACTION_SETTINGS_SECURITY_DOWNGRADE,
+                    &ws_target,
+                    &payload_sha256,
+                    peeked_totp,
+                )
+                .await?,
+            ))
+        } else if cur_policy.require_four_eyes {
+            consume_four_eyes_defer_audit_in_tx_with_governance(
                 &mut tx2,
                 &state,
                 ws.workspace_id,
                 auth.user_id,
+                ws.role,
                 req_id.as_uuid(),
                 ip_addr,
                 &headers,
                 ACTION_SETTINGS_SECURITY_DOWNGRADE,
                 &ws_target,
                 &payload_sha256,
-                true,
+                peeked_totp,
             )
             .await?
         } else {
             None
         }
-    } else {
-        None
     };
 
-    if is_downgrade {
-        StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+    let step_up_used = if is_downgrade {
+        StepUpVerified::consume_for_governance_transition(
+            &state,
             &headers,
-            auth.user_id,
-            ws.workspace_id,
+            &auth,
+            ws,
             Some((ACTION_SETTINGS_SECURITY_DOWNGRADE, &ws_target)),
+            single_admin_unblock,
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     sqlx::query(
-        "UPDATE workspaces SET name = $2, settings = $3, updated_at = now() \
-         WHERE id = $1 AND updated_at = $4",
+        "UPDATE workspaces SET name = $2, settings = $3, governance_mode = $4, updated_at = now() \
+         WHERE id = $1 AND updated_at = $5",
     )
     .bind(ws.workspace_id.as_uuid())
     .bind(&next_name)
     .bind(sqlx::types::Json(&next_settings))
+    .bind(next_mode.as_str())
     .bind(prev_updated_at)
     .execute(&mut *tx2)
     .await?;
@@ -833,6 +897,28 @@ pub async fn update_settings(
             .record(&mut tx2, state.audit_chain_key.as_bytes())
             .await?;
     }
+    if next_mode != cur_mode {
+        record_audit_event(
+            &mut tx2,
+            state.audit_chain_key.as_bytes(),
+            AuditEventInsert {
+                workspace_id: ws.workspace_id,
+                actor_user_id: Some(auth.user_id),
+                request_id: req_id.as_uuid(),
+                step_up: step_up_used,
+                action: "settings.governance_mode_changed",
+                target_type: "workspace",
+                target_id: &ws_target,
+                metadata: serde_json::json!({
+                    "previous_mode": cur_mode.as_str(),
+                    "governance_mode": next_mode.as_str(),
+                    "active_admin_count": active_admin_count,
+                }),
+                ip_addr,
+            },
+        )
+        .await?;
+    }
     record_audit_event(
         &mut tx2,
         state.audit_chain_key.as_bytes(),
@@ -840,13 +926,14 @@ pub async fn update_settings(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: is_downgrade,
+            step_up: step_up_used,
             action: "settings.updated",
             target_type: "workspace",
             target_id: &ws_target,
             metadata: serde_json::json!({
                 "name_updated": req.name.is_some(),
                 "security_downgrade": is_downgrade,
+                "governance_mode": next_mode.as_str(),
                 "has_x25519_public_key": next_settings.get("x25519_public_key").is_some(),
                 "has_webhook_url": next_settings.get("webhook_url").is_some(),
                 "has_webhook_secret": next_settings.get("webhook_secret").is_some(),
@@ -859,28 +946,25 @@ pub async fn update_settings(
     .await?;
     tx2.commit().await?;
 
-    Ok(ok_json(
-        &req_id,
-        mask_workspace_settings_with_policy(
-            ws.workspace_id,
-            &next_name,
-            &next_settings,
-            &state.config.retention,
-            &state.config.slo,
-            &next_policy,
-        ),
-    ))
+    let mut dto = mask_workspace_settings_with_policy(
+        ws.workspace_id,
+        &next_name,
+        &next_settings,
+        &state.config.retention,
+        &state.config.slo,
+        &next_policy,
+    );
+    dto.governance_mode = next_mode;
+    dto.active_admin_count = active_admin_count;
+    Ok(ok_json(&req_id, dto))
 }
 
-fn request_looks_like_downgrade(
+fn request_has_ttl_or_retention_downgrade(
     cur: &EffectiveWorkspacePolicy,
     req: &UpdateWorkspaceSettingsRequest,
 ) -> bool {
-    (cur.require_four_eyes && req.require_four_eyes == Some(false))
-        || (cur.require_mfa && req.require_mfa == Some(false))
-        || req
-            .step_up_ttl_secs
-            .is_some_and(|v| v > cur.step_up_ttl_secs)
+    req.step_up_ttl_secs
+        .is_some_and(|v| v > cur.step_up_ttl_secs)
         || req
             .ws_ticket_ttl_secs
             .is_some_and(|v| v > cur.ws_ticket_ttl_secs)
@@ -908,6 +992,16 @@ fn request_looks_like_downgrade(
             .is_some_and(|v| v < cur.audit_retention_days)
 }
 
+#[cfg(test)]
+fn request_looks_like_downgrade(
+    cur: &EffectiveWorkspacePolicy,
+    req: &UpdateWorkspaceSettingsRequest,
+) -> bool {
+    (cur.require_four_eyes && req.require_four_eyes == Some(false))
+        || (cur.require_mfa && req.require_mfa == Some(false))
+        || request_has_ttl_or_retention_downgrade(cur, req)
+}
+
 fn has_ttl_or_retention_downgrade(
     cur: &EffectiveWorkspacePolicy,
     next: &EffectiveWorkspacePolicy,
@@ -924,6 +1018,7 @@ fn has_ttl_or_retention_downgrade(
         || next.audit_retention_days < cur.audit_retention_days
 }
 
+#[cfg(test)]
 fn policy_is_security_downgrade(
     cur: &EffectiveWorkspacePolicy,
     next: &EffectiveWorkspacePolicy,
@@ -933,12 +1028,35 @@ fn policy_is_security_downgrade(
         || has_ttl_or_retention_downgrade(cur, next)
 }
 
+#[cfg(test)]
 fn build_security_downgrade_payload(
     cur: &EffectiveWorkspacePolicy,
     next: &EffectiveWorkspacePolicy,
 ) -> serde_json::Value {
+    build_security_downgrade_payload_with_mode(
+        cur,
+        next,
+        GovernanceMode::TeamFourEyes,
+        GovernanceMode::TeamFourEyes,
+    )
+}
+
+fn build_security_downgrade_payload_with_mode(
+    cur: &EffectiveWorkspacePolicy,
+    next: &EffectiveWorkspacePolicy,
+    cur_mode: GovernanceMode,
+    next_mode: GovernanceMode,
+) -> serde_json::Value {
     let mut map = serde_json::Map::new();
-    let ttl_or_ret = has_ttl_or_retention_downgrade(cur, next);
+    let gov_downgrade =
+        cur_mode == GovernanceMode::TeamFourEyes && next_mode == GovernanceMode::SoloDevops;
+    let ttl_or_ret = has_ttl_or_retention_downgrade(cur, next) || gov_downgrade;
+    if gov_downgrade {
+        map.insert(
+            "governance_mode".to_owned(),
+            serde_json::json!(next_mode.as_str()),
+        );
+    }
     if next.require_four_eyes != cur.require_four_eyes || !ttl_or_ret {
         map.insert(
             "require_four_eyes".to_owned(),
@@ -951,65 +1069,61 @@ fn build_security_downgrade_payload(
             serde_json::json!(next.require_mfa),
         );
     }
-    if next.step_up_ttl_secs > cur.step_up_ttl_secs {
-        map.insert(
-            "step_up_ttl_secs".to_owned(),
+    for (key, relaxed, val) in [
+        (
+            "step_up_ttl_secs",
+            next.step_up_ttl_secs > cur.step_up_ttl_secs,
             serde_json::json!(next.step_up_ttl_secs),
-        );
-    }
-    if next.ws_ticket_ttl_secs > cur.ws_ticket_ttl_secs {
-        map.insert(
-            "ws_ticket_ttl_secs".to_owned(),
+        ),
+        (
+            "ws_ticket_ttl_secs",
+            next.ws_ticket_ttl_secs > cur.ws_ticket_ttl_secs,
             serde_json::json!(next.ws_ticket_ttl_secs),
-        );
-    }
-    if next.mfa_challenge_ttl_secs > cur.mfa_challenge_ttl_secs {
-        map.insert(
-            "mfa_challenge_ttl_secs".to_owned(),
+        ),
+        (
+            "mfa_challenge_ttl_secs",
+            next.mfa_challenge_ttl_secs > cur.mfa_challenge_ttl_secs,
             serde_json::json!(next.mfa_challenge_ttl_secs),
-        );
-    }
-    if next.mfa_enroll_ttl_secs > cur.mfa_enroll_ttl_secs {
-        map.insert(
-            "mfa_enroll_ttl_secs".to_owned(),
+        ),
+        (
+            "mfa_enroll_ttl_secs",
+            next.mfa_enroll_ttl_secs > cur.mfa_enroll_ttl_secs,
             serde_json::json!(next.mfa_enroll_ttl_secs),
-        );
-    }
-    if next.enroll_token_ttl_secs > cur.enroll_token_ttl_secs {
-        map.insert(
-            "enroll_token_ttl_secs".to_owned(),
+        ),
+        (
+            "enroll_token_ttl_secs",
+            next.enroll_token_ttl_secs > cur.enroll_token_ttl_secs,
             serde_json::json!(next.enroll_token_ttl_secs),
-        );
-    }
-    if next.invite_ttl_secs > cur.invite_ttl_secs {
-        map.insert(
-            "invite_ttl_secs".to_owned(),
+        ),
+        (
+            "invite_ttl_secs",
+            next.invite_ttl_secs > cur.invite_ttl_secs,
             serde_json::json!(next.invite_ttl_secs),
-        );
-    }
-    if next.api_key_default_ttl_days > cur.api_key_default_ttl_days {
-        map.insert(
-            "api_key_default_ttl_days".to_owned(),
+        ),
+        (
+            "api_key_default_ttl_days",
+            next.api_key_default_ttl_days > cur.api_key_default_ttl_days,
             serde_json::json!(next.api_key_default_ttl_days),
-        );
-    }
-    if next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs {
-        map.insert(
-            "terminal_idle_timeout_secs".to_owned(),
+        ),
+        (
+            "terminal_idle_timeout_secs",
+            next.terminal_idle_timeout_secs > cur.terminal_idle_timeout_secs,
             serde_json::json!(next.terminal_idle_timeout_secs),
-        );
-    }
-    if next.terminal_max_duration_secs > cur.terminal_max_duration_secs {
-        map.insert(
-            "terminal_max_duration_secs".to_owned(),
+        ),
+        (
+            "terminal_max_duration_secs",
+            next.terminal_max_duration_secs > cur.terminal_max_duration_secs,
             serde_json::json!(next.terminal_max_duration_secs),
-        );
-    }
-    if next.audit_retention_days < cur.audit_retention_days {
-        map.insert(
-            "audit_retention_days".to_owned(),
+        ),
+        (
+            "audit_retention_days",
+            next.audit_retention_days < cur.audit_retention_days,
             serde_json::json!(next.audit_retention_days),
-        );
+        ),
+    ] {
+        if relaxed {
+            map.insert(key.to_owned(), val);
+        }
     }
     serde_json::Value::Object(map)
 }
@@ -1056,6 +1170,10 @@ pub struct WorkspaceSettingsDto {
     pub require_mfa: bool,
     #[serde(default)]
     pub require_four_eyes: bool,
+    #[serde(default)]
+    pub governance_mode: GovernanceMode,
+    #[serde(default)]
+    pub active_admin_count: i64,
     pub retention: RetentionPolicySummary,
     pub slo_target_pct: f64,
     pub slo_window_days: i64,
@@ -1131,6 +1249,8 @@ pub struct UpdateWorkspaceSettingsRequest {
     #[serde(default)]
     pub require_four_eyes: Option<bool>,
     #[serde(default)]
+    pub governance_mode: Option<GovernanceMode>,
+    #[serde(default)]
     pub slo_target_pct: Option<f64>,
     #[serde(default)]
     pub slo_window_days: Option<i64>,
@@ -1183,6 +1303,7 @@ impl fmt::Debug for UpdateWorkspaceSettingsRequest {
             .field("telegram_chat_id", &self.telegram_chat_id)
             .field("require_mfa", &self.require_mfa)
             .field("require_four_eyes", &self.require_four_eyes)
+            .field("governance_mode", &self.governance_mode)
             .field("slo_target_pct", &self.slo_target_pct)
             .field("slo_window_days", &self.slo_window_days)
             .field("step_up_ttl_secs", &self.step_up_ttl_secs)

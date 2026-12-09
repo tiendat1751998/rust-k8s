@@ -22,7 +22,8 @@ use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_BACKUP_POLICY_DELETE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -387,11 +388,11 @@ pub async fn delete_policy(
 ) -> Result<impl IntoResponse, AppError> {
     ws.require(WorkspaceRole::Admin)?;
     let policy_target = policy_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_POLICY_DELETE, &policy_target)),
     )
     .await?;
@@ -429,18 +430,19 @@ pub async fn delete_policy(
     }
 
     let payload_sha256 = canonical_payload_sha256(&json!({ "policy_id": policy_id }));
-    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx(
+    let four_eyes_audit = consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ws.workspace_id,
         auth.user_id,
+        ws.role,
         req_id.as_uuid(),
         ip_addr,
         &headers,
         ACTION_BACKUP_POLICY_DELETE,
         &policy_target,
         &payload_sha256,
-        true,
+        peeked.used_totp,
     )
     .await?;
 
@@ -468,11 +470,11 @@ pub async fn delete_policy(
         ));
     }
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_POLICY_DELETE, &policy_target)),
     )
     .await?;
@@ -489,7 +491,7 @@ pub async fn delete_policy(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "backup_policy.deleted",
             target_type: "backup_policy",
             target_id: &policy_target,

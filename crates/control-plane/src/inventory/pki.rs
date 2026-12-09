@@ -77,11 +77,11 @@ pub async fn issue_enroll_token(
         .map(validate_hostname)
         .transpose()?;
     let target_binding = ws.workspace_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.enroll_token", &target_binding)),
     )
     .await?;
@@ -96,11 +96,11 @@ pub async fn issue_enroll_token(
     let token_hash = Sha256::digest(raw_token.as_bytes()).to_vec();
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.enroll_token", &target_binding)),
     )
     .await?;
@@ -125,7 +125,7 @@ pub async fn issue_enroll_token(
         &state,
         ws.workspace_id,
         Some(auth.user_id),
-        true,
+        step_up.used_totp,
         "host.enroll_token.issued",
         "workspace",
         &target_binding,
@@ -355,11 +355,11 @@ pub async fn revoke_host_cert(
     ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let node_target = node_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.revoke_cert", &node_target)),
     )
     .await?;
@@ -377,11 +377,11 @@ pub async fn revoke_host_cert(
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     }
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.revoke_cert", &node_target)),
     )
     .await?;
@@ -401,7 +401,7 @@ pub async fn revoke_host_cert(
         &state,
         ws.workspace_id,
         Some(auth.user_id),
-        true,
+        step_up.used_totp,
         "host.cert_revoked",
         "node",
         &node_target,

@@ -31,7 +31,7 @@ use std::sync::atomic::AtomicBool;
 use common::{DomainError, IncidentId, NodeId, RuleId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -189,6 +189,7 @@ pub struct AppState {
     pub otel_pg_sink: Arc<OtelPgSink>,
     pub backup_runtime: Arc<backups::BackupJobRuntime>,
     pub rca_queue: alerts::rca::RcaQueue,
+    pub script_run_sem: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -269,6 +270,9 @@ impl AppState {
         };
         let ephemeral_tokens = Arc::new(EphemeralTokenStore::with_pool(pool.clone()));
         let active_ws = Arc::new(ActiveWsRegistry::new());
+        let script_run_sem = Arc::new(Semaphore::new(
+            config.script_runner.max_concurrent_runs.max(1),
+        ));
         Ok(Self {
             pool,
             config,
@@ -293,6 +297,7 @@ impl AppState {
             otel_pg_sink,
             backup_runtime: Arc::new(backups::BackupJobRuntime::new()),
             rca_queue: alerts::rca::RcaQueue::new(),
+            script_run_sem,
         })
     }
 }

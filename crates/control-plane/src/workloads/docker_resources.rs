@@ -24,7 +24,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_DOCKER_IMAGE_PRUNE, ACTION_DOCKER_IMAGE_REMOVE, ACTION_DOCKER_NETWORK_PRUNE,
     ACTION_DOCKER_VOLUME_PRUNE, ACTION_DOCKER_VOLUME_REMOVE, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -124,29 +124,30 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
     target_binding: &str,
     approval_payload: &serde_json::Value,
 ) -> Result<(), AppError> {
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((step_up_action, target_binding)),
     )
     .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let approval_sha = canonical_payload_sha256(approval_payload);
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         four_eyes_action,
         target_binding,
         &approval_sha,
-        true,
+        peeked.used_totp,
     )
     .await
     {
@@ -157,11 +158,11 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
         }
     };
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    if let Err(err) = StepUpVerified::consume_with_governance(
+        state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((step_up_action, target_binding)),
     )
     .await

@@ -148,11 +148,12 @@ impl WorkspaceContext {
     }
 }
 
-/// Single-use `30s` TOTP step-up authorization proof consumed from `X-Step-Up-Token`.
+/// Single-use `30s` TOTP step-up authorization proof (or Solo DevOps non-TOTP Admin authorization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepUpVerified {
     pub user_id: UserId,
     pub workspace_id: WorkspaceId,
+    pub used_totp: bool,
 }
 
 impl StepUpVerified {

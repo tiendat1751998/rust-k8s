@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_MEMBER_INVITE_ADMIN, ConsumedApprovalAudit, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    ACTION_MEMBER_INVITE_ADMIN, GovernanceApprovalAudit, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
@@ -64,16 +64,20 @@ pub async fn invite_member(
         ));
     }
     let is_admin_invite = req.role == WorkspaceRole::Admin;
-    if is_admin_invite {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &headers,
-            auth.user_id,
-            ws.workspace_id,
-            Some((ACTION_MEMBER_INVITE_ADMIN, &email)),
+    let peeked_step_up = if is_admin_invite {
+        Some(
+            StepUpVerified::peek_with_governance(
+                &state,
+                &headers,
+                &auth,
+                ws,
+                Some((ACTION_MEMBER_INVITE_ADMIN, &email)),
+            )
+            .await?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
     let expires_at = Utc::now() + ChronoDuration::seconds(ttl);
 
     let raw_token = generate_invite_token(ws.workspace_id);
@@ -95,33 +99,34 @@ pub async fn invite_member(
     .fetch_one(&mut *tx)
     .await?;
 
-    let four_eyes_audit = if is_admin_invite {
+    let (four_eyes_audit, step_up_used) = if is_admin_invite {
         let payload_sha256 = canonical_payload_sha256(&json!({ "email": &email, "role": "admin" }));
-        let audit = consume_four_eyes_defer_audit_in_tx(
+        let audit = consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             &state,
             ws.workspace_id,
             auth.user_id,
+            ws.role,
             req_id.as_uuid(),
             ip_addr,
             &headers,
             ACTION_MEMBER_INVITE_ADMIN,
             &email,
             &payload_sha256,
-            true,
+            peeked_step_up.is_some_and(|s| s.used_totp),
         )
         .await?;
-        StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let step_up = StepUpVerified::consume_with_governance(
+            &state,
             &headers,
-            auth.user_id,
-            ws.workspace_id,
+            &auth,
+            ws,
             Some((ACTION_MEMBER_INVITE_ADMIN, &email)),
         )
         .await?;
-        audit
+        (audit, step_up.used_totp)
     } else {
-        None
+        (None, false)
     };
 
     if let Some(audit) = four_eyes_audit {
@@ -136,7 +141,7 @@ pub async fn invite_member(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: is_admin_invite,
+            step_up: step_up_used,
             action: "workspace_member.invited",
             target_type: "workspace_invitation",
             target_id: &invitation_id.to_string(),
@@ -337,43 +342,45 @@ pub(crate) fn uninvited_cross_tenant_err() -> AppError {
     )
 }
 
-/// Consumes 4-Eyes (if enabled) and Step-Up AFTER domain mutations, returning deferred audit for final emit.
+/// Consumes 4-Eyes (governance-aware) and Step-Up AFTER domain mutations, returning `(deferred_audit, used_totp)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn consume_admin_role_guards_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
+    auth: &AuthUser,
     ws: WorkspaceContext,
-    actor_user_id: UserId,
     action_kind: &str,
     target_id: &str,
     payload_sha256: &[u8; 32],
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
-) -> Result<Option<ConsumedApprovalAudit>, AppError> {
-    let audit = consume_four_eyes_defer_audit_in_tx(
+    peeked_used_totp: bool,
+) -> Result<(Option<GovernanceApprovalAudit>, bool), AppError> {
+    let audit = consume_four_eyes_defer_audit_in_tx_with_governance(
         tx,
         state,
         ws.workspace_id,
-        actor_user_id,
+        auth.user_id,
+        ws.role,
         request_id,
         ip_addr,
         headers,
         action_kind,
         target_id,
         payload_sha256,
-        true,
+        peeked_used_totp,
     )
     .await?;
-    StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        state,
         headers,
-        actor_user_id,
-        ws.workspace_id,
+        auth,
+        ws,
         Some((action_kind, target_id)),
     )
     .await?;
-    Ok(audit)
+    Ok((audit, step_up.used_totp))
 }
 
 #[derive(Debug, Deserialize)]

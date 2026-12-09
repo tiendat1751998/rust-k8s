@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use common::{ErrorCode, IpCidr, UserId, WorkspaceId};
+use common::{ErrorCode, GovernanceMode, IpCidr, UserId, WorkspaceId};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
 
@@ -85,6 +85,9 @@ pub struct WorkspaceSummary {
     pub slug: String,
     pub name: String,
     pub role: WorkspaceRole,
+    pub governance_mode: GovernanceMode,
+    pub active_admin_count: i64,
+    pub require_mfa: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +99,9 @@ pub struct AuthUserProfile {
     pub workspace_id: WorkspaceId,
     pub totp_enabled: bool,
     pub is_superadmin: bool,
+    pub governance_mode: GovernanceMode,
+    pub active_admin_count: i64,
+    pub require_mfa: bool,
     pub workspaces: Vec<WorkspaceSummary>,
 }
 
@@ -168,7 +174,17 @@ pub(crate) async fn load_user_profile(
     let is_superadmin: bool = user_row.try_get("is_superadmin")?;
     let ws_rows = if is_superadmin {
         sqlx::query(
-            "SELECT w.id, w.slug, w.name, COALESCE(wm.role, 'admin') AS role \
+            "SELECT w.id, w.slug, w.name, COALESCE(wm.role, 'admin') AS role, \
+                    w.governance_mode, \
+                    COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa, \
+                    ( \
+                        SELECT COUNT(*) \
+                        FROM workspace_members adm \
+                        JOIN users au ON au.id = adm.user_id \
+                        WHERE adm.workspace_id = w.id \
+                          AND adm.role = 'admin' \
+                          AND au.is_active = true \
+                    ) AS active_admin_count \
              FROM workspaces w \
              LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = $1 \
              ORDER BY w.created_at ASC, w.id ASC",
@@ -178,7 +194,17 @@ pub(crate) async fn load_user_profile(
         .await?
     } else {
         sqlx::query(
-            "SELECT w.id, w.slug, w.name, wm.role \
+            "SELECT w.id, w.slug, w.name, wm.role, \
+                    w.governance_mode, \
+                    COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa, \
+                    ( \
+                        SELECT COUNT(*) \
+                        FROM workspace_members adm \
+                        JOIN users au ON au.id = adm.user_id \
+                        WHERE adm.workspace_id = w.id \
+                          AND adm.role = 'admin' \
+                          AND au.is_active = true \
+                    ) AS active_admin_count \
              FROM workspace_members wm \
              JOIN workspaces w ON w.id = wm.workspace_id \
              WHERE wm.user_id = $1 \
@@ -191,13 +217,23 @@ pub(crate) async fn load_user_profile(
 
     let mut workspaces = Vec::with_capacity(ws_rows.len());
     for r in ws_rows {
+        let governance_mode: GovernanceMode = r.try_get::<String, _>("governance_mode")?.parse()?;
         workspaces.push(WorkspaceSummary {
             id: WorkspaceId::from_uuid(r.try_get("id")?),
             slug: r.try_get("slug")?,
             name: r.try_get("name")?,
             role: WorkspaceRole::from_db_str(&r.try_get::<String, _>("role")?)?,
+            governance_mode,
+            active_admin_count: r.try_get("active_admin_count")?,
+            require_mfa: r.try_get("require_mfa")?,
         });
     }
+
+    let (governance_mode, active_admin_count, require_mfa) = workspaces
+        .iter()
+        .find(|w| w.id == active_workspace)
+        .map(|w| (w.governance_mode, w.active_admin_count, w.require_mfa))
+        .unwrap_or((GovernanceMode::TeamFourEyes, 0, false));
 
     Ok(AuthUserProfile {
         id: UserId::from_uuid(user_row.try_get("id")?),
@@ -207,6 +243,9 @@ pub(crate) async fn load_user_profile(
         workspace_id: active_workspace,
         totp_enabled: user_row.try_get("totp_enabled")?,
         is_superadmin,
+        governance_mode,
+        active_admin_count,
+        require_mfa,
         workspaces,
     })
 }

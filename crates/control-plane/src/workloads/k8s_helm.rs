@@ -27,7 +27,7 @@ use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_HELM_ROLLBACK, ACTION_HELM_UNINSTALL, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -766,11 +766,11 @@ pub async fn rollback_helm_release(
     let cid_for_bind = resolved_cid.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
     let helm_target = format!("{cid_for_bind}:{safe_ns}:{safe_name}");
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("helm.rollback", &helm_target)),
     )
     .await?;
@@ -813,18 +813,19 @@ pub async fn rollback_helm_release(
         "target_revision": target_rev,
     }));
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx1,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_HELM_ROLLBACK,
         &helm_target,
         &approval_sha,
-        true,
+        peeked.used_totp,
     )
     .await
     {
@@ -834,11 +835,11 @@ pub async fn rollback_helm_release(
             return Err(err);
         }
     };
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    if let Err(err) = StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("helm.rollback", &helm_target)),
     )
     .await
@@ -1009,11 +1010,11 @@ pub async fn uninstall_helm_release(
     let cid_for_bind = resolved_cid.unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()));
     let helm_target = format!("{cid_for_bind}:{safe_ns}:{safe_name}");
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("helm.uninstall", &helm_target)),
     )
     .await?;
@@ -1046,18 +1047,19 @@ pub async fn uninstall_helm_release(
         "keep_history": keep_history,
     }));
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx1,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_HELM_UNINSTALL,
         &helm_target,
         &approval_sha,
-        true,
+        peeked.used_totp,
     )
     .await
     {
@@ -1067,11 +1069,11 @@ pub async fn uninstall_helm_release(
             return Err(err);
         }
     };
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    if let Err(err) = StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some(("helm.uninstall", &helm_target)),
     )
     .await

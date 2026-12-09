@@ -24,7 +24,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::service::map_change_request_row;
 use crate::approvals::{
     ACTION_MEMBER_BIND_TELEGRAM, ApprovalActionStatus, canonical_payload_sha256,
-    consume_mandatory_four_eyes_defer_audit_in_tx,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -252,11 +252,11 @@ pub async fn bind_telegram_member(
     }
 
     let uid_str = target_uid.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_MEMBER_BIND_TELEGRAM, &uid_str)),
     )
     .await?;
@@ -268,17 +268,18 @@ pub async fn bind_telegram_member(
             "telegram_user_id": req.telegram_user_id,
         }));
         Some(
-            consume_mandatory_four_eyes_defer_audit_in_tx(
+            consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
                 &mut tx,
                 ws.workspace_id,
                 auth.user_id,
+                ws.role,
                 req_id.as_uuid(),
                 ip_addr,
                 &headers,
                 ACTION_MEMBER_BIND_TELEGRAM,
                 &uid_str,
                 &payload_sha256,
-                true,
+                peeked.used_totp,
             )
             .await?,
         )
@@ -304,11 +305,11 @@ pub async fn bind_telegram_member(
         .fetch_one(&mut *tx)
         .await?;
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_MEMBER_BIND_TELEGRAM, &uid_str)),
     )
     .await?;
@@ -336,7 +337,7 @@ pub async fn bind_telegram_member(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: if dto.telegram_user_id.is_some() {
                 "member.telegram_bound"
             } else {

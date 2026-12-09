@@ -4,12 +4,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
-use common::{ClusterId, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
+use common::{
+    ClusterId, DomainError, ErrorCode, GovernanceMode, NodeId, PageCursor, WorkspaceId, clamp_limit,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::approvals::load_workspace_governance_mode_in_tx;
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -49,6 +52,8 @@ pub struct HostSummaryDto {
     pub agent_shell_enabled: bool,
     pub host_shell_enabled: bool,
     pub host_shell_approved: bool,
+    pub script_runner_enabled: bool,
+    pub file_manager_enabled: bool,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub checked_at: Option<DateTime<Utc>>,
     pub metadata: serde_json::Value,
@@ -125,7 +130,8 @@ pub async fn list_hosts(
 
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
-                agent_version, os_arch, host_shell_enabled, host_shell_approved, last_heartbeat_at, \
+                agent_version, os_arch, host_shell_enabled, host_shell_approved, \
+                script_runner_enabled, file_manager_enabled, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE workspace_id = ",
     );
@@ -163,6 +169,7 @@ pub async fn list_hosts(
     qb.push_bind(fetch_limit);
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let governance_mode = load_workspace_governance_mode_in_tx(&mut tx, ws.workspace_id).await?;
     let rows = qb.build().fetch_all(&mut *tx).await?;
     tx.commit().await?;
 
@@ -176,7 +183,7 @@ pub async fn list_hosts(
     for row in rows.into_iter().take(usize::from(limit)) {
         let node_id = NodeId::from_uuid(row.try_get("id")?);
         let live = live_map.get(&node_id).copied();
-        items.push(map_host_row(&row, live)?);
+        items.push(map_host_row(&row, live, governance_mode)?);
     }
 
     let next_cursor = if has_more {
@@ -211,9 +218,11 @@ pub async fn get_host(
     let node_id: NodeId = raw_id.parse()?;
 
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let governance_mode = load_workspace_governance_mode_in_tx(&mut tx, ws.workspace_id).await?;
     let row = sqlx::query(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
-                agent_version, os_arch, host_shell_enabled, host_shell_approved, last_heartbeat_at, \
+                agent_version, os_arch, host_shell_enabled, host_shell_approved, \
+                script_runner_enabled, file_manager_enabled, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE id = $1 AND workspace_id = $2",
     )
@@ -230,7 +239,7 @@ pub async fn get_host(
         .tunnel_hub
         .session_telemetry_in_workspace(ws.workspace_id, node_id)
         .await?;
-    let host = map_host_row(&row, live)?;
+    let host = map_host_row(&row, live, governance_mode)?;
     Ok(ok_json(&req_id, host))
 }
 
@@ -248,11 +257,11 @@ pub async fn delete_host(
     ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let node_target = node_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.delete", &node_target)),
     )
     .await?;
@@ -290,11 +299,11 @@ pub async fn delete_host(
         return Err(AppError::new(ErrorCode::NotFound, "host not found"));
     };
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("host.delete", &node_target)),
     )
     .await?;
@@ -306,7 +315,7 @@ pub async fn delete_host(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "host.deleted",
             target_type: "node",
             target_id: &node_id.to_string(),
@@ -331,6 +340,7 @@ pub async fn delete_host(
 fn map_host_row(
     row: &sqlx::postgres::PgRow,
     live: Option<LiveNodeTelemetry>,
+    governance_mode: GovernanceMode,
 ) -> Result<HostSummaryDto, AppError> {
     let node_id = NodeId::from_uuid(row.try_get("id")?);
     let cluster_id = row
@@ -342,6 +352,8 @@ fn map_host_row(
 
     let db_enabled: bool = row.try_get("host_shell_enabled")?;
     let approved: bool = row.try_get("host_shell_approved")?;
+    let script_runner_enabled: bool = row.try_get("script_runner_enabled")?;
+    let file_manager_enabled: bool = row.try_get("file_manager_enabled")?;
 
     Ok(HostSummaryDto {
         id: node_id,
@@ -353,8 +365,11 @@ fn map_host_row(
         agent_version: row.try_get("agent_version")?,
         os_arch: row.try_get("os_arch")?,
         agent_shell_enabled: db_enabled,
-        host_shell_enabled: db_enabled && approved,
+        host_shell_enabled: db_enabled
+            && (approved || governance_mode == GovernanceMode::SoloDevops),
         host_shell_approved: approved,
+        script_runner_enabled,
+        file_manager_enabled,
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
         checked_at: row.try_get("checked_at")?,
         metadata: metadata.0,

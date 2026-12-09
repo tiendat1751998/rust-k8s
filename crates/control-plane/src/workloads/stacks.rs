@@ -28,7 +28,7 @@ use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -449,17 +449,20 @@ pub async fn deploy_stack(
     let has_bind_mounts = parsed.spec.has_bind_mounts();
     let bind_target = format!("{}:{stack_name}", req.node_id);
 
-    if has_bind_mounts {
+    let peek_totp = if has_bind_mounts {
         ctx.ws.require(WorkspaceRole::Admin)?;
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+        StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.deploy_bind_mounts", &bind_target)),
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     let reg_ids: Vec<Uuid> = req
         .registry_ids
@@ -515,18 +518,19 @@ pub async fn deploy_stack(
             "spec_sha256": parsed.spec_sha256,
             "registry_ids": reg_ids,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_DOCKER_STACK_BIND_MOUNT,
             &bind_target,
             &approval_sha,
-            true,
+            peek_totp,
         )
         .await
         {
@@ -536,19 +540,22 @@ pub async fn deploy_stack(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let used_totp = match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.deploy_bind_mounts", &bind_target)),
         )
         .await
         {
-            let _ = tx1.rollback().await;
-            return Err(err);
-        }
-        (true, audit)
+            Ok(s) => s.used_totp,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        (used_totp, audit)
     } else {
         (false, None)
     };
@@ -762,17 +769,20 @@ pub async fn reconcile_stack(
 
     let has_bind_mounts = existing.normalized_spec.has_bind_mounts();
     let target_binding = id.to_string();
-    if has_bind_mounts {
+    let peek_totp = if has_bind_mounts {
         ctx.ws.require(WorkspaceRole::Admin)?;
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+        StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.deploy_bind_mounts", &target_binding)),
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     let reg_ids: Vec<Uuid> = req
         .registry_ids
@@ -809,18 +819,19 @@ pub async fn reconcile_stack(
             "spec_sha256": existing.spec_sha256,
             "registry_ids": reg_ids,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_DOCKER_STACK_BIND_MOUNT,
             &target_binding,
             &approval_sha,
-            true,
+            peek_totp,
         )
         .await
         {
@@ -830,19 +841,22 @@ pub async fn reconcile_stack(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let used_totp = match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.deploy_bind_mounts", &target_binding)),
         )
         .await
         {
-            let _ = tx1.rollback().await;
-            return Err(err);
-        }
-        (true, audit)
+            Ok(s) => s.used_totp,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        (used_totp, audit)
     } else {
         (false, None)
     };
@@ -918,16 +932,19 @@ pub async fn delete_stack(
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
     let target_binding = id.to_string();
-    if query.remove_volumes {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
+    let peek_totp = if query.remove_volumes {
+        StepUpVerified::peek_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.remove_volumes", &target_binding)),
         )
-        .await?;
-    }
+        .await?
+        .used_totp
+    } else {
+        false
+    };
 
     let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let cas_id: Option<Uuid> = sqlx::query_scalar(
@@ -955,18 +972,19 @@ pub async fn delete_stack(
             "stack_id": id,
             "remove_volumes": true,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
             ctx.ws.workspace_id,
             ctx.auth.user_id,
+            ctx.ws.role,
             ctx.req_id.as_uuid(),
             ctx.ip_addr,
             &ctx.headers,
             ACTION_DOCKER_STACK_REMOVE_VOLUMES,
             &target_binding,
             &approval_sha,
-            true,
+            peek_totp,
         )
         .await
         {
@@ -976,19 +994,22 @@ pub async fn delete_stack(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let used_totp = match StepUpVerified::consume_with_governance(
+            &state,
             &ctx.headers,
-            ctx.auth.user_id,
-            ctx.ws.workspace_id,
+            &ctx.auth,
+            ctx.ws,
             Some(("stack.remove_volumes", &target_binding)),
         )
         .await
         {
-            let _ = tx1.rollback().await;
-            return Err(err);
-        }
-        (true, audit)
+            Ok(s) => s.used_totp,
+            Err(err) => {
+                let _ = tx1.rollback().await;
+                return Err(err);
+            }
+        };
+        (used_totp, audit)
     } else {
         (false, None)
     };

@@ -462,10 +462,34 @@ pub async fn check_ws_session_active(target: &WsFencingTarget) -> Result<bool, s
             .execute(&mut *tx)
             .await?;
         let approved: bool = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT host_shell_approved FROM nodes WHERE id = $1 AND workspace_id = $2), false)",
+            "SELECT COALESCE(( \
+                SELECT ( \
+                    n.host_shell_enabled AND ( \
+                        n.host_shell_approved \
+                        OR ( \
+                            w.governance_mode = 'solo_devops' \
+                            AND ( \
+                                EXISTS(SELECT 1 FROM users WHERE id = $3 AND is_active = true AND is_superadmin = true) \
+                                OR EXISTS( \
+                                    SELECT 1 FROM workspace_members wm \
+                                    JOIN users u ON u.id = wm.user_id \
+                                    WHERE wm.workspace_id = $2 \
+                                      AND wm.user_id = $3 \
+                                      AND wm.role = 'admin' \
+                                      AND u.is_active = true \
+                                ) \
+                            ) \
+                        ) \
+                    ) \
+                ) \
+                FROM nodes n \
+                JOIN workspaces w ON w.id = n.workspace_id \
+                WHERE n.id = $1 AND n.workspace_id = $2 \
+            ), false)",
         )
         .bind(node_id.as_uuid())
         .bind(target.workspace_id.as_uuid())
+        .bind(target.user_id.as_uuid())
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

@@ -324,6 +324,9 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
         match begin_workspace_tx(&pool, *ws_id).await {
             Ok(mut tx) => {
                 for table in [
+                    "script_run_targets",
+                    "script_runs",
+                    "script_templates",
                     "gitops_webhook_endpoints",
                     "incident_rca_reports",
                     "pg_ha_clusters",

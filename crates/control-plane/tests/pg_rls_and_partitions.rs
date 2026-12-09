@@ -63,8 +63,11 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "pg_ha_clusters",
         "incident_rca_reports",
         "gitops_webhook_endpoints",
+        "script_templates",
+        "script_runs",
+        "script_run_targets",
     ];
-    assert_eq!(expected_tables.len(), 33);
+    assert_eq!(expected_tables.len(), 36);
     for table in expected_tables {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",

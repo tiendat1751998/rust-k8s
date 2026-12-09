@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_BACKUP_RESTORE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_BACKUP_RESTORE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -122,11 +123,11 @@ pub async fn restore_run(
         .map(str::to_owned);
 
     let restore_target = source_run_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_RESTORE, &restore_target)),
     )
     .await?;
@@ -301,29 +302,30 @@ pub async fn restore_run(
             "target_path_or_db_override": clean_target_override,
             "create_pre_restore_snapshot": create_pre_restore,
         }));
-        consume_four_eyes_defer_audit_in_tx(
+        consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             &state,
             ws.workspace_id,
             auth.user_id,
+            ws.role,
             req_id.as_uuid(),
             ip_addr,
             &headers,
             ACTION_BACKUP_RESTORE,
             &restore_target,
             &payload_sha256,
-            true,
+            peeked.used_totp,
         )
         .await?
     } else {
         None
     };
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some((ACTION_BACKUP_RESTORE, &restore_target)),
     )
     .await?;
@@ -340,7 +342,7 @@ pub async fn restore_run(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "backup_run.restore_dispatched",
             target_type: "backup_run",
             target_id: &restore_run_id.to_string(),

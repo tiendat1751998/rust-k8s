@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_CLUSTER_MUTATE, canonical_payload_sha256, consume_four_eyes_defer_audit_in_tx,
+    ACTION_CLUSTER_MUTATE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
@@ -206,16 +207,20 @@ pub async fn create_cluster(
     let prepared =
         prepare_create_cluster(&payload, &state.config.k8s, effective_k8s_policy(&state))?;
     let is_tunnel = payload.connection_mode == ClusterConnectionMode::AgentTunnel;
-    if is_tunnel {
-        StepUpVerified::peek_for_action_from_headers(
-            &state.ephemeral_tokens,
-            &headers,
-            auth.user_id,
-            ws.workspace_id,
-            Some((ACTION_CLUSTER_MUTATE, name)),
+    let peeked_tunnel = if is_tunnel {
+        Some(
+            StepUpVerified::peek_with_governance(
+                &state,
+                &headers,
+                &auth,
+                ws,
+                Some((ACTION_CLUSTER_MUTATE, name)),
+            )
+            .await?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
 
     let cluster_id = ClusterId::new_v4();
     let (enc_blob, enc_key_ver) = match prepared.raw_creds {
@@ -278,7 +283,7 @@ pub async fn create_cluster(
         }
     };
 
-    let approval_audit = if is_tunnel {
+    let (approval_audit, tunnel_step_up_used) = if is_tunnel {
         let approval_sha = canonical_payload_sha256(&json!({
             "name": name,
             "connection_mode": payload.connection_mode.as_str(),
@@ -286,18 +291,19 @@ pub async fn create_cluster(
             "auth_mode": prepared.auth_mode.as_str(),
             "api_endpoint": prepared.normalized_ep,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx(
+        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx,
             &state,
             ws.workspace_id,
             auth.user_id,
+            ws.role,
             req_id.as_uuid(),
             ip_addr,
             &headers,
             ACTION_CLUSTER_MUTATE,
             name,
             &approval_sha,
-            true,
+            peeked_tunnel.is_some_and(|s| s.used_totp),
         )
         .await
         {
@@ -307,21 +313,24 @@ pub async fn create_cluster(
                 return Err(err);
             }
         };
-        if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-            &state.ephemeral_tokens,
+        let step_up = match StepUpVerified::consume_with_governance(
+            &state,
             &headers,
-            auth.user_id,
-            ws.workspace_id,
+            &auth,
+            ws,
             Some((ACTION_CLUSTER_MUTATE, name)),
         )
         .await
         {
-            let _ = tx.rollback().await;
-            return Err(err);
-        }
-        audit
+            Ok(s) => s,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        (audit, step_up.used_totp)
     } else {
-        None
+        (None, false)
     };
 
     record_audit_event(
@@ -331,7 +340,7 @@ pub async fn create_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: is_tunnel,
+            step_up: tunnel_step_up_used,
             action: "cluster.created",
             target_type: "cluster",
             target_id: &cluster_id.to_string(),
@@ -381,11 +390,11 @@ pub async fn update_cluster(
         }
     }
 
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked_upd = StepUpVerified::peek_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_CLUSTER_MUTATE, &cluster_target)),
     )
     .await?;
@@ -617,18 +626,19 @@ pub async fn update_cluster(
         "auth_mode": prepared.auth_mode.as_str(),
         "api_endpoint": prepared.normalized_ep,
     }));
-    let approval_audit = match consume_four_eyes_defer_audit_in_tx(
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
         &mut tx,
         &state,
         ctx.ws.workspace_id,
         ctx.auth.user_id,
+        ctx.ws.role,
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
         ACTION_CLUSTER_MUTATE,
         &cluster_target,
         &approval_sha,
-        true,
+        peeked_upd.used_totp,
     )
     .await
     {
@@ -639,18 +649,21 @@ pub async fn update_cluster(
         }
     };
 
-    if let Err(err) = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = match StepUpVerified::consume_with_governance(
+        &state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((ACTION_CLUSTER_MUTATE, &cluster_target)),
     )
     .await
     {
-        let _ = tx.rollback().await;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &mut tx,
@@ -659,7 +672,7 @@ pub async fn update_cluster(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "cluster.updated",
             target_type: "cluster",
             target_id: &cluster_target,
@@ -815,11 +828,11 @@ pub async fn delete_cluster(
     ws.require(WorkspaceRole::Admin)?;
     let cluster_id: ClusterId = raw_id.parse()?;
     let cluster_target = cluster_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    StepUpVerified::peek_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("cluster.delete", &cluster_target)),
     )
     .await?;
@@ -837,11 +850,11 @@ pub async fn delete_cluster(
         return Err(AppError::new(ErrorCode::NotFound, "cluster not found"));
     };
 
-    let _step_up = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = StepUpVerified::consume_with_governance(
+        &state,
         &headers,
-        auth.user_id,
-        ws.workspace_id,
+        &auth,
+        ws,
         Some(("cluster.delete", &cluster_target)),
     )
     .await?;
@@ -853,7 +866,7 @@ pub async fn delete_cluster(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "cluster.deleted",
             target_type: "cluster",
             target_id: &cluster_id.to_string(),

@@ -82,9 +82,20 @@ pub enum WsScope {
 struct WsTicketMetadata {
     scope: WsScope,
     step_up_verified: bool,
+    #[serde(default)]
+    solo_admin_authorized: bool,
     is_superadmin: bool,
     #[serde(default)]
     target_id: Option<String>,
+}
+
+/// Decoded single-use WebSocket ticket claims including Solo DevOps admin authorization flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumedWsTicket {
+    pub auth_user: AuthUser,
+    pub step_up_verified: bool,
+    pub solo_admin_authorized: bool,
+    pub target_id: Option<String>,
 }
 
 fn sign_jwt(keys: &JwtKeys, claims: &JwtClaims) -> Result<String, AppError> {
@@ -401,6 +412,36 @@ pub async fn issue_ws_ticket_with_ttl(
     target_id: Option<&str>,
     ttl_secs: u64,
 ) -> Result<String, AppError> {
+    issue_ws_ticket_with_governance(
+        state,
+        user_id,
+        is_superadmin,
+        workspace_id,
+        session_id,
+        scope,
+        step_up_verified,
+        false,
+        target_id,
+        ttl_secs,
+    )
+    .await
+}
+
+/// Issues a single-use WebSocket ticket carrying explicit `step_up_verified` and `solo_admin_authorized` flags.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip(state, target_id), fields(user_id = %user_id, workspace_id = %workspace_id, ?scope, step_up_verified, solo_admin_authorized, ttl_secs))]
+pub async fn issue_ws_ticket_with_governance(
+    state: &AppState,
+    user_id: UserId,
+    is_superadmin: bool,
+    workspace_id: WorkspaceId,
+    session_id: Option<Uuid>,
+    scope: WsScope,
+    step_up_verified: bool,
+    solo_admin_authorized: bool,
+    target_id: Option<&str>,
+    ttl_secs: u64,
+) -> Result<String, AppError> {
     let normalized_target = target_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -416,6 +457,7 @@ pub async fn issue_ws_ticket_with_ttl(
     let metadata = serde_json::to_value(WsTicketMetadata {
         scope,
         step_up_verified,
+        solo_admin_authorized,
         is_superadmin,
         target_id: normalized_target,
     })
@@ -445,6 +487,22 @@ pub async fn consume_ws_ticket(
     expected_scope: WsScope,
     workspace_id: WorkspaceId,
 ) -> Result<(AuthUser, bool, Option<String>), AppError> {
+    let consumed = consume_ws_ticket_detailed(state, ticket, expected_scope, workspace_id).await?;
+    Ok((
+        consumed.auth_user,
+        consumed.step_up_verified,
+        consumed.target_id,
+    ))
+}
+
+/// Atomically consumes a `30s` WebSocket ticket and returns full governance/step-up metadata.
+#[tracing::instrument(skip(state, ticket), fields(?expected_scope, workspace_id = %workspace_id))]
+pub async fn consume_ws_ticket_detailed(
+    state: &AppState,
+    ticket: &str,
+    expected_scope: WsScope,
+    workspace_id: WorkspaceId,
+) -> Result<ConsumedWsTicket, AppError> {
     let payload = state
         .ephemeral_tokens
         .consume_async(ticket, EphemeralTokenKind::WsTicket)
@@ -483,7 +541,12 @@ pub async fn consume_ws_ticket(
         session_id: ticket_sid,
         token_session_id: ticket_sid,
     };
-    Ok((auth_user, meta.step_up_verified, meta.target_id))
+    Ok(ConsumedWsTicket {
+        auth_user,
+        step_up_verified: meta.step_up_verified,
+        solo_admin_authorized: meta.solo_admin_authorized,
+        target_id: meta.target_id,
+    })
 }
 
 /// Active Ed25519 signing key (`signing_kid`) and multi-key `kid -> VerifyingKey` ring.

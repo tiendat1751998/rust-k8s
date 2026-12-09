@@ -22,7 +22,8 @@ use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_HOST_SYSTEMD_STOP, ACTION_K8S_RESCUE_REMEDIATE, canonical_payload_sha256,
-    consume_four_eyes_defer_audit_in_tx, consume_mandatory_four_eyes_defer_audit_in_tx,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -193,11 +194,11 @@ async fn begin_leased_mutation_tx(
     start_metadata: Value,
 ) -> Result<AcquiredLease, AppError> {
     let node_str = node_id.to_string();
-    StepUpVerified::peek_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let peeked = StepUpVerified::peek_with_governance(
+        state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((step_up_action, &node_str)),
     )
     .await?;
@@ -211,18 +212,19 @@ async fn begin_leased_mutation_tx(
             action_const,
             payload_sha256,
         } => {
-            consume_four_eyes_defer_audit_in_tx(
+            consume_four_eyes_defer_audit_in_tx_with_governance(
                 &mut tx,
                 state,
                 ctx.ws.workspace_id,
                 ctx.auth.user_id,
+                ctx.ws.role,
                 ctx.req_id.as_uuid(),
                 ctx.ip_addr,
                 &ctx.headers,
                 action_const,
                 &node_str,
                 &payload_sha256,
-                true,
+                peeked.used_totp,
             )
             .await?
         }
@@ -230,17 +232,18 @@ async fn begin_leased_mutation_tx(
             action_const,
             payload_sha256,
         } => Some(
-            consume_mandatory_four_eyes_defer_audit_in_tx(
+            consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
                 &mut tx,
                 ctx.ws.workspace_id,
                 ctx.auth.user_id,
+                ctx.ws.role,
                 ctx.req_id.as_uuid(),
                 ctx.ip_addr,
                 &ctx.headers,
                 action_const,
                 &node_str,
                 &payload_sha256,
-                true,
+                peeked.used_totp,
             )
             .await?,
         ),
@@ -263,21 +266,24 @@ async fn begin_leased_mutation_tx(
         ));
     }
 
-    let step_res = StepUpVerified::consume_for_action_from_headers(
-        &state.ephemeral_tokens,
+    let step_up = match StepUpVerified::consume_with_governance(
+        state,
         &ctx.headers,
-        ctx.auth.user_id,
-        ctx.ws.workspace_id,
+        &ctx.auth,
+        ctx.ws,
         Some((step_up_action, &node_str)),
     )
-    .await;
-    if let Err(err) = step_res {
-        if let Err(rb_err) = tx.rollback().await {
-            tracing::warn!(error = ?rb_err, "rollback failed after step-up consume error");
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "rollback failed after step-up consume error");
+            }
+            release_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err);
         }
-        release_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
-        return Err(err);
-    }
+    };
 
     if let Some(audit) = four_eyes_audit
         && let Err(err) = audit
@@ -298,7 +304,7 @@ async fn begin_leased_mutation_tx(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: start_audit_action,
             target_type: "node",
             target_id: &node_str,

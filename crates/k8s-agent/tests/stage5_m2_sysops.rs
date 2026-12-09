@@ -1904,3 +1904,89 @@ async fn unix_real_child_signal_host_process_delivers_sigterm() {
     let status = child.wait().expect("reap signaled child");
     assert!(!status.success(), "child should terminate from SIGTERM");
 }
+
+#[cfg(all(unix, feature = "test-support"))]
+#[tokio::test]
+async fn unix_reboot_required_pkgs_follows_symlinked_var_run_parent_but_refuses_symlink_leaf() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDirGuard::new("sysops-var-run-symlink");
+    let run_dir = dir.path().join("run");
+    let var_run_link = dir.path().join("var_run");
+    fs::create_dir_all(&run_dir).unwrap();
+    symlink(&run_dir, &var_run_link).unwrap();
+
+    fs::write(
+        run_dir.join("reboot-required"),
+        "*** System restart required ***\n",
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("reboot-required.pkgs"),
+        "linux-image-6.8\nopenssl\n",
+    )
+    .unwrap();
+
+    let apt_noop = compile_rust_shim(
+        dir.path(),
+        "apt_noop_var_run",
+        "fn main() { println!(\"Listing... Done\"); }",
+    );
+    let mut vars = base_sysops_vars(dir.path(), true);
+    for (k, v) in &mut vars {
+        if k == "AGENT_SYSOPS_REBOOT_REQUIRED_PATH" {
+            *v = var_run_link
+                .join("reboot-required")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    vars.push((
+        "AGENT_SYSOPS_APT_BIN".to_owned(),
+        apt_noop.to_string_lossy().into_owned(),
+    ));
+
+    let cfg = AgentConfig::from_vars(vars).unwrap();
+    let disp = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+
+    // 1. Reading through symlinked parent (`var_run -> run`) succeeds for regular leaf file.
+    let resp1 = disp
+        .handle_command(
+            0,
+            AgentCommand::ListHostPackages(ListHostPackagesRequest {}),
+            tx.clone(),
+        )
+        .await;
+    match resp1 {
+        AgentResponse::HostPackagesSnapshot(snap) => {
+            assert!(snap.reboot_required);
+            assert_eq!(
+                snap.reboot_required_pkgs,
+                vec!["linux-image-6.8", "openssl"]
+            );
+        }
+        other => panic!("expected HostPackagesSnapshot, got {other:?}"),
+    }
+
+    // 2. Replacing leaf `reboot-required.pkgs` with a symlink MUST be refused (`O_NOFOLLOW`).
+    let outside = dir.path().join("outside_secret.txt");
+    fs::write(&outside, "leaked-package\n").unwrap();
+    fs::remove_file(run_dir.join("reboot-required.pkgs")).unwrap();
+    symlink(&outside, run_dir.join("reboot-required.pkgs")).unwrap();
+
+    let resp2 = disp
+        .handle_command(
+            0,
+            AgentCommand::ListHostPackages(ListHostPackagesRequest {}),
+            tx,
+        )
+        .await;
+    match resp2 {
+        AgentResponse::HostPackagesSnapshot(snap) => {
+            assert!(snap.reboot_required);
+            assert!(snap.reboot_required_pkgs.is_empty());
+        }
+        other => panic!("expected HostPackagesSnapshot, got {other:?}"),
+    }
+}

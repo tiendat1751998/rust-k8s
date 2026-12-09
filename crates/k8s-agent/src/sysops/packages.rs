@@ -306,10 +306,12 @@ fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
 
         let parent = path.parent()?;
         let name = path.file_name()?;
+        // Allow symlinked parent dirs (Ubuntu 24.04 / Debian 13 symlink `/var/run -> /run`),
+        // while keeping `OFlags::NOFOLLOW` + `fstat` RegularFile check on the leaf file below.
         let dir_fd = openat(
             CWD,
             parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .ok()?;

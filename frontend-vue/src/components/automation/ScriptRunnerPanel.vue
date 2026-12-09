@@ -95,7 +95,8 @@ let runController: AbortController | null = null;
 let inspectController: AbortController | null = null;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollEpoch = 0;
-let actionEpoch = 0;
+let runEpoch = 0;
+let inspectEpoch = 0;
 let shaEpoch = 0;
 let awaitingStepUp = false;
 let unmounted = false;
@@ -180,13 +181,16 @@ function stopPolling(): void {
 }
 
 function abortActiveRequests(): void {
-  actionEpoch += 1;
+  runEpoch += 1;
+  inspectEpoch += 1;
   runController?.abort();
   runController = null;
+  running.value = false;
   inspectController?.abort();
   inspectController = null;
   listController?.abort();
   listController = null;
+  loadingLists.value = false;
   stopPolling();
   cancelPendingStepUp();
 }
@@ -225,7 +229,10 @@ async function refreshAll(): Promise<void> {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to load script templates and run history.';
     }
   } finally {
-    loadingLists.value = false;
+    if (listController === ctrl) {
+      listController = null;
+      loadingLists.value = false;
+    }
   }
 }
 
@@ -350,7 +357,7 @@ async function handleDeleteTemplate(tpl: ScriptTemplateDto): Promise<void> {
 
 async function handleRunScript(): Promise<void> {
   if (!canRun.value) return;
-  const myEpoch = ++actionEpoch;
+  const myEpoch = ++runEpoch;
   runController?.abort();
   const ctrl = new AbortController();
   runController = ctrl;
@@ -370,7 +377,7 @@ async function handleRunScript(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken || unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
+    if (!stepUpToken || unmounted || myEpoch !== runEpoch || ctrl.signal.aborted) return;
 
     const res = await runHostScript(
       {
@@ -388,7 +395,7 @@ async function handleRunScript(): Promise<void> {
         signal: ctrl.signal,
       },
     );
-    if (unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
+    if (unmounted || myEpoch !== runEpoch || ctrl.signal.aborted) return;
     approvalRequestId.value = '';
     activeRun.value = res.data;
     upsertRecentRun(res.data);
@@ -396,11 +403,14 @@ async function handleRunScript(): Promise<void> {
       startPollingRun(res.data.id);
     }
   } catch (err) {
-    if (!unmounted && myEpoch === actionEpoch && !isAbortError(err)) {
+    if (!unmounted && myEpoch === runEpoch && !isAbortError(err)) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to start multi-host script run.';
     }
   } finally {
-    if (myEpoch === actionEpoch) running.value = false;
+    if (runController === ctrl) {
+      runController = null;
+      running.value = false;
+    }
   }
 }
 
@@ -423,22 +433,24 @@ async function handleCancelRun(): Promise<void> {
 
 async function inspectHistoryRun(runId: string): Promise<void> {
   stopPolling();
-  const myEpoch = ++actionEpoch;
+  const myEpoch = ++inspectEpoch;
   inspectController?.abort();
   const ctrl = new AbortController();
   inspectController = ctrl;
   errorMessage.value = null;
   try {
     const res = await getScriptRun(runId, ctrl.signal);
-    if (unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
+    if (unmounted || myEpoch !== inspectEpoch || ctrl.signal.aborted) return;
     activeRun.value = res.data;
     if (!isTerminalScriptRunStatus(res.data.status)) {
       startPollingRun(res.data.id);
     }
   } catch (err) {
-    if (!unmounted && myEpoch === actionEpoch && !isAbortError(err)) {
+    if (!unmounted && myEpoch === inspectEpoch && !isAbortError(err)) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to load script run details.';
     }
+  } finally {
+    if (inspectController === ctrl) inspectController = null;
   }
 }
 

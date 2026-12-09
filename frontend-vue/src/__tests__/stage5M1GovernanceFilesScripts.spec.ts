@@ -1266,6 +1266,28 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
           });
         }
         if (url.includes('/api/v1/automation/scripts/runs') && method === 'GET') {
+          if (url.includes(RUN_ID_A)) {
+            return jsonRes({
+              data: {
+                id: RUN_ID_A,
+                workspace_id: WS_ID,
+                template_id: TPL_ID,
+                name: 'App Check',
+                shell: 'bash',
+                script_sha256: 'b'.repeat(64),
+                timeout_secs: 45,
+                working_dir: null,
+                status: 'succeeded',
+                target_count: 1,
+                succeeded_count: 1,
+                failed_count: 0,
+                started_by: 'u-admin-1',
+                started_at: '2026-12-09T10:00:00Z',
+                finished_at: '2026-12-09T10:00:01Z',
+                targets: [],
+              },
+            });
+          }
           if (url.includes(RUN_ID_B)) {
             pollCalls += 1;
           }
@@ -1357,7 +1379,63 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
       await flushPromises();
       expect(sentRunBodies[0]).toMatchObject({ template_id: TPL_ID, working_dir: '' });
 
-      // Run #2: unmount while POST /run is STILL IN FLIGHT, then resolve -> MUST NOT start 1s polling!
+      // Run #2: click Inspect on a history row while POST /run is IN FLIGHT -> button MUST NOT stay stuck disabled!
+      await panel.find('[data-testid="scripts-run-btn"]').trigger('click');
+      await nextTick();
+      app.confirmSoloDirect();
+      await flushPromises();
+      expect(resolveInFlightRun).not.toBeNull();
+      const resolveRun2 = resolveInFlightRun!;
+      resolveInFlightRun = null;
+
+      await panel.find(`[data-testid="scripts-inspect-run-${RUN_ID_A}"]`).trigger('click');
+      await flushPromises();
+      resolveRun2(
+        jsonRes(
+          {
+            data: {
+              id: RUN_ID_A,
+              workspace_id: WS_ID,
+              template_id: TPL_ID,
+              name: 'App Check',
+              shell: 'bash',
+              script_sha256: 'b'.repeat(64),
+              timeout_secs: 45,
+              working_dir: null,
+              status: 'succeeded',
+              target_count: 1,
+              succeeded_count: 1,
+              failed_count: 0,
+              started_by: 'u-admin-1',
+              started_at: '2026-12-09T10:00:00Z',
+              finished_at: '2026-12-09T10:00:01Z',
+              targets: [],
+            },
+          },
+          202,
+        ),
+      );
+      await flushPromises();
+      await nextTick();
+      expect((panel.find('[data-testid="scripts-run-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+
+      // Run #3: switch workspace while POST /run is IN FLIGHT -> resets running=false cleanly
+      await panel.find('[data-testid="scripts-run-btn"]').trigger('click');
+      await nextTick();
+      app.confirmSoloDirect();
+      await flushPromises();
+      expect(resolveInFlightRun).not.toBeNull();
+      const resolveRun3 = resolveInFlightRun!;
+      resolveInFlightRun = null;
+      await panel.setProps({ workspaceId: 'cccccccc-1111-4222-8333-444444444444' });
+      await flushPromises();
+      await panel.find('[data-testid="scripts-select-ready-btn"]').trigger('click');
+      await nextTick();
+      expect((panel.find('[data-testid="scripts-run-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+      resolveRun3(jsonRes({ data: { id: RUN_ID_B, status: 'running', targets: [] } }, 202));
+      await flushPromises();
+
+      // Run #4: unmount while POST /run is STILL IN FLIGHT, then resolve -> MUST NOT start 1s polling!
       await panel.find('[data-testid="scripts-run-btn"]').trigger('click');
       await nextTick();
       app.confirmSoloDirect();

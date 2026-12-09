@@ -490,7 +490,10 @@ watch(
     dirEpoch += 1;
     uploadShaEpoch += 1;
     dirController?.abort();
+    dirController = null;
     opController?.abort();
+    opController = null;
+    loading.value = false;
     cancelPendingStepUp();
     listing.value = null;
     editingFilePath.value = null;

@@ -68,16 +68,14 @@ function classifyPosture(
   metric: HostMapMetric,
   value: number | null,
 ): HostMapPosture {
-  if (nodeStatus !== NODE_STATUS.ONLINE || value === null || !Number.isFinite(value)) {
+  if (nodeStatus === NODE_STATUS.OFFLINE || value === null || !Number.isFinite(value)) {
     return HOST_MAP_POSTURE.OFFLINE;
   }
-  if (metric === HOST_MAP_METRIC.RTT) {
-    if (value > 200) return HOST_MAP_POSTURE.DANGER;
-    if (value >= 80) return HOST_MAP_POSTURE.WARNING;
-    return HOST_MAP_POSTURE.HEALTHY;
-  }
-  if (value >= 90) return HOST_MAP_POSTURE.DANGER;
-  if (value >= 70) return HOST_MAP_POSTURE.WARNING;
+  const isDanger = metric === HOST_MAP_METRIC.RTT ? value > 200 : value >= 90;
+  if (isDanger) return HOST_MAP_POSTURE.DANGER;
+  if (nodeStatus === NODE_STATUS.DEGRADED) return HOST_MAP_POSTURE.WARNING;
+  const isWarning = metric === HOST_MAP_METRIC.RTT ? value >= 80 : value >= 70;
+  if (isWarning) return HOST_MAP_POSTURE.WARNING;
   return HOST_MAP_POSTURE.HEALTHY;
 }
 
@@ -91,7 +89,10 @@ const tiles = computed<HostMapTile[]>(() =>
     const memPct = isOffline ? null : computeRatioPct(node.mem_used_bytes, node.mem_total_bytes);
     const diskPct = isOffline ? null : computeRatioPct(node.disk_used_bytes, node.disk_total_bytes);
     const rttMs =
-      !isOffline && typeof node.tunnel_rtt_ms === 'number' && Number.isFinite(node.tunnel_rtt_ms)
+      !isOffline &&
+      typeof node.tunnel_rtt_ms === 'number' &&
+      Number.isFinite(node.tunnel_rtt_ms) &&
+      node.tunnel_rtt_ms >= 0
         ? node.tunnel_rtt_ms
         : null;
 
@@ -255,7 +256,7 @@ const tiles = computed<HostMapTile[]>(() =>
 .fill-by-label { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .hostmap-legend { display: inline-flex; align-items: center; gap: 10px; font-size: 10.5px; color: var(--text-muted); }
 .legend-chip { display: inline-flex; align-items: center; gap: 4px; }
-.hostmap-body { padding: 12px 16px; flex: 1; }
+.hostmap-body { padding: 12px 16px; flex: 1; max-height: 280px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--color-border-strong) transparent; }
 .hostmap-skeleton-grid,
 .hostmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
 .hostmap-tile {

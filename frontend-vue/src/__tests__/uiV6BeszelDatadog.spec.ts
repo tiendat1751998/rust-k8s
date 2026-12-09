@@ -25,6 +25,8 @@ const NODE_HEALTHY = '11111111-1111-4222-8333-444444444401';
 const NODE_WARN = '11111111-1111-4222-8333-444444444402';
 const NODE_CRIT = '11111111-1111-4222-8333-444444444403';
 const NODE_OFFLINE = '11111111-1111-4222-8333-444444444404';
+const NODE_DEGRADED_LOW = '11111111-1111-4222-8333-444444444405';
+const NODE_DEGRADED_CRIT = '11111111-1111-4222-8333-444444444406';
 
 const jsonRes = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -165,21 +167,51 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
         disk_total_bytes: null,
         tunnel_rtt_ms: null,
       }),
+      makeNode(NODE_DEGRADED_LOW, 'k8s-deg-05', {
+        runtime_kind: 'kubernetes',
+        status: 'degraded',
+        cpu_pct: 28.0,
+        mem_used_bytes: 4 * 1024 ** 3,
+        mem_total_bytes: 16 * 1024 ** 3,
+        disk_used_bytes: 20 * 1024 ** 3,
+        disk_total_bytes: 100 * 1024 ** 3,
+        tunnel_rtt_ms: 15,
+      }),
+      makeNode(NODE_DEGRADED_CRIT, 'k8s-deg-hot-06', {
+        runtime_kind: 'kubernetes',
+        status: 'degraded',
+        cpu_pct: 94.0,
+        mem_used_bytes: 4 * 1024 ** 3,
+        mem_total_bytes: 16 * 1024 ** 3,
+        disk_used_bytes: 20 * 1024 ** 3,
+        disk_total_bytes: 100 * 1024 ** 3,
+        tunnel_rtt_ms: -5, // negative RTT boundary -> unmeasured '--' / offline slate
+      }),
     ];
 
     const wrapper = mount(FleetHostMapCard, {
       props: { nodes, loading: false },
     });
 
-    // CPU active by default: healthy, warning, danger, offline
+    // CPU active by default: healthy, warning, danger, offline, degraded-low->warning, degraded-crit->danger
     const tiles = () => wrapper.findAll('[data-testid="host-map-tile"]');
-    expect(tiles()).toHaveLength(4);
+    expect(tiles()).toHaveLength(6);
     expect(tiles().map((t) => t.attributes('data-posture'))).toEqual([
       'healthy',
       'warning',
       'danger',
       'offline',
+      'warning',
+      'danger',
     ]);
+    expect(tiles()[4].classes()).toContain('is-warning');
+    expect(tiles()[4].classes()).not.toContain('is-offline');
+    expect(tiles()[4].find('.dot-warning').exists()).toBe(true);
+    expect(tiles()[4].find('.dot-neutral').exists()).toBe(false);
+    expect(tiles()[5].classes()).toContain('is-danger');
+    expect(tiles()[5].classes()).not.toContain('is-offline');
+    expect(tiles()[5].find('.dot-danger').exists()).toBe(true);
+
     // Each tile carries 3 Beszel mini-bars (CPU, MEM, DISK)
     expect(tiles()[0].findAll('[role="meter"]')).toHaveLength(3);
     expect(tiles()[3].text()).toContain('--');
@@ -191,6 +223,8 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
       'healthy',
       'warning',
       'offline',
+      'warning',
+      'warning',
     ]);
 
     // Switch metric -> DISK
@@ -200,17 +234,22 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
       'healthy',
       'danger',
       'offline',
+      'warning',
+      'warning',
     ]);
 
-    // Switch metric -> RTT
+    // Switch metric -> RTT (negative RTT -5 renders -- and offline slate)
     await wrapper.find(`[data-testid="host-map-metric-${HOST_MAP_METRIC.RTT}"]`).trigger('click');
     expect(tiles().map((t) => t.attributes('data-posture'))).toEqual([
       'healthy',
       'warning',
       'danger',
       'offline',
+      'warning',
+      'offline',
     ]);
     expect(tiles()[0].text()).toContain('14 ms');
+    expect(tiles()[5].text()).toContain('--');
 
     // Click tile emits inspect(node)
     await tiles()[1].trigger('click');
@@ -232,6 +271,7 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
   it('SaturationTrendsCanvas computes auto-headroom percentage scales, draws 4 gradient area series, and toggles clickable legend series', async () => {
     // Boundary & adversarial scale checks
     expect(computePctScaleRange(null, null, null)).toEqual([0, 35]);
+    expect(computePctScaleRange(null, null, undefined)).toEqual([0, 35]);
     expect(computePctScaleRange(null, 0, Number.NaN)).toEqual([0, 35]);
     expect(computePctScaleRange(null, 0, -5)).toEqual([0, 35]);
     expect(computePctScaleRange(null, 0, 0)).toEqual([0, 35]);
@@ -300,11 +340,28 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
       await legendBtns[0].trigger('click');
       expect(legendBtns[0].attributes('aria-pressed')).toBe('true');
 
-      // Theme switch + compact rebuild keeps visibility intact and unmounts cleanly
+      // Theme switch + compact true -> false rebuild keeps visibility synced in rebuilt uPlot & DOM
       const app = useAppStore();
       app.setTheme(THEME_MODE.LIGHT);
       await flushPromises();
       expect(legendBtns[2].attributes('aria-pressed')).toBe('false');
+
+      const beforeCompactOn = gradientCalls;
+      await wrap.setProps({ compact: true });
+      await flushPromises();
+      expect(wrap.find('.u-wrap').attributes('style')).toContain('height: 128px');
+      expect(legendBtns[2].attributes('aria-pressed')).toBe('false');
+      expect(gradientCalls - beforeCompactOn).toBe(3);
+
+      const beforeCompactOff = gradientCalls;
+      await wrap.setProps({ compact: false });
+      await flushPromises();
+      expect(wrap.find('.u-wrap').attributes('style')).toContain('height: 184px');
+      expect(legendBtns[2].attributes('aria-pressed')).toBe('false');
+      expect(gradientCalls - beforeCompactOff).toBe(3);
+
+      await legendBtns[2].trigger('click');
+      expect(legendBtns[2].attributes('aria-pressed')).toBe('true');
 
       wrap.unmount();
     } finally {
@@ -323,6 +380,8 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
           { key: 'explicit', label: 'Throughput', value: '12 MB/s', accent: 'teal', sparkline: [2, 5, 4, 8] },
           { key: 'err', label: 'Alerts', value: 2, tone: 'danger' },
           { key: 'warn', label: 'Degraded', value: 1, tone: 'warning' },
+          { key: 'outage', label: 'Nodes Online', value: '0 / 4', tone: 'danger', accent: 'emerald' },
+          { key: 'degraded_strip', label: 'Nodes Partial', value: '2 / 4', tone: 'warning', accent: 'emerald' },
           { key: 'ok', label: 'Healthy', value: '4 / 4', tone: 'success' },
           { key: 'ratio', label: 'Coverage', value: '100%', tone: 'neutral', ratio: 100, ratioTone: 'emerald' },
           { key: 'def', label: 'Avg CPU', value: '24%', tone: 'neutral' },
@@ -333,6 +392,8 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
     const items = strip.findAll('.summary-item');
     expect(items.map((el) => el.attributes('data-accent'))).toEqual([
       'teal',
+      'rose',
+      'amber',
       'rose',
       'amber',
       'emerald',

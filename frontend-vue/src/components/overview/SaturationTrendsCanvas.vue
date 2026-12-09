@@ -14,7 +14,7 @@ export function computeNetScaleRange(
 export function computePctScaleRange(
   _u: unknown,
   _min: number | null,
-  max: number | null,
+  max: number | null | undefined,
 ): [number, number] {
   const safeMax = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 0;
   const ceiling = Math.min(100, Math.max(35, Math.ceil((safeMax * 1.35) / 10) * 10));
@@ -614,8 +614,14 @@ onUnmounted(() => {
   background-color: var(--bg-btn-tonal-hover);
 }
 .leg-item.legend-toggle-btn.is-hidden {
-  opacity: 0.48;
+  color: var(--text-muted);
   text-decoration: line-through;
+}
+.leg-item.legend-toggle-btn.is-hidden .leg-v {
+  color: var(--text-muted);
+}
+.leg-item.legend-toggle-btn.is-hidden .status-dot-6px {
+  opacity: 0.32;
 }
 .leg-k { color: var(--text-muted); }
 .leg-v { color: var(--text-primary); font-weight: 600; }
@@ -648,6 +654,8 @@ onUnmounted(() => {
 @media (max-width: 767.98px) {
   .desktop-chart,
   .trends-legend { display: none; }
+  .trends-stats { gap: 4px 12px; }
+  .trends-stat { padding: 0; border-left: 0; }
   .trends-range-pills {
     min-height: 44px;
     padding: 4px;

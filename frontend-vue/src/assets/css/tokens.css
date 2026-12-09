@@ -43,13 +43,13 @@
   --border-interactive-hover: rgba(56, 189, 248, 0.45);
   --border-glow-sky: rgba(56, 189, 248, 0.36);
 
-  /* Brand & Ocean-Blue Primary CTA (0% purple/violet/indigo; #ffffff on #0284c7->#0369a1 >= 4.92:1 AA) */
+  /* Brand & Ocean-Blue Primary CTA (0% purple/violet/indigo; #ffffff on #0369a1->#075985 >= 5.93:1 AA, hover #0277b5->#0369a1 >= 4.91:1 AA) */
   --color-primary: #38bdf8;
   --color-primary-hover: #7dd3fc;
   --color-primary-contrast: #ffffff;
   --color-primary-subtle: rgba(14, 165, 233, 0.15);
-  --bg-btn-primary: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
-  --bg-btn-primary-hover: linear-gradient(180deg, #0ea5e9 0%, #0284c7 100%);
+  --bg-btn-primary: linear-gradient(180deg, #0369a1 0%, #075985 100%);
+  --bg-btn-primary-hover: linear-gradient(180deg, #0277b5 0%, #0369a1 100%);
   --bg-btn-primary-disabled: rgba(30, 58, 95, 0.48);
   --text-btn-primary-disabled: rgba(203, 213, 225, 0.48);
   --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 2px 10px rgba(2, 132, 199, 0.34);
@@ -213,7 +213,7 @@
   --ui-info: #38bdf8;
   --ui-success: #10b981;
   --ui-warning: #f59e0b;
-  --ui-error: #f43f5e;
+  --ui-error: #fb7185;
 
   --ui-color-primary-50: #f0f9ff;
   --ui-color-primary-100: #e0f2fe;
@@ -307,13 +307,13 @@
   --border-interactive-hover: #0284c7;
   --border-glow-sky: rgba(2, 132, 199, 0.30);
 
-  /* Brand & Ocean-Blue Primary CTA (WCAG 2.2 AA; 0% purple/indigo) */
+  /* Brand & Ocean-Blue Primary CTA (WCAG 2.2 AA; #ffffff on #0369a1->#075985 >= 5.93:1 AA, hover >= 7.56:1 AA; 0% purple/indigo) */
   --color-primary: #0369a1;
   --color-primary-hover: #075985;
   --color-primary-contrast: #ffffff;
   --color-primary-subtle: rgba(2, 132, 199, 0.10);
-  --bg-btn-primary: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
-  --bg-btn-primary-hover: linear-gradient(180deg, #0369a1 0%, #075985 100%);
+  --bg-btn-primary: linear-gradient(180deg, #0369a1 0%, #075985 100%);
+  --bg-btn-primary-hover: linear-gradient(180deg, #075985 0%, #0c4a6e 100%);
   --bg-btn-primary-disabled: rgba(148, 163, 184, 0.24);
   --text-btn-primary-disabled: rgba(51, 65, 85, 0.56);
   --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px rgba(2, 132, 199, 0.24);
@@ -327,7 +327,7 @@
   --text-muted: #475569;
 
   /* Canonical Semantic Statuses */
-  --color-status-online: #047857;
+  --color-status-online: #065f46;
   --color-status-online-bg: rgba(5, 150, 105, 0.11);
   --color-status-warning: #92400e;
   --color-status-warning-bg: rgba(217, 119, 6, 0.11);
@@ -357,11 +357,11 @@
 
   --bg-pill-teal: rgba(15, 118, 110, 0.10);
   --border-pill-teal: rgba(15, 118, 110, 0.25);
-  --fg-pill-teal: #0f766e;
+  --fg-pill-teal: #115e59;
 
   --bg-pill-emerald: rgba(5, 150, 105, 0.10);
   --border-pill-emerald: rgba(5, 150, 105, 0.25);
-  --fg-pill-emerald: #047857;
+  --fg-pill-emerald: #065f46;
 
   --bg-pill-amber: rgba(217, 119, 6, 0.10);
   --border-pill-amber: rgba(217, 119, 6, 0.26);
@@ -387,11 +387,11 @@
   --color-badge-k8s-fg: #0369a1;
   --color-badge-k8s-bg: rgba(2, 132, 199, 0.09);
   --color-badge-k8s-border: rgba(2, 132, 199, 0.25);
-  --color-badge-agent-fg: #047857;
-  --color-badge-agent-text: #047857;
+  --color-badge-agent-fg: #065f46;
+  --color-badge-agent-text: #065f46;
   --color-badge-agent-bg: rgba(4, 120, 87, 0.09);
   --color-badge-agent-border: rgba(4, 120, 87, 0.25);
-  --color-badge-docker-fg: #0f766e;
+  --color-badge-docker-fg: #115e59;
   --color-badge-docker-bg: rgba(15, 118, 110, 0.09);
   --color-badge-docker-border: rgba(15, 118, 110, 0.25);
 
@@ -438,9 +438,9 @@
   --ui-text-inverted: #ffffff;
 
   --ui-primary: #0369a1;
-  --ui-secondary: #0f766e;
-  --ui-info: #0284c7;
-  --ui-success: #047857;
+  --ui-secondary: #115e59;
+  --ui-info: #0369a1;
+  --ui-success: #065f46;
   --ui-warning: #92400e;
   --ui-error: #be123c;
 

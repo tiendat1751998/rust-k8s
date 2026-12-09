@@ -83,9 +83,9 @@ function resolveRatioTone(item: SummaryStripItem): MetricBarTone {
 }
 
 function resolveAccent(item: SummaryStripItem): SummaryStripAccent {
-  if (item.accent) return item.accent;
   if (item.tone === ITEM_TONE.DANGER) return SUMMARY_ACCENT.ROSE;
   if (item.tone === ITEM_TONE.WARNING) return SUMMARY_ACCENT.AMBER;
+  if (item.accent) return item.accent;
   if (item.tone === ITEM_TONE.SUCCESS) return SUMMARY_ACCENT.EMERALD;
   if (item.ratioTone === RATIO_TONE.EMERALD) return SUMMARY_ACCENT.EMERALD;
   if (item.ratioTone === RATIO_TONE.TEAL) return SUMMARY_ACCENT.TEAL;

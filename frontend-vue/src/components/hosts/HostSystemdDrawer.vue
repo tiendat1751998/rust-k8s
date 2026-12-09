@@ -115,16 +115,19 @@ function mutationDisabledReason(u: SystemdUnitSummaryDto): string | undefined {
   return undefined;
 }
 
-async function loadUnits(): Promise<void> {
-  if (!props.open || !props.host || loading.value) return;
+async function loadUnits(force = false): Promise<void> {
+  if (!props.open || !props.host) return;
+  if (loading.value && !force) return;
+  unitsEpoch += 1;
+  const myEpoch = unitsEpoch;
+  unitsController?.abort();
+  unitsController = null;
   if (!props.host.tunnel_connected) {
+    loading.value = false;
     snapshot.value = null;
     errorMessage.value = 'Agent tunnel is disconnected — systemd inspection requires a connected agent.';
     return;
   }
-  unitsEpoch += 1;
-  const myEpoch = unitsEpoch;
-  unitsController?.abort();
   const ctrl = new AbortController();
   unitsController = ctrl;
   const targetId = props.host.id;
@@ -195,9 +198,10 @@ watch(
       journalUnit.value = null;
       journalData.value = null;
       journalError.value = null;
-      void loadUnits();
+      void loadUnits(true);
     } else {
       abortAll();
+      loading.value = false;
     }
   },
   { immediate: true },
@@ -230,7 +234,7 @@ onUnmounted(() => {
         class="btn btn-secondary btn-sm"
         data-testid="systemd-refresh-btn"
         :disabled="loading"
-        @click="loadUnits"
+        @click="loadUnits()"
       >
         <span v-if="loading" class="spinner" aria-hidden="true" />
         <BaseIcon v-else name="refresh" :size="13" />
@@ -282,7 +286,7 @@ onUnmounted(() => {
       <div v-if="errorMessage" class="alert-banner" role="alert">
         <BaseIcon name="alert-circle" :size="15" />
         <span class="flex-1">{{ errorMessage }}</span>
-        <button type="button" class="btn btn-secondary btn-xs" @click="loadUnits">Retry</button>
+        <button type="button" class="btn btn-secondary btn-xs" @click="loadUnits()">Retry</button>
       </div>
 
       <div v-if="journalUnit" class="journal-card" data-testid="systemd-inline-journal">

@@ -256,7 +256,7 @@ onUnmounted(() => {
   display: inline-block;
   padding: 0 5px;
   margin: 0 2px;
-  border-radius: var(--rounded-xs);
+  border-radius: var(--rounded-sm);
   background-color: var(--bg-pill-amber);
   color: var(--fg-pill-amber);
   border: 1px solid var(--border-pill-amber);

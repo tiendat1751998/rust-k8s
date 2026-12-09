@@ -132,14 +132,16 @@ function nicTone(operState: string): 'online' | 'offline' | 'neutral' {
   return 'neutral';
 }
 
-async function loadTelemetry(): Promise<void> {
-  if (!props.open || !props.host || loading.value) return;
+async function loadTelemetry(force = false): Promise<void> {
+  if (!props.open || !props.host) return;
+  if (loading.value && !force) return;
+  abortInFlight();
   if (!props.host.tunnel_connected) {
+    loading.value = false;
     snapshot.value = null;
     errorMessage.value = 'Agent tunnel is disconnected — deep host inspection requires an active tunnel.';
     return;
   }
-  abortInFlight();
   const myEpoch = loadEpoch;
   const ctrl = new AbortController();
   controller = ctrl;
@@ -184,10 +186,11 @@ watch(
       snapshot.value = null;
       errorMessage.value = null;
       window.addEventListener('keydown', onKeydown);
-      void loadTelemetry();
+      void loadTelemetry(true);
     } else {
       window.removeEventListener('keydown', onKeydown);
       abortInFlight();
+      loading.value = false;
     }
   },
   { immediate: true },
@@ -233,7 +236,7 @@ onUnmounted(() => {
               class="btn btn-secondary btn-sm"
               data-testid="deep-telemetry-refresh-btn"
               :disabled="loading"
-              @click="loadTelemetry"
+              @click="loadTelemetry()"
             >
               <span v-if="loading" class="spinner" aria-hidden="true" />
               <BaseIcon v-else name="refresh" :size="13" />
@@ -306,7 +309,7 @@ onUnmounted(() => {
         <div v-if="errorMessage" class="alert-banner" role="alert">
           <BaseIcon name="alert-circle" :size="15" />
           <span class="flex-1">{{ errorMessage }}</span>
-          <button type="button" class="btn btn-secondary btn-xs" @click="loadTelemetry">Retry</button>
+          <button type="button" class="btn btn-secondary btn-xs" @click="loadTelemetry()">Retry</button>
         </div>
 
         <div class="deep-body">

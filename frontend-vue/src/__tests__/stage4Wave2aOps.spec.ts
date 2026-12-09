@@ -999,4 +999,156 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     expect(rcaNoNode.find('[data-testid="rca-open-doctor-link"]').exists()).toBe(false);
     rcaNoNode.unmount();
   });
+
+  it('Review regressions: HostDeepTelemetryModal & HostSystemdDrawer abort and reload on host switch while loading, and NotificationCenterPopover fails closed without user.id', async () => {
+    const auth = useAuthStore();
+    auth.setSession('tok-w2a-reg', makeUser(USER_ADMIN_A, 'admin'));
+
+    // 1. HostDeepTelemetryModal host-switch while Host A request is pending
+    const teleSignals: AbortSignal[] = [];
+    const teleUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      teleUrls.push(url);
+      if (init?.signal) teleSignals.push(init.signal);
+      if (url.includes(NODE_CP)) {
+        return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(
+        jsonRes({
+          data: {
+            checked_at: '2026-12-09T13:00:00Z',
+            os_pretty_name: 'Ubuntu 24.04',
+            kernel_version: '6.8.0',
+            uptime_secs: 7200,
+            cpu_model: 'AMD EPYC',
+            logical_cores: 8,
+            load_1m: 0.5,
+            load_5m: 0.4,
+            load_15m: 0.3,
+            per_core_pct: [10, 15],
+            mem_total_bytes: 8 * 1024 ** 3,
+            mem_used_bytes: 2 * 1024 ** 3,
+            mem_available_bytes: 6 * 1024 ** 3,
+            mem_buffers_bytes: 0,
+            mem_cached_bytes: 0,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            thermal_zones: [],
+            top_processes: [],
+            mounts: [],
+            disk_io: [],
+            network_interfaces: [],
+            listening_ports: [],
+            docker_available: false,
+            containers: [],
+          },
+          meta: { request_id: 'r-wk' },
+        }),
+      );
+    });
+
+    const teleW = mount(HostDeepTelemetryModal, {
+      props: { open: true, host: makeHost(NODE_CP, 'k8s-cp-01') },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    expect(teleUrls[0]).toContain(NODE_CP);
+    expect(teleSignals[0]?.aborted).toBe(false);
+
+    await teleW.setProps({ host: makeHost(NODE_WK, 'k8s-wk-01') });
+    await flushPromises();
+    expect(teleSignals[0]?.aborted).toBe(true);
+    expect(teleUrls.some((u) => u.includes(NODE_WK))).toBe(true);
+    expect(teleW.text()).toContain('AMD EPYC');
+    teleW.unmount();
+
+    // 2. HostSystemdDrawer host-switch while Host A request is pending
+    const sysSignals: AbortSignal[] = [];
+    const sysUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      sysUrls.push(url);
+      if (init?.signal) sysSignals.push(init.signal);
+      if (url.includes(NODE_CP)) {
+        return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(
+        jsonRes({
+          data: {
+            node_id: NODE_WK,
+            hostname: 'k8s-wk-01',
+            collected_at: '2026-12-09T13:00:00Z',
+            units: [
+              {
+                unit: 'containerd.service',
+                load_state: 'loaded',
+                active_state: 'active',
+                sub_state: 'running',
+                description: 'containerd container runtime',
+                denied: false,
+                mutation_allowed: true,
+              },
+            ],
+            truncated: false,
+          },
+          meta: { request_id: 'r-sys-wk' },
+        }),
+      );
+    });
+
+    const sysW = mount(HostSystemdDrawer, {
+      props: { open: true, host: makeHost(NODE_CP, 'k8s-cp-01'), isAdmin: true, isOperatorOrHigher: true },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    expect(sysUrls[0]).toContain(NODE_CP);
+    expect(sysSignals[0]?.aborted).toBe(false);
+
+    await sysW.setProps({ host: makeHost(NODE_WK, 'k8s-wk-01') });
+    await flushPromises();
+    expect(sysSignals[0]?.aborted).toBe(true);
+    expect(sysUrls.some((u) => u.includes(NODE_WK))).toBe(true);
+    expect(sysW.text()).toContain('containerd.service');
+    sysW.unmount();
+
+    // 3. NotificationCenterPopover fails closed when auth.user.id is absent
+    auth.setSession('tok-empty-id', { ...makeUser(USER_ADMIN_A, 'admin'), id: '' });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/approvals')) {
+        return jsonRes({
+          data: [
+            {
+              id: APR_PENDING_OTHER,
+              workspace_id: WS_ID,
+              action_kind: 'host.drain',
+              target_id: 'worker-1',
+              payload_sha256: 'a'.repeat(64),
+              requested_by: USER_ADMIN_B,
+              approved_by: null,
+              status: 'pending',
+              reason: 'Maintenance',
+              created_at: '2026-12-09T12:00:00Z',
+              decided_at: null,
+              expires_at: futureIso(),
+            },
+          ],
+          meta: { request_id: 'r-aprs' },
+        });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-inc' } });
+    });
+
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/');
+    await router.isReady();
+    const popW = mount(NotificationCenterPopover, {
+      global: { plugins: [router, ui], stubs: { teleport: true } },
+    });
+    await popW.find('button').trigger('click');
+    await flushPromises();
+    expect(popW.find(`[data-testid="notif-approve-${APR_PENDING_OTHER}"]`).exists()).toBe(false);
+    popW.unmount();
+  });
 });

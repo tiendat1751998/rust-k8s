@@ -150,6 +150,7 @@ export interface WorkloadSummary {
   kind: string;
   name: string;
   namespace: string | null;
+  cluster_id?: string | null;
   node_id: string | null;
   node_name: string | null;
   image: string | null;
@@ -986,14 +987,17 @@ export function buildK8sNodeCordonApprovalPayload(
   };
 }
 
+export const MAX_K8S_EXPLORER_LIMIT = 200;
+export const MAX_DOCKER_STOP_TIMEOUT_SECS = 120;
+export const MAX_DOCKER_LOG_TAIL_LINES = 500;
+
 export function buildK8sPodExecApprovalPayload(
-  clusterId: string | undefined,
+  clusterId: string,
   container?: string,
 ): Record<string, unknown> {
-  const cid = clusterId && clusterId !== 'all' ? clusterId : NIL_CLUSTER_UUID;
   return {
     action: 'exec',
-    cluster_id: cid,
+    cluster_id: clusterId,
     cmd: ['/bin/sh', '-i'],
     container: container?.trim() || null,
   };
@@ -1024,7 +1028,7 @@ export async function listK8sExplorerResources(
   if (params.cluster_id && params.cluster_id !== 'all') qs.set('cluster_id', params.cluster_id);
   if (params.namespace && params.namespace !== 'all') qs.set('namespace', params.namespace);
   if (params.kind) qs.set('kind', k8sExplorerCanonicalKind(params.kind));
-  if (params.limit !== undefined) qs.set('limit', String(Math.min(500, Math.max(1, params.limit))));
+  if (params.limit !== undefined) qs.set('limit', String(Math.min(MAX_K8S_EXPLORER_LIMIT, Math.max(1, Math.round(params.limit)))));
   const query = qs.toString();
   return apiClient.request<K8sExplorerListResponse>(
     `/api/v1/workloads/k8s/resources${query ? `?${query}` : ''}`,
@@ -1043,7 +1047,7 @@ export async function listK8sEvents(
   const qs = new URLSearchParams();
   if (params.cluster_id && params.cluster_id !== 'all') qs.set('cluster_id', params.cluster_id);
   if (params.namespace && params.namespace !== 'all') qs.set('namespace', params.namespace);
-  if (params.limit !== undefined) qs.set('limit', String(Math.min(500, Math.max(1, params.limit))));
+  if (params.limit !== undefined) qs.set('limit', String(Math.min(MAX_K8S_EXPLORER_LIMIT, Math.max(1, Math.round(params.limit)))));
   const query = qs.toString();
   return apiClient.request<K8sEventsListResponse>(
     `/api/v1/workloads/k8s/events${query ? `?${query}` : ''}`,
@@ -1145,7 +1149,10 @@ export async function stopDockerContainer(
   compositeId: string,
   timeoutSecs?: number,
 ): Promise<ApiEnvelope<CommandOutcomeDto>> {
-  const qs = timeoutSecs !== undefined ? `?timeout_secs=${Math.max(1, Math.min(300, Math.round(timeoutSecs)))}` : '';
+  const qs =
+    timeoutSecs !== undefined
+      ? `?timeout_secs=${Math.max(1, Math.min(MAX_DOCKER_STOP_TIMEOUT_SECS, Math.round(timeoutSecs)))}`
+      : '';
   return apiClient.request<CommandOutcomeDto>(
     `/api/v1/workloads/docker/containers/${encodeURIComponent(compositeId)}/stop${qs}`,
     { method: 'POST' },
@@ -1179,7 +1186,7 @@ export async function fetchDockerContainerLogs(
   tail = 200,
   signal?: AbortSignal,
 ): Promise<ApiEnvelope<DockerContainerLogsDto>> {
-  const safeTail = Math.max(1, Math.min(2000, Math.round(tail)));
+  const safeTail = Math.max(1, Math.min(MAX_DOCKER_LOG_TAIL_LINES, Math.round(tail)));
   return apiClient.request<DockerContainerLogsDto>(
     `/api/v1/workloads/docker/containers/${encodeURIComponent(compositeId)}/logs?tail=${safeTail}`,
     { method: 'GET', signal },

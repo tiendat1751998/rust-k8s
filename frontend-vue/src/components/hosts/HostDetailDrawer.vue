@@ -329,7 +329,7 @@ const ptyDisabledReason = computed(() => {
             data-testid="detail-systemd-manager-btn"
             @click="triggerSystemd()"
           >
-            <BaseIcon name="sliders" :size="13" />
+            <BaseIcon name="lucide:sliders-horizontal" :size="13" />
             <span>Systemd Manager</span>
           </button>
           <button

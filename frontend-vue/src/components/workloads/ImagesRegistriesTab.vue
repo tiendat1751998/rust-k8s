@@ -208,7 +208,7 @@ const regApprovalPayload = computed<Record<string, unknown> | null>(() => {
       server_address: regAddr.value.trim(),
       username: regUser.value.trim() || null,
       tls_verify: regTlsVerify.value,
-      rotated_secret: regSecret.value.length > 0,
+      rotated_secret: !regClearCreds.value && regSecret.value.length > 0,
       cleared_credentials: regClearCreds.value,
     };
   }

@@ -9,15 +9,21 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 import {
+  fetchDockerContainerLogs,
   K8S_EXPLORER_KIND,
   k8sExplorerCanonicalKind,
+  listK8sExplorerResources,
+  stopDockerContainer,
   type DockerStackDto,
   type WorkloadSummary,
 } from '@/api/workloads';
 import type { ContainerRegistryDto } from '@/api/registries';
 import type { HostSummaryDto } from '@/api/hosts';
 import K8sResourceExplorerPanel from '@/components/workloads/K8sResourceExplorerPanel.vue';
+import K8sExplorerGuardModal from '@/components/workloads/K8sExplorerGuardModal.vue';
 import ContainerLogsModal from '@/components/workloads/ContainerLogsModal.vue';
+import DockerContainerRemoveModal from '@/components/workloads/DockerContainerRemoveModal.vue';
+import KubeSystemExecApprovalModal from '@/components/workloads/KubeSystemExecApprovalModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
 import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import HelmReleaseDrawer from '@/components/workloads/HelmReleaseDrawer.vue';
@@ -368,29 +374,35 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     wrapper.unmount();
   });
 
-  it('ContainerLogsModal fetches scrubbed logs, renders [REDACTED] chips, switches tail, and aborts on close', async () => {
+  it('ContainerLogsModal fetches scrubbed logs, renders [REDACTED] chips, and aborts superseded & closing in-flight requests', async () => {
     const signals: AbortSignal[] = [];
     const urls: string[] = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      urls.push(String(input));
+    let pendingTail200Resolve: ((res: Response) => void) | null = null;
+    let pendingTail50Resolve: ((res: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      urls.push(url);
       if (init?.signal) signals.push(init.signal);
-      if (String(input).includes('tail=500')) {
-        return jsonRes({
-          data: {
-            container_id: 'web-1',
-            lines: ['2026-12-09T12:00:00Z boot ok', 'token=[REDACTED] ready'],
-            truncated: true,
-          },
-          meta: { request_id: 'r-500' },
+      if (url.includes('tail=200')) {
+        return new Promise<Response>((resolve) => {
+          pendingTail200Resolve = resolve;
         });
       }
-      return jsonRes({
-        data: {
-          container_id: 'web-1',
-          lines: ['api_key=[REDACTED] started'],
-          truncated: false,
-        },
-        meta: { request_id: 'r-200' },
+      if (url.includes('tail=500')) {
+        return Promise.resolve(
+          jsonRes({
+            data: {
+              container_id: 'web-1',
+              lines: ['2026-12-09T12:00:00Z boot ok', 'token=[REDACTED] ready'],
+              truncated: true,
+            },
+            meta: { request_id: 'r-500' },
+          }),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        pendingTail50Resolve = resolve;
       });
     });
 
@@ -399,18 +411,29 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
       global: { plugins: [ui], stubs: { teleport: true } },
     });
 
-    await flushPromises();
+    await nextTick();
     expect(urls[0]).toContain(`/api/v1/workloads/docker/containers/${encodeURIComponent(`${NODE_DOCKER}:web-1`)}/logs?tail=200`);
-    expect(wrapper.find('[data-testid="redacted-chip"]').exists()).toBe(true);
+    expect(signals[0]?.aborted).toBe(false);
 
+    // Supersede pending tail=200 request by switching to tail=500 -> signals[0] MUST abort immediately
     await wrapper.find('[data-testid="container-logs-tail-500"]').trigger('click');
     await flushPromises();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(pendingTail200Resolve).not.toBeNull();
     expect(urls.some((u) => u.includes('tail=500'))).toBe(true);
+    expect(wrapper.find('[data-testid="redacted-chip"]').exists()).toBe(true);
     expect(wrapper.text()).toContain('truncated');
+
+    // Start a pending tail=50 request and close the modal -> latest signal MUST abort immediately
+    await wrapper.find('[data-testid="container-logs-tail-50"]').trigger('click');
+    await nextTick();
+    const tail50Signal = signals[signals.length - 1];
+    expect(tail50Signal?.aborted).toBe(false);
+    expect(pendingTail50Resolve).not.toBeNull();
 
     await wrapper.setProps({ open: false });
     await nextTick();
-    expect(signals.every((s) => s.aborted || urls.length >= 2)).toBe(true);
+    expect(tail50Signal?.aborted).toBe(true);
     wrapper.unmount();
   });
 
@@ -794,8 +817,10 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     expect(logsErrW.find('[role="alert"]').text()).toContain('Agent tunnel offline');
     logsErrW.unmount();
 
-    // 2. kube-system Pod Exec opens 4-Eyes modal and passes approval_request_id + container onto WS URL
+    // 2. kube-system Pod Exec resolves concrete cluster_id even when selectedClusterId === 'all',
+    // passes matching cluster_id to BOTH 4-Eyes and WS URL, and refuses to replay consumed ticket on reconnect
     const app = useAppStore();
+    app.selectedClusterId = 'all';
     vi.spyOn(app, 'requestStepUp').mockResolvedValue('sup-ks-exec');
     const termStore = useTerminalStore();
 
@@ -817,8 +842,11 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     await flushPromises();
 
     const ksTab = termStore.tabs.find((t) => t.id.includes('coredns-0'));
+    expect(ksTab?.wsUrl).toContain(`cluster_id=${CLUSTER_ID}`);
+    expect(ksTab?.wsUrl).not.toContain('00000000-0000-0000-0000-000000000000');
     expect(ksTab?.wsUrl).toContain('container=metrics-proxy');
     expect(ksTab?.wsUrl).toContain(`approval_request_id=${APR_TICKET}`);
+    await expect(ksTab?.onReconnect?.()).rejects.toThrow(/single-use/i);
 
     // 3. Workspace switch clears open state cleanly
     const auth = useAuthStore();
@@ -826,5 +854,147 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     await flushPromises();
     expect(view.find('[data-testid="k8s-exec-approval-input"]').exists()).toBe(false);
     view.unmount();
+  });
+
+  it('Review regressions: kube-system fail-closed cluster_id, INSPECTABLE_K8S_KINDS gating, Step-Up cancel/close guards, 4-Eyes reveal on 403, and backend clamp bounds', async () => {
+    const capturedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      capturedUrls.push(url);
+      if (url.includes('/api/v1/workloads/k8s/resources?')) {
+        const kind = new URL(url, 'http://localhost').searchParams.get('kind');
+        if (kind === 'config_map') {
+          return jsonRes({
+            data: {
+              cluster_id: CLUSTER_ID,
+              kind: 'config_map',
+              items: [{ cluster_id: CLUSTER_ID, kind: 'config_map', namespace: 'default', name: 'app-cfg', status: 'Active', summary: '2 keys', created_at: '2026-12-09T10:00:00Z', unschedulable: null, containers: [], node_name: null, reason: null, message: null, event_type: null, count: null, involved_object: null }],
+            },
+            meta: { request_id: 'r-cm' },
+          });
+        }
+        if (kind === 'stateful_set') {
+          return jsonRes({
+            data: {
+              cluster_id: CLUSTER_ID,
+              kind: 'stateful_set',
+              items: [{ cluster_id: CLUSTER_ID, kind: 'stateful_set', namespace: 'default', name: 'pg-sts', status: 'Ready', summary: '1/1', created_at: '2026-12-09T10:00:00Z', unschedulable: null, containers: [], node_name: null, reason: null, message: null, event_type: null, count: null, involved_object: null }],
+            },
+            meta: { request_id: 'r-sts' },
+          });
+        }
+        return jsonRes({ data: { cluster_id: CLUSTER_ID, kind: kind ?? 'pod', items: [] }, meta: { request_id: 'r-k' } });
+      }
+      if (url.includes('/docker/containers/') && url.includes('/stop')) {
+        return jsonRes({ data: { ok: true, message: 'stopped', detail: null }, meta: { request_id: 'r-st' } });
+      }
+      if (url.includes('/docker/containers/') && url.includes('/logs')) {
+        return jsonRes({ data: { container_id: 'c1', lines: [], truncated: false }, meta: { request_id: 'r-lg' } });
+      }
+      if (url.includes('/docker/containers/') && !url.includes('/logs')) {
+        return jsonRes({ error: { code: 'APPROVAL_REQUIRED', message: '4-Eyes approval required', request_id: 'r-403' } }, 403);
+      }
+      if (url.includes('/nodes/worker-9/cordon')) {
+        return jsonRes({ error: { code: 'APPROVAL_REQUIRED', message: '4-Eyes approval required', request_id: 'r-403-n' } }, 403);
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-ok' } });
+    });
+
+    // 1. P2 #1: Client clamp bounds align strictly with backend caps (200 / 120 / 500)
+    await listK8sExplorerResources({ kind: K8S_EXPLORER_KIND.POD, limit: 999 });
+    await stopDockerContainer(`${NODE_DOCKER}:c1`, 999);
+    await fetchDockerContainerLogs(`${NODE_DOCKER}:c1`, 9999);
+    expect(capturedUrls.some((u) => u.includes('/k8s/resources?') && u.includes('limit=200'))).toBe(true);
+    expect(capturedUrls.some((u) => u.includes('/stop?timeout_secs=120'))).toBe(true);
+    expect(capturedUrls.some((u) => u.includes('/logs?tail=500'))).toBe(true);
+
+    // 2. P1 #1: KubeSystemExecApprovalModal fails closed when no concrete cluster UUID exists
+    const noClusterModal = mount(KubeSystemExecApprovalModal, {
+      props: { open: true, workload: makePodWorkload('kube-system', 'coredns-0'), clusterId: 'all', clusters: [] },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    expect(noClusterModal.find('[data-testid="k8s-exec-no-cluster-alert"]').exists()).toBe(true);
+    expect(noClusterModal.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(false);
+    expect((noClusterModal.find('[data-testid="k8s-exec-continue-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    noClusterModal.unmount();
+
+    // 3. P1 #2: INSPECTABLE_K8S_KINDS renders Inspect on ConfigMap and hides it on StatefulSet
+    const expW = mount(K8sResourceExplorerPanel, {
+      props: { clusterId: CLUSTER_ID, namespace: 'all', isAdmin: true, isOperatorOrHigher: true, requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await expW.find('[data-testid="k8s-kind-pill-configmap"]').trigger('click');
+    await flushPromises();
+    expect(expW.find('[data-testid="k8s-inspect-btn-default-app-cfg"]').exists()).toBe(true);
+    await expW.find('[data-testid="k8s-kind-pill-statefulset"]').trigger('click');
+    await flushPromises();
+    expect(expW.find('[data-testid="k8s-inspect-btn-default-pg-sts"]').exists()).toBe(false);
+    expW.unmount();
+
+    // 4. P1 #3 + P2 #7: DockerContainerRemoveModal cancels Step-Up on close/unmount, disables X while submitting, and reveals 4-Eyes on 403 APPROVAL_REQUIRED
+    const app = useAppStore();
+    const cancelSpy = vi.spyOn(app, 'cancelStepUp');
+    const stepUpResolvers: Array<(tok: string | null) => void> = [];
+    vi.spyOn(app, 'requestStepUp').mockImplementation(
+      () => new Promise<string | null>((resolve) => { stepUpResolvers.push(resolve); }),
+    );
+
+    const rmW = mount(DockerContainerRemoveModal, {
+      props: { open: true, workload: makeDockerWorkload('web-9'), requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await rmW.find('[data-testid="docker-remove-confirm-btn"]').trigger('click');
+    await nextTick();
+    expect((rmW.find('[aria-label="Close remove container dialog"]').element as HTMLButtonElement).disabled).toBe(true);
+    await rmW.setProps({ open: false });
+    await nextTick();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    stepUpResolvers.pop()?.(null);
+    await flushPromises();
+
+    // Re-open with requireFourEyes=false and verify 403 APPROVAL_REQUIRED reveals FourEyesApprovalBar
+    vi.spyOn(app, 'requestStepUp').mockResolvedValue('sup-rm-403');
+    await rmW.setProps({ open: true });
+    await nextTick();
+    expect(rmW.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(false);
+    await rmW.find('[data-testid="docker-remove-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(rmW.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(true);
+    rmW.unmount();
+
+    // 5. P1 #3 + P2 #7: K8sExplorerGuardModal cancels Step-Up on unmount and reveals 4-Eyes on 403 APPROVAL_REQUIRED
+    cancelSpy.mockClear();
+    const cordonResolvers: Array<(tok: string | null) => void> = [];
+    vi.spyOn(app, 'requestStepUp').mockImplementation(
+      () => new Promise<string | null>((resolve) => { cordonResolvers.push(resolve); }),
+    );
+    const nodeItem = {
+      cluster_id: CLUSTER_ID, kind: 'node', namespace: null, name: 'worker-9', status: 'Ready',
+      summary: 'v1.31', created_at: null, unschedulable: false, containers: [], node_name: 'worker-9',
+      reason: null, message: null, event_type: null, count: null, involved_object: null,
+    };
+    const guardW = mount(K8sExplorerGuardModal, {
+      props: { deleteTarget: null, cordonTarget: nodeItem, clusterId: CLUSTER_ID, requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await guardW.find('[data-testid="k8s-cordon-confirm-btn"]').trigger('click');
+    await nextTick();
+    expect((guardW.find('[aria-label="Close cordon dialog"]').element as HTMLButtonElement).disabled).toBe(true);
+    guardW.unmount();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    cordonResolvers.pop()?.(null);
+
+    vi.spyOn(app, 'requestStepUp').mockResolvedValue('sup-crd-403');
+    const guard403 = mount(K8sExplorerGuardModal, {
+      props: { deleteTarget: null, cordonTarget: nodeItem, clusterId: CLUSTER_ID, requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    expect(guard403.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(false);
+    await guard403.find('[data-testid="k8s-cordon-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(guard403.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(true);
+    guard403.unmount();
   });
 });

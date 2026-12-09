@@ -27,6 +27,12 @@ import {
 
 const EVENT_SEVERITY = { WARNING: 'warning' } as const;
 const FILTER_STATUS = { HEALTHY: 'healthy', DEGRADED: 'degraded' } as const;
+const INSPECTABLE_K8S_KINDS: ReadonlySet<K8sExplorerKind> = new Set([
+  K8S_EXPLORER_KIND.POD,
+  K8S_EXPLORER_KIND.DEPLOYMENT,
+  K8S_EXPLORER_KIND.SERVICE,
+  K8S_EXPLORER_KIND.CONFIGMAP,
+]);
 const MENU_UI = {
   content: 'z-[60] min-w-[160px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
 };
@@ -103,12 +109,15 @@ function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
     normKind === K8S_EXPLORER_KIND.POD
       ? `pod:${ns}:${item.name}`
       : `${normKind}:${item.namespace ?? '_'}:${item.name}`;
+  const concreteClusterId =
+    item.cluster_id || resolvedClusterId.value || (props.clusterId && props.clusterId !== 'all' ? props.clusterId : null);
   return {
     id,
     runtime: WORKLOAD_RUNTIME.K8S,
     kind: normKind,
     name: item.name,
     namespace: item.namespace,
+    cluster_id: concreteClusterId,
     node_id: null,
     node_name: item.node_name,
     image: item.summary || null,
@@ -117,6 +126,10 @@ function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
     replicas_ready: null,
     created_at: item.created_at,
   };
+}
+
+function canInspectItem(item: K8sExplorerItemDto): boolean {
+  return INSPECTABLE_K8S_KINDS.has(normalizeK8sExplorerKind(item.kind));
 }
 
 function mapFallbackItems(kind: K8sExplorerKind): K8sExplorerItemDto[] {
@@ -463,8 +476,10 @@ defineExpose({ refresh });
                     {{ item.unschedulable ? 'Uncordon' : 'Cordon' }}
                   </button>
                   <button
+                    v-if="canInspectItem(item)"
                     type="button"
                     class="btn btn-secondary btn-xs"
+                    :data-testid="`k8s-inspect-btn-${item.namespace ?? '_'}-${item.name}`"
                     @click="emit('inspect', toWorkloadSummary(item))"
                   >
                     Inspect
@@ -515,5 +530,5 @@ defineExpose({ refresh });
 .event-msg-col { max-width: 480px; white-space: normal; word-break: break-word; }
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; }
 .ctr-select { width: 132px; height: 28px; padding: 0 8px; font-size: 12px; }
-.redacted-chip { display: inline-block; padding: 0 5px; margin: 0 2px; border-radius: var(--rounded-xs); background-color: var(--bg-pill-amber); color: var(--fg-pill-amber); border: 1px solid var(--border-pill-amber); font-weight: 600; }
+.redacted-chip { display: inline-block; padding: 0 5px; margin: 0 2px; border-radius: var(--rounded-sm); background-color: var(--bg-pill-amber); color: var(--fg-pill-amber); border: 1px solid var(--border-pill-amber); font-weight: 600; }
 </style>

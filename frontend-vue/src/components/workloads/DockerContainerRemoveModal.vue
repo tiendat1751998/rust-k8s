@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
 import {
   buildDockerContainerRemovePayload,
   dockerCompositeContainerId,
@@ -7,8 +7,9 @@ import {
   removeDockerContainer,
   type WorkloadSummary,
 } from '@/api/workloads';
-import { validateOptionalApprovalUuid } from '@/api/approvals';
+import { isFourEyesApprovalRequiredError, validateOptionalApprovalUuid } from '@/api/approvals';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 
@@ -24,11 +25,23 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const auth = useAuthStore();
 const titleId = `rm-ctr-title-${useId()}`;
 const forceRemove = ref(false);
 const approvalId = ref('');
+const serverRequiresFourEyes = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
+let awaitingStepUp = false;
+
+const showFourEyes = computed(() => props.requireFourEyes || serverRequiresFourEyes.value);
+
+function cancelPendingStepUp(): void {
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    app.cancelStepUp();
+  }
+}
 
 const compositeId = computed(() =>
   props.workload ? dockerCompositeContainerId(props.workload) : '',
@@ -45,7 +58,7 @@ const approvalPayload = computed(() =>
 );
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open && !submitting.value) {
+  if (event.key === 'Escape' && props.open && !submitting.value && !app.stepUpPrompt) {
     event.preventDefault();
     emit('close');
   }
@@ -57,17 +70,28 @@ watch(
     if (isOpen) {
       forceRemove.value = false;
       approvalId.value = '';
+      serverRequiresFourEyes.value = false;
       errorMessage.value = null;
       window.addEventListener('keydown', onKeydown);
     } else {
       window.removeEventListener('keydown', onKeydown);
+      cancelPendingStepUp();
     }
   },
   { immediate: true },
 );
 
-onUnmounted(() => {
+watch(
+  () => auth.workspaceId,
+  () => {
+    cancelPendingStepUp();
+    serverRequiresFourEyes.value = false;
+  },
+);
+
+onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown);
+  cancelPendingStepUp();
 });
 
 async function submitRemove(): Promise<void> {
@@ -82,16 +106,19 @@ async function submitRemove(): Promise<void> {
   submitting.value = true;
   errorMessage.value = null;
   try {
-    const token = await app.requestStepUp({
-      actionSummary: `Remove Docker Container (${target.name})`,
-      resourceId: targetComposite,
-      action: 'docker.container.remove',
-      targetId: targetComposite,
-    });
-    if (!token) {
-      submitting.value = false;
-      return;
+    awaitingStepUp = true;
+    let token: string | null = null;
+    try {
+      token = await app.requestStepUp({
+        actionSummary: `Remove Docker Container (${target.name})`,
+        resourceId: targetComposite,
+        action: 'docker.container.remove',
+        targetId: targetComposite,
+      });
+    } finally {
+      awaitingStepUp = false;
     }
+    if (!token) return;
     await removeDockerContainer(targetComposite, {
       force: forceRemove.value,
       stepUpToken: token,
@@ -100,6 +127,9 @@ async function submitRemove(): Promise<void> {
     emit('removed', target.name);
     emit('close');
   } catch (err) {
+    if (isFourEyesApprovalRequiredError(err)) {
+      serverRequiresFourEyes.value = true;
+    }
     errorMessage.value = err instanceof Error ? err.message : 'Failed to remove container.';
   } finally {
     submitting.value = false;
@@ -113,14 +143,20 @@ async function submitRemove(): Promise<void> {
       <section class="modal-dialog rm-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
           <h2 :id="titleId" class="modal-title">Remove Container</h2>
-          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close remove container dialog" @click="emit('close')">
+          <button
+            type="button"
+            class="btn btn-ghost icon-btn"
+            aria-label="Close remove container dialog"
+            :disabled="submitting"
+            @click="!submitting && emit('close')"
+          >
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
 
         <p class="rm-copy">
           Remove <strong class="font-mono">{{ workload.name }}</strong> from {{ workload.node_name || 'Docker host' }}?
-          Requires Admin Step-Up 2FA{{ requireFourEyes ? ' and 4-Eyes peer approval' : '' }}.
+          Requires Admin Step-Up 2FA{{ showFourEyes ? ' and 4-Eyes peer approval' : '' }}.
         </p>
 
         <label class="force-check">
@@ -134,13 +170,13 @@ async function submitRemove(): Promise<void> {
         </div>
 
         <FourEyesApprovalBar
-          v-if="requireFourEyes"
+          v-if="showFourEyes"
           v-model="approvalId"
           action-kind="docker.container.remove"
           :target-id="compositeId"
           :target-label="workload.name"
           :payload="approvalPayload"
-          :mandatory="requireFourEyes"
+          :mandatory="showFourEyes"
           input-test-id="docker-remove-approval-input"
           :disabled="submitting"
         />

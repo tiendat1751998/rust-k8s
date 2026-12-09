@@ -494,7 +494,7 @@ async function submitCluster(): Promise<void> {
           >
             <div class="discover-head">
               <div class="discover-title-row">
-                <BaseIcon name="sparkles" :size="14" />
+                <BaseIcon name="lucide:sparkles" :size="14" />
                 <span class="field-label">1-Click Auto-Discover from Enrolled K8s Host</span>
               </div>
               <span class="helper-copy">Reads public endpoint &amp; CA only (zero private keys)</span>

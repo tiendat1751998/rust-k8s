@@ -127,15 +127,15 @@ async function handleAck(incidentId: string): Promise<void> {
 }
 
 function canPeerApprove(apr: ChangeRequestDto): boolean {
-  return Boolean(auth.isAdmin && apr.requested_by !== auth.user?.id);
+  return Boolean(auth.isAdmin && auth.user?.id && apr.requested_by !== auth.user.id);
 }
 
 async function handleApprovalDecision(
   apr: ChangeRequestDto,
   approve: boolean,
 ): Promise<void> {
-  if (!auth.isAdmin || decidingApprovalIds.value.has(apr.id)) return;
-  if (approve && apr.requested_by === auth.user?.id) return;
+  if (!auth.isAdmin || !auth.user?.id || decidingApprovalIds.value.has(apr.id)) return;
+  if (approve && apr.requested_by === auth.user.id) return;
   const nextBusy = new Set(decidingApprovalIds.value);
   nextBusy.add(apr.id);
   decidingApprovalIds.value = nextBusy;

@@ -570,6 +570,24 @@ async function handleDockerStop(w: WorkloadSummary): Promise<void> {
   }
 }
 
+const CLUSTER_KIND_ENUM = { KUBERNETES: 'kubernetes' } as const;
+const CLUSTER_HEALTH_ENUM = { HEALTHY: 'healthy' } as const;
+
+function resolveConcreteK8sClusterId(workloadClusterId?: string | null): string | null {
+  const fromWorkload = workloadClusterId?.trim() ?? '';
+  if (fromWorkload && fromWorkload !== 'all') return fromWorkload;
+  if (app.selectedClusterId && app.selectedClusterId !== 'all') return app.selectedClusterId;
+  const sorted = [...clusters.value]
+    .filter((c) => c.kind === CLUSTER_KIND_ENUM.KUBERNETES)
+    .sort((a, b) => {
+      const aHealthy = a.status === CLUSTER_HEALTH_ENUM.HEALTHY ? 0 : 1;
+      const bHealthy = b.status === CLUSTER_HEALTH_ENUM.HEALTHY ? 0 : 1;
+      if (aHealthy !== bHealthy) return aHealthy - bHealthy;
+      return a.created_at.localeCompare(b.created_at);
+    });
+  return sorted[0]?.id ?? null;
+}
+
 function resolveExecTargetId(workload: WorkloadSummary, rawId: string): string {
   if (workload.runtime !== WORKLOAD_RUNTIME.K8S) return rawId;
   const parts = rawId.split(':');
@@ -588,20 +606,26 @@ async function handleOpenExec(workload: WorkloadSummary, container?: string): Pr
     kubeSysExecTarget.value = { workload, container };
     return;
   }
-  await startExecSession(workload, container);
+  await startExecSession(workload, container, undefined, resolveConcreteK8sClusterId(workload.cluster_id));
 }
 
-async function confirmKubeSysExec(approvalRequestId?: string): Promise<void> {
+async function confirmKubeSysExec(approvalRequestId?: string, clusterId?: string): Promise<void> {
   if (!kubeSysExecTarget.value) return;
   const { workload, container } = kubeSysExecTarget.value;
   kubeSysExecTarget.value = null;
-  await startExecSession(workload, container, approvalRequestId);
+  await startExecSession(
+    workload,
+    container,
+    approvalRequestId,
+    clusterId ?? resolveConcreteK8sClusterId(workload.cluster_id),
+  );
 }
 
 async function startExecSession(
   workload: WorkloadSummary,
   container?: string,
   approvalRequestId?: string,
+  explicitClusterId?: string | null,
 ): Promise<void> {
   if (!canExec(workload) || openingExecId.value === workload.id) return;
   openingExecId.value = workload.id;
@@ -609,10 +633,22 @@ async function startExecSession(
   try {
     const rawId = extractRawWorkloadId(workload);
     const execTargetId = resolveExecTargetId(workload, rawId);
-    const clusterAtOpen = app.selectedClusterId;
+    const clusterAtOpen =
+      explicitClusterId && explicitClusterId !== 'all'
+        ? explicitClusterId
+        : app.selectedClusterId && app.selectedClusterId !== 'all'
+          ? app.selectedClusterId
+          : null;
+    const isKubeSysFourEyes =
+      workload.runtime === WORKLOAD_RUNTIME.K8S &&
+      workload.namespace?.toLowerCase() === 'kube-system' &&
+      requireFourEyes.value;
     const wsAtOpen = auth.workspaceId;
 
-    const buildConn = async (): Promise<ReconnectSessionResult> => {
+    const buildConn = async (singleUseApprovalId?: string, isReconnect = false): Promise<ReconnectSessionResult> => {
+      if (isReconnect && isKubeSysFourEyes) {
+        throw new Error('Single-use kube-system 4-Eyes approval was already consumed — close and re-open Exec to authorize a fresh ticket.');
+      }
       const workspaceId = requireWorkspaceId(auth.workspaceId);
       const stepUpToken = await app.requestStepUp({
         actionSummary: `Open interactive terminal on ${workload.name}`,
@@ -639,9 +675,9 @@ async function startExecSession(
       });
       if (workload.namespace) params.set('namespace', workload.namespace);
       if (workload.node_id) params.set('node_id', workload.node_id);
-      if (clusterAtOpen && clusterAtOpen !== 'all') params.set('cluster_id', clusterAtOpen);
+      if (clusterAtOpen) params.set('cluster_id', clusterAtOpen);
       if (container?.trim()) params.set('container', container.trim());
-      if (approvalRequestId?.trim()) params.set('approval_request_id', approvalRequestId.trim());
+      if (singleUseApprovalId?.trim()) params.set('approval_request_id', singleUseApprovalId.trim());
       return {
         wsUrl: buildWsUrl(
           `/api/v1/workloads/${encodeURIComponent(workload.runtime)}/${encodeURIComponent(rawId)}/exec?${params.toString()}`,
@@ -650,7 +686,7 @@ async function startExecSession(
       };
     };
 
-    const conn = await buildConn();
+    const conn = await buildConn(approvalRequestId, false);
     terminalStore.openSession({
       id: `exec:${workload.id}${container ? `:${container}` : ''}`,
       kind: 'exec',
@@ -661,7 +697,7 @@ async function startExecSession(
       shellCmd: '/bin/sh',
       defaultTimeoutSecs: 15 * 60,
       idleResetOnActivity: true,
-      onReconnect: buildConn,
+      onReconnect: () => buildConn(undefined, true),
     });
   } catch (err) {
     if (isAbortError(err)) return;
@@ -1022,37 +1058,12 @@ onUnmounted(() => {
     />
 
     <ScaleModal :open="Boolean(scaleTarget)" :workload="scaleTarget" :cluster-id="app.selectedClusterId" @close="scaleTarget = null" @scaled="actionNotice = 'Workload scale updated.'; loadAllWorkloads()" />
-    <K8sApplyYamlModal
-      :open="applyOpen"
-      :default-namespace="app.selectedNamespace"
-      :cluster-id="app.selectedClusterId"
-      :clusters="clusters"
-      :require-four-eyes="requireFourEyes"
-      @close="applyOpen = false"
-      @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()"
-    />
-    <WorkloadInspectorDrawer
-      :open="Boolean(inspectTarget)"
-      :workload="inspectTarget"
-      :cluster-id="app.selectedClusterId"
-      :initial-container="inspectContainer"
-      :is-operator-or-higher="auth.isOperatorOrHigher"
-      @close="inspectTarget = null; inspectContainer = undefined"
-      @open-exec="(w, c) => void handleOpenExec(w, c)"
-      @open-docker-logs="logsTarget = $event"
-    />
+    <K8sApplyYamlModal :open="applyOpen" :default-namespace="app.selectedNamespace" :cluster-id="app.selectedClusterId" :clusters="clusters" :require-four-eyes="requireFourEyes" @close="applyOpen = false" @applied="actionNotice = 'Kubernetes manifest applied.'; loadAllWorkloads()" />
+    <WorkloadInspectorDrawer :open="Boolean(inspectTarget)" :workload="inspectTarget" :cluster-id="app.selectedClusterId" :initial-container="inspectContainer" :is-operator-or-higher="auth.isOperatorOrHigher" @close="inspectTarget = null; inspectContainer = undefined" @open-exec="(w, c) => void handleOpenExec(w, c)" @open-docker-logs="logsTarget = $event" />
     <ContainerLogsModal :open="Boolean(logsTarget)" :workload="logsTarget" @close="logsTarget = null" />
     <DockerContainerRemoveModal :open="Boolean(removeTarget)" :workload="removeTarget" :require-four-eyes="requireFourEyes" @close="removeTarget = null" @removed="(name) => { actionNotice = `Removed container ${name}.`; void loadAllWorkloads(); }" />
-    <KubeSystemExecApprovalModal :open="Boolean(kubeSysExecTarget)" :workload="kubeSysExecTarget?.workload ?? null" :container="kubeSysExecTarget?.container" :cluster-id="app.selectedClusterId" @close="kubeSysExecTarget = null" @confirm="(id) => void confirmKubeSysExec(id)" />
-    <StackDeployModal
-      :open="stackDeployOpen"
-      :docker-nodes="dockerNodes"
-      :registries="registries"
-      :initial-stack="editingStack"
-      :require-four-eyes="requireFourEyes"
-      @close="stackDeployOpen = false; editingStack = null"
-      @deployed="handleStackDeployed"
-    />
+    <KubeSystemExecApprovalModal :open="Boolean(kubeSysExecTarget)" :workload="kubeSysExecTarget?.workload ?? null" :container="kubeSysExecTarget?.container" :cluster-id="resolveConcreteK8sClusterId(kubeSysExecTarget?.workload?.cluster_id)" :clusters="clusters" @close="kubeSysExecTarget = null" @confirm="(id, cid) => void confirmKubeSysExec(id, cid)" />
+    <StackDeployModal :open="stackDeployOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="editingStack" :require-four-eyes="requireFourEyes" @close="stackDeployOpen = false; editingStack = null" @deployed="handleStackDeployed" />
   </div>
 </template>
 

@@ -26,6 +26,11 @@
   --bg-elevated: var(--surface-3);
   --bg-card-hover: #172744;
 
+  /* TOTP QR Optical Pad (>18:1 dark-on-white contrast in both themes) */
+  --qr-surface: #ffffff;
+  --qr-ink: #070d19;
+  --qr-frame-border: rgba(148, 163, 184, 0.28);
+
   --color-surface-active: rgba(56, 189, 248, 0.14);
   --bg-tonal-subtle: rgba(56, 189, 248, 0.06);
   --bg-btn-tonal: rgba(30, 58, 95, 0.52);
@@ -289,6 +294,11 @@
   --bg-card: var(--surface-2);
   --bg-elevated: var(--surface-3);
   --bg-card-hover: #f8fbff;
+
+  /* TOTP QR Optical Pad (>18:1 dark-on-white contrast in both themes) */
+  --qr-surface: #ffffff;
+  --qr-ink: #070d19;
+  --qr-frame-border: #cbd5e1;
 
   --color-surface-active: rgba(2, 132, 199, 0.10);
   --bg-tonal-subtle: rgba(2, 132, 199, 0.055);

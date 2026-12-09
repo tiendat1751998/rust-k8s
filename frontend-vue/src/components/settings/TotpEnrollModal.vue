@@ -3,6 +3,8 @@ import { onUnmounted, ref, useId, watch } from 'vue';
 import { enrollTotp, verifyTotp, type TotpEnrollResponse } from '@/api/settings';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import TotpQrCode from '@/components/common/TotpQrCode.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -139,13 +141,25 @@ async function copyRecoveryCodes(): Promise<void> {
               <BaseIcon name="shield" :size="18" class="shield-icon" />
               <span class="font-semibold">Authenticator URI &amp; Base32 Secret</span>
             </div>
-            <div class="kv-item">
-              <span class="field-label">Manual Secret (Base32)</span>
-              <code class="code-box font-mono">{{ enrollment.secret_base32 }}</code>
+            <div class="qr-col">
+              <TotpQrCode :uri="enrollment.otpauth_uri" :size="168" />
+              <span class="qr-caption">Scan with Authenticator app</span>
             </div>
-            <div class="kv-item">
-              <span class="field-label">otpauth:// URI</span>
-              <code class="code-box font-mono uri-wrap">{{ enrollment.otpauth_uri }}</code>
+            <div class="kv-col">
+              <div class="kv-item">
+                <div class="kv-head">
+                  <span class="field-label">Manual Secret (Base32)</span>
+                  <CopyButton :value="enrollment.secret_base32" size="xs" aria-label="Copy Base32 secret" />
+                </div>
+                <code class="code-box font-mono">{{ enrollment.secret_base32 }}</code>
+              </div>
+              <div class="kv-item">
+                <div class="kv-head">
+                  <span class="field-label">otpauth:// URI</span>
+                  <CopyButton :value="enrollment.otpauth_uri" size="xs" aria-label="Copy otpauth URI" />
+                </div>
+                <code class="code-box font-mono uri-wrap">{{ enrollment.otpauth_uri }}</code>
+              </div>
             </div>
           </div>
 
@@ -203,18 +217,28 @@ async function copyRecoveryCodes(): Promise<void> {
 </template>
 
 <style scoped>
-.totp-dialog { width: min(540px, 95vw); }
+.totp-dialog { width: min(580px, 95vw); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-alert { margin-top: 12px; }
 .loading-box { margin-top: 16px; display: flex; align-items: center; gap: 8px; color: var(--text-secondary); }
 .totp-stack { margin-top: 16px; display: flex; flex-direction: column; gap: 16px; }
-.secret-card, .recovery-card { padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 8px; }
-.secret-head, .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.secret-card { padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px 16px; align-items: start; }
+.recovery-card { padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-surface); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 8px; }
+.secret-head { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.qr-col { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.qr-caption { font-size: var(--text-caption); color: var(--text-secondary); text-align: center; }
+.kv-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.kv-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .shield-icon { color: var(--color-primary); }
-.kv-item { display: flex; flex-direction: column; gap: 4px; }
-.code-box { padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; }
+.kv-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.code-box { padding: 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; overflow-wrap: anywhere; }
 .uri-wrap { word-break: break-all; }
+@media (max-width: 519.98px) {
+  .secret-card { grid-template-columns: minmax(0, 1fr); }
+  .qr-col { justify-self: center; }
+}
 .rec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .rec-pill { padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; text-align: center; }
 .notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }

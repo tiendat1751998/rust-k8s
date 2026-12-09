@@ -14,6 +14,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import TotpQrCode from '@/components/common/TotpQrCode.vue';
 import StatusDot, { type StatusVariant } from '@/components/common/StatusDot.vue';
 
 const route = useRoute();
@@ -717,6 +718,12 @@ onUnmounted(() => {
               v-if="!enrollConfirmed && enrollData.secret_base32"
               class="flex flex-col gap-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-field)] p-3"
             >
+              <TotpQrCode
+                v-if="enrollData.otpauth_uri"
+                :uri="enrollData.otpauth_uri"
+                :size="152"
+                class="self-center"
+              />
               <div class="flex flex-col gap-1">
                 <div class="flex items-center justify-between gap-2">
                   <span class="field-label">Manual Secret (Base32)</span>
@@ -727,7 +734,15 @@ onUnmounted(() => {
                 </code>
               </div>
               <div class="flex flex-col gap-1">
-                <span class="field-label">otpauth:// URI</span>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="field-label">otpauth:// URI</span>
+                  <CopyButton
+                    v-if="enrollData.otpauth_uri"
+                    :value="enrollData.otpauth_uri"
+                    size="xs"
+                    aria-label="Copy otpauth URI"
+                  />
+                </div>
                 <code class="break-all font-mono text-[11px] text-[var(--text-secondary)]">
                   {{ enrollData.otpauth_uri }}
                 </code>

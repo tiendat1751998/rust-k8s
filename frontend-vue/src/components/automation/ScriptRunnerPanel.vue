@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { APPROVAL_UUID_REGEX } from '@/api/approvals';
-import { sha256HexBytes } from '@/api/hostFiles';
+import { sha256HexBytes, validateHostFilePathClient } from '@/api/hostFiles';
 import type { HostSummaryDto } from '@/api/hosts';
 import {
   ACTION_SCRIPT_RUN,
@@ -91,10 +91,14 @@ const actionNotice = ref<string | null>(null);
 
 let listController: AbortController | null = null;
 let pollController: AbortController | null = null;
+let runController: AbortController | null = null;
+let inspectController: AbortController | null = null;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollEpoch = 0;
+let actionEpoch = 0;
 let shaEpoch = 0;
 let awaitingStepUp = false;
+let unmounted = false;
 
 const filteredHosts = computed(() =>
   props.hosts.filter((h) =>
@@ -118,6 +122,27 @@ const validationError = computed(() =>
     workingDir: workingDir.value,
   }),
 );
+
+const inlineValidationError = computed<string | null>(() => {
+  const timeoutVal = Math.trunc(Number(timeoutSecs.value));
+  if (
+    !Number.isInteger(timeoutVal) ||
+    timeoutVal < MIN_SCRIPT_TIMEOUT_SECS ||
+    timeoutVal > MAX_SCRIPT_TIMEOUT_SECS
+  ) {
+    return `Timeout must be an integer between ${MIN_SCRIPT_TIMEOUT_SECS} and ${MAX_SCRIPT_TIMEOUT_SECS} seconds.`;
+  }
+  const dir = workingDir.value.trim();
+  if (dir) {
+    const dirErr = validateHostFilePathClient(dir);
+    if (dirErr) return dirErr;
+  }
+  if (scriptBody.value.includes('\0')) return 'Script body must not contain NUL bytes.';
+  if (scriptByteLen.value > MAX_SCRIPT_BODY_BYTES) {
+    return `Script body (${scriptByteLen.value} bytes) exceeds maximum ${MAX_SCRIPT_BODY_BYTES} bytes.`;
+  }
+  return null;
+});
 
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
   if (!scriptSha256.value || selectedNodeIds.value.length === 0) return null;
@@ -152,6 +177,18 @@ function stopPolling(): void {
   pollController?.abort();
   pollController = null;
   polling.value = false;
+}
+
+function abortActiveRequests(): void {
+  actionEpoch += 1;
+  runController?.abort();
+  runController = null;
+  inspectController?.abort();
+  inspectController = null;
+  listController?.abort();
+  listController = null;
+  stopPolling();
+  cancelPendingStepUp();
 }
 
 function cancelPendingStepUp(): void {
@@ -193,20 +230,20 @@ async function refreshAll(): Promise<void> {
 }
 
 function scheduleNextPoll(runId: string, myEpoch: number): void {
-  if (myEpoch !== pollEpoch) return;
+  if (unmounted || myEpoch !== pollEpoch) return;
   pollTimer = setTimeout(() => {
     void pollOnce(runId, myEpoch);
   }, SCRIPT_RUN_POLL_INTERVAL_MS);
 }
 
 async function pollOnce(runId: string, myEpoch: number): Promise<void> {
-  if (myEpoch !== pollEpoch) return;
+  if (unmounted || myEpoch !== pollEpoch) return;
   pollController?.abort();
   const ctrl = new AbortController();
   pollController = ctrl;
   try {
     const res = await getScriptRun(runId, ctrl.signal);
-    if (myEpoch !== pollEpoch || ctrl.signal.aborted) return;
+    if (unmounted || myEpoch !== pollEpoch || ctrl.signal.aborted) return;
     activeRun.value = res.data;
     upsertRecentRun(res.data);
     if (isTerminalScriptRunStatus(res.data.status)) {
@@ -215,13 +252,14 @@ async function pollOnce(runId: string, myEpoch: number): Promise<void> {
       scheduleNextPoll(runId, myEpoch);
     }
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== pollEpoch) return;
+    if (unmounted || isAbortError(err) || myEpoch !== pollEpoch) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to poll script run status.';
     stopPolling();
   }
 }
 
 function startPollingRun(runId: string): void {
+  if (unmounted) return;
   stopPolling();
   const myEpoch = pollEpoch;
   polling.value = true;
@@ -312,6 +350,10 @@ async function handleDeleteTemplate(tpl: ScriptTemplateDto): Promise<void> {
 
 async function handleRunScript(): Promise<void> {
   if (!canRun.value) return;
+  const myEpoch = ++actionEpoch;
+  runController?.abort();
+  const ctrl = new AbortController();
+  runController = ctrl;
   running.value = true;
   errorMessage.value = null;
   actionNotice.value = null;
@@ -328,7 +370,7 @@ async function handleRunScript(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken) return;
+    if (!stepUpToken || unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
 
     const res = await runHostScript(
       {
@@ -337,14 +379,16 @@ async function handleRunScript(): Promise<void> {
         shell: shell.value,
         script_body: scriptBody.value,
         timeout_secs: Math.trunc(Number(timeoutSecs.value)),
-        working_dir: workingDir.value.trim() || null,
+        working_dir: workingDir.value.trim(),
         node_ids: selectedNodeIds.value,
       },
       {
         stepUpToken,
         approvalRequestId: approvalRequestId.value.trim() || undefined,
+        signal: ctrl.signal,
       },
     );
+    if (unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
     approvalRequestId.value = '';
     activeRun.value = res.data;
     upsertRecentRun(res.data);
@@ -352,11 +396,11 @@ async function handleRunScript(): Promise<void> {
       startPollingRun(res.data.id);
     }
   } catch (err) {
-    if (!isAbortError(err)) {
+    if (!unmounted && myEpoch === actionEpoch && !isAbortError(err)) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to start multi-host script run.';
     }
   } finally {
-    running.value = false;
+    if (myEpoch === actionEpoch) running.value = false;
   }
 }
 
@@ -379,15 +423,22 @@ async function handleCancelRun(): Promise<void> {
 
 async function inspectHistoryRun(runId: string): Promise<void> {
   stopPolling();
+  const myEpoch = ++actionEpoch;
+  inspectController?.abort();
+  const ctrl = new AbortController();
+  inspectController = ctrl;
   errorMessage.value = null;
   try {
-    const res = await getScriptRun(runId);
+    const res = await getScriptRun(runId, ctrl.signal);
+    if (unmounted || myEpoch !== actionEpoch || ctrl.signal.aborted) return;
     activeRun.value = res.data;
     if (!isTerminalScriptRunStatus(res.data.status)) {
       startPollingRun(res.data.id);
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to load script run details.';
+    if (!unmounted && myEpoch === actionEpoch && !isAbortError(err)) {
+      errorMessage.value = err instanceof Error ? err.message : 'Failed to load script run details.';
+    }
   }
 }
 
@@ -398,8 +449,7 @@ watch(scriptBody, () => {
 watch(
   () => props.workspaceId,
   () => {
-    stopPolling();
-    cancelPendingStepUp();
+    abortActiveRequests();
     selectedNodeIds.value = [];
     activeRun.value = null;
     templates.value = [];
@@ -413,9 +463,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  stopPolling();
-  cancelPendingStepUp();
-  listController?.abort();
+  unmounted = true;
+  abortActiveRequests();
 });
 
 defineExpose({ refreshAll });
@@ -583,6 +632,15 @@ defineExpose({ refreshAll });
           queue-btn-test-id="scripts-queue-approval-btn"
           :disabled="running"
         />
+
+        <p
+          v-if="inlineValidationError"
+          class="field-err"
+          role="alert"
+          data-testid="scripts-validation-error"
+        >
+          {{ inlineValidationError }}
+        </p>
 
         <div class="editor-actions">
           <button

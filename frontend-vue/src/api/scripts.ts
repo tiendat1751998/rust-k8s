@@ -303,8 +303,9 @@ export async function runHostScript(
   req: RunScriptRequest,
   opts?: { stepUpToken?: string; approvalRequestId?: string; signal?: AbortSignal },
 ): Promise<ApiEnvelope<ScriptRunDetailDto>> {
-  const cleanDir = req.working_dir?.trim() || undefined;
   const cleanName = req.name?.trim() || undefined;
+  const hasWorkingDir = req.working_dir !== undefined;
+  const cleanDir = hasWorkingDir ? (req.working_dir?.trim() ?? '') : undefined;
   return apiClient.request<ScriptRunDetailDto>('/api/v1/automation/scripts/run', {
     method: 'POST',
     body: JSON.stringify({
@@ -313,7 +314,7 @@ export async function runHostScript(
       ...(req.shell ? { shell: req.shell } : {}),
       ...(req.script_body !== undefined ? { script_body: req.script_body } : {}),
       ...(Number.isInteger(req.timeout_secs) ? { timeout_secs: req.timeout_secs } : {}),
-      ...(cleanDir ? { working_dir: cleanDir } : {}),
+      ...(hasWorkingDir ? { working_dir: cleanDir } : {}),
       node_ids: req.node_ids,
     }),
     signal: opts?.signal,

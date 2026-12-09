@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import type { PlaybookDto } from '@/api/automation';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, validateOptionalApprovalUuid } from '@/api/approvals';
+import { useAuthStore } from '@/stores/authStore';
 import {
   ACTION_GITOPS_SYNC,
   GITOPS_TARGET_KIND,
@@ -40,6 +41,7 @@ const TARGET_KIND_FILTER_ITEMS: { label: string; value: string }[] = [
   { label: 'K8s Cluster', value: GITOPS_TARGET_KIND.K8S_CLUSTER },
 ];
 
+const auth = useAuthStore();
 const execTitleId = `gitops-exec-title-${useId()}`;
 const execShaId = `gitops-exec-sha-${useId()}`;
 const execRawId = `gitops-exec-raw-${useId()}`;
@@ -226,6 +228,9 @@ async function computeDigestFromRaw(): Promise<void> {
 const execValidationError = computed<string | null>(() => {
   const sha = validateSha256Hex(payloadShaInput.value);
   if (!sha.ok) return sha.error;
+  if (auth.canBypassFourEyes) {
+    return validateOptionalApprovalUuid(approvalIdInput.value);
+  }
   if (!APPROVAL_UUID_REGEX.test(approvalIdInput.value.trim())) {
     return 'Approved X-Approval-Request-Id UUID is required for gitops.sync execution.';
   }
@@ -254,7 +259,11 @@ async function submitExecuteSync(): Promise<void> {
   execError.value = null;
   const target = executingWebhook.value;
   try {
-    const res = await executeGitOpsWebhook(target.id, payloadShaInput.value, approvalIdInput.value);
+    const res = await executeGitOpsWebhook(
+      target.id,
+      payloadShaInput.value,
+      approvalIdInput.value.trim() || undefined,
+    );
     actionNotice.value = `Executed GitOps sync for "${target.name}" (${res.data.status}).`;
     executingWebhook.value = null;
     await loadWebhooks();

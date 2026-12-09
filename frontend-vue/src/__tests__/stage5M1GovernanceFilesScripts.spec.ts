@@ -11,13 +11,30 @@ import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
 import type { HostSummaryDto } from '@/api/hosts';
 import type { WorkspaceSettingsDto } from '@/api/settings';
 import type { ScriptTemplateDto } from '@/api/scripts';
+import {
+  MAX_SCRIPT_BODY_BYTES,
+  SCRIPT_RUN_POLL_INTERVAL_MS,
+  buildScriptRunApprovalPayload,
+} from '@/api/scripts';
+import {
+  MAX_HOST_FILE_EDIT_BYTES,
+  MAX_HOST_FILE_TRANSFER_BYTES,
+  buildHostFileMkdirApprovalPayload,
+  buildHostFileWriteApprovalPayload,
+  joinHostPath,
+} from '@/api/hostFiles';
 import AppShell from '@/components/layout/AppShell.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import StepUpTotpModal from '@/components/common/StepUpTotpModal.vue';
 import GeneralSecurityTab from '@/components/settings/GeneralSecurityTab.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
+import HostFileEditorModal from '@/components/hosts/HostFileEditorModal.vue';
+import HostFileManagerPanel from '@/components/hosts/HostFileManagerPanel.vue';
 import K8sRemediateModal from '@/components/hosts/K8sRemediateModal.vue';
 import PromotePgStandbyModal from '@/components/hosts/PromotePgStandbyModal.vue';
+import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
+import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
+import BindTelegramUidModal from '@/components/settings/BindTelegramUidModal.vue';
 import HostsView from '@/views/HostsView.vue';
 import AutomationView from '@/views/AutomationView.vue';
 import { K8S_REMEDIATION_KIND, RESCUE_MODAL_TARGET } from '@/api/k8sRescue';
@@ -1077,5 +1094,510 @@ describe('Stage 5 M1 Wave 2 — Flexible Governance, Host File Manager & Script 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('Review P1 #1 & P3 #2/#3: GitOpsWebhooksTab and BindTelegramUidModal allow Solo DevOps submit without UUID ticket; appStore/authStore invariants hold', async () => {
+    const auth = useAuthStore();
+    const app = useAppStore();
+    const WS_OTHER = 'bbbbbbbb-1111-4222-8333-444444444444';
+    const USER_PEER = '22222222-1111-4222-8333-444444444402';
+    const WEBHOOK_ID = '44444444-1111-4222-8333-444444444401';
+    const SAMPLE_SHA = 'a'.repeat(64);
+
+    auth.accessToken = 'tok-solo';
+    auth.workspaceId = WS_ID;
+    auth.user = makeProfile({
+      role: 'viewer',
+      workspaces: [
+        { id: WS_ID, name: 'Solo WS', role: 'admin', governance_mode: 'solo_devops', active_admin_count: 1, require_mfa: false },
+        { id: WS_OTHER, name: 'Viewer WS', role: 'viewer', governance_mode: 'team_four_eyes', active_admin_count: 2, require_mfa: true },
+      ],
+    });
+    // P3 #3: authStore.role derives from activeWorkspaceSummary
+    expect(auth.role).toBe('admin');
+    expect(auth.isAdmin).toBe(true);
+    expect(auth.canBypassFourEyes).toBe(true);
+
+    // P3 #2: confirmSoloDirect blocked when forceTotp=true; resetWorkspaceContext cancels pending step-up
+    const forcedPromise = app.requestStepUp({ actionSummary: 'Strict action', forceTotp: true });
+    app.confirmSoloDirect();
+    expect(app.stepUpPrompt).not.toBeNull();
+    app.resetWorkspaceContext();
+    expect(app.stepUpPrompt).toBeNull();
+    expect(await forcedPromise).toBeNull();
+
+    const seenCalls: { url: string; headers: Headers }[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/automation/gitops/webhooks') && method === 'GET') {
+        return jsonRes({
+          data: [
+            {
+              id: WEBHOOK_ID,
+              workspace_id: WS_ID,
+              name: 'Deploy Prod',
+              repo_url: 'https://github.com/org/repo',
+              branch_pattern: 'main',
+              target_kind: 'playbook',
+              target_id: '55555555-1111-4222-8333-444444444401',
+              require_approval: true,
+              is_enabled: true,
+              last_delivery_at: null,
+              created_at: '2026-12-09T10:00:00Z',
+              updated_at: '2026-12-09T10:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.includes(`/api/v1/automation/gitops/webhooks/${WEBHOOK_ID}/execute`) && method === 'POST') {
+        seenCalls.push({ url, headers });
+        return jsonRes({ data: { status: 'executed', execution_id: 'exec-1', approval_request_id: null } });
+      }
+      if (url.includes(`/api/v1/automation/telegram/members/${USER_PEER}`) && method === 'PUT') {
+        seenCalls.push({ url, headers });
+        return jsonRes({
+          data: { user_id: USER_PEER, email: 'peer@local', display_name: 'Peer', role: 'operator', telegram_user_id: 987654321 },
+        });
+      }
+      return jsonRes({ data: [] });
+    });
+
+    // 1. GitOpsWebhooksTab executes in Solo mode without X-Approval-Request-Id
+    const gitopsWrap = mount(GitOpsWebhooksTab, {
+      attachTo: document.body,
+      props: { isAdmin: true, isOperatorOrHigher: true, workspaceId: WS_ID, playbooks: [] },
+      global: { plugins: [ui] },
+    });
+    await flushPromises();
+    await gitopsWrap.find(`[data-testid="gitops-execute-${WEBHOOK_ID}"]`).trigger('click');
+    await nextTick();
+    const shaInput = document.body.querySelector<HTMLInputElement>('[data-testid="gitops-exec-sha-input"]');
+    expect(shaInput).not.toBeNull();
+    shaInput!.value = SAMPLE_SHA;
+    shaInput!.dispatchEvent(new Event('input'));
+    await nextTick();
+    const gitopsSubmit = document.body.querySelector<HTMLButtonElement>('[data-testid="gitops-exec-submit-btn"]');
+    expect(gitopsSubmit?.disabled).toBe(false);
+    gitopsSubmit?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    expect(seenCalls.length).toBe(1);
+    expect(seenCalls[0].headers.has('X-Approval-Request-Id')).toBe(false);
+    gitopsWrap.unmount();
+
+    // 2. BindTelegramUidModal executes peer bind in Solo mode without X-Approval-Request-Id
+    const tgWrap = mount(BindTelegramUidModal, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        currentUserId: 'u-admin-1',
+        member: {
+          user_id: USER_PEER,
+          email: 'peer@local',
+          display_name: 'Peer',
+          role: 'operator',
+          is_active: true,
+          telegram_user_id: null,
+          created_at: '2026-12-09T10:00:00Z',
+        },
+      },
+      global: { plugins: [ui] },
+    });
+    await nextTick();
+    const uidInput = document.body.querySelector<HTMLInputElement>('[data-testid="tg-bind-uid-input"]');
+    expect(uidInput).not.toBeNull();
+    uidInput!.value = '987654321';
+    uidInput!.dispatchEvent(new Event('input'));
+    await nextTick();
+    const tgSubmit = document.body.querySelector<HTMLButtonElement>('[data-testid="tg-bind-submit-btn"]');
+    expect(tgSubmit?.disabled).toBe(false);
+    tgSubmit?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    expect(seenCalls.length).toBe(2);
+    expect(seenCalls[1].headers.has('X-Approval-Request-Id')).toBe(false);
+    tgWrap.unmount();
+
+    // Switching workspace updates role reactively to viewer
+    auth.workspaceId = WS_OTHER;
+    await nextTick();
+    expect(auth.role).toBe('viewer');
+    expect(auth.isAdmin).toBe(false);
+    expect(auth.canBypassFourEyes).toBe(false);
+  });
+
+  it('Review P1 #2, P1 #4, P2 #3 & P2 #7: ScriptRunnerPanel sends working_dir:"" when template dir is cleared, surfaces inline validation errors, enforces Operator read-only, and aborts in-flight run on unmount without starting polling', async () => {
+    vi.useFakeTimers();
+    try {
+      const auth = useAuthStore();
+      const app = useAppStore();
+      auth.accessToken = 'tok-solo';
+      auth.workspaceId = WS_ID;
+      auth.user = makeProfile({ role: 'admin', governance_mode: 'solo_devops', totp_enabled: false, require_mfa: false });
+
+      const TPL_ID = '66666666-1111-4222-8333-444444444401';
+      const RUN_ID_A = '77777777-1111-4222-8333-444444444401';
+      const RUN_ID_B = '77777777-1111-4222-8333-444444444402';
+      const sentRunBodies: Record<string, unknown>[] = [];
+      let resolveInFlightRun: ((res: Response) => void) | null = null;
+      let runReqCount = 0;
+      let pollCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/api/v1/automation/scripts/templates') && method === 'GET') {
+          return jsonRes({
+            data: [
+              {
+                id: TPL_ID,
+                workspace_id: WS_ID,
+                name: 'App Check',
+                description: null,
+                shell: 'bash',
+                script_body: 'pwd',
+                timeout_secs: 45,
+                working_dir: '/opt/app',
+                created_by: 'u-admin-1',
+                created_at: '2026-12-09T10:00:00Z',
+                updated_at: '2026-12-09T10:00:00Z',
+              },
+            ],
+          });
+        }
+        if (url.includes('/api/v1/automation/scripts/runs') && method === 'GET') {
+          if (url.includes(RUN_ID_B)) {
+            pollCalls += 1;
+          }
+          return jsonRes({ data: [] });
+        }
+        if (url.endsWith('/api/v1/automation/scripts/run') && method === 'POST') {
+          runReqCount += 1;
+          sentRunBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          if (runReqCount === 1) {
+            return jsonRes(
+              {
+                data: {
+                  id: RUN_ID_A,
+                  workspace_id: WS_ID,
+                  template_id: TPL_ID,
+                  name: 'App Check',
+                  shell: 'bash',
+                  script_sha256: 'b'.repeat(64),
+                  timeout_secs: 45,
+                  working_dir: null,
+                  status: 'succeeded',
+                  target_count: 1,
+                  succeeded_count: 1,
+                  failed_count: 0,
+                  started_by: 'u-admin-1',
+                  started_at: '2026-12-09T10:00:00Z',
+                  finished_at: '2026-12-09T10:00:01Z',
+                  targets: [],
+                },
+              },
+              202,
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveInFlightRun = resolve;
+          });
+        }
+        return jsonRes({ data: [] });
+      });
+
+      const host1 = makeHost(NODE_1, 'app-01');
+      const panel = mount(ScriptRunnerPanel, {
+        props: { hosts: [host1], isAdmin: true, workspaceId: WS_ID },
+        global: { plugins: [ui] },
+      });
+      await flushPromises();
+
+      // Load template (working_dir='/opt/app'), then clear working_dir -> must send working_dir: ""
+      await panel.find(`[data-testid="scripts-load-template-${TPL_ID}"]`).trigger('click');
+      await nextTick();
+      await panel.find('[data-testid="scripts-cwd-input"]').setValue('');
+      await panel.find('[data-testid="scripts-select-ready-btn"]').trigger('click');
+      await nextTick();
+
+      // Verify 4-Eyes payload hashes working_dir: null matching Rust validate_optional_working_dir(Some("")) -> Ok(None)
+      expect(
+        buildScriptRunApprovalPayload({
+          shell: 'bash',
+          scriptSha256: 'b'.repeat(64),
+          timeoutSecs: 45,
+          workingDir: '',
+          nodeIds: [NODE_1],
+        }),
+      ).toMatchObject({ working_dir: null });
+
+      // Inline validation errors: timeout > 300, relative working_dir, > 64 KiB body
+      await panel.find('[data-testid="scripts-timeout-input"]').setValue(301);
+      await nextTick();
+      expect(panel.find('[data-testid="scripts-validation-error"]').text()).toContain('Timeout');
+      expect((panel.find('[data-testid="scripts-run-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+      await panel.find('[data-testid="scripts-timeout-input"]').setValue(45);
+
+      await panel.find('[data-testid="scripts-cwd-input"]').setValue('relative/dir');
+      await nextTick();
+      expect(panel.find('[data-testid="scripts-validation-error"]').text()).toContain('absolute');
+      await panel.find('[data-testid="scripts-cwd-input"]').setValue('');
+
+      await panel.find('[data-testid="scripts-body-textarea"]').setValue('x'.repeat(MAX_SCRIPT_BODY_BYTES + 10));
+      await nextTick();
+      expect(panel.find('[data-testid="scripts-validation-error"]').text()).toContain('exceeds maximum');
+      await panel.find('[data-testid="scripts-body-textarea"]').setValue('pwd');
+      await nextTick();
+      expect(panel.find('[data-testid="scripts-validation-error"]').exists()).toBe(false);
+
+      // Run #1: verify template_id + working_dir: "" sent over wire
+      await panel.find('[data-testid="scripts-run-btn"]').trigger('click');
+      await nextTick();
+      app.confirmSoloDirect();
+      await flushPromises();
+      expect(sentRunBodies[0]).toMatchObject({ template_id: TPL_ID, working_dir: '' });
+
+      // Run #2: unmount while POST /run is STILL IN FLIGHT, then resolve -> MUST NOT start 1s polling!
+      await panel.find('[data-testid="scripts-run-btn"]').trigger('click');
+      await nextTick();
+      app.confirmSoloDirect();
+      await flushPromises();
+      expect(resolveInFlightRun).not.toBeNull();
+      panel.unmount();
+
+      resolveInFlightRun!(
+        jsonRes(
+          {
+            data: {
+              id: RUN_ID_B,
+              workspace_id: WS_ID,
+              template_id: null,
+              name: 'Late Run',
+              shell: 'bash',
+              script_sha256: 'b'.repeat(64),
+              timeout_secs: 45,
+              working_dir: null,
+              status: 'running',
+              target_count: 1,
+              succeeded_count: 0,
+              failed_count: 0,
+              started_by: 'u-admin-1',
+              started_at: '2026-12-09T10:00:00Z',
+              finished_at: null,
+              targets: [],
+            },
+          },
+          202,
+        ),
+      );
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(SCRIPT_RUN_POLL_INTERVAL_MS * 4);
+      await flushPromises();
+      expect(pollCalls).toBe(0);
+
+      // Operator read-only view hides Run and Save Template buttons
+      const opPanel = mount(ScriptRunnerPanel, {
+        props: { hosts: [host1], isAdmin: false, workspaceId: WS_ID },
+        global: { plugins: [ui] },
+      });
+      await flushPromises();
+      expect(opPanel.find('[data-testid="scripts-run-btn"]').exists()).toBe(false);
+      expect(opPanel.find('[data-testid="scripts-save-template-btn"]').exists()).toBe(false);
+      opPanel.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Review P1 #3, P1 #5, P2 #2/#5/#7: Browse Files opens Host #2 (not Host #1), sub-modals render inline errors, and non-Admin / 2 MiB / 16 MiB / trailing-slash normalization guards hold', async () => {
+    const auth = useAuthStore();
+    const app = useAppStore();
+    auth.accessToken = 'tok-solo';
+    auth.workspaceId = WS_ID;
+    auth.user = makeProfile({ role: 'admin', governance_mode: 'solo_devops', totp_enabled: false, require_mfa: false });
+
+    // P2 #2 trailing-slash normalization in joinHostPath & approval payloads
+    expect(joinHostPath('/etc/', 'nginx/')).toBe('/etc/nginx');
+    expect(buildHostFileMkdirApprovalPayload(NODE_2, '/etc/conf.d/', null)).toMatchObject({ path: '/etc/conf.d', mode: null });
+    expect(
+      buildHostFileWriteApprovalPayload({
+        nodeId: NODE_2,
+        path: '/etc/nginx/nginx.conf/',
+        contentSha256: 'c'.repeat(64),
+        expectedSha256: '   ',
+        createBackup: true,
+        mode: undefined,
+      }),
+    ).toMatchObject({ path: '/etc/nginx/nginx.conf', expected_sha256: null, mode: null });
+
+    const host1 = makeHost(NODE_1, 'app-01');
+    const host2 = makeHost(NODE_2, 'app-02');
+    const listedNodes: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/hosts/metrics/overview')) return jsonRes({ data: { nodes: [] } });
+      if (url.includes('/api/v1/hosts') && !url.includes('/files') && !url.includes('/metrics') && method === 'GET') {
+        return jsonRes({ data: [host1, host2] });
+      }
+      if (url.includes('/api/v1/workloads/clusters')) return jsonRes({ data: [] });
+      if (url.includes('/api/v1/settings/workspace')) return jsonRes({ data: { require_four_eyes_approval: false } });
+      if (url.includes('/files/mkdir') && method === 'POST') {
+        return jsonRes({ error: { code: 'FORBIDDEN', message: 'Root /etc is read-only on app-02' } }, 403);
+      }
+      if (url.includes('/files/upload') && method === 'POST') {
+        return jsonRes({ error: { code: 'FORBIDDEN', message: 'Upload denied by root allowlist' } }, 403);
+      }
+      if (url.includes('/files?') && method === 'DELETE') {
+        return jsonRes({ error: { code: 'CONFLICT', message: 'Directory is not empty' } }, 409);
+      }
+      if (url.includes('/files?') && method === 'GET') {
+        const m = /\/hosts\/([^/]+)\/files\?/.exec(url);
+        if (m) listedNodes.push(m[1]);
+        return jsonRes({
+          data: {
+            path: '/etc',
+            entries: [
+              {
+                name: 'nginx.conf',
+                path: '/etc/nginx.conf',
+                kind: 'file',
+                size_bytes: 128,
+                mode: 420,
+                mode_octal: '0644',
+                uid: 0,
+                gid: 0,
+                owner: 'root',
+                group: 'root',
+                modified_at: '2026-12-09T10:00:00Z',
+                is_symlink: false,
+                symlink_target: null,
+              },
+            ],
+            truncated: false,
+            total_entries: 1,
+          },
+        });
+      }
+      if (url.includes('/files/content') && method === 'GET') {
+        return jsonRes({
+          data: {
+            path: '/etc/nginx.conf',
+            content_utf8: 'line1\nline2\nline3',
+            size_bytes: 17,
+            sha256: 'd'.repeat(64),
+            mode: 420,
+            mode_octal: '0644',
+            is_binary: false,
+            truncated: false,
+          },
+        });
+      }
+      return jsonRes({ data: [] });
+    });
+
+    // 1. Open HostDetailDrawer for Host #2 and click Files -> MUST open Files tab on NODE_2 (not NODE_1!)
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/hosts');
+    await router.isReady();
+
+    const hostsView = mount(HostsView, {
+      attachTo: document.body,
+      global: { plugins: [router, ui] },
+    });
+    await flushPromises();
+    const inspectBtns = hostsView.findAll('button').filter((b) => b.text().trim() === 'Inspect');
+    expect(inspectBtns.length).toBeGreaterThanOrEqual(2);
+    await inspectBtns[1].trigger('click');
+    await flushPromises();
+    const drawerFilesBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="detail-open-files-btn"]');
+    expect(drawerFilesBtn).not.toBeNull();
+    drawerFilesBtn!.click();
+    await flushPromises();
+    await nextTick();
+
+    const hostSelect = hostsView.find('[data-testid="files-host-select"]').element as HTMLSelectElement;
+    expect(hostSelect.value).toBe(NODE_2);
+    expect(listedNodes[0]).toBe(NODE_2);
+
+    // 2. P1 #5: mkdir, upload, and delete sub-modals render error INSIDE the modal backdrop!
+    await hostsView.find('[data-testid="files-mkdir-btn"]').trigger('click');
+    await nextTick();
+    const mkdirInput = document.body.querySelector<HTMLInputElement>('[data-testid="files-mkdir-name-input"]');
+    mkdirInput!.value = 'blocked';
+    mkdirInput!.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="files-mkdir-submit-btn"]')?.click();
+    await nextTick();
+    app.confirmSoloDirect();
+    await flushPromises();
+    await nextTick();
+    expect(document.body.querySelector('[data-testid="files-submodal-error"]')?.textContent).toContain('read-only');
+    // Close mkdir modal
+    document.body.querySelector<HTMLButtonElement>('button[aria-label="Close modal"]')?.click();
+    await nextTick();
+
+    // Delete sub-modal error
+    await hostsView.find('[data-testid="file-delete-nginx.conf"]').trigger('click');
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="files-delete-submit-btn"]')?.click();
+    await nextTick();
+    app.confirmSoloDirect();
+    await flushPromises();
+    await nextTick();
+    expect(document.body.querySelector('[data-testid="files-submodal-error"]')?.textContent).toContain('not empty');
+    document.body.querySelector<HTMLButtonElement>('button[aria-label="Close modal"]')?.click();
+    await nextTick();
+
+    // Upload > 16 MiB rejected cleanly
+    const oversized = new File([new Uint8Array(16)], 'huge.bin', { type: 'application/octet-stream' });
+    Object.defineProperty(oversized, 'size', { value: MAX_HOST_FILE_TRANSFER_BYTES + 1 });
+    const uploadInput = hostsView.find('[data-testid="files-upload-input"]').element as HTMLInputElement;
+    Object.defineProperty(uploadInput, 'files', { value: [oversized], configurable: true });
+    uploadInput.dispatchEvent(new Event('change'));
+    await flushPromises();
+    expect(hostsView.text()).toContain('exceeds the');
+
+    // Valid small upload fails -> visible submodal error
+    const okFile = new File(['hello=1\n'], 'ok.conf', { type: 'text/plain' });
+    Object.defineProperty(uploadInput, 'files', { value: [okFile], configurable: true });
+    uploadInput.dispatchEvent(new Event('change'));
+    await flushPromises();
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="files-upload-submit-btn"]')?.click();
+    await nextTick();
+    app.confirmSoloDirect();
+    await flushPromises();
+    await nextTick();
+    expect(document.body.querySelector('[data-testid="files-submodal-error"]')?.textContent).toContain('Upload denied');
+    hostsView.unmount();
+
+    // 3. Non-Admin guard in HostFileManagerPanel
+    const nonAdminFm = mount(HostFileManagerPanel, {
+      props: { hosts: [host1], isAdmin: false, workspaceId: WS_ID },
+      global: { plugins: [router, ui] },
+    });
+    expect(nonAdminFm.text()).toContain('requires Workspace Admin permissions');
+    nonAdminFm.unmount();
+
+    // 4. P2 #5 (<pre> single-node line gutter) + 2 MiB inline edit cap disables Save
+    const editorWrap = mount(HostFileEditorModal, {
+      attachTo: document.body,
+      props: { open: true, nodeId: NODE_2, hostname: 'app-02', filePath: '/etc/nginx.conf' },
+      global: { plugins: [ui] },
+    });
+    await flushPromises();
+    const gutter = document.body.querySelector('pre.line-gutter');
+    expect(gutter).not.toBeNull();
+    expect(gutter?.textContent).toBe('1\n2\n3');
+    const ta = document.body.querySelector<HTMLTextAreaElement>('[data-testid="file-editor-textarea"]');
+    expect(ta).not.toBeNull();
+    ta!.value = 'a'.repeat(MAX_HOST_FILE_EDIT_BYTES + 10);
+    ta!.dispatchEvent(new Event('input'));
+    await nextTick();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="file-editor-save-btn"]');
+    expect(saveBtn?.disabled).toBe(true);
+    editorWrap.unmount();
   });
 });

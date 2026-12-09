@@ -38,15 +38,12 @@ const HOST_STATUS = {
   ONLINE: 'online',
 } as const;
 
-const props = withDefaults(
-  defineProps<{
-    hosts: HostSummaryDto[];
-    isAdmin: boolean;
-    requireFourEyes?: boolean;
-    workspaceId: string;
-  }>(),
-  { requireFourEyes: false },
-);
+const props = defineProps<{
+  hosts: HostSummaryDto[];
+  isAdmin: boolean;
+  initialNodeId?: string;
+  workspaceId: string;
+}>();
 
 const route = useRoute();
 const router = useRouter();
@@ -65,6 +62,7 @@ const searchFilter = ref('');
 const loading = ref(false);
 const busy = ref(false);
 const errorMessage = ref<string | null>(null);
+const subDialogError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
 const listing = ref<HostDirListing | null>(null);
 const editingFilePath = ref<string | null>(null);
@@ -86,6 +84,7 @@ const uploadApprovalId = ref('');
 let dirController: AbortController | null = null;
 let opController: AbortController | null = null;
 let dirEpoch = 0;
+let uploadShaEpoch = 0;
 let awaitingStepUp = false;
 
 const selectedHost = computed<HostSummaryDto | null>(
@@ -161,6 +160,11 @@ function pickInitialNode(): void {
     selectedNodeId.value = qNode;
     return;
   }
+  const initNode = props.initialNodeId?.trim() ?? '';
+  if (initNode && props.hosts.some((h) => h.id === initNode)) {
+    selectedNodeId.value = initNode;
+    return;
+  }
   if (selectedNodeId.value && props.hosts.some((h) => h.id === selectedNodeId.value)) {
     return;
   }
@@ -229,8 +233,12 @@ async function handleDownload(path: string): Promise<void> {
   if (!selectedNodeId.value || busy.value) return;
   busy.value = true;
   errorMessage.value = null;
+  opController?.abort();
+  const ctrl = new AbortController();
+  opController = ctrl;
   try {
-    const result = await downloadHostFile(selectedNodeId.value, path);
+    const result = await downloadHostFile(selectedNodeId.value, path, ctrl.signal);
+    if (ctrl.signal.aborted) return;
     const objUrl = URL.createObjectURL(result.blob);
     const link = document.createElement('a');
     link.href = objUrl;
@@ -241,7 +249,9 @@ async function handleDownload(path: string): Promise<void> {
     URL.revokeObjectURL(objUrl);
     actionNotice.value = `Downloaded ${link.download}.`;
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to download host file.';
+    if (!isAbortError(err)) {
+      errorMessage.value = err instanceof Error ? err.message : 'Failed to download host file.';
+    }
   } finally {
     busy.value = false;
   }
@@ -261,15 +271,29 @@ async function requestFileMutationStepUp(summary: string): Promise<string | null
   }
 }
 
+function openMkdirDialog(): void {
+  subDialogError.value = null;
+  mkdirName.value = '';
+  mkdirApprovalId.value = '';
+  mkdirOpen.value = true;
+}
+
+function openDeleteDialog(entry: HostFileEntryDto): void {
+  subDialogError.value = null;
+  deleteTarget.value = entry;
+  deleteRecursive.value = false;
+  deleteApprovalId.value = '';
+}
+
 async function submitMkdir(): Promise<void> {
   if (!selectedNodeId.value || !mkdirFullPath.value || busy.value || needsTicket(mkdirApprovalId.value)) return;
   const pathErr = validateHostFilePathClient(mkdirFullPath.value);
   if (pathErr) {
-    errorMessage.value = pathErr;
+    subDialogError.value = pathErr;
     return;
   }
   busy.value = true;
-  errorMessage.value = null;
+  subDialogError.value = null;
   opController?.abort();
   opController = new AbortController();
   try {
@@ -288,10 +312,11 @@ async function submitMkdir(): Promise<void> {
     mkdirOpen.value = false;
     mkdirName.value = '';
     mkdirApprovalId.value = '';
+    subDialogError.value = null;
     await refreshDir();
   } catch (err) {
     if (!isAbortError(err)) {
-      errorMessage.value = err instanceof Error ? err.message : 'Failed to create folder.';
+      subDialogError.value = err instanceof Error ? err.message : 'Failed to create folder.';
     }
   } finally {
     busy.value = false;
@@ -302,7 +327,7 @@ async function submitDelete(): Promise<void> {
   if (!selectedNodeId.value || !deleteTarget.value || busy.value || needsTicket(deleteApprovalId.value)) return;
   const target = deleteTarget.value;
   busy.value = true;
-  errorMessage.value = null;
+  subDialogError.value = null;
   opController?.abort();
   opController = new AbortController();
   try {
@@ -317,10 +342,11 @@ async function submitDelete(): Promise<void> {
     deleteTarget.value = null;
     deleteRecursive.value = false;
     deleteApprovalId.value = '';
+    subDialogError.value = null;
     await refreshDir();
   } catch (err) {
     if (!isAbortError(err)) {
-      errorMessage.value = err instanceof Error ? err.message : 'Failed to delete host path.';
+      subDialogError.value = err instanceof Error ? err.message : 'Failed to delete host path.';
     }
   } finally {
     busy.value = false;
@@ -337,11 +363,17 @@ async function handleUploadSelected(event: Event): Promise<void> {
     return;
   }
   errorMessage.value = null;
+  subDialogError.value = null;
+  const myShaEpoch = ++uploadShaEpoch;
+  uploadSha256.value = null;
   uploadFile.value = file;
   uploadCreateBackup.value = true;
   uploadApprovalId.value = '';
   const buf = new Uint8Array(await file.arrayBuffer());
-  uploadSha256.value = await sha256HexBytes(buf);
+  const digest = await sha256HexBytes(buf);
+  if (myShaEpoch === uploadShaEpoch && uploadFile.value === file) {
+    uploadSha256.value = digest;
+  }
 }
 
 async function submitUpload(): Promise<void> {
@@ -349,7 +381,7 @@ async function submitUpload(): Promise<void> {
   const file = uploadFile.value;
   const destPath = uploadTargetPath.value;
   busy.value = true;
-  errorMessage.value = null;
+  subDialogError.value = null;
   opController?.abort();
   opController = new AbortController();
   try {
@@ -362,13 +394,15 @@ async function submitUpload(): Promise<void> {
       signal: opController.signal,
     });
     actionNotice.value = `Uploaded ${res.data.path} (${formatBytes(res.data.bytes_written)}).`;
+    uploadShaEpoch += 1;
     uploadFile.value = null;
     uploadSha256.value = null;
     uploadApprovalId.value = '';
+    subDialogError.value = null;
     await refreshDir();
   } catch (err) {
     if (!isAbortError(err)) {
-      errorMessage.value = err instanceof Error ? err.message : 'Failed to upload file.';
+      subDialogError.value = err instanceof Error ? err.message : 'Failed to upload file.';
     }
   } finally {
     busy.value = false;
@@ -377,9 +411,12 @@ async function submitUpload(): Promise<void> {
 
 function closeSubDialogs(): void {
   if (busy.value) return;
+  uploadShaEpoch += 1;
   mkdirOpen.value = false;
   deleteTarget.value = null;
   uploadFile.value = null;
+  uploadSha256.value = null;
+  subDialogError.value = null;
   cancelPendingStepUp();
 }
 
@@ -410,13 +447,27 @@ watch(
 );
 
 watch(
+  () => [route.query.node, props.initialNodeId] as const,
+  ([qNode, initNode]) => {
+    const requested =
+      (typeof qNode === 'string' ? qNode.trim() : '') || (initNode?.trim() ?? '');
+    if (requested && props.hosts.some((h) => h.id === requested) && selectedNodeId.value !== requested) {
+      selectedNodeId.value = requested;
+    }
+  },
+);
+
+watch(
   () => route.query.path,
-  (qPath) => {
-    if (typeof qPath === 'string' && qPath.trim() && !validateHostFilePathClient(qPath)) {
-      const norm = normalizeHostPath(qPath);
-      if (norm !== currentPath.value) {
-        currentPath.value = norm;
-        pathDraft.value = norm;
+  (qPath, oldPath) => {
+    const raw = typeof qPath === 'string' ? qPath.trim() : '';
+    const candidate =
+      raw && !validateHostFilePathClient(raw) ? normalizeHostPath(raw) : DEFAULT_HOST_FILES_PATH;
+    if ((raw || oldPath !== undefined) && candidate !== currentPath.value) {
+      currentPath.value = candidate;
+      pathDraft.value = candidate;
+      if (oldPath !== undefined && selectedNodeId.value && props.isAdmin) {
+        void refreshDir(candidate);
       }
     }
   },
@@ -437,6 +488,7 @@ watch(
   () => props.workspaceId,
   () => {
     dirEpoch += 1;
+    uploadShaEpoch += 1;
     dirController?.abort();
     opController?.abort();
     cancelPendingStepUp();
@@ -445,6 +497,8 @@ watch(
     mkdirOpen.value = false;
     deleteTarget.value = null;
     uploadFile.value = null;
+    uploadSha256.value = null;
+    subDialogError.value = null;
   },
 );
 
@@ -506,7 +560,7 @@ defineExpose({ refreshDir });
               class="btn btn-secondary btn-sm"
               data-testid="files-mkdir-btn"
               :disabled="!selectedNodeId || busy"
-              @click="mkdirName = ''; mkdirApprovalId = ''; mkdirOpen = true"
+              @click="openMkdirDialog"
             >
               <BaseIcon name="plus" :size="14" />
               <span>New Folder</span>
@@ -726,7 +780,7 @@ defineExpose({ refreshDir });
                     class="btn btn-danger btn-xs"
                     :data-testid="`file-delete-${entry.name}`"
                     :disabled="busy"
-                    @click="deleteTarget = entry; deleteRecursive = false; deleteApprovalId = ''"
+                    @click="openDeleteDialog(entry)"
                   >
                     Delete
                   </button>
@@ -745,7 +799,6 @@ defineExpose({ refreshDir });
         :node-id="selectedNodeId"
         :hostname="selectedHost?.hostname ?? selectedNodeId"
         :file-path="editingFilePath ?? ''"
-        :require-four-eyes="requireFourEyes"
         @close="editingFilePath = null"
         @saved="refreshDir()"
         @download="handleDownload"
@@ -760,6 +813,10 @@ defineExpose({ refreshDir });
                 <BaseIcon name="x" :size="16" />
               </button>
             </header>
+            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
+              <BaseIcon name="alert-circle" :size="15" />
+              <span>{{ subDialogError }}</span>
+            </div>
             <div class="field-group">
               <label :for="mkdirInputId" class="field-label">Folder Name (inside <code class="font-mono">{{ currentPath }}</code>)</label>
               <input :id="mkdirInputId" v-model="mkdirName" type="text" class="input font-mono" data-testid="files-mkdir-name-input" placeholder="conf.d" :disabled="busy" />
@@ -790,6 +847,10 @@ defineExpose({ refreshDir });
                 <BaseIcon name="x" :size="16" />
               </button>
             </header>
+            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
+              <BaseIcon name="alert-circle" :size="15" />
+              <span>{{ subDialogError }}</span>
+            </div>
             <p class="sub-copy font-mono">Destination: {{ uploadTargetPath }} ({{ formatBytes(uploadFile.size) }})</p>
             <label :for="uploadBakId" class="backup-check">
               <input :id="uploadBakId" v-model="uploadCreateBackup" type="checkbox" class="ui-switch" :disabled="busy" />
@@ -821,6 +882,10 @@ defineExpose({ refreshDir });
                 <BaseIcon name="x" :size="16" />
               </button>
             </header>
+            <div v-if="subDialogError" class="alert-banner" role="alert" data-testid="files-submodal-error">
+              <BaseIcon name="alert-circle" :size="15" />
+              <span>{{ subDialogError }}</span>
+            </div>
             <p class="sub-copy">Permanently remove <code class="font-mono">{{ deleteTarget.path }}</code> on <strong class="font-mono">{{ selectedHost?.hostname }}</strong>?</p>
             <label v-if="deleteTarget.kind === HOST_FILE_ENTRY_KIND.DIR" class="backup-check">
               <input v-model="deleteRecursive" type="checkbox" class="ui-switch" :disabled="busy" />

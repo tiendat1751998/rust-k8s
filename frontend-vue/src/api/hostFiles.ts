@@ -125,7 +125,7 @@ export function joinHostPath(dir: string, name: string): string {
   const base = normalizeHostPath(dir);
   const seg = name.trim().replace(/^\/+/, '');
   if (!seg) return base;
-  return base === '/' ? `/${seg}` : `${base}/${seg}`;
+  return normalizeHostPath(base === '/' ? `/${seg}` : `${base}/${seg}`);
 }
 
 export function parentHostPath(path: string): string {
@@ -187,11 +187,11 @@ export function buildHostFileWriteApprovalPayload(opts: {
   return {
     op: 'write',
     node_id: opts.nodeId,
-    path: opts.path,
+    path: normalizeHostPath(opts.path),
     content_sha256: opts.contentSha256,
-    expected_sha256: opts.expectedSha256 ?? null,
+    expected_sha256: opts.expectedSha256?.trim() || null,
     create_backup: opts.createBackup,
-    mode: opts.mode ?? null,
+    mode: Number.isInteger(opts.mode) ? opts.mode : null,
   };
 }
 
@@ -206,11 +206,11 @@ export function buildHostFileUploadApprovalPayload(opts: {
   return {
     op: 'upload',
     node_id: opts.nodeId,
-    path: opts.path,
+    path: normalizeHostPath(opts.path),
     content_sha256: opts.contentSha256,
-    expected_sha256: opts.expectedSha256 ?? null,
+    expected_sha256: opts.expectedSha256?.trim() || null,
     create_backup: opts.createBackup,
-    mode: opts.mode ?? null,
+    mode: Number.isInteger(opts.mode) ? opts.mode : null,
   };
 }
 
@@ -222,8 +222,8 @@ export function buildHostFileMkdirApprovalPayload(
   return {
     op: 'mkdir',
     node_id: nodeId,
-    path,
-    mode: mode ?? null,
+    path: normalizeHostPath(path),
+    mode: Number.isInteger(mode) ? mode : null,
   };
 }
 
@@ -235,7 +235,7 @@ export function buildHostFileDeleteApprovalPayload(
   return {
     op: 'delete',
     node_id: nodeId,
-    path,
+    path: normalizeHostPath(path),
     recursive,
   };
 }

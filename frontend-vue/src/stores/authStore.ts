@@ -59,18 +59,20 @@ export const useAuthStore = defineStore('auth', () => {
   const bootstrapped = ref<boolean>(false);
 
   const isAuthenticated = computed(() => Boolean(accessToken.value));
-  const role = computed<WorkspaceRole>(() => user.value?.role ?? WORKSPACE_ROLE_KIND.VIEWER);
-  const isAdmin = computed(
-    () => user.value?.role === WORKSPACE_ROLE_KIND.ADMIN || Boolean(user.value?.is_superadmin),
-  );
-  const isOperatorOrHigher = computed(
-    () => isAdmin.value || user.value?.role === WORKSPACE_ROLE_KIND.OPERATOR,
-  );
   const activeWorkspaceSummary = computed<WorkspaceSummary | null>(() => {
     const wsId = workspaceId.value;
     if (!wsId || !user.value?.workspaces) return null;
     return user.value.workspaces.find((w) => w.id === wsId) ?? null;
   });
+  const role = computed<WorkspaceRole>(
+    () => activeWorkspaceSummary.value?.role ?? user.value?.role ?? WORKSPACE_ROLE_KIND.VIEWER,
+  );
+  const isAdmin = computed(
+    () => role.value === WORKSPACE_ROLE_KIND.ADMIN || Boolean(user.value?.is_superadmin),
+  );
+  const isOperatorOrHigher = computed(
+    () => isAdmin.value || role.value === WORKSPACE_ROLE_KIND.OPERATOR,
+  );
   const governanceMode = computed<GovernanceMode>(() => {
     if (activeWorkspaceSummary.value?.governance_mode !== undefined) {
       return normalizeGovernanceMode(activeWorkspaceSummary.value.governance_mode);

@@ -111,6 +111,7 @@ export const useAppStore = defineStore('app', () => {
     availableNamespaces.value = [];
     alertCount.value = 0;
     approvalsInboxOpen.value = false;
+    cancelStepUp();
   }
 
   function requestStepUp(opts: {
@@ -143,7 +144,7 @@ export const useAppStore = defineStore('app', () => {
 
   function confirmSoloDirect(): void {
     const active = stepUpPrompt.value;
-    if (!active || active.submitting) return;
+    if (!active || active.submitting || active.forceTotp) return;
     const resolver = active.resolve;
     stepUpPrompt.value = null;
     resolver(SOLO_DIRECT_CONFIRMATION_TOKEN);

@@ -168,6 +168,7 @@ const rescueDrawerRef = ref<InstanceType<typeof K8sNodeRescueDrawer> | null>(nul
 const remediateTarget = ref<RescueModalTarget | null>(null);
 const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
 const filesTabRef = ref<InstanceType<typeof HostFileManagerPanel> | null>(null);
+const filesTargetNodeId = ref<string | undefined>(undefined);
 const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
 
 const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
@@ -384,10 +385,11 @@ function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
   return auth.isAdmin ? undefined : 'Admin role required for Host PTY';
 }
 
-function openHostFiles(host: HostSummaryDto): void {
+async function openHostFiles(host: HostSummaryDto): Promise<void> {
   detailHost.value = null;
+  filesTargetNodeId.value = host.id;
+  await router.replace({ query: { ...route.query, tab: HOSTS_TAB.FILES, node: host.id } });
   activeTab.value = HOSTS_TAB.FILES;
-  void router.replace({ query: { ...route.query, tab: HOSTS_TAB.FILES, node: host.id } });
 }
 
 function openRescueWorkbench(
@@ -974,7 +976,7 @@ onUnmounted(() => {
       ref="filesTabRef"
       :hosts="hosts"
       :is-admin="auth.isAdmin"
-      :require-four-eyes="requireFourEyes"
+      :initial-node-id="filesTargetNodeId"
       :workspace-id="auth.workspaceId"
     />
 

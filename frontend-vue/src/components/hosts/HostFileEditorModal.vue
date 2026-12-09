@@ -27,16 +27,12 @@ const EDITOR_VIEW = {
 } as const;
 type EditorView = (typeof EDITOR_VIEW)[keyof typeof EDITOR_VIEW];
 
-const props = withDefaults(
-  defineProps<{
-    open: boolean;
-    nodeId: string;
-    hostname: string;
-    filePath: string;
-    requireFourEyes?: boolean;
-  }>(),
-  { requireFourEyes: false },
-);
+const props = defineProps<{
+  open: boolean;
+  nodeId: string;
+  hostname: string;
+  filePath: string;
+}>();
 
 const emit = defineEmits<{
   close: [];
@@ -63,7 +59,7 @@ const createBackup = ref(true);
 const activeView = ref<EditorView>(EDITOR_VIEW.EDIT);
 const approvalRequestId = ref('');
 const draftSha256 = ref<string | null>(null);
-const gutterRef = ref<HTMLDivElement | null>(null);
+const gutterRef = ref<HTMLPreElement | null>(null);
 
 function syncGutterScroll(event: Event): void {
   const ta = event.target as HTMLTextAreaElement | null;
@@ -79,6 +75,9 @@ let shaEpoch = 0;
 let awaitingStepUp = false;
 
 const lineCount = computed(() => Math.max(1, draftContent.value.split('\n').length));
+const lineNumbersText = computed(() =>
+  Array.from({ length: lineCount.value }, (_, i) => String(i + 1)).join('\n'),
+);
 const draftByteLength = computed(() => new TextEncoder().encode(draftContent.value).byteLength);
 const exceedsEditLimit = computed(() => draftByteLength.value > MAX_HOST_FILE_EDIT_BYTES);
 const isDirty = computed(() => draftContent.value !== originalContent.value);
@@ -429,9 +428,7 @@ onUnmounted(() => {
           </div>
 
           <div v-if="activeView === EDITOR_VIEW.EDIT" class="code-editor-shell">
-            <div ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">
-              <span v-for="n in lineCount" :key="n" class="gutter-num">{{ n }}</span>
-            </div>
+            <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true">{{ lineNumbersText }}</pre>
             <textarea
               v-model="draftContent"
               class="code-textarea font-mono"
@@ -529,8 +526,7 @@ onUnmounted(() => {
 .binary-panel { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 32px 16px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-secondary); }
 .binary-copy { display: flex; flex-direction: column; gap: 4px; max-width: 460px; }
 .code-editor-shell { display: grid; grid-template-columns: 48px minmax(0, 1fr); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); overflow: hidden; height: min(400px, 46vh); }
-.line-gutter { padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; display: flex; flex-direction: column; }
-.gutter-num { display: block; }
+.line-gutter { margin: 0; padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
 .code-textarea { width: 100%; height: 100%; margin: 0; padding: 10px 12px; border: 0; background-color: transparent; color: var(--text-primary); font-size: 12px; line-height: 1.5; resize: none; overflow: auto; }
 .code-textarea:focus { outline: none; }
 .diff-view { border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); max-height: min(400px, 46vh); overflow: auto; font-size: 12px; line-height: 1.5; }

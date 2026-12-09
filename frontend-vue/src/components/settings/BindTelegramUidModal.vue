@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
-import { APPROVAL_UUID_REGEX } from '@/api/approvals';
+import { APPROVAL_UUID_REGEX, validateOptionalApprovalUuid } from '@/api/approvals';
 import {
   ACTION_MEMBER_BIND_TELEGRAM,
   bindTelegramMember,
@@ -9,6 +9,7 @@ import {
   type TelegramMemberDto,
 } from '@/api/m6Gov';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const auth = useAuthStore();
 const titleId = `tg-bind-title-${useId()}`;
 const uidInputId = `tg-uid-${useId()}`;
 const uidErrId = `tg-uid-err-${useId()}`;
@@ -41,6 +43,9 @@ const parsedUidResult = computed(() => validateTelegramUserId(uidRaw.value));
 
 const approvalError = computed<string | null>(() => {
   if (isSelfBind.value) return null;
+  if (auth.canBypassFourEyes) {
+    return validateOptionalApprovalUuid(approvalRequestId.value);
+  }
   const trimmed = approvalRequestId.value.trim();
   if (!trimmed) {
     return 'Approved 4-Eyes X-Approval-Request-Id UUID is required when binding another member.';
@@ -102,7 +107,7 @@ async function handleSubmit(): Promise<void> {
   if (!props.member || !canSubmit.value) return;
   const target = props.member;
   const tgUid = parsedUidResult.value.value;
-  const approval = isSelfBind.value ? undefined : approvalRequestId.value.trim();
+  const approval = isSelfBind.value ? undefined : approvalRequestId.value.trim() || undefined;
 
   submitting.value = true;
   errorMessage.value = null;

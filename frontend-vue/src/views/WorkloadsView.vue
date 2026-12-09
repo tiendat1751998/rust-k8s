@@ -642,7 +642,8 @@ async function startExecSession(
     const isKubeSysFourEyes =
       workload.runtime === WORKLOAD_RUNTIME.K8S &&
       workload.namespace?.toLowerCase() === 'kube-system' &&
-      requireFourEyes.value;
+      requireFourEyes.value &&
+      !auth.canBypassFourEyes;
     const wsAtOpen = auth.workspaceId;
 
     const buildConn = async (singleUseApprovalId?: string, isReconnect = false): Promise<ReconnectSessionResult> => {

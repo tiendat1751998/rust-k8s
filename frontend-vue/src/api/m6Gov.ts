@@ -385,7 +385,7 @@ export async function deleteGitOpsWebhook(
 export async function executeGitOpsWebhook(
   id: string,
   payloadSha256Hex: string,
-  approvalRequestId: string,
+  approvalRequestId?: string,
 ): Promise<ApiEnvelope<GitopsIngestResponse>> {
   const normalizedSha = validateSha256Hex(payloadSha256Hex);
   if (!normalizedSha.ok) {
@@ -395,12 +395,13 @@ export async function executeGitOpsWebhook(
       message: normalizedSha.error ?? 'Invalid SHA-256 digest',
     });
   }
+  const cleanApprovalId = approvalRequestId?.trim() || undefined;
   return apiClient.request<GitopsIngestResponse>(
     `/api/v1/automation/gitops/webhooks/${encodeURIComponent(id)}/execute`,
     {
       method: 'POST',
       body: JSON.stringify({ payload_sha256: normalizedSha.value }),
-      approvalRequestId: approvalRequestId.trim(),
+      approvalRequestId: cleanApprovalId,
     },
   );
 }

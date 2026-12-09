@@ -2,12 +2,14 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   APPROVAL_STATUS,
+  APPROVAL_UUID_REGEX,
   approveApproval,
   formatApprovalActionLabel,
   listApprovals,
   rejectApproval,
   type ChangeRequestDto,
 } from '@/api/approvals';
+import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
@@ -22,9 +24,18 @@ const INBOX_TAB = {
 
 type InboxTab = (typeof INBOX_TAB)[keyof typeof INBOX_TAB];
 
+const EMBEDDED_UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+interface TargetDisplay {
+  label: 'Target' | 'Ref';
+  text: string;
+  title?: string;
+}
+
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 
+const app = useAppStore();
 const auth = useAuthStore();
 const activeTab = ref<InboxTab>(INBOX_TAB.PENDING);
 const items = ref<ChangeRequestDto[]>([]);
@@ -64,6 +75,42 @@ const visibleItems = computed(() => {
   if (activeTab.value === INBOX_TAB.APPROVED) return approvedItems.value;
   return historyItems.value;
 });
+
+const clusterNameById = computed(() => {
+  const map = new Map<string, string>();
+  for (const cluster of app.availableClusters) {
+    if (cluster.id && cluster.name) {
+      map.set(cluster.id.toLowerCase(), cluster.name);
+    }
+  }
+  return map;
+});
+
+function formatTargetReference(targetId: string | null | undefined): TargetDisplay {
+  const clean = (targetId ?? '').trim();
+  if (!clean) return { label: 'Ref', text: '--' };
+  if (APPROVAL_UUID_REGEX.test(clean)) {
+    const resolved = clusterNameById.value.get(clean.toLowerCase());
+    if (resolved) {
+      return { label: 'Target', text: resolved, title: clean };
+    }
+    return { label: 'Ref', text: `#${clean.slice(0, 8)}`, title: clean };
+  }
+  const replaced = clean.replace(EMBEDDED_UUID_REGEX, (uuid) => {
+    const resolved = clusterNameById.value.get(uuid.toLowerCase());
+    return resolved ?? `#${uuid.slice(0, 8)}`;
+  });
+  return { label: 'Target', text: replaced, title: clean };
+}
+
+const visibleRows = computed(() =>
+  visibleItems.value.map((req) => ({
+    req,
+    target: formatTargetReference(req.target_id),
+    requester: formatActorReference(req.requested_by, auth.user),
+    approver: req.approved_by ? formatActorReference(req.approved_by, auth.user) : null,
+  })),
+);
 
 function isSelfRequested(req: ChangeRequestDto): boolean {
   return Boolean(req.requested_by && auth.user?.id && req.requested_by === auth.user.id);
@@ -254,7 +301,7 @@ onUnmounted(() => {
       />
 
       <ul v-else class="inbox-list">
-        <li v-for="req in visibleItems" :key="req.id" class="inbox-card">
+        <li v-for="{ req, target, requester, approver } in visibleRows" :key="req.id" class="inbox-card">
           <div class="inbox-card-head">
             <div class="inbox-badges">
               <span class="badge badge-sky">{{ formatApprovalActionLabel(req.action_kind) }}</span>
@@ -272,9 +319,9 @@ onUnmounted(() => {
           <p v-if="req.reason" class="inbox-reason">{{ req.reason }}</p>
 
           <div class="inbox-meta font-mono">
-            <span>Target: {{ req.target_id }}</span>
-            <span>Requester: {{ formatActorReference(req.requested_by, auth.user).text }}</span>
-            <span v-if="req.approved_by">Approver: {{ formatActorReference(req.approved_by, auth.user).text }}</span>
+            <span data-testid="inbox-target-ref" :title="target.title">{{ target.label }}: {{ target.text }}</span>
+            <span :title="requester.title">Requester: {{ requester.text }}</span>
+            <span v-if="approver" :title="approver.title">Approver: {{ approver.text }}</span>
           </div>
 
           <div v-if="req.status === APPROVAL_STATUS.PENDING" class="inbox-actions">
@@ -351,6 +398,6 @@ onUnmounted(() => {
 .inbox-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .inbox-time { font-size: 11px; color: var(--text-muted); }
 .inbox-reason { margin: 0; font-size: var(--text-body-sm); color: var(--text-primary); }
-.inbox-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-muted); word-break: break-all; }
+.inbox-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
 .inbox-note { font-size: 11px; color: var(--text-muted); }
 </style>

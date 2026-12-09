@@ -202,7 +202,21 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 12px;
 }
-.head-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.head-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.modal-title {
+  margin: 0;
+  font-size: var(--text-title-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.modal-head .icon-btn { flex-shrink: 0; }
 .modal-sub { font-size: var(--text-caption); color: var(--text-muted); }
 .logs-toolbar {
   display: flex;

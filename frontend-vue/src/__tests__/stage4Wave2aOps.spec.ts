@@ -381,6 +381,8 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     expect(document.body.querySelector(`[data-testid="notif-approve-${APR_PENDING_SELF}"]`)).toBeNull();
 
     // Click Open Approvals Inbox -> opens ApprovalsInboxDrawer
+    const app = useAppStore();
+    app.availableClusters = [{ id: CLUSTER_ID, name: 'prod-k8s-eu' }];
     document.body.querySelector<HTMLButtonElement>('[data-testid="open-approvals-inbox-btn"]')?.click();
     await flushPromises();
     await nextTick();
@@ -389,14 +391,71 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     expect(drawer?.textContent).toContain('Awaiting 2nd Admin');
     expect(drawer?.querySelector(`[data-testid="inbox-approve-${APR_PENDING_SELF}"]`)).toBeNull();
 
+    // Zero raw 36-char UUID clutter in visible ApprovalsInboxDrawer cards (full UUID preserved in title tooltip)
+    const rawUuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    expect(drawer?.textContent ?? '').not.toMatch(rawUuidRe);
+    const targetRefs = Array.from(drawer?.querySelectorAll<HTMLElement>('[data-testid="inbox-target-ref"]') ?? []);
+    expect(targetRefs.length).toBe(2);
+    expect(targetRefs[0]?.textContent?.trim()).toBe(`Ref: #${NODE_CP.slice(0, 8)}`);
+    expect(targetRefs[0]?.getAttribute('title')).toBe(NODE_CP);
+    expect(targetRefs[1]?.textContent?.trim()).toBe('Target: prod-k8s-eu');
+    expect(targetRefs[1]?.getAttribute('title')).toBe(CLUSTER_ID);
+
     // 1-click Approve peer request inside inbox
     drawer?.querySelector<HTMLButtonElement>(`[data-testid="inbox-approve-${APR_PENDING_OTHER}"]`)?.click();
     await flushPromises();
     expect(approvedId).toBe(APR_PENDING_OTHER);
     shell.unmount();
 
-    // Direct smoke mount of ApprovalsInboxDrawer + NotificationCenterPopover
-    expect(ApprovalsInboxDrawer).toBeDefined();
+    // Direct mount of ApprovalsInboxDrawer verifies composite UUID and plain target formatting
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonRes({
+        data: [
+          {
+            id: APR_CREATED,
+            workspace_id: WS_ID,
+            action_kind: 'k8s.kube_system.mutate',
+            target_id: `${CLUSTER_ID}:kube-system:coredns`,
+            payload_sha256: 'c'.repeat(64),
+            requested_by: USER_ADMIN_B,
+            approved_by: null,
+            status: 'pending',
+            reason: 'Patch coredns',
+            created_at: '2026-12-09T11:00:00Z',
+            decided_at: null,
+            expires_at: futureIso(),
+          },
+          {
+            id: APR_APPROVED,
+            workspace_id: WS_ID,
+            action_kind: 'host.drain',
+            target_id: 'worker-1',
+            payload_sha256: 'd'.repeat(64),
+            requested_by: USER_ADMIN_B,
+            approved_by: null,
+            status: 'pending',
+            reason: 'Drain worker-1',
+            created_at: '2026-12-09T11:00:00Z',
+            decided_at: null,
+            expires_at: futureIso(),
+          },
+        ],
+        meta: { request_id: 'r-direct' },
+      }),
+    );
+    const directInbox = mount(ApprovalsInboxDrawer, {
+      props: { open: true },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    expect(directInbox.text()).not.toMatch(rawUuidRe);
+    const directRefs = directInbox.findAll('[data-testid="inbox-target-ref"]');
+    expect(directRefs.map((el) => el.text().trim())).toEqual([
+      'Target: prod-k8s-eu:kube-system:coredns',
+      'Target: worker-1',
+    ]);
+    expect(directRefs[0]?.attributes('title')).toBe(`${CLUSTER_ID}:kube-system:coredns`);
+    directInbox.unmount();
     expect(NotificationCenterPopover).toBeDefined();
   });
 
@@ -498,7 +557,7 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
                   {
                     container_id: 'abc123def456',
                     name: 'edge-nginx',
-                    image: 'nginx:1.27',
+                    image: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
                     state: 'running',
                     cpu_pct: 4.5,
                     mem_usage_bytes: 128 * 1024 ** 2,
@@ -532,21 +591,32 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     expect(dlg?.textContent).toContain('62.5°C');
     expect(dlg?.querySelectorAll('[role="meter"]').length).toBeGreaterThanOrEqual(4);
 
-    // Tab 2: Top Processes sorted by CPU then RSS, with [REDACTED] chip
+    // Tab 2: Top Processes sorted by CPU then RSS, with [REDACTED] chip & .meter-cell wrapper inside .meter-td
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-tab-processes"]')?.click();
     await nextTick();
     expect(dlg?.textContent).toContain('kube-apiserver');
     expect(dlg?.querySelector('.redacted-chip')?.textContent).toBe('[REDACTED]');
+    const procMeterTds = Array.from(dlg?.querySelectorAll<HTMLTableCellElement>('td.meter-td') ?? []);
+    expect(procMeterTds.length).toBe(2);
+    for (const td of procMeterTds) {
+      expect(td.children.length).toBe(1);
+      expect(td.firstElementChild?.classList.contains('meter-cell')).toBe(true);
+      expect(td.querySelector('.meter-cell [role="meter"]')).not.toBeNull();
+    }
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-proc-sort-rss"]')?.click();
     await nextTick();
     const firstProcRow = dlg?.querySelector('tbody tr')?.textContent ?? '';
     expect(firstProcRow).toContain('postgres');
 
-    // Tab 3: Disks & I/O
+    // Tab 3: Disks & I/O (.meter-td wraps .meter-cell)
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-tab-disks"]')?.click();
     await nextTick();
     expect(dlg?.textContent).toContain('/dev/nvme0n1p1');
     expect(dlg?.textContent).toContain('nvme0n1');
+    const diskMeterTds = Array.from(dlg?.querySelectorAll<HTMLTableCellElement>('td.meter-td') ?? []);
+    expect(diskMeterTds.length).toBe(1);
+    expect(diskMeterTds[0]?.children.length).toBe(1);
+    expect(diskMeterTds[0]?.firstElementChild?.classList.contains('meter-cell')).toBe(true);
 
     // Tab 4: NICs & Ports
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-tab-network"]')?.click();
@@ -554,10 +624,30 @@ describe('Stage 4 Wave 2A Frontend — 4-Eyes UX, Deep Telemetry, Systemd Manage
     expect(dlg?.textContent).toContain('eth0');
     expect(dlg?.textContent).toContain('6443');
 
-    // Tab 5: Containers Live (available -> then graceful docker_available=false)
+    // Tab 5: Containers Live — 7 distinct <td> cells matching 7 <th> headers, .meter-cell inside every .meter-td, truncated digest tooltip
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-tab-containers"]')?.click();
     await nextTick();
     expect(dlg?.textContent).toContain('edge-nginx');
+    const ctrHeaders = Array.from(dlg?.querySelectorAll('table thead th') ?? []).map((th) => th.textContent?.trim());
+    expect(ctrHeaders).toEqual(['Container', 'State', 'CPU %', 'Memory', 'Net Rx / Tx', 'Block R / W', 'PIDs']);
+    const ctrRow = dlg?.querySelector('table tbody tr');
+    const ctrCells = Array.from(ctrRow?.querySelectorAll<HTMLTableCellElement>(':scope > td') ?? []);
+    expect(ctrCells.length).toBe(7);
+    const imgEl = ctrCells[0]?.querySelector<HTMLElement>('.ctr-image');
+    expect(imgEl).not.toBeNull();
+    expect(imgEl?.getAttribute('title')).toBe('sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    expect(ctrCells[2]?.classList.contains('meter-td')).toBe(true);
+    expect(ctrCells[3]?.classList.contains('meter-td')).toBe(true);
+    for (const meterCellTd of [ctrCells[2], ctrCells[3]]) {
+      expect(meterCellTd?.children.length).toBe(1);
+      expect(meterCellTd?.firstElementChild?.classList.contains('meter-cell')).toBe(true);
+      expect(meterCellTd?.querySelector('.meter-cell [role="meter"]')).not.toBeNull();
+    }
+    expect(ctrCells[2]?.textContent).toContain('4.5%');
+    expect(ctrCells[3]?.textContent).toContain('128.0 MiB / 512.0 MiB');
+    expect(ctrCells[4]?.textContent).toContain('10.0 MiB / 5.0 MiB');
+    expect(ctrCells[5]?.textContent).toContain('1.0 MiB / 512.0 KiB');
+    expect(ctrCells[6]?.textContent?.trim()).toBe('5');
 
     dockerAvailable = false;
     dlg?.querySelector<HTMLButtonElement>('[data-testid="deep-telemetry-refresh-btn"]')?.click();

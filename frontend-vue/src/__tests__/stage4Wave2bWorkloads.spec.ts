@@ -412,6 +412,14 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     });
 
     await nextTick();
+    const modalHead = wrapper.find('header.modal-head');
+    expect(modalHead.exists()).toBe(true);
+    const headChildren = Array.from(modalHead.element.children);
+    expect(headChildren.length).toBe(2);
+    expect(headChildren[0]?.classList.contains('head-meta')).toBe(true);
+    expect(headChildren[0]?.querySelector('.modal-title')?.textContent).toContain('edge-proxy');
+    expect(headChildren[1]?.tagName).toBe('BUTTON');
+    expect(headChildren[1]?.getAttribute('aria-label')).toBe('Close container logs');
     expect(urls[0]).toContain(`/api/v1/workloads/docker/containers/${encodeURIComponent(`${NODE_DOCKER}:web-1`)}/logs?tail=200`);
     expect(signals[0]?.aborted).toBe(false);
 

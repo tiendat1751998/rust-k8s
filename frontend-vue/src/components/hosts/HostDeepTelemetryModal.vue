@@ -431,7 +431,12 @@ onUnmounted(() => {
                     <td class="font-semibold">{{ p.name }}</td>
                     <td class="font-mono">{{ p.state }}</td>
                     <td class="font-mono tabular-nums">{{ p.threads }}</td>
-                    <td class="meter-td"><MetricBar :value="Math.min(100, p.cpu_pct)" :label="`CPU for ${p.name}`" :show-value="false" /><span class="font-mono tabular-nums">{{ formatPct(p.cpu_pct, 1) }}</span></td>
+                    <td class="meter-td">
+                      <div class="meter-cell">
+                        <MetricBar :value="Math.min(100, p.cpu_pct)" :label="`CPU for ${p.name}`" :show-value="false" />
+                        <span class="font-mono tabular-nums meter-val">{{ formatPct(p.cpu_pct, 1) }}</span>
+                      </div>
+                    </td>
                     <td class="font-mono tabular-nums">{{ formatBytes(p.rss_bytes) }}</td>
                     <td class="font-mono cmd-td">
                       <template v-for="(seg, idx) in splitRedactedSegments(p.cmdline || p.name)" :key="idx">
@@ -465,8 +470,10 @@ onUnmounted(() => {
                       <td class="font-mono">{{ m.device }}</td>
                       <td class="font-mono">{{ m.fs_type }}</td>
                       <td class="meter-td">
-                        <MetricBar :value="mountPct(m)" :label="`Mount ${m.mount_point}`" :show-value="false" />
-                        <span class="font-mono tabular-nums">{{ formatBytes(m.used_bytes) }} / {{ formatBytes(m.total_bytes) }}</span>
+                        <div class="meter-cell">
+                          <MetricBar :value="mountPct(m)" :label="`Mount ${m.mount_point}`" :show-value="false" />
+                          <span class="font-mono tabular-nums meter-val">{{ formatBytes(m.used_bytes) }} / {{ formatBytes(m.total_bytes) }}</span>
+                        </div>
                       </td>
                       <td class="font-mono tabular-nums">{{ inodePct(m) }}</td>
                     </tr>
@@ -570,7 +577,7 @@ onUnmounted(() => {
               description="Docker daemon is connected with zero running containers reported."
             />
             <div v-else class="table-scroll-wrapper">
-              <table class="operational-table">
+              <table class="operational-table containers-table">
                 <thead>
                   <tr>
                     <th scope="col">Container</th>
@@ -586,16 +593,29 @@ onUnmounted(() => {
                   <tr v-for="c in snapshot.containers" :key="c.container_id">
                     <td>
                       <div class="ctr-cell">
-                        <span class="font-semibold">{{ c.name }}</span>
-                        <span class="sub-copy font-mono">{{ c.image }} · {{ c.container_id.slice(0, 12) }}</span>
+                        <div class="ctr-name-row">
+                          <span class="font-semibold ctr-name" :title="c.name">{{ c.name }}</span>
+                          <span class="sub-copy font-mono ctr-id">{{ c.container_id.slice(0, 12) }}</span>
+                        </div>
+                        <span class="sub-copy font-mono ctr-image" :title="c.image">{{ c.image }}</span>
                       </div>
                     </td>
-                    <td><StatusDot :status="c.state" :variant="c.state.toLowerCase() === CONTAINER_STATE.RUNNING ? 'online' : 'neutral'" :label="c.state" /></td>
-                    <td class="meter-td"><MetricBar :value="Math.min(100, c.cpu_pct)" :label="`CPU for ${c.name}`" :show-value="false" /><span class="font-mono tabular-nums">{{ formatPct(c.cpu_pct, 1) }}</span></td>
-                    <td class="meter-td"><MetricBar :value="containerMemPct(c)" :label="`Memory for ${c.name}`" :show-value="false" /><span class="font-mono tabular-nums">{{ formatBytes(c.mem_usage_bytes) }} / {{ formatBytes(c.mem_limit_bytes) }}</span></td>
-                    <td class="font-mono tabular-nums">{{ formatBytes(c.net_rx_bytes) }} / {{ formatBytes(c.net_tx_bytes) }}</td>
-                    <td class="font-mono tabular-nums">{{ formatBytes(c.block_read_bytes) }} / {{ formatBytes(c.block_write_bytes) }}</td>
-                    <td class="font-mono tabular-nums">{{ c.pids }}</td>
+                    <td class="num-td"><StatusDot :status="c.state" :variant="c.state.toLowerCase() === CONTAINER_STATE.RUNNING ? 'online' : 'neutral'" :label="c.state" /></td>
+                    <td class="meter-td">
+                      <div class="meter-cell">
+                        <MetricBar :value="Math.min(100, c.cpu_pct)" :label="`CPU for ${c.name}`" :show-value="false" />
+                        <span class="font-mono tabular-nums meter-val">{{ formatPct(c.cpu_pct, 1) }}</span>
+                      </div>
+                    </td>
+                    <td class="meter-td">
+                      <div class="meter-cell">
+                        <MetricBar :value="containerMemPct(c)" :label="`Memory for ${c.name}`" :show-value="false" />
+                        <span class="font-mono tabular-nums meter-val">{{ formatBytes(c.mem_usage_bytes) }} / {{ formatBytes(c.mem_limit_bytes) }}</span>
+                      </div>
+                    </td>
+                    <td class="font-mono tabular-nums num-td">{{ formatBytes(c.net_rx_bytes) }} / {{ formatBytes(c.net_tx_bytes) }}</td>
+                    <td class="font-mono tabular-nums num-td">{{ formatBytes(c.block_read_bytes) }} / {{ formatBytes(c.block_write_bytes) }}</td>
+                    <td class="font-mono tabular-nums num-td">{{ c.pids }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -608,7 +628,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.deep-modal { width: min(1040px, 96vw); max-height: 90vh; display: flex; flex-direction: column; gap: 12px; }
+.deep-modal { width: min(1160px, 96vw); max-height: 90vh; display: flex; flex-direction: column; gap: 12px; }
 .modal-head, .head-title-row, .head-actions, .proc-toolbar, .pill-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .modal-head, .proc-toolbar { justify-content: space-between; }
 .head-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -630,9 +650,19 @@ onUnmounted(() => {
 .mem-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-row); }
 .mem-kv-grid > div { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); }
 .proc-search { width: min(340px, 100%); }
-.meter-td { min-width: 160px; display: flex; align-items: center; gap: 8px; }
+.meter-td { min-width: 120px; white-space: nowrap; }
+.meter-cell { display: flex; align-items: center; gap: 8px; }
+.meter-cell :deep(.metric-bar-root) { width: auto; flex: 1 1 56px; min-width: 48px; max-width: 96px; }
+.meter-val { flex-shrink: 0; white-space: nowrap; }
+.num-td { white-space: nowrap; }
 .cmd-td { max-width: 280px; overflow-wrap: anywhere; font-size: 11px; }
-.ctr-cell { display: flex; flex-direction: column; gap: 2px; }
+.ctr-cell { display: flex; flex-direction: column; gap: 2px; max-width: 240px; }
+.ctr-name-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.ctr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ctr-id { flex-shrink: 0; white-space: nowrap; }
+.ctr-image { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.operational-table.containers-table th,
+table.operational-table.containers-table td { padding: 8px 12px; }
 .redacted-chip { display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }
 @media (max-width: 639.98px) {
   .mem-bar-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }

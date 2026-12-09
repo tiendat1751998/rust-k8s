@@ -92,6 +92,8 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'host.rotate_token': 'Rotate Host Token',
   'host.systemd_stop': 'Stop Systemd Service',
   'host.k8s_rescue': 'K8s Node Rescue',
+  'host.file_mutate': 'Host File Mutation',
+  'automation.script_run': 'Multi-Host Script Run',
   'backup.restore': 'Live Backup Restore',
   'backup.rollback': 'Backup Rollback',
   'backup_policy.delete': 'Delete Backup Policy',

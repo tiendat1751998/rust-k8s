@@ -1,6 +1,14 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { apiClient } from '@/api/client';
+import {
+  GOVERNANCE_MODE,
+  WORKSPACE_ROLE_KIND,
+  canBypassFourEyes as canBypassFourEyesPolicy,
+  canUseSoloStepUpConfirmation,
+  normalizeGovernanceMode,
+  type GovernanceMode,
+} from '@/api/governance';
 
 export type WorkspaceRole = 'admin' | 'operator' | 'viewer';
 
@@ -9,6 +17,9 @@ export interface WorkspaceSummary {
   slug?: string;
   name: string;
   role?: WorkspaceRole;
+  governance_mode?: GovernanceMode;
+  active_admin_count?: number;
+  require_mfa?: boolean;
 }
 
 export interface AuthUserProfile {
@@ -19,6 +30,9 @@ export interface AuthUserProfile {
   workspace_id: string;
   totp_enabled: boolean;
   is_superadmin?: boolean;
+  governance_mode?: GovernanceMode;
+  active_admin_count?: number;
+  require_mfa?: boolean;
   workspaces?: WorkspaceSummary[];
 }
 
@@ -45,12 +59,58 @@ export const useAuthStore = defineStore('auth', () => {
   const bootstrapped = ref<boolean>(false);
 
   const isAuthenticated = computed(() => Boolean(accessToken.value));
-  const role = computed<WorkspaceRole>(() => user.value?.role ?? 'viewer');
+  const role = computed<WorkspaceRole>(() => user.value?.role ?? WORKSPACE_ROLE_KIND.VIEWER);
   const isAdmin = computed(
-    () => user.value?.role === 'admin' || Boolean(user.value?.is_superadmin),
+    () => user.value?.role === WORKSPACE_ROLE_KIND.ADMIN || Boolean(user.value?.is_superadmin),
   );
   const isOperatorOrHigher = computed(
-    () => isAdmin.value || user.value?.role === 'operator',
+    () => isAdmin.value || user.value?.role === WORKSPACE_ROLE_KIND.OPERATOR,
+  );
+  const activeWorkspaceSummary = computed<WorkspaceSummary | null>(() => {
+    const wsId = workspaceId.value;
+    if (!wsId || !user.value?.workspaces) return null;
+    return user.value.workspaces.find((w) => w.id === wsId) ?? null;
+  });
+  const governanceMode = computed<GovernanceMode>(() => {
+    if (activeWorkspaceSummary.value?.governance_mode !== undefined) {
+      return normalizeGovernanceMode(activeWorkspaceSummary.value.governance_mode);
+    }
+    if (user.value?.workspace_id === workspaceId.value && user.value?.governance_mode !== undefined) {
+      return normalizeGovernanceMode(user.value.governance_mode);
+    }
+    return GOVERNANCE_MODE.TEAM_FOUR_EYES;
+  });
+  const activeAdminCount = computed<number>(() => {
+    if (typeof activeWorkspaceSummary.value?.active_admin_count === 'number') {
+      return activeWorkspaceSummary.value.active_admin_count;
+    }
+    if (user.value?.workspace_id === workspaceId.value && typeof user.value?.active_admin_count === 'number') {
+      return user.value.active_admin_count;
+    }
+    return 0;
+  });
+  const requireMfa = computed<boolean>(() => {
+    if (typeof activeWorkspaceSummary.value?.require_mfa === 'boolean') {
+      return activeWorkspaceSummary.value.require_mfa;
+    }
+    if (user.value?.workspace_id === workspaceId.value && typeof user.value?.require_mfa === 'boolean') {
+      return user.value.require_mfa;
+    }
+    return false;
+  });
+  const isSoloDevops = computed<boolean>(
+    () => governanceMode.value === GOVERNANCE_MODE.SOLO_DEVOPS,
+  );
+  const canBypassFourEyes = computed<boolean>(() =>
+    canBypassFourEyesPolicy({ governanceMode: governanceMode.value, isAdmin: isAdmin.value }),
+  );
+  const canUseSoloStepUp = computed<boolean>(() =>
+    canUseSoloStepUpConfirmation({
+      governanceMode: governanceMode.value,
+      isAdmin: isAdmin.value,
+      totpEnabled: Boolean(user.value?.totp_enabled),
+      requireMfa: requireMfa.value,
+    }),
   );
   const availableWorkspaces = computed<WorkspaceSummary[]>(() => {
     if (user.value?.workspaces && user.value.workspaces.length > 0) {
@@ -109,6 +169,63 @@ export const useAuthStore = defineStore('auth', () => {
       ? currentList.map((w) => (w.id === id ? { ...w, name: trimmed } : w))
       : [...currentList, { id, name: trimmed, role: role.value }];
     user.value = { ...user.value, workspaces: nextList };
+  }
+
+  function syncWorkspaceGovernance(
+    id: string,
+    patch: {
+      name?: string;
+      governance_mode?: GovernanceMode;
+      active_admin_count?: number;
+      require_mfa?: boolean;
+    },
+  ): void {
+    if (!user.value) return;
+    const cleanName = patch.name?.trim();
+    const currentList = user.value.workspaces ?? [
+      { id: workspaceId.value || id, name: cleanName || 'Active Workspace', role: role.value },
+    ];
+    const applyPatch = (entry: WorkspaceSummary): WorkspaceSummary => ({
+      ...entry,
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(patch.governance_mode !== undefined ? { governance_mode: patch.governance_mode } : {}),
+      ...(typeof patch.active_admin_count === 'number'
+        ? { active_admin_count: patch.active_admin_count }
+        : {}),
+      ...(typeof patch.require_mfa === 'boolean' ? { require_mfa: patch.require_mfa } : {}),
+    });
+    const found = currentList.some((w) => w.id === id);
+    const nextList = found
+      ? currentList.map((w) => (w.id === id ? applyPatch(w) : w))
+      : [...currentList, applyPatch({ id, name: cleanName || 'Active Workspace', role: role.value })];
+    const isActiveWs = id === workspaceId.value || id === user.value.workspace_id;
+    user.value = {
+      ...user.value,
+      ...(isActiveWs && patch.governance_mode !== undefined
+        ? { governance_mode: patch.governance_mode }
+        : {}),
+      ...(isActiveWs && typeof patch.active_admin_count === 'number'
+        ? { active_admin_count: patch.active_admin_count }
+        : {}),
+      ...(isActiveWs && typeof patch.require_mfa === 'boolean'
+        ? { require_mfa: patch.require_mfa }
+        : {}),
+      workspaces: nextList,
+    };
+  }
+
+  async function refreshMe(): Promise<AuthUserProfile | null> {
+    if (!accessToken.value) return null;
+    try {
+      const profile = await apiClient.fetchMe();
+      if (profile && typeof profile.id === 'string' && profile.id.trim().length > 0) {
+        setUser(profile);
+        return profile;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   function clearSession(): void {
@@ -170,12 +287,20 @@ export const useAuthStore = defineStore('auth', () => {
     role,
     isAdmin,
     isOperatorOrHigher,
+    governanceMode,
+    activeAdminCount,
+    requireMfa,
+    isSoloDevops,
+    canBypassFourEyes,
+    canUseSoloStepUp,
     availableWorkspaces,
     setAccessToken,
     setUser,
     setSession,
     setWorkspaceId,
     syncWorkspaceName,
+    syncWorkspaceGovernance,
+    refreshMe,
     clearSession,
     bootstrapSession,
     logout,

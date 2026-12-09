@@ -2,6 +2,11 @@
 import { computed, onUnmounted, reactive, ref, useId, watch } from 'vue';
 import { validateX25519KeyInput } from '@/api/backups';
 import {
+  GOVERNANCE_MODE,
+  normalizeGovernanceMode,
+  type GovernanceMode,
+} from '@/api/governance';
+import {
   TIER3_SETTINGS_SPECS,
   parseTier3Integer,
   updateWorkspaceSettings,
@@ -43,6 +48,7 @@ const sloTargetErrId = `set-slotgt-err-${uid}`;
 const sloWindowErrId = `set-slowin-err-${uid}`;
 const requireMfaId = `set-reqmfa-${uid}`;
 const requireFourEyesId = `set-req4eyes-${uid}`;
+const govModeName = `set-govmode-${uid}`;
 const disPwId = `set-dispw-${uid}`;
 const disCodeId = `set-discode-${uid}`;
 
@@ -85,6 +91,7 @@ const sloTargetPct = ref('99.9');
 const sloWindowDays = ref('30');
 const requireMfa = ref(false);
 const requireFourEyes = ref(false);
+const governanceMode = ref<GovernanceMode>(GOVERNANCE_MODE.TEAM_FOUR_EYES);
 const approvalRequestId = ref('');
 
 const tier3Values = reactive<Record<Tier3NumericKey, string>>(
@@ -118,7 +125,8 @@ watch(
     sloWindowDays.value = String(s.slo_window_days ?? 30);
     requireMfa.value = Boolean(s.require_mfa);
     requireFourEyes.value = Boolean(s.require_four_eyes);
-    if (!s.require_four_eyes) {
+    governanceMode.value = normalizeGovernanceMode(s.governance_mode);
+    if (!s.require_four_eyes && governanceMode.value !== GOVERNANCE_MODE.SOLO_DEVOPS) {
       approvalRequestId.value = '';
     }
     for (const spec of TIER3_SETTINGS_SPECS) {
@@ -185,10 +193,73 @@ const tier3Errors = computed<Record<Tier3NumericKey, string | null>>(() => {
   return errs;
 });
 
+const activeAdminCount = computed(() =>
+  typeof props.settings?.active_admin_count === 'number'
+    ? props.settings.active_admin_count
+    : auth.activeAdminCount,
+);
+
+const isGovernanceDowngrade = computed(() => {
+  if (!props.settings) return false;
+  return (
+    normalizeGovernanceMode(props.settings.governance_mode) === GOVERNANCE_MODE.TEAM_FOUR_EYES &&
+    governanceMode.value === GOVERNANCE_MODE.SOLO_DEVOPS
+  );
+});
+
+const isFourEyesFlagDowngrade = computed(
+  () => Boolean(props.settings?.require_four_eyes) && !requireFourEyes.value,
+);
+
+const relaxedTier3Map = computed<Record<string, number>>(() => {
+  const s = props.settings;
+  if (!s) return {};
+  const map: Record<string, number> = {};
+  for (const spec of TIER3_SETTINGS_SPECS) {
+    if (spec.downgradeOn === 'none') continue;
+    const next = parseTier3Integer(tier3Values[spec.key]);
+    if (next === null || !Number.isInteger(next)) continue;
+    const prev = s[spec.key] ?? spec.defaultValue;
+    if ((spec.downgradeOn === 'increase' && next > prev) || (spec.downgradeOn === 'decrease' && next < prev)) {
+      map[spec.key] = next;
+    }
+  }
+  return map;
+});
+
+const isOtherSecurityDowngrade = computed(() => {
+  const s = props.settings;
+  if (!s) return false;
+  return (Boolean(s.require_mfa) && !requireMfa.value) || Object.keys(relaxedTier3Map.value).length > 0;
+});
+
+const isSecurityDowngrade = computed(
+  () => isGovernanceDowngrade.value || isFourEyesFlagDowngrade.value || isOtherSecurityDowngrade.value,
+);
+
+const isSingleAdminUnblock = computed(
+  () =>
+    activeAdminCount.value <= 1 &&
+    (isGovernanceDowngrade.value || isFourEyesFlagDowngrade.value) &&
+    !isOtherSecurityDowngrade.value,
+);
+
+const requiresPeerForGovernanceDowngrade = computed(
+  () => isGovernanceDowngrade.value && activeAdminCount.value >= 2,
+);
+
+const showFourEyesPanel = computed(
+  () => Boolean(props.settings?.require_four_eyes) || requiresPeerForGovernanceDowngrade.value,
+);
+
 const approvalReqError = computed(() => {
-  if (!props.settings?.require_four_eyes) return null;
+  if (!showFourEyesPanel.value) return null;
   const trimmed = approvalRequestId.value.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return requiresPeerForGovernanceDowngrade.value
+      ? 'Peer 4-Eyes approval UUID is required to downgrade governance mode with 2+ active Admins.'
+      : null;
+  }
   return UUID_REGEX.test(trimmed) ? null : '4-Eyes approval request ID must be a valid UUID.';
 });
 
@@ -201,43 +272,15 @@ const hasValidationErrors = computed(
     TIER3_SETTINGS_SPECS.some((spec) => Boolean(tier3Errors.value[spec.key])),
 );
 
-const isSecurityDowngrade = computed(() => {
-  const s = props.settings;
-  if (!s) return false;
-  if (Boolean(s.require_mfa) && !requireMfa.value) return true;
-  if (Boolean(s.require_four_eyes) && !requireFourEyes.value) return true;
-  for (const spec of TIER3_SETTINGS_SPECS) {
-    if (spec.downgradeOn === 'none') continue;
-    const next = parseTier3Integer(tier3Values[spec.key]);
-    if (next === null || !Number.isInteger(next)) continue;
-    const prev = s[spec.key] ?? spec.defaultValue;
-    if (spec.downgradeOn === 'increase' && next > prev) return true;
-    if (spec.downgradeOn === 'decrease' && next < prev) return true;
-  }
-  return false;
-});
-
 const securityDowngradePayload = computed<Record<string, unknown> | null>(() => {
   const s = props.settings;
   if (!s) return null;
-  const ttlMap: Record<string, number> = {};
-  for (const spec of TIER3_SETTINGS_SPECS) {
-    if (spec.downgradeOn === 'none') continue;
-    const next = parseTier3Integer(tier3Values[spec.key]);
-    if (next === null || !Number.isInteger(next)) continue;
-    const prev = s[spec.key] ?? spec.defaultValue;
-    if ((spec.downgradeOn === 'increase' && next > prev) || (spec.downgradeOn === 'decrease' && next < prev)) {
-      ttlMap[spec.key] = next;
-    }
-  }
-  const hasTtlDowngrade = Object.keys(ttlMap).length > 0;
+  const ttlMap = relaxedTier3Map.value;
+  const hasTtlOrGov = Object.keys(ttlMap).length > 0 || isGovernanceDowngrade.value;
   const out: Record<string, unknown> = { ...ttlMap };
-  if (requireFourEyes.value !== Boolean(s.require_four_eyes) || !hasTtlDowngrade) {
-    out.require_four_eyes = requireFourEyes.value;
-  }
-  if (requireMfa.value !== Boolean(s.require_mfa) || !hasTtlDowngrade) {
-    out.require_mfa = requireMfa.value;
-  }
+  if (isGovernanceDowngrade.value) out.governance_mode = GOVERNANCE_MODE.SOLO_DEVOPS;
+  if (requireFourEyes.value !== Boolean(s.require_four_eyes) || !hasTtlOrGov) out.require_four_eyes = requireFourEyes.value;
+  if (requireMfa.value !== Boolean(s.require_mfa) || !hasTtlOrGov) out.require_mfa = requireMfa.value;
   return out;
 });
 
@@ -287,6 +330,10 @@ async function saveGeneralSettings(): Promise<void> {
     if (props.settings.require_four_eyes !== undefined || requireFourEyes.value !== wasFourEyes) {
       payload.require_four_eyes = requireFourEyes.value;
     }
+    const prevGovMode = normalizeGovernanceMode(props.settings.governance_mode);
+    if (props.settings.governance_mode !== undefined || governanceMode.value !== prevGovMode) {
+      payload.governance_mode = governanceMode.value;
+    }
     for (const spec of TIER3_SETTINGS_SPECS) {
       const next = parseTier3Integer(tier3Values[spec.key]);
       const prev = props.settings[spec.key] ?? spec.defaultValue;
@@ -309,6 +356,7 @@ async function saveGeneralSettings(): Promise<void> {
           resourceId: wsId,
           action: 'settings.security_downgrade',
           targetId: wsId,
+          allowSoloTransition: isSingleAdminUnblock.value,
         });
         if (!token) return;
         stepUpToken = token;
@@ -317,7 +365,7 @@ async function saveGeneralSettings(): Promise<void> {
       saveController?.abort();
       saveController = new AbortController();
       const approvalId =
-        props.settings.require_four_eyes && approvalRequestId.value.trim()
+        showFourEyesPanel.value && approvalRequestId.value.trim()
           ? approvalRequestId.value.trim()
           : undefined;
       const res = await updateWorkspaceSettings(
@@ -327,6 +375,15 @@ async function saveGeneralSettings(): Promise<void> {
         saveController.signal,
       );
       approvalRequestId.value = '';
+      auth.syncWorkspaceGovernance(res.data.workspace_id, {
+        name: res.data.name,
+        governance_mode: res.data.governance_mode,
+        active_admin_count: res.data.active_admin_count,
+        require_mfa: res.data.require_mfa,
+      });
+      if (res.data.governance_mode !== undefined && res.data.governance_mode !== prevGovMode) {
+        void auth.refreshMe();
+      }
       emit('updated', res.data);
       wsNotice.value = 'Workspace defaults updated.';
     } finally {
@@ -521,6 +578,49 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <div class="gov-mode-block" role="radiogroup" aria-label="Workspace Governance Mode">
+              <div class="gov-mode-head">
+                <span class="setting-row-label">Governance Mode</span>
+                <span class="badge badge-neutral font-mono" data-testid="governance-admin-count">
+                  {{ activeAdminCount }} active Admin{{ activeAdminCount === 1 ? '' : 's' }}
+                </span>
+              </div>
+              <div class="gov-mode-grid">
+                <label class="gov-mode-opt" :class="{ 'is-selected': governanceMode === GOVERNANCE_MODE.SOLO_DEVOPS }">
+                  <input
+                    v-model="governanceMode"
+                    :name="govModeName"
+                    type="radio"
+                    :value="GOVERNANCE_MODE.SOLO_DEVOPS"
+                    data-testid="governance-mode-solo_devops"
+                  />
+                  <span class="gov-mode-copy">
+                    <strong>Solo DevOps (Single-Admin)</strong>
+                    <span class="setting-range">Direct Admin execution for Host PTY, Files, Scripts &amp; remediations (hash-chain audited).</span>
+                  </span>
+                </label>
+                <label class="gov-mode-opt" :class="{ 'is-selected': governanceMode === GOVERNANCE_MODE.TEAM_FOUR_EYES }">
+                  <input
+                    v-model="governanceMode"
+                    :name="govModeName"
+                    type="radio"
+                    :value="GOVERNANCE_MODE.TEAM_FOUR_EYES"
+                    data-testid="governance-mode-team_four_eyes"
+                  />
+                  <span class="gov-mode-copy">
+                    <strong>Team 4-Eyes (Dual-Admin Required)</strong>
+                    <span class="setting-range">Independent 2nd Admin peer approval + Step-Up TOTP on every destructive action.</span>
+                  </span>
+                </label>
+              </div>
+              <p v-if="requiresPeerForGovernanceDowngrade" class="field-err" role="status">
+                {{ activeAdminCount }} active Admins — switching to Solo DevOps requires peer 4-Eyes approval below.
+              </p>
+              <p v-else-if="isSingleAdminUnblock && isGovernanceDowngrade" class="setting-range" role="status">
+                Single-Admin workspace — direct switch to Solo DevOps permitted without a peer ticket.
+              </p>
+            </div>
+
             <div class="guard-checks">
               <div class="switch-card">
                 <label :for="requireMfaId" class="switch-card-label">Require Workspace MFA (TOTP)</label>
@@ -546,14 +646,15 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="settings.require_four_eyes" class="fe-panel-row">
+            <div v-if="showFourEyesPanel" class="fe-panel-row">
               <FourEyesApprovalBar
                 v-model="approvalRequestId"
                 action-kind="settings.security_downgrade"
                 :target-id="settings.workspace_id"
                 :target-label="settings.name"
                 :payload="securityDowngradePayload"
-                :mandatory="isSecurityDowngrade"
+                :mandatory="isSecurityDowngrade && !isSingleAdminUnblock"
+                :allow-solo-bypass="!requiresPeerForGovernanceDowngrade"
                 :reason="`Workspace security policy update for ${settings.name}`"
                 input-test-id="approval-request-id-input"
                 queue-btn-test-id="settings-queue-approval-btn"
@@ -700,164 +801,44 @@ onUnmounted(() => {
 <style scoped>
 .gen-stack { display: flex; flex-direction: column; gap: 0; width: 100%; min-width: 0; }
 .setting-form { display: flex; flex-direction: column; gap: 0; min-width: 0; }
-.setting-form > .notice-banner,
-.setting-form > .alert-banner { margin-bottom: 16px; }
-.split-section {
-  display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
-  gap: 24px 36px;
-  align-items: start;
-  padding: 24px 0;
-  border-bottom: 1px solid var(--color-border-subtle);
-  min-width: 0;
-}
-.split-section-last {
-  border-bottom: 0;
-}
-.split-rail {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-.split-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.settings-card-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  flex-shrink: 0;
-  border-radius: var(--rounded-sm);
-  background-color: var(--bg-tonal-subtle);
-  border: 1px solid var(--color-border-subtle);
-  color: var(--text-secondary);
-}
-.settings-card-icon[data-accent="sky"] {
-  background-color: var(--bg-pill-sky);
-  border-color: var(--border-pill-sky);
-  color: var(--fg-pill-sky);
-}
-.settings-card-icon[data-accent="emerald"] {
-  background-color: var(--bg-pill-emerald);
-  border-color: var(--border-pill-emerald);
-  color: var(--fg-pill-emerald);
-}
-.settings-card-icon[data-accent="amber"] {
-  background-color: var(--bg-pill-amber);
-  border-color: var(--border-pill-amber);
-  color: var(--fg-pill-amber);
-}
-.settings-card-icon[data-accent="teal"] {
-  background-color: var(--bg-pill-teal);
-  border-color: var(--border-pill-teal);
-  color: var(--fg-pill-teal);
-}
-.split-panel :deep(.input-unit-addon) {
-  background-color: var(--bg-tonal-subtle);
-  color: var(--color-primary);
-  font-weight: 600;
-}
-.split-title {
-  font-size: var(--text-title-sm);
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--text-primary);
-}
-.split-desc {
-  font-size: var(--text-body-sm);
-  line-height: 1.45;
-  color: var(--text-secondary);
-}
-.split-panel {
-  background-color: var(--surface-1);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
-  box-shadow: var(--shadow-card-specular);
-  overflow: hidden;
-  min-width: 0;
-}
-.split-panel > .setting-section:last-child,
-.split-panel > .setting-fieldset:last-child {
-  margin-bottom: -1px;
-}
+.setting-form > .notice-banner, .setting-form > .alert-banner { margin-bottom: 16px; }
+.split-section { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 24px 36px; align-items: start; padding: 24px 0; border-bottom: 1px solid var(--color-border-subtle); min-width: 0; }
+.split-section-last { border-bottom: 0; }
+.split-rail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.split-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.settings-card-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex-shrink: 0; border-radius: var(--rounded-sm); background-color: var(--bg-tonal-subtle); border: 1px solid var(--color-border-subtle); color: var(--text-secondary); }
+.settings-card-icon[data-accent="sky"] { background-color: var(--bg-pill-sky); border-color: var(--border-pill-sky); color: var(--fg-pill-sky); }
+.settings-card-icon[data-accent="emerald"] { background-color: var(--bg-pill-emerald); border-color: var(--border-pill-emerald); color: var(--fg-pill-emerald); }
+.settings-card-icon[data-accent="amber"] { background-color: var(--bg-pill-amber); border-color: var(--border-pill-amber); color: var(--fg-pill-amber); }
+.settings-card-icon[data-accent="teal"] { background-color: var(--bg-pill-teal); border-color: var(--border-pill-teal); color: var(--fg-pill-teal); }
+.split-panel :deep(.input-unit-addon) { background-color: var(--bg-tonal-subtle); color: var(--color-primary); font-weight: 600; }
+.split-title { font-size: var(--text-title-sm); font-weight: 600; line-height: 1.3; color: var(--text-primary); }
+.split-desc { font-size: var(--text-body-sm); line-height: 1.45; color: var(--text-secondary); }
+.split-panel { background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-lg); box-shadow: var(--shadow-card-specular); overflow: hidden; min-width: 0; }
+.split-panel > .setting-section:last-child, .split-panel > .setting-fieldset:last-child { margin-bottom: -1px; }
 .setting-section { display: flex; flex-direction: column; min-width: 0; }
-.setting-fieldset {
-  min-width: 0;
-  width: 100%;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-.slo-grid,
-.policy-rows,
-.guard-checks {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0;
-  min-width: 0;
-}
+.setting-fieldset { min-width: 0; width: 100%; margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 0; }
+.slo-grid, .policy-rows, .guard-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; min-width: 0; }
 .setting-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.setting-row-h {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 128px;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
-  background-color: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--color-border-row);
-  border-radius: 0;
-  min-width: 0;
-}
-.setting-row-h.is-wide {
-  grid-template-columns: minmax(0, 1fr) clamp(220px, 50%, 440px);
-  gap: 16px;
-  padding: 12px 16px;
-  background-color: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--color-border-row);
-  border-radius: 0;
-}
-.switch-card-label {
-  font-size: var(--text-body-sm);
-  font-weight: 500;
-  color: var(--text-primary);
-  cursor: pointer;
-}
-.split-panel .switch-card {
-  min-height: 48px;
-  padding: 12px 16px;
-  background-color: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--color-border-row);
-  border-radius: 0;
-  box-shadow: none;
-}
-.split-panel .switch-card:hover:not(:has(.ui-switch:disabled)) {
-  background-color: var(--bg-tonal-subtle);
-  border-color: var(--color-border-row);
-}
+.setting-row-h { display: grid; grid-template-columns: minmax(0, 1fr) 128px; align-items: center; gap: 12px; padding: 12px 16px; background-color: transparent; border: 0; border-bottom: 1px solid var(--color-border-row); border-radius: 0; min-width: 0; }
+.setting-row-h.is-wide { grid-template-columns: minmax(0, 1fr) clamp(220px, 50%, 440px); gap: 16px; padding: 12px 16px; background-color: transparent; border: 0; border-bottom: 1px solid var(--color-border-row); border-radius: 0; }
+.switch-card-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); cursor: pointer; }
+.split-panel .switch-card { min-height: 48px; padding: 12px 16px; background-color: transparent; border: 0; border-bottom: 1px solid var(--color-border-row); border-radius: 0; box-shadow: none; }
+.split-panel .switch-card:hover:not(:has(.ui-switch:disabled)) { background-color: var(--bg-tonal-subtle); border-color: var(--color-border-row); }
 @media (min-width: 768px) {
-  .slo-grid > .setting-row-h:nth-child(odd),
-  .policy-rows > .setting-row-h:nth-child(odd) {
-    border-right: 1px solid var(--color-border-row);
-  }
+  .slo-grid > .setting-row-h:nth-child(odd), .policy-rows > .setting-row-h:nth-child(odd) { border-right: 1px solid var(--color-border-row); }
 }
 @media (min-width: 1024px) {
-  .guard-checks > .switch-card:nth-child(odd) {
-    border-right: 1px solid var(--color-border-row);
-  }
+  .guard-checks > .switch-card:nth-child(odd) { border-right: 1px solid var(--color-border-row); }
 }
 .setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gov-mode-block { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--color-border-row); }
+.gov-mode-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.gov-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.gov-mode-opt { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background-color: var(--bg-field); cursor: pointer; font-size: var(--text-body-sm); color: var(--text-primary); }
+.gov-mode-opt.is-selected { border-color: var(--focus-ring); background-color: var(--color-primary-subtle); }
+.gov-mode-opt:has(input:focus-visible) { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: 1px; }
+.gov-mode-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .fe-panel-row { padding: 12px 16px; border-bottom: 1px solid var(--color-border-row); }
 .setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .setting-range { font-size: 11px; color: var(--text-muted); line-height: 1.3; }
@@ -868,87 +849,27 @@ onUnmounted(() => {
 .readonly-box { flex: 1; display: flex; align-items: center; white-space: nowrap; overflow-x: auto; overflow-y: hidden; min-width: 0; }
 .retention-pills { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); margin-top: 4px; }
-.split-actions-row {
-  display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
-  gap: 24px 36px;
-  padding: 20px 0 24px;
-  border-bottom: 1px solid var(--color-border-subtle);
-  min-width: 0;
-}
-.split-actions-body {
-  grid-column: 2;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
+.split-actions-row { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 24px 36px; padding: 20px 0 24px; border-bottom: 1px solid var(--color-border-subtle); min-width: 0; }
+.split-actions-body { grid-column: 2; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .form-actions { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
 .notice-banner { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); }
-.downgrade-hint {
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--color-status-warning-bg);
-  border: 1px solid var(--color-status-warning-border);
-  color: var(--color-status-warning);
-  font-size: var(--text-caption);
-}
-.totp-status-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--color-border-row);
-}
-.totp-panel-banners {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 16px 0;
-}
-.totp-panel-body {
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
+.downgrade-hint { padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
+.totp-status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--color-border-row); }
+.totp-panel-banners { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 0; }
+.totp-panel-body { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .totp-disable-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .disable-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; }
 .disable-wrap > .totp-disable-form { width: 100%; }
 @media (max-width: 1023.98px) {
-  .split-section,
-  .split-actions-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 12px;
-    padding: 20px 0;
-  }
-  .split-actions-body {
-    grid-column: 1;
-  }
-  .setting-row-h,
-  .setting-row-h.is-wide {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
-    align-items: stretch;
-  }
-  .setting-row-h:not(.is-wide) .setting-row-control {
-    justify-content: flex-start;
-    width: 100%;
-  }
-  .retention-pills {
-    justify-content: flex-start;
-  }
-  .guard-checks {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .split-section, .split-actions-row { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 20px 0; }
+  .split-actions-body { grid-column: 1; }
+  .setting-row-h, .setting-row-h.is-wide { grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: stretch; }
+  .setting-row-h:not(.is-wide) .setting-row-control { justify-content: flex-start; width: 100%; }
+  .retention-pills { justify-content: flex-start; }
+  .guard-checks { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767.98px) {
-  .slo-grid,
-  .policy-rows,
-  .totp-disable-grid { grid-template-columns: 1fr; }
+  .slo-grid, .policy-rows, .totp-disable-grid, .gov-mode-grid { grid-template-columns: 1fr; }
 }
 </style>

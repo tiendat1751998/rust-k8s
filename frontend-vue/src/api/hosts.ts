@@ -29,6 +29,8 @@ export interface HostSummaryDto {
   agent_shell_enabled?: boolean;
   host_shell_enabled: boolean;
   host_shell_approved?: boolean;
+  script_runner_enabled?: boolean;
+  file_manager_enabled?: boolean;
   last_heartbeat_at: string | null;
   checked_at: string | null;
   metadata: Record<string, unknown>;

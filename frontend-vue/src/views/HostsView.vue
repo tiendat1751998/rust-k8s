@@ -46,6 +46,7 @@ import K8sNodeRescueDrawer, { type RescueEvidenceTab } from '@/components/hosts/
 import K8sRemediateModal from '@/components/hosts/K8sRemediateModal.vue';
 import HostDeepTelemetryModal from '@/components/hosts/HostDeepTelemetryModal.vue';
 import HostSystemdDrawer from '@/components/hosts/HostSystemdDrawer.vue';
+import HostFileManagerPanel from '@/components/hosts/HostFileManagerPanel.vue';
 import ClusterDoctorTab from '@/components/hosts/ClusterDoctorTab.vue';
 import { DEFAULT_SYSTEMD_UNITS, type RescueModalTarget } from '@/api/k8sRescue';
 import {
@@ -66,6 +67,7 @@ const pageSelectUi = { ...PAGE_SELECT_UI };
 const HOSTS_TAB = {
   HOSTS: 'hosts',
   CLUSTERS: 'clusters',
+  FILES: 'files',
   DRIFT: 'drift',
   PG_HA: 'pg-ha',
   DOCTOR: 'doctor',
@@ -114,6 +116,7 @@ const MENU_UI = {
 
 function normalizeHostsTab(raw: unknown): HostsTab {
   if (raw === HOSTS_TAB.CLUSTERS) return HOSTS_TAB.CLUSTERS;
+  if (raw === HOSTS_TAB.FILES) return HOSTS_TAB.FILES;
   if (raw === HOSTS_TAB.DRIFT) return HOSTS_TAB.DRIFT;
   if (raw === HOSTS_TAB.PG_HA) return HOSTS_TAB.PG_HA;
   if (raw === HOSTS_TAB.DOCTOR) return HOSTS_TAB.DOCTOR;
@@ -164,6 +167,7 @@ const rescueDrawerOpts = ref<{ tab: RescueEvidenceTab; unit: string; checkSystem
 const rescueDrawerRef = ref<InstanceType<typeof K8sNodeRescueDrawer> | null>(null);
 const remediateTarget = ref<RescueModalTarget | null>(null);
 const driftTabRef = ref<InstanceType<typeof ConfigDriftTab> | null>(null);
+const filesTabRef = ref<InstanceType<typeof HostFileManagerPanel> | null>(null);
 const doctorTabRef = ref<InstanceType<typeof ClusterDoctorTab> | null>(null);
 
 const activeRemediateHost = computed(() => remediateHost.value ?? rescueHost.value);
@@ -260,6 +264,7 @@ const tabs = computed(() => [
   { id: HOSTS_TAB.DRIFT, label: 'Baseline Drift' },
   { id: HOSTS_TAB.PG_HA, label: 'PG HA', count: pgHaClusters.value.length },
   { id: HOSTS_TAB.DOCTOR, label: 'Cluster Doctor' },
+  { id: HOSTS_TAB.FILES, label: 'Files' },
 ]);
 
 const hostColumns: TableColumn[] = [
@@ -370,9 +375,19 @@ function formatHostCpuMem(host: HostSummaryDto): string {
   return `${formatPct(m.cpu_pct)} · ${formatMemoryPair(m.mem_used_bytes, m.mem_total_bytes)}`;
 }
 
+function isHostPtyAvailable(host: HostSummaryDto): boolean {
+  return Boolean(host.host_shell_enabled || (host.agent_shell_enabled && auth.canBypassFourEyes));
+}
+
 function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
-  if (!host.host_shell_enabled) return 'Host PTY disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
+  if (!isHostPtyAvailable(host)) return 'Host PTY disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
   return auth.isAdmin ? undefined : 'Admin role required for Host PTY';
+}
+
+function openHostFiles(host: HostSummaryDto): void {
+  detailHost.value = null;
+  activeTab.value = HOSTS_TAB.FILES;
+  void router.replace({ query: { ...route.query, tab: HOSTS_TAB.FILES, node: host.id } });
 }
 
 function openRescueWorkbench(
@@ -399,6 +414,7 @@ function hostMenuItems(host: HostSummaryDto) {
     { label: 'Rescue & Diagnostics', icon: 'lucide:stethoscope', onSelect: () => openRescueWorkbench(host) },
     { label: 'Deep Telemetry', icon: 'lucide:cpu', onSelect: () => { telemetryHost.value = host; } },
     { label: 'Systemd Services', icon: 'lucide:sliders-horizontal', onSelect: () => { systemdHost.value = host; } },
+    ...(auth.isAdmin ? [{ label: 'Browse Files', icon: 'lucide:folder-open', onSelect: () => openHostFiles(host) }] : []),
     { label: 'Host PTY', icon: 'lucide:terminal', disabled: ptyDisabled, onSelect: () => void handleOpenPty(host) },
     { label: 'Tail Logs', icon: 'lucide:scroll-text', onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }) },
   ];
@@ -590,7 +606,7 @@ async function resolveApprovedPtyTicket(hostId: string): Promise<string | undefi
 }
 
 async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string): Promise<void> {
-  if (!host.host_shell_enabled || !auth.isAdmin || openingPtyHostId.value === host.id) {
+  if (!isHostPtyAvailable(host) || !auth.isAdmin || openingPtyHostId.value === host.id) {
     return;
   }
   openingPtyHostId.value = host.id;
@@ -600,7 +616,7 @@ async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string):
       const ticket = await apiClient.getWsTicket('pty', host.id, token);
       const params = new URLSearchParams({ workspace_id: workspaceId, cols: '120', rows: '36' });
       let approvalId = explicitApprovalId?.trim() || undefined;
-      if (!approvalId && requireFourEyes.value) {
+      if (!approvalId && requireFourEyes.value && !auth.canBypassFourEyes) {
         approvalId = await resolveApprovedPtyTicket(host.id);
       }
       if (approvalId) {
@@ -672,6 +688,7 @@ async function handleTestCluster(cluster: ClusterSummaryDto): Promise<void> {
 }
 
 function handleRefresh(): void {
+  if (activeTab.value === HOSTS_TAB.FILES) { void filesTabRef.value?.refreshDir(); return; }
   if (activeTab.value === HOSTS_TAB.DRIFT) { void driftTabRef.value?.loadDrift(); return; }
   if (activeTab.value === HOSTS_TAB.PG_HA) { void loadPgHaClusters(); return; }
   if (activeTab.value === HOSTS_TAB.DOCTOR) { void doctorTabRef.value?.handleRunDoctor(); return; }
@@ -952,6 +969,15 @@ onUnmounted(() => {
       </OperationalTable>
     </template>
 
+    <HostFileManagerPanel
+      v-else-if="activeTab === HOSTS_TAB.FILES"
+      ref="filesTabRef"
+      :hosts="hosts"
+      :is-admin="auth.isAdmin"
+      :require-four-eyes="requireFourEyes"
+      :workspace-id="auth.workspaceId"
+    />
+
     <ConfigDriftTab
       v-else-if="activeTab === HOSTS_TAB.DRIFT"
       ref="driftTabRef"
@@ -1007,6 +1033,7 @@ onUnmounted(() => {
       @open-rescue="openRescueWorkbench"
       @open-telemetry="telemetryHost = $event"
       @open-systemd="systemdHost = $event"
+      @open-files="openHostFiles"
       @shell-updated="handleShellUpdated"
       @drain="handleDrainHost"
       @rotate-token="rotateTokenHost = $event; detailHost = null"

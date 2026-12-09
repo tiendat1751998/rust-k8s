@@ -14,6 +14,7 @@ import type { HostSummaryDto } from '@/api/hosts';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const modalSelectUi = { ...MODAL_SELECT_UI };
@@ -30,6 +31,7 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const auth = useAuthStore();
 
 const standbyNodeId = ref('');
 const waitSecs = ref<number>(DEFAULT_PROMOTE_WAIT_SECS);
@@ -78,7 +80,12 @@ onUnmounted(() => {
 });
 
 const waitError = computed(() => validatePromoteWaitSecs(waitSecs.value));
-const approvalValid = computed(() => APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim()));
+const requiresFourEyesTicket = computed(() => !auth.canBypassFourEyes);
+const approvalValid = computed(() => {
+  const trimmed = approvalRequestId.value.trim();
+  if (!trimmed) return !requiresFourEyesTicket.value;
+  return APPROVAL_UUID_REGEX.test(trimmed);
+});
 
 const promoteApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!props.cluster || !standbyNodeId.value) return null;
@@ -118,7 +125,7 @@ async function handleSubmit(): Promise<void> {
         standby_node_id: standbyNodeId.value,
         wait_secs: Math.trunc(Number(waitSecs.value)),
       },
-      approvalRequestId.value,
+      approvalRequestId.value.trim() || undefined,
       stepUpToken,
     );
     emit('promoted', res.data);

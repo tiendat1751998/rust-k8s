@@ -38,6 +38,7 @@ const emit = defineEmits<{
   ];
   'open-telemetry': [host: HostSummaryDto];
   'open-systemd': [host: HostSummaryDto];
+  'open-files': [host: HostSummaryDto];
   'shell-updated': [approved: boolean];
   drain: [host: HostSummaryDto];
   'rotate-token': [host: HostSummaryDto];
@@ -63,7 +64,10 @@ const hostShellApproved = computed(() =>
 );
 
 const effectivePtyEnabled = computed(() =>
-  Boolean(props.host?.host_shell_enabled || (agentShellEnabled.value && hostShellApproved.value)),
+  Boolean(
+    props.host?.host_shell_enabled ||
+      (agentShellEnabled.value && (hostShellApproved.value || auth.canBypassFourEyes)),
+  ),
 );
 
 const shellApprovalPayload = computed<Record<string, unknown> | null>(() => {
@@ -133,6 +137,12 @@ function triggerSystemd(): void {
   emit('close');
 }
 
+function triggerFiles(): void {
+  if (!props.host) return;
+  emit('open-files', props.host);
+  emit('close');
+}
+
 async function handleToggleShellApproval(): Promise<void> {
   if (!props.host || !props.isAdmin || shellSubmitting.value) return;
   const host = props.host;
@@ -182,7 +192,7 @@ const ptyDisabledReason = computed(() => {
   if (!agentShellEnabled.value) {
     return 'Host PTY is disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
   }
-  if (!hostShellApproved.value && !props.host?.host_shell_enabled) {
+  if (!effectivePtyEnabled.value) {
     return 'Host PTY requires Admin Approval — click Approve Host Shell above';
   }
   if (!props.isAdmin) {
@@ -250,7 +260,10 @@ const ptyDisabledReason = computed(() => {
         <div class="kv-row">
           <dt>Admin Approval</dt>
           <dd class="shell-approval-dd font-mono">
-            <span class="badge" :class="hostShellApproved ? 'badge-agent' : 'badge-amber'">
+            <span v-if="auth.canBypassFourEyes && agentShellEnabled && !hostShellApproved" class="badge badge-sky">
+              Solo DevOps (Direct)
+            </span>
+            <span v-else class="badge" :class="hostShellApproved ? 'badge-agent' : 'badge-amber'">
               {{ hostShellApproved ? 'Approved' : 'Not Approved' }}
             </span>
             <button
@@ -265,6 +278,30 @@ const ptyDisabledReason = computed(() => {
               <span v-if="shellSubmitting" class="spinner" aria-hidden="true" />
               <span>{{ hostShellApproved ? 'Revoke Host Shell' : 'Approve Host Shell' }}</span>
             </button>
+          </dd>
+        </div>
+        <div class="kv-row">
+          <dt>File Manager</dt>
+          <dd class="font-mono">
+            <span
+              class="badge"
+              :class="host.file_manager_enabled ? 'badge-agent' : 'badge-neutral'"
+              data-testid="detail-file-manager-badge"
+            >
+              {{ host.file_manager_enabled ? 'Enabled' : 'Disabled' }}
+            </span>
+          </dd>
+        </div>
+        <div class="kv-row">
+          <dt>Script Runner</dt>
+          <dd class="font-mono">
+            <span
+              class="badge"
+              :class="host.script_runner_enabled ? 'badge-agent' : 'badge-neutral'"
+              data-testid="detail-script-runner-badge"
+            >
+              {{ host.script_runner_enabled ? 'Enabled' : 'Disabled' }}
+            </span>
           </dd>
         </div>
         <div class="kv-row">
@@ -314,6 +351,16 @@ const ptyDisabledReason = computed(() => {
       <div class="card detail-section-card diag-strip" aria-label="Quick Diagnostics & Systemd">
         <h3 class="meta-label diag-heading font-mono">Quick Diagnostics &amp; Systemd</h3>
         <div class="diag-actions">
+          <button
+            v-if="isAdmin"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="detail-open-files-btn"
+            @click="triggerFiles()"
+          >
+            <BaseIcon name="lucide:folder-open" :size="13" />
+            <span>Files</span>
+          </button>
           <button
             type="button"
             class="btn btn-secondary btn-xs"

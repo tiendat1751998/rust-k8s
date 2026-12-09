@@ -1,5 +1,6 @@
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
+import { SOLO_DIRECT_CONFIRMATION_TOKEN } from '@/api/governance';
 
 export const THEME_MODE = {
   DARK: 'dark',
@@ -13,6 +14,8 @@ export interface StepUpPromptState {
   resourceId?: string;
   action?: string;
   targetId?: string;
+  allowSoloTransition?: boolean;
+  forceTotp?: boolean;
   submitting: boolean;
   error: string | null;
   resolve: (token: string | null) => void;
@@ -115,6 +118,8 @@ export const useAppStore = defineStore('app', () => {
     resourceId?: string;
     action?: string;
     targetId?: string;
+    allowSoloTransition?: boolean;
+    forceTotp?: boolean;
   }): Promise<string | null> {
     if (stepUpPrompt.value) {
       stepUpPrompt.value.resolve(null);
@@ -127,11 +132,21 @@ export const useAppStore = defineStore('app', () => {
         resourceId: opts.resourceId,
         action: opts.action,
         targetId: opts.targetId,
+        allowSoloTransition: opts.allowSoloTransition,
+        forceTotp: opts.forceTotp,
         submitting: false,
         error: null,
         resolve,
       };
     });
+  }
+
+  function confirmSoloDirect(): void {
+    const active = stepUpPrompt.value;
+    if (!active || active.submitting) return;
+    const resolver = active.resolve;
+    stepUpPrompt.value = null;
+    resolver(SOLO_DIRECT_CONFIRMATION_TOKEN);
   }
 
   async function submitStepUpCode(
@@ -188,6 +203,7 @@ export const useAppStore = defineStore('app', () => {
     closeApprovalsInbox,
     resetWorkspaceContext,
     requestStepUp,
+    confirmSoloDirect,
     submitStepUpCode,
     cancelStepUp,
   };

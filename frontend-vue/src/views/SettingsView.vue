@@ -195,7 +195,12 @@ watch([auditSearch, auditStepUpOnly], () => {
 
 function handleSettingsUpdated(next: WorkspaceSettingsDto): void {
   settings.value = next;
-  auth.syncWorkspaceName(next.workspace_id, next.name);
+  auth.syncWorkspaceGovernance(next.workspace_id, {
+    name: next.name,
+    governance_mode: next.governance_mode,
+    active_admin_count: next.active_admin_count,
+    require_mfa: next.require_mfa,
+  });
 }
 
 onMounted(() => {

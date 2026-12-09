@@ -242,7 +242,7 @@ describe('Stage 3 M6-C PostgreSQL HA & Guarded Standby Promotion', () => {
     // ?tab=inventory normalized cleanly and single primary tab bar includes PG HA
     expect(router.currentRoute.value.query.tab).toBe('hosts');
     const roleTabs = wrapper.findAll('[role="tab"]');
-    expect(roleTabs.map((t) => t.text())).toHaveLength(5);
+    expect(roleTabs.map((t) => t.text())).toHaveLength(6);
     expect(wrapper.find('[data-testid="hosts-view-inventory"]').exists()).toBe(false);
 
     await roleTabs[3].trigger('click');

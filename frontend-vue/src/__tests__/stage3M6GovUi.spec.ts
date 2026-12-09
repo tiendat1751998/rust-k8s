@@ -694,7 +694,7 @@ describe('Stage 3 M6-C GitOps Webhooks & AutomationView UI v3', () => {
     });
     await flushPromises();
 
-    expect(wrapper.findAll('[role="tab"]')).toHaveLength(3);
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(4);
     expect(wrapper.findComponent(GitOpsWebhooksTab).exists()).toBe(true);
     expect(wrapper.text()).toContain('existing-gitops-hook');
 

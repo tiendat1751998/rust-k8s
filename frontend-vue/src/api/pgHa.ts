@@ -348,11 +348,11 @@ export async function inspectPgHaCluster(
 export async function promotePgHaCluster(
   id: string,
   req: PromotePgHaClusterRequest,
-  approvalRequestId: string,
+  approvalRequestId?: string,
   stepUpToken?: string,
 ): Promise<ApiEnvelope<PgHaClusterDto>> {
-  const cleanApprovalId = approvalRequestId.trim();
-  if (!APPROVAL_UUID_REGEX.test(cleanApprovalId)) {
+  const cleanApprovalId = approvalRequestId?.trim() ?? '';
+  if (cleanApprovalId && !APPROVAL_UUID_REGEX.test(cleanApprovalId)) {
     throw new ApiError({
       status: 400,
       code: 'INVALID_INPUT',
@@ -365,7 +365,7 @@ export async function promotePgHaCluster(
     {
       method: 'POST',
       body: JSON.stringify(req),
-      approvalRequestId: cleanApprovalId,
+      ...(cleanApprovalId ? { approvalRequestId: cleanApprovalId } : {}),
       stepUpToken,
       stepUpAction: ACTION_PG_PROMOTE,
       stepUpTargetId: id,

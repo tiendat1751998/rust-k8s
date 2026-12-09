@@ -1,4 +1,5 @@
 import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
+import type { GovernanceMode } from '@/api/governance';
 import type { WorkspaceRole } from '@/stores/authStore';
 
 export type ChannelKind = 'webhook' | 'telegram';
@@ -198,6 +199,8 @@ export interface WorkspaceSettingsDto {
   telegram_chat_id: string | null;
   require_mfa?: boolean;
   require_four_eyes?: boolean;
+  governance_mode?: GovernanceMode;
+  active_admin_count?: number;
   slo_target_pct?: number;
   slo_window_days?: number;
   step_up_ttl_secs?: number;
@@ -224,6 +227,7 @@ export interface UpdateWorkspaceSettingsRequest {
   telegram_chat_id?: string | null;
   require_mfa?: boolean;
   require_four_eyes?: boolean;
+  governance_mode?: GovernanceMode;
   slo_target_pct?: number;
   slo_window_days?: number;
   step_up_ttl_secs?: number;

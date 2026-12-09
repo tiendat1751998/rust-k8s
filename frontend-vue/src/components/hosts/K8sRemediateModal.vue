@@ -116,15 +116,19 @@ const fourEyesPayload = computed<Record<string, unknown> | null>(() => {
     : null;
 });
 
+const requiresFourEyesTicket = computed(
+  () => mandatoryFourEyes.value && !auth.canBypassFourEyes,
+);
+
 const approvalError = computed(() => {
   const trimmed = approvalRequestId.value.trim();
-  if (!trimmed) return mandatoryFourEyes.value ? 'Mandatory 4-Eyes Approval Request ID (UUID) is required.' : null;
+  if (!trimmed) return requiresFourEyesTicket.value ? 'Mandatory 4-Eyes Approval Request ID (UUID) is required.' : null;
   return validateOptionalApprovalUuid(trimmed);
 });
 
 const canSubmit = computed(() => {
   if (!props.host || !effectiveTarget.value || submitting.value) return false;
-  if (mandatoryFourEyes.value && !APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim())) return false;
+  if (requiresFourEyesTicket.value && !APPROVAL_UUID_REGEX.test(approvalRequestId.value.trim())) return false;
   return approvalError.value === null;
 });
 
@@ -284,7 +288,8 @@ function handleReInspect(): void {
           <div>
             <div class="title-row">
               <h2 :id="titleId" class="modal-title">{{ effectiveTarget.label }}</h2>
-              <span v-if="mandatoryFourEyes" class="badge badge-rose">4-Eyes + Step-Up</span>
+              <span v-if="mandatoryFourEyes && auth.canBypassFourEyes" class="badge badge-sky">Solo DevOps · Audited</span>
+              <span v-else-if="mandatoryFourEyes" class="badge badge-rose">4-Eyes + Step-Up</span>
               <span v-else class="badge badge-neutral">Step-Up TOTP</span>
             </div>
             <p class="modal-sub">{{ host.hostname }} · {{ runtimeLabel(host.runtime_kind) }}</p>

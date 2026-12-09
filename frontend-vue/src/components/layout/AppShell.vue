@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { apiClient } from '@/api/client';
+import { isSoloDirectConfirmationToken } from '@/api/governance';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useTerminalStore } from '@/stores/terminalStore';
@@ -36,6 +37,10 @@ function onGlobalShortcut(event: KeyboardEvent): void {
 }
 
 async function handleStepUpConfirm(code: string, action?: string, targetId?: string): Promise<void> {
+  if (isSoloDirectConfirmationToken(code)) {
+    app.confirmSoloDirect();
+    return;
+  }
   await app.submitStepUpCode(code, (totpCode, act, tid) =>
     apiClient.stepUp(totpCode, action ?? act, targetId ?? tid),
   );
@@ -94,6 +99,8 @@ onUnmounted(() => {
       :resource-id="app.stepUpPrompt?.resourceId"
       :action="app.stepUpPrompt?.action"
       :target-id="app.stepUpPrompt?.targetId"
+      :allow-solo-transition="Boolean(app.stepUpPrompt?.allowSoloTransition)"
+      :force-totp="Boolean(app.stepUpPrompt?.forceTotp)"
       :submitting="Boolean(app.stepUpPrompt?.submitting)"
       :error="app.stepUpPrompt?.error ?? null"
       @confirm="handleStepUpConfirm"

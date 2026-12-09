@@ -1,3 +1,4 @@
+import { isSoloDirectConfirmationToken } from '@/api/governance';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
 
@@ -108,8 +109,15 @@ export class ApiError extends Error {
   }
 }
 
+export interface BlobDownloadResult {
+  blob: Blob;
+  filename: string | null;
+  sha256: string | null;
+}
+
 export interface ApiClient {
   request<T>(path: string, opts?: RequestOptions): Promise<ApiEnvelope<T>>;
+  requestBlob(path: string, opts?: RequestOptions): Promise<BlobDownloadResult>;
   getWsTicket(scope: WsTicketScope, targetId?: string, stepUpToken?: string): Promise<string>;
   login(payload: {
     email: string;
@@ -270,7 +278,14 @@ async function executeRequest<T>(
   if (!opts.skipAuth && auth.accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${auth.accessToken}`);
   }
-  if (opts.stepUpToken && !headers.has('X-Step-Up-Token')) {
+  if (isSoloDirectConfirmationToken(headers.get('X-Step-Up-Token'))) {
+    headers.delete('X-Step-Up-Token');
+  }
+  if (
+    opts.stepUpToken &&
+    !isSoloDirectConfirmationToken(opts.stepUpToken) &&
+    !headers.has('X-Step-Up-Token')
+  ) {
     headers.set('X-Step-Up-Token', opts.stepUpToken);
   }
   if (opts.approvalRequestId?.trim() && !headers.has('X-Approval-Request-Id')) {
@@ -347,6 +362,7 @@ async function executeRequest<T>(
       resourceId: targetId,
       action,
       targetId,
+      forceTotp: true,
     });
     if (!stepUpToken) {
       throw apiErr;
@@ -358,10 +374,83 @@ async function executeRequest<T>(
   throw apiErr;
 }
 
+function parseContentDispositionFilename(raw: string | null): string | null {
+  if (!raw) return null;
+  const quoted = raw.match(/filename="([^"]+)"/i);
+  if (quoted?.[1]) return quoted[1];
+  const bare = raw.match(/filename=([^;\s]+)/i);
+  return bare?.[1] ?? null;
+}
+
+async function executeBlobRequest(
+  path: string,
+  opts: RequestOptions = {},
+  retriedRefresh = false,
+): Promise<BlobDownloadResult> {
+  const auth = useAuthStore();
+  const headers = new Headers(opts.headers);
+  const resolvedWs = requireWorkspaceId(headers.get('X-Workspace-Id')?.trim() || auth.workspaceId);
+  headers.set('X-Workspace-Id', resolvedWs);
+  if (!opts.skipAuth && auth.accessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${auth.accessToken}`);
+  }
+  if (isSoloDirectConfirmationToken(headers.get('X-Step-Up-Token'))) {
+    headers.delete('X-Step-Up-Token');
+  }
+
+  const {
+    stepUpToken: _su,
+    stepUpAction: _sa,
+    stepUpTargetId: _st,
+    stepUpSummary: _ss,
+    approvalRequestId: _ar,
+    skipAuth,
+    skipAuthRefresh,
+    skipStepUp: _skipStepUp,
+    ...fetchInit
+  } = opts;
+  const response = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers });
+
+  if (response.ok) {
+    const blob = await response.blob();
+    return {
+      blob,
+      filename: parseContentDispositionFilename(response.headers.get('Content-Disposition')),
+      sha256: response.headers.get('X-File-Sha256'),
+    };
+  }
+
+  const errPayload = await parseJsonSafe<unknown>(response);
+  const apiErr = buildError(response, errPayload);
+
+  if (
+    response.status === 401 &&
+    !retriedRefresh &&
+    !skipAuth &&
+    !skipAuthRefresh &&
+    shouldAttemptTokenRefresh(path, apiErr)
+  ) {
+    const newToken = await refreshAccessTokenSingleFlight();
+    if (newToken) {
+      const nextHeaders = new Headers(opts.headers);
+      nextHeaders.set('Authorization', `Bearer ${newToken}`);
+      return executeBlobRequest(path, { ...opts, headers: nextHeaders }, true);
+    }
+    auth.clearSession();
+    unauthorizedHandler?.();
+  }
+
+  throw apiErr;
+}
+
 export const apiClient: ApiClient = {
   async request<T>(path: string, opts?: RequestOptions): Promise<ApiEnvelope<T>> {
     const { envelope } = await executeRequest<T>(path, opts);
     return envelope;
+  },
+
+  async requestBlob(path: string, opts?: RequestOptions): Promise<BlobDownloadResult> {
+    return executeBlobRequest(path, opts);
   },
 
   async getWsTicket(

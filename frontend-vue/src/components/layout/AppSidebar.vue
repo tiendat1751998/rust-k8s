@@ -69,6 +69,9 @@ function onWorkspaceChange(nextId: unknown): void {
   if (typeof nextId !== 'string' || !nextId.trim() || nextId === auth.workspaceId) return;
   auth.setWorkspaceId(nextId);
   app.resetWorkspaceContext();
+  if (auth.isAuthenticated) {
+    void auth.refreshMe();
+  }
 }
 
 async function expandToSwitchWorkspace(): Promise<void> {

@@ -26,6 +26,7 @@ import BaseIcon from '@/components/common/BaseIcon.vue';
 import PlaybookEditorDrawer from '@/components/automation/PlaybookEditorDrawer.vue';
 import ExecutionOutputDrawer from '@/components/automation/ExecutionOutputDrawer.vue';
 import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
+import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
 import { capitalizeLabel, computeRatioPct, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 const EXEC_STATUS = {
@@ -35,6 +36,7 @@ const EXEC_STATUS = {
 
 const AUTOMATION_TAB = {
   PLAYBOOKS: 'playbooks',
+  SCRIPTS: 'scripts',
   HISTORY: 'history',
   GITOPS: 'gitops',
 } as const;
@@ -42,6 +44,7 @@ type AutomationTab = (typeof AUTOMATION_TAB)[keyof typeof AUTOMATION_TAB];
 
 const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
   playbooks: AUTOMATION_TAB.PLAYBOOKS,
+  scripts: AUTOMATION_TAB.SCRIPTS,
   history: AUTOMATION_TAB.HISTORY,
   gitops: AUTOMATION_TAB.GITOPS,
 };
@@ -57,6 +60,7 @@ const auth = useAuthStore();
 
 const activeTab = ref<AutomationTab>(normalizeAutomationTab(route.query.tab));
 const gitopsRef = ref<InstanceType<typeof GitOpsWebhooksTab> | null>(null);
+const scriptsRef = ref<InstanceType<typeof ScriptRunnerPanel> | null>(null);
 const playbooks = ref<PlaybookDto[]>([]);
 const auditEvents = ref<AuditEventDto[]>([]);
 const sessionRuns = ref<ExecutionHistoryEntry[]>([]);
@@ -192,7 +196,24 @@ const tabs = computed(() => [
   { id: AUTOMATION_TAB.PLAYBOOKS, label: 'Playbooks', count: playbooks.value.length },
   { id: AUTOMATION_TAB.HISTORY, label: 'Execution History' },
   { id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' },
+  { id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' },
 ]);
+
+const isStandaloneTab = computed(
+  () => activeTab.value === AUTOMATION_TAB.GITOPS || activeTab.value === AUTOMATION_TAB.SCRIPTS,
+);
+
+function handleRefresh(): void {
+  if (activeTab.value === AUTOMATION_TAB.GITOPS) {
+    void gitopsRef.value?.loadWebhooks();
+    return;
+  }
+  if (activeTab.value === AUTOMATION_TAB.SCRIPTS) {
+    void scriptsRef.value?.refreshAll();
+    return;
+  }
+  void loadAll();
+}
 
 function commandTargetSummary(pb: PlaybookDto): string {
   const cmd = pb.compiled_command;
@@ -311,26 +332,26 @@ onUnmounted(() => controller?.abort());
         <button v-if="auth.isAdmin && activeTab === AUTOMATION_TAB.PLAYBOOKS" type="button" class="btn btn-primary btn-sm" data-testid="new-playbook-btn" @click="editingPlaybook = null; editorOpen = true">
           <BaseIcon name="plus" :size="14" /><span>New Playbook</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && activeTab !== AUTOMATION_TAB.GITOPS" @click="activeTab === AUTOMATION_TAB.GITOPS ? gitopsRef?.loadWebhooks() : loadAll()">
-          <span v-if="loading && activeTab !== AUTOMATION_TAB.GITOPS" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && !isStandaloneTab" @click="handleRefresh">
+          <span v-if="loading && !isStandaloneTab" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" /><span>Refresh</span>
         </button>
       </template>
     </PageHeader>
 
-    <div v-if="actionNotice && activeTab !== AUTOMATION_TAB.GITOPS" class="notice-banner" role="status">
+    <div v-if="actionNotice && !isStandaloneTab" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
       <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <div v-if="errorMessage && activeTab !== AUTOMATION_TAB.GITOPS" class="alert-banner" role="alert">
+    <div v-if="errorMessage && !isStandaloneTab" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip v-if="activeTab !== AUTOMATION_TAB.GITOPS" :items="summaryItems" />
+    <CompactSummaryStrip v-if="!isStandaloneTab" :items="summaryItems" />
     <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
-    <FilterToolbar v-if="activeTab !== AUTOMATION_TAB.GITOPS" v-model:search="search" :search-placeholder="activeTab === AUTOMATION_TAB.PLAYBOOKS ? 'Search playbooks or commands...' : 'Search execution history...'">
+    <FilterToolbar v-if="!isStandaloneTab" v-model:search="search" :search-placeholder="activeTab === AUTOMATION_TAB.PLAYBOOKS ? 'Search playbooks or commands...' : 'Search execution history...'">
       <template v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" #filters>
         <div class="segmented-control" role="group" aria-label="Trigger filter">
           <button
@@ -395,6 +416,14 @@ onUnmounted(() => controller?.abort());
         </div>
       </template>
     </OperationalTable>
+
+    <ScriptRunnerPanel
+      v-else-if="activeTab === AUTOMATION_TAB.SCRIPTS"
+      ref="scriptsRef"
+      :hosts="hosts"
+      :is-admin="auth.isAdmin"
+      :workspace-id="auth.workspaceId"
+    />
 
     <GitOpsWebhooksTab
       v-else-if="activeTab === AUTOMATION_TAB.GITOPS"

@@ -32,6 +32,7 @@ const props = withDefaults(
     helperTestId?: string;
     toggleHelperTestId?: string;
     disabled?: boolean;
+    allowSoloBypass?: boolean;
   }>(),
   {
     targetLabel: undefined,
@@ -44,6 +45,7 @@ const props = withDefaults(
     helperTestId: undefined,
     toggleHelperTestId: undefined,
     disabled: false,
+    allowSoloBypass: true,
   },
 );
 
@@ -81,6 +83,10 @@ const normalizedExplicitSha = computed(() => {
 
 const canRequestPayload = computed(() =>
   Boolean(props.actionKind.trim() && props.targetId.trim() && (props.payload || normalizedExplicitSha.value)),
+);
+
+const soloBypassActive = computed(
+  () => props.allowSoloBypass && auth.canBypassFourEyes,
 );
 
 const inputError = computed(() => validateOptionalApprovalUuid(props.modelValue));
@@ -126,7 +132,13 @@ async function refreshStatus(): Promise<void> {
   lookupController?.abort();
   lookupController = null;
 
-  if (!action || !target || !auth.isAuthenticated || !auth.isOperatorOrHigher) {
+  if (
+    soloBypassActive.value ||
+    !action ||
+    !target ||
+    !auth.isAuthenticated ||
+    !auth.isOperatorOrHigher
+  ) {
     approvedMatch.value = null;
     pendingMatch.value = null;
     checking.value = false;
@@ -238,7 +250,14 @@ function onManualInput(event: Event): void {
 }
 
 watch(
-  [() => props.actionKind, () => props.targetId, canonicalJson, normalizedExplicitSha, () => auth.workspaceId],
+  [
+    () => props.actionKind,
+    () => props.targetId,
+    canonicalJson,
+    normalizedExplicitSha,
+    () => auth.workspaceId,
+    soloBypassActive,
+  ],
   () => {
     void refreshStatus();
   },
@@ -289,83 +308,97 @@ defineExpose({ refreshStatus });
       <span>{{ localError }}</span>
     </div>
 
-    <div v-if="approvedMatch" class="fe-status fe-approved" role="status" data-testid="four-eyes-approved-banner">
+    <div v-if="soloBypassActive" class="fe-status fe-solo" role="status" data-testid="four-eyes-solo-banner">
       <div class="fe-status-copy">
         <span class="fe-status-title">
           <BaseIcon name="check-circle" :size="15" />
-          <strong>4-Eyes Approved ✓ · Ready to Execute</strong>
+          <strong>Solo DevOps Mode (Audited)</strong>
         </span>
-        <span class="fe-sub font-mono">
-          Approved by {{ approvedByText }}
-          <template v-if="approvedMatch.expires_at"> · expires {{ formatRelativeTime(approvedMatch.expires_at) }}</template>
+        <span class="fe-sub">
+          Single-Admin direct execution active — no 2nd Admin ticket required. All actions remain hash-chain audited.
         </span>
       </div>
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs"
-        data-testid="four-eyes-refresh-btn"
-        :disabled="checking || disabled"
-        @click="refreshStatus"
-      >
-        Refresh
-      </button>
     </div>
 
-    <div v-else-if="pendingMatch" class="fe-status fe-pending" role="status" data-testid="four-eyes-pending-banner">
-      <div class="fe-status-copy">
-        <span class="fe-status-title">
-          <BaseIcon name="alert-triangle" :size="15" />
-          <strong>Pending 2nd Admin Approval</strong>
-        </span>
-        <span v-if="isSelfPending" class="fe-sub">
-          Requested by you — another independent Admin must approve (via Approvals Inbox or Telegram).
-        </span>
-        <span v-else class="fe-sub font-mono">
-          Requested by {{ requestedByText }}
-          <template v-if="pendingMatch.expires_at"> · expires {{ formatRelativeTime(pendingMatch.expires_at) }}</template>
-        </span>
-      </div>
-      <div class="fe-status-btns">
-        <button
-          v-if="canPeerApprove"
-          type="button"
-          class="btn btn-primary btn-xs"
-          data-testid="four-eyes-approve-btn"
-          :disabled="approving || disabled"
-          @click="handlePeerApprove"
-        >
-          <span v-if="approving" class="spinner" aria-hidden="true" />
-          <span>Approve Request</span>
-        </button>
+    <template v-else>
+      <div v-if="approvedMatch" class="fe-status fe-approved" role="status" data-testid="four-eyes-approved-banner">
+        <div class="fe-status-copy">
+          <span class="fe-status-title">
+            <BaseIcon name="check-circle" :size="15" />
+            <strong>4-Eyes Approved ✓ · Ready to Execute</strong>
+          </span>
+          <span class="fe-sub font-mono">
+            Approved by {{ approvedByText }}
+            <template v-if="approvedMatch.expires_at"> · expires {{ formatRelativeTime(approvedMatch.expires_at) }}</template>
+          </span>
+        </div>
         <button
           type="button"
-          class="btn btn-secondary btn-xs"
+          class="btn btn-ghost btn-xs"
           data-testid="four-eyes-refresh-btn"
-          :disabled="checking || approving || disabled"
+          :disabled="checking || disabled"
           @click="refreshStatus"
         >
-          <span v-if="checking" class="spinner" aria-hidden="true" />
-          <span>Refresh</span>
+          Refresh
         </button>
       </div>
-    </div>
 
-    <div v-else class="approval-input-row fe-request-row">
-      <button
-        type="button"
-        class="btn btn-secondary"
-        :data-testid="queueBtnTestId"
-        :disabled="requesting || disabled || !canRequestPayload"
-        @click="handleRequestApproval"
-      >
-        <span v-if="requesting" class="spinner" aria-hidden="true" />
-        <BaseIcon v-else name="shield" :size="14" />
-        <span>{{ requesting ? 'Requesting...' : 'Request 4-Eyes Approval' }}</span>
-      </button>
-      <span class="fe-sub" :title="lookupError ?? undefined">
-        {{ mandatory ? 'Requires independent 2nd Admin sign-off before execution.' : 'Optional unless workspace 4-Eyes policy is enforced.' }}
-      </span>
-    </div>
+      <div v-else-if="pendingMatch" class="fe-status fe-pending" role="status" data-testid="four-eyes-pending-banner">
+        <div class="fe-status-copy">
+          <span class="fe-status-title">
+            <BaseIcon name="alert-triangle" :size="15" />
+            <strong>Pending 2nd Admin Approval</strong>
+          </span>
+          <span v-if="isSelfPending" class="fe-sub">
+            Requested by you — another independent Admin must approve (via Approvals Inbox or Telegram).
+          </span>
+          <span v-else class="fe-sub font-mono">
+            Requested by {{ requestedByText }}
+            <template v-if="pendingMatch.expires_at"> · expires {{ formatRelativeTime(pendingMatch.expires_at) }}</template>
+          </span>
+        </div>
+        <div class="fe-status-btns">
+          <button
+            v-if="canPeerApprove"
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-testid="four-eyes-approve-btn"
+            :disabled="approving || disabled"
+            @click="handlePeerApprove"
+          >
+            <span v-if="approving" class="spinner" aria-hidden="true" />
+            <span>Approve Request</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="four-eyes-refresh-btn"
+            :disabled="checking || approving || disabled"
+            @click="refreshStatus"
+          >
+            <span v-if="checking" class="spinner" aria-hidden="true" />
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="approval-input-row fe-request-row">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          :data-testid="queueBtnTestId"
+          :disabled="requesting || disabled || !canRequestPayload"
+          @click="handleRequestApproval"
+        >
+          <span v-if="requesting" class="spinner" aria-hidden="true" />
+          <BaseIcon v-else name="shield" :size="14" />
+          <span>{{ requesting ? 'Requesting...' : 'Request 4-Eyes Approval' }}</span>
+        </button>
+        <span class="fe-sub" :title="lookupError ?? undefined">
+          {{ mandatory ? 'Requires independent 2nd Admin sign-off before execution.' : 'Optional unless workspace 4-Eyes policy is enforced.' }}
+        </span>
+      </div>
+    </template>
 
     <div v-if="helperOpen && (canonicalJson || normalizedExplicitSha)" class="fe-helper-box" :data-testid="helperTestId">
       <div class="fe-helper-head">
@@ -378,7 +411,7 @@ defineExpose({ refreshStatus });
       <pre class="fe-helper-pre font-mono">{{ canonicalJson || normalizedExplicitSha }}</pre>
     </div>
 
-    <details class="fe-advanced">
+    <details v-if="!soloBypassActive" class="fe-advanced">
       <summary class="fe-summary">Advanced: Enter external/CLI ticket ID</summary>
       <div class="fe-advanced-body">
         <label :for="inputId" class="field-label">Approval Ticket ID (Optional Override)</label>
@@ -452,6 +485,11 @@ defineExpose({ refreshStatus });
   background-color: var(--bg-pill-emerald);
   border-color: var(--border-pill-emerald);
   color: var(--fg-pill-emerald);
+}
+.fe-solo {
+  background-color: var(--bg-pill-sky);
+  border-color: var(--border-pill-sky);
+  color: var(--fg-pill-sky);
 }
 .fe-pending {
   background-color: var(--color-status-warning-bg);

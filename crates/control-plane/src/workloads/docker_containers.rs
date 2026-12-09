@@ -254,7 +254,7 @@ pub async fn remove_docker_container(
     )
     .await?;
     let target_binding = format!("{node_id}:{container_id}");
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         STEP_UP_DOCKER_CONTAINER_REMOVE,
@@ -277,7 +277,7 @@ pub async fn remove_docker_container(
     write_container_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.container.removed",
         &target_binding,
         json!({

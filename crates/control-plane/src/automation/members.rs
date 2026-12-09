@@ -19,14 +19,16 @@ use secrecy::ExposeSecret;
 
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN, canonical_payload_sha256,
+    ACTION_MEMBER_ADD_ADMIN, ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN,
+    ACTION_MEMBER_REMOVE_ADMIN, canonical_payload_sha256,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
     AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole, revoke_workspace_user_sessions,
 };
 use crate::automation::invitations::{
-    consume_admin_role_guards_in_tx, ensure_direct_member_add_allowed, uninvited_cross_tenant_err,
+    consume_admin_role_guards_in_tx, consume_mandatory_admin_role_guards_in_tx,
+    ensure_direct_member_add_allowed, uninvited_cross_tenant_err,
 };
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
@@ -86,8 +88,17 @@ pub async fn add_member(
         None
     };
 
-    // Total lock order: (1) workspace_members -> (2) change_requests -> (3) audit_chain_state.
+    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let ws_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if ws_locked.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
+    }
     let user_row =
         match (req.user_id, email_norm.as_deref()) {
             (Some(uid), Some(email)) => {
@@ -239,9 +250,24 @@ pub async fn update_member_role(
     let target_id: UserId = raw_uid.parse()?;
     let req = map_json_rejection(payload)?;
 
+    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let ws_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if ws_locked.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
+    }
     let admin_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' ORDER BY user_id ASC FOR UPDATE",
+        "SELECT wm.user_id \
+         FROM workspace_members wm \
+         JOIN users u ON u.id = wm.user_id \
+         WHERE wm.workspace_id = $1 AND wm.role = 'admin' AND u.is_active = true \
+         ORDER BY wm.user_id ASC \
+         FOR UPDATE OF wm",
     )
     .bind(ws.workspace_id.as_uuid())
     .fetch_all(&mut *tx)
@@ -268,7 +294,13 @@ pub async fn update_member_role(
     };
     let mut dto = map_member_row(&row, ws.workspace_id)?;
 
-    if dto.role == WorkspaceRole::Admin && req.role != WorkspaceRole::Admin && admin_ids.len() <= 1
+    let remaining_active_admins = admin_ids
+        .iter()
+        .filter(|&&id| id != target_id.as_uuid())
+        .count();
+    if dto.role == WorkspaceRole::Admin
+        && req.role != WorkspaceRole::Admin
+        && remaining_active_admins == 0
     {
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::Conflict, LAST_ADMIN_MSG));
@@ -279,8 +311,10 @@ pub async fn update_member_role(
         let prev_role = dto.role;
         let promoted_to_admin =
             prev_role != WorkspaceRole::Admin && req.role == WorkspaceRole::Admin;
+        let demoted_from_admin =
+            prev_role == WorkspaceRole::Admin && req.role != WorkspaceRole::Admin;
         let target_str = target_id.to_string();
-        let peeked_promote = if promoted_to_admin {
+        let peeked_step_up = if promoted_to_admin {
             Some(
                 StepUpVerified::peek_with_governance(
                     &state,
@@ -288,6 +322,17 @@ pub async fn update_member_role(
                     &auth,
                     ws,
                     Some((ACTION_MEMBER_PROMOTE_ADMIN, &target_str)),
+                )
+                .await?,
+            )
+        } else if demoted_from_admin {
+            Some(
+                StepUpVerified::peek_with_governance(
+                    &state,
+                    &headers,
+                    &auth,
+                    ws,
+                    Some((ACTION_MEMBER_DEMOTE_ADMIN, &target_str)),
                 )
                 .await?,
             )
@@ -321,9 +366,30 @@ pub async fn update_member_role(
                 req_id.as_uuid(),
                 ip_addr,
                 &headers,
-                peeked_promote.is_some_and(|s| s.used_totp),
+                peeked_step_up.is_some_and(|s| s.used_totp),
             )
             .await?
+        } else if demoted_from_admin {
+            let payload_sha256 = canonical_payload_sha256(&serde_json::json!({
+                "previous_role": "admin",
+                "role": req.role.as_str(),
+                "user_id": target_id,
+            }));
+            let (audit, used_totp) = consume_mandatory_admin_role_guards_in_tx(
+                &mut tx,
+                &state,
+                &auth,
+                ws,
+                ACTION_MEMBER_DEMOTE_ADMIN,
+                &target_str,
+                &payload_sha256,
+                req_id.as_uuid(),
+                ip_addr,
+                &headers,
+                peeked_step_up.is_some_and(|s| s.used_totp),
+            )
+            .await?;
+            (Some(audit), used_totp)
         } else {
             (None, false)
         };
@@ -382,22 +448,42 @@ pub async fn update_member_role(
     Ok(ok_json(&req_id, dto))
 }
 
-/// `DELETE /api/v1/workspaces/members/{user_id}` (`admin`) — Removes member with `FOR UPDATE` `LAST ADMIN` `409` & revokes sessions.
-#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, target_user_id = %raw_uid))]
+/// `DELETE /api/v1/workspaces/members/{user_id}` (`admin`) — Removes member with `FOR UPDATE` `LAST ADMIN` `409`, mandatory 4-Eyes on peer-admin removal, & revokes sessions.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, target_user_id = %raw_uid))]
 pub async fn remove_member(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
+    ctx: MemberAuditCtx,
     Path(raw_uid): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
+    let MemberAuditCtx {
+        req_id,
+        ip_addr,
+        auth,
+        ws,
+        headers,
+    } = ctx;
     ws.require(WorkspaceRole::Admin)?;
     let target_id: UserId = raw_uid.parse()?;
+    let target_str = target_id.to_string();
 
+    // Total lock order: (1) workspaces -> (2) workspace_members -> (3) change_requests -> (4) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let ws_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(ws.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if ws_locked.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "workspace not found"));
+    }
     let admin_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND role = 'admin' ORDER BY user_id ASC FOR UPDATE",
+        "SELECT wm.user_id \
+         FROM workspace_members wm \
+         JOIN users u ON u.id = wm.user_id \
+         WHERE wm.workspace_id = $1 AND wm.role = 'admin' AND u.is_active = true \
+         ORDER BY wm.user_id ASC \
+         FOR UPDATE OF wm",
     )
     .bind(ws.workspace_id.as_uuid())
     .fetch_all(&mut *tx)
@@ -419,10 +505,30 @@ pub async fn remove_member(
         ));
     };
     let cur_role = WorkspaceRole::from_db_str(&raw_role)?;
-    if cur_role == WorkspaceRole::Admin && admin_ids.len() <= 1 {
+    let remaining_active_admins = admin_ids
+        .iter()
+        .filter(|&&id| id != target_id.as_uuid())
+        .count();
+    if cur_role == WorkspaceRole::Admin && remaining_active_admins == 0 {
         tx.rollback().await?;
         return Err(AppError::new(ErrorCode::Conflict, LAST_ADMIN_MSG));
     }
+
+    let removing_admin = cur_role == WorkspaceRole::Admin;
+    let peeked_step_up = if removing_admin {
+        Some(
+            StepUpVerified::peek_with_governance(
+                &state,
+                &headers,
+                &auth,
+                ws,
+                Some((ACTION_MEMBER_REMOVE_ADMIN, &target_str)),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
         .bind(ws.workspace_id.as_uuid())
@@ -439,6 +545,35 @@ pub async fn remove_member(
     .await?;
 
     let revoked = revoke_workspace_user_sessions(&mut *tx, ws.workspace_id, target_id).await?;
+    let (four_eyes_audit, step_up_used) = if removing_admin {
+        let payload_sha256 = canonical_payload_sha256(&serde_json::json!({
+            "previous_role": "admin",
+            "user_id": target_id,
+        }));
+        let (audit, used_totp) = consume_mandatory_admin_role_guards_in_tx(
+            &mut tx,
+            &state,
+            &auth,
+            ws,
+            ACTION_MEMBER_REMOVE_ADMIN,
+            &target_str,
+            &payload_sha256,
+            req_id.as_uuid(),
+            ip_addr,
+            &headers,
+            peeked_step_up.is_some_and(|s| s.used_totp),
+        )
+        .await?;
+        (Some(audit), used_totp)
+    } else {
+        (None, false)
+    };
+
+    if let Some(audit) = four_eyes_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
@@ -446,10 +581,10 @@ pub async fn remove_member(
             workspace_id: ws.workspace_id,
             actor_user_id: Some(auth.user_id),
             request_id: req_id.as_uuid(),
-            step_up: false,
+            step_up: step_up_used,
             action: "workspace_member.removed",
             target_type: "workspace_member",
-            target_id: &target_id.to_string(),
+            target_id: &target_str,
             metadata: serde_json::json!({
                 "previous_role": cur_role.as_str(),
                 "revoked_sessions": revoked,

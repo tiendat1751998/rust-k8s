@@ -894,7 +894,7 @@ pub async fn promote_pg_ha_cluster(
     .await?;
 
     // LES-012 step 2: Short TX1 acquires FOR UPDATE lock, validates target & lock lease, enforces mandatory 4-Eyes, sets lease, consumes Step-Up, commits.
-    let (name, old_primary_node_id, standby_node_ids, dsn_secret_ref, pg_data_dir) = {
+    let (name, old_primary_node_id, standby_node_ids, dsn_secret_ref, pg_data_dir, used_totp) = {
         let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
         let row = sqlx::query(
             "SELECT name, primary_node_id, standby_node_ids, dsn_secret_ref, pg_data_dir, locked_until \
@@ -942,6 +942,7 @@ pub async fn promote_pg_ha_cluster(
             ws.workspace_id,
             auth.user_id,
             ws.role,
+            auth.session_id.is_some(),
             req_id.as_uuid(),
             ip_addr,
             &headers,
@@ -1008,6 +1009,7 @@ pub async fn promote_pg_ha_cluster(
             standbys.0,
             dsn_secret_ref,
             pg_data_dir,
+            step_up.used_totp,
         )
     };
 
@@ -1089,7 +1091,7 @@ pub async fn promote_pg_ha_cluster(
                     workspace_id: ws.workspace_id,
                     actor_user_id: Some(auth.user_id),
                     request_id: req_id.as_uuid(),
-                    step_up: true,
+                    step_up: used_totp,
                     action: "pg_ha.promote_succeeded",
                     target_type: "pg_ha_cluster",
                     target_id: &cluster_id_str,
@@ -1162,7 +1164,7 @@ pub async fn promote_pg_ha_cluster(
                     workspace_id: ws.workspace_id,
                     actor_user_id: Some(auth.user_id),
                     request_id: req_id.as_uuid(),
-                    step_up: true,
+                    step_up: used_totp,
                     action: "pg_ha.promote_failed",
                     target_type: "pg_ha_cluster",
                     target_id: &cluster_id_str,

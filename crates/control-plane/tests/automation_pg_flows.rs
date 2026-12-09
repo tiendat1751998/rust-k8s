@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::routing::put;
 use chrono::{DateTime, Utc};
 use common::{IncidentId, NodeId, RuleId, UserId, WorkspaceId};
+use control_plane::approvals::ACTION_MEMBER_REMOVE_ADMIN;
 use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::automation::{
     AuditSiemExporter, claim_due_playbooks_for_workspace, handle_system_event,
@@ -62,12 +63,13 @@ fn test_config() -> Arc<AppConfig> {
     )
 }
 
-async fn authed_req(
+async fn authed_req_headers(
     app: &Router,
     method: Method,
     uri: &str,
     jwt: &str,
     ws: &str,
+    extra: &[(&str, &str)],
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder()
@@ -75,6 +77,9 @@ async fn authed_req(
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
         .header("x-workspace-id", ws);
+    for &(k, v) in extra {
+        builder = builder.header(k, v);
+    }
     let body = match body {
         Some(v) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -93,6 +98,17 @@ async fn authed_req(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+async fn authed_req(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    jwt: &str,
+    ws: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    authed_req_headers(app, method, uri, jwt, ws, &[], body).await
 }
 
 async fn insert_user(pool: &PgPool, uid: UserId, email: &str) -> Result<(), String> {
@@ -434,16 +450,38 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
                 authed_req(&app, Method::GET, "/api/v1/auth/me", &op_jwt, &ws_s, None).await;
             assert_eq!(st_me_after, StatusCode::UNAUTHORIZED);
 
-            // Concurrent race: admin1 deletes admin2 while admin2 deletes admin1 -> exactly 1 succeeds, 1 hits 409 CONFLICT
+            // Concurrent race: admin1 deletes admin2 while admin2 deletes admin1 (each carrying Step-Up + peer 4-Eyes approval in team_four_eyes) -> exactly 1 succeeds, 1 hits 409 CONFLICT
             let u2 = format!("/api/v1/workspaces/members/{admin2_id}");
             let u1 = format!("/api/v1/workspaces/members/{admin1_id}");
+            let (st_cr1, cr1) = authed_req(&app, Method::POST, "/api/v1/approvals", &jwt1, &ws_s, Some(json!({ "action_kind": ACTION_MEMBER_REMOVE_ADMIN, "target_id": admin2_id.to_string(), "payload": { "previous_role": "admin", "user_id": admin2_id } }))).await;
+            assert_eq!(st_cr1, StatusCode::CREATED, "create rm2 approval: {cr1}");
+            let appr_rm2 = cr1["data"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(authed_req(&app, Method::POST, &format!("/api/v1/approvals/{appr_rm2}/approve"), &jwt2, &ws_s, None).await.0, StatusCode::OK);
+            let bind_rm2 = step_up_binding_sha256(ACTION_MEMBER_REMOVE_ADMIN, &admin2_id.to_string());
+            state.ephemeral_tokens.insert_async("su-rm-a2", EphemeralTokenPayload::step_up_with_binding(admin1_id, ws, Uuid::new_v4(), Some(bind_rm2)), Duration::from_secs(30)).await.unwrap();
+
+            let (st_cr2, cr2) = authed_req(&app, Method::POST, "/api/v1/approvals", &jwt2, &ws_s, Some(json!({ "action_kind": ACTION_MEMBER_REMOVE_ADMIN, "target_id": admin1_id.to_string(), "payload": { "previous_role": "admin", "user_id": admin1_id } }))).await;
+            assert_eq!(st_cr2, StatusCode::CREATED, "create rm1 approval: {cr2}");
+            let appr_rm1 = cr2["data"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(authed_req(&app, Method::POST, &format!("/api/v1/approvals/{appr_rm1}/approve"), &jwt1, &ws_s, None).await.0, StatusCode::OK);
+            let bind_rm1 = step_up_binding_sha256(ACTION_MEMBER_REMOVE_ADMIN, &admin1_id.to_string());
+            state.ephemeral_tokens.insert_async("su-rm-a1", EphemeralTokenPayload::step_up_with_binding(admin2_id, ws, Uuid::new_v4(), Some(bind_rm1)), Duration::from_secs(30)).await.unwrap();
+
+            let h_rm2 = [
+                ("x-step-up-token", "su-rm-a2"),
+                ("x-approval-request-id", appr_rm2.as_str()),
+            ];
+            let h_rm1 = [
+                ("x-step-up-token", "su-rm-a1"),
+                ("x-approval-request-id", appr_rm1.as_str()),
+            ];
             let ((s_a, r_a), (s_b, r_b)) = tokio::join!(
-                authed_req(&app, Method::DELETE, &u2, &jwt1, &ws_s, None),
-                authed_req(&app, Method::DELETE, &u1, &jwt2, &ws_s, None),
+                authed_req_headers(&app, Method::DELETE, &u2, &jwt1, &ws_s, &h_rm2, None),
+                authed_req_headers(&app, Method::DELETE, &u1, &jwt2, &ws_s, &h_rm1, None),
             );
             let statuses = [s_a, s_b];
-            assert!(statuses.contains(&StatusCode::OK), "statuses={statuses:?}");
-            assert!(statuses.contains(&StatusCode::CONFLICT), "statuses={statuses:?}");
+            assert!(statuses.contains(&StatusCode::OK), "statuses={statuses:?} r_a={r_a} r_b={r_b}");
+            assert!(statuses.contains(&StatusCode::CONFLICT), "statuses={statuses:?} r_a={r_a} r_b={r_b}");
             let conflict_body = if s_a == StatusCode::CONFLICT { r_a } else { r_b };
             assert_eq!(conflict_body["error"]["code"], "CONFLICT");
 
@@ -464,7 +502,16 @@ async fn pg16_settings_members_last_admin_guard_session_revocation_and_audit() {
             assert_eq!(st_aud2, StatusCode::OK);
             assert_ne!(p1_rows[0]["id"], aud_p2["data"][0]["id"]);
             let (st_su, aud_su) = authed_req(&app, Method::GET, "/api/v1/audit?step_up=true", survivor_jwt, &ws_s, None).await;
-            assert_eq!((st_su, aud_su["data"].as_array().unwrap().len()), (StatusCode::OK, 1));
+            let su_actions: Vec<&str> = aud_su["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["action"].as_str())
+                .collect();
+            assert_eq!(st_su, StatusCode::OK);
+            assert!(su_actions.contains(&"workspace_member.role_updated"), "su_actions={su_actions:?}");
+            assert!(su_actions.contains(&"workspace_member.removed"), "su_actions={su_actions:?}");
+            assert_eq!(su_actions.len(), 3, "promote + approval.consumed + peer admin remove: {su_actions:?}");
 
             // app_user cannot DELETE or UPDATE audit_events; reads require begin_workspace_tx (FORCE RLS)
             for mut_sql in [

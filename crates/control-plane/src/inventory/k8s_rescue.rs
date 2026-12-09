@@ -68,6 +68,7 @@ struct AcquiredLease {
     hostname: String,
     lease_key: String,
     lease_owner: Uuid,
+    step_up_used: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +219,7 @@ async fn begin_leased_mutation_tx(
                 ctx.ws.workspace_id,
                 ctx.auth.user_id,
                 ctx.ws.role,
+                ctx.auth.session_id.is_some(),
                 ctx.req_id.as_uuid(),
                 ctx.ip_addr,
                 &ctx.headers,
@@ -237,6 +239,7 @@ async fn begin_leased_mutation_tx(
                 ctx.ws.workspace_id,
                 ctx.auth.user_id,
                 ctx.ws.role,
+                ctx.auth.session_id.is_some(),
                 ctx.req_id.as_uuid(),
                 ctx.ip_addr,
                 &ctx.headers,
@@ -330,6 +333,7 @@ async fn begin_leased_mutation_tx(
         hostname,
         lease_key,
         lease_owner,
+        step_up_used: step_up.used_totp,
     })
 }
 
@@ -546,7 +550,7 @@ pub async fn host_systemd_op(
                     &spawn_state,
                     audit_ctx,
                     node_id,
-                    true,
+                    lease.step_up_used,
                     "host.systemd_op.completed",
                     json!({
                         "hostname": lease.hostname,
@@ -573,7 +577,7 @@ pub async fn host_systemd_op(
                     &spawn_state,
                     audit_ctx,
                     node_id,
-                    true,
+                    lease.step_up_used,
                     "host.systemd_op.failed",
                     json!({
                         "hostname": lease.hostname,
@@ -746,7 +750,7 @@ pub async fn remediate_k8s_node(
                     &spawn_state,
                     audit_ctx,
                     node_id,
-                    true,
+                    lease.step_up_used,
                     "host.k8s_rescue.completed",
                     json!({
                         "hostname": lease.hostname,
@@ -764,7 +768,7 @@ pub async fn remediate_k8s_node(
                     &spawn_state,
                     audit_ctx,
                     node_id,
-                    true,
+                    lease.step_up_used,
                     "host.k8s_rescue.failed",
                     json!({
                         "hostname": lease.hostname,

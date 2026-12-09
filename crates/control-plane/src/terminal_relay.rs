@@ -10,6 +10,7 @@ use common::{
     ErrorCode, InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, WorkspaceId,
 };
 use futures_util::StreamExt;
+use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
 pub const WS_SUBPROTOCOL_V1: &str = "k8sagents-v1";
@@ -160,10 +161,12 @@ pub async fn authenticate_ws_ticket_and_role_pg(
     ))
 }
 
-/// Verifies either TOTP `step_up_verified` OR current `SoloDevops` Admin authorization for Exec/PTY WS.
+/// Verifies either TOTP `step_up_verified` OR current `SoloDevops` interactive Admin authorization
+/// (re-checking `users.totp_enabled`, `workspaces.governance_mode`, `require_mfa`, and interactive session live on upgrade).
 pub async fn require_ws_step_up_or_solo_admin(
     state: &AppState,
     workspace_id: WorkspaceId,
+    auth_user: &AuthUser,
     role: WorkspaceRole,
     step_up_verified: bool,
     solo_admin_authorized: bool,
@@ -172,11 +175,26 @@ pub async fn require_ws_step_up_or_solo_admin(
     if step_up_verified {
         return Ok(true);
     }
-    if solo_admin_authorized && role == WorkspaceRole::Admin {
-        let mode =
-            crate::approvals::load_workspace_governance_mode(&state.pool, workspace_id).await?;
-        if mode == common::GovernanceMode::SoloDevops {
-            return Ok(false);
+    if solo_admin_authorized && role == WorkspaceRole::Admin && auth_user.session_id.is_some() {
+        let row = sqlx::query(
+            "SELECT u.totp_enabled, w.governance_mode, \
+                    COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa \
+             FROM users u \
+             JOIN workspaces w ON w.id = $2 \
+             WHERE u.id = $1 AND u.is_active = true",
+        )
+        .bind(auth_user.user_id.as_uuid())
+        .bind(workspace_id.as_uuid())
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(row) = row {
+            let totp_enabled: bool = row.try_get("totp_enabled")?;
+            let mode: common::GovernanceMode =
+                row.try_get::<String, _>("governance_mode")?.parse()?;
+            let require_mfa: bool = row.try_get("require_mfa")?;
+            if mode == common::GovernanceMode::SoloDevops && !totp_enabled && !require_mfa {
+                return Ok(false);
+            }
         }
     }
     Err(AppError::new(

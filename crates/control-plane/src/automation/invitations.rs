@@ -24,6 +24,7 @@ use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
     ACTION_MEMBER_INVITE_ADMIN, GovernanceApprovalAudit, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{
@@ -107,6 +108,7 @@ pub async fn invite_member(
             ws.workspace_id,
             auth.user_id,
             ws.role,
+            auth.session_id.is_some(),
             req_id.as_uuid(),
             ip_addr,
             &headers,
@@ -218,7 +220,20 @@ pub async fn accept_invitation(
     }
     let user_email: String = user_row.try_get("email")?;
 
+    // Total lock order: (1) workspaces -> (2) workspace_invitations/workspace_members -> (3) audit_chain_state.
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+    let ws_locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(ws_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if ws_locked.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "invalid or expired workspace invitation",
+        ));
+    }
     let inv_row = sqlx::query(
         "SELECT id, email, role, expires_at, accepted_at \
          FROM workspace_invitations \
@@ -363,6 +378,48 @@ pub(crate) async fn consume_admin_role_guards_in_tx(
         ws.workspace_id,
         auth.user_id,
         ws.role,
+        auth.session_id.is_some(),
+        request_id,
+        ip_addr,
+        headers,
+        action_kind,
+        target_id,
+        payload_sha256,
+        peeked_used_totp,
+    )
+    .await?;
+    let step_up = StepUpVerified::consume_with_governance(
+        state,
+        headers,
+        auth,
+        ws,
+        Some((action_kind, target_id)),
+    )
+    .await?;
+    Ok((audit, step_up.used_totp))
+}
+
+/// Consumes mandatory 4-Eyes (governance-aware) and Step-Up AFTER admin demotion/removal mutations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn consume_mandatory_admin_role_guards_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    auth: &AuthUser,
+    ws: WorkspaceContext,
+    action_kind: &str,
+    target_id: &str,
+    payload_sha256: &[u8; 32],
+    request_id: Option<Uuid>,
+    ip_addr: Option<IpAddr>,
+    headers: &HeaderMap,
+    peeked_used_totp: bool,
+) -> Result<(GovernanceApprovalAudit, bool), AppError> {
+    let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
+        tx,
+        ws.workspace_id,
+        auth.user_id,
+        ws.role,
+        auth.session_id.is_some(),
         request_id,
         ip_addr,
         headers,

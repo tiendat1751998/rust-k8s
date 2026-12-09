@@ -819,6 +819,7 @@ pub async fn rollback_helm_release(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -835,7 +836,7 @@ pub async fn rollback_helm_release(
             return Err(err);
         }
     };
-    if let Err(err) = StepUpVerified::consume_with_governance(
+    let step_up = match StepUpVerified::consume_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
@@ -844,9 +845,12 @@ pub async fn rollback_helm_release(
     )
     .await
     {
-        let _ = tx1.rollback().await;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
+    };
     if let Some(audit) = approval_audit {
         audit
             .record(&mut tx1, state.audit_chain_key.as_bytes())
@@ -960,7 +964,7 @@ pub async fn rollback_helm_release(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "helm.release.rolled_back",
             target_type: "helm_release",
             target_id: &helm_target,
@@ -1053,6 +1057,7 @@ pub async fn uninstall_helm_release(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -1069,7 +1074,7 @@ pub async fn uninstall_helm_release(
             return Err(err);
         }
     };
-    if let Err(err) = StepUpVerified::consume_with_governance(
+    let step_up = match StepUpVerified::consume_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
@@ -1078,9 +1083,12 @@ pub async fn uninstall_helm_release(
     )
     .await
     {
-        let _ = tx1.rollback().await;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx1.rollback().await;
+            return Err(err);
+        }
+    };
     if let Some(audit) = approval_audit {
         audit
             .record(&mut tx1, state.audit_chain_key.as_bytes())
@@ -1148,7 +1156,7 @@ pub async fn uninstall_helm_release(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: true,
+            step_up: step_up.used_totp,
             action: "helm.release.uninstalled",
             target_type: "helm_release",
             target_id: &helm_target,

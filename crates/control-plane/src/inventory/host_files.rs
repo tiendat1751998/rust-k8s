@@ -43,6 +43,21 @@ use crate::workloads::docker_exec::unexpected_resp_err;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_DOWNLOAD_FILENAME_BYTES: usize = 180;
+const SHA256_BLOCKING_OFFLOAD_BYTES: usize = 256 * 1024;
+
+async fn compute_sha256_hex(bytes: Bytes) -> Result<String, AppError> {
+    if bytes.len() <= SHA256_BLOCKING_OFFLOAD_BYTES {
+        return Ok(hex::encode(Sha256::digest(&bytes)));
+    }
+    tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&bytes)))
+        .await
+        .map_err(|err| {
+            AppError::new(
+                ErrorCode::InternalError,
+                format!("sha256 digest worker interrupted: {err}"),
+            )
+        })
+}
 
 fn default_root_dir() -> String {
     "/".to_owned()
@@ -201,6 +216,7 @@ async fn authorize_host_file_mutation(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -641,8 +657,8 @@ pub async fn write_host_file_content(
     validate_write_opts(req.expected_sha256.as_deref(), req.mode)?;
     ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
 
-    let raw_bytes = req.content_utf8.as_bytes();
-    let content_sha256 = hex::encode(Sha256::digest(raw_bytes));
+    let content_bytes = Bytes::from(req.content_utf8.into_bytes());
+    let content_sha256 = compute_sha256_hex(content_bytes.clone()).await?;
     let authz = authorize_host_file_mutation(
         &state,
         &ctx,
@@ -659,6 +675,7 @@ pub async fn write_host_file_content(
     )
     .await?;
 
+    let raw_bytes: &[u8] = &content_bytes;
     let staged = raw_bytes.len() > HOST_FILE_CHUNK_BYTES;
     let write_res = if !staged {
         let cmd = AgentCommand::WriteHostFile(WriteHostFileRequest {
@@ -840,6 +857,15 @@ pub async fn download_host_file(
         HOST_FILE_CHUNK_BYTES as u32,
     )
     .await?;
+    if first.total_size > MAX_HOST_FILE_TRANSFER_BYTES as u64 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "file size {} exceeds maximum download limit {MAX_HOST_FILE_TRANSFER_BYTES} bytes",
+                first.total_size
+            ),
+        ));
+    }
     let first_bytes = Bytes::from(decode_chunk_bytes(&first)?);
     let filename = sanitize_content_disposition_filename(&first.path);
 
@@ -943,7 +969,7 @@ pub async fn upload_host_file(
     validate_write_opts(query.expected_sha256.as_deref(), query.mode)?;
     ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
 
-    let content_sha256 = hex::encode(Sha256::digest(&body));
+    let content_sha256 = compute_sha256_hex(body.clone()).await?;
     let authz = authorize_host_file_mutation(
         &state,
         &ctx,

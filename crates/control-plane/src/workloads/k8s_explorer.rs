@@ -841,7 +841,7 @@ pub async fn delete_k8s_explorer_resource(
         .with_mutation_timeout();
 
     let target_binding = format!("{cluster_id}:{}:{effective_ns}:{name}", kind.as_str());
-    if elevated {
+    let used_totp = if elevated {
         authorize_and_consume_destructive_gates(
             &state,
             &ctx,
@@ -856,8 +856,10 @@ pub async fn delete_k8s_explorer_resource(
                 "name": name,
             }),
         )
-        .await?;
-    }
+        .await?
+    } else {
+        false
+    };
 
     let item_path = kind.item_path(ns_opt.as_deref(), &name)?;
     let (st, val) = client
@@ -870,7 +872,7 @@ pub async fn delete_k8s_explorer_resource(
     record_k8s_explorer_audit(
         &state,
         &ctx,
-        elevated,
+        used_totp,
         "k8s.resource.deleted",
         &target_binding,
         json!({
@@ -959,7 +961,7 @@ async fn set_k8s_node_unschedulable(
         .with_mutation_timeout();
 
     let op_name = if unschedulable { "cordon" } else { "uncordon" };
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         ACTION_HOST_DRAIN,
@@ -1000,7 +1002,7 @@ async fn set_k8s_node_unschedulable(
     record_k8s_explorer_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         audit_action,
         &format!("{cluster_id}:node:{node_name}"),
         json!({

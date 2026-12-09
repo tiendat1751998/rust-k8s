@@ -762,6 +762,7 @@ pub async fn accept_drift_baseline(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,

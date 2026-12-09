@@ -107,6 +107,14 @@ pub(crate) async fn execute_script_run_fanout(
             tracing::warn!(run_id = %job.run_id, error = %err, "script target task panicked");
         }
     }
+    if job.state.shutdown.is_cancelled() {
+        tracing::info!(
+            workspace_id = %job.workspace_id,
+            run_id = %job.run_id,
+            "skipping script run finalization during graceful shutdown; stale reconciler will recover remaining targets"
+        );
+        return;
+    }
     if let Err(err) = finalize_script_run(&job).await {
         tracing::warn!(
             workspace_id = %job.workspace_id,
@@ -362,16 +370,44 @@ async fn finalize_script_run(job: &FanoutJob) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Reconciles runs stuck in `'running'` past `started_at + timeout_secs + SCRIPT_STALE_GRACE_SECS`.
+/// Reconciles `'running'` runs and `'cancelled'` runs with orphaned `'pending'`/`'running'` targets
+/// whose progress watermark (`GREATEST(run.started_at, MAX(target.{started_at,finished_at}))`) has
+/// exceeded `timeout_secs + SCRIPT_STALE_GRACE_SECS` (capped to 100 runs per sweep).
 pub async fn reconcile_stale_runs_in_workspace(
     state: &AppState,
     workspace_id: WorkspaceId,
 ) -> Result<usize, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    let stale_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM script_runs \
-         WHERE workspace_id = $1 AND status = 'running' \
-           AND now() > started_at + ((timeout_secs::bigint + $2) * interval '1 second') \
+    let stale_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.status FROM script_runs r \
+         WHERE r.workspace_id = $1 \
+           AND ( \
+             r.status = 'running' \
+             OR ( \
+               r.status = 'cancelled' \
+               AND EXISTS ( \
+                 SELECT 1 FROM script_run_targets t_act \
+                 WHERE t_act.run_id = r.id AND t_act.workspace_id = $1 \
+                   AND t_act.status IN ('pending', 'running') \
+               ) \
+             ) \
+           ) \
+           AND now() > GREATEST( \
+             r.started_at, \
+             COALESCE( \
+               ( \
+                 SELECT MAX(GREATEST( \
+                   COALESCE(t.started_at, r.started_at), \
+                   COALESCE(t.finished_at, r.started_at) \
+                 )) \
+                 FROM script_run_targets t \
+                 WHERE t.run_id = r.id AND t.workspace_id = $1 \
+               ), \
+               r.started_at \
+             ) \
+           ) + ((r.timeout_secs::bigint + $2) * interval '1 second') \
+         ORDER BY r.started_at ASC \
+         LIMIT 100 \
          FOR UPDATE SKIP LOCKED",
     )
     .bind(workspace_id.as_uuid())
@@ -380,16 +416,29 @@ pub async fn reconcile_stale_runs_in_workspace(
     .await?;
 
     let mut reconciled = 0_usize;
-    for run_id in stale_ids {
+    for (run_id, raw_status) in stale_rows {
+        let run_status: ScriptRunStatus = raw_status.parse()?;
+        let (target_status, stale_msg) = match run_status {
+            ScriptRunStatus::Cancelled => (
+                ScriptTargetStatus::Cancelled,
+                "script run cancelled; target reconciled after stale grace deadline",
+            ),
+            _ => (
+                ScriptTargetStatus::TimedOut,
+                "script run exceeded stale grace deadline",
+            ),
+        };
         sqlx::query(
             "UPDATE script_run_targets \
-             SET status = 'timed_out', \
-                 error_message = COALESCE(error_message, 'script run exceeded stale grace deadline'), \
+             SET status = $3, \
+                 error_message = COALESCE(error_message, $4), \
                  finished_at = now() \
              WHERE run_id = $1 AND workspace_id = $2 AND status IN ('pending', 'running')",
         )
         .bind(run_id)
         .bind(workspace_id.as_uuid())
+        .bind(target_status.as_str())
+        .bind(stale_msg)
         .execute(&mut *tx)
         .await?;
         recompute_run_summary_in_tx(&mut tx, workspace_id, run_id).await?;

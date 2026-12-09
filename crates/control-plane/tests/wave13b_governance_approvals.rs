@@ -13,7 +13,8 @@ use axum::http::{Method, StatusCode};
 use common::{ClusterId, NodeId, UserId, WorkspaceId};
 use control_plane::approvals::{
     ACTION_BACKUP_POLICY_DELETE, ACTION_HOST_DRAIN, ACTION_HOST_PTY, ACTION_K8S_KUBE_SYSTEM_MUTATE,
-    ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER, canonical_payload_sha256,
+    ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_PROMOTE_ADMIN, ACTION_PLAYBOOK_TRIGGER,
+    canonical_payload_sha256,
 };
 use control_plane::auth::WsScope;
 use control_plane::auth::jwt::issue_ws_ticket;
@@ -320,7 +321,9 @@ async fn pg16_invitations_non_enumeration_admin_promotion_and_live_ws_kill_switc
 
             let c_role = state.shutdown.child_token();
             let (_sid_r, g2) = state.active_ws.register(ws_a, alice, c_role.clone());
-            assert_eq!(api_json(&app, Method::PATCH, &format!("/api/v1/workspaces/members/{alice}"), &jwt_a, &ws_a_s, &[], Some(json!({ "role": "viewer" }))).await.0, StatusCode::OK);
+            let su_dem = issue_step_up_http(&migrator_pool, admin_a, &app, &jwt_a, &ws_a_s, &totp1, Some((ACTION_MEMBER_DEMOTE_ADMIN, &alice.to_string()))).await;
+            let app_dem = create_and_approve(&app, &jwt_a, &jwt_a2, &ws_a_s, ACTION_MEMBER_DEMOTE_ADMIN, &alice.to_string(), json!({ "previous_role": "admin", "role": "viewer", "user_id": alice })).await;
+            assert_eq!(api_json(&app, Method::PATCH, &format!("/api/v1/workspaces/members/{alice}"), &jwt_a, &ws_a_s, &[("x-step-up-token", &su_dem), ("x-approval-request-id", &app_dem)], Some(json!({ "role": "viewer" }))).await.0, StatusCode::OK);
             assert!(c_role.is_cancelled());
             drop(g2);
 

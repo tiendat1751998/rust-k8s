@@ -179,11 +179,11 @@ pub(crate) async fn load_user_profile(
                     COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa, \
                     ( \
                         SELECT COUNT(*) \
-                        FROM workspace_members adm \
-                        JOIN users au ON au.id = adm.user_id \
-                        WHERE adm.workspace_id = w.id \
-                          AND adm.role = 'admin' \
-                          AND au.is_active = true \
+                        FROM users au \
+                        LEFT JOIN workspace_members adm \
+                          ON adm.user_id = au.id AND adm.workspace_id = w.id \
+                        WHERE au.is_active = true \
+                          AND (adm.role = 'admin' OR (au.is_superadmin = true AND adm.user_id IS NULL)) \
                     ) AS active_admin_count \
              FROM workspaces w \
              LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = $1 \
@@ -199,11 +199,11 @@ pub(crate) async fn load_user_profile(
                     COALESCE((w.settings->>'require_mfa')::boolean, false) AS require_mfa, \
                     ( \
                         SELECT COUNT(*) \
-                        FROM workspace_members adm \
-                        JOIN users au ON au.id = adm.user_id \
-                        WHERE adm.workspace_id = w.id \
-                          AND adm.role = 'admin' \
-                          AND au.is_active = true \
+                        FROM users au \
+                        LEFT JOIN workspace_members adm \
+                          ON adm.user_id = au.id AND adm.workspace_id = w.id \
+                        WHERE au.is_active = true \
+                          AND (adm.role = 'admin' OR (au.is_superadmin = true AND adm.user_id IS NULL)) \
                     ) AS active_admin_count \
              FROM workspace_members wm \
              JOIN workspaces w ON w.id = wm.workspace_id \

@@ -20,7 +20,8 @@ use chrono::Utc;
 use common::{BackupRunId, ClusterId, ErrorCode, NodeId, PolicyId, UserId, WorkspaceId};
 use control_plane::approvals::{
     ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN,
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_INVITE_ADMIN, ACTION_SETTINGS_SECURITY_DOWNGRADE,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_REMOVE_ADMIN,
+    ACTION_SETTINGS_SECURITY_DOWNGRADE,
 };
 use control_plane::auth::jwt::issue_ws_ticket;
 use control_plane::auth::step_up_handlers::step_up_binding_sha256;
@@ -342,7 +343,9 @@ async fn pg16_invitations_anti_oracle_siem_watermark_redaction_and_pruned_chain(
             let api_key = ak_b["data"]["api_key"].as_str().unwrap();
             assert_eq!(api_json(&app, Method::POST, "/api/v1/invitations/accept", api_key, &ws_s, &[], Some(json!({ "token": inv_tok }))).await.0, StatusCode::FORBIDDEN);
             assert_eq!(api_json(&app, Method::POST, "/api/v1/invitations/accept", &jwt_uninv, &ws_s, &[], Some(json!({ "token": inv_tok }))).await.0, StatusCode::OK);
-            assert_eq!(api_json(&app, Method::DELETE, &format!("/api/v1/workspaces/members/{uninvited_uid}"), &jwt1, &ws_s, &[], None).await.0, StatusCode::OK);
+            let su_rm = issue_step_up_http(&migrator_pool, admin1, &app, &jwt1, &ws_s, &totp1, Some((ACTION_MEMBER_REMOVE_ADMIN, &uninvited_uid.to_string()))).await;
+            let app_rm = create_and_approve(&app, &jwt1, &jwt2, &ws_s, ACTION_MEMBER_REMOVE_ADMIN, &uninvited_uid.to_string(), json!({ "previous_role": "admin", "user_id": uninvited_uid })).await;
+            assert_eq!(api_json(&app, Method::DELETE, &format!("/api/v1/workspaces/members/{uninvited_uid}"), &jwt1, &ws_s, &[("x-step-up-token", &su_rm), ("x-approval-request-id", &app_rm)], None).await.0, StatusCode::OK);
             assert_eq!(api_json(&app, Method::POST, "/api/v1/workspaces/members", &jwt1, &ws_s, &[], Some(json!({ "email": uninv_email, "role": "operator" }))).await.0, StatusCode::FORBIDDEN);
 
             // 3. SIEM persistent siem_last_seq watermark + redaction across fresh restart

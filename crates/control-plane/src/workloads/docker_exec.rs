@@ -113,6 +113,7 @@ async fn exec_container_ws_with_timeout(
     let used_totp_step_up = require_ws_step_up_or_solo_admin(
         &state,
         workspace_id,
+        &auth_user,
         role,
         step_up_verified,
         solo_admin_authorized,

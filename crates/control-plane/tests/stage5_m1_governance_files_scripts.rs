@@ -16,8 +16,8 @@ use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use common::{HOST_FILE_CHUNK_BYTES, NodeId, UserId, WorkspaceId};
 use control_plane::approvals::{
-    ACTION_HOST_FILE_MUTATE, ACTION_SCRIPT_RUN, ACTION_SETTINGS_SECURITY_DOWNGRADE,
-    X_APPROVAL_REQUEST_ID_HEADER,
+    ACTION_HOST_FILE_MUTATE, ACTION_MEMBER_DEMOTE_ADMIN, ACTION_MEMBER_REMOVE_ADMIN,
+    ACTION_SCRIPT_RUN, ACTION_SETTINGS_SECURITY_DOWNGRADE, X_APPROVAL_REQUEST_ID_HEADER,
 };
 use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::rbac::{
@@ -27,6 +27,7 @@ use control_plane::auth::step_up_handlers::step_up_binding_sha256;
 use control_plane::db::begin_workspace_tx;
 use control_plane::http::build_router;
 use control_plane::inventory::RuntimeKind;
+use control_plane::terminal_relay::{WS_SUBPROTOCOL_V1, WS_TICKET_PROTO_PREFIX};
 use control_plane::ws_registry::{WsFencingTarget, check_ws_session_active};
 use control_plane::{AppState, EphemeralTokenPayload};
 use k8s_agent::config::AgentConfig;
@@ -43,6 +44,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -393,6 +397,23 @@ async fn poll_script_run_terminal(
     }
 }
 
+async fn scope_existing_superadmins_as_viewers(migrator_pool: &PgPool, ws: WorkspaceId) {
+    // Hermetic isolation on shared dev PG16 instances that may hold pre-seeded platform superadmins:
+    // adding an explicit `viewer` membership row in this ephemeral test workspace removes implicit
+    // superadmin Admin elevation for this workspace only (matching auth/rbac.rs:394-409) without
+    // modifying any existing user row; `teardown_lifo` cascade-deletes these rows with the workspace.
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_id, role) \
+         SELECT $1, u.id, 'viewer' FROM users u \
+         WHERE u.is_active = true AND u.is_superadmin = true \
+         ON CONFLICT (workspace_id, user_id) DO NOTHING",
+    )
+    .bind(ws.as_uuid())
+    .execute(migrator_pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn class1_migration_0015_solo_devops_files_scripts_and_solo_pty() {
     let (migrator_url, app_url) = live_db_urls();
@@ -445,6 +466,7 @@ async fn class1_migration_0015_solo_devops_files_scripts_and_solo_pty() {
                 Some((admin, &format!("solo-{suffix}@example.test"))),
             )
             .await?;
+            scope_existing_superadmins_as_viewers(&migrator_pool, ws).await;
             let (node_id, agent_token) = create_test_node(
                 &app_pool,
                 ws,
@@ -859,6 +881,38 @@ async fn class1_migration_0015_solo_devops_files_scripts_and_solo_pty() {
                 )
                 .await;
             assert_eq!(st_td, StatusCode::OK);
+
+            // 7. Honest audit fidelity (C5): Solo Admin without TOTP must NEVER falsely log `step_up = true`.
+            let mut su_tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            let false_step_up_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND step_up = true",
+            )
+            .bind(ws.as_uuid())
+            .fetch_one(&mut *su_tx)
+            .await
+            .unwrap();
+            let solo_audit_actions: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT action FROM audit_events WHERE workspace_id = $1 AND step_up = false",
+            )
+            .bind(ws.as_uuid())
+            .fetch_all(&mut *su_tx)
+            .await
+            .unwrap();
+            su_tx.commit().await.unwrap();
+            assert_eq!(
+                false_step_up_count, 0,
+                "non-TOTP Solo Admin workflow must never record step_up=true"
+            );
+            for expected_act in [
+                "host.file.written",
+                "script.run.started",
+                "approval.solo_bypass",
+            ] {
+                assert!(
+                    solo_audit_actions.iter().any(|a| a == expected_act),
+                    "missing step_up=false audit action {expected_act}: {solo_audit_actions:?}"
+                );
+            }
 
             agent_stop.cancel();
             http_stop.cancel();
@@ -1277,6 +1331,107 @@ async fn class3_concurrent_cas_race_partial_failure_cancel_and_stale_reconcile()
             assert_eq!(stale_body["data"]["failed_count"], 1);
             assert_eq!(stale_body["data"]["targets"][0]["status"], "timed_out");
 
+            // 5. Progress-watermark stale reconciler (C6):
+            //    (a) Multi-wave progressing run (`r.started_at = -120s`, `timeout_secs = 10`, wave 2 target started `-5s` ago) MUST NOT be falsely reaped!
+            //    (b) Stuck `cancelled` run with orphan `'running'` target past grace deadline IS reconciled cleanly (`target -> cancelled`, `failed_count = 1`).
+            let wave_run_id = Uuid::new_v4();
+            let stuck_cancel_run_id = Uuid::new_v4();
+            let mut tx_c6 = begin_workspace_tx(&app_pool, ws).await.unwrap();
+            sqlx::query(
+                "INSERT INTO script_runs (id, workspace_id, name, shell, script_sha256, script_body, timeout_secs, status, target_count, owner_replica_id, triggered_by, started_at) \
+                 VALUES ($1, $2, 'multi-wave-active', 'sh', $3, 'echo wave', 10, 'running', 2, $4, $5, now() - interval '120 seconds')",
+            )
+            .bind(wave_run_id)
+            .bind(ws.as_uuid())
+            .bind("b".repeat(64))
+            .bind(Uuid::new_v4())
+            .bind(admin.as_uuid())
+            .execute(&mut *tx_c6)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO script_run_targets (run_id, workspace_id, node_id, hostname, status, started_at, finished_at) \
+                 VALUES ($1, $2, $3, 'c3-on', 'succeeded', now() - interval '115 seconds', now() - interval '70 seconds'), \
+                        ($1, $2, $4, 'c3-off', 'running', now() - interval '5 seconds', NULL)",
+            )
+            .bind(wave_run_id)
+            .bind(ws.as_uuid())
+            .bind(node_on.as_uuid())
+            .bind(node_off.as_uuid())
+            .execute(&mut *tx_c6)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO script_runs (id, workspace_id, name, shell, script_sha256, script_body, timeout_secs, status, target_count, succeeded_count, failed_count, owner_replica_id, triggered_by, started_at, finished_at) \
+                 VALUES ($1, $2, 'cancelled-orphan', 'sh', $3, 'echo orphan', 1, 'cancelled', 2, 1, 0, $4, $5, now() - interval '120 seconds', now() - interval '115 seconds')",
+            )
+            .bind(stuck_cancel_run_id)
+            .bind(ws.as_uuid())
+            .bind("c".repeat(64))
+            .bind(Uuid::new_v4())
+            .bind(admin.as_uuid())
+            .execute(&mut *tx_c6)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO script_run_targets (run_id, workspace_id, node_id, hostname, status, started_at, finished_at) \
+                 VALUES ($1, $2, $3, 'c3-on', 'succeeded', now() - interval '119 seconds', now() - interval '116 seconds'), \
+                        ($1, $2, $4, 'c3-off', 'running', now() - interval '118 seconds', NULL)",
+            )
+            .bind(stuck_cancel_run_id)
+            .bind(ws.as_uuid())
+            .bind(node_on.as_uuid())
+            .bind(node_off.as_uuid())
+            .execute(&mut *tx_c6)
+            .await
+            .unwrap();
+            tx_c6.commit().await.unwrap();
+
+            let (st_wave, wave_body) = http
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/automation/scripts/runs/{wave_run_id}"),
+                    &admin_jwt,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_wave, StatusCode::OK, "get active multi-wave run: {wave_body}");
+            assert_eq!(
+                wave_body["data"]["status"], "running",
+                "multi-wave progressing run MUST NOT be falsely reaped: {wave_body}"
+            );
+            let wave_t2 = wave_body["data"]["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["node_id"] == node_off.to_string())
+                .unwrap();
+            assert_eq!(wave_t2["status"], "running");
+
+            let (st_sc, sc_body) = http
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/automation/scripts/runs/{stuck_cancel_run_id}"),
+                    &admin_jwt,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_sc, StatusCode::OK, "get stuck cancelled run: {sc_body}");
+            assert_eq!(sc_body["data"]["status"], "cancelled");
+            assert_eq!(sc_body["data"]["succeeded_count"], 1);
+            assert_eq!(sc_body["data"]["failed_count"], 1);
+            let sc_orphan = sc_body["data"]["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["node_id"] == node_off.to_string())
+                .unwrap();
+            assert_eq!(sc_orphan["status"], "cancelled");
+            assert!(sc_orphan["finished_at"].as_str().is_some());
+
             agent_stop.cancel();
             http_stop.cancel();
             let _ = tokio::time::timeout(Duration::from_secs(5), agent_handle).await;
@@ -1284,6 +1439,354 @@ async fn class3_concurrent_cas_race_partial_failure_cancel_and_stale_reconcile()
             Ok(())
         },
         || teardown_lifo(migrator_pool.clone(), vec![ws], vec![admin]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn class4_security_audit_regressions_peer_admin_superadmin_ws_upgrade_and_api_key() {
+    let (migrator_url, app_url) = live_db_urls();
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let cfg = base_test_config(&app_url, Some(&migrator_url));
+    let state = build_real_test_state(app_pool.clone(), cfg);
+
+    let suffix = Uuid::new_v4();
+    let ws_team = WorkspaceId::new_v4();
+    let ws_super = WorkspaceId::new_v4();
+    let ws_solo = WorkspaceId::new_v4();
+    let team_adm1 = UserId::new_v4();
+    let team_adm2 = UserId::new_v4();
+    let super_ws_adm = UserId::new_v4();
+    let super_uid = UserId::new_v4();
+    let solo_adm = UserId::new_v4();
+    let tmp_solo = TempDirGuard::new("s5m1_cp_c4_solo");
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws_team,
+                &format!("s5-c4-tm-{suffix}"),
+                Some((team_adm1, &format!("c4-tm1-{suffix}@example.test"))),
+            )
+            .await?;
+            setup_user_and_member(
+                &migrator_pool,
+                ws_team,
+                team_adm2,
+                &format!("c4-tm2-{suffix}@example.test"),
+                "admin",
+            )
+            .await?;
+            setup_ws_and_user(
+                &migrator_pool,
+                ws_super,
+                &format!("s5-c4-sup-{suffix}"),
+                Some((super_ws_adm, &format!("c4-sa-{suffix}@example.test"))),
+            )
+            .await?;
+            scope_existing_superadmins_as_viewers(&migrator_pool, ws_super).await;
+            setup_ws_and_user(
+                &migrator_pool,
+                ws_solo,
+                &format!("s5-c4-sol-{suffix}"),
+                Some((solo_adm, &format!("c4-sol-{suffix}@example.test"))),
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE workspaces SET governance_mode = 'solo_devops', settings = '{\"require_four_eyes\": true}'::jsonb WHERE id = $1",
+            )
+            .bind(ws_solo.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+
+            let (node_solo, tok_solo) =
+                create_test_node(&app_pool, ws_solo, &format!("c4-solo-{suffix}"), RuntimeKind::BareMetal, false)
+                    .await?;
+            let team1_jwt = create_test_session_jwt(&migrator_pool, &state, team_adm1, ws_team, false).await?;
+            let team2_jwt = create_test_session_jwt(&migrator_pool, &state, team_adm2, ws_team, false).await?;
+            let super_ws_jwt = create_test_session_jwt(&migrator_pool, &state, super_ws_adm, ws_super, false).await?;
+            let solo_jwt = create_test_session_jwt(&migrator_pool, &state, solo_adm, ws_solo, false).await?;
+            let solo_api_key = create_workspace_api_key(&migrator_pool, solo_adm, ws_solo).await;
+
+            let (cp_addr, http_stop, http_handle) = spawn_http_router(state.clone()).await;
+            let agent_stop = CancellationToken::new();
+            let agent_handle = spawn_live_k8s_agent(
+                cp_addr,
+                tok_solo,
+                &format!("c4-solo-{suffix}"),
+                tmp_solo.path(),
+                true,
+                true,
+                agent_stop.clone(),
+            );
+            let http = HttpHarness {
+                client: reqwest::Client::new(),
+                base_url: format!("http://{cp_addr}"),
+                ws: ws_solo,
+            };
+            wait_for_host_online_with_caps(&http, ws_solo, &solo_jwt, node_solo).await;
+
+            // C1: Peer-admin demote & remove BLOCKED without 4-Eyes in team_four_eyes (blocking 2-step single_admin_unblock exploit).
+            let su_dem_no4 = mint_bound_step_up(&state, team_adm1, ws_team, ACTION_MEMBER_DEMOTE_ADMIN, &team_adm2.to_string()).await;
+            let (st_dem_deny, dem_deny) = http
+                .call_ws(
+                    reqwest::Method::PATCH,
+                    &format!("/api/v1/workspaces/members/{team_adm2}"),
+                    &team1_jwt,
+                    ws_team,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_dem_no4)],
+                    Some(json!({ "role": "operator" })),
+                )
+                .await;
+            assert_eq!(st_dem_deny, StatusCode::FORBIDDEN, "peer-admin demote must require 4-Eyes: {dem_deny}");
+
+            let su_rm_no4 = mint_bound_step_up(&state, team_adm1, ws_team, ACTION_MEMBER_REMOVE_ADMIN, &team_adm2.to_string()).await;
+            let (st_rm_deny, rm_deny) = http
+                .call_ws(
+                    reqwest::Method::DELETE,
+                    &format!("/api/v1/workspaces/members/{team_adm2}"),
+                    &team1_jwt,
+                    ws_team,
+                    vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_rm_no4)],
+                    None,
+                )
+                .await;
+            assert_eq!(st_rm_deny, StatusCode::FORBIDDEN, "peer-admin remove must require 4-Eyes: {rm_deny}");
+
+            // With peer 4-Eyes + Step-Up, peer-admin demotion succeeds cleanly.
+            let dem_appr = http
+                .approve_four_eyes(
+                    ws_team,
+                    &team1_jwt,
+                    &team2_jwt,
+                    ACTION_MEMBER_DEMOTE_ADMIN,
+                    &team_adm2.to_string(),
+                    json!({ "previous_role": "admin", "role": "operator", "user_id": team_adm2 }),
+                )
+                .await;
+            let su_dem_ok = mint_bound_step_up(&state, team_adm1, ws_team, ACTION_MEMBER_DEMOTE_ADMIN, &team_adm2.to_string()).await;
+            let (st_dem_ok, dem_ok) = http
+                .call_ws(
+                    reqwest::Method::PATCH,
+                    &format!("/api/v1/workspaces/members/{team_adm2}"),
+                    &team1_jwt,
+                    ws_team,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_dem_ok),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), dem_appr),
+                    ],
+                    Some(json!({ "role": "operator" })),
+                )
+                .await;
+            assert_eq!(st_dem_ok, StatusCode::OK, "peer-admin demote with 4-Eyes succeeds: {dem_ok}");
+            assert_eq!(dem_ok["data"]["role"], "operator");
+
+            // C2: 1 workspace Admin + 1 active platform Superadmin counts as >= 2 active admins and blocks unilateral downgrade!
+            let (st_me_before, me_before) = http
+                .call_ws(reqwest::Method::GET, "/api/v1/auth/me", &super_ws_jwt, ws_super, vec![], None)
+                .await;
+            assert_eq!(st_me_before, StatusCode::OK);
+            let before_admins = me_before["data"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["id"] == ws_super.to_string())
+                .unwrap()["active_admin_count"]
+                .as_i64()
+                .unwrap();
+
+            sqlx::query(
+                "INSERT INTO users (id, email, display_name, password_hash, is_superadmin, is_active) \
+                 VALUES ($1, $2, 'Platform Superadmin', '$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', true, true)",
+            )
+            .bind(super_uid.as_uuid())
+            .bind(format!("c4-super-{suffix}@example.test"))
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+
+            let (st_me_after, me_after) = http
+                .call_ws(reqwest::Method::GET, "/api/v1/auth/me", &super_ws_jwt, ws_super, vec![], None)
+                .await;
+            assert_eq!(st_me_after, StatusCode::OK);
+            let after_admins = me_after["data"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["id"] == ws_super.to_string())
+                .unwrap()["active_admin_count"]
+                .as_i64()
+                .unwrap();
+            assert_eq!(before_admins, 1, "isolated test workspace starts with exactly 1 active admin");
+            assert_eq!(after_admins, 2, "1 workspace admin + 1 active superadmin must equal 2");
+            assert_eq!(me_after["data"]["active_admin_count"], 2);
+            let (st_set_after, set_after) = http
+                .call_ws(reqwest::Method::GET, "/api/v1/settings", &super_ws_jwt, ws_super, vec![], None)
+                .await;
+            assert_eq!(st_set_after, StatusCode::OK);
+            assert_eq!(set_after["data"]["active_admin_count"], 2);
+
+            let (st_sup_dg, sup_dg_body) = http
+                .call_ws(
+                    reqwest::Method::PUT,
+                    "/api/v1/settings",
+                    &super_ws_jwt,
+                    ws_super,
+                    vec![],
+                    Some(json!({ "governance_mode": "solo_devops" })),
+                )
+                .await;
+            assert_eq!(
+                st_sup_dg,
+                StatusCode::FORBIDDEN,
+                "1 workspace admin + 1 active superadmin must block unilateral downgrade: {sup_dg_body}"
+            );
+
+            // C3: Pre-minted Solo WS tickets REJECTED on WS upgrade once `require_mfa` or `totp_enabled` is flipped to `true`!
+            let (st_tk1, tk1_body) = http
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/auth/ws-ticket",
+                    &solo_jwt,
+                    vec![],
+                    Some(json!({ "scope": "pty", "target_id": node_solo.to_string() })),
+                )
+                .await;
+            assert_eq!(st_tk1, StatusCode::OK, "mint solo ws ticket 1: {tk1_body}");
+            let ticket_mfa = tk1_body["data"]["ticket"].as_str().unwrap().to_owned();
+
+            let (st_tk2, tk2_body) = http
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/auth/ws-ticket",
+                    &solo_jwt,
+                    vec![],
+                    Some(json!({ "scope": "pty", "target_id": node_solo.to_string() })),
+                )
+                .await;
+            assert_eq!(st_tk2, StatusCode::OK, "mint solo ws ticket 2: {tk2_body}");
+            let ticket_totp = tk2_body["data"]["ticket"].as_str().unwrap().to_owned();
+
+            // Flip require_mfa = true -> upgrade with ticket_mfa MUST fail 403!
+            sqlx::query(
+                "UPDATE workspaces SET settings = settings || '{\"require_mfa\": true}'::jsonb WHERE id = $1",
+            )
+            .bind(ws_solo.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+            let mut ws_req1 = format!("ws://{cp_addr}/api/v1/hosts/{node_solo}/pty?workspace_id={ws_solo}")
+                .into_client_request()
+                .unwrap();
+            ws_req1.headers_mut().insert(
+                "sec-websocket-protocol",
+                format!("{WS_SUBPROTOCOL_V1}, {WS_TICKET_PROTO_PREFIX}{ticket_mfa}")
+                    .parse()
+                    .unwrap(),
+            );
+            let err1 = connect_async(ws_req1)
+                .await
+                .expect_err("WS upgrade must reject pre-minted Solo ticket after require_mfa=true");
+            match err1 {
+                WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+                other => panic!("expected HTTP 403 WS rejection after require_mfa=true, got {other:?}"),
+            }
+
+            // Flip require_mfa back to false, flip totp_enabled = true -> upgrade with ticket_totp MUST fail 403!
+            sqlx::query(
+                "UPDATE workspaces SET settings = settings || '{\"require_mfa\": false}'::jsonb WHERE id = $1",
+            )
+            .bind(ws_solo.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+                .bind(solo_adm.as_uuid())
+                .execute(&migrator_pool)
+                .await
+                .unwrap();
+            let mut ws_req2 = format!("ws://{cp_addr}/api/v1/hosts/{node_solo}/pty?workspace_id={ws_solo}")
+                .into_client_request()
+                .unwrap();
+            ws_req2.headers_mut().insert(
+                "sec-websocket-protocol",
+                format!("{WS_SUBPROTOCOL_V1}, {WS_TICKET_PROTO_PREFIX}{ticket_totp}")
+                    .parse()
+                    .unwrap(),
+            );
+            let err2 = connect_async(ws_req2)
+                .await
+                .expect_err("WS upgrade must reject pre-minted Solo ticket after totp_enabled=true");
+            match err2 {
+                WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+                other => panic!("expected HTTP 403 WS rejection after totp_enabled=true, got {other:?}"),
+            }
+
+            // C4: Admin API key REJECTED on non-Step-Up 4-Eyes endpoint (`trigger_playbook`) in `solo_devops`,
+            //     while interactive Solo Admin session succeeds!
+            let (st_pb, pb_body) = http
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/automation/playbooks",
+                    &solo_jwt,
+                    vec![],
+                    Some(json!({
+                        "name": "solo-apikey-4eyes-guard",
+                        "trigger_kind": "node_offline",
+                        "compiled_command": { "kind": "inspect_host", "node_id": node_solo },
+                        "pre_approved": true,
+                        "enabled": true,
+                    })),
+                )
+                .await;
+            assert_eq!(st_pb, StatusCode::CREATED, "create playbook: {pb_body}");
+            let pb_id = pb_body["data"]["id"].as_str().unwrap();
+
+            let (st_ak_pb, ak_pb_body) = http
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/automation/playbooks/{pb_id}/trigger"),
+                    &solo_api_key,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_ak_pb,
+                StatusCode::FORBIDDEN,
+                "Admin API key MUST NOT get SoloAdminBypass on non-Step-Up 4-Eyes endpoint: {ak_pb_body}"
+            );
+
+            let (st_sess_pb, sess_pb_body) = http
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/automation/playbooks/{pb_id}/trigger"),
+                    &solo_jwt,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_sess_pb,
+                StatusCode::OK,
+                "interactive Solo Admin session bypasses 4-Eyes on trigger_playbook: {sess_pb_body}"
+            );
+
+            agent_stop.cancel();
+            http_stop.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(5), agent_handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), http_handle).await;
+            Ok(())
+        },
+        || {
+            teardown_lifo(
+                migrator_pool.clone(),
+                vec![ws_team, ws_super, ws_solo],
+                vec![team_adm1, team_adm2, super_ws_adm, super_uid, solo_adm],
+            )
+        },
     )
     .await;
 }

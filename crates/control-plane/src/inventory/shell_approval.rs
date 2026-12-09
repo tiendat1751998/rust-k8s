@@ -98,6 +98,7 @@ pub async fn update_host_shell_approval(
         ws.workspace_id,
         auth.user_id,
         ws.role,
+        auth.session_id.is_some(),
         req_id.as_uuid(),
         ip_addr,
         &headers,

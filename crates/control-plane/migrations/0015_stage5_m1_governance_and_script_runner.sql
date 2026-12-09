@@ -64,8 +64,8 @@ CREATE INDEX idx_script_runs_ws_started
   ON script_runs (workspace_id, started_at DESC, id DESC);
 
 CREATE INDEX idx_script_runs_running_stale
-  ON script_runs (status, started_at)
-  WHERE status = 'running';
+  ON script_runs (workspace_id, started_at)
+  WHERE status IN ('running', 'cancelled');
 
 CREATE TABLE script_run_targets (
   id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),

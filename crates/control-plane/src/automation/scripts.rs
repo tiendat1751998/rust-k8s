@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -786,6 +787,7 @@ pub async fn run_script(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -842,31 +844,41 @@ pub async fn run_script(
             .await?,
     )?;
 
-    let ins_target = format!(
+    let batch_node_uuids: Vec<Uuid> = node_ids.iter().map(|n| n.as_uuid()).collect();
+    let batch_hostnames: Vec<String> = node_ids
+        .iter()
+        .map(|nid| {
+            hostname_by_id
+                .get(&nid.as_uuid())
+                .cloned()
+                .unwrap_or_else(|| nid.to_string())
+        })
+        .collect();
+    let ins_targets = format!(
         "INSERT INTO script_run_targets (run_id, workspace_id, node_id, hostname, status) \
-         VALUES ($1, $2, $3, $4, 'pending') RETURNING {TARGET_COLS}"
+         SELECT $1, $2, u.nid, u.hname, 'pending' \
+         FROM UNNEST($3::uuid[], $4::text[]) WITH ORDINALITY AS u(nid, hname, ord) \
+         ORDER BY u.ord \
+         RETURNING {TARGET_COLS}"
     );
-    let mut target_dtos = Vec::with_capacity(node_ids.len());
-    let mut spawn_targets = Vec::with_capacity(node_ids.len());
-    for nid in &node_ids {
-        let hostname = hostname_by_id
-            .get(&nid.as_uuid())
-            .cloned()
-            .unwrap_or_else(|| nid.to_string());
-        let tdto = row_to_target_dto(
-            &sqlx::query(&ins_target)
-                .bind(run_summary.id)
-                .bind(ctx.ws.workspace_id.as_uuid())
-                .bind(nid.as_uuid())
-                .bind(&hostname)
-                .fetch_one(&mut *tx1)
-                .await?,
-        )?;
-        spawn_targets.push(SpawnTarget {
-            target_row_id: tdto.id,
-            node_id: *nid,
-            hostname: tdto.hostname.clone(),
-        });
+    let target_rows = sqlx::query(&ins_targets)
+        .bind(run_summary.id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(&batch_node_uuids)
+        .bind(&batch_hostnames)
+        .fetch_all(&mut *tx1)
+        .await?;
+    let mut target_dtos = Vec::with_capacity(target_rows.len());
+    let mut spawn_targets = Vec::with_capacity(target_rows.len());
+    for row in &target_rows {
+        let tdto = row_to_target_dto(row)?;
+        if let Some(nid) = tdto.node_id {
+            spawn_targets.push(SpawnTarget {
+                target_row_id: tdto.id,
+                node_id: nid,
+                hostname: tdto.hostname.clone(),
+            });
+        }
         target_dtos.push(tdto);
     }
 
@@ -1085,12 +1097,22 @@ pub async fn cancel_script_run(
     .await?;
     tx.commit().await?;
 
+    let cancel_sem = Arc::new(Semaphore::new(
+        state.config.script_runner.fanout_max_concurrency,
+    ));
     let mut cancel_set = JoinSet::new();
     for raw_nid in running_node_uuids {
         let state_c = state.clone();
+        let sem_c = Arc::clone(&cancel_sem);
         let ws_id = ctx.ws.workspace_id;
         let nid = NodeId::from_uuid(raw_nid);
         cancel_set.spawn(async move {
+            let permit = tokio::select! {
+                biased;
+                () = state_c.shutdown.cancelled() => return,
+                res = sem_c.acquire_owned() => match res { Ok(p) => p, Err(_) => return },
+            };
+            let _permit = permit;
             if let Err(err) = state_c
                 .tunnel_hub
                 .dispatch_rpc_in_workspace(

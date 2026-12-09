@@ -121,6 +121,7 @@ async fn exec_k8s_ws_with_timeout(
     let used_totp_step_up = require_ws_step_up_or_solo_admin(
         &state,
         workspace_id,
+        &auth_user,
         role,
         step_up_verified,
         solo_admin_authorized,
@@ -181,6 +182,7 @@ async fn exec_k8s_ws_with_timeout(
         workspace_id,
         auth_user.user_id,
         role,
+        auth_user.session_id.is_some(),
         meta.request_id,
         meta.ip_addr,
         &effective_headers,

@@ -93,12 +93,18 @@ impl GovernanceApprovalAudit {
     }
 }
 
-/// Pure policy check: ONLY `WorkspaceRole::Admin` in `GovernanceMode::SoloDevops` bypasses 2nd-Admin 4-Eyes.
-pub const fn solo_admin_bypasses_four_eyes(mode: GovernanceMode, role: WorkspaceRole) -> bool {
-    matches!(
-        (mode, role),
-        (GovernanceMode::SoloDevops, WorkspaceRole::Admin)
-    )
+/// Pure policy check: ONLY an interactive browser session (`has_interactive_session == true`)
+/// holding `WorkspaceRole::Admin` in `GovernanceMode::SoloDevops` bypasses 2nd-Admin 4-Eyes.
+pub const fn solo_admin_bypasses_four_eyes(
+    mode: GovernanceMode,
+    role: WorkspaceRole,
+    has_interactive_session: bool,
+) -> bool {
+    has_interactive_session
+        && matches!(
+            (mode, role),
+            (GovernanceMode::SoloDevops, WorkspaceRole::Admin)
+        )
 }
 
 /// Loads authoritative `workspaces.governance_mode` inside an active PostgreSQL transaction (zero in-memory cache).
@@ -133,18 +139,18 @@ pub async fn load_workspace_governance_mode(
     Ok(mode_str.parse()?)
 }
 
-/// Counts active workspace administrators (`workspace_members.role = 'admin'` joined with `users.is_active = true`).
+/// Counts active workspace administrators including platform superadmins matching `auth/rbac.rs`.
 pub async fn count_active_workspace_admins_in_tx(
     tx: &mut PgConnection,
     workspace_id: WorkspaceId,
 ) -> Result<i64, AppError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
-         FROM workspace_members wm \
-         JOIN users u ON u.id = wm.user_id \
-         WHERE wm.workspace_id = $1 \
-           AND wm.role = 'admin' \
-           AND u.is_active = true",
+         FROM users u \
+         LEFT JOIN workspace_members wm \
+           ON wm.user_id = u.id AND wm.workspace_id = $1 \
+         WHERE u.is_active = true \
+           AND (wm.role = 'admin' OR (u.is_superadmin = true AND wm.user_id IS NULL))",
     )
     .bind(workspace_id.as_uuid())
     .fetch_one(tx)
@@ -152,18 +158,18 @@ pub async fn count_active_workspace_admins_in_tx(
     Ok(count)
 }
 
-/// Counts active workspace administrators directly from PG16 pool.
+/// Counts active workspace administrators including platform superadmins directly from PG16 pool.
 pub async fn count_active_workspace_admins(
     pool: &PgPool,
     workspace_id: WorkspaceId,
 ) -> Result<i64, AppError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
-         FROM workspace_members wm \
-         JOIN users u ON u.id = wm.user_id \
-         WHERE wm.workspace_id = $1 \
-           AND wm.role = 'admin' \
-           AND u.is_active = true",
+         FROM users u \
+         LEFT JOIN workspace_members wm \
+           ON wm.user_id = u.id AND wm.workspace_id = $1 \
+         WHERE u.is_active = true \
+           AND (wm.role = 'admin' OR (u.is_superadmin = true AND wm.user_id IS NULL))",
     )
     .bind(workspace_id.as_uuid())
     .fetch_one(pool)
@@ -178,6 +184,7 @@ pub async fn consume_four_eyes_if_enabled_with_governance(
     workspace_id: WorkspaceId,
     actor_user_id: UserId,
     actor_role: WorkspaceRole,
+    has_interactive_session: bool,
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
@@ -193,6 +200,7 @@ pub async fn consume_four_eyes_if_enabled_with_governance(
         workspace_id,
         actor_user_id,
         actor_role,
+        has_interactive_session,
         request_id,
         ip_addr,
         headers,
@@ -215,8 +223,8 @@ pub async fn consume_four_eyes_if_enabled_with_governance(
 /// Governance-aware workspace-policy 4-Eyes check inside caller's active transaction.
 ///
 /// - `TeamFourEyes` (default): preserves 100% of existing `consume_four_eyes_defer_audit_in_tx` behavior.
-/// - `SoloDevops`: ONLY `WorkspaceRole::Admin` bypasses the 2nd-Admin ticket when no explicit
-///   `X-Approval-Request-Id` header is provided; `Operator`/`Viewer` NEVER get Solo Admin bypass.
+/// - `SoloDevops`: ONLY interactive `WorkspaceRole::Admin` sessions bypass the 2nd-Admin ticket when no explicit
+///   `X-Approval-Request-Id` header is provided; `Operator`/`Viewer`/API-keys NEVER get Solo Admin bypass.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_four_eyes_defer_audit_in_tx_with_governance(
     tx: &mut Transaction<'_, Postgres>,
@@ -224,6 +232,7 @@ pub async fn consume_four_eyes_defer_audit_in_tx_with_governance(
     workspace_id: WorkspaceId,
     actor_user_id: UserId,
     actor_role: WorkspaceRole,
+    has_interactive_session: bool,
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
@@ -234,7 +243,9 @@ pub async fn consume_four_eyes_defer_audit_in_tx_with_governance(
 ) -> Result<Option<GovernanceApprovalAudit>, AppError> {
     let mode = load_workspace_governance_mode_in_tx(&mut *tx, workspace_id).await?;
     let has_approval_header = headers.get(&X_APPROVAL_REQUEST_ID_HEADER).is_some();
-    if solo_admin_bypasses_four_eyes(mode, actor_role) && !has_approval_header {
+    if solo_admin_bypasses_four_eyes(mode, actor_role, has_interactive_session)
+        && !has_approval_header
+    {
         return Ok(Some(GovernanceApprovalAudit::SoloAdminBypass {
             workspace_id,
             actor_user_id,
@@ -266,14 +277,15 @@ pub async fn consume_four_eyes_defer_audit_in_tx_with_governance(
 /// Governance-aware mandatory 4-Eyes check inside caller's active transaction.
 ///
 /// - `TeamFourEyes` (default): unconditionally requires & consumes approved peer `X-Approval-Request-Id`.
-/// - `SoloDevops`: ONLY `WorkspaceRole::Admin` bypasses the 2nd-Admin ticket when no explicit
-///   `X-Approval-Request-Id` header is provided; `Operator`/`Viewer` NEVER get Solo Admin bypass.
+/// - `SoloDevops`: ONLY interactive `WorkspaceRole::Admin` sessions bypass the 2nd-Admin ticket when no explicit
+///   `X-Approval-Request-Id` header is provided; `Operator`/`Viewer`/API-keys NEVER get Solo Admin bypass.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: WorkspaceId,
     actor_user_id: UserId,
     actor_role: WorkspaceRole,
+    has_interactive_session: bool,
     request_id: Option<Uuid>,
     ip_addr: Option<IpAddr>,
     headers: &HeaderMap,
@@ -284,7 +296,9 @@ pub async fn consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
 ) -> Result<GovernanceApprovalAudit, AppError> {
     let mode = load_workspace_governance_mode_in_tx(&mut *tx, workspace_id).await?;
     let has_approval_header = headers.get(&X_APPROVAL_REQUEST_ID_HEADER).is_some();
-    if solo_admin_bypasses_four_eyes(mode, actor_role) && !has_approval_header {
+    if solo_admin_bypasses_four_eyes(mode, actor_role, has_interactive_session)
+        && !has_approval_header
+    {
         return Ok(GovernanceApprovalAudit::SoloAdminBypass {
             workspace_id,
             actor_user_id,
@@ -317,30 +331,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn solo_admin_bypass_strictly_requires_solo_devops_and_admin_role() {
+    fn solo_admin_bypass_strictly_requires_solo_devops_admin_role_and_interactive_session() {
         assert!(solo_admin_bypasses_four_eyes(
             GovernanceMode::SoloDevops,
-            WorkspaceRole::Admin
+            WorkspaceRole::Admin,
+            true,
         ));
         assert!(!solo_admin_bypasses_four_eyes(
             GovernanceMode::SoloDevops,
-            WorkspaceRole::Operator
+            WorkspaceRole::Admin,
+            false,
         ));
         assert!(!solo_admin_bypasses_four_eyes(
             GovernanceMode::SoloDevops,
-            WorkspaceRole::Viewer
+            WorkspaceRole::Operator,
+            true,
+        ));
+        assert!(!solo_admin_bypasses_four_eyes(
+            GovernanceMode::SoloDevops,
+            WorkspaceRole::Viewer,
+            true,
         ));
         assert!(!solo_admin_bypasses_four_eyes(
             GovernanceMode::TeamFourEyes,
-            WorkspaceRole::Admin
+            WorkspaceRole::Admin,
+            true,
         ));
         assert!(!solo_admin_bypasses_four_eyes(
             GovernanceMode::TeamFourEyes,
-            WorkspaceRole::Operator
+            WorkspaceRole::Operator,
+            true,
         ));
         assert!(!solo_admin_bypasses_four_eyes(
             GovernanceMode::TeamFourEyes,
-            WorkspaceRole::Viewer
+            WorkspaceRole::Viewer,
+            true,
         ));
     }
 }

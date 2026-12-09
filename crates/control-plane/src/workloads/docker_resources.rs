@@ -123,7 +123,7 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
     four_eyes_action: &str,
     target_binding: &str,
     approval_payload: &serde_json::Value,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let peeked = StepUpVerified::peek_with_governance(
         state,
         &ctx.headers,
@@ -141,6 +141,7 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
         ctx.ws.workspace_id,
         ctx.auth.user_id,
         ctx.ws.role,
+        ctx.auth.session_id.is_some(),
         ctx.req_id.as_uuid(),
         ctx.ip_addr,
         &ctx.headers,
@@ -158,7 +159,7 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
         }
     };
 
-    if let Err(err) = StepUpVerified::consume_with_governance(
+    let step_up = match StepUpVerified::consume_with_governance(
         state,
         &ctx.headers,
         &ctx.auth,
@@ -167,9 +168,12 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
     )
     .await
     {
-        let _ = tx.rollback().await;
-        return Err(err);
-    }
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
 
     if let Some(audit) = approval_audit {
         audit
@@ -177,7 +181,7 @@ pub(crate) async fn authorize_and_consume_destructive_gates(
             .await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(step_up.used_totp)
 }
 
 async fn write_resource_audit(
@@ -309,7 +313,7 @@ pub async fn remove_volume(
     )
     .await?;
     let target_binding = format!("{node_id}:{vol_name}");
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         "volume.remove",
@@ -330,7 +334,7 @@ pub async fn remove_volume(
     write_resource_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.volume.removed",
         &target_binding,
         json!({ "node_id": node_id, "name": removed_name, "force": query.force }),
@@ -365,7 +369,7 @@ pub async fn prune_volumes(
     )
     .await?;
     let target_binding = node_id.to_string();
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         "volume.prune",
@@ -379,7 +383,7 @@ pub async fn prune_volumes(
     write_resource_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.volume.pruned",
         &target_binding,
         json!({ "node_id": node_id, "report": report }),
@@ -534,7 +538,7 @@ pub async fn prune_networks(
     )
     .await?;
     let target_binding = node_id.to_string();
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         "network.prune",
@@ -548,7 +552,7 @@ pub async fn prune_networks(
     write_resource_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.network.pruned",
         &target_binding,
         json!({ "node_id": node_id, "report": report }),
@@ -658,7 +662,7 @@ pub async fn remove_image(
     )
     .await?;
     let target_binding = format!("{node_id}:{img_id}");
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         "image.remove",
@@ -679,7 +683,7 @@ pub async fn remove_image(
     write_resource_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.image.removed",
         &target_binding,
         json!({ "node_id": node_id, "image_id": removed_id, "force": query.force }),
@@ -714,7 +718,7 @@ pub async fn prune_images(
     )
     .await?;
     let target_binding = node_id.to_string();
-    authorize_and_consume_destructive_gates(
+    let used_totp = authorize_and_consume_destructive_gates(
         &state,
         &ctx,
         "image.prune",
@@ -734,7 +738,7 @@ pub async fn prune_images(
     write_resource_audit(
         &state,
         &ctx,
-        true,
+        used_totp,
         "docker.image.pruned",
         &target_binding,
         json!({ "node_id": node_id, "dangling_only": body_req.dangling_only, "report": report }),

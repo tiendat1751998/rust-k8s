@@ -2,7 +2,6 @@
 import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
 import {
   buildApprovalHelper,
-  computeCanonicalSha256Hex,
   deployDockerStack,
   MAX_COMPOSE_YAML_BYTES,
   normalizeSortedRegistryIds,
@@ -18,6 +17,7 @@ import type { ContainerRegistryDto } from '@/api/registries';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { isAbortError, truncateDigest } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
@@ -58,8 +58,6 @@ const nameIdAttr = `stk-name-${uid}`;
 const nameErrId = `stk-name-err-${uid}`;
 const yamlIdAttr = `stk-yaml-${uid}`;
 const yamlErrId = `stk-yaml-err-${uid}`;
-const approvalIdAttr = `stk-apr-${uid}`;
-const approvalErrId = `stk-apr-err-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 const targetNodeId = ref('');
@@ -74,12 +72,8 @@ const errorMessage = ref<string | null>(null);
 const previewNotice = ref<string | null>(null);
 const previewResult = ref<PreviewStackResponse | null>(null);
 const previewFingerprint = ref('');
-const helperSha256 = ref<string | null>(null);
-const helperExpanded = ref(false);
-const copiedField = ref<'json' | 'sha' | null>(null);
 
 let previewController: AbortController | null = null;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 let awaitingStepUp = false;
 let previousFocused: HTMLElement | null = null;
 
@@ -148,21 +142,8 @@ const approvalHelper = computed(() => {
   );
 });
 
-watch(
-  () => approvalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr || !activeBindMounts.value || !previewResult.value) {
-      helperSha256.value = null;
-      return;
-    }
-    const cleanName = stackName.value.trim();
-    helperSha256.value = await computeCanonicalSha256Hex({
-      node_id: targetNodeId.value,
-      name: cleanName,
-      spec_sha256: previewResult.value.spec_sha256,
-      registry_ids: sortedSelectedRegistries.value,
-    });
-  },
+const approvalPayload = computed<Record<string, unknown> | null>(() =>
+  approvalHelper.value ? (JSON.parse(approvalHelper.value.canonical_json) as Record<string, unknown>) : null,
 );
 
 function toggleRegistrySelection(id: string): void {
@@ -170,20 +151,6 @@ function toggleRegistrySelection(id: string): void {
     selectedRegistryIds.value = selectedRegistryIds.value.filter((item) => item !== id);
   } else {
     selectedRegistryIds.value = [...selectedRegistryIds.value, id];
-  }
-}
-
-async function copyHelperText(kind: 'json' | 'sha', text: string | null | undefined): Promise<void> {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedField.value = kind;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
   }
 }
 
@@ -223,7 +190,6 @@ watch(
       previewNotice.value = null;
       previewResult.value = null;
       previewFingerprint.value = '';
-      helperExpanded.value = false;
       window.addEventListener('keydown', onKeydown);
       await nextTick();
       closeBtnRef.value?.focus();
@@ -243,7 +209,6 @@ watch(
 
 onUnmounted(() => {
   previewController?.abort();
-  if (copyTimer) clearTimeout(copyTimer);
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -555,61 +520,18 @@ async function handleSubmitDeploy(): Promise<void> {
               </div>
             </div>
 
-            <div v-if="activeBindMounts" class="four-eyes-box">
-              <div class="field-group">
-                <label :for="approvalIdAttr" class="field-label">
-                  4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-                </label>
-                <input
-                  :id="approvalIdAttr"
-                  v-model="approvalRequestId"
-                  data-testid="stack-approval-id-input"
-                  type="text"
-                  class="input font-mono"
-                  placeholder="01935a7b-4f10-7000-8000-000000000042"
-                  autocomplete="off"
-                  :disabled="submitting"
-                  :aria-invalid="Boolean(approvalError)"
-                  :aria-describedby="approvalError ? approvalErrId : undefined"
-                />
-                <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-              </div>
-
-              <div v-if="approvalHelper" class="helper-wrap">
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  data-testid="toggle-approval-helper-btn"
-                  @click="helperExpanded = !helperExpanded"
-                >
-                  <span>{{ helperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper</span>
-                </button>
-                <div v-if="helperExpanded" class="helper-payload">
-                  <div class="helper-row">
-                    <span>Action: <code>{{ approvalHelper.action_kind }}</code></span>
-                    <span>Target: <code>{{ approvalHelper.target_id }}</code></span>
-                  </div>
-                  <pre class="helper-json font-mono">{{ approvalHelper.canonical_json }}</pre>
-                  <div class="helper-actions">
-                    <button
-                      type="button"
-                      class="btn btn-secondary btn-xs"
-                      @click="copyHelperText('json', approvalHelper.canonical_json)"
-                    >
-                      {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                    </button>
-                    <button
-                      v-if="helperSha256"
-                      type="button"
-                      class="btn btn-secondary btn-xs"
-                      @click="copyHelperText('sha', helperSha256)"
-                    >
-                      {{ copiedField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(helperSha256, 10)})` }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <FourEyesApprovalBar
+              v-if="activeBindMounts && approvalHelper"
+              v-model="approvalRequestId"
+              :action-kind="approvalHelper.action_kind"
+              :target-id="approvalHelper.target_id"
+              :target-label="stackName.trim() || approvalHelper.target_id"
+              :payload="approvalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="stack-approval-id-input"
+              toggle-helper-test-id="toggle-approval-helper-btn"
+              :disabled="submitting"
+            />
           </div>
 
           <div class="modal-actions">

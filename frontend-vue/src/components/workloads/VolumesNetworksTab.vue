@@ -23,6 +23,7 @@ import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
 import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
@@ -30,6 +31,10 @@ const modalSelectUi = { ...MODAL_SELECT_UI };
 const pageSelectUi = { ...PAGE_SELECT_UI };
 
 export type ResourceSubMode = 'volumes' | 'networks';
+
+const RESOURCE_ACTION = {
+  DELETE_VOLUME: 'delete_volume',
+} as const;
 
 type DestructiveAction =
   | { kind: 'delete_volume'; name: string }
@@ -66,7 +71,6 @@ const netDriverId = `net-drv-${uid}`;
 const netLabelsId = `net-lbl-${uid}`;
 const confirmTitleId = `res-cf-title-${uid}`;
 const forceCheckId = `res-force-${uid}`;
-const aprInputId = `res-apr-${uid}`;
 
 const subMode = ref<ResourceSubMode>('volumes');
 const selectedNodeId = ref('');
@@ -196,6 +200,10 @@ const confirmHelper = computed(() => {
   }
   return null;
 });
+
+const confirmApprovalPayload = computed<Record<string, unknown> | null>(() =>
+  confirmHelper.value ? (JSON.parse(confirmHelper.value.canonical_json) as Record<string, unknown>) : null,
+);
 
 async function loadResources(): Promise<void> {
   if (!selectedNodeId.value) {
@@ -869,26 +877,17 @@ defineExpose({
               <span>Force removal</span>
             </label>
 
-            <div v-if="requiresStepUpForAction" class="field-group">
-              <label :for="aprInputId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="aprInputId"
-                v-model="approvalRequestId"
-                data-testid="resource-approval-id-input"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="actionSubmitting"
-                :aria-invalid="Boolean(confirmApprovalError)"
-              />
-              <span v-if="confirmApprovalError" class="field-err">{{ confirmApprovalError }}</span>
-              <span v-if="confirmHelper" class="helper-copy font-mono">
-                {{ confirmHelper.action_kind }} · {{ confirmHelper.target_id }}
-              </span>
-            </div>
+            <FourEyesApprovalBar
+              v-if="requiresStepUpForAction && confirmHelper"
+              v-model="approvalRequestId"
+              :action-kind="confirmHelper.action_kind"
+              :target-id="confirmHelper.target_id"
+              :target-label="pendingAction.kind === RESOURCE_ACTION.DELETE_VOLUME ? pendingAction.name : confirmHelper.target_id"
+              :payload="confirmApprovalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="resource-approval-id-input"
+              :disabled="actionSubmitting"
+            />
 
             <div class="modal-actions">
               <button type="button" class="btn btn-secondary" :disabled="actionSubmitting" @click="closeConfirmModal">Cancel</button>

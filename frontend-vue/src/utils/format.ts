@@ -186,10 +186,32 @@ export function workloadKindLabel(kind: string): string {
       return 'Deployment';
     case 'pod':
       return 'Pod';
+    case 'statefulset':
+    case 'stateful_set':
+      return 'StatefulSet';
+    case 'daemonset':
+    case 'daemon_set':
+      return 'DaemonSet';
+    case 'job':
+      return 'Job';
+    case 'cronjob':
+    case 'cron_job':
+      return 'CronJob';
     case 'service':
       return 'Service';
+    case 'ingress':
+      return 'Ingress';
+    case 'pvc':
+      return 'PVC';
     case 'configmap':
+    case 'config_map':
       return 'ConfigMap';
+    case 'namespace':
+      return 'Namespace';
+    case 'node':
+      return 'Node';
+    case 'event':
+      return 'Event';
     case 'container':
       return 'Container';
     default:

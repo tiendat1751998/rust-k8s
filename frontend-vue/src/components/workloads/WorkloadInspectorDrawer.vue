@@ -3,49 +3,58 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   inspectWorkload,
   streamPodLogsSse,
+  WORKLOAD_KIND,
+  WORKLOAD_RUNTIME,
   type WorkloadDetail,
   type WorkloadSummary,
 } from '@/api/workloads';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import BaseIcon from '@/components/common/BaseIcon.vue';
 import { runtimeLabel, workloadKindLabel } from '@/utils/format';
 
-const props = defineProps<{
-  open: boolean;
-  workload: WorkloadSummary | null;
-  clusterId?: string;
-}>();
+const DRAWER_TAB = { OVERVIEW: 'overview', ENV: 'env', MANIFEST: 'manifest', EVENTS: 'events', POD_LOGS: 'pod_logs' } as const;
+type DrawerTab = (typeof DRAWER_TAB)[keyof typeof DRAWER_TAB];
 
-const emit = defineEmits<{
-  close: [];
-}>();
+const props = withDefaults(
+  defineProps<{ open: boolean; workload: WorkloadSummary | null; clusterId?: string; initialContainer?: string; isOperatorOrHigher?: boolean }>(),
+  { clusterId: undefined, initialContainer: undefined, isOperatorOrHigher: true },
+);
 
-type DrawerTab = 'overview' | 'env' | 'manifest' | 'events' | 'pod_logs';
+const emit = defineEmits<{ close: []; 'open-exec': [workload: WorkloadSummary, container?: string]; 'open-docker-logs': [workload: WorkloadSummary] }>();
 
-const activeTab = ref<DrawerTab>('overview');
+const activeTab = ref<DrawerTab>(DRAWER_TAB.OVERVIEW);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const detail = ref<WorkloadDetail | null>(null);
 const podLogLines = ref<string[]>([]);
 const podLogsError = ref<string | null>(null);
+const selectedContainer = ref<string>('');
 
 let inspectAbort: AbortController | null = null;
 let sseAbort: AbortController | null = null;
 
-const isPod = computed(
-  () => props.workload?.runtime === 'k8s' && props.workload?.kind === 'pod',
-);
+const isPod = computed(() => props.workload?.runtime === WORKLOAD_RUNTIME.K8S && props.workload?.kind === WORKLOAD_KIND.POD);
+const isDockerContainer = computed(() => props.workload?.runtime === WORKLOAD_RUNTIME.DOCKER);
+const canExec = computed(() => Boolean(props.isOperatorOrHigher && props.workload && (isDockerContainer.value || isPod.value)));
+
+const podContainers = computed<string[]>(() => {
+  if (!isPod.value) return [];
+  const manifest = detail.value?.masked_manifest as { spec?: { containers?: Array<{ name?: unknown }> } } | null | undefined;
+  if (!Array.isArray(manifest?.spec?.containers)) return [];
+  return manifest.spec.containers.map((c) => (typeof c?.name === 'string' ? c.name.trim() : '')).filter(Boolean);
+});
 
 const drawerTabs = computed(() => {
   const base: { id: DrawerTab; label: string }[] = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'env', label: 'Env (Masked)' },
-    { id: 'manifest', label: 'Manifest' },
-    { id: 'events', label: 'Events' },
+    { id: DRAWER_TAB.OVERVIEW, label: 'Overview' },
+    { id: DRAWER_TAB.ENV, label: 'Env (Masked)' },
+    { id: DRAWER_TAB.MANIFEST, label: 'Manifest' },
+    { id: DRAWER_TAB.EVENTS, label: 'Events' },
   ];
   if (isPod.value) {
-    base.push({ id: 'pod_logs', label: 'Pod SSE Logs' });
+    base.push({ id: DRAWER_TAB.POD_LOGS, label: 'Pod SSE Logs' });
   }
   return base;
 });
@@ -84,6 +93,7 @@ async function startPodSse(): Promise<void> {
         namespace: props.workload.namespace || 'default',
         pod: props.workload.name,
         clusterId: props.clusterId,
+        container: selectedContainer.value || undefined,
       },
       (line) => {
         podLogLines.value = [...podLogLines.value.slice(-499), line];
@@ -101,8 +111,9 @@ watch(
   ([isOpen]) => {
     stopSse();
     if (isOpen && props.workload) {
-      activeTab.value = 'overview';
+      activeTab.value = DRAWER_TAB.OVERVIEW;
       detail.value = null;
+      selectedContainer.value = props.initialContainer ?? '';
       void loadDetail();
     } else {
       inspectAbort?.abort();
@@ -111,11 +122,30 @@ watch(
   { immediate: true },
 );
 
+watch(podContainers, (list) => {
+  if (list.length === 0) {
+    selectedContainer.value = '';
+    return;
+  }
+  if (!selectedContainer.value || !list.includes(selectedContainer.value)) {
+    selectedContainer.value =
+      props.initialContainer && list.includes(props.initialContainer)
+        ? props.initialContainer
+        : list[0];
+  }
+});
+
 watch(activeTab, (tab) => {
-  if (tab === 'pod_logs' && props.open && isPod.value) {
+  if (tab === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
     void startPodSse();
   } else {
     stopSse();
+  }
+});
+
+watch(selectedContainer, () => {
+  if (activeTab.value === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
+    void startPodSse();
   }
 });
 
@@ -147,13 +177,25 @@ onUnmounted(() => {
         </button>
       </div>
 
+      <div v-if="isPod && podContainers.length > 1" class="pod-ctr-row">
+        <label class="ctr-label" for="inspector-pod-ctr">Container</label>
+        <select
+          id="inspector-pod-ctr"
+          v-model="selectedContainer"
+          class="input input-sm font-mono ctr-select"
+          data-testid="inspector-pod-container-select"
+        >
+          <option v-for="c in podContainers" :key="c" :value="c">{{ c }}</option>
+        </select>
+      </div>
+
       <div v-if="error" class="alert-banner" role="alert">
         <span>{{ error }}</span>
       </div>
 
       <div v-else-if="loading && !detail" class="loading-copy">Loading masked workload spec...</div>
 
-      <template v-else-if="activeTab === 'overview'">
+      <template v-else-if="activeTab === DRAWER_TAB.OVERVIEW">
         <dl class="kv-grid">
           <div class="kv-row">
             <dt>ID</dt>
@@ -169,31 +211,52 @@ onUnmounted(() => {
           <div class="kv-row"><dt>Node</dt><dd class="font-mono">{{ workload.node_name ?? '--' }}</dd></div>
           <div class="kv-row"><dt>Image</dt><dd class="font-mono">{{ workload.image ?? '--' }}</dd></div>
         </dl>
+        <div v-if="isDockerContainer" class="quick-bar">
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="inspector-docker-logs-btn"
+            @click="emit('open-docker-logs', workload)"
+          >
+            <BaseIcon name="file-text" :size="13" />
+            <span>View Container Logs</span>
+          </button>
+        </div>
       </template>
 
-      <template v-else-if="activeTab === 'env'">
+      <template v-else-if="activeTab === DRAWER_TAB.ENV">
         <p v-if="!detail || detail.env.length === 0" class="muted-note">No environment variables exposed.</p>
         <ul v-else class="env-list font-mono">
           <li v-for="(line, idx) in detail.env" :key="idx" class="env-row">{{ line }}</li>
         </ul>
       </template>
 
-      <template v-else-if="activeTab === 'manifest'">
+      <template v-else-if="activeTab === DRAWER_TAB.MANIFEST">
         <pre class="json-pre font-mono">{{ JSON.stringify(detail?.masked_manifest ?? {}, null, 2) }}</pre>
       </template>
 
-      <template v-else-if="activeTab === 'events'">
+      <template v-else-if="activeTab === DRAWER_TAB.EVENTS">
         <p v-if="!detail || detail.events.length === 0" class="muted-note">No recent Kubernetes events.</p>
         <pre v-else class="json-pre font-mono">{{ JSON.stringify(detail.events, null, 2) }}</pre>
       </template>
 
-      <template v-else-if="activeTab === 'pod_logs'">
+      <template v-else-if="activeTab === DRAWER_TAB.POD_LOGS">
         <div v-if="podLogsError" class="alert-banner" role="alert"><span>{{ podLogsError }}</span></div>
         <pre class="json-pre font-mono">{{ podLogLines.join('\n') || 'Connecting to Pod SSE log stream...' }}</pre>
       </template>
     </div>
 
     <template v-if="workload" #footer>
+      <button
+        v-if="canExec"
+        type="button"
+        class="btn btn-secondary"
+        data-testid="inspector-open-exec-btn"
+        @click="emit('open-exec', workload, selectedContainer || undefined)"
+      >
+        <BaseIcon name="terminal" :size="14" />
+        <span>Open Terminal (Exec)</span>
+      </button>
       <router-link
         :to="{
           path: '/logs',
@@ -213,6 +276,10 @@ onUnmounted(() => {
 
 <style scoped>
 .insp-stack { display: flex; flex-direction: column; gap: 16px; }
+.pod-ctr-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ctr-label { font-size: var(--text-caption); color: var(--text-muted); font-weight: 500; }
+.ctr-select { width: 220px; }
+.quick-bar { display: flex; align-items: center; gap: 8px; }
 .loading-copy, .muted-note { font-size: var(--text-caption); color: var(--text-muted); }
 .kv-grid { margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .kv-row { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
@@ -220,16 +287,5 @@ onUnmounted(() => {
 .kv-row dd { margin: 0; word-break: break-all; text-align: right; }
 .env-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .env-row { padding: 8px; background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); border-radius: var(--rounded-sm); word-break: break-all; }
-.json-pre {
-  margin: 0;
-  padding: 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--bg-terminal);
-  border: 1px solid var(--color-border-subtle);
-  font-size: 12px;
-  max-height: 460px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
+.json-pre { margin: 0; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; max-height: 460px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 </style>

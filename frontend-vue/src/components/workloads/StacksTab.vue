@@ -2,7 +2,6 @@
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
   buildApprovalHelper,
-  computeCanonicalSha256Hex,
   deleteDockerStack,
   normalizeSortedRegistryIds,
   reconcileDockerStack,
@@ -19,6 +18,7 @@ import OperationalTable, { type TableColumn } from '@/components/common/Operatio
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import StackInspectDrawer from '@/components/workloads/StackInspectDrawer.vue';
 import {
   capitalizeLabel,
@@ -61,9 +61,7 @@ const app = useAppStore();
 const uid = useId();
 const delTitleId = `stk-del-title-${uid}`;
 const delVolId = `stk-del-vol-${uid}`;
-const delAprId = `stk-del-apr-${uid}`;
 const recTitleId = `stk-rec-title-${uid}`;
-const recAprId = `stk-rec-apr-${uid}`;
 
 const search = ref('');
 const nodeFilter = ref('all');
@@ -81,14 +79,10 @@ const deleteModalError = ref<string | null>(null);
 const reconcileTarget = ref<DockerStackDto | null>(null);
 const reconcileRegistryIds = ref<string[]>([]);
 const reconcileApprovalId = ref('');
-const reconcileHelperSha = ref<string | null>(null);
-const reconcileHelperExpanded = ref(false);
-const copiedRecField = ref<'json' | 'sha' | null>(null);
 const reconcileSubmitting = ref(false);
 const reconcileModalError = ref<string | null>(null);
 
 let awaitingStepUp = false;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 const asStack = (row: Record<string, unknown>): DockerStackDto => row as unknown as DockerStackDto;
 
@@ -135,6 +129,10 @@ const deleteApprovalHelper = computed(() => {
   });
 });
 
+const deleteApprovalPayload = computed<Record<string, unknown> | null>(() =>
+  deleteApprovalHelper.value ? (JSON.parse(deleteApprovalHelper.value.canonical_json) as Record<string, unknown>) : null,
+);
+
 const reconcileApprovalError = computed(() =>
   reconcileTarget.value ? validateOptionalApprovalUuid(reconcileApprovalId.value) : null,
 );
@@ -153,23 +151,8 @@ const reconcileApprovalHelper = computed(() => {
   });
 });
 
-watch(
-  () => reconcileApprovalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    const stk = reconcileTarget.value;
-    if (!jsonStr || !stk) {
-      reconcileHelperSha.value = null;
-      return;
-    }
-    const digest = await computeCanonicalSha256Hex({
-      stack_id: stk.id,
-      spec_sha256: stk.spec_sha256,
-      registry_ids: sortedReconcileRegistryIds.value,
-    });
-    if (reconcileApprovalHelper.value?.canonical_json === jsonStr) {
-      reconcileHelperSha.value = digest;
-    }
-  },
+const reconcileApprovalPayload = computed<Record<string, unknown> | null>(() =>
+  reconcileApprovalHelper.value ? (JSON.parse(reconcileApprovalHelper.value.canonical_json) as Record<string, unknown>) : null,
 );
 
 function toggleReconcileRegistry(id: string): void {
@@ -177,20 +160,6 @@ function toggleReconcileRegistry(id: string): void {
     reconcileRegistryIds.value = reconcileRegistryIds.value.filter((item) => item !== id);
   } else {
     reconcileRegistryIds.value = [...reconcileRegistryIds.value, id];
-  }
-}
-
-async function copyReconcileHelper(kind: 'json' | 'sha', text: string | null | undefined): Promise<void> {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedRecField.value = kind;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedRecField.value = null;
-    }, 2000);
-  } catch {
-    reconcileModalError.value = 'Clipboard copy unavailable in this browser context.';
   }
 }
 
@@ -226,8 +195,6 @@ function openBindReconcileModal(stk: DockerStackDto): void {
   reconcileTarget.value = stk;
   reconcileRegistryIds.value = [];
   reconcileApprovalId.value = '';
-  reconcileHelperExpanded.value = false;
-  copiedRecField.value = null;
   reconcileModalError.value = null;
 }
 
@@ -235,8 +202,6 @@ function closeBindReconcileModal(): void {
   if (reconcileSubmitting.value) return;
   reconcileTarget.value = null;
   reconcileRegistryIds.value = [];
-  reconcileHelperExpanded.value = false;
-  copiedRecField.value = null;
   reconcileModalError.value = null;
 }
 
@@ -390,8 +355,6 @@ watch(
     deleteTarget.value = null;
     reconcileTarget.value = null;
     reconcileRegistryIds.value = [];
-    reconcileHelperExpanded.value = false;
-    copiedRecField.value = null;
     busyStackId.value = null;
     if (awaitingStepUp) {
       awaitingStepUp = false;
@@ -401,7 +364,6 @@ watch(
 );
 
 onUnmounted(() => {
-  if (copyTimer) clearTimeout(copyTimer);
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -692,25 +654,17 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <div v-if="deleteRemoveVolumes" class="field-group">
-              <label :for="delAprId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="delAprId"
-                v-model="deleteApprovalId"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="deleteSubmitting"
-                :aria-invalid="Boolean(deleteApprovalError)"
-              />
-              <span v-if="deleteApprovalError" class="field-err">{{ deleteApprovalError }}</span>
-              <span v-if="deleteApprovalHelper" class="helper-copy font-mono">
-                {{ deleteApprovalHelper.action_kind }} · {{ deleteApprovalHelper.target_id }}
-              </span>
-            </div>
+            <FourEyesApprovalBar
+              v-if="deleteRemoveVolumes && deleteApprovalHelper"
+              v-model="deleteApprovalId"
+              :action-kind="deleteApprovalHelper.action_kind"
+              :target-id="deleteApprovalHelper.target_id"
+              :target-label="deleteTarget.name"
+              :payload="deleteApprovalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="stack-delete-approval-id-input"
+              :disabled="deleteSubmitting"
+            />
 
             <div class="modal-actions">
               <button
@@ -788,58 +742,19 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="field-group">
-              <label :for="recAprId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="recAprId"
-                v-model="reconcileApprovalId"
-                data-testid="reconcile-approval-id-input"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="reconcileSubmitting"
-                :aria-invalid="Boolean(reconcileApprovalError)"
-              />
-              <span v-if="reconcileApprovalError" class="field-err">{{ reconcileApprovalError }}</span>
-            </div>
-
-            <div v-if="reconcileApprovalHelper" class="helper-wrap">
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                data-testid="toggle-reconcile-approval-helper-btn"
-                @click="reconcileHelperExpanded = !reconcileHelperExpanded"
-              >
-                <span>{{ reconcileHelperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper</span>
-              </button>
-              <div v-if="reconcileHelperExpanded" class="helper-payload" data-testid="reconcile-approval-helper">
-                <div class="helper-row">
-                  <span>Action: <code>{{ reconcileApprovalHelper.action_kind }}</code></span>
-                  <span>Target: <code>{{ reconcileApprovalHelper.target_id }}</code></span>
-                </div>
-                <pre class="helper-json font-mono">{{ reconcileApprovalHelper.canonical_json }}</pre>
-                <div class="helper-actions">
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-xs"
-                    @click="copyReconcileHelper('json', reconcileApprovalHelper.canonical_json)"
-                  >
-                    {{ copiedRecField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                  </button>
-                  <button
-                    v-if="reconcileHelperSha"
-                    type="button"
-                    class="btn btn-secondary btn-xs"
-                    @click="copyReconcileHelper('sha', reconcileHelperSha)"
-                  >
-                    {{ copiedRecField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(reconcileHelperSha, 10)})` }}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <FourEyesApprovalBar
+              v-if="reconcileApprovalHelper"
+              v-model="reconcileApprovalId"
+              :action-kind="reconcileApprovalHelper.action_kind"
+              :target-id="reconcileApprovalHelper.target_id"
+              :target-label="reconcileTarget.name"
+              :payload="reconcileApprovalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="reconcile-approval-id-input"
+              toggle-helper-test-id="toggle-reconcile-approval-helper-btn"
+              helper-test-id="reconcile-approval-helper"
+              :disabled="reconcileSubmitting"
+            />
 
             <div class="modal-actions">
               <button

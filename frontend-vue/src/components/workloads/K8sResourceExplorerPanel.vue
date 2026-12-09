@@ -1,0 +1,519 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, watch } from 'vue';
+import {
+  isClusterScopedExplorerKind,
+  isElevatedK8sDelete,
+  K8S_EXPLORER_KIND,
+  K8S_EXPLORER_KINDS_LIST,
+  listK8sEvents,
+  listK8sExplorerResources,
+  normalizeK8sExplorerKind,
+  WORKLOAD_RUNTIME,
+  type K8sExplorerItemDto,
+  type K8sExplorerKind,
+  type WorkloadSummary,
+} from '@/api/workloads';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
+import StatusDot from '@/components/common/StatusDot.vue';
+import K8sExplorerGuardModal from '@/components/workloads/K8sExplorerGuardModal.vue';
+import {
+  formatRelativeTime,
+  isAbortError,
+  splitRedactedSegments,
+  workloadKindLabel,
+} from '@/utils/format';
+
+const EVENT_SEVERITY = { WARNING: 'warning' } as const;
+const FILTER_STATUS = { HEALTHY: 'healthy', DEGRADED: 'degraded' } as const;
+const MENU_UI = {
+  content: 'z-[60] min-w-[160px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
+};
+
+const props = withDefaults(
+  defineProps<{
+    clusterId?: string;
+    namespace?: string;
+    search?: string;
+    statusFilter?: 'all' | 'healthy' | 'degraded';
+    fallbackItems?: WorkloadSummary[];
+    isAdmin: boolean;
+    isOperatorOrHigher: boolean;
+    requireFourEyes: boolean;
+    workspaceId?: string;
+  }>(),
+  {
+    clusterId: 'all',
+    namespace: 'all',
+    search: '',
+    statusFilter: 'all',
+    fallbackItems: () => [],
+    workspaceId: '',
+  },
+);
+
+const emit = defineEmits<{
+  inspect: [workload: WorkloadSummary];
+  'open-exec': [workload: WorkloadSummary, container?: string];
+  'open-logs': [workload: WorkloadSummary, container?: string];
+  notice: [message: string];
+  error: [message: string];
+  'count-change': [count: number];
+}>();
+
+const selectedKind = ref<K8sExplorerKind>(K8S_EXPLORER_KIND.POD);
+const items = ref<K8sExplorerItemDto[]>([]);
+const resolvedClusterId = ref<string>('');
+const loading = ref(false);
+const loadError = ref<string | null>(null);
+const selectedContainers = ref<Record<string, string>>({});
+const deleteTarget = ref<K8sExplorerItemDto | null>(null);
+const cordonTarget = ref<K8sExplorerItemDto | null>(null);
+
+let activeController: AbortController | null = null;
+let loadEpoch = 0;
+
+const isEventKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.EVENT);
+const isNodeKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.NODE);
+const isPodKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.POD);
+
+const isHealthyStatus = (st: string): boolean =>
+  ['ready', 'running', 'available', 'active', 'clusterip', 'succeeded', 'bound', 'normal'].includes(
+    st.trim().toLowerCase(),
+  );
+
+function itemKey(item: K8sExplorerItemDto): string {
+  return `${item.kind}:${item.namespace ?? '_'}:${item.name}`;
+}
+
+function chosenContainer(item: K8sExplorerItemDto): string | undefined {
+  if (!item.containers || item.containers.length === 0) return undefined;
+  return selectedContainers.value[itemKey(item)] || item.containers[0];
+}
+
+function setChosenContainer(item: K8sExplorerItemDto, value: string): void {
+  selectedContainers.value = { ...selectedContainers.value, [itemKey(item)]: value };
+}
+
+function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
+  const normKind = normalizeK8sExplorerKind(item.kind);
+  const ns = item.namespace || 'default';
+  const id =
+    normKind === K8S_EXPLORER_KIND.POD
+      ? `pod:${ns}:${item.name}`
+      : `${normKind}:${item.namespace ?? '_'}:${item.name}`;
+  return {
+    id,
+    runtime: WORKLOAD_RUNTIME.K8S,
+    kind: normKind,
+    name: item.name,
+    namespace: item.namespace,
+    node_id: null,
+    node_name: item.node_name,
+    image: item.summary || null,
+    status: item.status,
+    replicas_desired: null,
+    replicas_ready: null,
+    created_at: item.created_at,
+  };
+}
+
+function mapFallbackItems(kind: K8sExplorerKind): K8sExplorerItemDto[] {
+  const fallbackCid = props.clusterId && props.clusterId !== 'all' ? props.clusterId : '';
+  return props.fallbackItems
+    .filter((w) => normalizeK8sExplorerKind(w.kind) === kind)
+    .map((w) => ({
+      cluster_id: fallbackCid,
+      kind: normalizeK8sExplorerKind(w.kind),
+      namespace: w.namespace,
+      name: w.name,
+      status: w.status,
+      summary: w.image ?? '',
+      created_at: w.created_at,
+      unschedulable: null,
+      containers: [],
+      node_name: w.node_name,
+      reason: null,
+      message: null,
+      event_type: null,
+      count: null,
+      involved_object: null,
+    }));
+}
+
+const visibleItems = computed(() => {
+  const q = props.search.trim().toLowerCase();
+  return items.value.filter((item) => {
+    if (props.statusFilter === FILTER_STATUS.HEALTHY && !isHealthyStatus(item.status)) return false;
+    if (props.statusFilter === FILTER_STATUS.DEGRADED && isHealthyStatus(item.status)) return false;
+    if (!q) return true;
+    return (
+      item.name.toLowerCase().includes(q) ||
+      (item.namespace ?? '').toLowerCase().includes(q) ||
+      item.summary.toLowerCase().includes(q) ||
+      (item.node_name ?? '').toLowerCase().includes(q) ||
+      (item.reason ?? '').toLowerCase().includes(q) ||
+      (item.message ?? '').toLowerCase().includes(q) ||
+      (item.involved_object ?? '').toLowerCase().includes(q)
+    );
+  });
+});
+
+function canDeleteItem(item: K8sExplorerItemDto): boolean {
+  const norm = normalizeK8sExplorerKind(item.kind);
+  if (norm === K8S_EXPLORER_KIND.EVENT) return false;
+  if (isElevatedK8sDelete(norm, item.namespace)) return props.isAdmin;
+  return props.isOperatorOrHigher;
+}
+
+function podMenuItems(item: K8sExplorerItemDto) {
+  const summary = toWorkloadSummary(item);
+  const ctr = chosenContainer(item);
+  const entries: { label: string; icon: string; onSelect: () => void }[] = [
+    {
+      label: 'Inspect',
+      icon: 'lucide:eye',
+      onSelect: () => emit('inspect', summary),
+    },
+  ];
+  if (props.isOperatorOrHigher) {
+    entries.push({
+      label: 'Exec WS',
+      icon: 'lucide:terminal',
+      onSelect: () => emit('open-exec', summary, ctr),
+    });
+  }
+  entries.push({
+    label: 'Logs',
+    icon: 'lucide:scroll-text',
+    onSelect: () => emit('open-logs', summary, ctr),
+  });
+  return [entries];
+}
+
+async function refresh(): Promise<void> {
+  loadEpoch += 1;
+  const myEpoch = loadEpoch;
+  activeController?.abort();
+  const ctrl = new AbortController();
+  activeController = ctrl;
+  loading.value = true;
+  loadError.value = null;
+
+  try {
+    const reqCluster = props.clusterId && props.clusterId !== 'all' ? props.clusterId : undefined;
+    const reqNs =
+      !isClusterScopedExplorerKind(selectedKind.value) && props.namespace && props.namespace !== 'all'
+        ? props.namespace
+        : undefined;
+
+    if (selectedKind.value === K8S_EXPLORER_KIND.EVENT) {
+      const res = await listK8sEvents({ cluster_id: reqCluster, namespace: reqNs, limit: 200 }, ctrl.signal);
+      if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
+      resolvedClusterId.value = res.data?.cluster_id ?? '';
+      items.value = Array.isArray(res.data?.items) ? res.data.items : [];
+    } else {
+      const res = await listK8sExplorerResources(
+        { cluster_id: reqCluster, namespace: reqNs, kind: selectedKind.value, limit: 200 },
+        ctrl.signal,
+      );
+      if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
+      if (res.data && 'cluster_id' in res.data && Array.isArray(res.data.items)) {
+        resolvedClusterId.value = res.data.cluster_id ?? '';
+        items.value = res.data.items;
+      } else {
+        items.value = mapFallbackItems(selectedKind.value);
+      }
+    }
+    emit('count-change', items.value.length);
+  } catch (err) {
+    if (isAbortError(err) || myEpoch !== loadEpoch) return;
+    loadError.value = err instanceof Error ? err.message : 'Failed to load Kubernetes resources.';
+  } finally {
+    if (myEpoch === loadEpoch) {
+      loading.value = false;
+    }
+  }
+}
+
+function selectKind(kind: K8sExplorerKind): void {
+  if (selectedKind.value === kind) return;
+  selectedKind.value = kind;
+  void refresh();
+}
+
+function handleGuardCompleted(message: string): void {
+  emit('notice', message);
+  void refresh();
+}
+
+watch(
+  [() => props.clusterId, () => props.namespace, () => props.workspaceId],
+  () => {
+    deleteTarget.value = null;
+    cordonTarget.value = null;
+    void refresh();
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.fallbackItems,
+  () => {
+    if (!loading.value && items.value.length === 0 && props.fallbackItems.length > 0 && !isEventKind.value) {
+      items.value = mapFallbackItems(selectedKind.value);
+    }
+  },
+);
+
+onUnmounted(() => {
+  loadEpoch += 1;
+  activeController?.abort();
+  activeController = null;
+});
+
+defineExpose({ refresh });
+</script>
+
+<template>
+  <section class="k8s-explorer-panel" data-testid="k8s-resource-explorer-panel">
+    <div class="explorer-head">
+      <div class="kind-pill-bar" role="group" aria-label="Kubernetes Resource Kinds">
+        <button
+          v-for="entry in K8S_EXPLORER_KINDS_LIST"
+          :key="entry.kind"
+          type="button"
+          class="kind-pill"
+          :class="{ 'is-active': selectedKind === entry.kind }"
+          :aria-pressed="selectedKind === entry.kind"
+          :data-testid="`k8s-kind-pill-${entry.kind}`"
+          @click="selectKind(entry.kind)"
+        >
+          {{ entry.label }}
+        </button>
+      </div>
+      <div class="explorer-head-actions">
+        <span class="badge badge-neutral font-mono">{{ visibleItems.length }} items</span>
+        <button
+          type="button"
+          class="btn btn-secondary btn-xs"
+          data-testid="k8s-explorer-refresh-btn"
+          :disabled="loading"
+          @click="refresh"
+        >
+          <span v-if="loading" class="spinner" aria-hidden="true" />
+          <BaseIcon v-else name="refresh" :size="13" />
+          <span>Sync</span>
+        </button>
+      </div>
+    </div>
+
+    <div v-if="loadError" class="alert-banner" role="alert">
+      <BaseIcon name="alert-circle" :size="15" />
+      <span class="flex-1">{{ loadError }}</span>
+      <button type="button" class="btn btn-secondary btn-xs" @click="refresh">Retry</button>
+    </div>
+
+    <div v-if="loading && visibleItems.length === 0" class="explorer-skeleton" aria-busy="true">
+      <USkeleton class="h-12 w-full" />
+      <USkeleton class="h-12 w-full" />
+      <USkeleton class="h-12 w-full" />
+    </div>
+
+    <EmptyState
+      v-else-if="visibleItems.length === 0"
+      compact
+      icon="network"
+      :title="`No ${workloadKindLabel(selectedKind)} resources found`"
+      description="Switch resource kind, adjust namespace or search filters, or sync the cluster."
+    />
+
+    <!-- Dedicated Kubernetes Events Stream Table -->
+    <div v-else-if="isEventKind" class="table-scroll-wrapper" data-testid="k8s-events-table">
+      <table class="operational-table">
+        <thead>
+          <tr>
+            <th scope="col">Severity</th>
+            <th scope="col">Involved Object</th>
+            <th scope="col">Reason &amp; Message</th>
+            <th scope="col" class="text-right">Count</th>
+            <th scope="col" class="text-right">Age</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="ev in visibleItems" :key="itemKey(ev)">
+            <td>
+              <span
+                class="badge"
+                :class="(ev.event_type ?? ev.status).toLowerCase() === EVENT_SEVERITY.WARNING ? 'badge-amber' : 'badge-neutral'"
+              >
+                {{ ev.event_type || ev.status }}
+              </span>
+            </td>
+            <td>
+              <div class="res-cell">
+                <span class="font-mono font-semibold">{{ ev.involved_object || ev.name }}</span>
+                <span v-if="ev.namespace" class="sub-copy font-mono">{{ ev.namespace }}</span>
+              </div>
+            </td>
+            <td class="event-msg-col">
+              <span v-if="ev.reason" class="font-semibold">{{ ev.reason }}: </span>
+              <span class="font-mono text-xs">
+                <template v-for="(seg, idx) in splitRedactedSegments(ev.message || ev.summary || '--')" :key="idx">
+                  <span v-if="seg.redacted" class="redacted-chip" data-testid="redacted-chip">[REDACTED]</span>
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </span>
+            </td>
+            <td class="text-right font-mono">
+              <span class="badge badge-neutral">x{{ ev.count ?? 1 }}</span>
+            </td>
+            <td class="text-right font-mono">{{ formatRelativeTime(ev.created_at) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- General 12-Kind Kubernetes Resource Table -->
+    <div v-else class="table-scroll-wrapper" data-testid="k8s-resources-table">
+      <table class="operational-table">
+        <thead>
+          <tr>
+            <th scope="col">Resource</th>
+            <th scope="col">Status</th>
+            <th scope="col">Summary / Node</th>
+            <th scope="col">Age</th>
+            <th scope="col" class="text-right">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="item in visibleItems" :key="itemKey(item)">
+            <td>
+              <div class="res-cell">
+                <div class="res-title-row">
+                  <span class="font-semibold">{{ item.name }}</span>
+                  <CopyButton :value="item.name" size="xs" aria-label="Copy resource name" />
+                </div>
+                <span v-if="item.namespace" class="sub-copy font-mono">{{ item.namespace }}</span>
+              </div>
+            </td>
+            <td>
+              <div class="status-cell">
+                <StatusDot :status="item.status" />
+                <span v-if="isNodeKind && item.unschedulable" class="badge badge-amber">Cordoned</span>
+              </div>
+            </td>
+            <td class="font-mono text-xs">
+              <div class="res-cell">
+                <span>{{ item.summary || '--' }}</span>
+                <span v-if="item.node_name && !isNodeKind" class="sub-copy">Node: {{ item.node_name }}</span>
+              </div>
+            </td>
+            <td class="font-mono text-xs">{{ formatRelativeTime(item.created_at) }}</td>
+            <td>
+              <div class="row-actions">
+                <template v-if="isPodKind">
+                  <select
+                    v-if="item.containers.length > 1"
+                    :value="chosenContainer(item)"
+                    class="input input-xs ctr-select font-mono"
+                    :aria-label="`Container for pod ${item.name}`"
+                    :data-testid="`k8s-pod-container-select-${item.namespace ?? 'default'}-${item.name}`"
+                    @change="setChosenContainer(item, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option v-for="c in item.containers" :key="c" :value="c">{{ c }}</option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`k8s-pod-logs-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="emit('open-logs', toWorkloadSummary(item), chosenContainer(item))"
+                  >
+                    Logs
+                  </button>
+                  <button
+                    v-if="isOperatorOrHigher"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :data-testid="`k8s-pod-exec-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="emit('open-exec', toWorkloadSummary(item), chosenContainer(item))"
+                  >
+                    Exec
+                  </button>
+                  <UDropdownMenu :items="podMenuItems(item)" :content="{ align: 'end', sideOffset: 6 }" :ui="MENU_UI">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-xs icon-btn"
+                      :aria-label="`Actions for ${item.name}`"
+                      :data-testid="`wl-actions-menu-pod:${item.namespace ?? 'default'}:${item.name}`"
+                    >
+                      <BaseIcon name="lucide:more-vertical" :size="14" />
+                    </button>
+                  </UDropdownMenu>
+                </template>
+                <template v-else>
+                  <button
+                    v-if="isNodeKind && isAdmin"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :data-testid="`k8s-node-cordon-btn-${item.name}`"
+                    @click="cordonTarget = item"
+                  >
+                    {{ item.unschedulable ? 'Uncordon' : 'Cordon' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    @click="emit('inspect', toWorkloadSummary(item))"
+                  >
+                    Inspect
+                  </button>
+                </template>
+
+                <button
+                  v-if="canDeleteItem(item)"
+                  type="button"
+                  class="btn btn-danger btn-xs"
+                  :data-testid="`k8s-delete-btn-${item.namespace ?? '_'}-${item.name}`"
+                  @click="deleteTarget = item"
+                >
+                  Delete
+                </button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <K8sExplorerGuardModal
+      :delete-target="deleteTarget"
+      :cordon-target="cordonTarget"
+      :cluster-id="resolvedClusterId || clusterId"
+      :require-four-eyes="requireFourEyes"
+      @close-delete="deleteTarget = null"
+      @close-cordon="cordonTarget = null"
+      @completed="handleGuardCompleted"
+    />
+  </section>
+</template>
+
+<style scoped>
+.k8s-explorer-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.explorer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.kind-pill-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.kind-pill { height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-secondary); font-size: var(--text-caption); font-weight: 500; cursor: pointer; transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease; }
+.kind-pill:hover { color: var(--text-primary); border-color: var(--color-border-strong); }
+.kind-pill.is-active { background-color: var(--bg-pill-sky); color: var(--fg-pill-sky); border-color: var(--border-pill-sky); font-weight: 600; }
+.explorer-head-actions { display: inline-flex; align-items: center; gap: 8px; }
+.explorer-skeleton { display: flex; flex-direction: column; gap: 8px; }
+.res-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.res-title-row { display: inline-flex; align-items: center; gap: 6px; }
+.status-cell { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sub-copy { font-size: 11px; color: var(--text-muted); }
+.event-msg-col { max-width: 480px; white-space: normal; word-break: break-word; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; }
+.ctr-select { width: 132px; height: 28px; padding: 0 8px; font-size: 12px; }
+.redacted-chip { display: inline-block; padding: 0 5px; margin: 0 2px; border-radius: var(--rounded-xs); background-color: var(--bg-pill-amber); color: var(--fg-pill-amber); border: 1px solid var(--border-pill-amber); font-weight: 600; }
+</style>

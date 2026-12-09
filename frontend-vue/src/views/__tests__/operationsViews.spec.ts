@@ -486,6 +486,20 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     const wrapper = mount(AppShell, { global: { plugins: [router, ui] }, attachTo: document.body });
     await flushPromises();
 
+    const submitStepUpModal = async (code: string) => {
+      await flushPromises();
+      await nextTick();
+      const otpInput = document.body.querySelector<HTMLInputElement>('#step-up-totp-code');
+      expect(otpInput).not.toBeNull();
+      if (otpInput) {
+        otpInput.value = code;
+        otpInput.dispatchEvent(new Event('input'));
+      }
+      await nextTick();
+      otpInput?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+      await flushPromises();
+    };
+
     const dockerExecMenu = await openDropdownMenu(
       wrapper.find('[data-testid="wl-actions-menu-container:n-1:web-1"]').element,
     );
@@ -493,7 +507,7 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(execItem).toBeDefined();
     execItem?.click();
     execItem?.click();
-    await flushPromises();
+    await submitStepUpModal('112233');
 
     const execWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/workloads/docker/web-1/exec'));
     expect(execWs).toBeDefined();
@@ -523,10 +537,12 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     await nextTick();
     expect(wrapper.find('.terminal-dock canvas').exists()).toBe(true);
 
-    // Disconnect and reconnect fetches fresh ws-ticket via onReconnect
+    // Disconnect and reconnect fetches fresh ws-ticket via onReconnect (requiring Step-Up 2FA)
     terminalStore.disconnectTab('exec:container:n-1:web-1');
     await nextTick();
-    await terminalStore.reconnectTab('exec:container:n-1:web-1');
+    const reconnectPromise = terminalStore.reconnectTab('exec:container:n-1:web-1');
+    await submitStepUpModal('445566');
+    await reconnectPromise;
     await flushPromises();
     expect(execWsPayloads.filter((p) => p.target_id === 'web-1')).toHaveLength(2);
 
@@ -539,19 +555,13 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     const k8sExecItem = k8sExecMenu.find((el) => el.textContent?.trim() === 'Exec WS');
     expect(k8sExecItem).toBeDefined();
     k8sExecItem?.click();
-    await flushPromises();
-    await nextTick();
-    const otpInput = document.body.querySelector<HTMLInputElement>('#step-up-totp-code');
-    expect(otpInput).not.toBeNull();
-    if (otpInput) {
-      otpInput.value = '998877';
-      otpInput.dispatchEvent(new Event('input'));
-    }
-    await nextTick();
-    otpInput?.closest('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
-    await flushPromises();
+    await submitStepUpModal('998877');
 
-    expect(execStepUpPayloads).toEqual([{ totp_code: '998877', action: 'workload.exec', target_id: 'pod:app-ns:web-0' }]);
+    expect(execStepUpPayloads).toEqual([
+      { totp_code: '112233', action: 'workload.exec', target_id: 'web-1' },
+      { totp_code: '445566', action: 'workload.exec', target_id: 'web-1' },
+      { totp_code: '998877', action: 'workload.exec', target_id: 'pod:app-ns:web-0' },
+    ]);
     const k8sWs = MockWebSocket.instances.find((s) => s.url.includes('/api/v1/workloads/k8s/'));
     expect(k8sWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.exec-ticket-k8s']);
     wrapper.unmount();

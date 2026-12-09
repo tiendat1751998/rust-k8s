@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
-import { computeCanonicalSha256Hex, validateOptionalApprovalUuid } from '@/api/approvals';
+import { validateOptionalApprovalUuid } from '@/api/approvals';
 import {
   buildHelmRollbackApprovalHelper,
   buildHelmUninstallApprovalHelper,
@@ -17,12 +17,12 @@ import { useAppStore } from '@/stores/appStore';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import {
   formatRelativeTime,
   helmStatusLabel,
   helmStatusTone,
   isAbortError,
-  truncateDigest,
 } from '@/utils/format';
 
 const props = withDefaults(
@@ -50,10 +50,8 @@ type DrawerTab = 'overview' | 'values' | 'manifest' | 'revisions';
 const app = useAppStore();
 const uid = useId();
 const rbTitleId = `helm-rb-title-${uid}`;
-const rbAprId = `helm-rb-apr-${uid}`;
 const unTitleId = `helm-un-title-${uid}`;
 const unKeepId = `helm-un-keep-${uid}`;
-const unAprId = `helm-un-apr-${uid}`;
 
 const activeTab = ref<DrawerTab>('overview');
 const loading = ref(false);
@@ -75,15 +73,10 @@ const uninstallApprovalId = ref('');
 const uninstallSubmitting = ref(false);
 const uninstallError = ref<string | null>(null);
 
-const helperExpanded = ref(false);
-const helperSha256 = ref<string | null>(null);
-const copiedField = ref<'json' | 'sha' | null>(null);
-
 let detailAbort: AbortController | null = null;
 let diffAbort: AbortController | null = null;
 let loadEpoch = 0;
 let awaitingStepUp = false;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 const cleanClusterId = computed(() =>
   props.clusterId && props.clusterId !== 'all' ? props.clusterId : undefined,
@@ -116,17 +109,12 @@ const uninstallHelper = computed(() => {
   });
 });
 
-const activeHelper = computed(() => rollbackHelper.value ?? uninstallHelper.value);
+const rollbackPayload = computed<Record<string, unknown> | null>(() =>
+  rollbackHelper.value ? (JSON.parse(rollbackHelper.value.canonical_json) as Record<string, unknown>) : null,
+);
 
-watch(
-  () => activeHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr) {
-      helperSha256.value = null;
-      return;
-    }
-    helperSha256.value = await computeCanonicalSha256Hex(JSON.parse(jsonStr) as Record<string, unknown>);
-  },
+const uninstallPayload = computed<Record<string, unknown> | null>(() =>
+  uninstallHelper.value ? (JSON.parse(uninstallHelper.value.canonical_json) as Record<string, unknown>) : null,
 );
 
 async function loadReleaseDetail(): Promise<void> {
@@ -168,7 +156,6 @@ function closeSubModals(): void {
   uninstallKeepHistory.value = false;
   uninstallApprovalId.value = '';
   uninstallError.value = null;
-  helperExpanded.value = false;
 }
 
 watch(
@@ -195,7 +182,6 @@ onUnmounted(() => {
   loadEpoch += 1;
   detailAbort?.abort();
   diffAbort?.abort();
-  if (copyTimer) clearTimeout(copyTimer);
   closeSubModals();
 });
 
@@ -231,7 +217,6 @@ function openRollbackModal(revision: number): void {
   rollbackTargetRev.value = revision;
   rollbackApprovalId.value = '';
   rollbackError.value = null;
-  helperExpanded.value = false;
 }
 
 function openUninstallModal(): void {
@@ -240,21 +225,6 @@ function openUninstallModal(): void {
   uninstallKeepHistory.value = false;
   uninstallApprovalId.value = '';
   uninstallError.value = null;
-  helperExpanded.value = false;
-}
-
-async function copyHelperText(field: 'json' | 'sha', text: string | null | undefined): Promise<void> {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedField.value = field;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
-  }
 }
 
 async function submitRollback(): Promise<void> {
@@ -565,42 +535,18 @@ async function submitUninstall(): Promise<void> {
             </div>
           </div>
 
-          <div class="field-group">
-            <label :for="rbAprId" class="field-label">
-              4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required by Policy' : ' — Optional UUID' }})
-            </label>
-            <input
-              :id="rbAprId"
-              v-model="rollbackApprovalId"
-              data-testid="helm-rollback-approval-input"
-              type="text"
-              class="input font-mono"
-              placeholder="01935a7b-4f10-7000-8000-000000000088"
-              :disabled="rollbackSubmitting"
-            />
-            <span v-if="rollbackApprovalError" class="field-err">{{ rollbackApprovalError }}</span>
-          </div>
-
-          <div v-if="rollbackHelper" class="helper-wrap">
-            <button type="button" class="btn btn-ghost btn-xs" @click="helperExpanded = !helperExpanded">
-              {{ helperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper
-            </button>
-            <div v-if="helperExpanded" class="helper-payload">
-              <div class="helper-row">
-                <span>Action: <code>{{ rollbackHelper.action_kind }}</code></span>
-                <span>Target: <code>{{ rollbackHelper.target_id }}</code></span>
-              </div>
-              <pre class="helper-json font-mono">{{ rollbackHelper.canonical_json }}</pre>
-              <div class="helper-actions">
-                <button type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('json', rollbackHelper.canonical_json)">
-                  {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                </button>
-                <button v-if="helperSha256" type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('sha', helperSha256)">
-                  {{ copiedField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(helperSha256, 10)})` }}
-                </button>
-              </div>
-            </div>
-          </div>
+          <FourEyesApprovalBar
+            v-if="rollbackHelper"
+            v-model="rollbackApprovalId"
+            :action-kind="rollbackHelper.action_kind"
+            :target-id="rollbackHelper.target_id"
+            :target-label="`${release.namespace}/${release.name} → v${rollbackTargetRev}`"
+            :payload="rollbackPayload"
+            :mandatory="requireFourEyes"
+            input-test-id="helm-rollback-approval-input"
+            toggle-helper-test-id="helm-rollback-toggle-helper"
+            :disabled="rollbackSubmitting"
+          />
 
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" :disabled="rollbackSubmitting" @click="closeSubModals">Cancel</button>
@@ -650,42 +596,18 @@ async function submitUninstall(): Promise<void> {
             <span>Keep release revision history (<code>--keep-history</code>)</span>
           </label>
 
-          <div class="field-group">
-            <label :for="unAprId" class="field-label">
-              4-Eyes Approval Request ID (X-Approval-Request-Id{{ requireFourEyes ? ' — Required by Policy' : ' — Optional UUID' }})
-            </label>
-            <input
-              :id="unAprId"
-              v-model="uninstallApprovalId"
-              data-testid="helm-uninstall-approval-input"
-              type="text"
-              class="input font-mono"
-              placeholder="01935a7b-4f10-7000-8000-000000000088"
-              :disabled="uninstallSubmitting"
-            />
-            <span v-if="uninstallApprovalError" class="field-err">{{ uninstallApprovalError }}</span>
-          </div>
-
-          <div v-if="uninstallHelper" class="helper-wrap">
-            <button type="button" class="btn btn-ghost btn-xs" @click="helperExpanded = !helperExpanded">
-              {{ helperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper
-            </button>
-            <div v-if="helperExpanded" class="helper-payload">
-              <div class="helper-row">
-                <span>Action: <code>{{ uninstallHelper.action_kind }}</code></span>
-                <span>Target: <code>{{ uninstallHelper.target_id }}</code></span>
-              </div>
-              <pre class="helper-json font-mono">{{ uninstallHelper.canonical_json }}</pre>
-              <div class="helper-actions">
-                <button type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('json', uninstallHelper.canonical_json)">
-                  {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                </button>
-                <button v-if="helperSha256" type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('sha', helperSha256)">
-                  {{ copiedField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(helperSha256, 10)})` }}
-                </button>
-              </div>
-            </div>
-          </div>
+          <FourEyesApprovalBar
+            v-if="uninstallHelper"
+            v-model="uninstallApprovalId"
+            :action-kind="uninstallHelper.action_kind"
+            :target-id="uninstallHelper.target_id"
+            :target-label="`${release.namespace}/${release.name}`"
+            :payload="uninstallPayload"
+            :mandatory="requireFourEyes"
+            input-test-id="helm-uninstall-approval-input"
+            toggle-helper-test-id="helm-uninstall-toggle-helper"
+            :disabled="uninstallSubmitting"
+          />
 
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" :disabled="uninstallSubmitting" @click="closeSubModals">Cancel</button>
@@ -748,12 +670,6 @@ async function submitUninstall(): Promise<void> {
 }
 .warn-banner p { margin-top: 4px; }
 .check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
-.field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
-.helper-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-.helper-payload { width: 100%; padding: 8px 12px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); display: flex; flex-direction: column; gap: 8px; }
-.helper-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--text-secondary); }
-.helper-json { margin: 0; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
-.helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 767.98px) {
   .diff-panes { grid-template-columns: 1fr; }

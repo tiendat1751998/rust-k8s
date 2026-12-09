@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
-import { computeCanonicalSha256Hex, validateOptionalApprovalUuid } from '@/api/approvals';
+import { validateOptionalApprovalUuid } from '@/api/approvals';
 import type { ClusterSummaryDto } from '@/api/hosts';
 import {
   applyK8sManifest,
@@ -9,13 +9,15 @@ import {
   diffK8sManifest,
   MAX_K8S_MANIFEST_BYTES,
   MAX_K8S_MULTI_DOCS,
+  NIL_CLUSTER_UUID,
   type K8sDiffResponse,
   type K8sManifestDiffDocDto,
 } from '@/api/k8sExtended';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import { isAbortError, k8sDiffActionLabel, truncateDigest } from '@/utils/format';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import { isAbortError, k8sDiffActionLabel } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const modalSelectUi = { ...MODAL_SELECT_UI };
@@ -61,8 +63,6 @@ const titleId = `k8s-apply-title-${uid}`;
 const clusterSelectId = `k8s-apply-cls-${uid}`;
 const nsInputId = `k8s-apply-ns-${uid}`;
 const manifestId = `k8s-apply-yaml-${uid}`;
-const approvalInputId = `k8s-apply-apr-${uid}`;
-const approvalErrId = `k8s-apply-apr-err-${uid}`;
 
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 const targetClusterId = ref('');
@@ -72,16 +72,12 @@ const approvalRequestId = ref('');
 const diffResult = ref<K8sDiffResponse | null>(null);
 const diffFingerprint = ref('');
 const expandedDiffDocs = ref<Record<string, boolean>>({});
-const helperExpanded = ref(false);
-const helperSha256 = ref<string | null>(null);
-const copiedField = ref<'json' | 'sha' | null>(null);
 
 const diffing = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 
 let diffController: AbortController | null = null;
-let copyTimer: ReturnType<typeof setTimeout> | null = null;
 let awaitingStepUp = false;
 let previousFocused: HTMLElement | null = null;
 
@@ -151,16 +147,10 @@ const approvalHelper = computed(() => {
   });
 });
 
-watch(
-  () => approvalHelper.value?.canonical_json,
-  async (jsonStr) => {
-    if (!jsonStr) {
-      helperSha256.value = null;
-      return;
-    }
-    helperSha256.value = await computeCanonicalSha256Hex(JSON.parse(jsonStr) as Record<string, unknown>);
-  },
-);
+const approvalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!approvalHelper.value) return null;
+  return JSON.parse(approvalHelper.value.canonical_json) as Record<string, unknown>;
+});
 
 function docKey(doc: K8sManifestDiffDocDto, idx: number): string {
   return `${idx}:${doc.kind}:${doc.namespace ?? '_cluster'}:${doc.name}`;
@@ -178,20 +168,6 @@ function toggleDocPreview(key: string): void {
     ...expandedDiffDocs.value,
     [key]: !expandedDiffDocs.value[key],
   };
-}
-
-async function copyHelperText(field: 'json' | 'sha', text: string | null | undefined): Promise<void> {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedField.value = field;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copiedField.value = null;
-    }, 2000);
-  } catch {
-    errorMessage.value = 'Clipboard copy unavailable in this browser context.';
-  }
 }
 
 function handleClose(): void {
@@ -222,7 +198,6 @@ watch(
       diffResult.value = null;
       diffFingerprint.value = '';
       expandedDiffDocs.value = {};
-      helperExpanded.value = false;
       errorMessage.value = null;
       window.addEventListener('keydown', onKeydown);
       await nextTick();
@@ -243,7 +218,6 @@ watch(
 
 onUnmounted(() => {
   diffController?.abort();
-  if (copyTimer) clearTimeout(copyTimer);
   window.removeEventListener('keydown', onKeydown);
   if (awaitingStepUp) {
     awaitingStepUp = false;
@@ -301,7 +275,7 @@ async function submitApply(): Promise<void> {
   try {
     let stepUpToken: string | undefined;
     if (isPrivileged.value) {
-      const targetCid = cleanCluster ?? '00000000-0000-0000-0000-000000000000';
+      const targetCid = cleanCluster ?? NIL_CLUSTER_UUID;
       awaitingStepUp = true;
       try {
         const token = await app.requestStepUp({
@@ -473,56 +447,18 @@ async function submitApply(): Promise<void> {
             </div>
           </div>
 
-          <div v-if="isPrivileged" class="four-eyes-box">
-            <div class="field-group">
-              <label :for="approvalInputId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="approvalInputId"
-                v-model="approvalRequestId"
-                data-testid="k8s-apply-approval-input"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000088"
-                autocomplete="off"
-                :disabled="submitting"
-                :aria-invalid="Boolean(approvalError)"
-                :aria-describedby="approvalError ? approvalErrId : undefined"
-              />
-              <span v-if="approvalError" :id="approvalErrId" class="field-err">{{ approvalError }}</span>
-            </div>
-
-            <div v-if="approvalHelper" class="helper-wrap">
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                @click="helperExpanded = !helperExpanded"
-              >
-                {{ helperExpanded ? 'Hide' : 'Show' }} Canonical 4-Eyes Payload Helper
-              </button>
-              <div v-if="helperExpanded" class="helper-payload">
-                <div class="helper-row">
-                  <span>Action: <code>{{ approvalHelper.action_kind }}</code></span>
-                  <span>Target: <code>{{ approvalHelper.target_id }}</code></span>
-                </div>
-                <pre class="helper-json font-mono">{{ approvalHelper.canonical_json }}</pre>
-                <div class="helper-actions">
-                  <button type="button" class="btn btn-secondary btn-xs" @click="copyHelperText('json', approvalHelper.canonical_json)">
-                    {{ copiedField === 'json' ? 'Copied JSON' : 'Copy Canonical JSON' }}
-                  </button>
-                  <button
-                    v-if="helperSha256"
-                    type="button"
-                    class="btn btn-secondary btn-xs"
-                    @click="copyHelperText('sha', helperSha256)"
-                  >
-                    {{ copiedField === 'sha' ? 'Copied SHA-256' : `Copy SHA-256 (${truncateDigest(helperSha256, 10)})` }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <FourEyesApprovalBar
+            v-if="isPrivileged && approvalHelper"
+            v-model="approvalRequestId"
+            :action-kind="approvalHelper.action_kind"
+            :target-id="approvalHelper.target_id"
+            :target-label="`${namespace.trim() || 'default'} manifest`"
+            :payload="approvalPayload"
+            :mandatory="requireFourEyes"
+            input-test-id="k8s-apply-approval-input"
+            toggle-helper-test-id="k8s-apply-toggle-helper"
+            :disabled="submitting"
+          />
 
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" :disabled="submitting || diffing" @click="handleClose">

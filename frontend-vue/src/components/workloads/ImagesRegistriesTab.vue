@@ -1,22 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import {
-  buildApprovalHelper,
-  deleteDockerImage,
-  listDockerImages,
-  pruneDockerImages,
-  pullDockerImage,
-  validateOptionalApprovalUuid,
-  type DockerImageDto,
+  buildApprovalHelper, deleteDockerImage, listDockerImages, pruneDockerImages, pullDockerImage,
+  validateOptionalApprovalUuid, type DockerImageDto,
 } from '@/api/workloads';
 import {
-  createRegistry,
-  deleteRegistry,
-  updateRegistry,
-  validateRegistryName,
-  validateRegistrySecret,
-  validateRegistryServerAddress,
-  validateRegistryUsername,
+  createRegistry, deleteRegistry, updateRegistry, validateRegistryName,
+  validateRegistrySecret, validateRegistryServerAddress, validateRegistryUsername,
   type ContainerRegistryDto,
 } from '@/api/registries';
 import type { HostSummaryDto } from '@/api/hosts';
@@ -27,42 +17,30 @@ import OperationalTable, { type TableColumn } from '@/components/common/Operatio
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import { formatBytes, formatRelativeTime, isAbortError, truncateDigest } from '@/utils/format';
 import { MODAL_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const modalSelectUi = { ...MODAL_SELECT_UI };
 const pageSelectUi = { ...PAGE_SELECT_UI };
-
 const PUBLIC_REG_SENTINEL = '__public__';
+const IMG_ACTION_KIND = { REMOVE: 'remove_image', PRUNE: 'prune_images' } as const;
 
 export type ImagesSubMode = 'registries' | 'images';
-
 type ImageDestructiveAction =
-  | { kind: 'remove_image'; imageId: string; label: string }
-  | { kind: 'prune_images' };
+  | { kind: typeof IMG_ACTION_KIND.REMOVE; imageId: string; label: string }
+  | { kind: typeof IMG_ACTION_KIND.PRUNE };
 
 const props = withDefaults(
   defineProps<{
-    dockerNodes: HostSummaryDto[];
-    registries: ContainerRegistryDto[];
-    registriesLoading: boolean;
-    registriesError: string | null;
-    isAdmin: boolean;
-    isOperatorOrHigher: boolean;
-    requireFourEyes?: boolean;
-    workspaceId: string;
+    dockerNodes: HostSummaryDto[]; registries: ContainerRegistryDto[];
+    registriesLoading: boolean; registriesError: string | null;
+    isAdmin: boolean; isOperatorOrHigher: boolean; requireFourEyes?: boolean; workspaceId: string;
   }>(),
-  {
-    requireFourEyes: false,
-  },
+  { requireFourEyes: false },
 );
 
-const emit = defineEmits<{
-  'registries-changed': [];
-  notice: [message: string];
-  error: [message: string];
-  'update:subMode': [mode: ImagesSubMode];
-}>();
+const emit = defineEmits<{ 'registries-changed': []; notice: [message: string]; error: [message: string]; 'update:subMode': [mode: ImagesSubMode] }>();
 
 const app = useAppStore();
 const uid = useId();
@@ -73,16 +51,13 @@ const regUserId = `reg-user-${uid}`;
 const regSecId = `reg-sec-${uid}`;
 const regTlsId = `reg-tls-${uid}`;
 const regClrId = `reg-clr-${uid}`;
-const regAprId = `reg-apr-${uid}`;
 const regDelTitleId = `reg-del-t-${uid}`;
-const regDelAprId = `reg-del-apr-${uid}`;
 const pullTitleId = `pull-t-${uid}`;
 const pullImgId = `pull-img-${uid}`;
 const pullRegId = `pull-reg-${uid}`;
 const imgConfTitleId = `img-cf-t-${uid}`;
 const imgForceId = `img-frc-${uid}`;
 const imgDangId = `img-dng-${uid}`;
-const imgAprId = `img-apr-${uid}`;
 
 const subMode = ref<ImagesSubMode>('registries');
 const selectedNodeId = ref('');
@@ -221,10 +196,38 @@ const pullImageErr = computed(() => {
   return null;
 });
 
+const regApprovalTargetId = computed(() =>
+  editingRegistry.value ? editingRegistry.value.id : regName.value.trim(),
+);
+
+const regApprovalPayload = computed<Record<string, unknown> | null>(() => {
+  if (!regRequiresPrivilegedGate.value) return null;
+  if (editingRegistry.value) {
+    return {
+      registry_id: editingRegistry.value.id,
+      server_address: regAddr.value.trim(),
+      username: regUser.value.trim() || null,
+      tls_verify: regTlsVerify.value,
+      rotated_secret: regSecret.value.length > 0,
+      cleared_credentials: regClearCreds.value,
+    };
+  }
+  return {
+    name: regName.value.trim(),
+    server_address: regAddr.value.trim(),
+    username: regUser.value.trim() || null,
+    tls_verify: false,
+  };
+});
+
+const regDeleteApprovalPayload = computed<Record<string, unknown> | null>(() =>
+  deletingRegistry.value ? { registry_id: deletingRegistry.value.id } : null,
+);
+
 const imgConfirmHelper = computed(() => {
   const act = pendingImageAction.value;
   if (!act || !selectedNodeId.value) return null;
-  if (act.kind === 'remove_image') {
+  if (act.kind === IMG_ACTION_KIND.REMOVE) {
     return buildApprovalHelper('docker.image.remove', `${selectedNodeId.value}:${act.imageId}`, {
       node_id: selectedNodeId.value,
       image_id: act.imageId,
@@ -236,6 +239,10 @@ const imgConfirmHelper = computed(() => {
     dangling_only: imgDanglingOnly.value,
   });
 });
+
+const imgConfirmPayload = computed<Record<string, unknown> | null>(() =>
+  imgConfirmHelper.value ? (JSON.parse(imgConfirmHelper.value.canonical_json) as Record<string, unknown>) : null,
+);
 
 function formatImageCreated(epochSecs: number): string {
   if (!Number.isFinite(epochSecs) || epochSecs <= 0) return '--';
@@ -309,52 +316,28 @@ function closeRegModal(): void {
 
 function openDeleteRegistry(reg: ContainerRegistryDto): void {
   if (!props.isAdmin) return;
-  deletingRegistry.value = reg;
-  regDeleteApprovalId.value = '';
-  regDeleteError.value = null;
+  deletingRegistry.value = reg; regDeleteApprovalId.value = ''; regDeleteError.value = null;
 }
-
 function closeDeleteRegistry(): void {
   if (regDeleteSubmitting.value) return;
-  deletingRegistry.value = null;
-  regDeleteError.value = null;
+  deletingRegistry.value = null; regDeleteError.value = null;
 }
-
 function openPullImage(): void {
   if (!props.isOperatorOrHigher || !selectedNodeId.value) return;
-  pullImageRef.value = '';
-  pullRegistryId.value = PUBLIC_REG_SENTINEL;
-  pullError.value = null;
-  pullModalOpen.value = true;
+  pullImageRef.value = ''; pullRegistryId.value = PUBLIC_REG_SENTINEL; pullError.value = null; pullModalOpen.value = true;
 }
-
 function closePullImage(): void {
   if (pullSubmitting.value) return;
-  pullModalOpen.value = false;
-  pullError.value = null;
+  pullModalOpen.value = false; pullError.value = null;
 }
-
 function openImageConfirm(act: ImageDestructiveAction): void {
-  pendingImageAction.value = act;
-  imgForce.value = false;
-  imgDanglingOnly.value = true;
-  imgApprovalId.value = '';
-  imgModalError.value = null;
+  pendingImageAction.value = act; imgForce.value = false; imgDanglingOnly.value = true; imgApprovalId.value = ''; imgModalError.value = null;
 }
-
 function closeImageConfirm(): void {
   if (imgSubmitting.value) return;
-  pendingImageAction.value = null;
-  imgModalError.value = null;
+  pendingImageAction.value = null; imgModalError.value = null;
 }
-
-function openPrimaryAction(): void {
-  if (subMode.value === 'registries') {
-    openCreateRegistry();
-  } else {
-    openPullImage();
-  }
-}
+const openPrimaryAction = (): void => { if (subMode.value === 'registries') openCreateRegistry(); else openPullImage(); };
 
 async function submitRegistryForm(): Promise<void> {
   if (!props.isAdmin || regFormErr.value || regSubmitting.value) return;
@@ -552,103 +535,41 @@ async function submitImageConfirm(): Promise<void> {
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || app.stepUpPrompt) return;
-  if (regModalOpen.value && !regSubmitting.value) {
-    event.preventDefault();
-    closeRegModal();
-  } else if (deletingRegistry.value && !regDeleteSubmitting.value) {
-    event.preventDefault();
-    closeDeleteRegistry();
-  } else if (pullModalOpen.value && !pullSubmitting.value) {
-    event.preventDefault();
-    closePullImage();
-  } else if (pendingImageAction.value && !imgSubmitting.value) {
-    event.preventDefault();
-    closeImageConfirm();
-  }
+  if (regModalOpen.value && !regSubmitting.value) { event.preventDefault(); closeRegModal(); }
+  else if (deletingRegistry.value && !regDeleteSubmitting.value) { event.preventDefault(); closeDeleteRegistry(); }
+  else if (pullModalOpen.value && !pullSubmitting.value) { event.preventDefault(); closePullImage(); }
+  else if (pendingImageAction.value && !imgSubmitting.value) { event.preventDefault(); closeImageConfirm(); }
 }
 
 watch(
   () => props.dockerNodes,
   (nodes) => {
-    if (nodes.length === 0) {
-      selectedNodeId.value = '';
-      images.value = [];
-      return;
-    }
-    if (!nodes.some((n) => n.id === selectedNodeId.value)) {
-      selectedNodeId.value = pickPreferredNodeId(nodes);
-    }
+    if (nodes.length === 0) { selectedNodeId.value = ''; images.value = []; return; }
+    if (!nodes.some((n) => n.id === selectedNodeId.value)) selectedNodeId.value = pickPreferredNodeId(nodes);
   },
   { immediate: true },
 );
-
-watch(selectedNodeId, () => {
-  void loadImages();
-});
-
+watch(selectedNodeId, () => { void loadImages(); });
 watch(
   () => props.workspaceId,
   () => {
-    requestEpoch += 1;
-    controller?.abort();
-    images.value = [];
-    search.value = '';
-    imagesError.value = null;
-    wipeTransientSecret();
-    regModalOpen.value = false;
-    deletingRegistry.value = null;
-    pullModalOpen.value = false;
-    pendingImageAction.value = null;
+    requestEpoch += 1; controller?.abort(); images.value = []; search.value = ''; imagesError.value = null;
+    wipeTransientSecret(); regModalOpen.value = false; deletingRegistry.value = null; pullModalOpen.value = false; pendingImageAction.value = null;
     selectedNodeId.value = pickPreferredNodeId(props.dockerNodes);
-    if (awaitingStepUp) {
-      awaitingStepUp = false;
-      app.cancelStepUp();
-    }
-    if (selectedNodeId.value) {
-      void loadImages();
-    }
+    if (awaitingStepUp) { awaitingStepUp = false; app.cancelStepUp(); }
+    if (selectedNodeId.value) void loadImages();
   },
 );
-
 watch(
-  () =>
-    Boolean(
-      regModalOpen.value || deletingRegistry.value || pullModalOpen.value || pendingImageAction.value,
-    ),
-  (hasModal) => {
-    if (hasModal) {
-      window.addEventListener('keydown', onKeydown);
-    } else {
-      window.removeEventListener('keydown', onKeydown);
-    }
-  },
+  () => Boolean(regModalOpen.value || deletingRegistry.value || pullModalOpen.value || pendingImageAction.value),
+  (hasModal) => { if (hasModal) window.addEventListener('keydown', onKeydown); else window.removeEventListener('keydown', onKeydown); },
 );
-
-onMounted(() => {
-  if (selectedNodeId.value) {
-    void loadImages();
-  }
-});
-
+onMounted(() => { if (selectedNodeId.value) void loadImages(); });
 onUnmounted(() => {
-  requestEpoch += 1;
-  controller?.abort();
-  wipeTransientSecret();
-  window.removeEventListener('keydown', onKeydown);
-  if (awaitingStepUp) {
-    awaitingStepUp = false;
-    app.cancelStepUp();
-  }
+  requestEpoch += 1; controller?.abort(); wipeTransientSecret(); window.removeEventListener('keydown', onKeydown);
+  if (awaitingStepUp) { awaitingStepUp = false; app.cancelStepUp(); }
 });
-
-defineExpose({
-  subMode,
-  selectedNodeId,
-  openPrimaryAction,
-  openCreateRegistry,
-  openPullImage,
-  refreshImages: loadImages,
-});
+defineExpose({ subMode, selectedNodeId, openPrimaryAction, openCreateRegistry, openPullImage, refreshImages: loadImages });
 </script>
 
 <template>
@@ -946,23 +867,17 @@ defineExpose({
               </span>
             </div>
 
-            <div v-if="regRequiresPrivilegedGate" class="field-group">
-              <label :for="regAprId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="regAprId"
-                v-model="regApprovalId"
-                data-testid="registry-approval-id-input"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="regSubmitting"
-                :aria-invalid="Boolean(regAprErr)"
-              />
-              <span v-if="regAprErr" class="field-err">{{ regAprErr }}</span>
-            </div>
+            <FourEyesApprovalBar
+              v-if="regRequiresPrivilegedGate"
+              v-model="regApprovalId"
+              action-kind="registry.mutate"
+              :target-id="regApprovalTargetId"
+              :target-label="editingRegistry?.name || regName.trim() || 'Registry'"
+              :payload="regApprovalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="registry-approval-id-input"
+              :disabled="regSubmitting"
+            />
 
             <div class="modal-actions">
               <button type="button" class="btn btn-secondary" :disabled="regSubmitting" @click="closeRegModal">Cancel</button>
@@ -997,22 +912,16 @@ defineExpose({
           </div>
 
           <form class="reg-form" data-testid="registry-delete-form" @submit.prevent="submitDeleteRegistry">
-            <div class="field-group">
-              <label :for="regDelAprId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="regDelAprId"
-                v-model="regDeleteApprovalId"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="regDeleteSubmitting"
-                :aria-invalid="Boolean(regDelAprErr)"
-              />
-              <span v-if="regDelAprErr" class="field-err">{{ regDelAprErr }}</span>
-            </div>
+            <FourEyesApprovalBar
+              v-model="regDeleteApprovalId"
+              action-kind="registry.delete"
+              :target-id="deletingRegistry.id"
+              :target-label="deletingRegistry.name"
+              :payload="regDeleteApprovalPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="registry-delete-approval-id-input"
+              :disabled="regDeleteSubmitting"
+            />
 
             <div class="modal-actions">
               <button type="button" class="btn btn-secondary" :disabled="regDeleteSubmitting" @click="closeDeleteRegistry">Cancel</button>
@@ -1096,25 +1005,17 @@ defineExpose({
               <span>Dangling images only</span>
             </label>
 
-            <div class="field-group">
-              <label :for="imgAprId" class="field-label">
-                4-Eyes Approval Request ID{{ requireFourEyes ? ' (Required)' : '' }}
-              </label>
-              <input
-                :id="imgAprId"
-                v-model="imgApprovalId"
-                type="text"
-                class="input font-mono"
-                placeholder="01935a7b-4f10-7000-8000-000000000042"
-                autocomplete="off"
-                :disabled="imgSubmitting"
-                :aria-invalid="Boolean(imgAprErr)"
-              />
-              <span v-if="imgAprErr" class="field-err">{{ imgAprErr }}</span>
-              <span v-if="imgConfirmHelper" class="helper-copy font-mono">
-                {{ imgConfirmHelper.action_kind }} · {{ imgConfirmHelper.target_id }}
-              </span>
-            </div>
+            <FourEyesApprovalBar
+              v-if="imgConfirmHelper"
+              v-model="imgApprovalId"
+              :action-kind="imgConfirmHelper.action_kind"
+              :target-id="imgConfirmHelper.target_id"
+              :target-label="pendingImageAction.kind === IMG_ACTION_KIND.REMOVE ? pendingImageAction.label : imgConfirmHelper.target_id"
+              :payload="imgConfirmPayload"
+              :mandatory="requireFourEyes"
+              input-test-id="image-approval-id-input"
+              :disabled="imgSubmitting"
+            />
 
             <div class="modal-actions">
               <button type="button" class="btn btn-secondary" :disabled="imgSubmitting" @click="closeImageConfirm">Cancel</button>

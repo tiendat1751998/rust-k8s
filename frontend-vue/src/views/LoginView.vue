@@ -360,13 +360,13 @@ onUnmounted(() => {
     @keydown.esc="handleEscape"
   >
     <aside
-      class="login-showcase-panel flex min-w-0 flex-col justify-between gap-4 border-b border-[var(--color-border-subtle)] px-4 py-4 lg:gap-6 lg:border-b-0 lg:border-r lg:px-10 lg:py-8"
+      class="login-showcase-panel flex min-w-0 flex-col justify-between gap-4 border-b border-[var(--color-border-subtle)] px-5 py-5 lg:gap-8 lg:border-b-0 lg:border-r lg:px-12 lg:py-9"
       aria-label="Control plane posture and live health"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="inline-flex items-center gap-3 text-sm text-[var(--text-primary)]">
           <span
-            class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)] shadow-[var(--shadow-nav-active)]"
+            class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-pill-teal)] bg-[var(--bg-pill-teal)] text-[var(--fg-pill-teal)] shadow-[var(--shadow-nav-active)]"
             aria-hidden="true"
           >
             <BaseIcon name="shield" :size="15" />
@@ -395,28 +395,32 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="hidden max-w-[500px] flex-col gap-6 lg:flex">
+      <div class="hidden max-w-[520px] flex-col gap-7 lg:flex">
         <div class="flex flex-col gap-3">
-          <span
-            class="inline-flex w-fit items-center gap-2 rounded-full border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)] px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--fg-pill-sky)]"
+          <div
+            class="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--fg-pill-teal)]"
           >
-            Infrastructure Control Plane
-          </span>
+            <span class="status-dot-6px bg-[var(--color-primary)]" aria-hidden="true" />
+            <span>Infrastructure Control Plane</span>
+          </div>
           <h1
-            class="text-[clamp(26px,2.8vw,36px)] font-bold leading-[1.12] tracking-[-0.035em] text-[var(--text-primary)]"
+            class="text-[clamp(28px,3vw,38px)] font-bold leading-[1.08] tracking-[-0.035em] text-[var(--text-primary)]"
           >
             Zero-SSH Infrastructure Control Plane
           </h1>
+          <p class="text-sm leading-relaxed text-[var(--text-secondary)]">
+            Direct outbound WSS telemetry, cluster orchestration, and encrypted disaster recovery across Linux, Docker, and Kubernetes.
+          </p>
         </div>
 
         <section
-          class="overflow-hidden rounded-xl border border-[var(--color-border-strong)] bg-[var(--bg-card-translucent)] shadow-[var(--shadow-elevated)] backdrop-blur-md"
+          class="border-y border-[var(--color-border-subtle)]"
           aria-label="Live Control Plane Probes"
         >
           <header
-            class="flex items-center justify-between border-b border-[var(--color-border-subtle)] bg-[var(--bg-tonal-subtle)] px-4 py-3"
+            class="flex items-center justify-between border-b border-[var(--color-border-row)] py-2.5"
           >
-            <span class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
               Live Subsystem Posture
             </span>
             <span class="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -426,7 +430,7 @@ onUnmounted(() => {
 
           <dl class="m-0 divide-y divide-[var(--color-border-row)]">
             <div
-              class="probe-row flex items-center justify-between gap-3 px-4 py-3 text-xs"
+              class="probe-row flex items-center justify-between gap-3 py-2.5 text-xs"
               :class="{ 'is-probe-online': probeVariant(healthStatus) === 'online' }"
             >
               <dt class="font-mono text-[var(--text-secondary)]">control-plane</dt>
@@ -439,7 +443,7 @@ onUnmounted(() => {
               </dd>
             </div>
             <div
-              class="probe-row flex items-center justify-between gap-3 px-4 py-3 text-xs"
+              class="probe-row flex items-center justify-between gap-3 py-2.5 text-xs"
               :class="{ 'is-probe-online': probeVariant(readiness.postgres) === 'online' }"
             >
               <dt class="font-mono text-[var(--text-secondary)]">postgres</dt>
@@ -452,7 +456,7 @@ onUnmounted(() => {
               </dd>
             </div>
             <div
-              class="probe-row flex items-center justify-between gap-3 px-4 py-3 text-xs"
+              class="probe-row flex items-center justify-between gap-3 py-2.5 text-xs"
               :class="{ 'is-probe-online': probeVariant(readiness.tunnel_hub) === 'online' }"
             >
               <dt class="font-mono text-[var(--text-secondary)]">tunnel_hub</dt>
@@ -467,30 +471,25 @@ onUnmounted(() => {
           </dl>
         </section>
 
-        <div class="grid grid-cols-2 gap-3" aria-label="Control Plane Capabilities">
-          <div
-            class="flex items-center gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-card-translucent)] px-3 py-2 text-xs font-medium text-[var(--text-primary)]"
-          >
-            <BaseIcon name="terminal" :size="14" class="shrink-0 text-[var(--color-primary-hover)]" />
-            <span class="font-mono">Zero-SSH WSS</span>
+        <div
+          class="grid grid-cols-2 gap-x-6 gap-y-2.5 text-xs font-medium text-[var(--text-secondary)]"
+          aria-label="Control Plane Capabilities"
+        >
+          <div class="flex items-center gap-2.5">
+            <BaseIcon name="terminal" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+            <span class="font-mono text-[var(--text-primary)]">Zero-SSH WSS</span>
           </div>
-          <div
-            class="flex items-center gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-card-translucent)] px-3 py-2 text-xs font-medium text-[var(--text-primary)]"
-          >
-            <BaseIcon name="database" :size="14" class="shrink-0 text-[var(--color-accent-teal)]" />
-            <span class="font-mono">PG16 FORCE-RLS</span>
+          <div class="flex items-center gap-2.5">
+            <BaseIcon name="database" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+            <span class="font-mono text-[var(--text-primary)]">PG16 FORCE-RLS</span>
           </div>
-          <div
-            class="flex items-center gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-card-translucent)] px-3 py-2 text-xs font-medium text-[var(--text-primary)]"
-          >
-            <BaseIcon name="cpu" :size="14" class="shrink-0 text-[var(--color-primary-hover)]" />
-            <span class="font-mono">Pure-Rust Zero-C</span>
+          <div class="flex items-center gap-2.5">
+            <BaseIcon name="cpu" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+            <span class="font-mono text-[var(--text-primary)]">Pure-Rust Zero-C</span>
           </div>
-          <div
-            class="flex items-center gap-2 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--bg-card-translucent)] px-3 py-2 text-xs font-medium text-[var(--text-primary)]"
-          >
-            <BaseIcon name="wrench" :size="14" class="shrink-0 text-[var(--color-accent-teal)]" />
-            <span class="font-mono">K8s Node Rescue</span>
+          <div class="flex items-center gap-2.5">
+            <BaseIcon name="wrench" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+            <span class="font-mono text-[var(--text-primary)]">K8s Node Rescue</span>
           </div>
         </div>
       </div>
@@ -504,12 +503,15 @@ onUnmounted(() => {
       </footer>
     </aside>
 
-    <div class="flex items-center justify-center bg-[var(--bg-canvas)] p-4 sm:p-8">
+    <div class="flex items-center justify-center bg-[var(--bg-canvas)] p-6 sm:p-10">
       <main
-        class="card flex w-full max-w-[430px] flex-col gap-5 rounded-2xl border-[var(--color-border-strong)] bg-[var(--bg-card)] p-6 shadow-[var(--shadow-drawer)] sm:p-8"
+        class="card flex w-full max-w-[432px] flex-col gap-6 rounded-2xl border-[var(--color-border-strong)] bg-[var(--bg-card)] p-7 shadow-[var(--shadow-elevated)] sm:p-9"
       >
         <header>
-          <h2 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--text-muted)]">
+            Operator Console
+          </span>
+          <h2 class="mt-1 text-xl font-semibold tracking-tight text-[var(--text-primary)]">
             {{
               step === 'credentials'
                 ? 'Sign In to Console'
@@ -603,7 +605,7 @@ onUnmounted(() => {
               for="remember-session"
               class="inline-flex min-h-6 max-md:min-h-11 cursor-pointer items-center gap-2 text-[13px] text-[var(--text-secondary)]"
             >
-              <input id="remember-session" v-model="rememberSession" type="checkbox" class="h-3.5 w-3.5" />
+              <input id="remember-session" v-model="rememberSession" type="checkbox" class="h-3.5 w-3.5 accent-[var(--color-primary)]" />
               <span>Remember session</span>
             </label>
 
@@ -813,8 +815,11 @@ onUnmounted(() => {
 <style scoped>
 .login-showcase-panel {
   background-color: var(--surface-1);
-  background-image: var(--bg-hero-glow), var(--bg-dot-grid);
-  background-size: 100% 100%, 24px 24px;
+  background-image:
+    var(--bg-hero-glow),
+    linear-gradient(to right, var(--color-border-row) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-border-row) 1px, transparent 1px);
+  background-size: 100% 100%, 48px 48px, 48px 48px;
 }
 
 .is-probe-online :deep(.dot-success) {

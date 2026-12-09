@@ -1,5 +1,15 @@
 <script lang="ts">
 export const UPLOT_MAX_POINTS = 720;
+export const NET_SCALE_MIN_MAX_BYTES = 102_400;
+
+export function computeNetScaleRange(
+  _u: unknown,
+  _min: number,
+  max: number | null | undefined,
+): [number, number] {
+  const safeMax = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 0;
+  return [0, Math.max(safeMax * 1.25, NET_SCALE_MIN_MAX_BYTES)];
+}
 </script>
 
 <script setup lang="ts">
@@ -49,7 +59,7 @@ const chartHostRef = ref<HTMLElement | null>(null);
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
-const chartHeight = computed(() => (props.compact ? 110 : 140));
+const chartHeight = computed(() => (props.compact ? 128 : 184));
 
 const normalizedPoints = computed<NormalizedPoint[]>(() => {
   const parsed: NormalizedPoint[] = [];
@@ -115,6 +125,46 @@ function readChartTokens() {
   };
 }
 
+function parseCssColorRgb(rawColor: string): [number, number, number] | null {
+  const trimmed = rawColor.trim();
+  if (!trimmed || trimmed === 'currentColor') return null;
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = Number.parseInt(hex[0] + hex[0], 16);
+      const g = Number.parseInt(hex[1] + hex[1], 16);
+      const b = Number.parseInt(hex[2] + hex[2], 16);
+      return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
+    }
+    return null;
+  }
+  const rgbMatch = trimmed.match(/^rgba?\(\s*(\d{1,3})[\s,]+(\d{1,3})[\s,]+(\d{1,3})/i);
+  if (!rgbMatch) return null;
+  return [Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])];
+}
+
+function buildAreaGradient(
+  u: uPlot,
+  tokenColor: string,
+  topAlpha: number,
+): CanvasGradient | string {
+  const rgb = parseCssColorRgb(tokenColor);
+  if (!rgb) return 'transparent';
+  const [r, g, b] = rgb;
+  const top = Number.isFinite(u.bbox?.top) ? u.bbox.top : 0;
+  const h = Number.isFinite(u.bbox?.height) && u.bbox.height > 0 ? u.bbox.height : chartHeight.value;
+  const grad = u.ctx.createLinearGradient(0, top, 0, top + h);
+  grad.addColorStop(0, `rgb(${r} ${g} ${b} / ${topAlpha})`);
+  grad.addColorStop(1, `rgb(${r} ${g} ${b} / 0)`);
+  return grad;
+}
+
 function buildAlignedData(items: NormalizedPoint[]): uPlot.AlignedData {
   return [
     items.map((p) => p.tsSec),
@@ -167,16 +217,23 @@ function syncChart(forceRebuild = false): void {
 
   destroyPlot();
   const tokens = readChartTokens();
+  const splinePaths = uPlot.paths.spline?.();
   const width = Math.max(240, Math.floor(host.clientWidth || 640));
   const opts: uPlot.Options = {
     width,
     height: chartHeight.value,
     legend: { show: false },
-    cursor: { show: true, x: true, y: true, drag: { x: false, y: false } },
+    cursor: {
+      show: true,
+      x: true,
+      y: true,
+      points: { show: true, size: 6 },
+      drag: { x: false, y: false },
+    },
     scales: {
       x: { time: true },
       pct: { auto: false, range: [0, 100] },
-      net: { auto: true },
+      net: { auto: true, range: computeNetScaleRange },
     },
     series: [
       {},
@@ -185,6 +242,9 @@ function syncChart(forceRebuild = false): void {
         scale: 'pct',
         stroke: tokens.cpu,
         width: 2,
+        points: { show: false },
+        ...(splinePaths ? { paths: splinePaths } : {}),
+        fill: (u) => buildAreaGradient(u, tokens.cpu, 0.2),
         value: (_u, v) => formatPct(v),
       },
       {
@@ -192,6 +252,9 @@ function syncChart(forceRebuild = false): void {
         scale: 'pct',
         stroke: tokens.mem,
         width: 2,
+        points: { show: false },
+        ...(splinePaths ? { paths: splinePaths } : {}),
+        fill: (u) => buildAreaGradient(u, tokens.mem, 0.16),
         value: (_u, v) => formatPct(v),
       },
       {
@@ -199,6 +262,8 @@ function syncChart(forceRebuild = false): void {
         scale: 'pct',
         stroke: tokens.disk,
         width: 2,
+        points: { show: false },
+        ...(splinePaths ? { paths: splinePaths } : {}),
         value: (_u, v) => formatPct(v),
       },
       {
@@ -206,6 +271,8 @@ function syncChart(forceRebuild = false): void {
         scale: 'net',
         stroke: tokens.net,
         width: 1.75,
+        points: { show: false },
+        ...(splinePaths ? { paths: splinePaths } : {}),
         value: (_u, v) => formatRateBytes(v),
       },
     ],
@@ -259,7 +326,7 @@ watch(
 );
 
 watch(
-  () => app.theme,
+  [() => app.theme, () => props.compact],
   async () => {
     await nextTick();
     syncChart(true);
@@ -286,11 +353,11 @@ onUnmounted(() => {
       <div class="trends-title-group">
         <h2 class="trends-title">{{ title }}</h2>
         <div class="trends-stats font-mono">
-          <div class="stat-pill">
+          <div class="trends-stat">
             <span class="stat-k">Connected Agents</span>
             <span class="stat-v">{{ connectedAgents ?? '--' }}</span>
           </div>
-          <div class="stat-pill">
+          <div class="trends-stat">
             <span class="stat-k">Tunnel Health</span>
             <span
               class="stat-v"
@@ -302,7 +369,7 @@ onUnmounted(() => {
               {{ tunnelHealthy === null ? '--' : tunnelHealthy ? 'Healthy' : 'Degraded' }}
             </span>
           </div>
-          <div class="stat-pill">
+          <div class="trends-stat">
             <span class="stat-k">Avg RTT</span>
             <span class="stat-v">{{ formatRttMs(avgRttMs) }}</span>
           </div>
@@ -433,7 +500,7 @@ onUnmounted(() => {
   min-height: 32px;
   gap: 4px;
   padding: 2px;
-  border-radius: 999px;
+  border-radius: var(--rounded-md);
   background-color: var(--bg-field);
   border: 1px solid var(--color-border-subtle);
 }
@@ -441,7 +508,7 @@ onUnmounted(() => {
   height: 26px;
   padding: 0 12px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--rounded-sm);
   background: transparent;
   color: var(--text-secondary);
   font-size: 11px;
@@ -455,16 +522,15 @@ onUnmounted(() => {
   box-shadow: var(--shadow-card-specular);
   font-weight: 600;
 }
-.trends-legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--text-secondary); }
+.trends-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 11px; color: var(--text-secondary); }
 .leg-item {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background-color: var(--bg-card);
-  border: 1px solid var(--color-border-subtle);
-  box-shadow: var(--shadow-xs);
+  gap: 5px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 .leg-k { color: var(--text-muted); }
 .leg-v { color: var(--text-primary); font-weight: 600; }
@@ -473,16 +539,15 @@ onUnmounted(() => {
 .swatch-disk { background-color: var(--chart-disk); }
 .swatch-net { background-color: var(--chart-net); }
 
-.trends-stats { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; }
-.stat-pill {
+.trends-stats { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0; font-size: 11px; }
+.trends-stat {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background-color: var(--bg-card);
-  border: 1px solid var(--color-border-subtle);
+  align-items: baseline;
+  gap: 6px;
+  padding: 0 12px;
+  border-left: 1px solid var(--color-border-subtle);
 }
+.trends-stat:first-child { padding-left: 0; border-left: 0; }
 .stat-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .stat-v { color: var(--text-primary); font-weight: 600; }
 .stat-v.is-ok { color: var(--color-status-online); }
@@ -490,8 +555,8 @@ onUnmounted(() => {
 
 .trends-body { padding: 12px 16px; }
 .desktop-chart { width: 100%; min-width: 0; overflow: hidden; }
-.trends-uplot-host { width: 100%; min-height: 140px; }
-.trends-uplot-host.is-compact { min-height: 110px; }
+.trends-uplot-host { width: 100%; min-height: 184px; }
+.trends-uplot-host.is-compact { min-height: 128px; }
 .trends-uplot-host :deep(.uplot) { width: 100%; font-family: var(--font-mono); color: var(--text-secondary); }
 .mobile-spark-grid { display: none; }
 

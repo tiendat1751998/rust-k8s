@@ -129,7 +129,7 @@ const showChecklistSection = computed(
     <template v-else>
       <div class="onboarding-row">
         <div class="head-left">
-          <span class="onboarding-title">Setup</span>
+          <span class="onboarding-title">Workspace Setup</span>
           <span class="badge badge-neutral font-mono">{{ completedCount }}/{{ totalSteps }}</span>
           <div
             class="progress-track"
@@ -143,26 +143,6 @@ const showChecklistSection = computed(
           </div>
         </div>
 
-        <ol class="onboarding-pills">
-          <li
-            v-for="(step, idx) in steps"
-            :key="step.id"
-            class="step-pill-item"
-            :class="{ 'is-complete': step.completed }"
-          >
-            <router-link :to="step.to" class="step-pill-link" :title="`${step.title}: ${step.description}`">
-              <span class="step-index-pill font-mono" :class="{ 'is-complete': step.completed }">
-                <BaseIcon v-if="step.completed" name="check" :size="11" />
-                <template v-else>{{ idx + 1 }}</template>
-              </span>
-              <span class="step-title truncate">{{ step.title }}</span>
-              <span class="step-status font-mono" :class="{ 'is-complete': step.completed }">
-                {{ step.completed ? 'Completed' : 'Pending' }}
-              </span>
-            </router-link>
-          </li>
-        </ol>
-
         <button
           type="button"
           class="btn btn-ghost btn-xs shrink-0 dismiss-btn"
@@ -174,18 +154,42 @@ const showChecklistSection = computed(
           <span>Dismiss</span>
         </button>
       </div>
+
+      <ol class="onboarding-pills">
+        <li
+          v-for="(step, idx) in steps"
+          :key="step.id"
+          class="step-pill-item"
+          :class="{ 'is-complete': step.completed }"
+        >
+          <router-link :to="step.to" class="step-pill-link">
+            <div class="step-card-top">
+              <span class="step-index-pill font-mono" :class="{ 'is-complete': step.completed }">
+                <BaseIcon v-if="step.completed" name="check" :size="11" />
+                <template v-else>{{ idx + 1 }}</template>
+              </span>
+              <span class="step-status font-mono" :class="{ 'is-complete': step.completed }">
+                {{ step.completed ? 'Completed' : 'Pending' }}
+              </span>
+              <BaseIcon name="arrow-right" :size="13" class="step-arrow" />
+            </div>
+            <span class="step-title">{{ step.title }}</span>
+            <span class="step-desc">{{ step.description }}</span>
+          </router-link>
+        </li>
+      </ol>
     </template>
   </section>
 </template>
 
 <style scoped>
 .onboarding-card {
-  padding: 8px 16px;
+  padding: 0;
   border-radius: var(--rounded-xl);
   background-color: var(--surface-1);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
 
 .onboarding-collapsed {
@@ -193,7 +197,8 @@ const showChecklistSection = computed(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 28px;
+  min-height: 44px;
+  padding: 10px 16px;
   flex-wrap: wrap;
 }
 
@@ -214,26 +219,27 @@ const showChecklistSection = computed(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 28px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border-subtle);
   flex-wrap: wrap;
 }
 
 .head-left {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  gap: 10px;
+  min-width: 0;
 }
 
 .onboarding-title {
-  font-size: var(--text-caption);
+  font-size: var(--text-body-sm);
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
 .progress-track {
-  width: 64px;
+  width: 84px;
   height: 4px;
   border-radius: 999px;
   background-color: var(--bg-meter-track);
@@ -251,41 +257,48 @@ const showChecklistSection = computed(
   list-style: none;
   margin: 0;
   padding: 0;
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background-color: var(--color-border-subtle);
 }
 
 .step-pill-item {
   min-width: 0;
-  max-width: 100%;
+  background-color: var(--surface-1);
+  display: flex;
+}
+
+.step-pill-item.is-complete {
+  background-color: var(--surface-2);
 }
 
 .step-pill-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 12px 0 4px;
-  border-radius: 999px;
-  background-color: var(--bg-card);
-  border: 1px solid var(--color-border-subtle);
-  box-shadow: var(--shadow-xs);
-  transition: background-color 0.14s ease, border-color 0.14s ease;
-  max-width: min(260px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 92px;
+  padding: 14px 16px;
+  background-color: transparent;
+  transition: background-color 0.14s ease;
 }
 
 .step-pill-link:hover {
   background-color: var(--bg-card-hover);
-  border-color: var(--border-glow-sky);
 }
 
-.step-pill-item.is-complete .step-pill-link {
-  border-color: var(--color-badge-agent-border);
-  background-color: var(--color-status-online-bg);
+.step-pill-link:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.step-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .step-index-pill {
@@ -309,73 +322,67 @@ const showChecklistSection = computed(
   color: var(--color-primary-contrast);
 }
 
-.step-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
 .step-status {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background-color: var(--bg-tonal-subtle);
-  font-size: 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--text-muted);
   white-space: nowrap;
 }
 
 .step-status.is-complete {
-  background-color: transparent;
   color: var(--color-status-online);
+}
+
+.step-arrow {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.step-pill-link:hover .step-arrow {
+  transform: translateX(2px);
+  color: var(--color-primary);
+}
+
+.step-title {
+  font-size: var(--text-body-sm);
   font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.step-desc {
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  color: var(--text-muted);
 }
 
 @media (max-width: 1023.98px) {
-  .onboarding-row {
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-
-  .head-left {
-    order: 1;
-  }
-
-  .dismiss-btn {
-    order: 2;
-    margin-left: auto;
-  }
-
   .onboarding-pills {
-    order: 3;
-    flex: 0 0 100%;
-    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 767.98px) {
+@media (max-width: 639.98px) {
   .onboarding-pills {
-    display: grid;
     grid-template-columns: minmax(0, 1fr);
-    width: 100%;
-  }
-
-  .step-pill-item {
-    width: 100%;
   }
 
   .step-pill-link {
-    width: 100%;
-    max-width: none;
     min-height: 44px;
-    height: auto;
-    justify-content: space-between;
+    padding: 12px 14px;
   }
+}
 
-  .step-title {
-    flex: 1;
-    min-width: 0;
+@media (prefers-reduced-motion: reduce) {
+  .step-arrow {
+    transition: none;
+  }
+  .step-pill-link:hover .step-arrow {
+    transform: none;
   }
 }
 </style>

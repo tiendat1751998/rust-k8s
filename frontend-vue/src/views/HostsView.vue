@@ -401,6 +401,11 @@ function hostDiskValue(host: HostSummaryDto): number | null {
   return m ? computeRatioPct(m.disk_used_bytes, m.disk_total_bytes) : null;
 }
 
+function formatHostMemPair(host: HostSummaryDto): string {
+  const m = hostMetricSnapshot(host);
+  return m ? formatMemoryPair(m.mem_used_bytes, m.mem_total_bytes) : '--';
+}
+
 function formatHostCpuMem(host: HostSummaryDto): string {
   const m = hostMetricSnapshot(host);
   if (!m || m.cpu_pct === null) return '--';
@@ -797,32 +802,8 @@ onUnmounted(() => {
     <template v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS">
       <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === HOSTS_TAB.HOSTS ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === HOSTS_TAB.HOSTS">
         <template v-if="activeTab === HOSTS_TAB.HOSTS" #filters>
-          <USelectMenu
-            v-model="runtimeFilter"
-            :items="RUNTIME_FILTER_ITEMS"
-            value-key="value"
-            label-key="label"
-            :search-input="false"
-            size="sm"
-            color="neutral"
-            variant="outline"
-            aria-label="Runtime filter"
-            data-testid="hosts-runtime-filter"
-            :ui="pageSelectUi"
-          />
-          <USelectMenu
-            v-model="statusFilter"
-            :items="STATUS_FILTER_ITEMS"
-            value-key="value"
-            label-key="label"
-            :search-input="false"
-            size="sm"
-            color="neutral"
-            variant="outline"
-            aria-label="Status filter"
-            data-testid="hosts-status-filter"
-            :ui="pageSelectUi"
-          />
+          <USelectMenu v-model="runtimeFilter" :items="RUNTIME_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Runtime filter" data-testid="hosts-runtime-filter" :ui="pageSelectUi" />
+          <USelectMenu v-model="statusFilter" :items="STATUS_FILTER_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Status filter" data-testid="hosts-status-filter" :ui="pageSelectUi" />
         </template>
       </FilterToolbar>
 
@@ -833,18 +814,17 @@ onUnmounted(() => {
         </template>
         <template #cell-hostname="{ row }">
           <div class="host-cell">
-            <div class="host-id-row">
-              <span class="font-semibold">{{ asHost(row).hostname }}</span>
-              <CopyButton :value="asHost(row).hostname" size="xs" aria-label="Copy hostname" />
+            <span class="font-semibold text-[var(--text-primary)]">{{ asHost(row).hostname }}</span>
+            <div class="host-id-row font-mono" @click.stop>
+              <span class="sub-caption">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }} · {{ asHost(row).id.slice(0, 8) }}</span>
               <CopyButton :value="asHost(row).id" size="xs" aria-label="Copy node ID" />
             </div>
-            <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }}</span>
           </div>
         </template>
         <template #cell-tunnel_connected>
           <div class="tunnel-cell">
-            <span>Outbound WSS</span>
-            <span class="badge badge-neutral font-mono">127.0.0.1:9100</span>
+            <span class="font-medium text-[var(--text-primary)]">Outbound WSS</span>
+            <span class="sub-caption font-mono">0 inbound · :9100 local</span>
           </div>
         </template>
         <template #cell-status="{ row }"><StatusDot :status="asHost(row).status" /></template>
@@ -852,22 +832,17 @@ onUnmounted(() => {
           <span class="badge font-mono" :class="runtimeBadgeClass(asHost(row).runtime_kind)">{{ runtimeLabel(asHost(row).runtime_kind) }}</span>
         </template>
         <template #cell-cpu_pct="{ row }">
-          <div class="host-metrics-cell">
-            <div class="host-metrics-bars">
-              <MetricBar
-                :value="hostCpuValue(asHost(row))"
-                :segments="5"
-                :show-value="false"
-                :label="`CPU usage for ${asHost(row).hostname}`"
-              />
-              <MetricBar
-                :value="hostMemValue(asHost(row))"
-                :segments="5"
-                :show-value="false"
-                :label="`Memory usage for ${asHost(row).hostname}`"
-              />
+          <div class="host-metrics-stack">
+            <div class="host-metric-row">
+              <span class="host-metric-tag font-mono">CPU</span>
+              <MetricBar :value="hostCpuValue(asHost(row))" :segments="5" :show-value="false" :label="`CPU usage for ${asHost(row).hostname}`" />
+              <span class="host-metric-val font-mono tabular-nums">{{ formatPct(hostCpuValue(asHost(row))) }}</span>
             </div>
-            <span class="host-metrics-readout font-mono">{{ formatHostCpuMem(asHost(row)) }}</span>
+            <div class="host-metric-row">
+              <span class="host-metric-tag font-mono">MEM</span>
+              <MetricBar :value="hostMemValue(asHost(row))" :tone="(hostMemValue(asHost(row)) ?? 0) >= 70 ? 'auto' : 'teal'" :segments="5" :show-value="false" :label="`Memory usage for ${asHost(row).hostname}`" />
+              <span class="host-metric-val font-mono tabular-nums">{{ formatHostMemPair(asHost(row)) }}</span>
+            </div>
           </div>
         </template>
         <template #cell-tunnel_rtt_ms="{ row }">
@@ -1129,9 +1104,10 @@ onUnmounted(() => {
 .err-copy { flex: 1; }
 .host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .host-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.host-metrics-cell { display: flex; flex-direction: column; gap: 4px; min-width: 156px; }
-.host-metrics-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.host-metrics-readout { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+.host-metrics-stack { display: flex; flex-direction: column; gap: 6px; min-width: 196px; }
+.host-metric-row { display: grid; grid-template-columns: 28px minmax(64px, 1fr) auto; align-items: center; gap: 8px; }
+.host-metric-tag { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-muted); }
+.host-metric-val { min-width: 74px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; text-align: right; }
 .transport-direct { background-color: var(--surface-1); border-color: var(--color-border-strong); color: var(--text-secondary); }
 .sub-caption { font-size: 11px; color: var(--text-muted); }
 .row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }

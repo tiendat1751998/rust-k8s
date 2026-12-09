@@ -127,7 +127,7 @@
 
   /* Scrollbar & Chart Tooltip Tokens */
   --scrollbar-track: rgba(15, 26, 46, 0.72);
-  --scrollbar-thumb: rgba(148, 163, 184, 0.38);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.56);
   --scrollbar-thumb-hover: rgba(56, 189, 248, 0.62);
   --bg-chart-tooltip: rgba(11, 19, 36, 0.95);
   --border-chart-tooltip: rgba(56, 189, 248, 0.34);
@@ -403,7 +403,7 @@
 
   /* Scrollbar & Chart Tooltip Tokens */
   --scrollbar-track: #e2e8f0;
-  --scrollbar-thumb: #94a3b8;
+  --scrollbar-thumb: #64748b;
   --scrollbar-thumb-hover: #0369a1;
   --bg-chart-tooltip: rgba(255, 255, 255, 0.97);
   --border-chart-tooltip: rgba(3, 105, 161, 0.28);

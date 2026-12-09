@@ -50,10 +50,11 @@ interface TooltipSeriesRow {
   value: string;
 }
 
+const TOOLTIP_OFFSET_X = 14;
+const TOOLTIP_MAX_WIDTH = 228;
 const TOOLTIP_TOP_MIN = 6;
 const TOOLTIP_TOP_RESERVE = 112;
-const TOOLTIP_FLIP_MIN_X = 160;
-const TOOLTIP_FLIP_RATIO = 0.55;
+const TOOLTIP_FLIP_RATIO = 0.5;
 
 const props = withDefaults(
   defineProps<{
@@ -295,9 +296,16 @@ function unpinTooltip(): void {
 }
 
 function onWindowKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && isPinned.value) {
-    unpinTooltip();
+  if (event.key !== 'Escape' || !isPinned.value) return;
+  if (document.body.querySelector('.modal-backdrop')) return;
+  const drawers = document.body.querySelectorAll('.drawer-backdrop');
+  const topDrawer = drawers.length > 0 ? drawers[drawers.length - 1] : null;
+  if (topDrawer && (!chartHostRef.value || !topDrawer.contains(chartHostRef.value))) {
+    return;
   }
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  unpinTooltip();
 }
 
 function handleSetCursor(u: uPlot): void {
@@ -308,28 +316,47 @@ function handleSetCursor(u: uPlot): void {
   const cursorTop = cursor.top;
   const pointsLen = normalizedPoints.value.length;
 
+  const pxRatio =
+    typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  const overLeft = u.over?.offsetLeft || Number.parseFloat(u.over?.style.left ?? '') || 0;
+  const overTop = u.over?.offsetTop || Number.parseFloat(u.over?.style.top ?? '') || 0;
+  const overWidth =
+    u.over?.clientWidth || (u.bbox?.width ? u.bbox.width / pxRatio : u.width);
+  const overHeight =
+    u.over?.clientHeight || (u.bbox?.height ? u.bbox.height / pxRatio : chartHeight.value);
+
+  const cursorEvent = cursor.event;
+  let releasedOutsidePlot = false;
+  if (cursorEvent && cursorEvent.type === 'mouseup' && u.over) {
+    const overRect = u.over.getBoundingClientRect();
+    const rawLeft = cursorEvent.clientX - overRect.left;
+    const rawTop = cursorEvent.clientY - overRect.top;
+    if (rawLeft < -1 || rawLeft > overWidth + 1 || rawTop < -1 || rawTop > overHeight + 1) {
+      releasedOutsidePlot = true;
+    }
+  }
+
   if (
+    !releasedOutsidePlot &&
     typeof idx === 'number' &&
     idx >= 0 &&
     idx < pointsLen &&
     typeof cursorLeft === 'number' &&
     Number.isFinite(cursorLeft) &&
-    cursorLeft >= 0
+    cursorLeft >= 0 &&
+    cursorLeft <= overWidth + 1
   ) {
+    const clampedCursorLeft = Math.min(overWidth, Math.max(0, cursorLeft));
     activeIdx.value = idx;
     isPinned.value = locked;
 
-    const pxRatio =
-      typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
-    const overLeft = u.over?.offsetLeft || Number.parseFloat(u.over?.style.left ?? '') || 0;
-    const overTop = u.over?.offsetTop || Number.parseFloat(u.over?.style.top ?? '') || 0;
-    const overWidth =
-      u.over?.clientWidth || (u.bbox?.width ? u.bbox.width / pxRatio : u.width);
-    const overHeight =
-      u.over?.clientHeight || (u.bbox?.height ? u.bbox.height / pxRatio : chartHeight.value);
-
-    tooltipFlipLeft.value = cursorLeft > Math.max(overWidth * TOOLTIP_FLIP_RATIO, TOOLTIP_FLIP_MIN_X);
-    tooltipLeft.value = Math.max(0, Math.round(overLeft + cursorLeft));
+    tooltipFlipLeft.value =
+      clampedCursorLeft + TOOLTIP_OFFSET_X + TOOLTIP_MAX_WIDTH > overWidth ||
+      clampedCursorLeft > overWidth * TOOLTIP_FLIP_RATIO;
+    tooltipLeft.value = Math.min(
+      Math.round(overLeft + overWidth),
+      Math.max(0, Math.round(overLeft + clampedCursorLeft)),
+    );
 
     const rawTop =
       typeof cursorTop === 'number' && Number.isFinite(cursorTop) && cursorTop >= 0
@@ -340,9 +367,13 @@ function handleSetCursor(u: uPlot): void {
     return;
   }
 
-  if (!locked) {
-    isPinned.value = false;
-    activeIdx.value = null;
+  isPinned.value = false;
+  activeIdx.value = null;
+  if (locked) {
+    cursor._lock = false;
+  }
+  if (typeof cursorLeft === 'number' && Number.isFinite(cursorLeft) && cursorLeft >= 0) {
+    u.setCursor({ left: -10, top: -10 }, false);
   }
 }
 
@@ -420,6 +451,9 @@ function attachResizeObserver(el: HTMLElement): void {
     const width = entry ? Math.floor(entry.contentRect.width) : Math.floor(el.clientWidth);
     if (width >= 200 && uplotInstance) {
       uplotInstance.setSize({ width, height: chartHeight.value });
+      if (activeIdx.value !== null) {
+        handleSetCursor(uplotInstance);
+      }
     }
   });
   resizeObserver.observe(el);
@@ -576,7 +610,7 @@ watch(
 );
 
 onMounted(async () => {
-  window.addEventListener('keydown', onWindowKeydown);
+  window.addEventListener('keydown', onWindowKeydown, true);
   await nextTick();
   if (chartHostRef.value) {
     attachResizeObserver(chartHostRef.value);
@@ -585,7 +619,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onWindowKeydown);
+  window.removeEventListener('keydown', onWindowKeydown, true);
   disconnectResizeObserver();
   destroyPlot();
 });

@@ -750,14 +750,68 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
       await nextTick();
       expect(tooltip().classes()).toContain('is-pinned');
 
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-      await nextTick();
-      expect(tooltip().exists()).toBe(false);
+      // Escape while pinned stops propagation to bubbling window listeners (e.g. SlideOverDrawer)
+      const bubbleEscapeSpy = vi.fn();
+      window.addEventListener('keydown', bubbleEscapeSpy);
+      try {
+        const escEv = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+        window.dispatchEvent(escEv);
+        await nextTick();
+        expect(escEv.defaultPrevented).toBe(true);
+        expect(bubbleEscapeSpy).not.toHaveBeenCalled();
+        expect(tooltip().exists()).toBe(false);
+
+        // Second Escape (now unpinned) reaches bubbling window listeners cleanly
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+        expect(bubbleEscapeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        window.removeEventListener('keydown', bubbleEscapeSpy);
+      }
 
       // Hover after Escape works immediately (proves uPlot cursor._lock was unlocked)
       over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
       await nextTick();
       expect(tooltip().exists()).toBe(true);
+      expect(tooltip().classes()).not.toContain('is-pinned');
+
+      // 6b. Outside-left mouseup (both near -40 snapped by uPlot and far -400) after mousedown inside .u-over must NOT stick cursor._lock
+      for (const outsideLeftX of [-40, -400]) {
+        over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 20, clientY: 60, bubbles: true }));
+        document.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: outsideLeftX, clientY: 60, bubbles: true }));
+        await nextTick();
+        expect(tooltip().exists()).toBe(false);
+        over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
+        await nextTick();
+        expect(tooltip().exists()).toBe(true);
+        expect(tooltip().classes()).not.toContain('is-pinned');
+      }
+
+      // 6c. Outside-right mouseup (both near +120 and far +400) after mousedown inside .u-over must NOT leave off-canvas pinned tooltip or stuck lock
+      for (const outsideRightX of [overWidth + 120, overWidth + 400]) {
+        over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 20, clientY: 60, bubbles: true }));
+        document.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: outsideRightX, clientY: 60, bubbles: true }));
+        await nextTick();
+        expect(tooltip().exists()).toBe(false);
+        over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
+        await nextTick();
+        expect(tooltip().exists()).toBe(true);
+        expect(tooltip().classes()).not.toContain('is-pinned');
+      }
+
+      // 6d. In-place points shrink (3 -> 2) while pinned at index 2 resets activeIdx & isPinned cleanly
+      over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
+      over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().classes()).toContain('is-pinned');
+      expect(tooltip().text()).toContain('71.4%');
+      await wrap.setProps({ points: pts.slice(0, 2) });
+      await flushPromises();
+      expect(tooltip().exists()).toBe(false);
+      // Subsequent hover on shrunk 2-point series still works
+      over.dispatchEvent(new MouseEvent('mousemove', { clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(true);
+      expect(tooltip().text()).toContain('12.5%');
       expect(tooltip().classes()).not.toContain('is-pinned');
 
       // 7. Theme/compact rebuild & shrinking below 2 samples resets tooltip cleanly without runtime <style>

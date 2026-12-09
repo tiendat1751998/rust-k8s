@@ -262,7 +262,10 @@ const tiles = computed<HostMapTile[]>(() =>
 .hostmap-legend { display: inline-flex; align-items: center; gap: 10px; font-size: 10.5px; color: var(--text-muted); }
 .legend-chip { display: inline-flex; align-items: center; gap: 4px; }
 .hostmap-body { padding: 12px 16px; flex: 1; overflow: visible; max-height: none; }
-.hostmap-body.is-scrollable-fleet { max-height: 360px; overflow-y: auto; overscroll-behavior: auto; scrollbar-width: auto; scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
+.hostmap-body.is-scrollable-fleet { max-height: 360px; overflow-y: auto; overscroll-behavior: auto; }
+@supports not selector(::-webkit-scrollbar) {
+  .hostmap-body.is-scrollable-fleet { scrollbar-width: auto; scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
+}
 .hostmap-skeleton-grid,
 .hostmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
 .hostmap-tile {

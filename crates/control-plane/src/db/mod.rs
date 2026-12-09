@@ -381,6 +381,7 @@ mod tests {
                 (13, "stage3 m5 cert radar drift and rotation"),
                 (14, "stage3 m6 db ha and incident rca"),
                 (15, "stage5 m1 governance and script runner"),
+                (16, "stage5 m2 linux sysops nginx revisions"),
             ]
         );
     }

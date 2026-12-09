@@ -51,6 +51,11 @@ pub const ACTION_PG_PROMOTE: &str = "pg.promote";
 pub const ACTION_GITOPS_SYNC: &str = "gitops.sync";
 pub const ACTION_MEMBER_BIND_TELEGRAM: &str = "member.bind_telegram";
 pub const ACTION_HOST_FILE_MUTATE: &str = "host.file_mutate";
+pub const ACTION_HOST_PROCESS_SIGNAL: &str = "host.process_signal";
+pub const ACTION_HOST_FIREWALL_MUTATE: &str = "host.firewall_mutate";
+pub const ACTION_HOST_PACKAGES_MUTATE: &str = "host.packages_mutate";
+pub const ACTION_HOST_CRON_MUTATE: &str = "host.cron_mutate";
+pub const ACTION_HOST_NGINX_MUTATE: &str = "host.nginx_mutate";
 pub const ACTION_SCRIPT_RUN: &str = "automation.script_run";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
@@ -367,6 +372,15 @@ mod tests {
     #[test]
     fn validate_action_kind_and_target_id_bounds() {
         assert_eq!(validate_action_kind("Host.PTY").unwrap(), "host.pty");
+        for sysops_action in [
+            ACTION_HOST_PROCESS_SIGNAL,
+            ACTION_HOST_FIREWALL_MUTATE,
+            ACTION_HOST_PACKAGES_MUTATE,
+            ACTION_HOST_CRON_MUTATE,
+            ACTION_HOST_NGINX_MUTATE,
+        ] {
+            assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
+        }
         assert_eq!(
             validate_action_kind("bad action!").unwrap_err().code(),
             ErrorCode::InvalidInput

@@ -107,6 +107,11 @@ pub struct TimingsConfig {
     pub rca_sweep_interval: Duration,
     pub rca_llm_timeout: Duration,
     pub pg_ha_inspect_timeout: Duration,
+    pub sysops_fast_rpc_timeout: Duration,
+    pub sysops_nginx_rpc_timeout: Duration,
+    pub sysops_apt_rpc_timeout: Duration,
+    pub sysops_nginx_lease_ttl: Duration,
+    pub sysops_apt_lease_ttl: Duration,
 }
 
 impl TimingsConfig {
@@ -440,6 +445,51 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
     );
     let pg_ha_inspect_timeout =
         parse_secs(map, "PG_HA_INSPECT_TIMEOUT_SECS", 15, 300)?.min(long_ops_rpc_ceiling);
+    let sysops_fast_rpc_timeout = Duration::from_secs(parse_range(
+        map,
+        "SYSOPS_FAST_RPC_TIMEOUT_SECS",
+        10_u64,
+        1,
+        60,
+    )?);
+    let sysops_nginx_rpc_timeout = Duration::from_secs(parse_range(
+        map,
+        "SYSOPS_NGINX_RPC_TIMEOUT_SECS",
+        30_u64,
+        5,
+        120,
+    )?)
+    .min(long_ops_rpc_ceiling);
+    let sysops_apt_rpc_timeout = Duration::from_secs(parse_range(
+        map,
+        "SYSOPS_APT_RPC_TIMEOUT_SECS",
+        180_u64,
+        15,
+        280,
+    )?)
+    .min(long_ops_rpc_ceiling);
+    let sysops_nginx_lease_ttl = Duration::from_secs(parse_range(
+        map,
+        "SYSOPS_NGINX_LEASE_TTL_SECS",
+        45_u64,
+        10,
+        180,
+    )?);
+    ensure!(
+        sysops_nginx_lease_ttl >= sysops_nginx_rpc_timeout,
+        "SYSOPS_NGINX_LEASE_TTL_SECS must be >= SYSOPS_NGINX_RPC_TIMEOUT_SECS"
+    );
+    let sysops_apt_lease_ttl = Duration::from_secs(parse_range(
+        map,
+        "SYSOPS_APT_LEASE_TTL_SECS",
+        210_u64,
+        30,
+        300,
+    )?);
+    ensure!(
+        sysops_apt_lease_ttl >= sysops_apt_rpc_timeout,
+        "SYSOPS_APT_LEASE_TTL_SECS must be >= SYSOPS_APT_RPC_TIMEOUT_SECS"
+    );
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
         http_long_ops_timeout,
@@ -464,6 +514,11 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         // Cap strictly below `process_rca_job`'s 60s `locked_until` DB lease (`alerts/rca.rs`).
         rca_llm_timeout: parse_secs(map, "RCA_LLM_TIMEOUT_SECS", 15, 45)?,
         pg_ha_inspect_timeout,
+        sysops_fast_rpc_timeout,
+        sysops_nginx_rpc_timeout,
+        sysops_apt_rpc_timeout,
+        sysops_nginx_lease_ttl,
+        sysops_apt_lease_ttl,
     })
 }
 
@@ -1282,5 +1337,59 @@ mod tests {
                 "{k}={v} must fail fast"
             );
         }
+    }
+
+    #[test]
+    fn sysops_timings_parse_defaults_custom_bounds_clamp_and_lease_invariants() {
+        let def = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(def.sysops_fast_rpc_timeout, Duration::from_secs(10));
+        assert_eq!(def.sysops_nginx_rpc_timeout, Duration::from_secs(30));
+        assert_eq!(def.sysops_apt_rpc_timeout, Duration::from_secs(180));
+        assert_eq!(def.sysops_nginx_lease_ttl, Duration::from_secs(45));
+        assert_eq!(def.sysops_apt_lease_ttl, Duration::from_secs(210));
+
+        let mut custom = HashMap::from([
+            ("SYSOPS_FAST_RPC_TIMEOUT_SECS".to_owned(), "20".to_owned()),
+            ("SYSOPS_NGINX_RPC_TIMEOUT_SECS".to_owned(), "60".to_owned()),
+            ("SYSOPS_APT_RPC_TIMEOUT_SECS".to_owned(), "240".to_owned()),
+            ("SYSOPS_NGINX_LEASE_TTL_SECS".to_owned(), "90".to_owned()),
+            ("SYSOPS_APT_LEASE_TTL_SECS".to_owned(), "280".to_owned()),
+        ]);
+        let parsed = parse_timings(&mut custom).unwrap();
+        assert_eq!(parsed.sysops_fast_rpc_timeout, Duration::from_secs(20));
+        assert_eq!(parsed.sysops_nginx_rpc_timeout, Duration::from_secs(60));
+        assert_eq!(parsed.sysops_apt_rpc_timeout, Duration::from_secs(240));
+        assert_eq!(parsed.sysops_nginx_lease_ttl, Duration::from_secs(90));
+        assert_eq!(parsed.sysops_apt_lease_ttl, Duration::from_secs(280));
+
+        // Out-of-bounds values must fail fast.
+        for (k, v) in [
+            ("SYSOPS_FAST_RPC_TIMEOUT_SECS", "0"),
+            ("SYSOPS_FAST_RPC_TIMEOUT_SECS", "61"),
+            ("SYSOPS_NGINX_RPC_TIMEOUT_SECS", "4"),
+            ("SYSOPS_NGINX_RPC_TIMEOUT_SECS", "121"),
+            ("SYSOPS_APT_RPC_TIMEOUT_SECS", "14"),
+            ("SYSOPS_APT_RPC_TIMEOUT_SECS", "281"),
+            ("SYSOPS_NGINX_LEASE_TTL_SECS", "9"),
+            ("SYSOPS_NGINX_LEASE_TTL_SECS", "181"),
+            ("SYSOPS_APT_LEASE_TTL_SECS", "29"),
+            ("SYSOPS_APT_LEASE_TTL_SECS", "301"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
+        }
+
+        // Cross-field lease TTL < RPC timeout must fail fast.
+        let mut bad_nginx_lease = HashMap::from([
+            ("SYSOPS_NGINX_RPC_TIMEOUT_SECS".to_owned(), "60".to_owned()),
+            ("SYSOPS_NGINX_LEASE_TTL_SECS".to_owned(), "45".to_owned()),
+        ]);
+        assert!(parse_timings(&mut bad_nginx_lease).is_err());
+
+        let mut bad_apt_lease = HashMap::from([
+            ("SYSOPS_APT_RPC_TIMEOUT_SECS".to_owned(), "240".to_owned()),
+            ("SYSOPS_APT_LEASE_TTL_SECS".to_owned(), "180".to_owned()),
+        ]);
+        assert!(parse_timings(&mut bad_apt_lease).is_err());
     }
 }

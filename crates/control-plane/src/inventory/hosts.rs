@@ -54,6 +54,7 @@ pub struct HostSummaryDto {
     pub host_shell_approved: bool,
     pub script_runner_enabled: bool,
     pub file_manager_enabled: bool,
+    pub sysops_enabled: bool,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
     pub checked_at: Option<DateTime<Utc>>,
     pub metadata: serde_json::Value,
@@ -131,7 +132,7 @@ pub async fn list_hosts(
     let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
                 agent_version, os_arch, host_shell_enabled, host_shell_approved, \
-                script_runner_enabled, file_manager_enabled, last_heartbeat_at, \
+                script_runner_enabled, file_manager_enabled, sysops_enabled, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE workspace_id = ",
     );
@@ -222,7 +223,7 @@ pub async fn get_host(
     let row = sqlx::query(
         "SELECT id, workspace_id, cluster_id, hostname, runtime_kind, status, \
                 agent_version, os_arch, host_shell_enabled, host_shell_approved, \
-                script_runner_enabled, file_manager_enabled, last_heartbeat_at, \
+                script_runner_enabled, file_manager_enabled, sysops_enabled, last_heartbeat_at, \
                 checked_at, metadata, created_at, updated_at \
          FROM nodes WHERE id = $1 AND workspace_id = $2",
     )
@@ -354,6 +355,7 @@ fn map_host_row(
     let approved: bool = row.try_get("host_shell_approved")?;
     let script_runner_enabled: bool = row.try_get("script_runner_enabled")?;
     let file_manager_enabled: bool = row.try_get("file_manager_enabled")?;
+    let sysops_enabled: bool = row.try_get("sysops_enabled")?;
 
     Ok(HostSummaryDto {
         id: node_id,
@@ -370,6 +372,7 @@ fn map_host_row(
         host_shell_approved: approved,
         script_runner_enabled,
         file_manager_enabled,
+        sysops_enabled,
         last_heartbeat_at: row.try_get("last_heartbeat_at")?,
         checked_at: row.try_get("checked_at")?,
         metadata: metadata.0,

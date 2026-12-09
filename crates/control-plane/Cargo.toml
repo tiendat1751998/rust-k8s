@@ -260,3 +260,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage5_m1_governance_files_scripts"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m2_sysops_pg16"
+required-features = ["test-support"]

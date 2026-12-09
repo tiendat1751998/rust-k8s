@@ -260,6 +260,7 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     let host_shell = hb.map(|h| h.host_shell_enabled);
     let script_runner = hb.map(|h| h.script_runner_enabled);
     let file_manager = hb.map(|h| h.file_manager_enabled);
+    let sysops = hb.map(|h| h.sysops_enabled);
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
     let meta = hb.and_then(|h| {
@@ -285,6 +286,7 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
              metadata = CASE WHEN $5::jsonb IS NULL THEN metadata ELSE metadata || $5::jsonb END, \
              script_runner_enabled = COALESCE($6, script_runner_enabled), \
              file_manager_enabled = COALESCE($7, file_manager_enabled), \
+             sysops_enabled = COALESCE($8, sysops_enabled), \
              updated_at = now() \
          WHERE id = $1 \
          RETURNING host_shell_approved",
@@ -296,6 +298,7 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     .bind(meta.map(sqlx::types::Json))
     .bind(script_runner)
     .bind(file_manager)
+    .bind(sysops)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;

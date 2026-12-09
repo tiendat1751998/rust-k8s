@@ -16,6 +16,7 @@ pub mod pki;
 pub mod pty_proxy;
 pub mod pty_recording;
 pub mod shell_approval;
+pub mod sysops;
 pub mod token_rotation;
 pub mod tokens;
 pub mod tunnel_fleet;
@@ -28,7 +29,7 @@ use core::str::FromStr;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +169,47 @@ pub fn rest_router() -> Router<AppState> {
             post(host_files::create_host_dir),
         )
         .route(
+            "/api/v1/hosts/{id}/processes/{pid}/signal",
+            post(sysops::process::signal_host_process),
+        )
+        .route(
+            "/api/v1/hosts/{id}/firewall",
+            get(sysops::firewall::inspect_host_firewall),
+        )
+        .route(
+            "/api/v1/hosts/{id}/firewall/rules",
+            post(sysops::firewall::add_firewall_rule),
+        )
+        .route(
+            "/api/v1/hosts/{id}/firewall/rules/{number}",
+            delete(sysops::firewall::delete_firewall_rule),
+        )
+        .route(
+            "/api/v1/hosts/{id}/packages",
+            get(sysops::packages::list_host_packages),
+        )
+        .route(
+            "/api/v1/hosts/{id}/schedules",
+            get(sysops::schedules::list_host_schedules),
+        )
+        .route(
+            "/api/v1/hosts/{id}/schedules/cron/{slug}",
+            put(sysops::schedules::upsert_managed_cron)
+                .delete(sysops::schedules::delete_managed_cron),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx",
+            get(sysops::nginx::inspect_host_nginx),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/revisions",
+            get(sysops::nginx::list_host_nginx_revisions),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/revisions/{rev_id}",
+            get(sysops::nginx::get_host_nginx_revision),
+        )
+        .route(
             "/api/v1/hosts/{id}/revoke-cert",
             post(pki::revoke_host_cert),
         )
@@ -252,6 +294,27 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/{id}/files/upload",
             post(host_files::upload_host_file).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/packages/refresh",
+            post(sysops::packages::refresh_apt_index),
+        )
+        .route(
+            "/api/v1/hosts/{id}/packages/upgrade",
+            post(sysops::packages::upgrade_host_packages),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/vhosts",
+            put(sysops::nginx::apply_host_nginx_vhost).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/vhosts/{layout}/{name}",
+            get(sysops::nginx::read_host_nginx_vhost)
+                .delete(sysops::nginx::delete_host_nginx_vhost),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/revisions/{rev_id}/rollback",
+            post(sysops::nginx::rollback_host_nginx_revision),
         )
 }
 

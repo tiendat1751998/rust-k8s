@@ -88,6 +88,7 @@
   }
 
   .sidebar-link {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -112,11 +113,27 @@
   }
 
   .sidebar-link.is-active {
-    background-color: var(--bg-pill-sky);
-    border-color: var(--border-pill-sky);
+    background-color: var(--surface-2);
+    border-color: transparent;
     color: var(--text-primary);
     font-weight: 600;
     box-shadow: var(--shadow-nav-active);
+  }
+
+  .sidebar-link.is-active::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 2px;
+    border-radius: 999px;
+    background-color: var(--color-primary);
+  }
+
+  .app-sidebar.is-collapsed .sidebar-link.is-active::before {
+    top: 8px;
+    bottom: 8px;
   }
 
   .sidebar-footer {
@@ -192,6 +209,12 @@
     text-overflow: ellipsis;
   }
 
+  .hud-breadcrumb-sep {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--border-interactive-hover);
+  }
+
   .hud-breadcrumb-current {
     min-width: 0;
     overflow: hidden;
@@ -208,30 +231,32 @@
     gap: 12px;
     flex-shrink: 0;
     height: 32px;
-    min-width: 244px;
-    padding: 0 12px;
-    background-color: var(--bg-field);
+    min-width: 256px;
+    padding: 0 10px 0 12px;
+    background-color: var(--surface-1);
     border: 1px solid var(--color-border-subtle);
-    border-radius: var(--rounded-md);
+    border-radius: 999px;
+    box-shadow: var(--shadow-xs);
     color: var(--text-muted);
     font-size: var(--text-caption);
-    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .hud-search-trigger:hover {
-    border-color: var(--border-interactive);
-    background-color: var(--bg-btn-tonal);
-    color: var(--text-secondary);
+    border-color: var(--border-interactive-hover);
+    background-color: var(--surface-2);
+    color: var(--text-primary);
   }
 
   .hud-search-kbd {
-    padding: 2px 6px;
-    border-radius: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
     background-color: var(--bg-tonal-subtle);
     border: 1px solid var(--color-border-subtle);
     font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
+    font-size: 10.5px;
+    line-height: 1.25;
+    color: var(--text-secondary);
   }
 
   .app-content {
@@ -298,8 +323,10 @@
       height: 32px;
       padding: 0;
       justify-content: center;
+      border-radius: var(--rounded-md);
       background-color: transparent;
       border-color: transparent;
+      box-shadow: none;
     }
 
     .hud-search-trigger:hover {

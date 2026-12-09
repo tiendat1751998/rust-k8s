@@ -40,7 +40,7 @@ const showContextSelector = computed(() => Boolean(meta.value.showContextSelecto
       @click="app.openCommandPalette()"
     >
       <span class="inline-flex items-center gap-2">
-        <BaseIcon name="search" :size="14" />
+        <BaseIcon name="search" :size="14" class="text-[var(--text-muted)]" />
         <span class="hud-search-label">Jump to screen or command...</span>
       </span>
       <kbd class="hud-search-kbd">⌘K</kbd>

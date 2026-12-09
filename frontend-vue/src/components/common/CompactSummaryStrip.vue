@@ -39,6 +39,10 @@ function hasSemanticTone(tone: SummaryStripItem['tone']): boolean {
   );
 }
 
+function isZeroAllClear(item: SummaryStripItem): boolean {
+  return item.value === 0 && item.tone === ITEM_TONE.SUCCESS && !item.subtitle;
+}
+
 function dotClass(tone: SummaryStripItem['tone']): string {
   if (tone === ITEM_TONE.SUCCESS) return 'dot-success';
   if (tone === ITEM_TONE.WARNING) return 'dot-warning';
@@ -115,6 +119,7 @@ function sparkAreaPoints(raw: number[] | undefined): string {
       :to="item.to"
       class="summary-item"
       :class="{ 'is-link': Boolean(item.to) }"
+      :data-tone="item.tone ?? ITEM_TONE.NEUTRAL"
     >
       <div class="summary-head">
         <span class="summary-label">
@@ -171,6 +176,9 @@ function sparkAreaPoints(raw: number[] | undefined): string {
 
       <span v-if="item.subtitle" class="summary-subtitle truncate">
         {{ item.subtitle }}
+      </span>
+      <span v-else-if="isZeroAllClear(item)" class="summary-posture truncate">
+        All clear
       </span>
     </component>
   </section>

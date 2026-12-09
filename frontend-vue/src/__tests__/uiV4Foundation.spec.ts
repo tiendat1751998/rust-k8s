@@ -49,7 +49,7 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     document.body.innerHTML = '';
   });
 
-  it('MetricBar renders accessible segmented meter, threshold tones, clamping, and honest -- unmeasured fallback', async () => {
+  it('MetricBar renders continuous optical laser meter, threshold tones, clamping, and honest -- unmeasured fallback', async () => {
     const measured = mount(MetricBar, {
       props: { value: 64, label: 'CPU', segments: 10 },
     });
@@ -60,32 +60,43 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     expect(meter.attributes('aria-valuemax')).toBe('100');
     expect(meter.attributes('aria-valuenow')).toBe('64');
     expect(measured.text()).toContain('64%');
-    expect(measured.findAll('.metric-bar-seg')).toHaveLength(10);
+    expect(measured.findAll('.metric-bar-seg')).toHaveLength(0);
+    expect(measured.find('.metric-bar-fill').attributes('style')).toContain('width: 64%');
     expect(measured.find('.metric-bar-root').classes()).toContain('tone-sky');
 
     // Warning threshold (>= 70)
     await measured.setProps({ value: 78 });
     expect(measured.find('.metric-bar-root').classes()).toContain('tone-warning');
+    expect(measured.find('.metric-bar-fill').attributes('style')).toContain('width: 78%');
 
     // Danger threshold (>= 90) and clamping > 100
     await measured.setProps({ value: 132 });
     expect(meter.attributes('aria-valuenow')).toBe('100');
     expect(measured.find('.metric-bar-root').classes()).toContain('tone-danger');
+    expect(measured.find('.metric-bar-fill').attributes('style')).toContain('width: 100%');
 
-    // Honest unmeasured telemetry (LES-002): null / NaN renders -- and empty segments
+    // Clamping < 0 renders 0% with empty optical track
+    await measured.setProps({ value: -12 });
+    expect(meter.attributes('aria-valuenow')).toBe('0');
+    expect(measured.find('.metric-bar-fill').exists()).toBe(false);
+
+    // Honest unmeasured telemetry (LES-002): null / NaN renders -- and omits fill
     await measured.setProps({ value: null });
     expect(measured.text()).toContain('--');
     expect(meter.attributes('aria-valuenow')).toBeUndefined();
     expect(meter.attributes('aria-valuetext')).toBe('Unmeasured');
     expect(measured.find('.metric-bar-root').classes()).toContain('is-unmeasured');
+    expect(measured.find('.metric-bar-fill').exists()).toBe(false);
 
     await measured.setProps({ value: Number.NaN });
     expect(measured.text()).toContain('--');
     expect(meter.attributes('aria-valuenow')).toBeUndefined();
+    expect(measured.find('.metric-bar-fill').exists()).toBe(false);
 
-    // Non-finite segments prop safely falls back to 8 segments
+    // Non-finite legacy segments prop still renders continuous optical fill cleanly
     await measured.setProps({ value: 50, segments: Number.NaN });
-    expect(measured.findAll('.metric-bar-seg')).toHaveLength(8);
+    expect(measured.findAll('.metric-bar-seg')).toHaveLength(0);
+    expect(measured.find('.metric-bar-fill').attributes('style')).toContain('width: 50%');
 
     measured.unmount();
   });
@@ -223,6 +234,35 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     expect(meters[1].classes()).toContain('tone-emerald');
     expect(meters[1].classes()).not.toContain('tone-danger');
     expect(meters[2].classes()).toContain('tone-danger');
+
+    strip.unmount();
+  });
+
+  it('UI v5 CompactSummaryStrip binds data-tone on ribbon items and shows All clear posture only for zero success items without subtitle', () => {
+    const strip = mount(CompactSummaryStrip, {
+      props: {
+        items: [
+          { key: 'alerts', label: 'Firing Alerts', value: 0, tone: 'success' },
+          { key: 'custom', label: 'Open Incidents', value: 0, tone: 'success', subtitle: '0 total' },
+          { key: 'warn', label: 'Degraded', value: 0, tone: 'warning' },
+          { key: 'nodes', label: 'Nodes Online', value: '4 / 4', tone: 'success' },
+          { key: 'cpu', label: 'Avg CPU', value: '42%' },
+        ],
+      },
+    });
+
+    const items = strip.findAll('.summary-item');
+    expect(items).toHaveLength(5);
+    expect(items[0].attributes('data-tone')).toBe('success');
+    expect(items[2].attributes('data-tone')).toBe('warning');
+    expect(items[4].attributes('data-tone')).toBe('neutral');
+
+    expect(items[0].find('.summary-posture').text()).toBe('All clear');
+    expect(items[0].find('.summary-subtitle').exists()).toBe(false);
+    expect(items[1].find('.summary-subtitle').text()).toBe('0 total');
+    expect(items[1].find('.summary-posture').exists()).toBe(false);
+    expect(items[2].find('.summary-posture').exists()).toBe(false);
+    expect(items[3].find('.summary-posture').exists()).toBe(false);
 
     strip.unmount();
   });
@@ -939,6 +979,39 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
       ]),
     );
     expandedSidebar.unmount();
+  });
+
+  it('UI v5 AppSidebar stacks user identity above compact role tag so Platform Admin never truncates against sign-out', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-sidebar-v5' } })),
+    );
+
+    const auth = useAuthStore();
+    auth.setSession('tok-admin', {
+      id: 'u-adm',
+      email: 'adm@local',
+      display_name: 'Platform Admin',
+      role: 'admin',
+      workspace_id: 'ws-1',
+      totp_enabled: true,
+    });
+    const app = useAppStore();
+    app.sidebarCollapsed = false;
+    app.mobileSidebarOpen = false;
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/');
+    await router.isReady();
+
+    const sidebar = mount(AppSidebar, { global: { plugins: [router, ui] } });
+    const identityCol = sidebar.find('[data-testid="sidebar-user-identity"]');
+    expect(identityCol.exists()).toBe(true);
+    expect(identityCol.classes()).toContain('flex-col');
+    expect(identityCol.text()).toContain('Platform Admin');
+    const roleTag = sidebar.find('[data-testid="sidebar-user-role"]');
+    expect(roleTag.exists()).toBe(true);
+    expect(roleTag.text()).toBe('admin');
+    expect(roleTag.classes()).not.toContain('badge');
+    sidebar.unmount();
   });
 
   it('ClusterModal renders .mode-seg segmented tracks and .check-row switch row', async () => {

@@ -73,7 +73,7 @@ onUnmounted(() => {
         :aria-labelledby="titleId"
       >
         <header
-          class="flex items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] px-6 py-4"
+          class="flex items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-4"
         >
           <div class="min-w-0">
             <h2 :id="titleId" class="text-base font-semibold text-[var(--text-primary)]">
@@ -103,7 +103,7 @@ onUnmounted(() => {
 
         <footer
           v-if="$slots.footer"
-          class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] px-6 py-3"
+          class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-6 py-3"
         >
           <slot name="footer" />
         </footer>

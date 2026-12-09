@@ -290,7 +290,7 @@ function columnForId(colId: string): TableColumn {
 
 .mobile-card {
   padding: 16px;
-  border-radius: var(--rounded-xl);
+  border-radius: var(--rounded-lg);
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
@@ -298,12 +298,13 @@ function columnForId(colId: string): TableColumn {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .mobile-card.is-clickable:hover {
   background-color: var(--bg-card-hover);
-  border-color: var(--border-glow-sky);
+  border-color: var(--border-interactive-hover);
+  box-shadow: inset 2px 0 0 var(--color-primary), var(--shadow-card-specular);
   cursor: pointer;
 }
 

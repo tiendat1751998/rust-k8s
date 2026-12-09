@@ -109,7 +109,7 @@ async function handleLogout(): Promise<void> {
       <div class="sidebar-brand">
         <router-link to="/" class="brand-wordmark" @click="app.closeMobileSidebar()">
           <span
-            class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-pill-sky)] bg-[var(--bg-pill-sky)] text-[var(--fg-pill-sky)] shadow-[var(--shadow-nav-active)]"
+            class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--color-border-strong)] bg-[var(--surface-2)] text-[var(--color-primary)] shadow-[var(--shadow-nav-active)]"
             aria-hidden="true"
           >
             <BaseIcon name="shield" :size="14" />
@@ -147,7 +147,7 @@ async function handleLogout(): Promise<void> {
               <BaseIcon
                 :name="item.icon"
                 :size="16"
-                :class="isActive(item.to) ? 'text-[var(--fg-pill-sky)]' : ''"
+                :class="isActive(item.to) ? 'text-[var(--color-primary)]' : ''"
               />
               <span v-if="!isCollapsedView" class="truncate">{{ item.label }}</span>
             </router-link>
@@ -159,7 +159,7 @@ async function handleLogout(): Promise<void> {
     <div class="sidebar-footer">
       <div
         v-if="!isCollapsedView"
-        class="flex flex-col gap-2 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--bg-tonal-subtle)] p-3"
+        class="flex flex-col gap-2 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--surface-1)] p-2.5"
       >
         <div class="flex w-full flex-col gap-1">
           <label
@@ -191,16 +191,21 @@ async function handleLogout(): Promise<void> {
           />
         </div>
 
-        <div class="flex items-center justify-between gap-2 pt-1">
-          <div class="flex min-w-0 items-center gap-2">
-            <span class="truncate text-xs font-medium text-[var(--text-primary)]">
+        <div class="flex items-center justify-between gap-2 border-t border-[var(--color-border-subtle)] pt-2">
+          <div class="flex min-w-0 flex-1 flex-col gap-1" data-testid="sidebar-user-identity">
+            <span class="truncate text-xs font-medium leading-tight text-[var(--text-primary)]">
               {{ userDisplay }}
             </span>
-            <span class="badge badge-neutral font-mono">{{ auth.role }}</span>
+            <span
+              class="inline-flex w-fit items-center rounded border border-[var(--color-border-subtle)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase leading-none tracking-wider text-[var(--text-muted)]"
+              data-testid="sidebar-user-role"
+            >
+              {{ auth.role }}
+            </span>
           </div>
           <button
             type="button"
-            class="btn btn-ghost btn-xs shrink-0 max-md:w-11 max-md:min-w-11 max-md:h-11 max-md:min-h-11"
+            class="btn btn-ghost btn-xs icon-btn shrink-0 max-md:w-11 max-md:min-w-11 max-md:h-11 max-md:min-h-11"
             aria-label="Sign out"
             title="Sign out"
             @click="handleLogout"

@@ -42,30 +42,12 @@ const roundedValue = computed<number | null>(() =>
   clampedValue.value === null ? null : Math.round(clampedValue.value),
 );
 
-const DEFAULT_SEGMENTS = 8;
-
-const segmentCount = computed(() => {
-  const raw = Number.isFinite(props.segments) ? props.segments : DEFAULT_SEGMENTS;
-  return Math.min(20, Math.max(4, Math.round(raw)));
-});
-
 const resolvedTone = computed<Exclude<MetricBarTone, 'auto'>>(() => {
   if (props.tone !== TONE_MAP.AUTO) return props.tone;
   if (clampedValue.value === null) return TONE_MAP.NEUTRAL;
   if (clampedValue.value >= 90) return TONE_MAP.DANGER;
   if (clampedValue.value >= 70) return TONE_MAP.WARNING;
   return TONE_MAP.SKY;
-});
-
-const segmentFills = computed<number[]>(() => {
-  const count = segmentCount.value;
-  const val = clampedValue.value;
-  const step = 100 / count;
-  return Array.from({ length: count }, (_, idx) => {
-    if (val === null) return 0;
-    const raw = ((val - idx * step) / step) * 100;
-    return Math.min(100, Math.max(0, Number(raw.toFixed(1))));
-  });
 });
 </script>
 
@@ -83,9 +65,11 @@ const segmentFills = computed<number[]>(() => {
       :aria-valuenow="roundedValue ?? undefined"
       :aria-valuetext="roundedValue !== null ? `${roundedValue}%` : 'Unmeasured'"
     >
-      <span v-for="(fill, idx) in segmentFills" :key="idx" class="metric-bar-seg">
-        <span v-if="fill > 0" class="metric-bar-fill" :style="{ width: `${fill}%` }" />
-      </span>
+      <span
+        v-if="clampedValue !== null && clampedValue > 0"
+        class="metric-bar-fill"
+        :style="{ width: `${clampedValue}%` }"
+      />
     </div>
     <span v-if="showValue" class="metric-bar-value font-mono tabular-nums">
       {{ roundedValue !== null ? `${roundedValue}%` : '--' }}
@@ -103,51 +87,50 @@ const segmentFills = computed<number[]>(() => {
 }
 
 .metric-bar-track {
+  position: relative;
   flex: 1 1 0%;
   min-width: 48px;
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  gap: 3px;
-  height: 6px;
-}
-
-.metric-bar-seg {
-  position: relative;
-  overflow: hidden;
-  border-radius: 2px;
+  height: 4px;
+  border-radius: 999px;
   background-color: var(--bg-meter-track);
+  overflow: visible;
 }
 
 .metric-bar-fill {
   display: block;
   height: 100%;
-  border-radius: 2px;
-  transition: width 0.18s ease, background-color 0.18s ease;
+  border-radius: 999px;
+  transition: width 240ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms ease, box-shadow 180ms ease;
 }
 
 .tone-sky .metric-bar-fill {
   background-color: var(--color-primary-hover);
+  box-shadow: var(--shadow-meter-sky);
 }
 
 .tone-teal .metric-bar-fill {
   background-color: var(--color-accent-teal);
+  box-shadow: var(--shadow-meter-teal);
 }
 
 .tone-emerald .metric-bar-fill {
   background-color: var(--color-status-online);
+  box-shadow: var(--shadow-meter-emerald);
 }
 
 .tone-warning .metric-bar-fill {
   background-color: var(--color-status-warning);
+  box-shadow: var(--shadow-meter-warning);
 }
 
 .tone-danger .metric-bar-fill {
   background-color: var(--color-status-offline);
+  box-shadow: var(--shadow-meter-danger);
 }
 
 .tone-neutral .metric-bar-fill {
   background-color: var(--text-muted);
+  box-shadow: none;
 }
 
 .metric-bar-value {
@@ -161,5 +144,11 @@ const segmentFills = computed<number[]>(() => {
 
 .is-unmeasured .metric-bar-value {
   color: var(--text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .metric-bar-fill {
+    transition: none;
+  }
 }
 </style>

@@ -61,7 +61,7 @@
   /* Typography Colors (>= 4.5:1 WCAG AA on #0c0c0e / #111114 / #151518) */
   --text-primary: #fafafa;
   --text-secondary: #a1a1aa;
-  --text-muted: #82828c;
+  --text-muted: #8e8e98;
 
   /* Canonical Semantic Statuses */
   --color-status-online: #34d399;
@@ -111,7 +111,7 @@
   --chart-disk: #f59e0b;
   --chart-net: #a1a1aa;
   --chart-grid: rgba(255, 255, 255, 0.065);
-  --chart-axis: #82828c;
+  --chart-axis: #8e8e98;
 
   /* Runtime Classification Tokens */
   --color-badge-k8s-fg: #22d3ee;
@@ -185,7 +185,7 @@
   --ui-text-highlighted: #fafafa;
   --ui-text-toned: #d4d4d8;
   --ui-text-muted: #a1a1aa;
-  --ui-text-dimmed: #82828c;
+  --ui-text-dimmed: #8e8e98;
   --ui-text-inverted: #09090b;
 
   --ui-primary: #14b8a6;
@@ -309,7 +309,7 @@
   /* Canonical Semantic Statuses */
   --color-status-online: #047857;
   --color-status-online-bg: rgba(5, 150, 105, 0.09);
-  --color-status-warning: #b45309;
+  --color-status-warning: #92400e;
   --color-status-warning-bg: rgba(217, 119, 6, 0.09);
   --color-status-warning-border: rgba(217, 119, 6, 0.28);
   --color-status-offline: #be123c;
@@ -401,7 +401,7 @@
   --ui-secondary: #0369a1;
   --ui-info: #0369a1;
   --ui-success: #047857;
-  --ui-warning: #b45309;
+  --ui-warning: #92400e;
   --ui-error: #be123c;
 
   --ui-color-primary-50: #f0fdfa;

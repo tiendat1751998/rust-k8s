@@ -6,7 +6,9 @@ pub mod backup_contracts;
 pub mod devsecops;
 pub mod docker_stacks;
 pub mod error;
+pub mod host_telemetry;
 pub mod ids;
+pub mod k8s_discovery;
 pub mod k8s_relay;
 pub mod k8s_rescue;
 pub mod log_archive;
@@ -15,6 +17,7 @@ pub mod pki;
 pub mod redactor;
 pub mod s3;
 pub mod ssrf;
+pub mod systemd_units;
 pub mod tunnel;
 
 pub use backup_contracts::{
@@ -25,12 +28,33 @@ pub use backup_contracts::{
     validate_backup_exec_params,
 };
 pub use docker_stacks::{
-    DockerImageDto, DockerMountKind, DockerMountSpec, DockerNetworkDto, DockerPortPublishSpec,
-    DockerPruneReport, DockerStackInspectReport, DockerStackNetworkSpec, DockerStackServiceSpec,
+    DEFAULT_CONTAINER_LOG_TAIL_LINES, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, DockerImageDto,
+    DockerMountKind, DockerMountSpec, DockerNetworkDto, DockerPortPublishSpec, DockerPruneReport,
+    DockerStackInspectReport, DockerStackNetworkSpec, DockerStackServiceSpec,
     DockerStackServiceStatus, DockerStackSpec, DockerStackVolumeSpec, DockerVolumeDto,
-    EphemeralRegistryAuth, MAX_COMPOSE_YAML_BYTES, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS,
-    MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name,
-    validate_network_driver, validate_safe_bind_source, validate_volume_driver,
+    EphemeralRegistryAuth, MAX_COMPOSE_YAML_BYTES, MAX_CONTAINER_LOG_TAIL_LINES,
+    MAX_CONTAINER_LOGS_BYTES, MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_STACK_NETWORKS,
+    MAX_STACK_REPLICAS, MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_reserved_network_name,
+    is_valid_docker_name, validate_network_driver, validate_safe_bind_source,
+    validate_volume_driver,
+};
+pub use host_telemetry::{
+    ContainerLiveStatsDto, DEFAULT_HOST_TELEMETRY_PROCESS_LIMIT, HostDeepTelemetrySnapshot,
+    HostDiskIoDto, HostListeningPortDto, HostMountTelemetryDto, HostNicTelemetryDto,
+    HostProcessTelemetryDto, HostThermalZoneDto, InspectHostDeepTelemetryRequest, ListeningProto,
+    MAX_DEEP_TELEMETRY_JSON_BYTES, MAX_HOST_TELEMETRY_PROCESS_LIMIT, MAX_TELEMETRY_CONTAINERS,
+    MAX_TELEMETRY_CORES, MAX_TELEMETRY_DISK_IO, MAX_TELEMETRY_LISTENING_PORTS,
+    MAX_TELEMETRY_MOUNTS, MAX_TELEMETRY_NICS, MAX_TELEMETRY_PROCESSES, MAX_TELEMETRY_THERMAL_ZONES,
+};
+pub use k8s_discovery::{
+    InspectK8sClusterDiscoveryRequest, K8sClusterDiscoverySnapshot,
+    MAX_K8S_DISCOVERY_CA_CERT_BYTES, MAX_K8S_DISCOVERY_JSON_BYTES, MAX_K8S_DISCOVERY_NOTES,
+    contains_forbidden_discovery_secret, validate_public_ca_pem_only,
+};
+pub use systemd_units::{
+    DEFAULT_SYSTEMD_UNITS_LIMIT, ListSystemdUnitsRequest, MAX_SYSTEMD_SEARCH_LEN,
+    MAX_SYSTEMD_UNITS_JSON_BYTES, MAX_SYSTEMD_UNITS_LIMIT, SystemdUnitSummaryDto,
+    SystemdUnitsSnapshot,
 };
 
 pub use devsecops::{

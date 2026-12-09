@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
-    AgentResponse, DockerStackSpec, EphemeralRegistryAuth, ErrorCode, InStreamRedactor, TunnelFrame,
+    AgentResponse, ContainerLiveStatsDto, DockerStackSpec, EphemeralRegistryAuth, ErrorCode,
+    InStreamRedactor, TunnelFrame,
 };
 #[cfg(any(unix, test, feature = "test-support"))]
 use tokio::sync::Semaphore;
@@ -231,6 +232,51 @@ impl DockerOps {
         }
         let _unused = container_id;
         runtime_unavailable()
+    }
+
+    pub async fn start_container(&self, container_id: &str) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::start_container(docker, container_id).await;
+        }
+        let _unused = container_id;
+        runtime_unavailable()
+    }
+
+    pub async fn stop_container(&self, container_id: &str, timeout_secs: u16) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::stop_container(docker, container_id, timeout_secs).await;
+        }
+        let _unused = (container_id, timeout_secs);
+        runtime_unavailable()
+    }
+
+    pub async fn remove_container(&self, container_id: &str, force: bool) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::remove_container(docker, container_id, force).await;
+        }
+        let _unused = (container_id, force);
+        runtime_unavailable()
+    }
+
+    pub async fn read_container_logs(&self, container_id: &str, tail_lines: u16) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::read_container_logs(docker, container_id, tail_lines).await;
+        }
+        let _unused = (container_id, tail_lines);
+        runtime_unavailable()
+    }
+
+    /// Collects bounded one-shot live container stats (`Semaphore(4)`, `2.5s` cap, `<= 32` containers).
+    pub async fn collect_container_live_stats(&self) -> Vec<ContainerLiveStatsDto> {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return unix::collect_container_live_stats(docker).await;
+        }
+        Vec::new()
     }
 
     pub async fn list_swarm_services(&self) -> AgentResponse {

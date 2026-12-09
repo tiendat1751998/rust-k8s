@@ -17,11 +17,15 @@ use crate::devsecops::{
 };
 use crate::docker_stacks::{
     DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerStackSpec,
-    DockerVolumeDto, EphemeralRegistryAuth, is_reserved_network_name, is_valid_docker_name,
-    validate_network_driver, validate_volume_driver,
+    DockerVolumeDto, EphemeralRegistryAuth, MAX_CONTAINER_LOG_TAIL_LINES,
+    MAX_CONTAINER_STOP_TIMEOUT_SECS, default_container_log_tail, default_stop_timeout_secs,
+    is_reserved_network_name, is_valid_docker_name, validate_container_logs_response,
+    validate_ephemeral_registry_auth, validate_network_driver, validate_volume_driver,
 };
 use crate::error::{DomainError, ErrorCode, MAX_PAGE_LIMIT};
+use crate::host_telemetry::{HostDeepTelemetrySnapshot, InspectHostDeepTelemetryRequest};
 use crate::ids::{BackupRunId, NodeId, PolicyId};
+use crate::k8s_discovery::{InspectK8sClusterDiscoveryRequest, K8sClusterDiscoverySnapshot};
 use crate::k8s_relay::{K8sApiProxyRequest, K8sApiProxyResponse};
 use crate::k8s_rescue::{
     InspectK8sNodeHealthRequest, K8sNodeHealthSnapshot, K8sNodeRemediationResult,
@@ -32,6 +36,7 @@ use crate::pg_ha::{
     InspectPgReplicationRequest, PgReplicationSnapshot, PromotePgStandbyRequest,
     PromotePgStandbyResult,
 };
+use crate::systemd_units::{ListSystemdUnitsRequest, SystemdUnitsSnapshot};
 
 pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_TUNNEL_FRAME_BYTES: usize = 1_048_576;
@@ -572,6 +577,27 @@ pub enum AgentCommand {
     InspectK8sNodeHealth(InspectK8sNodeHealthRequest),
     /// Executes an allowlisted Kubernetes node rescue remediation action (`M7`).
     RemediateK8sNode(RemediateK8sNodeRequest),
+    InspectHostDeepTelemetry(InspectHostDeepTelemetryRequest),
+    ListSystemdUnits(ListSystemdUnitsRequest),
+    InspectK8sClusterDiscovery(InspectK8sClusterDiscoveryRequest),
+    StartContainer {
+        container_id: String,
+    },
+    StopContainer {
+        container_id: String,
+        #[serde(default = "default_stop_timeout_secs")]
+        timeout_secs: u16,
+    },
+    RemoveContainer {
+        container_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    ReadContainerLogs {
+        container_id: String,
+        #[serde(default = "default_container_log_tail")]
+        tail_lines: u16,
+    },
 }
 
 #[derive(Deserialize)]
@@ -755,20 +781,34 @@ enum AgentCommandDef {
         #[serde(default)]
         dangling_only: bool,
     },
-    /// Proxies an authenticated Kubernetes API request over the agent's outbound tunnel (`M3`).
     K8sApiProxy(K8sApiProxyRequest),
-    /// Captures a bounded host sysctl, systemd unit, kernel, and Docker configuration snapshot (`M5`).
     CaptureHostBaseline(CaptureHostBaselineRequest),
-    /// Rotates the edge agent's active bearer token atomically during a grace window (`M5`).
     RotateAgentToken(RotateAgentTokenRequest),
-    /// Inspects PostgreSQL streaming replication status and WAL lag via agent-local `env:` DSN (`M6`).
     InspectPgReplication(InspectPgReplicationRequest),
-    /// Promotes a PostgreSQL streaming standby cleanly via bounded `pg_promote()` (`M6`).
     PromotePgStandby(PromotePgStandbyRequest),
-    /// Inspects Kubernetes node services, ports, swap, disk pressure, static pods, PKI, and journals (`M7`).
     InspectK8sNodeHealth(InspectK8sNodeHealthRequest),
-    /// Executes an allowlisted Kubernetes node rescue remediation action (`M7`).
     RemediateK8sNode(RemediateK8sNodeRequest),
+    InspectHostDeepTelemetry(InspectHostDeepTelemetryRequest),
+    ListSystemdUnits(ListSystemdUnitsRequest),
+    InspectK8sClusterDiscovery(InspectK8sClusterDiscoveryRequest),
+    StartContainer {
+        container_id: String,
+    },
+    StopContainer {
+        container_id: String,
+        #[serde(default = "default_stop_timeout_secs")]
+        timeout_secs: u16,
+    },
+    RemoveContainer {
+        container_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    ReadContainerLogs {
+        container_id: String,
+        #[serde(default = "default_container_log_tail")]
+        tail_lines: u16,
+    },
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {
@@ -845,9 +885,21 @@ impl AgentCommand {
             }
             Self::RestartContainer { container_id: id }
             | Self::InspectContainer { container_id: id }
-                if !valid_docker_ident(id) =>
-            {
-                "invalid container_id"
+            | Self::StartContainer { container_id: id }
+            | Self::RemoveContainer {
+                container_id: id, ..
+            } if !valid_docker_ident(id) => "invalid container_id",
+            Self::StopContainer {
+                container_id: id,
+                timeout_secs: t,
+            } if !valid_docker_ident(id) || !(1..=MAX_CONTAINER_STOP_TIMEOUT_SECS).contains(t) => {
+                "invalid stop_container params"
+            }
+            Self::ReadContainerLogs {
+                container_id: id,
+                tail_lines: n,
+            } if !valid_docker_ident(id) || !(1..=MAX_CONTAINER_LOG_TAIL_LINES).contains(n) => {
+                "invalid read_container_logs params"
             }
             Self::ScaleSwarmService {
                 service_id: id,
@@ -1012,6 +1064,9 @@ impl AgentCommand {
             Self::PromotePgStandby(req) => return req.validate(),
             Self::InspectK8sNodeHealth(req) => return req.validate(),
             Self::RemediateK8sNode(req) => return req.validate(),
+            Self::InspectHostDeepTelemetry(req) => return req.validate(),
+            Self::ListSystemdUnits(req) => return req.validate(),
+            Self::InspectK8sClusterDiscovery(req) => return req.validate(),
             Self::ShipLogArchives { s3_uri } => {
                 crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
                 return Ok(());
@@ -1020,22 +1075,6 @@ impl AgentCommand {
         };
         Err(bad_in(msg))
     }
-}
-
-fn validate_ephemeral_registry_auth(reg: &EphemeralRegistryAuth) -> Result<(), DomainError> {
-    let addr = reg.server_address.trim();
-    if addr.is_empty() || addr.len() > 255 || addr.chars().any(char::is_control) {
-        return Err(bad_in("invalid registry server_address"));
-    }
-    if let Some(u) = &reg.username
-        && (u.trim().is_empty() || u.len() > 255 || u.chars().any(char::is_control))
-    {
-        return Err(bad_in("invalid registry username"));
-    }
-    if reg.secret.len() > 16_384 {
-        return Err(bad_in("registry secret exceeds 16 KiB limit"));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1117,6 +1156,14 @@ pub enum AgentResponse {
     PgStandbyPromoted(PromotePgStandbyResult),
     K8sNodeHealth(K8sNodeHealthSnapshot),
     K8sNodeRemediation(K8sNodeRemediationResult),
+    HostDeepTelemetry(Box<HostDeepTelemetrySnapshot>),
+    SystemdUnitsList(SystemdUnitsSnapshot),
+    K8sClusterDiscovery(K8sClusterDiscoverySnapshot),
+    ContainerLogs {
+        container_id: String,
+        lines: Vec<String>,
+        truncated: bool,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -1245,6 +1292,14 @@ fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainError> {
         AgentResponse::PgStandbyPromoted(res) => res.validate(),
         AgentResponse::K8sNodeHealth(snap) => snap.validate(),
         AgentResponse::K8sNodeRemediation(res) => res.validate(),
+        AgentResponse::HostDeepTelemetry(snap) => snap.validate(),
+        AgentResponse::SystemdUnitsList(snap) => snap.validate(),
+        AgentResponse::K8sClusterDiscovery(snap) => snap.validate(),
+        AgentResponse::ContainerLogs {
+            container_id,
+            lines,
+            ..
+        } => validate_container_logs_response(container_id, lines),
         _ => Ok(()),
     }
 }

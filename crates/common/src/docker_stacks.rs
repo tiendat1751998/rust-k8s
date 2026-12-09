@@ -533,6 +533,69 @@ pub struct DockerImageDto {
     pub created_at: i64,
 }
 
+pub const DEFAULT_CONTAINER_STOP_TIMEOUT_SECS: u16 = 10;
+pub const MAX_CONTAINER_STOP_TIMEOUT_SECS: u16 = 120;
+pub const DEFAULT_CONTAINER_LOG_TAIL_LINES: u16 = 200;
+pub const MAX_CONTAINER_LOG_TAIL_LINES: u16 = 500;
+pub const MAX_CONTAINER_LOGS_BYTES: usize = 256 * 1024;
+
+pub(crate) const fn default_stop_timeout_secs() -> u16 {
+    DEFAULT_CONTAINER_STOP_TIMEOUT_SECS
+}
+
+pub(crate) const fn default_container_log_tail() -> u16 {
+    DEFAULT_CONTAINER_LOG_TAIL_LINES
+}
+
+pub(crate) fn validate_ephemeral_registry_auth(
+    reg: &EphemeralRegistryAuth,
+) -> Result<(), crate::error::DomainError> {
+    let addr = reg.server_address.trim();
+    if addr.is_empty() || addr.len() > 255 || addr.chars().any(char::is_control) {
+        return Err(crate::error::DomainError::InvalidInput(
+            "invalid registry server_address".to_owned(),
+        ));
+    }
+    if let Some(u) = &reg.username
+        && (u.trim().is_empty() || u.len() > 255 || u.chars().any(char::is_control))
+    {
+        return Err(crate::error::DomainError::InvalidInput(
+            "invalid registry username".to_owned(),
+        ));
+    }
+    if reg.secret.len() > 16_384 {
+        return Err(crate::error::DomainError::InvalidInput(
+            "registry secret exceeds 16 KiB limit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_container_logs_response(
+    container_id: &str,
+    lines: &[String],
+) -> Result<(), crate::error::DomainError> {
+    if !crate::tunnel::valid_docker_ident(container_id) {
+        return Err(crate::error::DomainError::InvalidInput(
+            "invalid container_id in container logs response".to_owned(),
+        ));
+    }
+    if lines.len() > usize::from(MAX_CONTAINER_LOG_TAIL_LINES) {
+        return Err(crate::error::DomainError::InvalidInput(format!(
+            "container log lines {} exceeds maximum {MAX_CONTAINER_LOG_TAIL_LINES}",
+            lines.len()
+        )));
+    }
+    let total_bytes: usize = lines.iter().map(String::len).sum();
+    if total_bytes > MAX_CONTAINER_LOGS_BYTES {
+        return Err(crate::error::DomainError::FrameTooLarge {
+            size: total_bytes,
+            max: MAX_CONTAINER_LOGS_BYTES,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockerPruneReport {
     pub removed_count: u64,

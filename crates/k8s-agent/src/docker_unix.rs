@@ -3,25 +3,30 @@
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bollard::Docker;
-use bollard::container::{ListContainersOptions, LogOutput, RestartContainerOptions};
+use bollard::container::{
+    ListContainersOptions, LogOutput, LogsOptions, MemoryStatsStats, RemoveContainerOptions,
+    RestartContainerOptions, StartContainerOptions, Stats, StatsOptions, StopContainerOptions,
+};
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 #[cfg(unix)]
 use bollard::models::LocalNodeState;
 use chrono::{DateTime, Utc};
 use common::{
-    AgentResponse, DockerContainerInspect, DockerContainerSummary, ErrorCode, FrameKind,
-    InStreamRedactor, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, TunnelFrame,
+    AgentResponse, ContainerLiveStatsDto, DockerContainerInspect, DockerContainerSummary,
+    ErrorCode, FrameKind, InStreamRedactor, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_LOGS_BYTES,
+    MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_TELEMETRY_CONTAINERS, MAX_TERMINAL_STDIN_B64_LEN,
+    TerminalStreamFrame, TunnelFrame,
 };
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::dispatcher::StreamRegistry;
 #[cfg(unix)]
@@ -29,7 +34,9 @@ use crate::docker_ops::DockerOps;
 use crate::docker_ops::{DockerRuntimeFlags, scrub_docker_env};
 use crate::pty_session::{send_stream_close, send_terminal_bytes, send_terminal_exit};
 
-pub(crate) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DOCKER_TIMEOUT: Duration = Duration::from_secs(5); // hardcode-allow: fixed bounded timeout for local Docker daemon socket RPCs
+const CONTAINER_STATS_TIMEOUT: Duration = Duration::from_millis(2500); // hardcode-allow: fixed bounded budget for one-shot container live stats fanout
+const CONTAINER_STATS_CONCURRENCY: usize = 4;
 
 #[cfg(unix)]
 pub(super) async fn connect_unix(
@@ -223,6 +230,324 @@ pub(super) async fn restart_container(docker: &Docker, container_id: &str) -> Ag
         },
         Ok(Err(err)) => map_bollard_err("restart_container", err),
         Err(_) => timeout_err("restart_container"),
+    }
+}
+
+pub(super) async fn start_container(docker: &Docker, container_id: &str) -> AgentResponse {
+    let fut = docker.start_container(container_id, None::<StartContainerOptions<String>>);
+    match tokio::time::timeout(DOCKER_TIMEOUT, fut).await {
+        Ok(Ok(())) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} started")),
+            detail: Some(serde_json::json!({ "container_id": container_id })),
+        },
+        Ok(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        })) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} already running")),
+            detail: Some(
+                serde_json::json!({ "container_id": container_id, "already_running": true }),
+            ),
+        },
+        Ok(Err(err)) => map_bollard_err("start_container", err),
+        Err(_) => timeout_err("start_container"),
+    }
+}
+
+pub(super) async fn stop_container(
+    docker: &Docker,
+    container_id: &str,
+    timeout_secs: u16,
+) -> AgentResponse {
+    let clamped = timeout_secs.clamp(1, MAX_CONTAINER_STOP_TIMEOUT_SECS);
+    let rpc_timeout =
+        Duration::from_secs(u64::from(clamped).saturating_add(DOCKER_TIMEOUT.as_secs()));
+    let opts = Some(StopContainerOptions {
+        t: i64::from(clamped),
+    });
+    match tokio::time::timeout(rpc_timeout, docker.stop_container(container_id, opts)).await {
+        Ok(Ok(())) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} stopped")),
+            detail: Some(
+                serde_json::json!({ "container_id": container_id, "timeout_secs": clamped }),
+            ),
+        },
+        Ok(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        })) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} already stopped")),
+            detail: Some(
+                serde_json::json!({ "container_id": container_id, "already_stopped": true }),
+            ),
+        },
+        Ok(Err(err)) => map_bollard_err("stop_container", err),
+        Err(_) => timeout_err("stop_container"),
+    }
+}
+
+pub(super) async fn remove_container(
+    docker: &Docker,
+    container_id: &str,
+    force: bool,
+) -> AgentResponse {
+    let opts = Some(RemoveContainerOptions {
+        force,
+        v: false,
+        link: false,
+    });
+    match tokio::time::timeout(DOCKER_TIMEOUT, docker.remove_container(container_id, opts)).await {
+        Ok(Ok(())) => AgentResponse::CommandOk {
+            message: Some(format!("container {container_id} removed")),
+            detail: Some(serde_json::json!({ "container_id": container_id, "force": force })),
+        },
+        Ok(Err(err)) => map_bollard_err("remove_container", err),
+        Err(_) => timeout_err("remove_container"),
+    }
+}
+
+pub(super) async fn read_container_logs(
+    docker: &Docker,
+    container_id: &str,
+    tail_lines: u16,
+) -> AgentResponse {
+    let clamped = tail_lines.clamp(1, MAX_CONTAINER_LOG_TAIL_LINES);
+    let max_lines = usize::from(clamped);
+    let opts = Some(LogsOptions::<String> {
+        follow: false,
+        stdout: true,
+        stderr: true,
+        timestamps: true,
+        tail: clamped.to_string(),
+        ..Default::default()
+    });
+    let mut stream = docker.logs(container_id, opts);
+    let collect_fut = async {
+        let mut lines = Vec::new();
+        let mut pending = String::new();
+        let mut total_bytes = 0_usize;
+        let mut truncated = false;
+
+        while let Some(item) = stream.next().await {
+            let bytes = match item {
+                Ok(
+                    LogOutput::StdOut { message }
+                    | LogOutput::StdErr { message }
+                    | LogOutput::Console { message },
+                ) => message,
+                Ok(LogOutput::StdIn { .. }) => continue,
+                Err(err) => return Err(err),
+            };
+            let chunk = String::from_utf8_lossy(&bytes);
+            pending.push_str(&chunk);
+            while let Some(pos) = pending.find('\n') {
+                let raw_line = pending[..pos].trim_end_matches('\r').to_owned();
+                pending.drain(..=pos);
+                if !push_scrubbed_log_line(&mut lines, &mut total_bytes, max_lines, &raw_line) {
+                    truncated = true;
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+            if pending.len() > MAX_CONTAINER_LOGS_BYTES {
+                let rem = MAX_CONTAINER_LOGS_BYTES.saturating_sub(total_bytes);
+                let clipped = truncate_utf8_str(&pending, rem);
+                let _ = push_scrubbed_log_line(&mut lines, &mut total_bytes, max_lines, clipped);
+                pending.clear();
+                truncated = true;
+                break;
+            }
+        }
+        if !truncated && !pending.is_empty() {
+            let tail = pending.trim_end_matches('\r');
+            if !push_scrubbed_log_line(&mut lines, &mut total_bytes, max_lines, tail) {
+                truncated = true;
+            }
+        }
+        Ok((lines, truncated))
+    };
+
+    match tokio::time::timeout(DOCKER_TIMEOUT, collect_fut).await {
+        Ok(Ok((lines, truncated))) => AgentResponse::ContainerLogs {
+            container_id: container_id.to_owned(),
+            lines,
+            truncated,
+        },
+        Ok(Err(err)) => map_bollard_err("read_container_logs", err),
+        Err(_) => timeout_err("read_container_logs"),
+    }
+}
+
+fn push_scrubbed_log_line(
+    lines: &mut Vec<String>,
+    total_bytes: &mut usize,
+    max_lines: usize,
+    raw_line: &str,
+) -> bool {
+    if lines.len() >= max_lines {
+        return false;
+    }
+    let scrubbed = InStreamRedactor::redact_str(raw_line);
+    if total_bytes.saturating_add(scrubbed.len()) > MAX_CONTAINER_LOGS_BYTES {
+        return false;
+    }
+    *total_bytes = total_bytes.saturating_add(scrubbed.len());
+    lines.push(scrubbed);
+    true
+}
+
+fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(super) async fn collect_container_live_stats(docker: &Docker) -> Vec<ContainerLiveStatsDto> {
+    let run_fut = async {
+        let opts = ListContainersOptions::<String> {
+            all: false,
+            limit: Some(MAX_TELEMETRY_CONTAINERS as isize),
+            ..Default::default()
+        };
+        let Ok(list) = docker.list_containers(Some(opts)).await else {
+            return Vec::new();
+        };
+        let sem = Arc::new(Semaphore::new(CONTAINER_STATS_CONCURRENCY));
+        let tasks = list.into_iter().take(MAX_TELEMETRY_CONTAINERS).map(|c| {
+            let docker = docker.clone();
+            let sem = Arc::clone(&sem);
+            let cid = c.id.unwrap_or_default();
+            let name = c
+                .names
+                .and_then(|v| v.into_iter().next())
+                .map(|n| n.trim_start_matches('/').to_owned())
+                .unwrap_or_default();
+            let image = c.image.unwrap_or_default();
+            let state = c.state.unwrap_or_default();
+            async move {
+                if cid.is_empty() {
+                    return None;
+                }
+                let _permit = sem.acquire_owned().await.ok()?;
+                let mut stream = docker.stats(
+                    &cid,
+                    Some(StatsOptions {
+                        stream: false,
+                        one_shot: true,
+                    }),
+                );
+                let stats = match stream.next().await {
+                    Some(Ok(st)) => st,
+                    _ => return None,
+                };
+                Some(map_bollard_stats_dto(&cid, &name, &image, &state, &stats))
+            }
+        });
+        join_all(tasks).await.into_iter().flatten().collect()
+    };
+
+    tokio::time::timeout(CONTAINER_STATS_TIMEOUT, run_fut)
+        .await
+        .unwrap_or_default()
+}
+
+fn map_bollard_stats_dto(
+    container_id: &str,
+    name: &str,
+    image: &str,
+    state: &str,
+    stats: &Stats,
+) -> ContainerLiveStatsDto {
+    let cpu_delta = stats
+        .cpu_stats
+        .cpu_usage
+        .total_usage
+        .saturating_sub(stats.precpu_stats.cpu_usage.total_usage);
+    let sys_delta = stats
+        .cpu_stats
+        .system_cpu_usage
+        .unwrap_or(0)
+        .saturating_sub(stats.precpu_stats.system_cpu_usage.unwrap_or(0));
+    let online_cpus = stats
+        .cpu_stats
+        .online_cpus
+        .or_else(|| {
+            stats
+                .cpu_stats
+                .cpu_usage
+                .percpu_usage
+                .as_ref()
+                .map(|v| v.len() as u64)
+        })
+        .unwrap_or(1)
+        .max(1);
+    let raw_cpu_pct = if sys_delta > 0 && cpu_delta > 0 {
+        ((cpu_delta as f64 / sys_delta as f64) * online_cpus as f64 * 100.0) as f32
+    } else {
+        0.0
+    };
+    let cpu_pct = if raw_cpu_pct.is_finite() && raw_cpu_pct >= 0.0 {
+        raw_cpu_pct
+    } else {
+        0.0
+    };
+
+    let mem_cache = match stats.memory_stats.stats {
+        Some(MemoryStatsStats::V1(v1)) => v1.cache,
+        Some(MemoryStatsStats::V2(v2)) => v2.inactive_file,
+        None => 0,
+    };
+    let mem_usage_bytes = stats
+        .memory_stats
+        .usage
+        .unwrap_or(0)
+        .saturating_sub(mem_cache);
+    let mem_limit_bytes = stats.memory_stats.limit.unwrap_or(0);
+
+    let (net_rx_bytes, net_tx_bytes) = if let Some(ref nets) = stats.networks {
+        nets.values().fold((0_u64, 0_u64), |(rx, tx), n| {
+            (rx.saturating_add(n.rx_bytes), tx.saturating_add(n.tx_bytes))
+        })
+    } else if let Some(n) = stats.network {
+        (n.rx_bytes, n.tx_bytes)
+    } else {
+        (0, 0)
+    };
+
+    let (block_read_bytes, block_write_bytes) = stats
+        .blkio_stats
+        .io_service_bytes_recursive
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .fold((0_u64, 0_u64), |(r, w), entry| {
+            if entry.op.eq_ignore_ascii_case("read") {
+                (r.saturating_add(entry.value), w)
+            } else if entry.op.eq_ignore_ascii_case("write") {
+                (r, w.saturating_add(entry.value))
+            } else {
+                (r, w)
+            }
+        });
+
+    ContainerLiveStatsDto {
+        container_id: container_id.to_owned(),
+        name: InStreamRedactor::redact_str(name),
+        image: InStreamRedactor::redact_str(image),
+        state: state.to_owned(),
+        cpu_pct,
+        mem_usage_bytes,
+        mem_limit_bytes,
+        net_rx_bytes,
+        net_tx_bytes,
+        block_read_bytes,
+        block_write_bytes,
+        pids: stats.pids_stats.current.unwrap_or(0),
     }
 }
 

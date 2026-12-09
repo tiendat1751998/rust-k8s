@@ -74,12 +74,11 @@ fn normalize_unit_stem(raw: &str) -> Option<String> {
 }
 
 /// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`, `dbus`, reboot/power units,
-/// and `systemd-*`) across all unit types and template instances, plus optional allowlist.
-pub fn validate_systemd_unit_policy(
+/// and `systemd-*`) across all unit types and template instances (used for read-only inspection).
+pub fn validate_systemd_unit_denylist_only(
     unit: &ValidatedUnitName,
-    allowed_units: &[String],
 ) -> Result<(), (ErrorCode, String)> {
-    let Some(unit_without_type) = strip_systemd_type(unit.as_str()) else {
+    let Some(_unit_without_type) = strip_systemd_type(unit.as_str()) else {
         return Err((
             ErrorCode::InvalidInput,
             format!("invalid systemd unit name `{}`", unit.as_str()),
@@ -103,6 +102,22 @@ pub fn validate_systemd_unit_policy(
             ),
         ));
     }
+    Ok(())
+}
+
+/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`, `dbus`, reboot/power units,
+/// and `systemd-*`) across all unit types and template instances, plus optional allowlist for mutations.
+pub fn validate_systemd_unit_policy(
+    unit: &ValidatedUnitName,
+    allowed_units: &[String],
+) -> Result<(), (ErrorCode, String)> {
+    validate_systemd_unit_denylist_only(unit)?;
+    let Some(unit_without_type) = strip_systemd_type(unit.as_str()) else {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("invalid systemd unit name `{}`", unit.as_str()),
+        ));
+    };
     if !allowed_units.is_empty()
         && !allowed_units.iter().any(|allowed| {
             let Some(allowed_norm) = strip_systemd_type(allowed) else {
@@ -308,9 +323,9 @@ pub async fn read_journal(unit: &ValidatedUnitName, lines: u16) -> AgentResponse
 pub async fn read_journal_with_allowlist(
     unit: &ValidatedUnitName,
     lines: u16,
-    allowed_units: &[String],
+    _allowed_units: &[String],
 ) -> AgentResponse {
-    if let Err((code, message)) = validate_systemd_unit_policy(unit, allowed_units) {
+    if let Err((code, message)) = validate_systemd_unit_denylist_only(unit) {
         return AgentResponse::Error { code, message };
     }
     let args = build_journalctl_args(unit, lines);
@@ -335,7 +350,13 @@ pub async fn systemd_op_with_allowlist(
     action: SystemdAction,
     allowed_units: &[String],
 ) -> AgentResponse {
-    if let Err((code, message)) = validate_systemd_unit_policy(unit, allowed_units) {
+    let policy_res = match action {
+        SystemdAction::Status => validate_systemd_unit_denylist_only(unit),
+        SystemdAction::Start | SystemdAction::Stop | SystemdAction::Restart => {
+            validate_systemd_unit_policy(unit, allowed_units)
+        }
+    };
+    if let Err((code, message)) = policy_res {
         return AgentResponse::Error { code, message };
     }
     let arg_refs = build_systemctl_args(unit, action);

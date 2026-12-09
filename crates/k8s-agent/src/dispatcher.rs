@@ -994,6 +994,45 @@ impl CommandHandler for AgentDispatcher {
                     .await
                 }
             }
+            AgentCommand::InspectHostDeepTelemetry(req) => {
+                crate::host_telemetry::inspect_host_deep_telemetry(
+                    req,
+                    self.proc_root.clone(),
+                    self.os_release_path.clone(),
+                    self.os_page_size,
+                    &self.docker,
+                )
+                .await
+            }
+            AgentCommand::ListSystemdUnits(req) => {
+                crate::systemd_units::list_systemd_units(req, &self.allowed_systemd_units).await
+            }
+            AgentCommand::InspectK8sClusterDiscovery(req) => {
+                crate::k8s_discovery::inspect_k8s_cluster_discovery(req, &self.hostname).await
+            }
+            AgentCommand::StartContainer { container_id } => {
+                self.docker.start_container(&container_id).await
+            }
+            AgentCommand::StopContainer {
+                container_id,
+                timeout_secs,
+            } => {
+                self.docker
+                    .stop_container(&container_id, timeout_secs)
+                    .await
+            }
+            AgentCommand::RemoveContainer {
+                container_id,
+                force,
+            } => self.docker.remove_container(&container_id, force).await,
+            AgentCommand::ReadContainerLogs {
+                container_id,
+                tail_lines,
+            } => {
+                self.docker
+                    .read_container_logs(&container_id, tail_lines)
+                    .await
+            }
         }
     }
 

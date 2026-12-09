@@ -411,10 +411,24 @@ async fn systemd_denylist_and_allowlist_enforce_forbidden_and_docker_env_scrubs_
     let (tx, _rx) = mpsc::channel(8);
     let streams = StreamRegistry::standalone();
 
+    // Mutations outside AGENT_ALLOWED_SYSTEMD_UNITS and ANY op (including read-only) on
+    // permanently denied units must be Forbidden.
     for cmd in [
         AgentCommand::ReadJournal {
-            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            unit: ValidatedUnitName::parse("sshd.service").unwrap(),
             lines: 20,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("openssh-server.service").unwrap(),
+            action: SystemdAction::Status,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            action: SystemdAction::Start,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            action: SystemdAction::Stop,
         },
         AgentCommand::SystemdOp {
             unit: ValidatedUnitName::parse("redis.service").unwrap(),
@@ -432,6 +446,32 @@ async fn systemd_denylist_and_allowlist_enforce_forbidden_and_docker_env_scrubs_
             AgentResponse::Error { code, .. } => assert_eq!(code, ErrorCode::Forbidden),
             other => panic!("expected Forbidden from systemd guard, got {other:?}"),
         }
+    }
+
+    // Read-only journal & status for valid non-denylisted units bypass mutation allowlist.
+    for cmd in [
+        AgentCommand::ReadJournal {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            lines: 20,
+        },
+        AgentCommand::SystemdOp {
+            unit: ValidatedUnitName::parse("redis.service").unwrap(),
+            action: SystemdAction::Status,
+        },
+    ] {
+        let resp = dispatcher
+            .handle_command_with_context(10, cmd, tx.clone(), &streams)
+            .await;
+        assert!(
+            !matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "read-only inspection of non-denied unit must not be Forbidden: {resp:?}"
+        );
     }
 
     let scrubbed = scrub_docker_env(&[

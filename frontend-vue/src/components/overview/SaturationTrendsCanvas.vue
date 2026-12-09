@@ -112,6 +112,7 @@ const tooltipTop = ref(0);
 const tooltipFlipLeft = ref(false);
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
+let lastHandledMouseUpEvent: Event | null = null;
 
 function toggleSeries(key: SeriesKey): void {
   const next = !seriesVisible[key];
@@ -327,7 +328,13 @@ function handleSetCursor(u: uPlot): void {
 
   const cursorEvent = cursor.event;
   let releasedOutsidePlot = false;
-  if (cursorEvent && cursorEvent.type === 'mouseup' && u.over) {
+  if (
+    cursorEvent &&
+    cursorEvent.type === 'mouseup' &&
+    cursorEvent !== lastHandledMouseUpEvent &&
+    u.over
+  ) {
+    lastHandledMouseUpEvent = cursorEvent;
     const overRect = u.over.getBoundingClientRect();
     const rawLeft = cursorEvent.clientX - overRect.left;
     const rawTop = cursorEvent.clientY - overRect.top;
@@ -347,11 +354,12 @@ function handleSetCursor(u: uPlot): void {
     cursorLeft <= overWidth + 1
   ) {
     const clampedCursorLeft = Math.min(overWidth, Math.max(0, cursorLeft));
+    const chartWidth = u.width || overLeft + overWidth;
     activeIdx.value = idx;
     isPinned.value = locked;
 
     tooltipFlipLeft.value =
-      clampedCursorLeft + TOOLTIP_OFFSET_X + TOOLTIP_MAX_WIDTH > overWidth ||
+      overLeft + clampedCursorLeft + TOOLTIP_OFFSET_X + TOOLTIP_MAX_WIDTH > chartWidth ||
       clampedCursorLeft > overWidth * TOOLTIP_FLIP_RATIO;
     tooltipLeft.value = Math.min(
       Math.round(overLeft + overWidth),
@@ -430,6 +438,7 @@ function buildAlignedData(items: NormalizedPoint[]): uPlot.AlignedData {
 
 function destroyPlot(): void {
   resetTooltipState();
+  lastHandledMouseUpEvent = null;
   if (uplotInstance) {
     uplotInstance.destroy();
     uplotInstance = null;

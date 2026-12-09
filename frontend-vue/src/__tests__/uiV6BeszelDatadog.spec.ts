@@ -798,7 +798,36 @@ describe('UI v6 Beszel x Datadog Observability Hub', () => {
         expect(tooltip().classes()).not.toContain('is-pinned');
       }
 
-      // 6d. In-place points shrink (3 -> 2) while pinned at index 2 resets activeIdx & isPinned cleanly
+      // 6d. Scrolling page after pinning + live setData poll must preserve pinned tooltip (stale mouseup dedup)
+      over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: 2, clientY: 60, bubbles: true }));
+      await nextTick();
+      expect(tooltip().classes()).toContain('is-pinned');
+      expect(tooltip().text()).toContain('Pinned');
+
+      const origRect = over.getBoundingClientRect();
+      const rectSpy = vi.spyOn(over, 'getBoundingClientRect').mockReturnValue({
+        ...origRect,
+        top: origRect.top - 240,
+        bottom: origRect.bottom - 240,
+        y: origRect.y - 240,
+      } as DOMRect);
+      try {
+        await wrap.setProps({ points: [...pts, makeMetricPoint(3, 55.0)] });
+        await flushPromises();
+        expect(tooltip().exists()).toBe(true);
+        expect(tooltip().classes()).toContain('is-pinned');
+        expect(tooltip().text()).toContain('Pinned');
+      } finally {
+        rectSpy.mockRestore();
+      }
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await nextTick();
+      expect(tooltip().exists()).toBe(false);
+      await wrap.setProps({ points: pts });
+      await flushPromises();
+
+      // 6e. In-place points shrink (3 -> 2) while pinned at index 2 resets activeIdx & isPinned cleanly
       over.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
       over.dispatchEvent(new MouseEvent('mouseup', { button: 0, clientX: Math.max(10, overWidth - 2), clientY: 60, bubbles: true }));
       await nextTick();

@@ -411,90 +411,93 @@ onUnmounted(() => {
     </div>
 
     <form id="backup-policy-form" class="bp-form" @submit.prevent="submitPolicy">
-      <div class="field-group">
-        <label :for="nameId" class="field-label">Policy Name</label>
-        <input
-          :id="nameId"
-          v-model="name"
-          data-testid="policy-name-input"
-          type="text"
-          class="input"
-          placeholder="mysql-orders-nightly"
-          maxlength="120"
-          :aria-invalid="nameTouched && !name.trim()"
-          :aria-describedby="visibleValidationError === POLICY_NAME_REQUIRED_MSG ? validationErrId : undefined"
-          required
-          @input="nameTouched = true"
-          @blur="nameTouched = true"
-        />
-      </div>
-
-      <div class="form-grid-2">
+      <fieldset class="bp-fieldset">
+        <legend class="fieldset-legend">Policy Identity &amp; Source</legend>
         <div class="field-group">
-          <label :for="nodeId" class="field-label">Target Edge Node</label>
-          <USelectMenu
-            :id="nodeId"
-            v-model="selectedNodeId"
-            :items="nodeItems"
-            value-key="value"
-            label-key="label"
-            placeholder="No enrolled nodes available"
-            :disabled="nodeItems.length === 0"
-            size="sm"
-            class="w-full"
-            :ui="{ ...FORM_SELECT_UI }"
-            aria-label="Target Edge Node"
+          <label :for="nameId" class="field-label">Policy Name</label>
+          <input
+            :id="nameId"
+            v-model="name"
+            data-testid="policy-name-input"
+            type="text"
+            class="input"
+            placeholder="mysql-orders-nightly"
+            maxlength="120"
+            :aria-invalid="nameTouched && !name.trim()"
+            :aria-describedby="visibleValidationError === POLICY_NAME_REQUIRED_MSG ? validationErrId : undefined"
+            required
+            @input="nameTouched = true"
+            @blur="nameTouched = true"
           />
         </div>
-        <div class="field-group">
-          <label :for="driverId" class="field-label">Driver</label>
-          <USelect
-            :id="driverId"
-            v-model="driver"
-            :items="DRIVER_ITEMS"
-            value-key="value"
-            label-key="label"
-            data-testid="policy-driver-select"
-            size="sm"
-            class="w-full"
-            :ui="{ ...FORM_SELECT_UI }"
-            aria-label="Driver"
-          />
+
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label :for="nodeId" class="field-label">Target Edge Node</label>
+            <USelectMenu
+              :id="nodeId"
+              v-model="selectedNodeId"
+              :items="nodeItems"
+              value-key="value"
+              label-key="label"
+              placeholder="No enrolled nodes available"
+              :disabled="nodeItems.length === 0"
+              size="sm"
+              class="w-full"
+              :ui="{ ...FORM_SELECT_UI }"
+              aria-label="Target Edge Node"
+            />
+          </div>
+          <div class="field-group">
+            <label :for="driverId" class="field-label">Driver</label>
+            <USelect
+              :id="driverId"
+              v-model="driver"
+              :items="DRIVER_ITEMS"
+              value-key="value"
+              label-key="label"
+              data-testid="policy-driver-select"
+              size="sm"
+              class="w-full"
+              :ui="{ ...FORM_SELECT_UI }"
+              aria-label="Driver"
+            />
+          </div>
         </div>
-      </div>
 
-      <div class="field-group">
-        <label :for="targetId" class="field-label">{{ targetFieldMeta.label }}</label>
-        <input
-          :id="targetId"
-          v-model="targetPathOrDb"
-          data-testid="policy-target-input"
-          type="text"
-          class="input font-mono"
-          :placeholder="targetFieldMeta.placeholder"
-          :aria-invalid="Boolean(targetError)"
-          :aria-describedby="targetError ? targetErrId : undefined"
-          required
-          @input="targetDirty = true"
-        />
-        <span v-if="targetError" :id="targetErrId" class="field-err">{{ targetError }}</span>
-      </div>
+        <div class="field-group">
+          <label :for="targetId" class="field-label">{{ targetFieldMeta.label }}</label>
+          <input
+            :id="targetId"
+            v-model="targetPathOrDb"
+            data-testid="policy-target-input"
+            type="text"
+            class="input font-mono"
+            :placeholder="targetFieldMeta.placeholder"
+            :aria-invalid="Boolean(targetError)"
+            :aria-describedby="targetError ? targetErrId : undefined"
+            required
+            @input="targetDirty = true"
+          />
+          <span v-if="targetError" :id="targetErrId" class="field-err">{{ targetError }}</span>
+        </div>
 
-      <div class="field-group">
-        <label :for="secretRefId" class="field-label">Secret Ref</label>
-        <input
-          :id="secretRefId"
-          v-model="secretRef"
-          data-testid="policy-secret-ref-input"
-          type="text"
-          class="input font-mono"
-          placeholder="env:PG_BACKUP_DSN"
-          :aria-invalid="Boolean(secretRefError)"
-          :aria-describedby="secretRefError ? secretRefErrId : undefined"
-          @input="secretDirty = true"
-        />
-        <span v-if="secretRefError" :id="secretRefErrId" class="field-err">{{ secretRefError }}</span>
-      </div>
+        <div class="field-group">
+          <label :for="secretRefId" class="field-label">Secret Ref</label>
+          <input
+            :id="secretRefId"
+            v-model="secretRef"
+            data-testid="policy-secret-ref-input"
+            type="text"
+            class="input font-mono"
+            placeholder="env:PG_BACKUP_DSN"
+            :aria-invalid="Boolean(secretRefError)"
+            :aria-describedby="secretRefError ? secretRefErrId : undefined"
+            @input="secretDirty = true"
+          />
+          <span v-if="secretRefError" :id="secretRefErrId" class="field-err">{{ secretRefError }}</span>
+        </div>
+      </fieldset>
 
       <fieldset v-if="supportsReplica || driver === BACKUP_DRIVER.MONGODB || driver === BACKUP_DRIVER.MYSQL" class="bp-fieldset">
         <legend class="fieldset-legend">Driver &amp; Replica Options</legend>
@@ -721,18 +724,22 @@ onUnmounted(() => {
 .bp-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .bp-fieldset {
   margin: 0;
-  padding: 0;
+  padding: 0 0 16px;
   border: 0;
+  border-bottom: 1px solid var(--color-border-subtle);
   display: flex;
   flex-direction: column;
   gap: 12px;
   min-width: 0;
 }
+.bp-fieldset:last-of-type {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
 .fieldset-legend {
-  width: 100%;
-  padding: 0 0 8px;
+  padding: 0;
   margin-bottom: 4px;
-  border-bottom: 1px solid var(--color-border-strong);
+  border: 0;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
@@ -748,15 +755,33 @@ onUnmounted(() => {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px;
-  background-color: var(--surface-1);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-md);
+  padding: 10px 0;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+}
+.bp-form .switch-card {
+  padding: 10px 0;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+  box-shadow: none;
+}
+.bp-form .switch-card:hover:not(:has(.ui-switch:disabled)) {
+  background-color: var(--bg-tonal-subtle);
+  border-color: var(--color-border-row);
+}
+.bp-fieldset > .setting-row-h:last-child,
+.bp-fieldset > .switch-card:last-child {
+  border-bottom: 0;
 }
 .setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .setting-row-control { display: flex; justify-content: flex-end; align-items: center; }
-.switch-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.switch-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+.switch-grid-2 > .switch-card { border-bottom: 0; }
 .range-tag { font-size: 11px; color: var(--text-muted); }
 .num-compact { width: 128px; }
 .num-wide { width: 172px; }
@@ -767,6 +792,7 @@ onUnmounted(() => {
   .form-grid-4,
   .switch-grid-2,
   .setting-row-h { grid-template-columns: 1fr; }
+  .switch-grid-2 > .switch-card:first-child { border-bottom: 1px solid var(--color-border-row); }
   .setting-row-control { justify-content: flex-start; }
   .num-compact,
   .num-wide { width: 100%; }

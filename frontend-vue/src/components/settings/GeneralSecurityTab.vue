@@ -57,16 +57,22 @@ const tier3Ids = Object.fromEntries(
 const tier3Fieldsets: readonly {
   id: string;
   legend: string;
+  icon: string;
+  description: string;
   specs: readonly Tier3FieldSpec[];
 }[] = [
   {
     id: 'security',
     legend: 'Security & Session TTLs',
+    icon: 'key-round',
+    description: 'Authentication challenge lifetimes, session tickets, and audit retention.',
     specs: TIER3_SETTINGS_SPECS.filter((s) => s.category === 'security'),
   },
   {
     id: 'operations',
     legend: 'Operations & Terminal Policies',
+    icon: 'terminal',
+    description: 'Playbook cooldowns, approval windows, and terminal timeout limits.',
     specs: TIER3_SETTINGS_SPECS.filter((s) => s.category === 'operations'),
   },
 ];
@@ -345,313 +351,362 @@ onUnmounted(() => {
 
 <template>
   <div class="gen-stack config-container">
-    <section v-if="isAdmin && settings" class="card settings-card">
-      <header class="settings-card-head">
-        <div class="settings-card-title-row">
-          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
-          <h2 class="card-title">Workspace Preferences &amp; X25519 Backup Key</h2>
-        </div>
-      </header>
-
+    <form v-if="isAdmin && settings" class="setting-form" @submit.prevent="saveGeneralSettings">
       <div v-if="wsNotice" class="notice-banner" role="status">{{ wsNotice }}</div>
       <div v-if="wsError" class="alert-banner" role="alert">{{ wsError }}</div>
 
-      <form class="setting-form" @submit.prevent="saveGeneralSettings">
-        <div class="setting-section">
-          <div class="setting-row-h is-wide">
-            <div class="setting-row-info">
-              <span class="setting-row-label">Workspace ID</span>
-            </div>
-            <div class="setting-row-control is-wide">
-              <div class="copy-row">
-                <code class="input font-mono readonly-box">{{ settings.workspace_id }}</code>
-                <button type="button" class="btn btn-secondary" @click="copyWorkspaceId">
-                  <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
-                  <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
-                </button>
+      <section class="split-section">
+        <div class="split-rail">
+          <div class="split-title-row">
+            <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
+            <h2 class="split-title">Workspace Identity &amp; X25519 Key</h2>
+          </div>
+          <p class="split-desc">Workspace identifier, metric retention defaults, and backup encryption key.</p>
+        </div>
+
+        <div class="split-panel">
+          <div class="setting-section">
+            <div class="setting-row-h is-wide">
+              <div class="setting-row-info">
+                <span class="setting-row-label">Workspace ID</span>
+              </div>
+              <div class="setting-row-control is-wide">
+                <div class="copy-row">
+                  <code class="input font-mono readonly-box">{{ settings.workspace_id }}</code>
+                  <button type="button" class="btn btn-secondary" @click="copyWorkspaceId">
+                    <BaseIcon :name="copiedWsId ? 'check' : 'copy'" :size="14" />
+                    <span>{{ copiedWsId ? 'Copied' : 'Copy' }}</span>
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="setting-row-h is-wide">
-            <div class="setting-row-info">
-              <label :for="wsNameId" class="setting-row-label">Workspace Name</label>
-            </div>
-            <div class="setting-row-control is-wide">
-              <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
-            </div>
-          </div>
-
-          <div class="setting-row-h is-wide">
-            <div class="setting-row-info">
-              <span class="setting-row-label">Partition Retention</span>
-            </div>
-            <div class="setting-row-control is-wide">
-              <div class="retention-pills font-mono">
-                <span class="badge badge-neutral">Raw Telemetry: {{ settings.retention.raw_metrics_days }}d</span>
-                <span class="badge badge-neutral">1m Rollups: {{ settings.retention.metrics_1m_days }}d</span>
-                <span class="badge badge-neutral">Audit Ledger: {{ settings.retention.audit_events_days }}d</span>
+            <div class="setting-row-h is-wide">
+              <div class="setting-row-info">
+                <label :for="wsNameId" class="setting-row-label">Workspace Name</label>
+              </div>
+              <div class="setting-row-control is-wide">
+                <input :id="wsNameId" v-model="wsName" :name="wsNameId" type="text" class="input" maxlength="120" required />
               </div>
             </div>
-          </div>
 
-          <div class="setting-row-h is-wide">
-            <div class="setting-row-info">
-              <label :for="pubKeyId" class="setting-row-label">Workspace X25519 Backup Public Key</label>
-              <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
+            <div class="setting-row-h is-wide">
+              <div class="setting-row-info">
+                <span class="setting-row-label">Partition Retention</span>
+              </div>
+              <div class="setting-row-control is-wide">
+                <div class="retention-pills font-mono">
+                  <span class="badge badge-neutral">Raw Telemetry: {{ settings.retention.raw_metrics_days }}d</span>
+                  <span class="badge badge-neutral">1m Rollups: {{ settings.retention.metrics_1m_days }}d</span>
+                  <span class="badge badge-neutral">Audit Ledger: {{ settings.retention.audit_events_days }}d</span>
+                </div>
+              </div>
             </div>
-            <div class="setting-row-control is-wide">
-              <input
-                :id="pubKeyId"
-                v-model="x25519PublicKey"
-                :name="pubKeyId"
-                type="text"
-                class="input font-mono"
-                autocomplete="off"
-                placeholder="32-byte hex or base64 public key"
-                :aria-invalid="Boolean(keyError)"
-                :aria-describedby="keyError ? pubKeyErrId : undefined"
-              />
+
+            <div class="setting-row-h is-wide">
+              <div class="setting-row-info">
+                <label :for="pubKeyId" class="setting-row-label">Workspace X25519 Backup Public Key</label>
+                <span v-if="keyError" :id="pubKeyErrId" class="field-err" role="alert">{{ keyError }}</span>
+              </div>
+              <div class="setting-row-control is-wide">
+                <input
+                  :id="pubKeyId"
+                  v-model="x25519PublicKey"
+                  :name="pubKeyId"
+                  type="text"
+                  class="input font-mono"
+                  autocomplete="off"
+                  placeholder="32-byte hex or base64 public key"
+                  :aria-invalid="Boolean(keyError)"
+                  :aria-describedby="keyError ? pubKeyErrId : undefined"
+                />
+              </div>
             </div>
           </div>
         </div>
+      </section>
 
-        <fieldset class="setting-fieldset">
-          <legend class="fieldset-legend">SLO &amp; Governance Controls</legend>
+      <section class="split-section">
+        <div class="split-rail">
+          <div class="split-title-row">
+            <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="activity" :size="15" /></span>
+            <h2 class="split-title">SLO &amp; Governance Controls</h2>
+          </div>
+          <p class="split-desc">Availability objective targets and dual-admin security guardrails.</p>
+        </div>
 
-          <div class="slo-grid">
-            <div class="setting-row-h">
-              <div class="setting-row-info">
-                <label :for="sloTargetId" class="setting-row-label">SLO Availability Target</label>
-                <span class="setting-range font-mono">0.001–100%</span>
-                <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+        <div class="split-panel">
+          <fieldset class="setting-fieldset">
+            <legend class="sr-only">SLO &amp; Governance Controls</legend>
+
+            <div class="slo-grid">
+              <div class="setting-row-h">
+                <div class="setting-row-info">
+                  <label :for="sloTargetId" class="setting-row-label">SLO Availability Target</label>
+                  <span class="setting-range font-mono">0.001–100%</span>
+                  <span v-if="sloTargetError" :id="sloTargetErrId" class="field-err" role="alert">{{ sloTargetError }}</span>
+                </div>
+                <div class="setting-row-control">
+                  <div class="input-unit-group is-compact">
+                    <input
+                      :id="sloTargetId"
+                      v-model="sloTargetPct"
+                      :name="sloTargetId"
+                      type="number"
+                      step="any"
+                      min="0.001"
+                      max="100"
+                      required
+                      class="input font-mono text-right tier3-num-input"
+                      data-testid="slo-target-input"
+                      :aria-invalid="Boolean(sloTargetError)"
+                      :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
+                    />
+                    <span class="input-unit-addon">%</span>
+                  </div>
+                </div>
               </div>
-              <div class="setting-row-control">
-                <div class="input-unit-group is-compact">
-                  <input
-                    :id="sloTargetId"
-                    v-model="sloTargetPct"
-                    :name="sloTargetId"
-                    type="number"
-                    step="any"
-                    min="0.001"
-                    max="100"
-                    required
-                    class="input font-mono text-right tier3-num-input"
-                    data-testid="slo-target-input"
-                    :aria-invalid="Boolean(sloTargetError)"
-                    :aria-describedby="sloTargetError ? sloTargetErrId : undefined"
-                  />
-                  <span class="input-unit-addon">%</span>
+
+              <div class="setting-row-h">
+                <div class="setting-row-info">
+                  <label :for="sloWindowId" class="setting-row-label">SLO Rolling Window</label>
+                  <span class="setting-range font-mono">1–365d</span>
+                  <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+                </div>
+                <div class="setting-row-control">
+                  <div class="input-unit-group is-compact">
+                    <input
+                      :id="sloWindowId"
+                      v-model="sloWindowDays"
+                      :name="sloWindowId"
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="365"
+                      required
+                      class="input font-mono text-right tier3-num-input"
+                      data-testid="slo-window-input"
+                      :aria-invalid="Boolean(sloWindowError)"
+                      :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
+                    />
+                    <span class="input-unit-addon">d</span>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div class="setting-row-h">
-              <div class="setting-row-info">
-                <label :for="sloWindowId" class="setting-row-label">SLO Rolling Window</label>
-                <span class="setting-range font-mono">1–365d</span>
-                <span v-if="sloWindowError" :id="sloWindowErrId" class="field-err" role="alert">{{ sloWindowError }}</span>
+            <div class="guard-checks">
+              <div class="switch-card">
+                <label :for="requireMfaId" class="switch-card-label">Require Workspace MFA (TOTP)</label>
+                <input
+                  :id="requireMfaId"
+                  v-model="requireMfa"
+                  :name="requireMfaId"
+                  type="checkbox"
+                  class="ui-switch"
+                  data-testid="require-mfa-checkbox"
+                />
               </div>
-              <div class="setting-row-control">
-                <div class="input-unit-group is-compact">
-                  <input
-                    :id="sloWindowId"
-                    v-model="sloWindowDays"
-                    :name="sloWindowId"
-                    type="number"
-                    step="1"
-                    min="1"
-                    max="365"
-                    required
-                    class="input font-mono text-right tier3-num-input"
-                    data-testid="slo-window-input"
-                    :aria-invalid="Boolean(sloWindowError)"
-                    :aria-describedby="sloWindowError ? sloWindowErrId : undefined"
-                  />
-                  <span class="input-unit-addon">d</span>
-                </div>
+              <div class="switch-card">
+                <label :for="requireFourEyesId" class="switch-card-label">Require 4-Eyes Dual-Admin Approval</label>
+                <input
+                  :id="requireFourEyesId"
+                  v-model="requireFourEyes"
+                  :name="requireFourEyesId"
+                  type="checkbox"
+                  class="ui-switch"
+                  data-testid="require-four-eyes-checkbox"
+                />
               </div>
             </div>
-          </div>
 
-          <div class="guard-checks">
-            <div class="switch-card">
-              <label :for="requireMfaId" class="switch-card-label">Require Workspace MFA (TOTP)</label>
-              <input
-                :id="requireMfaId"
-                v-model="requireMfa"
-                :name="requireMfaId"
-                type="checkbox"
-                class="ui-switch"
-                data-testid="require-mfa-checkbox"
-              />
-            </div>
-            <div class="switch-card">
-              <label :for="requireFourEyesId" class="switch-card-label">Require 4-Eyes Dual-Admin Approval</label>
-              <input
-                :id="requireFourEyesId"
-                v-model="requireFourEyes"
-                :name="requireFourEyesId"
-                type="checkbox"
-                class="ui-switch"
-                data-testid="require-four-eyes-checkbox"
-              />
-            </div>
-          </div>
-        </fieldset>
-
-        <fieldset v-for="group in tier3Fieldsets" :key="group.id" class="setting-fieldset">
-          <legend class="fieldset-legend">{{ group.legend }}</legend>
-          <div class="policy-rows">
-            <div v-for="spec in group.specs" :key="spec.key" class="setting-row-h" :title="spec.hint">
+            <div v-if="settings.require_four_eyes" class="setting-row-h is-wide">
               <div class="setting-row-info">
-                <label :for="tier3Ids[spec.key].inputId" class="setting-row-label">{{ spec.label }}</label>
-                <span class="setting-range font-mono">{{ spec.min }}–{{ spec.max }}{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
-                <span
-                  v-if="tier3Errors[spec.key]"
-                  :id="tier3Ids[spec.key].errId"
-                  class="field-err"
-                  role="alert"
-                >
-                  {{ tier3Errors[spec.key] }}
+                <label :for="approvalReqId" class="setting-row-label">
+                  4-Eyes Approval Request ID (optional)
+                </label>
+                <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
+                  {{ approvalReqError }}
                 </span>
               </div>
-              <div class="setting-row-control">
-                <div class="input-unit-group is-compact">
-                  <input
-                    :id="tier3Ids[spec.key].inputId"
-                    v-model="tier3Values[spec.key]"
-                    :name="tier3Ids[spec.key].inputId"
-                    type="number"
-                    step="1"
-                    :min="spec.min"
-                    :max="spec.max"
-                    required
-                    class="input font-mono text-right tier3-num-input"
-                    :data-testid="`setting-${spec.key}`"
-                    :aria-invalid="Boolean(tier3Errors[spec.key])"
-                    :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
-                  />
-                  <span class="input-unit-addon">{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
+              <div class="setting-row-control is-wide">
+                <input
+                  :id="approvalReqId"
+                  v-model="approvalRequestId"
+                  :name="approvalReqId"
+                  type="text"
+                  class="input font-mono"
+                  placeholder="Optional 4-Eyes UUID"
+                  autocomplete="off"
+                  data-testid="approval-request-id-input"
+                  :aria-invalid="Boolean(approvalReqError)"
+                  :aria-describedby="approvalReqError ? approvalReqErrId : undefined"
+                />
+              </div>
+            </div>
+          </fieldset>
+        </div>
+      </section>
+
+      <section v-for="group in tier3Fieldsets" :key="group.id" class="split-section">
+        <div class="split-rail">
+          <div class="split-title-row">
+            <span class="settings-card-icon" aria-hidden="true"><BaseIcon :name="group.icon" :size="15" /></span>
+            <h2 class="split-title">{{ group.legend }}</h2>
+          </div>
+          <p class="split-desc">{{ group.description }}</p>
+        </div>
+
+        <div class="split-panel">
+          <fieldset class="setting-fieldset">
+            <legend class="sr-only">{{ group.legend }}</legend>
+            <div class="policy-rows">
+              <div v-for="spec in group.specs" :key="spec.key" class="setting-row-h" :title="spec.hint">
+                <div class="setting-row-info">
+                  <label :for="tier3Ids[spec.key].inputId" class="setting-row-label">{{ spec.label }}</label>
+                  <span class="setting-range font-mono">{{ spec.min }}–{{ spec.max }}{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
+                  <span
+                    v-if="tier3Errors[spec.key]"
+                    :id="tier3Ids[spec.key].errId"
+                    class="field-err"
+                    role="alert"
+                  >
+                    {{ tier3Errors[spec.key] }}
+                  </span>
+                </div>
+                <div class="setting-row-control">
+                  <div class="input-unit-group is-compact">
+                    <input
+                      :id="tier3Ids[spec.key].inputId"
+                      v-model="tier3Values[spec.key]"
+                      :name="tier3Ids[spec.key].inputId"
+                      type="number"
+                      step="1"
+                      :min="spec.min"
+                      :max="spec.max"
+                      required
+                      class="input font-mono text-right tier3-num-input"
+                      :data-testid="`setting-${spec.key}`"
+                      :aria-invalid="Boolean(tier3Errors[spec.key])"
+                      :aria-describedby="tier3Errors[spec.key] ? tier3Ids[spec.key].errId : undefined"
+                    />
+                    <span class="input-unit-addon">{{ spec.unit === 'secs' ? 's' : 'd' }}</span>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        </fieldset>
-
-        <div v-if="settings.require_four_eyes" class="setting-row-h is-wide">
-          <div class="setting-row-info">
-            <label :for="approvalReqId" class="setting-row-label">
-              4-Eyes Approval Request ID (optional)
-            </label>
-            <span v-if="approvalReqError" :id="approvalReqErrId" class="field-err" role="alert">
-              {{ approvalReqError }}
-            </span>
-          </div>
-          <div class="setting-row-control is-wide">
-            <input
-              :id="approvalReqId"
-              v-model="approvalRequestId"
-              :name="approvalReqId"
-              type="text"
-              class="input font-mono"
-              placeholder="Optional 4-Eyes UUID"
-              autocomplete="off"
-              data-testid="approval-request-id-input"
-              :aria-invalid="Boolean(approvalReqError)"
-              :aria-describedby="approvalReqError ? approvalReqErrId : undefined"
-            />
-          </div>
+          </fieldset>
         </div>
+      </section>
 
-        <div v-if="isSecurityDowngrade" class="downgrade-hint" role="status">
-          Security relaxation detected — Step-Up TOTP verification{{
-            settings.require_four_eyes ? ' (and 4-Eyes approval when required by workspace policy)' : ''
-          }} will be prompted on save.
-        </div>
-
-        <div class="form-actions">
-          <button
-            type="submit"
-            class="btn btn-primary"
-            :disabled="savingWs || !wsName.trim() || hasValidationErrors"
-          >
-            <span v-if="savingWs" class="spinner" aria-hidden="true" />
-            <span>Save Defaults</span>
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card settings-card">
-      <header class="sec-head settings-card-head">
-        <div class="settings-card-title-row">
-          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
-          <h2 class="card-title">Personal Two-Factor Authentication (TOTP)</h2>
-        </div>
-        <StatusDot
-          :status="auth.user?.totp_enabled ? 'enabled' : 'pending'"
-          :label="auth.user?.totp_enabled ? 'Enabled' : 'Not Enrolled'"
-        />
-      </header>
-
-      <div v-if="totpNotice" class="notice-banner" role="status">{{ totpNotice }}</div>
-      <div v-if="totpError" class="alert-banner" role="alert">{{ totpError }}</div>
-
-      <div v-if="!auth.user?.totp_enabled" class="form-actions">
-        <button type="button" class="btn btn-primary" data-testid="enroll-totp-btn" @click="emit('open-enroll')">
-          Enroll 2FA
-        </button>
-      </div>
-
-      <div v-else class="disable-wrap">
-        <button v-if="!disableOpen" type="button" class="btn btn-danger" @click="disableOpen = true">
-          Disable 2FA
-        </button>
-        <form v-else class="setting-form" @submit.prevent="submitDisableTotp">
-          <div class="totp-disable-grid">
-            <div class="setting-row">
-              <label :for="disPwId" class="field-label">Current Password</label>
-              <input :id="disPwId" v-model="disablePassword" :name="disPwId" type="password" class="input" autocomplete="current-password" required />
-            </div>
-            <div class="setting-row">
-              <label :for="disCodeId" class="field-label">Current 6-Digit Authenticator Code</label>
-              <input :id="disCodeId" v-model="disableCode" :name="disCodeId" type="text" inputmode="numeric" maxlength="6" class="input font-mono" required />
-            </div>
+      <div class="split-actions-row">
+        <div class="split-actions-body">
+          <div v-if="isSecurityDowngrade" class="downgrade-hint" role="status">
+            Security relaxation detected — Step-Up TOTP verification{{
+              settings.require_four_eyes ? ' (and 4-Eyes approval when required by workspace policy)' : ''
+            }} will be prompted on save.
           </div>
+
           <div class="form-actions">
-            <button type="button" class="btn btn-secondary" @click="disableOpen = false">Cancel</button>
-            <button type="submit" class="btn btn-danger" :disabled="disablingTotp">
-              Confirm Disable 2FA
+            <button
+              type="submit"
+              class="btn btn-primary"
+              :disabled="savingWs || !wsName.trim() || hasValidationErrors"
+            >
+              <span v-if="savingWs" class="spinner" aria-hidden="true" />
+              <span>Save Defaults</span>
             </button>
           </div>
-        </form>
+        </div>
+      </div>
+    </form>
+
+    <section class="split-section split-section-last">
+      <div class="split-rail">
+        <div class="split-title-row">
+          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
+          <h2 class="split-title">Personal Two-Factor Authentication (TOTP)</h2>
+        </div>
+        <p class="split-desc">Authenticator protection for account sign-in and Step-Up verification.</p>
+      </div>
+
+      <div class="split-panel">
+        <div class="totp-status-row">
+          <span class="setting-row-label">Authenticator Status</span>
+          <StatusDot
+            :status="auth.user?.totp_enabled ? 'enabled' : 'pending'"
+            :label="auth.user?.totp_enabled ? 'Enabled' : 'Not Enrolled'"
+          />
+        </div>
+
+        <div v-if="totpNotice || totpError" class="totp-panel-banners">
+          <div v-if="totpNotice" class="notice-banner" role="status">{{ totpNotice }}</div>
+          <div v-if="totpError" class="alert-banner" role="alert">{{ totpError }}</div>
+        </div>
+
+        <div class="totp-panel-body">
+          <div v-if="!auth.user?.totp_enabled" class="form-actions">
+            <button type="button" class="btn btn-primary" data-testid="enroll-totp-btn" @click="emit('open-enroll')">
+              Enroll 2FA
+            </button>
+          </div>
+
+          <div v-else class="disable-wrap">
+            <button v-if="!disableOpen" type="button" class="btn btn-danger" @click="disableOpen = true">
+              Disable 2FA
+            </button>
+            <form v-else class="totp-disable-form" @submit.prevent="submitDisableTotp">
+              <div class="totp-disable-grid">
+                <div class="setting-row">
+                  <label :for="disPwId" class="field-label">Current Password</label>
+                  <input :id="disPwId" v-model="disablePassword" :name="disPwId" type="password" class="input" autocomplete="current-password" required />
+                </div>
+                <div class="setting-row">
+                  <label :for="disCodeId" class="field-label">Current 6-Digit Authenticator Code</label>
+                  <input :id="disCodeId" v-model="disableCode" :name="disCodeId" type="text" inputmode="numeric" maxlength="6" class="input font-mono" required />
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" @click="disableOpen = false">Cancel</button>
+                <button type="submit" class="btn btn-danger" :disabled="disablingTotp">
+                  Confirm Disable 2FA
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.gen-stack { display: flex; flex-direction: column; gap: 16px; width: 100%; min-width: 0; }
-.settings-card {
-  padding: 20px 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  background-color: var(--surface-2);
-  border-radius: var(--rounded-xl);
-  box-shadow: var(--shadow-card-specular);
+.gen-stack { display: flex; flex-direction: column; gap: 0; width: 100%; min-width: 0; }
+.setting-form { display: flex; flex-direction: column; gap: 0; min-width: 0; }
+.setting-form > .notice-banner,
+.setting-form > .alert-banner { margin-bottom: 16px; }
+.split-section {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 24px 36px;
+  align-items: start;
+  padding: 24px 0;
+  border-bottom: 1px solid var(--color-border-subtle);
   min-width: 0;
 }
-.settings-card-head {
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--color-border-subtle);
+.split-section-last {
+  border-bottom: 0;
 }
-.settings-card-title-row {
+.split-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.split-title-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
 }
 .settings-card-icon {
@@ -666,46 +721,30 @@ onUnmounted(() => {
   border: 1px solid var(--color-border-subtle);
   color: var(--text-secondary);
 }
-.card-title { font-size: var(--text-title-sm); font-weight: 600; color: var(--text-primary); }
-.setting-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.setting-section { display: flex; flex-direction: column; min-width: 0; }
-.slo-grid,
-.policy-rows {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 16px;
-  min-width: 0;
-  margin-top: 4px;
+.split-title {
+  font-size: var(--text-title-sm);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
 }
-.setting-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.setting-row-h {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 128px;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+.split-desc {
+  font-size: var(--text-body-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.split-panel {
   background-color: var(--surface-1);
   border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-md);
+  border-radius: var(--rounded-lg);
+  box-shadow: var(--shadow-card-specular);
+  overflow: hidden;
   min-width: 0;
 }
-.setting-row-h.is-wide {
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 430px);
-  gap: 16px;
-  padding: 12px 0;
-  background-color: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--color-border-row);
-  border-radius: 0;
+.split-panel > .setting-section:last-child,
+.split-panel > .setting-fieldset:last-child {
+  margin-bottom: -1px;
 }
-.setting-row-h.is-wide:last-child { border-bottom: 0; }
-.setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
-.setting-range { font-size: 11px; color: var(--text-muted); line-height: 1.3; }
-.setting-row-control { display: flex; justify-content: flex-end; min-width: 0; }
-.setting-row-control.is-wide { display: block; width: 100%; }
-.tier3-num-input { width: 100%; min-width: 0; text-align: right; }
-.totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.setting-section { display: flex; flex-direction: column; min-width: 0; }
 .setting-fieldset {
   min-width: 0;
   width: 100%;
@@ -714,33 +753,94 @@ onUnmounted(() => {
   border: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
-.fieldset-legend {
-  width: 100%;
-  padding: 0 0 8px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--color-border-subtle);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-}
+.slo-grid,
+.policy-rows,
 .guard-checks {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  padding: 8px 0 4px;
+  gap: 0;
   min-width: 0;
 }
+.setting-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setting-row-h {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+  min-width: 0;
+}
+.setting-row-h.is-wide {
+  grid-template-columns: minmax(0, 1fr) clamp(220px, 50%, 440px);
+  gap: 16px;
+  padding: 12px 16px;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+}
+.switch-card-label {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.split-panel .switch-card {
+  min-height: 48px;
+  padding: 12px 16px;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+  box-shadow: none;
+}
+.split-panel .switch-card:hover:not(:has(.ui-switch:disabled)) {
+  background-color: var(--bg-tonal-subtle);
+  border-color: var(--color-border-row);
+}
+@media (min-width: 768px) {
+  .slo-grid > .setting-row-h:nth-child(odd),
+  .policy-rows > .setting-row-h:nth-child(odd) {
+    border-right: 1px solid var(--color-border-row);
+  }
+}
+@media (min-width: 1024px) {
+  .guard-checks > .switch-card:nth-child(odd) {
+    border-right: 1px solid var(--color-border-row);
+  }
+}
+.setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setting-row-label { font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
+.setting-range { font-size: 11px; color: var(--text-muted); line-height: 1.3; }
+.setting-row-control { display: flex; justify-content: flex-end; min-width: 0; }
+.setting-row-control.is-wide { display: block; width: 100%; }
+.tier3-num-input { width: 100%; min-width: 0; text-align: right; }
 .copy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.readonly-box { display: flex; align-items: center; white-space: nowrap; overflow-x: auto; overflow-y: hidden; min-width: 0; }
+.readonly-box { flex: 1; display: flex; align-items: center; white-space: nowrap; overflow-x: auto; overflow-y: hidden; min-width: 0; }
 .retention-pills { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); margin-top: 4px; }
-.sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.form-actions { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.split-actions-row {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 24px 36px;
+  padding: 20px 0 24px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  min-width: 0;
+}
+.split-actions-body {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.form-actions { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
 .notice-banner { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-size: var(--text-caption); }
 .downgrade-hint {
   padding: 8px 12px;
@@ -750,8 +850,42 @@ onUnmounted(() => {
   color: var(--color-status-warning);
   font-size: var(--text-caption);
 }
-.disable-wrap { display: flex; flex-direction: column; gap: 12px; }
+.totp-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-border-row);
+}
+.totp-panel-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 0;
+}
+.totp-panel-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.totp-disable-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.totp-disable-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.disable-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; min-width: 0; }
+.disable-wrap > .totp-disable-form { width: 100%; }
 @media (max-width: 1023.98px) {
+  .split-section,
+  .split-actions-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 20px 0;
+  }
+  .split-actions-body {
+    grid-column: 1;
+  }
   .setting-row-h,
   .setting-row-h.is-wide {
     grid-template-columns: minmax(0, 1fr);

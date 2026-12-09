@@ -302,7 +302,7 @@ onUnmounted(() => {
 
 .settings-nonadmin {
   width: 100%;
-  max-width: 720px;
+  max-width: 1360px;
   min-width: 0;
 }
 </style>

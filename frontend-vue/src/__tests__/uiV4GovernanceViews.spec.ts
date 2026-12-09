@@ -1563,4 +1563,92 @@ describe('UI v4 Wave B2 Governance Views', () => {
     expect(autoWrap.find('button[role="switch"].switch-btn .switch-track .switch-thumb').exists()).toBe(true);
     autoWrap.unmount();
   });
+
+  it('UI v5 Wave 2B: GeneralSecurityTab uses 2-column split settings panels, SettingsView non-admin renders split TOTP, and governance drawers use hairline fieldsets without double-nested boxes', async () => {
+    // 1. Admin GeneralSecurityTab: 5 two-column .split-section blocks (.split-rail + unified .split-panel), zero legacy .settings-card
+    const adminGen = mount(GeneralSecurityTab, {
+      props: {
+        isAdmin: true,
+        settings: makeSettings({ require_four_eyes: true }),
+      },
+      global: { plugins: [ui] },
+    });
+    await nextTick();
+
+    expect(adminGen.find('.gen-stack').classes()).toContain('config-container');
+    expect(adminGen.findAll('.settings-card')).toHaveLength(0);
+    const splitSections = adminGen.findAll('.split-section');
+    expect(splitSections).toHaveLength(5);
+    for (const sec of splitSections) {
+      expect(sec.find('.split-rail .split-title').exists()).toBe(true);
+      expect(sec.find('.split-rail .split-desc').exists()).toBe(true);
+      expect(sec.find('.split-panel').exists()).toBe(true);
+    }
+    expect(adminGen.text()).not.toContain('..=');
+
+    // SLO + Governance guards + 4-Eyes approval input sit inside ONE unified .split-panel
+    const sloPanel = splitSections[1].find('.split-panel');
+    expect(sloPanel.find('.slo-grid').exists()).toBe(true);
+    expect(sloPanel.find('.guard-checks').exists()).toBe(true);
+    expect(sloPanel.find('[data-testid="approval-request-id-input"]').exists()).toBe(true);
+    expect(adminGen.find('form.setting-form button[type="submit"].btn.btn-primary').exists()).toBe(true);
+    adminGen.unmount();
+
+    // 2. Non-admin SettingsView (/settings?tab=security): renders .settings-nonadmin with Personal TOTP .split-section
+    const auth = useAuthStore();
+    auth.setSession('tok-op', {
+      id: ADMIN_ID,
+      email: 'op@local',
+      display_name: 'Operator',
+      role: 'operator',
+      workspace_id: WS_ID,
+      totp_enabled: false,
+      workspaces: [{ id: WS_ID, name: 'Ops Core', role: 'operator' }],
+    });
+    const router = createAppRouter(createMemoryHistory());
+    await router.push('/settings?tab=security');
+    await router.isReady();
+    const nonAdminWrap = mount(SettingsView, { global: { plugins: [router, ui] } });
+    await flushPromises();
+
+    const nonAdminBox = nonAdminWrap.find('.settings-nonadmin');
+    expect(nonAdminBox.exists()).toBe(true);
+    expect(nonAdminBox.findAll('.split-section')).toHaveLength(1);
+    expect(nonAdminBox.find('.split-panel [data-testid="enroll-totp-btn"].btn.btn-primary').exists()).toBe(true);
+    nonAdminWrap.unmount();
+
+    // 3. PlaybookEditorDrawer: semantic <fieldset class="pb-fieldset"> without double-nested .pb-section/.cmd-box
+    const pbDrawer = mount(PlaybookEditorDrawer, {
+      props: {
+        open: true,
+        playbook: null,
+        hosts: [],
+        policies: [],
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await nextTick();
+    expect(document.body.querySelectorAll('.drawer-panel .pb-section, .drawer-panel .cmd-box')).toHaveLength(0);
+    expect(document.body.querySelectorAll('.drawer-panel fieldset.pb-fieldset').length).toBeGreaterThanOrEqual(2);
+    expect(document.body.querySelector('.drawer-panel > footer button[type="submit"].btn.btn-primary')).not.toBeNull();
+    pbDrawer.unmount();
+    document.body.innerHTML = '';
+
+    // 4. BackupPolicyDrawer: groups top identity + conditional driver + destination + retention inside fieldset.bp-fieldset
+    const bpDrawer = mount(BackupPolicyDrawer, {
+      props: {
+        open: true,
+        policy: null,
+        hosts: [],
+        defaultPublicKey: '11'.repeat(32),
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await nextTick();
+    expect(document.body.querySelectorAll('#backup-policy-form fieldset.bp-fieldset')).toHaveLength(4);
+    expect(document.body.querySelector('.drawer-panel > footer button[data-testid="policy-save-btn"].btn.btn-primary')).not.toBeNull();
+    bpDrawer.unmount();
+  });
 });

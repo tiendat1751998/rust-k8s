@@ -302,8 +302,8 @@ async function submitPlaybook(): Promise<void> {
     </div>
 
     <form id="playbook-editor-form" class="pb-form" @submit.prevent="submitPlaybook">
-      <div class="pb-section">
-        <div class="pb-section-cap font-mono">TRIGGER &amp; SCHEDULE</div>
+      <fieldset class="pb-fieldset">
+        <legend class="pb-section-cap font-mono">Trigger &amp; Schedule</legend>
         <div class="field-group">
           <label :for="nameId" class="field-label">Playbook Name</label>
           <input
@@ -378,10 +378,10 @@ async function submitPlaybook(): Promise<void> {
             />
           </div>
         </div>
-      </div>
+      </fieldset>
 
-      <div class="cmd-box">
-        <div class="pb-section-cap font-mono">COMPILED AGENTCOMMAND</div>
+      <fieldset class="pb-fieldset">
+        <legend class="pb-section-cap font-mono">Compiled AgentCommand</legend>
         <div class="field-group">
           <label :for="cmdKindId" class="field-label">Action</label>
           <USelect
@@ -499,19 +499,22 @@ async function submitPlaybook(): Promise<void> {
             </button>
           </div>
         </template>
-      </div>
+      </fieldset>
 
-      <div class="toggle-stack">
-        <label class="switch-card">
-          <span class="switch-card-label">Pre-Approved (auto-run)</span>
-          <input v-model="preApproved" type="checkbox" class="ui-switch" />
-        </label>
+      <fieldset class="pb-fieldset pb-fieldset-last">
+        <legend class="sr-only">Approval &amp; Activation</legend>
+        <div class="toggle-stack">
+          <label class="switch-card">
+            <span class="switch-card-label">Pre-Approved (auto-run)</span>
+            <input v-model="preApproved" type="checkbox" class="ui-switch" />
+          </label>
 
-        <label class="switch-card">
-          <span class="switch-card-label">Enabled</span>
-          <input v-model="enabled" type="checkbox" class="ui-switch" />
-        </label>
-      </div>
+          <label class="switch-card">
+            <span class="switch-card-label">Enabled</span>
+            <input v-model="enabled" type="checkbox" class="ui-switch" />
+          </label>
+        </div>
+      </fieldset>
 
       <p v-if="visibleValidationError" :id="validationErrId" class="field-err" role="alert">{{ visibleValidationError }}</p>
     </form>
@@ -528,25 +531,32 @@ async function submitPlaybook(): Promise<void> {
 
 <style scoped>
 .drawer-alert { margin-bottom: 12px; }
-.pb-form { display: flex; flex-direction: column; gap: 16px; }
-.pb-section,
-.cmd-box {
+.pb-form { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.pb-fieldset {
+  margin: 0;
+  padding: 0 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-subtle);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px;
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--rounded-lg);
-  background-color: var(--surface-2);
-  box-shadow: var(--shadow-card-specular);
+  min-width: 0;
+}
+.pb-fieldset-last {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 .pb-section-cap {
+  padding: 0;
+  margin-bottom: 4px;
   font-size: 11px;
   font-weight: 600;
+  text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--color-border-row);
 }
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .preset-chips { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -554,7 +564,28 @@ async function submitPlaybook(): Promise<void> {
 .toggle-stack {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
+  min-width: 0;
+}
+.switch-card-label {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.pb-form .switch-card {
+  padding: 10px 0;
+  background-color: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  border-radius: 0;
+  box-shadow: none;
+}
+.pb-form .switch-card:last-child {
+  border-bottom: 0;
+}
+.pb-form .switch-card:hover:not(:has(.ui-switch:disabled)) {
+  background-color: var(--bg-tonal-subtle);
+  border-color: var(--color-border-row);
 }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 @media (max-width: 767.98px) {

@@ -2,11 +2,13 @@
 
 pub mod compose_spec;
 pub mod docker;
+pub mod docker_containers;
 pub mod docker_exec;
 pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
 mod k8s_exec_relay;
+pub mod k8s_explorer;
 pub mod k8s_helm;
 pub mod k8s_ops;
 pub mod k8s_pod_logs;
@@ -263,6 +265,26 @@ pub fn rest_router() -> Router<AppState> {
             post(diff_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
         )
         .route(
+            "/api/v1/workloads/k8s/resources",
+            get(k8s_explorer::list_k8s_explorer_resources),
+        )
+        .route(
+            "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}",
+            axum::routing::delete(k8s_explorer::delete_k8s_explorer_resource),
+        )
+        .route(
+            "/api/v1/workloads/k8s/events",
+            get(k8s_explorer::list_k8s_explorer_events),
+        )
+        .route(
+            "/api/v1/workloads/k8s/nodes/{name}/cordon",
+            post(k8s_explorer::cordon_k8s_node),
+        )
+        .route(
+            "/api/v1/workloads/k8s/nodes/{name}/uncordon",
+            post(k8s_explorer::uncordon_k8s_node),
+        )
+        .route(
             "/api/v1/workloads/k8s/topology",
             get(k8s_topology::get_k8s_topology),
         )
@@ -290,7 +312,19 @@ pub fn rest_router() -> Router<AppState> {
         )
         .route(
             "/api/v1/workloads/docker/containers/{id}",
-            get(inspect_docker_container),
+            get(inspect_docker_container).delete(docker_containers::remove_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/start",
+            post(docker_containers::start_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/stop",
+            post(docker_containers::stop_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/logs",
+            get(docker_containers::get_docker_container_logs),
         )
         .route(
             "/api/v1/workloads/docker/containers/{id}/restart",

@@ -22,7 +22,9 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 
-use super::dto::validate_action_and_target_with_default;
+use super::dto::{
+    validate_action_and_target_with_default, validate_action_kind, validate_target_id,
+};
 use super::service::{
     ApprovalActionStatus, ChangeRequestDto, CreateApprovalRequest, RejectApprovalRequest,
     compute_expiry, decode_or_compute_payload_sha256, map_change_request_row, map_domain_err,
@@ -39,6 +41,10 @@ pub struct ListApprovalsQuery {
     pub limit: Option<u16>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub action_kind: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
 }
 
 /// `POST /api/v1/approvals` (`operator+`) — Creates a pending 4-Eyes approval request.
@@ -137,6 +143,20 @@ pub async fn list_approvals(
         .filter(|s| !s.is_empty())
         .map(str::parse::<ApprovalActionStatus>)
         .transpose()?;
+    let action_kind_filter = query
+        .action_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_action_kind)
+        .transpose()?;
+    let target_id_filter = query
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_target_id)
+        .transpose()?;
     let cursor = match query.cursor.as_deref() {
         Some(raw) => {
             let dec = PageCursor::decode(raw)?;
@@ -155,6 +175,14 @@ pub async fn list_approvals(
     if let Some(st) = status_filter {
         qb.push(" AND status = ");
         qb.push_bind(st.as_str());
+    }
+    if let Some(ref ak) = action_kind_filter {
+        qb.push(" AND action_kind = ");
+        qb.push_bind(ak.as_str());
+    }
+    if let Some(ref tid) = target_id_filter {
+        qb.push(" AND target_id = ");
+        qb.push_bind(tid.as_str());
     }
     if let Some((cur_ts, cur_id)) = cursor {
         qb.push(" AND (created_at, id) < (");

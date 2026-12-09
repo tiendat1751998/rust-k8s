@@ -19,7 +19,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::approvals::{ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled};
+use crate::approvals::{
+    ACTION_HOST_PTY, canonical_payload_sha256, consume_four_eyes_if_enabled,
+    merge_ws_approval_header,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
@@ -43,6 +46,8 @@ pub struct PtyWsQuery {
     pub workspace_id: Option<WorkspaceId>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    #[serde(default)]
+    pub approval_request_id: Option<Uuid>,
 }
 
 /// Extracted request metadata (`request_id`, `ip_addr`) for PTY audit events.
@@ -181,7 +186,8 @@ async fn host_pty_ws_with_timeout(
         ));
     }
 
-    // Gate 4: 4-Eyes peer approval when enabled on the workspace.
+    // Gate 4: 4-Eyes peer approval when enabled on the workspace (supports WS ?approval_request_id= fallback).
+    let effective_headers = merge_ws_approval_header(&headers, query.approval_request_id)?;
     let pty_payload_sha256 = canonical_payload_sha256(&serde_json::json!({ "node_id": node_id }));
     consume_four_eyes_if_enabled(
         &state,
@@ -189,7 +195,7 @@ async fn host_pty_ws_with_timeout(
         auth_user.user_id,
         meta.request_id,
         meta.ip_addr,
-        &headers,
+        &effective_headers,
         ACTION_HOST_PTY,
         &node_id.to_string(),
         &pty_payload_sha256,

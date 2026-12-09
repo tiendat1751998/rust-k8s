@@ -1009,6 +1009,41 @@ impl KubeconfigCredentials {
         if let Some(tok) = doc.get("bearer_token").or_else(|| doc.get("token"))
             && let Some(tok_str) = tok.as_str()
         {
+            let ca_pem = match doc
+                .get("ca_cert_pem")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pem) => {
+                    common::validate_public_ca_pem_only(pem)?;
+                    Some(pem.as_bytes().to_vec())
+                }
+                None => match doc
+                    .get("certificate-authority-data")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(b64) => {
+                        let decoded = B64.decode(b64).map_err(|_| {
+                            AppError::new(
+                                ErrorCode::InvalidInput,
+                                "invalid base64 in certificate-authority-data",
+                            )
+                        })?;
+                        let pem = std::str::from_utf8(&decoded).map_err(|_| {
+                            AppError::new(
+                                ErrorCode::InvalidInput,
+                                "certificate-authority-data must be UTF-8 PEM",
+                            )
+                        })?;
+                        common::validate_public_ca_pem_only(pem)?;
+                        Some(decoded)
+                    }
+                    None => None,
+                },
+            };
             return Ok(Self {
                 parsed_server: doc
                     .get("server")
@@ -1016,6 +1051,7 @@ impl KubeconfigCredentials {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 bearer_token: Some(SecretString::from(tok_str.trim().to_owned())),
+                ca_pem,
                 ..Default::default()
             });
         }

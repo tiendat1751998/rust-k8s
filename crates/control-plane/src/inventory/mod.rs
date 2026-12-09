@@ -1,8 +1,11 @@
 //! Host inventory, outbound agent WebSocket tunnel hub, and per-node enrollment tokens.
 
+pub mod cluster_discovery;
+pub mod cluster_doctor;
 pub mod cluster_eks;
 pub mod clusters;
 pub mod drift;
+pub mod host_inspector;
 pub mod hosts;
 pub mod k8s_rescue;
 mod mtls_auth;
@@ -139,6 +142,18 @@ pub fn rest_router() -> Router<AppState> {
             get(k8s_rescue::read_host_journal),
         )
         .route(
+            "/api/v1/hosts/{id}/telemetry/deep",
+            get(host_inspector::get_host_deep_telemetry),
+        )
+        .route(
+            "/api/v1/hosts/{id}/systemd/units",
+            get(host_inspector::list_host_systemd_units),
+        )
+        .route(
+            "/api/v1/hosts/{id}/k8s-discovery",
+            get(cluster_discovery::inspect_host_k8s_discovery),
+        )
+        .route(
             "/api/v1/hosts/{id}/systemd",
             post(k8s_rescue::host_systemd_op),
         )
@@ -194,6 +209,10 @@ pub fn rest_router() -> Router<AppState> {
 /// Long-operation routes (`http_long_ops_timeout`) for PostgreSQL HA inspect & failover promote.
 pub fn long_ops_router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/hosts/cluster-doctor",
+            post(cluster_doctor::run_cluster_doctor),
+        )
         .route(
             "/api/v1/hosts/{id}/k8s-rescue/inspect",
             post(k8s_rescue::inspect_k8s_node_health),

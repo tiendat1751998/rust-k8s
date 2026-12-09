@@ -116,7 +116,7 @@ fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
     })
 }
 
-async fn authorize_and_consume_destructive_gates(
+pub(crate) async fn authorize_and_consume_destructive_gates(
     state: &AppState,
     ctx: &RequestAuditCtx,
     step_up_action: &str,

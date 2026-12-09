@@ -103,6 +103,30 @@ pub struct WorkloadDetail {
     pub masked_manifest: Value,
 }
 
+/// Strict Kubernetes RFC 1123 DNS label (`[a-z0-9]([-a-z0-9]*[a-z0-9])?`, `1..=63` bytes).
+pub fn validate_k8s_dns_label(raw: &str, label: &str) -> Result<String, AppError> {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    let ok = (1..=63).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    ok.then(|| t.to_owned()).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "invalid Kubernetes {label}: must be a lowercase DNS-1123 label (1..=63 chars)"
+            ),
+        )
+    })
+}
+
 pub fn validate_k8s_ident(raw: &str, label: &str) -> Result<String, AppError> {
     let t = raw.trim();
     let ok = (1..=253).contains(&t.len())

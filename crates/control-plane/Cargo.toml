@@ -252,3 +252,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage3_m7_k8s_rescue_flows"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage4_ops_and_governance"
+required-features = ["test-support"]

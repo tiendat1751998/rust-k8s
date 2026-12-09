@@ -228,10 +228,19 @@ pub(crate) fn prepare_create_cluster(
                             "bearer_token must not be empty",
                         ));
                     }
-                    let bytes = serde_json::to_vec(&serde_json::json!({ "bearer_token": trimmed }))
-                        .map_err(|_| {
-                            AppError::new(ErrorCode::InternalError, "failed to encode bearer token")
-                        })?;
+                    let mut cred_doc = serde_json::json!({ "bearer_token": trimmed });
+                    if let Some(ca_pem) = payload
+                        .ca_cert_pem
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        common::validate_public_ca_pem_only(ca_pem)?;
+                        cred_doc["ca_cert_pem"] = serde_json::Value::String(ca_pem.to_owned());
+                    }
+                    let bytes = serde_json::to_vec(&cred_doc).map_err(|_| {
+                        AppError::new(ErrorCode::InternalError, "failed to encode bearer token")
+                    })?;
                     Some(Zeroizing::new(bytes))
                 }
                 (None, None) => None,

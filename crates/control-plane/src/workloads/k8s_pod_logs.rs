@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
-use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
+use crate::workloads::k8s::{
+    resolve_workspace_k8s_client_pg, validate_k8s_dns_label, validate_k8s_ident,
+};
 use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
 
 const MAX_LOG_TAIL_LINES: u16 = 1000;
@@ -128,7 +130,7 @@ fn parse_pod_logs_params(
     let container = query
         .container
         .as_deref()
-        .map(|c| validate_k8s_ident(c, "container"))
+        .map(|c| validate_k8s_dns_label(c, "container"))
         .transpose()?;
     let tail_lines = query.tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES);
     if tail_lines > MAX_LOG_TAIL_LINES {

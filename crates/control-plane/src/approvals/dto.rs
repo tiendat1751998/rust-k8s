@@ -1,6 +1,6 @@
 //! DTOs, constants, and canonical payload hashing for 4-Eyes `change_requests`.
 
-use axum::http::HeaderName;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{DomainError, ErrorCode, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ pub const ACTION_DOCKER_STACK_REMOVE_VOLUMES: &str = "docker.stack.remove_volume
 pub const ACTION_DOCKER_VOLUME_REMOVE: &str = "docker.volume.remove";
 pub const ACTION_DOCKER_VOLUME_PRUNE: &str = "docker.volume.prune";
 pub const ACTION_DOCKER_NETWORK_PRUNE: &str = "docker.network.prune";
+pub const ACTION_DOCKER_CONTAINER_REMOVE: &str = "docker.container.remove";
 pub const ACTION_DOCKER_IMAGE_REMOVE: &str = "docker.image.remove";
 pub const ACTION_DOCKER_IMAGE_PRUNE: &str = "docker.image.prune";
 pub const ACTION_REGISTRY_MUTATE: &str = "registry.mutate";
@@ -177,14 +178,8 @@ pub(crate) fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], AppError> {
     Ok(out)
 }
 
-pub(crate) fn validate_action_and_target_with_default(
-    action_kind: &str,
-    target_id: &str,
-    reason: Option<&str>,
-    ttl_secs: Option<i64>,
-    default_ttl_secs: i64,
-) -> Result<(String, String, Option<String>, i64), AppError> {
-    let action = action_kind.trim().to_ascii_lowercase();
+pub(crate) fn validate_action_kind(raw: &str) -> Result<String, AppError> {
+    let action = raw.trim().to_ascii_lowercase();
     if action.is_empty()
         || action.len() > 64
         || !action.bytes().all(|b| {
@@ -196,13 +191,91 @@ pub(crate) fn validate_action_and_target_with_default(
             "invalid approval action_kind",
         ));
     }
-    let target = target_id.trim();
+    Ok(action)
+}
+
+pub(crate) fn validate_target_id(raw: &str) -> Result<String, AppError> {
+    let target = raw.trim();
     if target.is_empty() || target.len() > 256 || target.chars().any(char::is_control) {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "approval target_id must be 1..=256 printable characters",
         ));
     }
+    Ok(target.to_owned())
+}
+
+/// Merges optional WebSocket `?approval_request_id=<uuid>` query fallback with `X-Approval-Request-Id`.
+/// Rejects conflicting header and query values with `400 INVALID_INPUT`.
+pub fn merge_ws_approval_header(
+    headers: &HeaderMap,
+    query_approval_id: Option<Uuid>,
+) -> Result<HeaderMap, AppError> {
+    let header_raw = match headers.get(&X_APPROVAL_REQUEST_ID_HEADER) {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "X-Approval-Request-Id must be a valid ASCII UUID",
+                    )
+                })?
+                .trim();
+            if s.is_empty() { None } else { Some(s) }
+        }
+        None => None,
+    };
+
+    match (header_raw, query_approval_id) {
+        (Some(raw), Some(query_id)) => {
+            let header_id = Uuid::parse_str(raw).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "X-Approval-Request-Id must be a valid UUID",
+                )
+            })?;
+            if header_id != query_id {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "X-Approval-Request-Id header and approval_request_id query parameter disagree",
+                ));
+            }
+            Ok(headers.clone())
+        }
+        (Some(raw), None) => {
+            let _ = Uuid::parse_str(raw).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "X-Approval-Request-Id must be a valid UUID",
+                )
+            })?;
+            Ok(headers.clone())
+        }
+        (None, Some(query_id)) => {
+            let mut merged = headers.clone();
+            let val = HeaderValue::from_str(&query_id.to_string()).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InternalError,
+                    "failed to encode approval_request_id header",
+                )
+            })?;
+            merged.insert(X_APPROVAL_REQUEST_ID_HEADER, val);
+            Ok(merged)
+        }
+        (None, None) => Ok(headers.clone()),
+    }
+}
+
+pub(crate) fn validate_action_and_target_with_default(
+    action_kind: &str,
+    target_id: &str,
+    reason: Option<&str>,
+    ttl_secs: Option<i64>,
+    default_ttl_secs: i64,
+) -> Result<(String, String, Option<String>, i64), AppError> {
+    let action = validate_action_kind(action_kind)?;
+    let target = validate_target_id(target_id)?;
     let clean_reason = match reason.map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) if r.len() > 500 || r.chars().any(char::is_control) => {
             return Err(AppError::new(
@@ -220,7 +293,7 @@ pub(crate) fn validate_action_and_target_with_default(
             "ttl_secs must be between 60 and 86400",
         ));
     }
-    Ok((action, target.to_owned(), clean_reason, ttl))
+    Ok((action, target, clean_reason, ttl))
 }
 
 pub(crate) fn map_change_request_row(
@@ -252,4 +325,51 @@ pub(crate) fn compute_expiry(ttl_secs: i64) -> DateTime<Utc> {
 
 pub(crate) fn map_domain_err(err: DomainError) -> AppError {
     AppError::from(err)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_ws_approval_header_injects_query_fallback_and_rejects_mismatch() {
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+
+        let empty = HeaderMap::new();
+        let merged = merge_ws_approval_header(&empty, Some(id_a)).unwrap();
+        assert_eq!(
+            merged
+                .get(&X_APPROVAL_REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(id_a.to_string().as_str())
+        );
+
+        // Matching header + query succeeds.
+        let matched = merge_ws_approval_header(&merged, Some(id_a)).unwrap();
+        assert_eq!(
+            matched
+                .get(&X_APPROVAL_REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(id_a.to_string().as_str())
+        );
+
+        // Conflicting header + query fails with 400 INVALID_INPUT.
+        let err = merge_ws_approval_header(&merged, Some(id_b)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn validate_action_kind_and_target_id_bounds() {
+        assert_eq!(validate_action_kind("Host.PTY").unwrap(), "host.pty");
+        assert_eq!(
+            validate_action_kind("bad action!").unwrap_err().code(),
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_target_id("node\n01").unwrap_err().code(),
+            ErrorCode::InvalidInput
+        );
+    }
 }

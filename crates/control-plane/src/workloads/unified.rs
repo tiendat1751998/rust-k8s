@@ -465,6 +465,8 @@ pub struct UnifiedExecWsQuery {
     pub cmd: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    #[serde(default)]
+    pub approval_request_id: Option<uuid::Uuid>,
 }
 
 pub(crate) fn parse_runtime_filter(runtime: Option<&str>) -> Result<(bool, bool, bool), AppError> {
@@ -1086,6 +1088,7 @@ pub async fn exec_unified_ws(
                 namespace: query.namespace,
                 container: query.container,
                 cmd: query.cmd,
+                approval_request_id: query.approval_request_id,
             };
             exec_k8s_ws(state, meta, id, kq, headers, ws).await
         }

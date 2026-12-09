@@ -15,8 +15,10 @@ use axum::routing::get;
 use common::{ClusterId, ErrorCode, WorkspaceId};
 use serde::Deserialize;
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::AppState;
+use crate::approvals::merge_ws_approval_header;
 use crate::auth::{WorkspaceRole, WsScope};
 use crate::automation::load_effective_workspace_policy_for_state;
 use crate::error::AppError;
@@ -29,7 +31,7 @@ use crate::terminal_relay::{
     resolve_ws_workspace_id_strict, verify_ws_ticket_target,
 };
 use crate::workloads::k8s::{
-    K8sResourceKind, parse_k8s_target, resolve_workspace_k8s_client_pg, validate_k8s_ident,
+    K8sResourceKind, parse_k8s_target, resolve_workspace_k8s_client_pg, validate_k8s_dns_label,
 };
 use crate::workloads::k8s_exec_relay::relay_k8s_exec_ws;
 pub use crate::workloads::k8s_pod_logs::{PodLogsQuery, pod_logs_sse};
@@ -46,6 +48,8 @@ pub struct K8sExecWsQuery {
     pub namespace: Option<String>,
     pub container: Option<String>,
     pub cmd: Option<String>,
+    #[serde(default)]
+    pub approval_request_id: Option<Uuid>,
 }
 
 /// Configurable K8s Pod Exec WS router for deterministic sub-second idle timeout tests.
@@ -146,7 +150,7 @@ async fn exec_k8s_ws_with_timeout(
     let container = query
         .container
         .as_deref()
-        .map(|c| validate_k8s_ident(c, "container"))
+        .map(|c| validate_k8s_dns_label(c, "container"))
         .transpose()?;
     let cmd_vec: Vec<String> = match query
         .cmd
@@ -162,13 +166,14 @@ async fn exec_k8s_ws_with_timeout(
     scope.check_namespace(&target.namespace)?;
     let resolved_cluster_id =
         check_k8s_cluster_scope(&state, workspace_id, &scope, query.cluster_id).await?;
+    let effective_headers = merge_ws_approval_header(&headers, query.approval_request_id)?;
     check_kube_system_four_eyes(
         &state,
         workspace_id,
         auth_user.user_id,
         meta.request_id,
         meta.ip_addr,
-        &headers,
+        &effective_headers,
         resolved_cluster_id,
         "pod",
         &target.namespace,

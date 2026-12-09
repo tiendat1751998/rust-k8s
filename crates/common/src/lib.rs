@@ -6,6 +6,8 @@ pub mod backup_contracts;
 pub mod devsecops;
 pub mod docker_stacks;
 pub mod error;
+pub mod governance;
+pub mod host_files;
 pub mod host_telemetry;
 pub mod ids;
 pub mod k8s_discovery;
@@ -16,6 +18,7 @@ pub mod pg_ha;
 pub mod pki;
 pub mod redactor;
 pub mod s3;
+pub mod script_runner;
 pub mod ssrf;
 pub mod systemd_units;
 pub mod tunnel;
@@ -66,6 +69,17 @@ pub use error::{
     ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,
     ErrorCode, MAX_PAGE_LIMIT, PageCursor, clamp_limit,
 };
+pub use governance::GovernanceMode;
+pub use host_files::{
+    AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
+    CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, HOST_FILE_CHUNK_BYTES,
+    HostDirListing, HostFileChunk, HostFileEntryDto, HostFileEntryKind, HostFileWriteResult,
+    HostFileWriteStaged, ListHostDirRequest, MAX_CONCURRENT_FILE_SESSIONS, MAX_HOST_DIR_ENTRIES,
+    MAX_HOST_FILE_CHUNK_B64_LEN, MAX_HOST_FILE_EDIT_BYTES, MAX_HOST_FILE_PATH_LEN,
+    MAX_HOST_FILE_TRANSFER_BYTES, ReadHostFileChunkRequest, STAGED_FILE_TTL_SECS,
+    WriteHostFileRequest, validate_base64_chunk, validate_host_file_mode, validate_host_file_path,
+    validate_sha256_hex,
+};
 pub use ids::{
     BackupRunId, ClusterId, IncidentId, NodeId, PlaybookId, PolicyId, RuleId, UserId, WorkspaceId,
 };
@@ -109,6 +123,12 @@ pub use s3::{
     build_s3_object_url, build_sigv4_presigned_query, canonicalize_sigv4_headers,
     canonicalize_sigv4_query_pairs, parse_s3_uri_parts, sha256_hex, sign_sigv4_headers,
     sign_sigv4_presigned_get_url, validate_s3_bucket, validate_s3_key,
+};
+pub use script_runner::{
+    DEFAULT_SCRIPT_TIMEOUT_SECS, HostScriptOutcome, MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_OUTPUT_BYTES,
+    MAX_SCRIPT_STREAM_BYTES, MAX_SCRIPT_TARGETS, MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS,
+    RunHostScriptRequest, SCRIPT_KILL_GRACE_SECS, SCRIPT_STALE_GRACE_SECS, ScriptRunStatus,
+    ScriptShellKind, ScriptTargetStatus,
 };
 pub use ssrf::{
     IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_in_cluster_k8s_host,

@@ -231,6 +231,8 @@ fn spawn_loopback_ws_agent(
             sent_at_ms: Some(Utc::now().timestamp_millis()),
             docker_available: Some(true),
             swarm_active: Some(false),
+            script_runner_enabled: false,
+            file_manager_enabled: false,
         })
         .unwrap();
         let _ = write
@@ -257,6 +259,8 @@ fn spawn_loopback_ws_agent(
                                 sent_at_ms: Some(Utc::now().timestamp_millis()),
                                 docker_available: Some(true),
                                 swarm_active: Some(false),
+                                script_runner_enabled: false,
+                                file_manager_enabled: false,
                             }).unwrap();
                             let _ = write.send(WsMessage::Binary(pong.encode().unwrap().into())).await;
                         }

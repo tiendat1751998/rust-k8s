@@ -1,10 +1,12 @@
 //! Fail-fast edge daemon configuration centralizing all env reads, security allowlists, auxv page-size parsing, and redaction.
 
 mod aws;
+pub mod host_files;
 mod k8s;
 pub mod k8s_rescue;
 mod logs;
 pub mod pg_ha;
+pub mod script_runner;
 pub mod token_file;
 
 use core::fmt;
@@ -38,11 +40,20 @@ use crate::mtls::{
 use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
+pub use host_files::{
+    DEFAULT_ALLOWED_FILE_ROOTS, DEFAULT_HOST_DIR_MODE, DEFAULT_HOST_FILE_MODE,
+    HostFilesAgentConfig, STAGED_FILE_TTL, parse_allowed_file_roots,
+};
 pub use k8s::DEFAULT_K8S_SA_DIR;
 pub use k8s_rescue::K8sRescueAgentConfig;
 pub use logs::{
     DEFAULT_ALLOWED_LOG_ROOTS, DEFAULT_LOG_FILTER, DEFAULT_LOG_PATHS, LogArchiveAgentConfig,
     MAX_LOG_SOURCES,
+};
+pub use script_runner::{
+    DEFAULT_ENABLE_SCRIPT_RUNNER, DEFAULT_SCRIPT_MAX_CONCURRENT, MAX_SCRIPT_MAX_CONCURRENT,
+    MIN_SCRIPT_MAX_CONCURRENT, SAFE_SCRIPT_HOME_UNIX, SAFE_SCRIPT_LANG, SAFE_SCRIPT_PATH_UNIX,
+    SCRIPT_KILL_GRACE, SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
 };
 
 pub const DEFAULT_HEALTH_PORT: u16 = 9100;
@@ -98,6 +109,8 @@ pub struct AgentConfig {
     pub k8s_in_cluster: bool,
     pub k8s_sa_dir: PathBuf,
     pub k8s_rescue: K8sRescueAgentConfig,
+    pub host_files: HostFilesAgentConfig,
+    pub script_runner: ScriptRunnerAgentConfig,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -223,6 +236,8 @@ impl AgentConfig {
             "AGENT_K8S_SA_DIR",
         )?;
         let k8s_rescue = k8s_rescue::parse_k8s_rescue_config(&mut map)?;
+        let host_files = host_files::parse_host_files_config(&mut map)?;
+        let script_runner = script_runner::parse_script_runner_config(&mut map)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
@@ -318,6 +333,8 @@ impl AgentConfig {
             k8s_in_cluster,
             k8s_sa_dir,
             k8s_rescue,
+            host_files,
+            script_runner,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -390,6 +407,8 @@ impl fmt::Debug for AgentConfig {
             .field("k8s_in_cluster", &self.k8s_in_cluster)
             .field("k8s_sa_dir", &self.k8s_sa_dir)
             .field("k8s_rescue", &self.k8s_rescue)
+            .field("host_files", &self.host_files)
+            .field("script_runner", &self.script_runner)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

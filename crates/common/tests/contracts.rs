@@ -166,6 +166,8 @@ fn run_restore_redacts_default_serialize_and_roundtrips_over_tunnel_wire() {
         sent_at_ms: Some(1_732_350_000_000),
         docker_available: Some(true),
         swarm_active: Some(false),
+        script_runner_enabled: false,
+        file_manager_enabled: true,
     };
     let hb_wire = TunnelFrame::encode_heartbeat(&hb)
         .unwrap()
@@ -1870,4 +1872,173 @@ fn k8s_rescue_contracts_validate_bounds_four_eyes_denylist_and_roundtrip_wire_fr
             ..
         }
     ));
+}
+
+#[test]
+fn stage5_m1_wire_contracts_roundtrip_and_preserve_legacy_heartbeat() {
+    use common::{
+        AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
+        CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, GovernanceMode,
+        HostDirListing, HostFileChunk, HostFileEntryDto, HostFileEntryKind, HostFileWriteResult,
+        HostFileWriteStaged, HostScriptOutcome, ListHostDirRequest, ReadHostFileChunkRequest,
+        RunHostScriptRequest, ScriptShellKind, ScriptTargetStatus, TunnelHeartbeat,
+        WriteHostFileRequest,
+    };
+
+    // Legacy heartbeat JSON omitting Stage 5 M1 flags must default both to false.
+    let legacy_hb: TunnelHeartbeat = serde_json::from_value(serde_json::json!({
+        "agent_version": "0.1.0",
+        "os_arch": "x86_64",
+        "host_shell_enabled": false,
+        "dropped_logs_total": 0
+    }))
+    .unwrap();
+    assert!(!legacy_hb.script_runner_enabled);
+    assert!(!legacy_hb.file_manager_enabled);
+    assert_eq!(GovernanceMode::default(), GovernanceMode::TeamFourEyes);
+
+    let upload_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let sha = "a".repeat(64);
+    let cmds = vec![
+        AgentCommand::ListHostDir(ListHostDirRequest {
+            path: "/etc/nginx".into(),
+        }),
+        AgentCommand::ReadHostFileChunk(ReadHostFileChunkRequest {
+            path: "/etc/nginx/nginx.conf".into(),
+            offset: 0,
+            length: 4096,
+        }),
+        AgentCommand::WriteHostFile(WriteHostFileRequest {
+            path: "/tmp/test.conf".into(),
+            content_b64: "aGVsbG8=".into(),
+            expected_sha256: Some(sha.clone()),
+            create_backup: true,
+            mode: Some(0o644),
+        }),
+        AgentCommand::BeginHostFileWrite(BeginHostFileWriteRequest {
+            path: "/tmp/big.conf".into(),
+            total_size: 1_048_576,
+            expected_sha256: None,
+            create_backup: false,
+            mode: Some(0o640),
+        }),
+        AgentCommand::AppendHostFileChunk(AppendHostFileChunkRequest {
+            upload_id,
+            offset: 0,
+            data_b64: "aGVsbG8=".into(),
+        }),
+        AgentCommand::CommitHostFileWrite(CommitHostFileWriteRequest {
+            upload_id,
+            expected_content_sha256: Some(sha.clone()),
+        }),
+        AgentCommand::AbortHostFileWrite(AbortHostFileWriteRequest { upload_id }),
+        AgentCommand::CreateHostDir(CreateHostDirRequest {
+            path: "/tmp/newdir".into(),
+            mode: Some(0o755),
+        }),
+        AgentCommand::DeleteHostPath(DeleteHostPathRequest {
+            path: "/tmp/old.txt".into(),
+            recursive: false,
+        }),
+        AgentCommand::RunHostScript(RunHostScriptRequest {
+            run_id,
+            shell: ScriptShellKind::Bash,
+            script: "echo hi".into(),
+            timeout_secs: 30,
+            working_dir: Some("/tmp".into()),
+        }),
+        AgentCommand::CancelScriptRun { run_id },
+    ];
+    for cmd in cmds {
+        let req = RpcRequest {
+            id: Uuid::new_v4(),
+            cmd,
+        };
+        let wire = TunnelFrame::encode_rpc_request(&req)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let decoded = TunnelFrame::decode(&wire)
+            .unwrap()
+            .decode_rpc_request()
+            .unwrap();
+        assert_eq!(decoded.id, req.id);
+    }
+
+    let resps = vec![
+        AgentResponse::HostDirListing(HostDirListing {
+            path: "/tmp".into(),
+            entries: vec![HostFileEntryDto {
+                name: "demo.conf".into(),
+                path: "/tmp/demo.conf".into(),
+                kind: HostFileEntryKind::File,
+                size_bytes: 5,
+                mode: 0o644,
+                mode_octal: "0644".into(),
+                uid: 0,
+                gid: 0,
+                owner: Some("root".into()),
+                group: Some("root".into()),
+                modified_at: Some(Utc::now()),
+                is_symlink: false,
+                symlink_target: None,
+            }],
+            truncated: false,
+            total_entries: 1,
+        }),
+        AgentResponse::HostFileChunk(HostFileChunk {
+            path: "/tmp/demo.conf".into(),
+            offset: 0,
+            data_b64: "aGVsbG8=".into(),
+            bytes_read: 5,
+            total_size: 5,
+            sha256: sha.clone(),
+            is_binary: false,
+            eof: true,
+            mode: 0o644,
+            mode_octal: "0644".into(),
+        }),
+        AgentResponse::HostFileWritten(HostFileWriteResult {
+            path: "/tmp/demo.conf".into(),
+            bytes_written: 5,
+            sha256: sha,
+            backup_path: Some("/tmp/demo.conf.bak".into()),
+            mode: 0o644,
+            mode_octal: "0644".into(),
+        }),
+        AgentResponse::HostFileWriteStaged(HostFileWriteStaged {
+            upload_id,
+            path: "/tmp/big.conf".into(),
+            bytes_received: 5,
+            expires_at: Utc::now(),
+        }),
+        AgentResponse::HostScriptResult(HostScriptOutcome {
+            run_id,
+            status: ScriptTargetStatus::Succeeded,
+            exit_code: Some(0),
+            stdout: "hi\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 12,
+            timed_out: false,
+            cancelled: false,
+        }),
+    ];
+    for resp in resps {
+        let rpc = RpcResponse {
+            id: Uuid::new_v4(),
+            resp,
+        };
+        let wire = TunnelFrame::encode_rpc_response(&rpc)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let decoded = TunnelFrame::decode(&wire)
+            .unwrap()
+            .decode_rpc_response()
+            .unwrap();
+        assert_eq!(decoded, rpc);
+    }
 }

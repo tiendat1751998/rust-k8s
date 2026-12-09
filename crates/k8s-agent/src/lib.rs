@@ -14,6 +14,7 @@ pub mod docker_resources;
 #[cfg(any(unix, test, feature = "test-support"))]
 pub mod docker_stacks;
 pub mod health;
+pub mod host_files;
 pub mod host_ops;
 pub mod host_telemetry;
 pub mod k8s_discovery;
@@ -28,6 +29,7 @@ pub mod logs_watcher;
 pub mod mtls;
 pub mod pg_ha;
 pub mod pty_session;
+pub mod script_runner;
 pub mod systemd_units;
 pub mod telemetry_proc;
 pub mod token_rotation;

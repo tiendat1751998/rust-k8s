@@ -59,6 +59,8 @@ fn build_heartbeat_frame(
         sent_at_ms: Some(Utc::now().timestamp_millis()),
         docker_available: Some(telemetry.docker_available()),
         swarm_active: Some(telemetry.swarm_active()),
+        script_runner_enabled: config.script_runner.enabled,
+        file_manager_enabled: config.host_files.is_enabled(),
     };
     match TunnelFrame::encode_heartbeat(&hb) {
         Ok(frame) => Some(frame),
@@ -552,6 +554,7 @@ where
     };
 
     active_streams.close_all();
+    handler.on_tunnel_disconnected();
     bridge_cancel.cancel();
     drop(frame_tx);
     if matches!(

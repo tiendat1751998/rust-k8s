@@ -1,0 +1,148 @@
+//! Closed `AgentResponse` RPC union and response payload validation.
+
+use serde::{Deserialize, Serialize};
+
+use crate::devsecops::{AgentTokenRotatedAck, HostBaselineSnapshot};
+use crate::docker_stacks::{
+    DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerVolumeDto,
+    validate_container_logs_response,
+};
+use crate::error::{DomainError, ErrorCode};
+use crate::host_files::{HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged};
+use crate::host_telemetry::HostDeepTelemetrySnapshot;
+use crate::k8s_discovery::K8sClusterDiscoverySnapshot;
+use crate::k8s_relay::K8sApiProxyResponse;
+use crate::k8s_rescue::{K8sNodeHealthSnapshot, K8sNodeRemediationResult};
+use crate::log_archive::{LogArchiveManifestFrame, LogSourceInfoDto};
+use crate::pg_ha::{PgReplicationSnapshot, PromotePgStandbyResult};
+use crate::script_runner::HostScriptOutcome;
+use crate::systemd_units::SystemdUnitsSnapshot;
+
+use super::dtos::{
+    BackupManifestInfo, DockerContainerInspect, DockerContainerSummary, HostDiskInfo,
+    HostInspectInfo, HostProcessInfo, LogBatchItem, LogHistogramBucket, SwarmNodeSummary,
+    SwarmServiceInspect, SwarmServiceSummary,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentResponse {
+    CommandOk {
+        message: Option<String>,
+        detail: Option<serde_json::Value>,
+    },
+    HostInspect(HostInspectInfo),
+    BackupManifest(BackupManifestInfo),
+    StreamOpened {
+        stream_id: u64,
+    },
+    LogQueryResult {
+        items: Vec<LogBatchItem>,
+        has_more: bool,
+    },
+    LogHistogramResult {
+        buckets: Vec<LogHistogramBucket>,
+    },
+    LogSources {
+        sources: Vec<LogSourceInfoDto>,
+    },
+    LogArchivesShipped {
+        manifests: Vec<LogArchiveManifestFrame>,
+    },
+    DisksList {
+        disks: Vec<HostDiskInfo>,
+    },
+    ProcessesList {
+        processes: Vec<HostProcessInfo>,
+    },
+    ContainersList {
+        docker_available: bool,
+        swarm_active: bool,
+        containers: Vec<DockerContainerSummary>,
+    },
+    ContainerInspect(DockerContainerInspect),
+    SwarmServicesList {
+        docker_available: bool,
+        swarm_active: bool,
+        services: Vec<SwarmServiceSummary>,
+    },
+    SwarmServiceInspect(SwarmServiceInspect),
+    SwarmNodesList {
+        docker_available: bool,
+        swarm_active: bool,
+        nodes: Vec<SwarmNodeSummary>,
+    },
+    DockerStackDeployed(DockerStackInspectReport),
+    DockerStackInspected(DockerStackInspectReport),
+    DockerStackRemoved {
+        stack_name: String,
+        removed_containers: u32,
+        removed_networks: u32,
+        removed_volumes: u32,
+    },
+    DockerVolumes(Vec<DockerVolumeDto>),
+    DockerVolumeCreated(DockerVolumeDto),
+    DockerVolumeRemoved {
+        name: String,
+    },
+    DockerNetworks(Vec<DockerNetworkDto>),
+    DockerNetworkCreated(DockerNetworkDto),
+    DockerNetworkRemoved {
+        id_or_name: String,
+    },
+    DockerImages(Vec<DockerImageDto>),
+    DockerImagePulled(DockerImageDto),
+    DockerImageRemoved {
+        image_id: String,
+    },
+    DockerPruned(DockerPruneReport),
+    K8sApiProxied(K8sApiProxyResponse),
+    HostBaseline(HostBaselineSnapshot),
+    AgentTokenRotated(AgentTokenRotatedAck),
+    PgReplication(PgReplicationSnapshot),
+    PgStandbyPromoted(PromotePgStandbyResult),
+    K8sNodeHealth(K8sNodeHealthSnapshot),
+    K8sNodeRemediation(K8sNodeRemediationResult),
+    HostDeepTelemetry(Box<HostDeepTelemetrySnapshot>),
+    SystemdUnitsList(SystemdUnitsSnapshot),
+    K8sClusterDiscovery(K8sClusterDiscoverySnapshot),
+    ContainerLogs {
+        container_id: String,
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    HostDirListing(HostDirListing),
+    HostFileChunk(HostFileChunk),
+    HostFileWritten(HostFileWriteResult),
+    HostFileWriteStaged(HostFileWriteStaged),
+    HostScriptResult(HostScriptOutcome),
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainError> {
+    match resp {
+        AgentResponse::HostBaseline(snap) => snap.validate(),
+        AgentResponse::AgentTokenRotated(ack) => ack.validate(),
+        AgentResponse::PgReplication(snap) => snap.validate(),
+        AgentResponse::PgStandbyPromoted(res) => res.validate(),
+        AgentResponse::K8sNodeHealth(snap) => snap.validate(),
+        AgentResponse::K8sNodeRemediation(res) => res.validate(),
+        AgentResponse::HostDeepTelemetry(snap) => snap.validate(),
+        AgentResponse::SystemdUnitsList(snap) => snap.validate(),
+        AgentResponse::K8sClusterDiscovery(snap) => snap.validate(),
+        AgentResponse::ContainerLogs {
+            container_id,
+            lines,
+            ..
+        } => validate_container_logs_response(container_id, lines),
+        AgentResponse::HostDirListing(listing) => listing.validate(),
+        AgentResponse::HostFileChunk(chunk) => chunk.validate(),
+        AgentResponse::HostFileWritten(res) => res.validate(),
+        AgentResponse::HostFileWriteStaged(staged) => staged.validate(),
+        AgentResponse::HostScriptResult(outcome) => outcome.validate(),
+        _ => Ok(()),
+    }
+}

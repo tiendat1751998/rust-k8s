@@ -281,6 +281,8 @@ async fn pg16_proxy_headers_anti_spoof_and_reenroll_crl() {
                 sent_at_ms: Some(1),
                 docker_available: Some(false),
                 swarm_active: Some(false),
+                script_runner_enabled: false,
+                file_manager_enabled: false,
             })
             .unwrap()
             .encode()

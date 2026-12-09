@@ -24,6 +24,7 @@ use crate::baseline;
 use crate::config::{AgentConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
+use crate::host_files::HostFileService;
 use crate::host_ops;
 use crate::k8s_relay::{K8sRelayConfig, K8sRelayProxy};
 #[cfg(any(test, feature = "test-support"))]
@@ -40,6 +41,7 @@ use crate::logs_watcher::{LogProducer, LogSourceSpec, spawn_log_watcher};
 #[cfg(any(test, feature = "test-support"))]
 use crate::pty_session::PtyCommandSpec;
 use crate::pty_session::{self, PtyOpenOpts};
+use crate::script_runner::ScriptRunner;
 use crate::token_rotation::LiveAgentToken;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -245,6 +247,9 @@ pub trait CommandHandler: Send + Sync {
     ) {
     }
 
+    /// Invoked when an active WebSocket tunnel session disconnects to release per-session resources.
+    fn on_tunnel_disconnected(&self) {}
+
     /// Returns the shared live Bearer token handle when hot token rotation is supported.
     fn live_auth_token(&self) -> Option<Arc<LiveAgentToken>> {
         None
@@ -283,6 +288,8 @@ pub struct AgentDispatcher {
     k8s_relay: K8sRelayProxy,
     k8s_rescue: K8sRescueAgentConfig,
     live_token: Arc<LiveAgentToken>,
+    host_files: HostFileService,
+    script_runner: ScriptRunner,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -387,6 +394,11 @@ impl AgentDispatcher {
             k8s_relay: K8sRelayProxy::new(K8sRelayConfig::from_agent_config(config)),
             k8s_rescue: config.k8s_rescue.clone(),
             live_token: Arc::new(LiveAgentToken::from_config(config)),
+            host_files: HostFileService::from_agent_config(config),
+            script_runner: ScriptRunner::from_agent_config(
+                config,
+                crate::host_files::HostFileJail::from_agent_config(config),
+            ),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -539,7 +551,7 @@ impl CommandHandler for AgentDispatcher {
     ) -> AgentResponse {
         if let Err(err) = cmd.validate() {
             return AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
+                code: err.error_code(),
                 message: err.to_string(),
             };
         }
@@ -1033,6 +1045,21 @@ impl CommandHandler for AgentDispatcher {
                     .read_container_logs(&container_id, tail_lines)
                     .await
             }
+            AgentCommand::ListHostDir(req) => self.host_files.list_dir(req).await,
+            AgentCommand::ReadHostFileChunk(req) => self.host_files.read_chunk(req).await,
+            AgentCommand::WriteHostFile(req) => self.host_files.write_file(req).await,
+            AgentCommand::BeginHostFileWrite(req) => self.host_files.begin_write(req).await,
+            AgentCommand::AppendHostFileChunk(req) => self.host_files.append_chunk(req).await,
+            AgentCommand::CommitHostFileWrite(req) => self.host_files.commit_write(req).await,
+            AgentCommand::AbortHostFileWrite(req) => self.host_files.abort_write(req),
+            AgentCommand::CreateHostDir(req) => self.host_files.create_dir(req).await,
+            AgentCommand::DeleteHostPath(req) => self.host_files.delete_path(req).await,
+            AgentCommand::RunHostScript(req) => {
+                self.script_runner
+                    .run_script(req, streams.session_token())
+                    .await
+            }
+            AgentCommand::CancelScriptRun { run_id } => self.script_runner.cancel_run(run_id),
         }
     }
 
@@ -1046,6 +1073,11 @@ impl CommandHandler for AgentDispatcher {
 
     fn on_tunnel_handshake(&self, workspace_id: WorkspaceId, node_id: NodeId) {
         self.set_node_identity(workspace_id, node_id);
+    }
+
+    fn on_tunnel_disconnected(&self) {
+        self.host_files.abort_all_staged();
+        self.script_runner.cancel_all();
     }
 
     fn on_tunnel_connected(

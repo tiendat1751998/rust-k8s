@@ -1,0 +1,511 @@
+//! Stage 5 M1 Multi-Host Script Runner: fail-closed opt-in, `.env_clear()`, streaming `InStreamRedactor`, and process-group reap.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{
+    AgentResponse, ErrorCode, HostScriptOutcome, InStreamRedactor, MAX_SCRIPT_STREAM_BYTES,
+    MAX_TUNNEL_FRAME_BYTES, RunHostScriptRequest, ScriptShellKind, ScriptTargetStatus,
+};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::config::{
+    AgentConfig, SAFE_SCRIPT_HOME_UNIX, SAFE_SCRIPT_LANG, SAFE_SCRIPT_PATH_UNIX, SCRIPT_KILL_GRACE,
+    SCRIPT_PIPE_DRAIN_GRACE, ScriptRunnerAgentConfig,
+};
+use crate::host_files::HostFileJail;
+
+const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
+const OUTCOME_FRAME_RESERVE_BYTES: usize = 2048;
+
+struct ActiveRunGuard {
+    run_id: Uuid,
+    active: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.run_id);
+    }
+}
+
+struct CapturedStream {
+    text: String,
+    truncated: bool,
+}
+
+/// Executes bounded scripts under a concurrency semaphore with fail-closed env scrubbing and process-group cleanup.
+pub struct ScriptRunner {
+    cfg: ScriptRunnerAgentConfig,
+    jail: HostFileJail,
+    sem: Arc<Semaphore>,
+    active: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+}
+
+impl ScriptRunner {
+    pub fn from_agent_config(config: &AgentConfig, jail: HostFileJail) -> Self {
+        let max_conc = config.script_runner.max_concurrent.max(1);
+        Self {
+            cfg: config.script_runner.clone(),
+            jail,
+            sem: Arc::new(Semaphore::new(max_conc)),
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    /// Signals a specific active script run to terminate cleanly (`SIGTERM -> 3s -> SIGKILL`).
+    pub fn cancel_run(&self, run_id: Uuid) -> AgentResponse {
+        let token = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&run_id).cloned()
+        };
+        let active = if let Some(tok) = token {
+            tok.cancel();
+            true
+        } else {
+            false
+        };
+        AgentResponse::CommandOk {
+            message: Some(if active {
+                "script cancellation requested".to_owned()
+            } else {
+                "script run is not active".to_owned()
+            }),
+            detail: Some(serde_json::json!({
+                "run_id": run_id,
+                "active": active,
+            })),
+        }
+    }
+
+    /// Cancels every active script run (invoked on tunnel drop or shutdown).
+    pub fn cancel_all(&self) {
+        let tokens: Vec<CancellationToken> = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect()
+        };
+        for tok in tokens {
+            tok.cancel();
+        }
+    }
+
+    /// Executes [`RunHostScriptRequest`] if opted in, capturing redacted stdout/stderr and guaranteeing zero zombies.
+    pub async fn run_script(
+        &self,
+        req: RunHostScriptRequest,
+        session_cancel: &CancellationToken,
+    ) -> AgentResponse {
+        if !self.cfg.enabled {
+            return AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: "script runner is disabled (AGENT_ENABLE_SCRIPT_RUNNER is false)"
+                    .to_owned(),
+            };
+        }
+
+        let validated_cwd = if let Some(ref raw_wd) = req.working_dir {
+            let jail = self.jail.clone();
+            let wd_owned = raw_wd.clone();
+            match tokio::task::spawn_blocking(move || jail.validate_working_dir(&wd_owned)).await {
+                Ok(Ok(path)) => Some(path),
+                Ok(Err(err)) => {
+                    return AgentResponse::Error {
+                        code: err.error_code(),
+                        message: err.to_string(),
+                    };
+                }
+                Err(join_err) => {
+                    return AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: format!("working_dir validation failed: {join_err}"),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        let run_cancel = session_cancel.child_token();
+        {
+            let mut guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.contains_key(&req.run_id) {
+                return AgentResponse::Error {
+                    code: ErrorCode::Conflict,
+                    message: format!("script run `{}` is already executing", req.run_id),
+                };
+            }
+            guard.insert(req.run_id, run_cancel.clone());
+        }
+        let _active_guard = ActiveRunGuard {
+            run_id: req.run_id,
+            active: Arc::clone(&self.active),
+        };
+
+        let started_at = Instant::now();
+        let timeout_dur = Duration::from_secs(u64::from(req.timeout_secs));
+        let deadline = tokio::time::sleep(timeout_dur);
+        tokio::pin!(deadline);
+
+        let _permit = tokio::select! {
+            biased;
+            () = run_cancel.cancelled() => {
+                return AgentResponse::HostScriptResult(build_cancelled_outcome(req.run_id, started_at));
+            }
+            () = &mut deadline => {
+                return AgentResponse::HostScriptResult(build_timeout_outcome(req.run_id, started_at));
+            }
+            acquired = Arc::clone(&self.sem).acquire_owned() => match acquired {
+                Ok(p) => p,
+                Err(_) => {
+                    return AgentResponse::Error {
+                        code: ErrorCode::InternalError,
+                        message: "script runner concurrency semaphore closed".to_owned(),
+                    };
+                }
+            }
+        };
+
+        let mut cmd =
+            build_shell_command(&self.cfg, req.shell, &req.script, validated_cwd.as_deref());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return AgentResponse::Error {
+                    code: ErrorCode::AgentUnreachable,
+                    message: format!("RUNTIME_UNAVAILABLE: shell `{}` not found", req.shell),
+                };
+            }
+            Err(err) => {
+                return AgentResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!("failed to spawn script shell: {err}"),
+                };
+            }
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let mut stdout_task = tokio::spawn(drain_redacted_pipe(stdout_pipe));
+        let mut stderr_task = tokio::spawn(drain_redacted_pipe(stderr_pipe));
+
+        let (exit_code, timed_out, cancelled) = tokio::select! {
+            biased;
+            () = run_cancel.cancelled() => {
+                terminate_child_and_reap(&mut child).await;
+                (None, false, true)
+            }
+            () = &mut deadline => {
+                terminate_child_and_reap(&mut child).await;
+                (None, true, false)
+            }
+            wait_res = child.wait() => {
+                let code = wait_res.ok().and_then(|s| s.code());
+                (code, false, false)
+            }
+        };
+
+        let stdout_cap = await_pipe_task(&mut stdout_task).await;
+        let stderr_cap = await_pipe_task(&mut stderr_task).await;
+
+        let status = if cancelled {
+            ScriptTargetStatus::Cancelled
+        } else if timed_out {
+            ScriptTargetStatus::TimedOut
+        } else if exit_code == Some(0) {
+            ScriptTargetStatus::Succeeded
+        } else {
+            ScriptTargetStatus::Failed
+        };
+
+        let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut outcome = HostScriptOutcome {
+            run_id: req.run_id,
+            status,
+            exit_code,
+            stdout: stdout_cap.text,
+            stderr: stderr_cap.text,
+            stdout_truncated: stdout_cap.truncated,
+            stderr_truncated: stderr_cap.truncated,
+            duration_ms,
+            timed_out,
+            cancelled,
+        };
+        enforce_frame_size_bound(&mut outcome);
+        AgentResponse::HostScriptResult(outcome)
+    }
+}
+
+fn build_shell_command(
+    cfg: &ScriptRunnerAgentConfig,
+    shell: ScriptShellKind,
+    script: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Command {
+    #[cfg(unix)]
+    let mut cmd = {
+        let _ = cfg;
+        let mut c = Command::new(shell.unix_binary_path());
+        c.arg("-c").arg(script);
+        c.process_group(0);
+        c.env_clear();
+        c.env("PATH", SAFE_SCRIPT_PATH_UNIX);
+        c.env("HOME", SAFE_SCRIPT_HOME_UNIX);
+        c.env("LANG", SAFE_SCRIPT_LANG);
+        if let Some(dir) = working_dir {
+            c.current_dir(dir);
+        } else if std::path::Path::new(SAFE_SCRIPT_HOME_UNIX).is_dir() {
+            c.current_dir(SAFE_SCRIPT_HOME_UNIX);
+        }
+        c
+    };
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let _ = shell;
+        let _ = (
+            SAFE_SCRIPT_PATH_UNIX,
+            SAFE_SCRIPT_HOME_UNIX,
+            SAFE_SCRIPT_LANG,
+        );
+        let sys_root = &cfg.windows_system_root;
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let safe_path = format!(
+            "{};{}",
+            sys_root.join("System32").display(),
+            sys_root.display()
+        );
+        let temp_dir = std::env::temp_dir();
+        let mut c = Command::new(cmd_exe);
+        c.arg("/C").arg(script);
+        c.env_clear();
+        c.env("SYSTEMROOT", sys_root);
+        c.env("PATH", safe_path);
+        c.env("TEMP", &temp_dir);
+        c.env("TMP", &temp_dir);
+        if let Some(dir) = working_dir {
+            c.current_dir(dir);
+        } else {
+            c.current_dir(&temp_dir);
+        }
+        c
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let mut cmd = {
+        let _ = cfg;
+        let mut c = Command::new(shell.unix_binary_path());
+        c.arg("-c").arg(script);
+        c.env_clear();
+        if let Some(dir) = working_dir {
+            c.current_dir(dir);
+        }
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn terminate_child_and_reap(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = child
+            .id()
+            .and_then(|raw| i32::try_from(raw).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            if let Err(err) =
+                rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM)
+            {
+                tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGTERM process group failed");
+            }
+            if tokio::time::timeout(SCRIPT_KILL_GRACE, child.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if let Err(err) =
+                rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
+            {
+                tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGKILL process group failed");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = SCRIPT_KILL_GRACE;
+    }
+
+    if let Err(err) = child.kill().await {
+        tracing::debug!(error = %err, "child kill fallback on script teardown");
+    }
+    if let Err(err) = child.wait().await {
+        tracing::debug!(error = %err, "child reap wait on script teardown");
+    }
+}
+
+async fn drain_redacted_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> CapturedStream {
+    let Some(mut reader) = pipe else {
+        return CapturedStream {
+            text: String::new(),
+            truncated: false,
+        };
+    };
+
+    let mut redactor = InStreamRedactor::new();
+    let mut read_buf = vec![0u8; PIPE_READ_CHUNK_BYTES];
+    let mut captured: Vec<u8> = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        match reader.read(&mut read_buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if truncated {
+                    // Continue draining remaining bytes so the child process never blocks on a full pipe.
+                    continue;
+                }
+                let scrubbed = redactor.redact_chunk(&read_buf[..n]);
+                append_bounded(&mut captured, &scrubbed, &mut truncated);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "script pipe read error");
+                break;
+            }
+        }
+    }
+
+    // Fail-closed: only flush `redactor.finish()` when not truncated so a partial secret straddling
+    // the 256 KiB boundary cannot leak from `redactor.tail`.
+    if !truncated {
+        let tail = redactor.finish();
+        append_bounded(&mut captured, &tail, &mut truncated);
+    }
+
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if text.len() > MAX_SCRIPT_STREAM_BYTES {
+        truncate_utf8_in_place(&mut text, MAX_SCRIPT_STREAM_BYTES);
+        truncated = true;
+    }
+    CapturedStream { text, truncated }
+}
+
+fn append_bounded(captured: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
+    if chunk.is_empty() || *truncated {
+        return;
+    }
+    let remaining = MAX_SCRIPT_STREAM_BYTES.saturating_sub(captured.len());
+    if chunk.len() <= remaining {
+        captured.extend_from_slice(chunk);
+    } else {
+        captured.extend_from_slice(&chunk[..remaining]);
+        *truncated = true;
+    }
+}
+
+async fn await_pipe_task(task: &mut tokio::task::JoinHandle<CapturedStream>) -> CapturedStream {
+    match tokio::time::timeout(SCRIPT_PIPE_DRAIN_GRACE, &mut *task).await {
+        Ok(Ok(cap)) => cap,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "script pipe task join error");
+            CapturedStream {
+                text: String::new(),
+                truncated: false,
+            }
+        }
+        Err(_) => {
+            task.abort();
+            CapturedStream {
+                text: String::new(),
+                truncated: true,
+            }
+        }
+    }
+}
+
+fn build_cancelled_outcome(run_id: Uuid, started_at: Instant) -> HostScriptOutcome {
+    HostScriptOutcome {
+        run_id,
+        status: ScriptTargetStatus::Cancelled,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        duration_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out: false,
+        cancelled: true,
+    }
+}
+
+fn build_timeout_outcome(run_id: Uuid, started_at: Instant) -> HostScriptOutcome {
+    HostScriptOutcome {
+        run_id,
+        status: ScriptTargetStatus::TimedOut,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        duration_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out: true,
+        cancelled: false,
+    }
+}
+
+/// Ensures heavily JSON-escaped script output never exceeds `MAX_TUNNEL_FRAME_BYTES`.
+fn enforce_frame_size_bound(outcome: &mut HostScriptOutcome) {
+    let limit = MAX_TUNNEL_FRAME_BYTES.saturating_sub(OUTCOME_FRAME_RESERVE_BYTES);
+    while serde_json::to_vec(outcome).is_ok_and(|b| b.len() > limit) {
+        if outcome.stdout.len() >= outcome.stderr.len() && !outcome.stdout.is_empty() {
+            let next = outcome.stdout.len() / 2;
+            truncate_utf8_in_place(&mut outcome.stdout, next);
+            outcome.stdout_truncated = true;
+        } else if !outcome.stderr.is_empty() {
+            let next = outcome.stderr.len() / 2;
+            truncate_utf8_in_place(&mut outcome.stderr, next);
+            outcome.stderr_truncated = true;
+        } else {
+            break;
+        }
+    }
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}

@@ -170,6 +170,8 @@ fn spawn_k8s_proxy_loopback_agent(
             sent_at_ms: Some(chrono::Utc::now().timestamp_millis()),
             docker_available: Some(false),
             swarm_active: Some(false),
+            script_runner_enabled: false,
+            file_manager_enabled: false,
         })
         .unwrap();
         let _ = write

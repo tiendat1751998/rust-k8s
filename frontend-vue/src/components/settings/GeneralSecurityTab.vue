@@ -56,6 +56,7 @@ const tier3Ids = Object.fromEntries(
 
 const tier3Fieldsets: readonly {
   id: string;
+  accent: 'amber' | 'teal';
   legend: string;
   icon: string;
   description: string;
@@ -63,6 +64,7 @@ const tier3Fieldsets: readonly {
 }[] = [
   {
     id: 'security',
+    accent: 'amber',
     legend: 'Security & Session TTLs',
     icon: 'key-round',
     description: 'Authentication challenge lifetimes, session tickets, and audit retention.',
@@ -70,6 +72,7 @@ const tier3Fieldsets: readonly {
   },
   {
     id: 'operations',
+    accent: 'teal',
     legend: 'Operations & Terminal Policies',
     icon: 'terminal',
     description: 'Playbook cooldowns, approval windows, and terminal timeout limits.',
@@ -358,7 +361,7 @@ onUnmounted(() => {
       <section class="split-section">
         <div class="split-rail">
           <div class="split-title-row">
-            <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
+            <span class="settings-card-icon" data-accent="sky" aria-hidden="true"><BaseIcon name="shield" :size="15" /></span>
             <h2 class="split-title">Workspace Identity &amp; X25519 Key</h2>
           </div>
           <p class="split-desc">Workspace identifier, metric retention defaults, and backup encryption key.</p>
@@ -396,9 +399,9 @@ onUnmounted(() => {
               </div>
               <div class="setting-row-control is-wide">
                 <div class="retention-pills font-mono">
-                  <span class="badge badge-neutral">Raw Telemetry: {{ settings.retention.raw_metrics_days }}d</span>
-                  <span class="badge badge-neutral">1m Rollups: {{ settings.retention.metrics_1m_days }}d</span>
-                  <span class="badge badge-neutral">Audit Ledger: {{ settings.retention.audit_events_days }}d</span>
+                  <span class="badge badge-sky">Raw Telemetry: {{ settings.retention.raw_metrics_days }}d</span>
+                  <span class="badge badge-teal">1m Rollups: {{ settings.retention.metrics_1m_days }}d</span>
+                  <span class="badge badge-emerald">Audit Ledger: {{ settings.retention.audit_events_days }}d</span>
                 </div>
               </div>
             </div>
@@ -429,7 +432,7 @@ onUnmounted(() => {
       <section class="split-section">
         <div class="split-rail">
           <div class="split-title-row">
-            <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="activity" :size="15" /></span>
+            <span class="settings-card-icon" data-accent="emerald" aria-hidden="true"><BaseIcon name="activity" :size="15" /></span>
             <h2 class="split-title">SLO &amp; Governance Controls</h2>
           </div>
           <p class="split-desc">Availability objective targets and dual-admin security guardrails.</p>
@@ -551,7 +554,7 @@ onUnmounted(() => {
       <section v-for="group in tier3Fieldsets" :key="group.id" class="split-section">
         <div class="split-rail">
           <div class="split-title-row">
-            <span class="settings-card-icon" aria-hidden="true"><BaseIcon :name="group.icon" :size="15" /></span>
+            <span class="settings-card-icon" :data-accent="group.accent" aria-hidden="true"><BaseIcon :name="group.icon" :size="15" /></span>
             <h2 class="split-title">{{ group.legend }}</h2>
           </div>
           <p class="split-desc">{{ group.description }}</p>
@@ -624,7 +627,7 @@ onUnmounted(() => {
     <section class="split-section split-section-last">
       <div class="split-rail">
         <div class="split-title-row">
-          <span class="settings-card-icon" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
+          <span class="settings-card-icon" data-accent="sky" aria-hidden="true"><BaseIcon name="lock" :size="15" /></span>
           <h2 class="split-title">Personal Two-Factor Authentication (TOTP)</h2>
         </div>
         <p class="split-desc">Authenticator protection for account sign-in and Step-Up verification.</p>
@@ -720,6 +723,31 @@ onUnmounted(() => {
   background-color: var(--bg-tonal-subtle);
   border: 1px solid var(--color-border-subtle);
   color: var(--text-secondary);
+}
+.settings-card-icon[data-accent="sky"] {
+  background-color: var(--bg-pill-sky);
+  border-color: var(--border-pill-sky);
+  color: var(--fg-pill-sky);
+}
+.settings-card-icon[data-accent="emerald"] {
+  background-color: var(--bg-pill-emerald);
+  border-color: var(--border-pill-emerald);
+  color: var(--fg-pill-emerald);
+}
+.settings-card-icon[data-accent="amber"] {
+  background-color: var(--bg-pill-amber);
+  border-color: var(--border-pill-amber);
+  color: var(--fg-pill-amber);
+}
+.settings-card-icon[data-accent="teal"] {
+  background-color: var(--bg-pill-teal);
+  border-color: var(--border-pill-teal);
+  color: var(--fg-pill-teal);
+}
+.split-panel :deep(.input-unit-addon) {
+  background-color: var(--bg-tonal-subtle);
+  color: var(--color-primary);
+  font-weight: 600;
 }
 .split-title {
   font-size: var(--text-title-sm);

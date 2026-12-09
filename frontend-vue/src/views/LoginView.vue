@@ -366,7 +366,7 @@ onUnmounted(() => {
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="inline-flex items-center gap-3 text-sm text-[var(--text-primary)]">
           <span
-            class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-pill-teal)] bg-[var(--bg-pill-teal)] text-[var(--fg-pill-teal)] shadow-[var(--shadow-nav-active)]"
+            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-brand-badge)] bg-[var(--bg-brand-badge)] text-[var(--color-primary)] shadow-[var(--shadow-nav-active)]"
             aria-hidden="true"
           >
             <BaseIcon name="shield" :size="15" />
@@ -398,7 +398,7 @@ onUnmounted(() => {
       <div class="hidden max-w-[520px] flex-col gap-7 lg:flex">
         <div class="flex flex-col gap-3">
           <div
-            class="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--fg-pill-teal)]"
+            class="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--color-primary)]"
           >
             <span class="status-dot-6px bg-[var(--color-primary)]" aria-hidden="true" />
             <span>Infrastructure Control Plane</span>
@@ -475,20 +475,28 @@ onUnmounted(() => {
           class="grid grid-cols-2 gap-x-6 gap-y-2.5 text-xs font-medium text-[var(--text-secondary)]"
           aria-label="Control Plane Capabilities"
         >
-          <div class="flex items-center gap-2.5">
-            <BaseIcon name="terminal" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+          <div class="capability-badge flex items-center gap-2.5">
+            <span class="cap-icon cap-sky" aria-hidden="true">
+              <BaseIcon name="terminal" :size="14" class="shrink-0" />
+            </span>
             <span class="font-mono text-[var(--text-primary)]">Zero-SSH WSS</span>
           </div>
-          <div class="flex items-center gap-2.5">
-            <BaseIcon name="database" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+          <div class="capability-badge flex items-center gap-2.5">
+            <span class="cap-icon cap-emerald" aria-hidden="true">
+              <BaseIcon name="database" :size="14" class="shrink-0" />
+            </span>
             <span class="font-mono text-[var(--text-primary)]">PG16 FORCE-RLS</span>
           </div>
-          <div class="flex items-center gap-2.5">
-            <BaseIcon name="cpu" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+          <div class="capability-badge flex items-center gap-2.5">
+            <span class="cap-icon cap-amber" aria-hidden="true">
+              <BaseIcon name="cpu" :size="14" class="shrink-0" />
+            </span>
             <span class="font-mono text-[var(--text-primary)]">Pure-Rust Zero-C</span>
           </div>
-          <div class="flex items-center gap-2.5">
-            <BaseIcon name="wrench" :size="14" class="shrink-0 text-[var(--color-primary)]" />
+          <div class="capability-badge flex items-center gap-2.5">
+            <span class="cap-icon cap-teal" aria-hidden="true">
+              <BaseIcon name="wrench" :size="14" class="shrink-0" />
+            </span>
             <span class="font-mono text-[var(--text-primary)]">K8s Node Rescue</span>
           </div>
         </div>
@@ -503,7 +511,7 @@ onUnmounted(() => {
       </footer>
     </aside>
 
-    <div class="flex items-center justify-center bg-[var(--bg-canvas)] p-6 sm:p-10">
+    <div class="flex items-center justify-center bg-[var(--bg-workspace)] p-6 sm:p-10">
       <main
         class="card flex w-full max-w-[432px] flex-col gap-6 rounded-2xl border-[var(--color-border-strong)] bg-[var(--bg-card)] p-7 shadow-[var(--shadow-elevated)] sm:p-9"
       >
@@ -821,6 +829,21 @@ onUnmounted(() => {
     linear-gradient(to bottom, var(--color-border-row) 1px, transparent 1px);
   background-size: 100% 100%, 48px 48px, 48px 48px;
 }
+
+.cap-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: var(--rounded-sm);
+  border: 1px solid transparent;
+}
+.cap-sky { background-color: var(--bg-pill-sky); border-color: var(--border-pill-sky); color: var(--fg-pill-sky); }
+.cap-emerald { background-color: var(--bg-pill-emerald); border-color: var(--border-pill-emerald); color: var(--fg-pill-emerald); }
+.cap-amber { background-color: var(--bg-pill-amber); border-color: var(--border-pill-amber); color: var(--fg-pill-amber); }
+.cap-teal { background-color: var(--bg-pill-teal); border-color: var(--border-pill-teal); color: var(--fg-pill-teal); }
 
 .is-probe-online :deep(.dot-success) {
   box-shadow: 0 0 0 0 var(--color-status-online-bg);

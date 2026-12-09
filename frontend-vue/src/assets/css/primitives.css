@@ -104,15 +104,15 @@
   }
 
   .btn-secondary {
-    background-color: var(--bg-btn-tonal);
-    border-color: transparent;
+    background: var(--bg-btn-tonal);
+    border: 1px solid var(--border-interactive);
     color: var(--text-primary);
-    box-shadow: none;
+    box-shadow: var(--shadow-xs);
   }
 
   .btn-secondary:hover:not(:disabled) {
-    background-color: var(--bg-btn-tonal-hover);
-    border-color: var(--color-border-subtle);
+    background: var(--bg-btn-tonal-hover);
+    border-color: var(--border-interactive-hover);
   }
 
   .btn-ghost {
@@ -303,6 +303,7 @@
     height: 14px;
     border-radius: 50%;
     background-color: var(--text-secondary);
+    box-shadow: var(--shadow-xs);
     transition: transform 0.16s ease, background-color 0.16s ease;
   }
 
@@ -311,7 +312,7 @@
   }
 
   input[type="checkbox"].ui-switch:checked {
-    background-color: var(--color-primary);
+    background: var(--bg-btn-primary);
     border-color: var(--color-primary);
   }
 
@@ -454,21 +455,41 @@
     top: 0;
     left: 0;
     right: 0;
-    height: 2px;
+    height: 3px;
     background-color: transparent;
-    transition: background-color 0.16s ease;
+    transition: background-color 0.16s ease, opacity 0.16s ease;
   }
 
   .summary-item[data-tone="success"]::before {
-    background-color: var(--color-status-online);
+    background: var(--fill-meter-emerald);
   }
 
   .summary-item[data-tone="warning"]::before {
-    background-color: var(--color-status-warning);
+    background: var(--fill-meter-warning);
   }
 
   .summary-item[data-tone="danger"]::before {
-    background-color: var(--color-status-offline);
+    background: var(--fill-meter-danger);
+  }
+
+  .summary-item[data-accent="emerald"]::before {
+    background: var(--fill-meter-emerald);
+  }
+
+  .summary-item[data-accent="sky"]::before {
+    background: var(--fill-meter-sky);
+  }
+
+  .summary-item[data-accent="teal"]::before {
+    background: var(--fill-meter-teal);
+  }
+
+  .summary-item[data-accent="amber"]::before {
+    background: var(--fill-meter-warning);
+  }
+
+  .summary-item[data-accent="rose"]::before {
+    background: var(--fill-meter-danger);
   }
 
   a.summary-item:hover {
@@ -505,12 +526,43 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
+    width: 30px;
+    height: 30px;
     flex-shrink: 0;
-    border-radius: var(--rounded-sm);
+    border-radius: var(--rounded-md);
     background-color: var(--bg-tonal-subtle);
+    border: 1px solid var(--color-border-subtle);
     color: var(--text-secondary);
+  }
+
+  .summary-item[data-accent="emerald"] .summary-icon {
+    background-color: var(--bg-pill-emerald);
+    border-color: var(--border-pill-emerald);
+    color: var(--fg-pill-emerald);
+  }
+
+  .summary-item[data-accent="sky"] .summary-icon {
+    background-color: var(--bg-pill-sky);
+    border-color: var(--border-pill-sky);
+    color: var(--fg-pill-sky);
+  }
+
+  .summary-item[data-accent="teal"] .summary-icon {
+    background-color: var(--bg-pill-teal);
+    border-color: var(--border-pill-teal);
+    color: var(--fg-pill-teal);
+  }
+
+  .summary-item[data-accent="amber"] .summary-icon {
+    background-color: var(--bg-pill-amber);
+    border-color: var(--border-pill-amber);
+    color: var(--fg-pill-amber);
+  }
+
+  .summary-item[data-accent="rose"] .summary-icon {
+    background-color: var(--bg-pill-rose);
+    border-color: var(--border-pill-rose);
+    color: var(--fg-pill-rose);
   }
 
   .summary-value-row {
@@ -660,6 +712,7 @@
   }
 
   .badge-sky { background-color: var(--bg-pill-sky); border-color: var(--border-pill-sky); color: var(--fg-pill-sky); }
+  .badge-emerald { background-color: var(--bg-pill-emerald); border-color: var(--border-pill-emerald); color: var(--fg-pill-emerald); }
   .badge-teal { background-color: var(--bg-pill-teal); border-color: var(--border-pill-teal); color: var(--fg-pill-teal); }
   .badge-amber { background-color: var(--bg-pill-amber); border-color: var(--border-pill-amber); color: var(--fg-pill-amber); }
   .badge-rose { background-color: var(--bg-pill-rose); border-color: var(--border-pill-rose); color: var(--fg-pill-rose); }

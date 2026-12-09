@@ -228,6 +228,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Hosts Online',
       value: `${online} / ${total}`,
       tone: total === 0 ? 'neutral' : online === total ? 'success' : 'warning',
+      accent: 'emerald',
       icon: 'server',
       subtitle: total > 0 && total - online > 0 ? `${online} online · ${total - online} offline` : undefined,
       ratio: total > 0 ? Math.round((online / total) * 100) : null,
@@ -238,6 +239,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Avg Tunnel RTT',
       value: formatRttMs(avgRttMs.value),
       tone: 'neutral',
+      accent: 'teal',
       icon: 'activity',
     },
     {
@@ -245,6 +247,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Fleet CPU',
       value: formatPct(overview.value?.avg_cpu_pct),
       tone: 'neutral',
+      accent: 'sky',
       icon: 'cpu',
       ratio: overview.value?.avg_cpu_pct ?? null,
       ratioTone: 'auto',
@@ -254,6 +257,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Fleet Memory',
       value: formatPct(memPct),
       tone: 'neutral',
+      accent: 'emerald',
       icon: 'hard-drive',
       subtitle: overview.value?.total_mem_total_bytes
         ? formatMemoryPair(overview.value.total_mem_used_bytes, overview.value.total_mem_total_bytes)
@@ -266,6 +270,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Clusters',
       value: clusters.value.length,
       tone: 'neutral',
+      accent: 'sky',
       icon: 'layers',
       subtitle: clusters.value.length > 0
         ? `${healthyClusters} healthy · ${pgHaClusters.value.length} PG HA`
@@ -840,7 +845,7 @@ onUnmounted(() => {
             </div>
             <div class="host-metric-row">
               <span class="host-metric-tag font-mono">MEM</span>
-              <MetricBar :value="hostMemValue(asHost(row))" :tone="(hostMemValue(asHost(row)) ?? 0) >= 70 ? 'auto' : 'teal'" :segments="5" :show-value="false" :label="`Memory usage for ${asHost(row).hostname}`" />
+              <MetricBar :value="hostMemValue(asHost(row))" :tone="(hostMemValue(asHost(row)) ?? 0) >= 70 ? 'auto' : 'emerald'" :segments="5" :show-value="false" :label="`Memory usage for ${asHost(row).hostname}`" />
               <span class="host-metric-val font-mono tabular-nums">{{ formatHostMemPair(asHost(row)) }}</span>
             </div>
           </div>

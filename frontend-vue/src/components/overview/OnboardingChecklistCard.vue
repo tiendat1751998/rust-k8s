@@ -184,12 +184,23 @@ const showChecklistSection = computed(
 
 <style scoped>
 .onboarding-card {
+  position: relative;
   padding: 0;
   border-radius: var(--rounded-xl);
   background-color: var(--surface-1);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.onboarding-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--fill-meter-sky);
 }
 
 .onboarding-collapsed {
@@ -306,9 +317,9 @@ const showChecklistSection = computed(
   height: 20px;
   flex-shrink: 0;
   border-radius: 999px;
-  background-color: var(--bg-tonal-subtle);
-  border: 1px solid var(--color-border-subtle);
-  color: var(--text-secondary);
+  background-color: var(--bg-pill-sky);
+  border: 1px solid var(--border-pill-sky);
+  color: var(--fg-pill-sky);
   font-size: 11px;
   font-weight: 600;
   display: inline-flex;
@@ -317,9 +328,9 @@ const showChecklistSection = computed(
 }
 
 .step-index-pill.is-complete {
-  background-color: var(--color-status-online);
-  border-color: var(--color-status-online);
-  color: var(--color-primary-contrast);
+  background-color: var(--bg-pill-emerald);
+  border-color: var(--border-pill-emerald);
+  color: var(--fg-pill-emerald);
 }
 
 .step-status {

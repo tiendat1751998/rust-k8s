@@ -2,17 +2,20 @@
 import BaseIcon, { type IconName } from './BaseIcon.vue';
 import MetricBar, { type MetricBarTone } from './MetricBar.vue';
 
+export type SummaryStripAccent = 'emerald' | 'sky' | 'teal' | 'amber' | 'rose';
+
 export interface SummaryStripItem {
   key: string;
   label: string;
   value: string | number;
   tone?: 'success' | 'warning' | 'danger' | 'neutral';
+  accent?: SummaryStripAccent;
   pill?: boolean;
   to?: string;
   icon?: IconName | string;
   subtitle?: string;
   ratio?: number | null;
-  ratioTone?: 'auto' | 'sky' | 'emerald' | 'warning' | 'danger';
+  ratioTone?: 'auto' | 'sky' | 'teal' | 'emerald' | 'warning' | 'danger';
   sparkline?: number[];
 }
 
@@ -25,6 +28,22 @@ const ITEM_TONE = {
   WARNING: 'warning',
   DANGER: 'danger',
   NEUTRAL: 'neutral',
+} as const;
+
+const SUMMARY_ACCENT = {
+  EMERALD: 'emerald',
+  SKY: 'sky',
+  TEAL: 'teal',
+  AMBER: 'amber',
+  ROSE: 'rose',
+} as const;
+
+const RATIO_TONE = {
+  SKY: 'sky',
+  TEAL: 'teal',
+  EMERALD: 'emerald',
+  WARNING: 'warning',
+  DANGER: 'danger',
 } as const;
 
 const SPARK_WIDTH = 96;
@@ -63,10 +82,27 @@ function resolveRatioTone(item: SummaryStripItem): MetricBarTone {
   return 'auto';
 }
 
-function sparkToneClass(tone: SummaryStripItem['tone']): string {
-  if (tone === ITEM_TONE.SUCCESS) return 'spark-emerald';
-  if (tone === ITEM_TONE.WARNING) return 'spark-amber';
-  if (tone === ITEM_TONE.DANGER) return 'spark-rose';
+function resolveAccent(item: SummaryStripItem): SummaryStripAccent {
+  if (item.accent) return item.accent;
+  if (item.tone === ITEM_TONE.DANGER) return SUMMARY_ACCENT.ROSE;
+  if (item.tone === ITEM_TONE.WARNING) return SUMMARY_ACCENT.AMBER;
+  if (item.tone === ITEM_TONE.SUCCESS) return SUMMARY_ACCENT.EMERALD;
+  if (item.ratioTone === RATIO_TONE.EMERALD) return SUMMARY_ACCENT.EMERALD;
+  if (item.ratioTone === RATIO_TONE.TEAL) return SUMMARY_ACCENT.TEAL;
+  if (item.ratioTone === RATIO_TONE.WARNING) return SUMMARY_ACCENT.AMBER;
+  if (item.ratioTone === RATIO_TONE.DANGER) return SUMMARY_ACCENT.ROSE;
+  if (item.ratioTone === RATIO_TONE.SKY) return SUMMARY_ACCENT.SKY;
+  return SUMMARY_ACCENT.SKY;
+}
+
+function sparkToneClass(item: SummaryStripItem): string {
+  if (item.tone === ITEM_TONE.SUCCESS) return 'spark-emerald';
+  if (item.tone === ITEM_TONE.WARNING) return 'spark-amber';
+  if (item.tone === ITEM_TONE.DANGER) return 'spark-rose';
+  if (item.accent === SUMMARY_ACCENT.TEAL) return 'spark-teal';
+  if (item.accent === SUMMARY_ACCENT.EMERALD) return 'spark-emerald';
+  if (item.accent === SUMMARY_ACCENT.AMBER) return 'spark-amber';
+  if (item.accent === SUMMARY_ACCENT.ROSE) return 'spark-rose';
   return 'spark-sky';
 }
 
@@ -120,6 +156,7 @@ function sparkAreaPoints(raw: number[] | undefined): string {
       class="summary-item"
       :class="{ 'is-link': Boolean(item.to) }"
       :data-tone="item.tone ?? ITEM_TONE.NEUTRAL"
+      :data-accent="resolveAccent(item)"
     >
       <div class="summary-head">
         <span class="summary-label">
@@ -132,7 +169,7 @@ function sparkAreaPoints(raw: number[] | undefined): string {
           <span class="truncate">{{ item.label }}</span>
         </span>
         <span v-if="item.icon" class="summary-icon" aria-hidden="true">
-          <BaseIcon :name="item.icon" :size="13" />
+          <BaseIcon :name="item.icon" :size="15" />
         </span>
       </div>
 
@@ -145,7 +182,7 @@ function sparkAreaPoints(raw: number[] | undefined): string {
         <svg
           v-if="item.sparkline !== undefined"
           class="summary-spark"
-          :class="sparkToneClass(item.tone)"
+          :class="sparkToneClass(item)"
           :viewBox="`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`"
           preserveAspectRatio="none"
           aria-hidden="true"
@@ -186,21 +223,22 @@ function sparkAreaPoints(raw: number[] | undefined): string {
 
 <style scoped>
 .summary-spark {
-  width: 72px;
-  height: 22px;
+  width: 80px;
+  height: 28px;
   flex-shrink: 0;
   overflow: visible;
 }
 
 @media (max-width: 479.98px) {
   .summary-spark {
-    width: 56px;
+    width: 60px;
+    height: 24px;
   }
 }
 
 .spark-line {
   fill: none;
-  stroke-width: 1.75;
+  stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -212,30 +250,42 @@ function sparkAreaPoints(raw: number[] | undefined): string {
 }
 
 .spark-sky .spark-line {
-  stroke: var(--color-primary-hover);
+  stroke: var(--color-primary);
 }
 .spark-sky .spark-area {
-  fill: var(--color-primary-subtle);
+  fill: var(--color-primary);
+  fill-opacity: 0.26;
+}
+
+.spark-teal .spark-line {
+  stroke: var(--color-accent-teal);
+}
+.spark-teal .spark-area {
+  fill: var(--color-accent-teal);
+  fill-opacity: 0.26;
 }
 
 .spark-emerald .spark-line {
   stroke: var(--color-status-online);
 }
 .spark-emerald .spark-area {
-  fill: var(--color-status-online-bg);
+  fill: var(--color-status-online);
+  fill-opacity: 0.26;
 }
 
 .spark-amber .spark-line {
   stroke: var(--color-status-warning);
 }
 .spark-amber .spark-area {
-  fill: var(--color-status-warning-bg);
+  fill: var(--color-status-warning);
+  fill-opacity: 0.26;
 }
 
 .spark-rose .spark-line {
   stroke: var(--color-status-offline);
 }
 .spark-rose .spark-area {
-  fill: var(--color-status-offline-bg);
+  fill: var(--color-status-offline);
+  fill-opacity: 0.26;
 }
 </style>

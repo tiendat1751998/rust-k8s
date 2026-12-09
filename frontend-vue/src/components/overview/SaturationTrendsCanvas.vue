@@ -10,10 +10,20 @@ export function computeNetScaleRange(
   const safeMax = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 0;
   return [0, Math.max(safeMax * 1.25, NET_SCALE_MIN_MAX_BYTES)];
 }
+
+export function computePctScaleRange(
+  _u: unknown,
+  _min: number | null,
+  max: number | null,
+): [number, number] {
+  const safeMax = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 0;
+  const ceiling = Math.min(100, Math.max(35, Math.ceil((safeMax * 1.35) / 10) * 10));
+  return [0, ceiling];
+}
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import uPlot from 'uplot';
 import type { MetricsRange, NodeMetricPoint } from '@/api/telemetry';
 import { useAppStore } from '@/stores/appStore';
@@ -54,10 +64,38 @@ const emit = defineEmits<{
   'update:range': [range: MetricsRange];
 }>();
 
+const SERIES_KEY = {
+  CPU: 'cpu',
+  MEM: 'mem',
+  DISK: 'disk',
+  NET: 'net',
+} as const;
+
+type SeriesKey = (typeof SERIES_KEY)[keyof typeof SERIES_KEY];
+
+const SERIES_INDEX: Record<SeriesKey, number> = {
+  [SERIES_KEY.CPU]: 1,
+  [SERIES_KEY.MEM]: 2,
+  [SERIES_KEY.DISK]: 3,
+  [SERIES_KEY.NET]: 4,
+};
+
 const app = useAppStore();
 const chartHostRef = ref<HTMLElement | null>(null);
+const seriesVisible = reactive<Record<SeriesKey, boolean>>({
+  [SERIES_KEY.CPU]: true,
+  [SERIES_KEY.MEM]: true,
+  [SERIES_KEY.DISK]: true,
+  [SERIES_KEY.NET]: true,
+});
 let uplotInstance: uPlot | null = null;
 let resizeObserver: ResizeObserver | null = null;
+
+function toggleSeries(key: SeriesKey): void {
+  const next = !seriesVisible[key];
+  seriesVisible[key] = next;
+  uplotInstance?.setSeries(SERIES_INDEX[key], { show: next });
+}
 
 const chartHeight = computed(() => (props.compact ? 128 : 184));
 
@@ -153,6 +191,7 @@ function buildAreaGradient(
   u: uPlot,
   tokenColor: string,
   topAlpha: number,
+  bottomAlpha = 0.02,
 ): CanvasGradient | string {
   const rgb = parseCssColorRgb(tokenColor);
   if (!rgb) return 'transparent';
@@ -161,7 +200,7 @@ function buildAreaGradient(
   const h = Number.isFinite(u.bbox?.height) && u.bbox.height > 0 ? u.bbox.height : chartHeight.value;
   const grad = u.ctx.createLinearGradient(0, top, 0, top + h);
   grad.addColorStop(0, `rgb(${r} ${g} ${b} / ${topAlpha})`);
-  grad.addColorStop(1, `rgb(${r} ${g} ${b} / 0)`);
+  grad.addColorStop(1, `rgb(${r} ${g} ${b} / ${bottomAlpha})`);
   return grad;
 }
 
@@ -232,7 +271,7 @@ function syncChart(forceRebuild = false): void {
     },
     scales: {
       x: { time: true },
-      pct: { auto: false, range: [0, 100] },
+      pct: { auto: true, range: computePctScaleRange },
       net: { auto: true, range: computeNetScaleRange },
     },
     series: [
@@ -240,39 +279,45 @@ function syncChart(forceRebuild = false): void {
       {
         label: 'CPU %',
         scale: 'pct',
+        show: seriesVisible.cpu,
         stroke: tokens.cpu,
-        width: 2,
+        width: 2.2,
         points: { show: false },
         ...(splinePaths ? { paths: splinePaths } : {}),
-        fill: (u) => buildAreaGradient(u, tokens.cpu, 0.2),
+        fill: (u) => buildAreaGradient(u, tokens.cpu, 0.28, 0.02),
         value: (_u, v) => formatPct(v),
       },
       {
         label: 'Memory %',
         scale: 'pct',
+        show: seriesVisible.mem,
         stroke: tokens.mem,
-        width: 2,
+        width: 2.2,
         points: { show: false },
         ...(splinePaths ? { paths: splinePaths } : {}),
-        fill: (u) => buildAreaGradient(u, tokens.mem, 0.16),
+        fill: (u) => buildAreaGradient(u, tokens.mem, 0.22, 0.02),
         value: (_u, v) => formatPct(v),
       },
       {
         label: 'Disk %',
         scale: 'pct',
+        show: seriesVisible.disk,
         stroke: tokens.disk,
-        width: 2,
+        width: 2.2,
         points: { show: false },
         ...(splinePaths ? { paths: splinePaths } : {}),
+        fill: (u) => buildAreaGradient(u, tokens.disk, 0.16, 0.01),
         value: (_u, v) => formatPct(v),
       },
       {
         label: 'Net Rx/Tx',
         scale: 'net',
+        show: seriesVisible.net,
         stroke: tokens.net,
-        width: 1.75,
+        width: 2.2,
         points: { show: false },
         ...(splinePaths ? { paths: splinePaths } : {}),
+        fill: (u) => buildAreaGradient(u, tokens.net, 0.16, 0.01),
         value: (_u, v) => formatRateBytes(v),
       },
     ],
@@ -398,26 +443,54 @@ onUnmounted(() => {
         </div>
 
         <div class="trends-legend font-mono" aria-label="Series latest telemetry">
-          <span class="leg-item">
+          <button
+            type="button"
+            class="leg-item legend-toggle-btn"
+            :class="{ 'is-hidden': !seriesVisible.cpu }"
+            :aria-pressed="seriesVisible.cpu"
+            data-series="cpu"
+            @click="toggleSeries(SERIES_KEY.CPU)"
+          >
             <span class="swatch-cpu status-dot-6px" />
             <span class="leg-k">CPU</span>
             <strong class="leg-v">{{ formatPct(latestPoint?.cpu_pct) }}</strong>
-          </span>
-          <span class="leg-item">
+          </button>
+          <button
+            type="button"
+            class="leg-item legend-toggle-btn"
+            :class="{ 'is-hidden': !seriesVisible.mem }"
+            :aria-pressed="seriesVisible.mem"
+            data-series="mem"
+            @click="toggleSeries(SERIES_KEY.MEM)"
+          >
             <span class="swatch-mem status-dot-6px" />
             <span class="leg-k">Mem</span>
             <strong class="leg-v">{{ formatPct(latestMemPct) }}</strong>
-          </span>
-          <span class="leg-item">
+          </button>
+          <button
+            type="button"
+            class="leg-item legend-toggle-btn"
+            :class="{ 'is-hidden': !seriesVisible.disk }"
+            :aria-pressed="seriesVisible.disk"
+            data-series="disk"
+            @click="toggleSeries(SERIES_KEY.DISK)"
+          >
             <span class="swatch-disk status-dot-6px" />
             <span class="leg-k">Disk</span>
             <strong class="leg-v">{{ formatPct(latestDiskPct) }}</strong>
-          </span>
-          <span class="leg-item">
+          </button>
+          <button
+            type="button"
+            class="leg-item legend-toggle-btn"
+            :class="{ 'is-hidden': !seriesVisible.net }"
+            :aria-pressed="seriesVisible.net"
+            data-series="net"
+            @click="toggleSeries(SERIES_KEY.NET)"
+          >
             <span class="swatch-net status-dot-6px" />
             <span class="leg-k">Net</span>
             <strong class="leg-v">{{ formatRateBytes(latestNetRate) }}</strong>
-          </span>
+          </button>
         </div>
       </div>
     </header>
@@ -522,15 +595,27 @@ onUnmounted(() => {
   box-shadow: var(--shadow-card-specular);
   font-weight: 600;
 }
-.trends-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 11px; color: var(--text-secondary); }
-.leg-item {
+.trends-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11px; color: var(--text-secondary); }
+.leg-item.legend-toggle-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 0;
-  background: transparent;
-  border: 0;
+  min-height: 26px;
+  padding: 2px 10px;
+  background-color: var(--bg-field);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 999px;
   box-shadow: none;
+  cursor: pointer;
+  transition: opacity 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+.leg-item.legend-toggle-btn:hover {
+  border-color: var(--border-interactive-hover);
+  background-color: var(--bg-btn-tonal-hover);
+}
+.leg-item.legend-toggle-btn.is-hidden {
+  opacity: 0.48;
+  text-decoration: line-through;
 }
 .leg-k { color: var(--text-muted); }
 .leg-v { color: var(--text-primary); font-weight: 600; }

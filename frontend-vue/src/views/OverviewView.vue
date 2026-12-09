@@ -29,6 +29,7 @@ import CopyButton from '@/components/common/CopyButton.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
 import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
+import FleetHostMapCard from '@/components/overview/FleetHostMapCard.vue';
 import NodeDiagnosticsDrawer from '@/components/overview/NodeDiagnosticsDrawer.vue';
 import {
   computeRatioPct,
@@ -99,6 +100,12 @@ let seriesEpoch = 0;
 const asNode = (row: Record<string, unknown>): OverviewNodeRow =>
   row as unknown as OverviewNodeRow;
 
+const nodes = computed<NodeMetricsSummary[]>(() => overview.value?.nodes ?? []);
+
+function openInspect(node: NodeMetricsSummary): void {
+  selectedNode.value = node;
+}
+
 const statusRank = (status: string): number =>
   status === NODE_STATE.OFFLINE ? 0 : status === NODE_STATE.DEGRADED ? 1 : 2;
 
@@ -168,6 +175,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Nodes Online',
       value: `${online} / ${total}`,
       tone: total === 0 ? 'neutral' : online === total ? 'success' : online === 0 ? 'danger' : 'warning',
+      accent: 'emerald',
       icon: 'server',
       to: '/hosts',
       ratio: total > 0 ? computeRatioPct(online, total) : null,
@@ -179,6 +187,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Workloads',
       value: `${runningWorkloadsCount.value} / ${workloads.value.length}`,
       tone: 'neutral',
+      accent: 'sky',
       icon: 'layers',
       to: '/workloads',
       ratio:
@@ -192,6 +201,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Avg CPU',
       value: formatPct(cpu),
       tone: cpu !== null && cpu >= 80 ? 'danger' : 'neutral',
+      accent: cpu !== null && cpu >= 80 ? 'rose' : 'sky',
       icon: 'cpu',
       ratio: cpu,
       sparkline: cpuSparkline.value,
@@ -201,6 +211,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Avg Memory',
       value: formatPct(mem),
       tone: mem !== null && mem >= 80 ? 'danger' : 'neutral',
+      accent: mem !== null && mem >= 80 ? 'rose' : 'teal',
       icon: 'hard-drive',
       ratio: mem,
       sparkline: memSparkline.value,
@@ -213,6 +224,7 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
       label: 'Firing Alerts',
       value: openAlerts.value,
       tone: openAlerts.value > 0 ? 'danger' : 'success',
+      accent: openAlerts.value > 0 ? 'rose' : 'emerald',
       pill: openAlerts.value > 0,
       icon: 'activity',
       to: '/alerts',
@@ -362,17 +374,20 @@ onUnmounted(() => {
       :ready="onboardingReady"
     />
 
-    <SaturationTrendsCanvas
-      :points="seriesPoints"
-      :connected-agents="promSnap?.agentsConnected ?? (overview?.online_nodes ?? null)"
-      :tunnel-healthy="promSnap?.tunnelHubUp ?? ((overview?.online_nodes ?? 0) > 0)"
-      :avg-rtt-ms="avgRttMs"
-      :range="selectedRange"
-      :ranges="TREND_RANGES"
-      :window-label="selectedRange"
-      :title="selectedRange === '15m' ? '15-Minute Fleet Saturation' : `${selectedRange.toUpperCase()} Fleet Saturation`"
-      @update:range="handleRangeChange"
-    />
+    <div class="overview-observability-deck">
+      <SaturationTrendsCanvas
+        :points="seriesPoints"
+        :connected-agents="promSnap?.agentsConnected ?? (overview?.online_nodes ?? null)"
+        :tunnel-healthy="promSnap?.tunnelHubUp ?? ((overview?.online_nodes ?? 0) > 0)"
+        :avg-rtt-ms="avgRttMs"
+        :range="selectedRange"
+        :ranges="TREND_RANGES"
+        :window-label="selectedRange"
+        :title="selectedRange === '15m' ? '15-Minute Fleet Saturation' : `${selectedRange.toUpperCase()} Fleet Saturation`"
+        @update:range="handleRangeChange"
+      />
+      <FleetHostMapCard :nodes="nodes" :loading="loading" @inspect="openInspect" />
+    </div>
 
     <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" search-placeholder="Filter nodes by hostname..." show-view-toggle>
       <template #filters>
@@ -470,6 +485,7 @@ onUnmounted(() => {
           </span>
           <MetricBar
             :value="asNode(row).mem_pct"
+            :tone="(asNode(row).mem_pct ?? 0) >= 70 ? 'auto' : 'emerald'"
             :label="`Memory for ${asNode(row).hostname}`"
             :segments="6"
             :show-value="false"
@@ -481,6 +497,7 @@ onUnmounted(() => {
         <div class="table-meter-cell">
           <MetricBar
             :value="asNode(row).disk_pct"
+            :tone="(asNode(row).disk_pct ?? 0) >= 70 ? 'auto' : 'teal'"
             :label="`Disk for ${asNode(row).hostname}`"
             :segments="6"
             :show-value="false"
@@ -524,6 +541,7 @@ onUnmounted(() => {
             <span class="m-metric-lbl font-mono">Memory</span>
             <MetricBar
               :value="asNode(row).mem_pct"
+              :tone="(asNode(row).mem_pct ?? 0) >= 70 ? 'auto' : 'emerald'"
               :label="`Memory for ${asNode(row).hostname}`"
               :segments="6"
               show-value
@@ -536,6 +554,7 @@ onUnmounted(() => {
             <span class="m-metric-lbl font-mono">Disk</span>
             <MetricBar
               :value="asNode(row).disk_pct"
+              :tone="(asNode(row).disk_pct ?? 0) >= 70 ? 'auto' : 'teal'"
               :label="`Disk for ${asNode(row).hostname}`"
               :segments="6"
               show-value
@@ -610,6 +629,18 @@ onUnmounted(() => {
 .m-metric-lbl { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .m-metric-sub { font-size: 11px; color: var(--text-muted); }
 .m-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.overview-observability-deck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+  min-width: 0;
+}
+@media (min-width: 1280px) {
+  .overview-observability-deck {
+    grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+  }
+}
 @media (max-width: 479.98px) {
   .m-metric-grid { grid-template-columns: minmax(0, 1fr); }
 }

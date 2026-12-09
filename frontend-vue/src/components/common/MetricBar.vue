@@ -90,41 +90,44 @@ const resolvedTone = computed<Exclude<MetricBarTone, 'auto'>>(() => {
   position: relative;
   flex: 1 1 0%;
   min-width: 48px;
-  height: 4px;
-  border-radius: 999px;
-  background-color: var(--bg-meter-track);
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--bg-meter-track);
+  box-shadow: inset 0 0 0 1px var(--border-meter-track);
   overflow: visible;
 }
 
 .metric-bar-fill {
   display: block;
+  min-width: 7px;
+  max-width: 100%;
   height: 100%;
-  border-radius: 999px;
-  transition: width 240ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms ease, box-shadow 180ms ease;
+  border-radius: 9999px;
+  transition: width 240ms cubic-bezier(0.16, 1, 0.3, 1), background 180ms ease, box-shadow 180ms ease;
 }
 
 .tone-sky .metric-bar-fill {
-  background-color: var(--color-primary-hover);
+  background: var(--fill-meter-sky);
   box-shadow: var(--shadow-meter-sky);
 }
 
 .tone-teal .metric-bar-fill {
-  background-color: var(--color-accent-teal);
+  background: var(--fill-meter-teal);
   box-shadow: var(--shadow-meter-teal);
 }
 
 .tone-emerald .metric-bar-fill {
-  background-color: var(--color-status-online);
+  background: var(--fill-meter-emerald);
   box-shadow: var(--shadow-meter-emerald);
 }
 
 .tone-warning .metric-bar-fill {
-  background-color: var(--color-status-warning);
+  background: var(--fill-meter-warning);
   box-shadow: var(--shadow-meter-warning);
 }
 
 .tone-danger .metric-bar-fill {
-  background-color: var(--color-status-offline);
+  background: var(--fill-meter-danger);
   box-shadow: var(--shadow-meter-danger);
 }
 

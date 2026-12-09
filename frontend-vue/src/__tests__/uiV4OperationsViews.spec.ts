@@ -11,7 +11,10 @@ import { K8S_REMEDIATION_KIND } from '@/api/k8sRescue';
 import LoginView from '@/views/LoginView.vue';
 import AppShell from '@/components/layout/AppShell.vue';
 import OverviewView from '@/views/OverviewView.vue';
-import SaturationTrendsCanvas from '@/components/overview/SaturationTrendsCanvas.vue';
+import SaturationTrendsCanvas, {
+  NET_SCALE_MIN_MAX_BYTES,
+  computeNetScaleRange,
+} from '@/components/overview/SaturationTrendsCanvas.vue';
 import OnboardingChecklistCard from '@/components/overview/OnboardingChecklistCard.vue';
 import NodeDiagnosticsDrawer from '@/components/overview/NodeDiagnosticsDrawer.vue';
 import HostsView from '@/views/HostsView.vue';
@@ -1494,5 +1497,270 @@ describe('UI v4 Wave B1 Operations Views (/, /hosts, /workloads, /logs)', () => 
     await flushPromises();
     expect(imgMobileWrap.find('.mobile-card .row-actions.mobile-actions').exists()).toBe(true);
     imgMobileWrap.unmount();
+  });
+
+  it('UI v5 Wave 2A: LoginView renders clamp(28px,3vw,38px) hero, flush hairline subsystem ledger, and elevated sign-in console', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/healthz')) return jsonRes({ status: 'ok', service: 'control-plane', version: '5.0.0' });
+      if (url.includes('/readyz')) {
+        return jsonRes({ status: 'ready', checks: { postgres: 'ok', tunnel_hub: 'ok' }, checked_at: '2026-12-09T02:00:00Z', stale: false });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const loginRouter = createAppRouter(createMemoryHistory());
+    await loginRouter.push('/login');
+    await loginRouter.isReady();
+    const loginWrap = mount(LoginView, { global: { plugins: [loginRouter, ui] } });
+    await flushPromises();
+
+    const heroHeadline = loginWrap.find('aside h1');
+    expect(heroHeadline.classes().join(' ')).toContain('clamp(28px,3vw,38px)');
+    expect(heroHeadline.classes()).toContain('tracking-[-0.035em]');
+    const probesLedger = loginWrap.find('[aria-label="Live Control Plane Probes"]');
+    expect(probesLedger.classes().join(' ')).not.toContain('shadow-[var(--shadow-elevated)]');
+    expect(probesLedger.findAll('.status-inline .dot-success').length).toBeGreaterThanOrEqual(3);
+    const caps = loginWrap.find('[aria-label="Control Plane Capabilities"]');
+    expect(caps.text()).toContain('Zero-SSH WSS');
+    expect(caps.text()).toContain('PG16 FORCE-RLS');
+    expect(caps.text()).toContain('Pure-Rust Zero-C');
+    expect(caps.text()).toContain('K8s Node Rescue');
+    loginWrap.unmount();
+  });
+
+  it('UI v5 Wave 2A: SaturationTrendsCanvas eliminates beaded points, enables spline+gradients, enforces 100 KiB/s net floor, and flushes header stats', async () => {
+    // Adversarial & boundary net scale range checks
+    expect(NET_SCALE_MIN_MAX_BYTES).toBe(102_400);
+    expect(computeNetScaleRange(null, 0, null)).toEqual([0, 102_400]);
+    expect(computeNetScaleRange(null, 0, Number.NaN)).toEqual([0, 102_400]);
+    expect(computeNetScaleRange(null, 0, 0)).toEqual([0, 102_400]);
+    expect(computeNetScaleRange(null, 0, 1843.2)).toEqual([0, 102_400]);
+    expect(computeNetScaleRange(null, 0, 50 * 1024 * 1024)).toEqual([0, 50 * 1024 * 1024 * 1.25]);
+
+    let arcCalls = 0;
+    let bezierCalls = 0;
+    let gradientCalls = 0;
+    const origPath2D = globalThis.Path2D;
+    vi.stubGlobal(
+      'Path2D',
+      class TrackedPath2D extends origPath2D {
+        arc(...args: Parameters<Path2D['arc']>) {
+          arcCalls += 1;
+          return super.arc(...args);
+        }
+        bezierCurveTo(...args: Parameters<Path2D['bezierCurveTo']>) {
+          bezierCalls += 1;
+          return super.bezierCurveTo(...args);
+        }
+      },
+    );
+    const origGetCtx = HTMLCanvasElement.prototype.getContext;
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+      type: string,
+    ) {
+      const ctx = origGetCtx.call(this, type as '2d');
+      if (ctx && type === '2d' && 'createLinearGradient' in ctx) {
+        const origGrad = ctx.createLinearGradient.bind(ctx);
+        ctx.createLinearGradient = (...args: [number, number, number, number]) => {
+          gradientCalls += 1;
+          return origGrad(...args);
+        };
+      }
+      return ctx;
+    } as typeof HTMLCanvasElement.prototype.getContext);
+
+    document.documentElement.style.setProperty('--chart-cpu', 'rgb(34, 211, 238)');
+    document.documentElement.style.setProperty('--chart-mem', 'rgb(16, 185, 129)');
+    try {
+      const idlePts = [0, 1, 2, 3].map((i) => ({
+        ...makePoint(i, 24 + i * 5),
+        net_rx_bytes_sec: 1024,
+        net_tx_bytes_sec: 819,
+      }));
+      const trendsWrap = mount(SaturationTrendsCanvas, {
+        props: {
+          points: idlePts,
+          connectedAgents: 2,
+          tunnelHealthy: true,
+          avgRttMs: 4,
+          range: '15m',
+          ranges: ['15m', '1h', '6h', '24h'],
+        },
+        attachTo: document.body,
+      });
+      await flushPromises();
+      expect(trendsWrap.findAll('.stat-pill')).toHaveLength(0);
+      expect(trendsWrap.findAll('.trends-stat')).toHaveLength(3);
+      expect(trendsWrap.find('.u-wrap').attributes('style')).toContain('height: 184px');
+      expect(arcCalls).toBe(0);
+      expect(bezierCalls).toBeGreaterThan(0);
+      expect(gradientCalls).toBeGreaterThanOrEqual(2);
+
+      await trendsWrap.setProps({ compact: true });
+      await flushPromises();
+      expect(trendsWrap.find('.u-wrap').attributes('style')).toContain('height: 128px');
+      trendsWrap.unmount();
+    } finally {
+      ctxSpy.mockRestore();
+      document.documentElement.style.removeProperty('--chart-cpu');
+      document.documentElement.style.removeProperty('--chart-mem');
+    }
+  });
+
+  it('UI v5 Wave 2A: OnboardingChecklistCard renders untruncated 4-col launchpad cells with arrow cues and preserves dismiss/reopen', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-adm', { ...makeUser('admin'), totp_enabled: true });
+    const obRouter = createAppRouter(createMemoryHistory());
+    await obRouter.push('/');
+    await obRouter.isReady();
+    const obCard = mount(OnboardingChecklistCard, {
+      props: { totalNodes: 1, hasAlertRuleOrChannel: false, hasBackupPolicy: false, ready: true },
+      global: { plugins: [obRouter, ui] },
+    });
+    const stepTitles = obCard.findAll('.step-title');
+    expect(stepTitles).toHaveLength(4);
+    for (const st of stepTitles) {
+      expect(st.classes()).not.toContain('truncate');
+    }
+    expect(obCard.findAll('.step-arrow')).toHaveLength(4);
+    expect(obCard.findAll('.step-desc')).toHaveLength(4);
+    await obCard.find('[data-testid="onboarding-dismiss-btn"]').trigger('click');
+    await nextTick();
+    expect(obCard.find('[data-testid="onboarding-reopen-btn"]').exists()).toBe(true);
+    obCard.unmount();
+  });
+
+  it('UI v5 Wave 2A: OverviewView and HostsView refine sync badge, deduplicate copy buttons, clean tunnel caption, and split CPU/MEM rows', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-adm', { ...makeUser('admin'), totp_enabled: true });
+    let failOverview = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/metrics/overview')) {
+        if (failOverview) return jsonRes({ error: { code: 'UPSTREAM_ERR', message: 'metrics unavailable' } }, 503);
+        return jsonRes({
+          data: {
+            total_nodes: 2,
+            online_nodes: 1,
+            degraded_nodes: 0,
+            offline_nodes: 1,
+            avg_cpu_pct: 42.5,
+            total_mem_used_bytes: 4 * 1024 ** 3,
+            total_mem_total_bytes: 16 * 1024 ** 3,
+            checked_at: '2026-12-09T02:00:00Z',
+            nodes: [
+              makeOverviewNode(NODE_OFF, 'edge-off', false, 'bare_metal'),
+              makeOverviewNode(NODE_ON, 'k8s-worker-01', true, 'kubernetes'),
+            ],
+          },
+          meta: { request_id: 'r-ov' },
+        });
+      }
+      if (url.includes('/api/v1/hosts')) {
+        return jsonRes({
+          data: [
+            makeHost(NODE_OFF, 'edge-off', false, 'bare_metal'),
+            makeHost(NODE_ON, 'k8s-worker-01', true, 'kubernetes'),
+          ],
+          meta: { request_id: 'r-h' },
+        });
+      }
+      if (url.endsWith('/readyz')) {
+        return jsonRes({ status: 'ready', checks: { postgres: 'ok', tunnel_hub: 'ok' }, stale: false });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const ovRouter = createAppRouter(createMemoryHistory());
+    await ovRouter.push('/');
+    await ovRouter.isReady();
+    const ovWrap = mount(OverviewView, { global: { plugins: [ovRouter, ui] }, attachTo: document.body });
+    await flushPromises();
+    expect(ovWrap.find('.sync-badge.is-live').exists()).toBe(true);
+    expect(ovWrap.find('.sync-badge.is-live .dot-success').exists()).toBe(true);
+    expect(ovWrap.find('.sync-badge').text()).toContain('Last sync');
+
+    // Adversarial overview sync failure flips badge to is-error without nesting .badge-rose
+    failOverview = true;
+    await ovWrap.find('[data-testid="overview-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(ovWrap.find('.sync-badge.is-error').exists()).toBe(true);
+    expect(ovWrap.find('.sync-badge.is-error .badge-rose').exists()).toBe(false);
+    expect(ovWrap.find('.sync-badge.is-error .dot-danger').exists()).toBe(true);
+    ovWrap.unmount();
+    failOverview = false;
+
+    const hostsRouter = createAppRouter(createMemoryHistory());
+    await hostsRouter.push('/hosts?tab=hosts');
+    await hostsRouter.isReady();
+    const hostsWrap = mount(HostsView, { global: { plugins: [hostsRouter, ui] }, attachTo: document.body });
+    await flushPromises();
+    expect(hostsWrap.findAll('button[aria-label="Copy hostname"]')).toHaveLength(0);
+    expect(hostsWrap.findAll('button[aria-label="Copy node ID"]').length).toBeGreaterThanOrEqual(2);
+    expect(hostsWrap.text()).not.toContain('127.0.0.1:9100');
+    expect(hostsWrap.text()).toContain('0 inbound · :9100 local');
+    const hostRows = hostsWrap.findAll('table.operational-table tbody tr');
+    expect(hostRows[0].findAll('.host-metric-row')).toHaveLength(2);
+    expect(hostRows[0].text()).toContain('--');
+    expect(hostRows[1].findAll('.host-metric-row')).toHaveLength(2);
+    expect(hostRows[1].findAll('.host-metric-tag').map((el) => el.text())).toEqual(['CPU', 'MEM']);
+    expect(hostRows[1].text()).toContain('42.5%');
+    expect(hostRows[1].text()).toContain('4.0 / 16.0 GiB');
+    hostsWrap.unmount();
+  });
+
+  it('UI v5 Wave 2A: K8sNodeRescueDrawer uses min(680px, 100vw), 2x2 hairline Diagnostics Matrix, and compact command rows', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/k8s-rescue/inspect')) {
+        const snap: K8sNodeHealthSnapshot = {
+          checked_at: '2026-12-09T02:00:00Z',
+          services: [],
+          ports: [],
+          swap_active: false,
+          swap_entries: [],
+          disk_checks: [],
+          static_pods: [],
+          crictl_available: true,
+          crictl_error: null,
+          pki_certs: [],
+          pki_dir_present: true,
+          journal_tails: [],
+          findings: [],
+        };
+        return jsonRes({ data: snap, meta: { request_id: 'r-kr' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const rescueWrap = mount(K8sNodeRescueDrawer, {
+      props: {
+        open: true,
+        host: makeHost(NODE_ON, 'k8s-worker-01', true) as never,
+        isAdmin: true,
+        isOperatorOrHigher: true,
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    const drawerPanel = document.body.querySelector<HTMLElement>('.drawer-panel');
+    expect(drawerPanel?.style.width).toBe('min(680px, 100vw)');
+    const matrix = drawerPanel?.querySelector('.health-matrix');
+    expect(matrix).not.toBeNull();
+    const healthCells = Array.from(matrix?.querySelectorAll('.health-cell') ?? []);
+    expect(healthCells).toHaveLength(4);
+    for (const cell of healthCells) {
+      expect(cell.classList.contains('card')).toBe(false);
+    }
+    const remRows = Array.from(drawerPanel?.querySelectorAll('.remediation-grid .rem-row') ?? []);
+    expect(remRows.length).toBeGreaterThanOrEqual(8);
+    expect(drawerPanel?.querySelectorAll('.remediation-grid .rem-card')).toHaveLength(0);
+    expect(drawerPanel?.querySelector('[data-testid="rescue-stop-unit-select"]')).not.toBeNull();
+    expect(drawerPanel?.querySelector('[data-testid="rescue-card-systemd-stop"]')).not.toBeNull();
+    expect(drawerPanel?.querySelector('[data-testid="rescue-prune-images-toggle"]')).not.toBeNull();
+    rescueWrap.unmount();
   });
 });

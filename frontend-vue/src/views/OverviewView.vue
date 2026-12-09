@@ -330,9 +330,11 @@ onUnmounted(() => {
   <div class="view-container">
     <PageHeader title="Fleet Overview">
       <template #subtitle>
-        <span class="sync-row">
-          <StatusDot :status="errorMessage ? 'offline' : 'online'" :label="errorMessage ? 'Sync Error' : 'Live'" />
-          <span class="font-mono">Last sync {{ formatTimeHms(lastSyncIso) }}</span>
+        <span class="sync-badge" :class="errorMessage ? 'is-error' : 'is-live'">
+          <StatusDot :status="errorMessage ? 'offline' : 'online'" dot-only />
+          <span class="sync-label">{{ errorMessage ? 'Sync Error' : 'Live' }}</span>
+          <span class="sync-sep" aria-hidden="true">·</span>
+          <span class="font-mono tabular-nums">Last sync {{ formatTimeHms(lastSyncIso) }}</span>
         </span>
       </template>
       <template #actions>
@@ -463,7 +465,7 @@ onUnmounted(() => {
 
       <template #cell-mem_used_bytes="{ row }">
         <div class="table-meter-stack">
-          <span class="meter-readout font-mono tabular-nums">
+          <span class="meter-readout text-right font-mono tabular-nums">
             {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
           </span>
           <MetricBar
@@ -557,14 +559,40 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.sync-row { display: inline-flex; align-items: center; gap: 12px; }
+.sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background-color: var(--surface-1);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+}
+.sync-badge.is-error { border-color: var(--color-status-offline-border); background-color: var(--color-status-offline-bg); color: var(--color-status-offline); }
+.sync-label { font-weight: 600; color: var(--text-primary); }
+.sync-badge.is-error .sync-label { color: var(--color-status-offline); }
+.sync-badge.is-live :deep(.dot-success) {
+  box-shadow: 0 0 0 0 var(--color-status-online-bg);
+  animation: sync-pulse 2.4s ease-out infinite;
+}
+.sync-sep { color: var(--text-muted); }
+@keyframes sync-pulse {
+  0% { box-shadow: 0 0 0 0 var(--color-status-online-bg); }
+  70% { box-shadow: 0 0 0 6px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sync-badge.is-live :deep(.dot-success) { animation: none; }
+}
 .err-copy { flex: 1; }
 .node-cell { display: flex; flex-direction: column; gap: 2px; }
 .sub-id-row { display: inline-flex; align-items: center; gap: 8px; }
 .sub-id { font-size: 11px; color: var(--text-muted); }
-.table-meter-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 112px; max-width: 152px; margin-left: auto; }
-.table-meter-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 118px; max-width: 162px; margin-left: auto; }
-.meter-readout { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.table-meter-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; width: 144px; margin-left: auto; }
+.table-meter-stack { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 156px; margin-left: auto; }
+.meter-readout { min-width: 46px; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; }
 .row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .m-card-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }

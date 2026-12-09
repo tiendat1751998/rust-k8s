@@ -398,7 +398,7 @@ defineExpose({ inspectHealth });
 </script>
 
 <template>
-  <SlideOverDrawer :open="open" :title="host ? `K8s Node Rescue · ${host.hostname}` : 'K8s Node Rescue'" :subtitle="host ? `Agent ${host.agent_version ?? '--'} · ${host.os_arch ?? '--'}` : undefined" width="min(840px, 100vw)" @close="emit('close')">
+  <SlideOverDrawer :open="open" :title="host ? `K8s Node Rescue · ${host.hostname}` : 'K8s Node Rescue'" :subtitle="host ? `Agent ${host.agent_version ?? '--'} · ${host.os_arch ?? '--'}` : undefined" width="min(680px, 100vw)" @close="emit('close')">
     <template v-if="host" #header-extra>
       <button type="button" class="btn btn-secondary btn-sm" data-testid="k8s-rescue-reinspect-btn" :disabled="inspecting || !tunnelConnected" @click="inspectHealth">
         <span v-if="inspecting" class="spinner" aria-hidden="true" /><BaseIcon v-else name="lucide:refresh-cw" :size="13" /><span>Re-Inspect Health</span>
@@ -424,12 +424,12 @@ defineExpose({ inspectHealth });
         </template>
       </UAlert>
 
-      <div v-if="inspecting && !snapshot" class="health-strip-grid" aria-busy="true">
-        <div v-for="n in 4" :key="n" class="card p-3 space-y-2"><USkeleton class="h-3 w-24" /><USkeleton class="h-4 w-full" /><USkeleton class="h-3 w-2/3" /></div>
+      <div v-if="inspecting && !snapshot" class="health-matrix" aria-busy="true">
+        <div v-for="n in 4" :key="n" class="health-cell space-y-2"><USkeleton class="h-3 w-24" /><USkeleton class="h-4 w-full" /><USkeleton class="h-3 w-2/3" /></div>
       </div>
 
-      <section v-else class="health-strip-grid" aria-label="Node health summary">
-        <article class="card health-cell">
+      <section v-else class="health-matrix" aria-label="Node health summary">
+        <article class="health-cell">
           <header class="cell-head"><span class="cell-label font-mono">SYSTEMD SERVICES</span><BaseIcon name="lucide:cpu" :size="14" class="text-[var(--text-muted)]" /></header>
           <ul class="svc-list">
             <li v-for="svc in trackedServices" :key="svc.unit" class="svc-row">
@@ -445,7 +445,7 @@ defineExpose({ inspectHealth });
           </ul>
         </article>
 
-        <article class="card health-cell">
+        <article class="health-cell">
           <header class="cell-head"><span class="cell-label font-mono">CONTROL PLANE PORTS</span><BaseIcon name="lucide:network" :size="14" class="text-[var(--text-muted)]" /></header>
           <ul class="port-list">
             <li v-for="probe in trackedPorts" :key="probe.port" class="port-row">
@@ -456,7 +456,7 @@ defineExpose({ inspectHealth });
           </ul>
         </article>
 
-        <article class="card health-cell">
+        <article class="health-cell">
           <header class="cell-head"><span class="cell-label font-mono">SWAP INVARIANT</span><BaseIcon name="lucide:hard-drive" :size="14" class="text-[var(--text-muted)]" /></header>
           <div class="cell-main">
             <StatusDot v-if="snapshot" :status="snapshot.swap_active ? 'offline' : 'online'" :variant="snapshot.swap_active ? 'offline' : 'online'" :label="snapshot.swap_active ? 'Swap ON' : 'Swap OFF'" />
@@ -468,7 +468,7 @@ defineExpose({ inspectHealth });
           </div>
         </article>
 
-        <article class="card health-cell">
+        <article class="health-cell">
           <header class="cell-head"><span class="cell-label font-mono">DISK PRESSURE</span><BaseIcon name="lucide:hard-drive" :size="14" class="text-[var(--text-muted)]" /></header>
           <div class="cell-main">
             <StatusDot v-if="snapshot" :status="hasDiskPressure ? 'offline' : 'online'" :variant="hasDiskPressure ? 'offline' : 'online'" :label="hasDiskPressure ? 'Disk Pressure' : 'Healthy'" />
@@ -621,26 +621,87 @@ defineExpose({ inspectHealth });
           <span v-if="!isAdmin" class="badge badge-neutral font-mono"><BaseIcon name="lucide:lock" :size="11" /><span>Admin Role Required</span></span>
         </div>
         <div class="remediation-grid">
-          <button v-for="card in STANDARD_REMEDIATION_CARDS" :key="card.testId" type="button" class="card rem-card" :data-testid="card.testId" :disabled="!isAdmin || !tunnelConnected" :title="remediationLockTitle()" @click="openRemediationModal(card.action, card.description)">
-            <div class="rem-card-head"><BaseIcon :name="card.icon" :size="15" /><span class="font-semibold">{{ card.title }}</span></div>
-            <span class="sub-copy">{{ card.subtitle }}</span>
+          <button
+            v-for="card in STANDARD_REMEDIATION_CARDS"
+            :key="card.testId"
+            type="button"
+            class="rem-row"
+            :data-testid="card.testId"
+            :disabled="!isAdmin || !tunnelConnected"
+            :title="remediationLockTitle()"
+            @click="openRemediationModal(card.action, card.description)"
+          >
+            <div class="rem-row-main">
+              <span class="rem-icon-wrap" aria-hidden="true"><BaseIcon :name="card.icon" :size="14" /></span>
+              <div class="rem-copy">
+                <span class="rem-title">{{ card.title }}</span>
+                <span class="sub-copy font-mono">{{ card.subtitle }}</span>
+              </div>
+            </div>
+            <div class="rem-row-end">
+              <span class="badge badge-neutral font-mono">Step-Up</span>
+              <BaseIcon name="chevron-right" :size="14" class="rem-chevron" />
+            </div>
           </button>
 
-          <button v-for="card in CRITICAL_BUTTON_CARDS" :key="card.testId" type="button" class="card rem-card rem-card-critical" :data-testid="card.testId" :disabled="!isAdmin || !tunnelConnected" :title="remediationLockTitle()" @click="openRemediationModal(card.action, card.description)">
-            <div class="rem-card-head"><BaseIcon :name="card.icon" :size="15" class="text-[var(--color-status-offline)]" /><span class="font-semibold">{{ card.title }}</span><span class="badge badge-rose">4-Eyes + Step-Up</span></div>
-            <span class="sub-copy">{{ card.subtitle }}</span>
+          <button
+            v-for="card in CRITICAL_BUTTON_CARDS"
+            :key="card.testId"
+            type="button"
+            class="rem-row rem-row-critical"
+            :data-testid="card.testId"
+            :disabled="!isAdmin || !tunnelConnected"
+            :title="remediationLockTitle()"
+            @click="openRemediationModal(card.action, card.description)"
+          >
+            <div class="rem-row-main">
+              <span class="rem-icon-wrap is-critical" aria-hidden="true"><BaseIcon :name="card.icon" :size="14" /></span>
+              <div class="rem-copy">
+                <span class="rem-title">{{ card.title }}</span>
+                <span class="sub-copy font-mono">{{ card.subtitle }}</span>
+              </div>
+            </div>
+            <div class="rem-row-end">
+              <span class="badge badge-rose">4-Eyes + Step-Up</span>
+              <BaseIcon name="chevron-right" :size="14" class="rem-chevron" />
+            </div>
           </button>
 
-          <div class="card rem-card rem-card-critical rem-card-composite">
-            <button type="button" class="rem-card-trigger" data-testid="rescue-card-prune_dead_containers" :disabled="!isAdmin || !tunnelConnected" :title="remediationLockTitle()" @click="openRemediationModal({ kind: K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS, include_unused_images: pruneIncludeImages }, 'Remove stopped/exited CRI containers via crictl.')">
-              <div class="rem-card-head"><BaseIcon name="lucide:trash-2" :size="15" class="text-[var(--color-status-offline)]" /><span class="font-semibold">Prune Dead Containers (crictl)</span><span class="badge badge-rose">4-Eyes + Step-Up</span></div>
-              <span class="sub-copy">Reclaim exited CRI container storage</span>
+          <div class="rem-row rem-row-critical rem-row-composite">
+            <button
+              type="button"
+              class="rem-row-trigger"
+              data-testid="rescue-card-prune_dead_containers"
+              :disabled="!isAdmin || !tunnelConnected"
+              :title="remediationLockTitle()"
+              @click="openRemediationModal({ kind: K8S_REMEDIATION_KIND.PRUNE_DEAD_CONTAINERS, include_unused_images: pruneIncludeImages }, 'Remove stopped/exited CRI containers via crictl.')"
+            >
+              <span class="rem-icon-wrap is-critical" aria-hidden="true"><BaseIcon name="lucide:trash-2" :size="14" /></span>
+              <div class="rem-copy">
+                <span class="rem-title">Prune Dead Containers (crictl)</span>
+                <span class="sub-copy font-mono">Reclaim exited CRI container storage</span>
+              </div>
             </button>
-            <label class="rem-inline-opt"><input v-model="pruneIncludeImages" type="checkbox" class="ui-switch" data-testid="rescue-prune-images-toggle" :disabled="!isAdmin || !tunnelConnected" /><span>Include unused images</span></label>
+            <div class="rem-row-end">
+              <label class="rem-inline-opt">
+                <input v-model="pruneIncludeImages" type="checkbox" class="ui-switch" data-testid="rescue-prune-images-toggle" :disabled="!isAdmin || !tunnelConnected" />
+                <span>Include unused images</span>
+              </label>
+              <span class="badge badge-rose">4-Eyes + Step-Up</span>
+            </div>
           </div>
 
-          <div class="card rem-card rem-card-critical rem-card-composite">
-            <div class="rem-card-head"><BaseIcon name="lucide:shield-alert" :size="15" class="text-[var(--color-status-offline)]" /><span class="font-semibold">Stop Service</span><span class="badge badge-rose">4-Eyes + Step-Up</span></div>
+          <div class="rem-row rem-row-critical rem-row-composite">
+            <div class="rem-row-main">
+              <span class="rem-icon-wrap is-critical" aria-hidden="true"><BaseIcon name="lucide:shield-alert" :size="14" /></span>
+              <div class="rem-copy">
+                <div class="rem-title-line">
+                  <span class="rem-title">Stop Service</span>
+                  <span class="badge badge-rose">4-Eyes + Step-Up</span>
+                </div>
+                <span class="sub-copy font-mono">systemctl stop target unit</span>
+              </div>
+            </div>
             <div class="stop-unit-row">
               <USelectMenu v-model="stopTargetUnit" :items="STOP_UNIT_ITEMS" value-key="value" label-key="label" :search-input="false" size="sm" color="neutral" variant="outline" aria-label="Systemd unit to stop" data-testid="rescue-stop-unit-select" :disabled="!isAdmin || !tunnelConnected" :ui="SELECT_UI" />
               <button type="button" class="btn btn-danger btn-sm" data-testid="rescue-card-systemd-stop" :disabled="!isAdmin || !tunnelConnected" :title="remediationLockTitle()" @click="openSystemdStopModal">Stop</button>
@@ -659,8 +720,26 @@ defineExpose({ inspectHealth });
 .disk-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .meta-pills, .svc-info, .svc-actions, .pod-name-cell { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
-.health-strip-grid, .remediation-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.health-cell { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.health-matrix {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background-color: var(--color-border-subtle);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-card-specular);
+}
+.health-cell { padding: 12px 14px; background-color: var(--surface-1); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.remediation-grid {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--rounded-lg);
+  overflow: hidden;
+  background-color: var(--surface-1);
+  box-shadow: var(--shadow-card-specular);
+}
 .cell-label, .section-title { font-size: 11px; font-weight: 600; letter-spacing: 0.05em; color: var(--text-muted); }
 .cell-main, .section-block, .evidence-body, .finding-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1; }
 .svc-list, .port-list, .mini-list, .findings-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -675,21 +754,63 @@ defineExpose({ inspectHealth });
 .terminal-pre { margin: 0; padding: 12px; border-radius: var(--rounded-md); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 12px; line-height: 1.5; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .journal-terminal { max-height: 320px; }
 .redacted-chip { display: inline-block; padding: 0 4px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }
-.rem-card { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; align-items: flex-start; gap: 8px; text-align: left; font-size: var(--text-caption); color: var(--text-primary); transition: border-color 0.14s ease, background-color 0.14s ease; }
-.rem-card:not(.rem-card-composite):hover:not(:disabled) { border-color: var(--border-interactive-hover); background-color: var(--bg-card-hover); }
-.rem-card:disabled, .rem-card-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
-.rem-card-critical { border-color: var(--color-status-offline-border); }
-.rem-card-trigger { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; }
-.rem-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }
+.rem-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--color-border-row);
+  background: transparent;
+  text-align: left;
+  font-size: var(--text-caption);
+  color: var(--text-primary);
+  transition: background-color 0.14s ease;
+}
+.rem-row:last-child { border-bottom: 0; }
+.rem-row:not(.rem-row-composite):hover:not(:disabled) { background-color: var(--bg-card-hover); }
+.rem-row:disabled, .rem-row-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
+.rem-row-critical { box-shadow: inset 2px 0 0 var(--color-status-offline); }
+.rem-row-composite { flex-wrap: wrap; }
+.rem-row-main, .rem-row-trigger { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 220px; text-align: left; }
+.rem-row-trigger { padding: 0; border: 0; background: transparent; color: inherit; }
+.rem-row-trigger:hover:not(:disabled) .rem-title { color: var(--color-primary); }
+.rem-icon-wrap {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-tonal-subtle);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rem-icon-wrap.is-critical { background-color: var(--color-status-offline-bg); color: var(--color-status-offline); }
+.rem-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rem-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rem-title { font-size: var(--text-body-sm); font-weight: 600; color: var(--text-primary); }
+.rem-row-end { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; flex-wrap: wrap; }
+.rem-chevron { color: var(--text-muted); transition: transform 0.14s ease, color 0.14s ease; }
+.rem-row:not(.rem-row-composite):hover:not(:disabled) .rem-chevron { transform: translateX(2px); color: var(--text-primary); }
 .rem-inline-opt { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 .mobile-card-grid { display: none; grid-template-columns: minmax(0, 1fr); gap: 8px; width: 100%; min-width: 0; }
 .mobile-evidence-card { padding: 12px 16px; border-radius: var(--rounded-lg); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; overflow: hidden; box-sizing: border-box; }
 .m-card-meta { font-size: 11px; color: var(--text-secondary); }
+@media (max-width: 639.98px) {
+  .health-matrix { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 767.98px) {
-  .health-strip-grid, .remediation-grid { grid-template-columns: minmax(0, 1fr); }
   .table-scroll-wrapper { display: none; }
   .mobile-card-grid { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; min-width: 0; }
   .finding-card .btn { min-height: 44px; padding: 8px 12px; }
   .rem-inline-opt { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rem-chevron { transition: none; }
+  .rem-row:not(.rem-row-composite):hover:not(:disabled) .rem-chevron { transform: none; }
 }
 </style>

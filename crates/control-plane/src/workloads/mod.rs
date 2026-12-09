@@ -319,10 +319,6 @@ pub fn rest_router() -> Router<AppState> {
             post(docker_containers::start_docker_container),
         )
         .route(
-            "/api/v1/workloads/docker/containers/{id}/stop",
-            post(docker_containers::stop_docker_container),
-        )
-        .route(
             "/api/v1/workloads/docker/containers/{id}/logs",
             get(docker_containers::get_docker_container_logs),
         )
@@ -421,6 +417,10 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/images/pull",
             post(docker_resources::pull_image),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/stop",
+            post(docker_containers::stop_docker_container),
         )
 }
 

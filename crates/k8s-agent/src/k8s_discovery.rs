@@ -210,7 +210,7 @@ fn read_regular_kubeconfig_server(path: &Path) -> Result<Option<String>, String>
             return Err("kubeconfig inode changed during read".to_owned());
         }
     }
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     file.take(MAX_KUBECONFIG_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|err| format!("unable to read kubeconfig: {err}"))?;

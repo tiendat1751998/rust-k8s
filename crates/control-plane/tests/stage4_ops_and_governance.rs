@@ -1960,3 +1960,290 @@ async fn cluster_doctor_multi_node_partial_failure_correlation() {
     )
     .await;
 }
+
+/// Test 6 (P1 RBAC Hardening): Fail-closed `MemberRbacScope` enforcement for namespace-scoped & cluster-scoped
+/// members across both `k8s_explorer` (`Node` 403 + namespace-less/cluster-scoped items omitted) and `cluster_doctor`
+/// (unauthorized `cluster_id` 403 + namespace-filtered `:6443` enrichment).
+#[tokio::test]
+async fn rbac_scope_fail_closed_for_k8s_explorer_and_cluster_doctor() {
+    let (migrator_pool, app_pool) = live_pg_pools_with_partitions().await;
+    let (migrator_url, app_url) = live_db_urls();
+
+    let mut cfg = AppConfig::from_vars([
+        ("DATABASE_URL", app_url.as_str()),
+        ("MIGRATOR_DATABASE_URL", migrator_url.as_str()),
+        ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+        ("JWT_SECRET", "test-jwt-secret-must-be-at-least-32-bytes"),
+        (
+            "MASTER_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        ),
+        ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ("METRICS_SCRAPE_TOKEN", "test-metrics-scrape-token-32bytes!"),
+    ])
+    .unwrap();
+    cfg.allow_loopback_k8s_http_for_tests = true;
+    let state = build_real_test_state(app_pool.clone(), Arc::new(cfg));
+
+    // Loopback K8s server returning mixed authorized, unauthorized, and namespace-less/cluster-scoped items.
+    let k8s_app = Router::new()
+        .route(
+            "/api/v1/nodes",
+            get(|| async {
+                axum::Json(json!({
+                    "items": [{
+                        "metadata": { "name": "worker-not-ready" },
+                        "status": { "conditions": [{ "type": "Ready", "status": "False" }] }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/pods",
+            get(|| async {
+                axum::Json(json!({
+                    "items": [
+                        {
+                            "metadata": { "name": "app-crash", "namespace": "team-a" },
+                            "status": { "phase": "Failed" }
+                        },
+                        {
+                            "metadata": { "name": "coredns-bad", "namespace": "kube-system" },
+                            "status": { "phase": "Pending" }
+                        },
+                        {
+                            "metadata": { "name": "orphan-no-ns" },
+                            "status": { "phase": "Failed" }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/events",
+            get(|| async {
+                axum::Json(json!({
+                    "items": [
+                        {
+                            "metadata": { "name": "ev-team-a", "namespace": "team-a" },
+                            "type": "Warning",
+                            "reason": "CrashLoop",
+                            "message": "team-a container crashed",
+                            "lastTimestamp": "2026-12-08T05:00:00Z",
+                            "involvedObject": { "kind": "Pod", "name": "app-crash" }
+                        },
+                        {
+                            "metadata": { "name": "ev-default", "namespace": "default" },
+                            "type": "Warning",
+                            "reason": "OtherNs",
+                            "message": "default ns warning",
+                            "lastTimestamp": "2026-12-08T06:00:00Z",
+                            "involvedObject": { "kind": "Pod", "name": "other" }
+                        },
+                        {
+                            "metadata": { "name": "ev-cluster-scoped" },
+                            "type": "Warning",
+                            "reason": "NodeNotReady",
+                            "message": "cluster-scoped node warning",
+                            "lastTimestamp": "2026-12-08T07:00:00Z",
+                            "involvedObject": { "kind": "Node", "name": "worker-not-ready" }
+                        }
+                    ]
+                }))
+            }),
+        );
+
+    let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_listener.local_addr().unwrap();
+    let k8s_stop = CancellationToken::new();
+    let k8s_stop_srv = k8s_stop.clone();
+    let k8s_handle = tokio::spawn(async move {
+        let _ = axum::serve(k8s_listener, k8s_app)
+            .with_graceful_shutdown(async move { k8s_stop_srv.cancelled().await })
+            .await;
+    });
+
+    let ws = WorkspaceId::new_v4();
+    let admin = UserId::new_v4();
+    let scoped_viewer = UserId::new_v4();
+    let cluster_a = ClusterId::new_v4();
+    let cluster_b = ClusterId::new_v4();
+
+    let (addr, shutdown, server_handle) = spawn_http_router(state.clone()).await;
+    let cleanup_pool = migrator_pool.clone();
+    let shutdown_cleanup = shutdown.clone();
+    let k8s_stop_cleanup = k8s_stop.clone();
+
+    run_with_lifo_cleanup(
+        || async {
+            setup_ws_and_user(
+                &migrator_pool,
+                ws,
+                &format!("s4-rbac-{ws}"),
+                Some((admin, &format!("s4-rbaca-{ws}@example.test"))),
+            )
+            .await?;
+            setup_user_and_member(
+                &migrator_pool,
+                ws,
+                scoped_viewer,
+                &format!("s4-rbacv-{ws}@example.test"),
+                "viewer",
+            )
+            .await?;
+
+            let endpoint = format!("http://{k8s_addr}");
+            {
+                let mut tx = begin_workspace_tx(&app_pool, ws).await.unwrap();
+                for (cid, cname) in [(cluster_a, "cluster-a"), (cluster_b, "cluster-b")] {
+                    sqlx::query(
+                        "INSERT INTO clusters (id, workspace_id, name, kind, api_endpoint, status) \
+                         VALUES ($1, $2, $3, 'kubernetes', $4, 'healthy')",
+                    )
+                    .bind(cid.as_uuid())
+                    .bind(ws.as_uuid())
+                    .bind(cname)
+                    .bind(&endpoint)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+            }
+
+            // Restrict scoped_viewer strictly to cluster_a and namespace 'team-a'.
+            sqlx::query(
+                "UPDATE workspace_members \
+                 SET allowed_namespaces = ARRAY['team-a']::text[], allowed_cluster_ids = ARRAY[$1]::uuid[] \
+                 WHERE workspace_id = $2 AND user_id = $3",
+            )
+            .bind(cluster_a.as_uuid())
+            .bind(ws.as_uuid())
+            .bind(scoped_viewer.as_uuid())
+            .execute(&migrator_pool)
+            .await
+            .unwrap();
+
+            let jwt_scoped =
+                create_test_session_jwt(&migrator_pool, &state, scoped_viewer, ws, false).await?;
+            let harness = HttpHarness {
+                client: reqwest::Client::new(),
+                base_url: format!("http://{addr}"),
+                ws,
+            };
+
+            // 1. Namespace-scoped member is strictly denied cluster-scoped Node listing (403).
+            let (st_node, _) = harness
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/k8s/resources?cluster_id={cluster_a}&kind=node"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_node, StatusCode::FORBIDDEN);
+
+            // 2. Unauthorized cluster_b is denied on K8s Explorer (403).
+            let (st_cb, _) = harness
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/k8s/resources?cluster_id={cluster_b}&kind=pod"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_cb, StatusCode::FORBIDDEN);
+
+            // 3. K8s Explorer Pods fail-closed: omits kube-system AND namespace-less orphan-no-ns.
+            let (st_pods, b_pods) = harness
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/k8s/resources?cluster_id={cluster_a}&kind=pod"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_pods, StatusCode::OK, "pods: {b_pods}");
+            let pod_names: Vec<&str> = b_pods["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            assert_eq!(pod_names, vec!["app-crash"]);
+
+            // 4. K8s Explorer Events fail-closed: omits default AND cluster-scoped (namespace=None) events.
+            let (st_ev, b_ev) = harness
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/workloads/k8s/events?cluster_id={cluster_a}"),
+                    &jwt_scoped,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_ev, StatusCode::OK, "events: {b_ev}");
+            let ev_names: Vec<&str> = b_ev["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert_eq!(ev_names, vec!["ev-team-a"]);
+
+            // 5. Cluster Doctor rejects unauthorized explicit cluster_b (403).
+            let (st_doc_b, _) = harness
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/hosts/cluster-doctor",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({ "cluster_id": cluster_b })),
+                )
+                .await;
+            assert_eq!(st_doc_b, StatusCode::FORBIDDEN);
+
+            // 6. Cluster Doctor on authorized cluster_a filters api_plane fail-closed by allowed_namespaces.
+            let (st_doc_a, b_doc_a) = harness
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/hosts/cluster-doctor",
+                    &jwt_scoped,
+                    vec![],
+                    Some(json!({ "cluster_id": cluster_a })),
+                )
+                .await;
+            assert_eq!(st_doc_a, StatusCode::OK, "doctor a: {b_doc_a}");
+            let api_plane = &b_doc_a["data"]["api_plane"];
+            assert_eq!(api_plane["api_plane_reachable"].as_bool(), Some(true));
+            assert!(api_plane["not_ready_nodes"].as_array().unwrap().is_empty());
+            let pods: Vec<&str> = api_plane["unhealthy_pods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(pods, vec!["team-a/app-crash (Failed)"]);
+            let warnings: Vec<&str> = api_plane["warning_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("CrashLoop"));
+            Ok(())
+        },
+        || async {
+            k8s_stop_cleanup.cancel();
+            let _ = k8s_handle.await;
+            shutdown_cleanup.cancel();
+            let _ = server_handle.await;
+            teardown_lifo(cleanup_pool.clone(), vec![ws], vec![admin, scoped_viewer]).await;
+        },
+    )
+    .await;
+}

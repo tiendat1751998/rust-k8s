@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
+use std::io::Read as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::path::Path;
@@ -29,6 +31,8 @@ use crate::telemetry_proc::{CpuJiffies, compute_cpu_pct};
 #[cfg(unix)]
 const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(60); // hardcode-allow: fixed two-sample /proc/stat CPU delta window
 #[cfg(unix)]
+const HOST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8); // hardcode-allow: bounded Linux /proc + statvfs snapshot timeout
+#[cfg(unix)]
 const MAX_CMDLINE_BYTES: usize = 1024;
 const SECTOR_BYTES: u64 = 512;
 const TCP_LISTEN_STATE: u8 = 0x0A;
@@ -40,14 +44,18 @@ const PSEUDO_FS_TYPES: &[&str] = &[
     "bpf",
     "cgroup",
     "cgroup2",
+    "cifs",
     "configfs",
     "debugfs",
     "devpts",
     "devtmpfs",
     "efivarfs",
+    "fuse.sshfs",
     "fusectl",
     "hugetlbfs",
     "mqueue",
+    "nfs",
+    "nfs4",
     "nsfs",
     "overlay",
     "proc",
@@ -56,8 +64,10 @@ const PSEUDO_FS_TYPES: &[&str] = &[
     "rpc_pipefs",
     "securityfs",
     "selinuxfs",
+    "smb3",
     "squashfs",
     "sysfs",
+    "tmpfs",
     "tracefs",
 ];
 
@@ -419,12 +429,14 @@ pub fn parse_proc_status_uid(content: &str) -> u32 {
     0
 }
 
-/// Parses real filesystem mounts from `/proc/mounts`, skipping kernel pseudo-filesystems and deduplicating mount points.
+/// Parses real local filesystem mounts from `/proc/mounts`, skipping kernel pseudo/network filesystems,
+/// deduplicating mount points, and prioritizing `/dev/*` block devices before capping at `64`.
 pub fn parse_proc_mounts(content: &str) -> Vec<(String, String, String, bool)> {
+    const MAX_PARSED_MOUNT_CANDIDATES: usize = 1024;
     let mut out: Vec<(String, String, String, bool)> = Vec::new();
     let mut seen_mounts = BTreeSet::new();
     for line in content.lines() {
-        if out.len() >= MAX_TELEMETRY_MOUNTS {
+        if out.len() >= MAX_PARSED_MOUNT_CANDIDATES {
             break;
         }
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -451,6 +463,7 @@ pub fn parse_proc_mounts(content: &str) -> Vec<(String, String, String, bool)> {
         let b_dev = b.0.starts_with("/dev/");
         b_dev.cmp(&a_dev).then_with(|| a.1.cmp(&b.1))
     });
+    out.truncate(MAX_TELEMETRY_MOUNTS);
     out
 }
 
@@ -471,18 +484,32 @@ pub async fn inspect_host_deep_telemetry(
 
     #[cfg(unix)]
     {
-        let proc_limit = req.process_limit.clamp(1, MAX_HOST_TELEMETRY_PROCESS_LIMIT) as usize;
-        let blocking = tokio::task::spawn_blocking(move || {
-            collect_unix_host_snapshot(&proc_root, &os_release_path, page_size_bytes, proc_limit)
-        })
+        let proc_limit = usize::from(req.process_limit.clamp(1, MAX_HOST_TELEMETRY_PROCESS_LIMIT));
+        let blocking = tokio::time::timeout(
+            HOST_SNAPSHOT_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                collect_unix_host_snapshot(
+                    &proc_root,
+                    &os_release_path,
+                    page_size_bytes,
+                    proc_limit,
+                )
+            }),
+        )
         .await;
 
         let mut snap = match blocking {
-            Ok(s) => s,
-            Err(err) => {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
                 return AgentResponse::Error {
                     code: ErrorCode::InternalError,
                     message: format!("host deep telemetry task join failure: {err}"),
+                };
+            }
+            Err(_) => {
+                return AgentResponse::Error {
+                    code: ErrorCode::UpstreamTimeout,
+                    message: "host deep telemetry collection timed out".to_owned(),
                 };
             }
         };
@@ -723,14 +750,21 @@ fn collect_top_processes(
 
 #[cfg(unix)]
 fn read_scrubbed_cmdline(path: &Path) -> String {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let capped = &bytes[..bytes.len().min(MAX_CMDLINE_BYTES)];
-    let joined: String = capped
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CMDLINE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    let joined: String = bytes
         .split(|&b| b == 0)
         .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part))
+        .map(String::from_utf8_lossy)
         .collect::<Vec<_>>()
         .join(" ");
     let cleaned: String = InStreamRedactor::redact_str(&joined)

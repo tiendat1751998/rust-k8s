@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::time::Duration;
-
 use common::{
     AgentCommand, AgentResponse, ErrorCode, InspectHostDeepTelemetryRequest,
     InspectK8sClusterDiscoveryRequest, ListSystemdUnitsRequest, ListeningProto, SystemdAction,
@@ -489,6 +487,39 @@ async fn unavailable_docker_degrades_gracefully_for_new_container_commands() {
         .await;
 }
 
+#[test]
+fn proc_mounts_skips_tmpfs_network_fs_and_prioritizes_dev_before_truncation() {
+    let mut lines = String::new();
+    // 70 kubelet tmpfs/nfs/cifs/non-dev mounts first to verify they never crowd out real /dev/* disks.
+    for i in 0..40 {
+        lines.push_str(&format!(
+            "tmpfs /var/lib/kubelet/pods/p{i}/volumes/secret tmpfs rw 0 0\n"
+        ));
+    }
+    lines.push_str("10.0.0.5:/export /mnt/nfs nfs4 rw 0 0\n");
+    lines.push_str("//files.local/share /mnt/smb cifs rw 0 0\n");
+    lines.push_str("//files.local/s3 /mnt/smb3 smb3 rw 0 0\n");
+    lines.push_str("sshfs#user@host:/ /mnt/ssh fuse.sshfs rw 0 0\n");
+    for i in 0..70 {
+        lines.push_str(&format!("zfs-pool/ds{i} /data/ds{i} zfs rw 0 0\n"));
+    }
+    lines.push_str("/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n");
+    lines.push_str("/dev/nvme0n1p2 /var ext4 ro,relatime 0 0\n");
+
+    let parsed = parse_proc_mounts(&lines);
+    assert_eq!(parsed.len(), common::MAX_TELEMETRY_MOUNTS);
+    assert!(parsed.iter().all(|(_, _, fs, _)| !matches!(
+        fs.as_str(),
+        "tmpfs" | "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs"
+    )));
+    assert_eq!(parsed[0].0, "/dev/nvme0n1p1");
+    assert_eq!(parsed[0].1, "/");
+    assert!(!parsed[0].3);
+    assert_eq!(parsed[1].0, "/dev/nvme0n1p2");
+    assert_eq!(parsed[1].1, "/var");
+    assert!(parsed[1].3);
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn docker_lifecycle_logs_redaction_truncation_and_bounded_live_stats_over_real_bollard_http()
@@ -496,6 +527,7 @@ async fn docker_lifecycle_logs_redaction_truncation_and_bounded_live_stats_over_
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

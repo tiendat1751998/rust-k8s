@@ -613,6 +613,12 @@ pub async fn list_k8s_explorer_resources(
     };
 
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
+    if scope.allowed_namespaces.is_some() && kind == K8sExplorerKind::Node {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "namespace-scoped members cannot list cluster-scoped Node resources",
+        ));
+    }
     if let Some(ref ns) = ns_filter {
         scope.check_namespace(ns)?;
     }
@@ -650,10 +656,12 @@ pub async fn list_k8s_explorer_resources(
                             continue;
                         }
                     }
-                    K8sExplorerKind::Node => {}
+                    K8sExplorerKind::Node => continue,
                     _ => {
-                        if let Some(ref item_ns) = dto.namespace
-                            && !allowed.iter().any(|a| a == item_ns)
+                        if !dto
+                            .namespace
+                            .as_deref()
+                            .is_some_and(|ns| allowed.iter().any(|a| a == ns))
                         {
                             continue;
                         }
@@ -733,8 +741,10 @@ pub async fn list_k8s_explorer_events(
         for raw in arr {
             let dto = normalize_k8s_explorer_item(cluster_id, K8sExplorerKind::Event, raw);
             if let Some(ref allowed) = scope.allowed_namespaces
-                && let Some(ref item_ns) = dto.namespace
-                && !allowed.iter().any(|a| a == item_ns)
+                && !dto
+                    .namespace
+                    .as_deref()
+                    .is_some_and(|ns| allowed.iter().any(|a| a == ns))
             {
                 continue;
             }

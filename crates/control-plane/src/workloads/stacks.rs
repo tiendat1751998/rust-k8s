@@ -10,8 +10,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DockerStackInspectReport, DockerStackSpec, DomainError, ErrorCode, InStreamRedactor, NodeId,
-    PageCursor, WorkspaceId, clamp_limit,
+    ComposeDeployStatus, DockerStackInspectReport, DockerStackKind, DockerStackSpec, DomainError,
+    ErrorCode, InStreamRedactor, NodeId, PageCursor, WorkspaceId, clamp_limit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,9 +36,11 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
 
-const STACK_COLS: &str = "id, workspace_id, node_id, name, compose_yaml, normalized_spec, \
-                          spec_sha256, status, services_count, last_error, last_reconciled_at, \
-                          locked_until, created_at, updated_at";
+pub(crate) const STACK_COLS: &str = "id, workspace_id, node_id, name, stack_kind, compose_yaml, \
+                                     normalized_spec, spec_sha256, status, services_count, env_keys, \
+                                     (env_enc IS NOT NULL) AS has_env, last_deploy_status, \
+                                     last_deployed_at, last_error, last_reconciled_at, \
+                                     locked_until, created_at, updated_at";
 
 const VALID_STACK_STATUSES: &[&str] = &[
     "pending",
@@ -56,11 +58,16 @@ pub struct DockerStackDto {
     pub workspace_id: WorkspaceId,
     pub node_id: NodeId,
     pub name: String,
+    pub stack_kind: DockerStackKind,
     pub compose_yaml: String,
-    pub normalized_spec: DockerStackSpec,
+    pub normalized_spec: Value,
     pub spec_sha256: String,
     pub status: String,
     pub services_count: i32,
+    pub env_keys: Vec<String>,
+    pub has_env: bool,
+    pub last_deploy_status: Option<ComposeDeployStatus>,
+    pub last_deployed_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub last_reconciled_at: Option<DateTime<Utc>>,
     pub locked_until: Option<DateTime<Utc>>,
@@ -168,24 +175,52 @@ struct FinalizeStackArgs {
     step_up_used: bool,
 }
 
-fn row_to_stack_dto(row: &sqlx::postgres::PgRow) -> Result<DockerStackDto, AppError> {
-    let spec_val: Value = row.try_get("normalized_spec")?;
-    let normalized_spec: DockerStackSpec = serde_json::from_value(spec_val).map_err(|err| {
-        AppError::new(
+pub(crate) fn parse_stack_kind(raw: &str) -> Result<DockerStackKind, AppError> {
+    match raw.trim() {
+        "structured" => Ok(DockerStackKind::Structured),
+        "compose_yaml" => Ok(DockerStackKind::ComposeYaml),
+        other => Err(AppError::new(
             ErrorCode::InternalError,
-            format!("corrupt stored normalized_spec JSON: {err}"),
-        )
-    })?;
+            format!("corrupt stored stack_kind '{other}'"),
+        )),
+    }
+}
+
+pub(crate) fn parse_deploy_status(
+    raw: Option<&str>,
+) -> Result<Option<ComposeDeployStatus>, AppError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("running") => Ok(Some(ComposeDeployStatus::Running)),
+        Some("succeeded") => Ok(Some(ComposeDeployStatus::Succeeded)),
+        Some("failed") => Ok(Some(ComposeDeployStatus::Failed)),
+        Some(other) => Err(AppError::new(
+            ErrorCode::InternalError,
+            format!("corrupt stored last_deploy_status '{other}'"),
+        )),
+    }
+}
+
+pub(crate) fn row_to_stack_dto(row: &sqlx::postgres::PgRow) -> Result<DockerStackDto, AppError> {
+    let stack_kind_raw: String = row.try_get("stack_kind")?;
+    let stack_kind = parse_stack_kind(&stack_kind_raw)?;
+    let deploy_status_raw: Option<String> = row.try_get("last_deploy_status")?;
+    let last_deploy_status = parse_deploy_status(deploy_status_raw.as_deref())?;
     Ok(DockerStackDto {
         id: row.try_get("id")?,
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
         node_id: NodeId::from_uuid(row.try_get("node_id")?),
         name: row.try_get("name")?,
+        stack_kind,
         compose_yaml: row.try_get("compose_yaml")?,
-        normalized_spec,
+        normalized_spec: row.try_get("normalized_spec")?,
         spec_sha256: row.try_get("spec_sha256")?,
         status: row.try_get("status")?,
         services_count: row.try_get("services_count")?,
+        env_keys: row.try_get("env_keys")?,
+        has_env: row.try_get("has_env")?,
+        last_deploy_status,
+        last_deployed_at: row.try_get("last_deployed_at")?,
         last_error: row.try_get("last_error")?,
         last_reconciled_at: row.try_get("last_reconciled_at")?,
         locked_until: row.try_get("locked_until")?,
@@ -194,7 +229,7 @@ fn row_to_stack_dto(row: &sqlx::postgres::PgRow) -> Result<DockerStackDto, AppEr
     })
 }
 
-async fn ensure_node_exists_in_workspace(
+pub(crate) async fn ensure_node_exists_in_workspace(
     state: &AppState,
     workspace_id: WorkspaceId,
     node_id: NodeId,
@@ -264,7 +299,7 @@ fn map_terminal_stack_status(report: &DockerStackInspectReport) -> &'static str 
     }
 }
 
-fn truncate_error_msg(msg: &str) -> String {
+pub(crate) fn truncate_error_msg(msg: &str) -> String {
     msg.chars().take(2000).collect()
 }
 
@@ -400,13 +435,8 @@ pub async fn preview_stack(
             let sid: Uuid = r.try_get("id")?;
             let sha: String = r.try_get("spec_sha256")?;
             let spec_val: Value = r.try_get("normalized_spec")?;
-            let spec: DockerStackSpec = serde_json::from_value(spec_val).map_err(|err| {
-                AppError::new(
-                    ErrorCode::InternalError,
-                    format!("corrupt stored normalized_spec JSON: {err}"),
-                )
-            })?;
-            (Some(sid), Some(sha), Some(spec))
+            let spec: Option<DockerStackSpec> = serde_json::from_value(spec_val).ok();
+            (Some(sid), Some(sha), spec)
         }
         None => (None, None, None),
     };
@@ -767,8 +797,21 @@ pub async fn reconcile_stack(
     let existing = row_to_stack_dto(&row)?;
 
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, existing.node_id).await?;
+    if existing.stack_kind == DockerStackKind::ComposeYaml {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "compose_yaml stacks must be managed via /api/v1/workloads/docker/stacks/{id}/compose/{action}",
+        ));
+    }
+    let existing_spec: DockerStackSpec = serde_json::from_value(existing.normalized_spec.clone())
+        .map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("corrupt stored normalized_spec JSON: {err}"),
+        )
+    })?;
 
-    let has_bind_mounts = existing.normalized_spec.has_bind_mounts();
+    let has_bind_mounts = existing_spec.has_bind_mounts();
     let target_binding = id.to_string();
     let peek_totp = if has_bind_mounts {
         ctx.ws.require(WorkspaceRole::Admin)?;
@@ -874,7 +917,7 @@ pub async fn reconcile_stack(
     let node_id = existing.node_id;
     let stack_name = existing.name.clone();
     let spec_sha = existing.spec_sha256.clone();
-    let spec = existing.normalized_spec;
+    let spec = existing_spec;
     let fin_args = FinalizeStackArgs {
         workspace_id: ctx.ws.workspace_id,
         actor_user_id: ctx.auth.user_id,
@@ -919,17 +962,21 @@ pub async fn delete_stack(
     }
 
     let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let row =
-        sqlx::query("SELECT node_id, name FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
-            .bind(id)
-            .bind(ctx.ws.workspace_id.as_uuid())
-            .fetch_optional(&mut *read_tx)
-            .await?
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+    let row = sqlx::query(
+        "SELECT node_id, name, stack_kind, compose_yaml \
+         FROM docker_stacks WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *read_tx)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
     read_tx.commit().await?;
 
     let node_id = NodeId::from_uuid(row.try_get("node_id")?);
     let name: String = row.try_get("name")?;
+    let stack_kind = parse_stack_kind(&row.try_get::<String, _>("stack_kind")?)?;
+    let compose_yaml: String = row.try_get("compose_yaml")?;
 
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
@@ -1032,9 +1079,21 @@ pub async fn delete_stack(
     let del_name = name.clone();
 
     let handle = tokio::spawn(async move {
-        let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
-            .remove_docker_stack(ws_id, node_id, del_name.clone(), remove_volumes)
-            .await;
+        let rpc_res = if stack_kind == DockerStackKind::ComposeYaml {
+            super::compose_studio::delete_compose_stack_on_agent(
+                &spawn_state,
+                ws_id,
+                node_id,
+                del_name.clone(),
+                compose_yaml,
+                remove_volumes,
+            )
+            .await
+        } else {
+            DockerWorkloadsAdapter::new(spawn_state.clone())
+                .remove_docker_stack(ws_id, node_id, del_name.clone(), remove_volumes)
+                .await
+        };
         let mut tx2 = begin_workspace_tx(&spawn_state.pool, ws_id).await?;
         match rpc_res {
             Ok(removed) => {

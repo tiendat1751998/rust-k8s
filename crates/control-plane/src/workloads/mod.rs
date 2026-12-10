@@ -1,7 +1,11 @@
 //! Workloads REST & streaming router (`/api/v1/workloads/*`, `/api/v1/hosts/{id}/drain`).
 
+pub mod compose_env;
 pub mod compose_spec;
+mod compose_store;
+pub mod compose_studio;
 pub mod docker;
+pub mod docker_container_ops;
 pub mod docker_containers;
 pub mod docker_exec;
 pub mod docker_resources;
@@ -354,6 +358,10 @@ pub fn rest_router() -> Router<AppState> {
             get(stacks::get_stack).delete(stacks::delete_stack),
         )
         .route(
+            "/api/v1/workloads/docker/stacks/{id}/deploy-log",
+            get(compose_studio::get_compose_deploy_log),
+        )
+        .route(
             "/api/v1/workloads/docker/volumes",
             get(docker_resources::list_volumes).post(docker_resources::create_volume),
         )
@@ -413,6 +421,24 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/stacks/{id}/reconcile",
             post(stacks::reconcile_stack).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/compose",
+            post(compose_studio::upsert_compose_stack).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/{id}/compose/{action}",
+            post(compose_studio::run_compose_stack_action).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers",
+            post(docker_container_ops::create_docker_container)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/recreate",
+            post(docker_container_ops::recreate_docker_container)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/v1/workloads/docker/images/pull",

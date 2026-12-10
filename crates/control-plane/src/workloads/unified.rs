@@ -7,7 +7,10 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use common::{ClusterId, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId, clamp_limit};
+use common::{
+    ClusterId, ContainerShellPreset, DomainError, ErrorCode, NodeId, PageCursor, WorkspaceId,
+    clamp_limit,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -464,6 +467,8 @@ pub struct UnifiedExecWsQuery {
     pub container: Option<String>,
     pub node_id: Option<NodeId>,
     pub cmd: Option<String>,
+    #[serde(default)]
+    pub shell: Option<ContainerShellPreset>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     #[serde(default)]
@@ -1095,13 +1100,21 @@ pub async fn exec_unified_ws(
 ) -> Result<Response, AppError> {
     match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
+            let k8s_cmd = query.cmd.or_else(|| {
+                query.shell.map(|preset| match preset {
+                    ContainerShellPreset::Bash => "/bin/bash -i".to_owned(),
+                    ContainerShellPreset::Auto | ContainerShellPreset::Sh => {
+                        "/bin/sh -i".to_owned()
+                    }
+                })
+            });
             let kq = K8sExecWsQuery {
                 ticket: query.ticket,
                 workspace_id: query.workspace_id,
                 cluster_id: query.cluster_id,
                 namespace: query.namespace,
                 container: query.container,
-                cmd: query.cmd,
+                cmd: k8s_cmd,
                 approval_request_id: query.approval_request_id,
             };
             exec_k8s_ws(state, meta, id, kq, headers, ws).await
@@ -1112,6 +1125,7 @@ pub async fn exec_unified_ws(
                 workspace_id: query.workspace_id,
                 node_id: query.node_id,
                 cmd: query.cmd,
+                shell: query.shell,
                 cols: query.cols,
                 rows: query.rows,
             };

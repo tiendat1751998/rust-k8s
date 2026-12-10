@@ -1,5 +1,6 @@
 //! Docker container interactive Exec WebSocket proxy (`15m` idle timeout) & agent error mappers.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -11,7 +12,10 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 #[cfg(any(test, feature = "test-support"))]
 use axum::routing::get;
-use common::{AgentCommand, AgentResponse, ErrorCode, NodeId, TerminalStreamFrame, WorkspaceId};
+use common::{
+    AgentCommand, AgentResponse, ContainerShellPreset, ErrorCode, NodeId, TerminalStreamFrame,
+    UserId, WorkspaceId,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -30,7 +34,9 @@ use crate::terminal_relay::{
 };
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
-use super::rbac_scope::{ExecWsAudit, check_docker_node_scope, record_exec_ws_audit};
+use super::rbac_scope::{
+    ExecWsAudit, RequestAuditCtx, check_docker_node_scope, record_exec_ws_audit,
+};
 
 pub const DEFAULT_EXEC_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -40,8 +46,26 @@ pub struct ExecContainerWsQuery {
     pub workspace_id: Option<WorkspaceId>,
     pub node_id: Option<NodeId>,
     pub cmd: Option<String>,
+    #[serde(default)]
+    pub shell: Option<ContainerShellPreset>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+}
+
+pub(crate) fn resolve_exec_shell_cmd(
+    cmd: Option<&str>,
+    shell: Option<ContainerShellPreset>,
+) -> (Vec<String>, bool) {
+    if let Some(raw) = cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        return (raw.split_whitespace().map(str::to_owned).collect(), false);
+    }
+    match shell {
+        Some(ContainerShellPreset::Auto) => (vec!["/bin/bash".to_owned(), "-i".to_owned()], true),
+        Some(ContainerShellPreset::Bash) => (vec!["/bin/bash".to_owned(), "-i".to_owned()], false),
+        Some(ContainerShellPreset::Sh) | None => {
+            (vec!["/bin/sh".to_owned(), "-i".to_owned()], false)
+        }
+    }
 }
 
 /// Configurable Exec WS router used by tests to exercise sub-second `exec_idle_timeout`.
@@ -144,22 +168,14 @@ async fn exec_container_ws_with_timeout(
     check_docker_node_scope(&state, workspace_id, &auth_user, node_id).await?;
     let (cols, rows) =
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
-    let cmd_vec: Vec<String> = match query
-        .cmd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
-        None => vec!["/bin/sh".to_owned(), "-i".to_owned()],
-    };
+    let (cmd_vec, fallback_to_sh) = resolve_exec_shell_cmd(query.cmd.as_deref(), query.shell);
     let container_id_audit = container_id.clone();
     let cmd = AgentCommand::ExecContainer {
         container_id,
         cmd: cmd_vec,
         cols,
         rows,
-        fallback_to_sh: false,
+        fallback_to_sh,
     };
     cmd.validate()?;
 
@@ -297,10 +313,131 @@ pub fn map_agent_err(code: ErrorCode, msg: &str) -> AppError {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct OwnedAuditCtx {
+    pub workspace_id: WorkspaceId,
+    pub actor_user_id: UserId,
+    pub request_id: Option<uuid::Uuid>,
+    pub ip_addr: Option<IpAddr>,
+}
+
+impl From<&RequestAuditCtx> for OwnedAuditCtx {
+    fn from(ctx: &RequestAuditCtx) -> Self {
+        Self {
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: ctx.auth.user_id,
+            request_id: ctx.req_id.as_uuid(),
+            ip_addr: ctx.ip_addr,
+        }
+    }
+}
+
+pub(crate) async fn release_docker_lease_with_warn(
+    pool: &sqlx::PgPool,
+    key: &str,
+    owner: uuid::Uuid,
+) {
+    if let Err(err) = crate::ephemeral::release_lease_async(pool, key, owner).await {
+        tracing::warn!(error = ?err, %key, %owner, "failed releasing docker ops lease");
+    }
+}
+
+pub(crate) async fn rollback_with_warn(tx: sqlx::Transaction<'_, sqlx::Postgres>, ctx: &str) {
+    if let Err(err) = tx.rollback().await {
+        tracing::warn!(error = ?err, ctx, "docker ops transaction rollback failed");
+    }
+}
+
+pub(crate) async fn write_container_audit(
+    state: &AppState,
+    ctx: OwnedAuditCtx,
+    step_up: bool,
+    action: &str,
+    target_id: &str,
+    metadata: serde_json::Value,
+) -> Result<(), AppError> {
+    let mut tx = crate::db::begin_workspace_tx(&state.pool, ctx.workspace_id).await?;
+    let ev = crate::db::AuditEventInsert {
+        workspace_id: ctx.workspace_id,
+        actor_user_id: Some(ctx.actor_user_id),
+        request_id: ctx.request_id,
+        step_up,
+        action,
+        target_type: "docker_container",
+        target_id,
+        metadata,
+        ip_addr: ctx.ip_addr,
+    };
+    crate::db::record_audit_event(&mut tx, state.audit_chain_key.as_bytes(), ev).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn warn_container_audit(
+    state: &AppState,
+    ctx: OwnedAuditCtx,
+    step_up: bool,
+    action: &str,
+    target_id: &str,
+    metadata: serde_json::Value,
+) {
+    if let Err(err) = write_container_audit(state, ctx, step_up, action, target_id, metadata).await
+    {
+        tracing::warn!(error = ?err, action, target_id, "failed recording container op audit");
+    }
+}
+
+pub(crate) fn map_docker_ops_agent_err(code: ErrorCode, raw_message: &str) -> AppError {
+    let msg = common::InStreamRedactor::redact_str(raw_message);
+    match code {
+        ErrorCode::InvalidInput
+        | ErrorCode::Forbidden
+        | ErrorCode::NotFound
+        | ErrorCode::Conflict
+        | ErrorCode::UnprocessableEntity
+        | ErrorCode::RateLimited
+        | ErrorCode::UpstreamTimeout
+        | ErrorCode::InternalError => AppError::new(code, msg),
+        _ => AppError::new(ErrorCode::AgentUnreachable, msg),
+    }
+}
+
 pub(crate) fn unexpected_resp_err(other: AgentResponse) -> AppError {
     tracing::warn!(?other, "unexpected agent response kind");
     AppError::new(
         ErrorCode::AgentUnreachable,
         "unexpected response payload returned by edge agent",
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use common::ContainerShellPreset;
+
+    #[test]
+    fn resolve_exec_shell_cmd_maps_presets_and_preserves_explicit_cmd() {
+        assert_eq!(
+            resolve_exec_shell_cmd(None, Some(ContainerShellPreset::Auto)),
+            (vec!["/bin/bash".to_owned(), "-i".to_owned()], true)
+        );
+        assert_eq!(
+            resolve_exec_shell_cmd(None, Some(ContainerShellPreset::Bash)),
+            (vec!["/bin/bash".to_owned(), "-i".to_owned()], false)
+        );
+        assert_eq!(
+            resolve_exec_shell_cmd(None, Some(ContainerShellPreset::Sh)),
+            (vec!["/bin/sh".to_owned(), "-i".to_owned()], false)
+        );
+        assert_eq!(
+            resolve_exec_shell_cmd(None, None),
+            (vec!["/bin/sh".to_owned(), "-i".to_owned()], false)
+        );
+        // Explicit `?cmd=` overrides preset cleanly with `fallback_to_sh = false`.
+        assert_eq!(
+            resolve_exec_shell_cmd(Some("  /bin/ash -l  "), Some(ContainerShellPreset::Auto)),
+            (vec!["/bin/ash".to_owned(), "-l".to_owned()], false)
+        );
+    }
 }

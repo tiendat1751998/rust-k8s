@@ -112,6 +112,10 @@ pub struct TimingsConfig {
     pub sysops_apt_rpc_timeout: Duration,
     pub sysops_nginx_lease_ttl: Duration,
     pub sysops_apt_lease_ttl: Duration,
+    pub docker_container_ops_rpc_timeout: Duration,
+    pub docker_compose_rpc_timeout: Duration,
+    pub docker_container_ops_lease_ttl: Duration,
+    pub docker_compose_lease_ttl: Duration,
 }
 
 impl TimingsConfig {
@@ -490,6 +494,18 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         sysops_apt_lease_ttl >= sysops_apt_rpc_timeout,
         "SYSOPS_APT_LEASE_TTL_SECS must be >= SYSOPS_APT_RPC_TIMEOUT_SECS"
     );
+    let docker_container_ops_rpc_timeout =
+        parse_clamped_secs(map, "DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS", 180, 15, 280)?
+            .min(long_ops_rpc_ceiling);
+    let docker_compose_rpc_timeout =
+        parse_clamped_secs(map, "DOCKER_COMPOSE_RPC_TIMEOUT_SECS", 180, 15, 280)?
+            .min(long_ops_rpc_ceiling);
+    let docker_container_ops_lease_ttl = docker_container_ops_rpc_timeout
+        .saturating_add(Duration::from_secs(30))
+        .min(Duration::from_secs(300));
+    let docker_compose_lease_ttl = docker_compose_rpc_timeout
+        .saturating_add(Duration::from_secs(30))
+        .min(Duration::from_secs(300));
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
         http_long_ops_timeout,
@@ -519,7 +535,27 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         sysops_apt_rpc_timeout,
         sysops_nginx_lease_ttl,
         sysops_apt_lease_ttl,
+        docker_container_ops_rpc_timeout,
+        docker_compose_rpc_timeout,
+        docker_container_ops_lease_ttl,
+        docker_compose_lease_ttl,
     })
+}
+
+fn parse_clamped_secs(
+    map: &mut HashMap<String, String>,
+    key: &str,
+    default_secs: u64,
+    min_secs: u64,
+    max_secs: u64,
+) -> anyhow::Result<Duration> {
+    let secs = match parse_optional_trimmed(map.remove(key)) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("{key} must be a valid integer"))?,
+        None => default_secs,
+    };
+    Ok(Duration::from_secs(secs.clamp(min_secs, max_secs)))
 }
 
 pub(super) fn parse_workspace_defaults(
@@ -1391,5 +1427,95 @@ mod tests {
             ("SYSOPS_APT_LEASE_TTL_SECS".to_owned(), "180".to_owned()),
         ]);
         assert!(parse_timings(&mut bad_apt_lease).is_err());
+    }
+
+    #[test]
+    fn docker_ops_and_compose_timings_parse_defaults_clamp_bounds_and_derive_lease_ttl() {
+        let def = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(
+            def.docker_container_ops_rpc_timeout,
+            Duration::from_secs(180)
+        );
+        assert_eq!(def.docker_compose_rpc_timeout, Duration::from_secs(180));
+        assert_eq!(def.docker_container_ops_lease_ttl, Duration::from_secs(210));
+        assert_eq!(def.docker_compose_lease_ttl, Duration::from_secs(210));
+
+        // Values below 15 clamp to 15s (lease 45s); values above 280 clamp to 280s (lease capped at 300s).
+        let mut low = HashMap::from([
+            (
+                "DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS".to_owned(),
+                "5".to_owned(),
+            ),
+            ("DOCKER_COMPOSE_RPC_TIMEOUT_SECS".to_owned(), "1".to_owned()),
+        ]);
+        let cl_low = parse_timings(&mut low).unwrap();
+        assert_eq!(
+            cl_low.docker_container_ops_rpc_timeout,
+            Duration::from_secs(15)
+        );
+        assert_eq!(cl_low.docker_compose_rpc_timeout, Duration::from_secs(15));
+        assert_eq!(
+            cl_low.docker_container_ops_lease_ttl,
+            Duration::from_secs(45)
+        );
+        assert_eq!(cl_low.docker_compose_lease_ttl, Duration::from_secs(45));
+
+        let mut high = HashMap::from([
+            (
+                "DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS".to_owned(),
+                "999".to_owned(),
+            ),
+            (
+                "DOCKER_COMPOSE_RPC_TIMEOUT_SECS".to_owned(),
+                "280".to_owned(),
+            ),
+        ]);
+        let cl_high = parse_timings(&mut high).unwrap();
+        assert_eq!(
+            cl_high.docker_container_ops_rpc_timeout,
+            Duration::from_secs(280)
+        );
+        assert_eq!(cl_high.docker_compose_rpc_timeout, Duration::from_secs(280));
+        assert_eq!(
+            cl_high.docker_container_ops_lease_ttl,
+            Duration::from_secs(300)
+        );
+        assert_eq!(cl_high.docker_compose_lease_ttl, Duration::from_secs(300));
+
+        // Clamped under HTTP_LONG_OPS_TIMEOUT_SECS - 5s.
+        let mut ceiling = HashMap::from([
+            ("HTTP_LONG_OPS_TIMEOUT_SECS".to_owned(), "40".to_owned()),
+            ("K8S_RESCUE_LEASE_TTL_SECS".to_owned(), "45".to_owned()),
+            ("SYSOPS_APT_LEASE_TTL_SECS".to_owned(), "45".to_owned()),
+            (
+                "DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS".to_owned(),
+                "120".to_owned(),
+            ),
+            (
+                "DOCKER_COMPOSE_RPC_TIMEOUT_SECS".to_owned(),
+                "120".to_owned(),
+            ),
+        ]);
+        let cl_ceil = parse_timings(&mut ceiling).unwrap();
+        assert_eq!(
+            cl_ceil.docker_container_ops_rpc_timeout,
+            Duration::from_secs(35)
+        );
+        assert_eq!(cl_ceil.docker_compose_rpc_timeout, Duration::from_secs(35));
+        assert_eq!(
+            cl_ceil.docker_container_ops_lease_ttl,
+            Duration::from_secs(65)
+        );
+        assert_eq!(cl_ceil.docker_compose_lease_ttl, Duration::from_secs(65));
+
+        // Non-integers fail fast.
+        for (k, v) in [
+            ("DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS", "abc"),
+            ("DOCKER_CONTAINER_OPS_RPC_TIMEOUT_SECS", "-5"),
+            ("DOCKER_COMPOSE_RPC_TIMEOUT_SECS", "bad"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
+        }
     }
 }

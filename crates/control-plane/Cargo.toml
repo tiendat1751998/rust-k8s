@@ -264,3 +264,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage5_m2_sysops_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m3_docker_ops_pg16"
+required-features = ["test-support"]

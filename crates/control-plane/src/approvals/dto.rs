@@ -31,6 +31,7 @@ pub const ACTION_PLAYBOOK_TRIGGER: &str = "automation.playbook.trigger";
 pub const ACTION_K8S_KUBE_SYSTEM_MUTATE: &str = "k8s.kube_system.mutate";
 pub const ACTION_DOCKER_STACK_BIND_MOUNT: &str = "docker.stack.bind_mount";
 pub const ACTION_DOCKER_STACK_REMOVE_VOLUMES: &str = "docker.stack.remove_volumes";
+pub const ACTION_DOCKER_CONTAINER_BIND_MOUNT: &str = "docker.container.bind_mount";
 pub const ACTION_DOCKER_VOLUME_REMOVE: &str = "docker.volume.remove";
 pub const ACTION_DOCKER_VOLUME_PRUNE: &str = "docker.volume.prune";
 pub const ACTION_DOCKER_NETWORK_PRUNE: &str = "docker.network.prune";
@@ -378,6 +379,9 @@ mod tests {
             ACTION_HOST_PACKAGES_MUTATE,
             ACTION_HOST_CRON_MUTATE,
             ACTION_HOST_NGINX_MUTATE,
+            ACTION_DOCKER_CONTAINER_BIND_MOUNT,
+            ACTION_DOCKER_STACK_BIND_MOUNT,
+            ACTION_DOCKER_STACK_REMOVE_VOLUMES,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

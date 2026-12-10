@@ -1,0 +1,665 @@
+//! Stage 5 M3 Interactive Docker Compose v2 YAML Studio HTTP handlers & deploy-log API.
+
+use std::collections::BTreeSet;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use common::{
+    AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeEnvUpdateMode,
+    ComposeStackActionRequest, ComposeStackActionResult, DockerStackKind, EphemeralRegistryAuth,
+    ErrorCode, NodeId, WorkspaceId, sha256_hex, validate_compose_yaml_security,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::Row;
+use uuid::Uuid;
+
+use super::compose_env::{
+    ComposeEnvEntryInput, decrypt_optional_env_with_literals, resolve_compose_env_outside_tx,
+    scrub_action_result, scrub_compose_text,
+};
+use super::compose_spec::validate_compose_identifier;
+pub(crate) use super::compose_store::delete_compose_stack_on_agent;
+use super::compose_store::{
+    ComposeGovReq, FinalizeComposeArgs, UpsertComposeRowArgs, commit_tx_with_gov_and_lease,
+    compose_action_str, spawn_compose_rpc_and_finalize, upsert_compose_row_in_tx,
+};
+use super::docker_exec::{
+    OwnedAuditCtx, map_docker_ops_agent_err, release_docker_lease_with_warn, rollback_with_warn,
+    unexpected_resp_err,
+};
+use super::rbac_scope::{RequestAuditCtx, check_docker_node_scope};
+use super::registries::decrypt_registries_outside_tx;
+use super::stacks::{
+    DockerStackDto, ensure_node_exists_in_workspace, parse_deploy_status, parse_stack_kind,
+};
+use crate::AppState;
+use crate::alerts::rules::map_json_rejection;
+use crate::approvals::{ACTION_DOCKER_STACK_BIND_MOUNT, ACTION_DOCKER_STACK_REMOVE_VOLUMES};
+use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
+use crate::db::begin_workspace_tx;
+use crate::ephemeral::try_acquire_lease_async;
+use crate::error::AppError;
+use crate::http::middleware::RequestId;
+use crate::http::ok_json;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertComposeStackRequest {
+    pub node_id: NodeId,
+    pub name: String,
+    pub compose_yaml: String,
+    #[serde(default)]
+    pub env_mode: ComposeEnvUpdateMode,
+    #[serde(default)]
+    pub env_entries: Vec<ComposeEnvEntryInput>,
+    #[serde(default)]
+    pub deploy: bool,
+    #[serde(default)]
+    pub registry_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeStackActionHttpRequest {
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub tail_lines: Option<u16>,
+    #[serde(default)]
+    pub remove_volumes: bool,
+    #[serde(default)]
+    pub remove_files: bool,
+    #[serde(default)]
+    pub registry_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComposeValidationDto {
+    pub service_names: Vec<String>,
+    pub images: Vec<String>,
+    pub bind_sources: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComposeStudioUpsertResponse {
+    pub stack: DockerStackDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ComposeStackActionResult>,
+    pub validation: ComposeValidationDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComposeDeployLogDto {
+    pub id: Uuid,
+    pub name: String,
+    pub stack_kind: DockerStackKind,
+    pub status: String,
+    pub last_deploy_status: Option<ComposeDeployStatus>,
+    pub last_deploy_log: Option<String>,
+    pub last_deployed_at: Option<DateTime<Utc>>,
+    pub env_keys: Vec<String>,
+    pub has_env: bool,
+}
+
+pub(crate) fn compose_lease_key(ws: WorkspaceId, node_id: NodeId, slug: &str) -> String {
+    format!("docker_compose_lease:{ws}:{node_id}:{slug}")
+}
+
+fn parse_compose_action(raw: &str) -> Result<ComposeActionKind, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "up" => Ok(ComposeActionKind::Up),
+        "pull" => Ok(ComposeActionKind::Pull),
+        "down" => Ok(ComposeActionKind::Down),
+        "logs" => Ok(ComposeActionKind::Logs),
+        "ps" => Ok(ComposeActionKind::Ps),
+        other => Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("unsupported compose action '{other}'; expected up, pull, down, logs, or ps"),
+        )),
+    }
+}
+
+async fn peek_optional_gov(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    gov: Option<(&str, &str)>,
+) -> Result<bool, AppError> {
+    let Some(scope) = gov else {
+        return Ok(false);
+    };
+    Ok(
+        StepUpVerified::peek_with_governance(state, &ctx.headers, &ctx.auth, ctx.ws, Some(scope))
+            .await?
+            .used_totp,
+    )
+}
+
+async fn decrypt_dedup_registries(
+    state: &AppState,
+    ws_id: WorkspaceId,
+    ids: Vec<Uuid>,
+    needed: bool,
+) -> Result<(Vec<Uuid>, Vec<EphemeralRegistryAuth>), AppError> {
+    let uniq: Vec<Uuid> = ids
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let creds = if needed && !uniq.is_empty() {
+        decrypt_registries_outside_tx(state, ws_id, &uniq).await?
+    } else {
+        Vec::new()
+    };
+    Ok((uniq, creds))
+}
+
+/// `POST /api/v1/workloads/docker/stacks/compose` (`long_ops_router`, `512 KiB` body cap).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
+pub async fn upsert_compose_stack(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    payload: Result<Json<UpsertComposeStackRequest>, JsonRejection>,
+) -> Result<Response, AppError> {
+    let req = map_json_rejection(payload)?;
+    let stack_name = validate_compose_identifier("stack name", &req.name)?;
+    if stack_name.contains("..") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "stack name must not contain '..'",
+        ));
+    }
+    let report = validate_compose_yaml_security(&req.compose_yaml)?;
+    let has_binds = !report.bind_sources.is_empty();
+    ctx.ws.require(if has_binds {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    })?;
+
+    let node_id = req.node_id;
+    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+    ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
+
+    let bind_target = format!("{node_id}:{stack_name}");
+    let peek_totp = peek_optional_gov(
+        &state,
+        &ctx,
+        has_binds.then_some((ACTION_DOCKER_STACK_BIND_MOUNT, bind_target.as_str())),
+    )
+    .await?;
+
+    let existing_env = {
+        let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let row = sqlx::query(
+            "SELECT env_enc, env_key_version, env_keys FROM docker_stacks \
+             WHERE workspace_id = $1 AND node_id = $2 AND name = $3",
+        )
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(node_id.as_uuid())
+        .bind(&stack_name)
+        .fetch_optional(&mut *rtx)
+        .await?;
+        rtx.commit().await?;
+        match row {
+            Some(r) => Some((
+                r.try_get("env_enc")?,
+                r.try_get("env_key_version")?,
+                r.try_get("env_keys")?,
+            )),
+            None => None,
+        }
+    };
+    let resolved = resolve_compose_env_outside_tx(
+        &state,
+        ctx.ws.workspace_id,
+        req.env_mode,
+        &req.env_entries,
+        existing_env,
+        req.deploy,
+    )
+    .await?;
+    let (reg_ids, registries) =
+        decrypt_dedup_registries(&state, ctx.ws.workspace_id, req.registry_ids, req.deploy).await?;
+
+    let spec_sha256 = sha256_hex(req.compose_yaml.as_bytes());
+    let normalized_spec = json!({ "compose_studio": true, "services": &report.service_names });
+    let services_count = i32::try_from(report.service_names.len()).unwrap_or(64);
+    let validation = ComposeValidationDto {
+        service_names: report.service_names,
+        images: report.images,
+        bind_sources: report.bind_sources,
+    };
+    let approval = json!({
+        "node_id": node_id, "name": &stack_name, "spec_sha256": &spec_sha256,
+        "bind_sources": &validation.bind_sources, "deploy": req.deploy, "registry_ids": &reg_ids,
+    });
+    let gov = has_binds.then_some(ComposeGovReq {
+        action_const: ACTION_DOCKER_STACK_BIND_MOUNT,
+        target_binding: &bind_target,
+        approval_payload: &approval,
+        peek_totp,
+    });
+
+    if !req.deploy {
+        let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let row_args = UpsertComposeRowArgs {
+            ws_id: ctx.ws.workspace_id,
+            node_id,
+            name: &stack_name,
+            compose_yaml: &req.compose_yaml,
+            normalized_spec: &normalized_spec,
+            spec_sha256: &spec_sha256,
+            services_count,
+            resolved: &resolved,
+            deploy_lock_secs: None,
+        };
+        let Some(stack) = upsert_compose_row_in_tx(&mut tx, row_args).await? else {
+            rollback_with_warn(tx, "compose save busy").await;
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("stack '{stack_name}' is currently deploying"),
+            ));
+        };
+        let meta = json!({
+            "node_id": node_id, "name": &stack_name, "spec_sha256": &spec_sha256,
+            "services_count": services_count, "has_bind_mounts": has_binds,
+            "env_keys": &resolved.env_keys, "env_count": resolved.env_keys.len(),
+        });
+        let _used_totp =
+            commit_tx_with_gov_and_lease(tx, &state, &ctx, gov, None, Some((stack.id, meta)))
+                .await?;
+        return Ok(ok_json(
+            &ctx.req_id,
+            ComposeStudioUpsertResponse {
+                stack,
+                result: None,
+                validation,
+            },
+        )
+        .into_response());
+    }
+
+    // Acquire PG16 ephemeral lease BEFORE opening TX1 to avoid holding 2 pool connections at once.
+    let lease_ttl = state.config.timings.docker_compose_lease_ttl;
+    let lease_key = compose_lease_key(ctx.ws.workspace_id, node_id, &stack_name);
+    let lease_owner = Uuid::new_v4();
+    if !try_acquire_lease_async(&state.pool, &lease_key, lease_owner, lease_ttl).await? {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("stack '{stack_name}' is already deploying"),
+        ));
+    }
+    let mut tx1 = match begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await {
+        Ok(t) => t,
+        Err(err) => {
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err.into());
+        }
+    };
+    let row_args = UpsertComposeRowArgs {
+        ws_id: ctx.ws.workspace_id,
+        node_id,
+        name: &stack_name,
+        compose_yaml: &req.compose_yaml,
+        normalized_spec: &normalized_spec,
+        spec_sha256: &spec_sha256,
+        services_count,
+        resolved: &resolved,
+        deploy_lock_secs: Some(lease_ttl.as_secs() as f64),
+    };
+    let saved_row = match upsert_compose_row_in_tx(&mut tx1, row_args).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            rollback_with_warn(tx1, "compose deploy busy").await;
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("stack '{stack_name}' is already deploying"),
+            ));
+        }
+        Err(err) => {
+            rollback_with_warn(tx1, "compose deploy upsert").await;
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err);
+        }
+    };
+    let used_totp = commit_tx_with_gov_and_lease(
+        tx1,
+        &state,
+        &ctx,
+        gov,
+        Some((&lease_key, lease_owner)),
+        None,
+    )
+    .await?;
+
+    let wire_req = ComposeStackActionRequest {
+        stack_name: stack_name.clone(),
+        action: ComposeActionKind::Up,
+        compose_yaml: Some(req.compose_yaml),
+        env_dotenv: resolved.plaintext_dotenv,
+        clear_env: resolved.clear_env,
+        remove_volumes: false,
+        service: None,
+        tail_lines: None,
+        registries,
+    };
+    let fin = FinalizeComposeArgs {
+        audit_ctx: OwnedAuditCtx::from(&ctx),
+        stack_id: saved_row.id,
+        node_id,
+        stack_name,
+        action: ComposeActionKind::Up,
+        prev_status: "pending".to_owned(),
+        spec_sha256: Some(spec_sha256),
+        has_bind_mounts: has_binds,
+        remove_volumes: false,
+        remove_files: false,
+        used_totp,
+        env_keys: resolved.env_keys,
+        literals: resolved.scrub_literals,
+    };
+    let (stack_opt, result) =
+        spawn_compose_rpc_and_finalize(state, wire_req, fin, lease_key, lease_owner).await?;
+    let stack = stack_opt
+        .ok_or_else(|| AppError::new(ErrorCode::InternalError, "missing updated stack row"))?;
+    Ok(ok_json(
+        &ctx.req_id,
+        ComposeStudioUpsertResponse {
+            stack,
+            result: Some(result),
+            validation,
+        },
+    )
+    .into_response())
+}
+
+/// `POST /api/v1/workloads/docker/stacks/{id}/compose/{action}` (`long_ops_router`, `512 KiB` body cap).
+#[tracing::instrument(skip(state, ctx, body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, stack_id = %id, action = %raw_action))]
+pub async fn run_compose_stack_action(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path((id, raw_action)): Path<(Uuid, String)>,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let action = parse_compose_action(&raw_action)?;
+    let req: ComposeStackActionHttpRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ComposeStackActionHttpRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid compose action payload: {e}"),
+            )
+        })?
+    };
+    if (req.remove_volumes || req.remove_files) && action != ComposeActionKind::Down {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "remove_volumes/remove_files only valid for 'down'",
+        ));
+    }
+    match action {
+        ComposeActionKind::Logs | ComposeActionKind::Ps => ctx.ws.require(WorkspaceRole::Viewer)?,
+        ComposeActionKind::Down if req.remove_volumes => ctx.ws.require(WorkspaceRole::Admin)?,
+        _ => ctx.ws.require(WorkspaceRole::Operator)?,
+    }
+
+    let (node_id, name, compose_yaml, prev_status, env_enc, env_keys) = {
+        let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let row = sqlx::query(
+            "SELECT node_id, name, compose_yaml, status, env_enc, env_keys \
+             FROM docker_stacks WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *rtx)
+        .await?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+        rtx.commit().await?;
+        (
+            NodeId::from_uuid(row.try_get("node_id")?),
+            row.try_get::<String, _>("name")?,
+            row.try_get::<String, _>("compose_yaml")?,
+            row.try_get::<String, _>("status")?,
+            row.try_get::<Option<Vec<u8>>, _>("env_enc")?,
+            row.try_get::<Vec<String>, _>("env_keys")?,
+        )
+    };
+    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
+
+    let up_has_binds = action == ComposeActionKind::Up
+        && !validate_compose_yaml_security(&compose_yaml)?
+            .bind_sources
+            .is_empty();
+    if up_has_binds {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
+    let gov_action = if action == ComposeActionKind::Down && req.remove_volumes {
+        Some(ACTION_DOCKER_STACK_REMOVE_VOLUMES)
+    } else if up_has_binds {
+        Some(ACTION_DOCKER_STACK_BIND_MOUNT)
+    } else {
+        None
+    };
+
+    let target_binding = id.to_string();
+    let peek_totp = peek_optional_gov(
+        &state,
+        &ctx,
+        gov_action.map(|a| (a, target_binding.as_str())),
+    )
+    .await?;
+    let (decrypted_dotenv, literals) =
+        decrypt_optional_env_with_literals(&state, ctx.ws.workspace_id, env_enc.as_deref()).await?;
+    let need_regs = matches!(action, ComposeActionKind::Up | ComposeActionKind::Pull);
+    let (reg_ids, registries) =
+        decrypt_dedup_registries(&state, ctx.ws.workspace_id, req.registry_ids, need_regs).await?;
+
+    let wire_req = match action {
+        ComposeActionKind::Logs | ComposeActionKind::Ps => ComposeStackActionRequest {
+            stack_name: name.clone(),
+            action,
+            compose_yaml: None,
+            env_dotenv: None,
+            clear_env: false,
+            remove_volumes: false,
+            service: req.service,
+            tail_lines: req.tail_lines,
+            registries: Vec::new(),
+        },
+        ComposeActionKind::Up | ComposeActionKind::Pull => ComposeStackActionRequest {
+            stack_name: name.clone(),
+            action,
+            compose_yaml: Some(compose_yaml),
+            clear_env: decrypted_dotenv.is_none(),
+            env_dotenv: decrypted_dotenv,
+            remove_volumes: false,
+            service: req.service,
+            tail_lines: None,
+            registries,
+        },
+        ComposeActionKind::Down => ComposeStackActionRequest {
+            stack_name: name.clone(),
+            action,
+            compose_yaml: Some(compose_yaml),
+            clear_env: req.remove_files || decrypted_dotenv.is_none(),
+            env_dotenv: (!req.remove_files).then_some(decrypted_dotenv).flatten(),
+            remove_volumes: req.remove_volumes,
+            service: None,
+            tail_lines: None,
+            registries: Vec::new(),
+        },
+    };
+    wire_req.validate()?;
+
+    if matches!(action, ComposeActionKind::Logs | ComposeActionKind::Ps) {
+        let resp = state
+            .tunnel_hub
+            .dispatch_rpc_in_workspace(
+                ctx.ws.workspace_id,
+                node_id,
+                AgentCommand::ComposeStackAction(Box::new(wire_req)),
+                state.config.timings.docker_compose_rpc_timeout,
+            )
+            .await?;
+        let res = match resp {
+            AgentResponse::ComposeStackResult(r) => scrub_action_result(r, &literals),
+            AgentResponse::Error { code, message } => {
+                return Err(map_docker_ops_agent_err(
+                    code,
+                    &scrub_compose_text(&message, &literals),
+                ));
+            }
+            other => return Err(unexpected_resp_err(other)),
+        };
+        return Ok(ok_json(&ctx.req_id, res).into_response());
+    }
+
+    let lease_ttl = state.config.timings.docker_compose_lease_ttl;
+    let lease_key = compose_lease_key(ctx.ws.workspace_id, node_id, &name);
+    let lease_owner = Uuid::new_v4();
+    if !try_acquire_lease_async(&state.pool, &lease_key, lease_owner, lease_ttl).await? {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("stack '{name}' is already running an action"),
+        ));
+    }
+    let mut tx1 = match begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await {
+        Ok(t) => t,
+        Err(err) => {
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err.into());
+        }
+    };
+    let cas = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE docker_stacks SET status = 'reconciling', last_deploy_status = 'running', \
+         locked_until = now() + make_interval(secs => $3), last_error = NULL, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 \
+           AND (status <> 'reconciling' OR locked_until IS NULL OR locked_until < now()) RETURNING id",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(lease_ttl.as_secs() as f64)
+    .fetch_optional(&mut *tx1)
+    .await;
+    match cas {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            rollback_with_warn(tx1, "compose action busy").await;
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("stack '{name}' is already running an action"),
+            ));
+        }
+        Err(err) => {
+            rollback_with_warn(tx1, "compose action cas").await;
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err.into());
+        }
+    }
+    let approval = json!({
+        "stack_id": id, "action": compose_action_str(action),
+        "remove_volumes": req.remove_volumes, "remove_files": req.remove_files, "registry_ids": &reg_ids,
+    });
+    let gov = gov_action.map(|action_const| ComposeGovReq {
+        action_const,
+        target_binding: &target_binding,
+        approval_payload: &approval,
+        peek_totp,
+    });
+    let used_totp = commit_tx_with_gov_and_lease(
+        tx1,
+        &state,
+        &ctx,
+        gov,
+        Some((&lease_key, lease_owner)),
+        None,
+    )
+    .await?;
+
+    let fin = FinalizeComposeArgs {
+        audit_ctx: OwnedAuditCtx::from(&ctx),
+        stack_id: id,
+        node_id,
+        stack_name: name,
+        action,
+        prev_status,
+        spec_sha256: None,
+        has_bind_mounts: up_has_binds,
+        remove_volumes: req.remove_volumes,
+        remove_files: req.remove_files,
+        used_totp,
+        env_keys,
+        literals,
+    };
+    let (_, res) =
+        spawn_compose_rpc_and_finalize(state, wire_req, fin, lease_key, lease_owner).await?;
+    Ok(ok_json(&ctx.req_id, res).into_response())
+}
+
+/// `GET /api/v1/workloads/docker/stacks/{id}/deploy-log` (`rest_router`, `viewer+` + node scope).
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, stack_id = %id))]
+pub async fn get_compose_deploy_log(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let row = sqlx::query(
+        "SELECT id, node_id, name, stack_kind, status, last_deploy_status, last_deploy_log, \
+                last_deployed_at, env_keys, (env_enc IS NOT NULL) AS has_env \
+         FROM docker_stacks WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(id)
+    .bind(ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::new(ErrorCode::NotFound, "docker stack not found"))?;
+    tx.commit().await?;
+
+    let node_id = NodeId::from_uuid(row.try_get("node_id")?);
+    check_docker_node_scope(&state, ws.workspace_id, &auth, node_id).await?;
+    let deploy_st_raw: Option<String> = row.try_get("last_deploy_status")?;
+    Ok(ok_json(
+        &req_id,
+        ComposeDeployLogDto {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            stack_kind: parse_stack_kind(&row.try_get::<String, _>("stack_kind")?)?,
+            status: row.try_get("status")?,
+            last_deploy_status: parse_deploy_status(deploy_st_raw.as_deref())?,
+            last_deploy_log: row.try_get("last_deploy_log")?,
+            last_deployed_at: row.try_get("last_deployed_at")?,
+            env_keys: row.try_get("env_keys")?,
+            has_env: row.try_get("has_env")?,
+        },
+    ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_action_parsing_and_lease_keys() {
+        let (ws, node) = (WorkspaceId::new_v4(), NodeId::new_v4());
+        assert_eq!(
+            compose_lease_key(ws, node, "app"),
+            format!("docker_compose_lease:{ws}:{node}:app")
+        );
+        assert_eq!(parse_compose_action("up").unwrap(), ComposeActionKind::Up);
+        assert_eq!(parse_compose_action("PS").unwrap(), ComposeActionKind::Ps);
+        assert!(parse_compose_action("exec").is_err());
+    }
+}

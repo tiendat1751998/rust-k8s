@@ -76,7 +76,11 @@ const subMode = ref<ResourceSubMode>('volumes');
 const selectedNodeId = ref('');
 const search = ref('');
 const volumes = ref<DockerVolumeDto[]>([]);
+const volumesTruncated = ref(false);
+const volumesTotalCount = ref<number | null>(null);
 const networks = ref<DockerNetworkDto[]>([]);
+const networksTruncated = ref(false);
+const networksTotalCount = ref<number | null>(null);
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 
@@ -208,7 +212,11 @@ const confirmApprovalPayload = computed<Record<string, unknown> | null>(() =>
 async function loadResources(): Promise<void> {
   if (!selectedNodeId.value) {
     volumes.value = [];
+    volumesTruncated.value = false;
+    volumesTotalCount.value = null;
     networks.value = [];
+    networksTruncated.value = false;
+    networksTotalCount.value = null;
     loadError.value = null;
     loading.value = false;
     return;
@@ -229,7 +237,11 @@ async function loadResources(): Promise<void> {
     ]);
     if (epoch !== requestEpoch || reqController.signal.aborted || props.workspaceId !== ws) return;
     volumes.value = Array.isArray(volRes.data?.items) ? volRes.data.items : [];
+    volumesTruncated.value = Boolean(volRes.data?.truncated);
+    volumesTotalCount.value = typeof volRes.data?.total_count === 'number' ? volRes.data.total_count : null;
     networks.value = Array.isArray(netRes.data?.items) ? netRes.data.items : [];
+    networksTruncated.value = Boolean(netRes.data?.truncated);
+    networksTotalCount.value = typeof netRes.data?.total_count === 'number' ? netRes.data.total_count : null;
   } catch (err) {
     if (isAbortError(err) || epoch !== requestEpoch || reqController.signal.aborted) return;
     loadError.value = err instanceof Error ? err.message : 'Failed to load Docker volumes and networks.';
@@ -442,7 +454,11 @@ watch(
     requestEpoch += 1;
     controller?.abort();
     volumes.value = [];
+    volumesTruncated.value = false;
+    volumesTotalCount.value = null;
     networks.value = [];
+    networksTruncated.value = false;
+    networksTotalCount.value = null;
     search.value = '';
     loadError.value = null;
     createVolumeOpen.value = false;
@@ -572,6 +588,30 @@ defineExpose({
           </button>
         </template>
       </FilterToolbar>
+
+      <div
+        v-if="subMode === 'volumes' && volumesTruncated"
+        class="truncation-notice"
+        role="status"
+        data-testid="volumes-truncated-notice"
+      >
+        <BaseIcon name="info" :size="14" />
+        <span>
+          Showing {{ volumes.length }} of {{ volumesTotalCount ?? volumes.length }} Docker volumes on this node.
+        </span>
+      </div>
+
+      <div
+        v-else-if="subMode === 'networks' && networksTruncated"
+        class="truncation-notice"
+        role="status"
+        data-testid="networks-truncated-notice"
+      >
+        <BaseIcon name="info" :size="14" />
+        <span>
+          Showing {{ networks.length }} of {{ networksTotalCount ?? networks.length }} Docker networks on this node.
+        </span>
+      </div>
 
       <OperationalTable
         v-if="subMode === 'volumes'"
@@ -910,6 +950,7 @@ defineExpose({
 
 <style scoped>
 .tab-stack { display: flex; flex-direction: column; gap: 16px; }
+.truncation-notice { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--bg-tonal-subtle); border: 1px solid var(--color-border-subtle); color: var(--text-secondary); font-size: var(--text-caption); }
 .path-col { display: inline-block; max-width: 280px; vertical-align: middle; }
 .net-name-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .flag-pills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }

@@ -203,20 +203,22 @@ function sparkAreaPoints(raw: number[] | undefined): string {
         </svg>
       </div>
 
-      <MetricBar
-        v-if="item.ratio !== undefined"
-        :value="item.ratio"
-        :label="item.label"
-        :tone="item.ratioTone ?? resolveRatioTone(item)"
-        :show-value="false"
-      />
+      <div class="summary-foot">
+        <MetricBar
+          v-if="item.ratio !== undefined"
+          :value="item.ratio"
+          :label="item.label"
+          :tone="item.ratioTone ?? resolveRatioTone(item)"
+          :show-value="false"
+        />
 
-      <span v-if="item.subtitle" class="summary-subtitle truncate">
-        {{ item.subtitle }}
-      </span>
-      <span v-else-if="isZeroAllClear(item)" class="summary-posture truncate">
-        All clear
-      </span>
+        <span v-if="item.subtitle" class="summary-subtitle truncate">
+          {{ item.subtitle }}
+        </span>
+        <span v-else-if="isZeroAllClear(item)" class="summary-posture truncate">
+          All clear
+        </span>
+      </div>
     </component>
   </section>
 </template>

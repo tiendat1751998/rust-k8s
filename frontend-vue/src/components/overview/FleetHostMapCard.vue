@@ -217,16 +217,21 @@ const tiles = computed<HostMapTile[]>(() =>
           </div>
 
           <div class="tile-primary-row">
-            <span class="tile-metric-tag font-mono">{{ activeMetricTag }}</span>
             <strong class="tile-primary-val font-mono tabular-nums">{{ tile.primaryText }}</strong>
+            <span
+              v-if="activeMetric === HOST_MAP_METRIC.RTT"
+              class="tile-metric-tag font-mono"
+            >
+              RTT
+            </span>
           </div>
 
           <div class="tile-bars">
-            <div class="tile-bar-row">
+            <div class="tile-bar-row" :class="{ 'is-active-metric': activeMetric === HOST_MAP_METRIC.CPU }">
               <span class="tile-bar-lbl font-mono">CPU</span>
               <MetricBar :value="tile.cpuPct" :label="`${tile.node.hostname} CPU`" :show-value="false" />
             </div>
-            <div class="tile-bar-row">
+            <div class="tile-bar-row" :class="{ 'is-active-metric': activeMetric === HOST_MAP_METRIC.MEM }">
               <span class="tile-bar-lbl font-mono">MEM</span>
               <MetricBar
                 :value="tile.memPct"
@@ -235,7 +240,7 @@ const tiles = computed<HostMapTile[]>(() =>
                 :show-value="false"
               />
             </div>
-            <div class="tile-bar-row">
+            <div class="tile-bar-row" :class="{ 'is-active-metric': activeMetric === HOST_MAP_METRIC.DISK }">
               <span class="tile-bar-lbl font-mono">DISK</span>
               <MetricBar
                 :value="tile.diskPct"
@@ -280,16 +285,17 @@ const tiles = computed<HostMapTile[]>(() =>
 .hostmap-tile.is-warning { background-color: var(--bg-hostmap-warning); border-color: var(--border-hostmap-warning); }
 .hostmap-tile.is-danger { background-color: var(--bg-hostmap-danger); border-color: var(--border-hostmap-danger); }
 .hostmap-tile.is-offline { background-color: var(--bg-hostmap-offline); border-color: var(--border-hostmap-offline); }
-.tile-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-.tile-host-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
-.tile-hostname { font-size: var(--text-caption); font-weight: 600; color: var(--text-primary); }
-.tile-runtime { height: 20px; padding: 0 6px; font-size: 10px; }
-.tile-primary-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.tile-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; overflow: hidden; }
+.tile-host-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 0%; overflow: hidden; }
+.tile-hostname { display: block; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-caption); font-weight: 600; color: var(--text-primary); }
+.tile-runtime { flex-shrink: 0; height: 20px; padding: 0 6px; font-size: 10px; }
+.tile-primary-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; }
 .tile-metric-tag { font-size: 10px; font-weight: 600; letter-spacing: 0.05em; color: var(--text-muted); }
 .tile-primary-val { font-size: 18px; font-weight: 700; line-height: 1.1; color: var(--text-primary); }
-.tile-bars { display: flex; flex-direction: column; gap: 4px; }
+.tile-bars { display: flex; flex-direction: column; gap: 4px; width: 100%; }
 .tile-bar-row { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: center; gap: 6px; }
 .tile-bar-lbl { font-size: 9.5px; font-weight: 600; color: var(--text-muted); }
+.tile-bar-row.is-active-metric .tile-bar-lbl { color: var(--text-primary); }
 .is-pulsing { box-shadow: 0 0 0 0 var(--color-status-online-bg); animation: hostmap-pulse 2.4s ease-out infinite; }
 @keyframes hostmap-pulse {
   0% { box-shadow: 0 0 0 0 var(--color-status-online-bg); }

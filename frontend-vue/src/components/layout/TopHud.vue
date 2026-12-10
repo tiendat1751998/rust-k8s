@@ -11,7 +11,9 @@ const route = useRoute();
 const app = useAppStore();
 
 const meta = computed(() => route.meta as Partial<RouteMetaInfo>);
-const showContextSelector = computed(() => Boolean(meta.value.showContextSelector));
+const showContextSelector = computed(
+  () => Boolean(meta.value.showContextSelector) && app.availableClusters.length > 0,
+);
 </script>
 
 <template>

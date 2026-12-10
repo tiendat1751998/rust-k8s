@@ -13,12 +13,33 @@ import { buildWsUrl, isAbortError } from '@/utils/format';
 
 export const MAX_LOG_BUFFER = 10_000;
 const MAX_ALL_NODES_STREAMS = 6;
+export const LOG_RECONNECT_BACKOFF_MS: readonly number[] = [
+  1000, 2000, 4000, 8000, 15000, 30000,
+];
+export const LOG_RECONNECT_MAX_ATTEMPTS = 8;
+const LOG_RECONNECT_JITTER_RATIO = 0.2;
+const LOG_RECONNECT_MIN_DELAY_MS = 200;
+
+const STREAM_STATE = {
+  IDLE: 'idle',
+  CONNECTING: 'connecting',
+  LIVE: 'live',
+  RECONNECTING: 'reconnecting',
+  CLOSED: 'closed',
+  ERROR: 'error',
+} as const;
 
 export interface IndexedLogEntry extends LogEntry {
   id: number;
 }
 
-export type StreamConnectionState = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'closed' | 'error';
+export type StreamConnectionState = (typeof STREAM_STATE)[keyof typeof STREAM_STATE];
+
+interface LiveTailParams {
+  nodeIds: string[];
+  source?: string;
+  filter?: string;
+}
 
 export function useLogStream() {
   const auth = useAuthStore();
@@ -26,16 +47,18 @@ export function useLogStream() {
 
   const entries = ref<IndexedLogEntry[]>([]);
   const histogram = ref<LogHistogramBucket[]>([]);
-  const connectionState = ref<StreamConnectionState>('idle');
+  const connectionState = ref<StreamConnectionState>(STREAM_STATE.IDLE);
   const errorMessage = ref<string | null>(null);
   const loadingHistory = ref(false);
   const droppedCount = ref(0);
   const tailPaused = ref(false);
   const hoverPaused = ref(false);
   const pendingWhilePaused = ref(0);
+  const reconnectAttempt = ref(0);
 
   const activeSockets: WebSocket[] = [];
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastLiveParams: LiveTailParams | null = null;
   let queryAbort: AbortController | null = null;
   let histAbort: AbortController | null = null;
   let streamEpoch = 0;
@@ -43,11 +66,15 @@ export function useLogStream() {
 
   const isAutoScrollPaused = computed(() => tailPaused.value || hoverPaused.value);
 
-  function closeSockets(): void {
-    if (reconnectTimer) {
+  function clearReconnectTimer(): void {
+    if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+  }
+
+  function detachAndCloseSockets(): void {
+    clearReconnectTimer();
     while (activeSockets.length > 0) {
       const ws = activeSockets.pop();
       if (!ws) continue;
@@ -61,8 +88,21 @@ export function useLogStream() {
     }
   }
 
-  function resetState(): void {
+  function closeSockets(): void {
     streamEpoch += 1;
+    lastLiveParams = null;
+    reconnectAttempt.value = 0;
+    detachAndCloseSockets();
+    if (
+      connectionState.value === STREAM_STATE.CONNECTING ||
+      connectionState.value === STREAM_STATE.LIVE ||
+      connectionState.value === STREAM_STATE.RECONNECTING
+    ) {
+      connectionState.value = STREAM_STATE.CLOSED;
+    }
+  }
+
+  function resetState(): void {
     closeSockets();
     queryAbort?.abort();
     queryAbort = null;
@@ -70,11 +110,70 @@ export function useLogStream() {
     histAbort = null;
     entries.value = [];
     histogram.value = [];
-    connectionState.value = 'idle';
+    connectionState.value = STREAM_STATE.IDLE;
     errorMessage.value = null;
     loadingHistory.value = false;
     droppedCount.value = 0;
     pendingWhilePaused.value = 0;
+  }
+
+  function computeReconnectDelayMs(attemptIdx: number): number {
+    const baseMs =
+      LOG_RECONNECT_BACKOFF_MS[Math.min(attemptIdx, LOG_RECONNECT_BACKOFF_MS.length - 1)];
+    const jitter = 1 + (Math.random() * 2 - 1) * LOG_RECONNECT_JITTER_RATIO;
+    return Math.max(LOG_RECONNECT_MIN_DELAY_MS, Math.round(baseMs * jitter));
+  }
+
+  function scheduleReconnect(expectedEpoch: number): void {
+    if (disposed || expectedEpoch !== streamEpoch || !lastLiveParams) return;
+    if (reconnectTimer !== null) return;
+
+    if (reconnectAttempt.value >= LOG_RECONNECT_MAX_ATTEMPTS) {
+      detachAndCloseSockets();
+      connectionState.value = STREAM_STATE.ERROR;
+      errorMessage.value =
+        'Live log stream disconnected after maximum reconnect attempts — click Retry.';
+      return;
+    }
+
+    const delayMs = computeReconnectDelayMs(reconnectAttempt.value);
+    reconnectAttempt.value += 1;
+    connectionState.value = STREAM_STATE.RECONNECTING;
+    errorMessage.value = null;
+
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (disposed || expectedEpoch !== streamEpoch || !lastLiveParams) return;
+      void reconnectLiveTail(expectedEpoch);
+    }, delayMs);
+  }
+
+  async function reconnectLiveTail(expectedEpoch: number): Promise<void> {
+    const params = lastLiveParams;
+    if (disposed || expectedEpoch !== streamEpoch || !params || params.nodeIds.length === 0) {
+      return;
+    }
+    detachAndCloseSockets();
+    try {
+      await Promise.all(
+        params.nodeIds.map((nodeId) =>
+          openNodeStream({
+            nodeId,
+            source: params.source,
+            filter: params.filter,
+            epoch: expectedEpoch,
+          }),
+        ),
+      );
+    } catch (err) {
+      if (disposed || expectedEpoch !== streamEpoch) return;
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        connectionState.value = STREAM_STATE.ERROR;
+        errorMessage.value = err.message;
+        return;
+      }
+      scheduleReconnect(expectedEpoch);
+    }
   }
 
   function appendBatch(items: LogEntry[]): void {
@@ -148,7 +247,8 @@ export function useLogStream() {
 
     ws.onopen = () => {
       if (!disposed && opts.epoch === streamEpoch) {
-        connectionState.value = 'live';
+        reconnectAttempt.value = 0;
+        connectionState.value = STREAM_STATE.LIVE;
         errorMessage.value = null;
       }
     };
@@ -172,14 +272,13 @@ export function useLogStream() {
 
     ws.onerror = () => {
       if (!disposed && opts.epoch === streamEpoch) {
-        connectionState.value = 'error';
-        errorMessage.value = 'Log stream encountered a WebSocket connection error.';
+        scheduleReconnect(opts.epoch);
       }
     };
 
     ws.onclose = () => {
-      if (!disposed && opts.epoch === streamEpoch && connectionState.value === 'live') {
-        connectionState.value = 'closed';
+      if (!disposed && opts.epoch === streamEpoch) {
+        scheduleReconnect(opts.epoch);
       }
     };
   }
@@ -190,18 +289,25 @@ export function useLogStream() {
     filter?: string;
   }): Promise<void> {
     const epoch = ++streamEpoch;
-    closeSockets();
+    detachAndCloseSockets();
     queryAbort?.abort();
     errorMessage.value = null;
     loadingHistory.value = false;
+    reconnectAttempt.value = 0;
 
     const targets = opts.nodeIds.filter(Boolean).slice(0, MAX_ALL_NODES_STREAMS);
     if (targets.length === 0) {
-      connectionState.value = 'idle';
+      lastLiveParams = null;
+      connectionState.value = STREAM_STATE.IDLE;
       return;
     }
 
-    connectionState.value = 'connecting';
+    lastLiveParams = {
+      nodeIds: targets,
+      source: opts.source,
+      filter: opts.filter,
+    };
+    connectionState.value = STREAM_STATE.CONNECTING;
     try {
       await Promise.all(
         targets.map((nodeId) =>
@@ -215,7 +321,7 @@ export function useLogStream() {
       );
     } catch (err) {
       if (disposed || epoch !== streamEpoch) return;
-      connectionState.value = 'error';
+      connectionState.value = STREAM_STATE.ERROR;
       errorMessage.value =
         err instanceof ApiError
           ? err.message
@@ -233,7 +339,9 @@ export function useLogStream() {
     includeRotated?: boolean;
   }): Promise<void> {
     const epoch = ++streamEpoch;
-    closeSockets();
+    lastLiveParams = null;
+    reconnectAttempt.value = 0;
+    detachAndCloseSockets();
     queryAbort?.abort();
     const ctrl = new AbortController();
     queryAbort = ctrl;
@@ -343,7 +451,6 @@ export function useLogStream() {
 
   onUnmounted(() => {
     disposed = true;
-    streamEpoch += 1;
     closeSockets();
     queryAbort?.abort();
     histAbort?.abort();
@@ -353,6 +460,7 @@ export function useLogStream() {
     entries,
     histogram,
     connectionState,
+    reconnectAttempt,
     errorMessage,
     loadingHistory,
     droppedCount,

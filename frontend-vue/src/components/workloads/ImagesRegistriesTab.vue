@@ -63,6 +63,8 @@ const subMode = ref<ImagesSubMode>('registries');
 const selectedNodeId = ref('');
 const search = ref('');
 const images = ref<DockerImageDto[]>([]);
+const imagesTruncated = ref(false);
+const imagesTotalCount = ref<number | null>(null);
 const imagesLoading = ref(false);
 const imagesError = ref<string | null>(null);
 
@@ -252,6 +254,8 @@ function formatImageCreated(epochSecs: number): string {
 async function loadImages(): Promise<void> {
   if (!selectedNodeId.value) {
     images.value = [];
+    imagesTruncated.value = false;
+    imagesTotalCount.value = null;
     imagesError.value = null;
     imagesLoading.value = false;
     return;
@@ -269,6 +273,8 @@ async function loadImages(): Promise<void> {
     const res = await listDockerImages(nodeId, reqController.signal);
     if (epoch !== requestEpoch || reqController.signal.aborted || props.workspaceId !== ws) return;
     images.value = Array.isArray(res.data?.items) ? res.data.items : [];
+    imagesTruncated.value = Boolean(res.data?.truncated);
+    imagesTotalCount.value = typeof res.data?.total_count === 'number' ? res.data.total_count : null;
   } catch (err) {
     if (isAbortError(err) || epoch !== requestEpoch || reqController.signal.aborted) return;
     imagesError.value = err instanceof Error ? err.message : 'Failed to load Docker node images.';
@@ -553,7 +559,7 @@ watch(selectedNodeId, () => { void loadImages(); });
 watch(
   () => props.workspaceId,
   () => {
-    requestEpoch += 1; controller?.abort(); images.value = []; search.value = ''; imagesError.value = null;
+    requestEpoch += 1; controller?.abort(); images.value = []; imagesTruncated.value = false; imagesTotalCount.value = null; search.value = ''; imagesError.value = null;
     wipeTransientSecret(); regModalOpen.value = false; deletingRegistry.value = null; pullModalOpen.value = false; pendingImageAction.value = null;
     selectedNodeId.value = pickPreferredNodeId(props.dockerNodes);
     if (awaitingStepUp) { awaitingStepUp = false; app.cancelStepUp(); }
@@ -710,9 +716,21 @@ defineExpose({ subMode, selectedNodeId, openPrimaryAction, openCreateRegistry, o
         <template #actions><router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link></template>
       </EmptyState>
 
-      <OperationalTable
-        v-else
-        :columns="imageColumns"
+      <template v-else>
+        <div
+          v-if="imagesTruncated"
+          class="truncation-notice"
+          role="status"
+          data-testid="images-truncated-notice"
+        >
+          <BaseIcon name="info" :size="14" />
+          <span>
+            Showing {{ images.length }} of {{ imagesTotalCount ?? images.length }} cached images on this node. Narrow search or prune unused images to inspect more.
+          </span>
+        </div>
+
+        <OperationalTable
+          :columns="imageColumns"
         :rows="(filteredImages as unknown as Record<string, unknown>[])"
         :loading="imagesLoading"
         :error="imagesError"
@@ -781,7 +799,8 @@ defineExpose({ subMode, selectedNodeId, openPrimaryAction, openCreateRegistry, o
             </button>
           </div>
         </template>
-      </OperationalTable>
+        </OperationalTable>
+      </template>
     </template>
 
     <!-- Create / Rotate Registry Modal -->
@@ -1046,6 +1065,7 @@ defineExpose({ subMode, selectedNodeId, openPrimaryAction, openCreateRegistry, o
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .check-row { display: inline-flex; min-height: 24px; align-items: center; gap: 8px; font-size: var(--text-caption); cursor: pointer; }
 .warn-banner { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
+.truncation-notice { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--bg-tonal-subtle); border: 1px solid var(--color-border-subtle); color: var(--text-secondary); font-size: var(--text-caption); }
 .field-err { font-size: var(--text-caption); color: var(--color-status-offline); }
 .helper-copy { font-size: 11px; color: var(--text-muted); word-break: break-all; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }

@@ -4,6 +4,8 @@ import { useAppStore } from '@/stores/appStore';
 
 const app = useAppStore();
 
+const hasClusters = computed(() => app.availableClusters.length > 0);
+
 const clusterOptions = computed(() => [
   { id: 'all', label: 'cluster: all' },
   ...app.availableClusters.map((c) => ({
@@ -34,7 +36,7 @@ function onNamespaceChange(nextNs: unknown): void {
 </script>
 
 <template>
-  <div class="context-selector" aria-label="Operational Scope">
+  <div v-if="hasClusters" class="context-selector" aria-label="Operational Scope">
     <USelectMenu
       id="hud-cluster-select"
       :model-value="app.selectedClusterId"

@@ -205,6 +205,7 @@ describe('Stage 2 Wave 2.1B Shell, Icons, Notification Center, Dynamic Ctrl+K & 
         { id: WS_SECONDARY, name: 'Staging Edge', role: 'operator' },
       ],
     });
+    app.availableClusters = [{ id: 'cls-prod', name: 'prod' }];
     app.selectedClusterId = 'cls-prod';
     app.selectedNamespace = 'payments';
 

@@ -920,13 +920,22 @@ describe('Stage 5 M3 Wave 3C — Docker Container Ops, 1-Click Shell & Compose Y
     await router.isReady();
 
     const view = mount(WorkloadsView, {
-      global: { plugins: [router, ui], stubs: { teleport: true } },
+      global: { plugins: [router, ui] },
+      attachTo: document.body,
     });
     await flushPromises();
 
     expect(view.findAll('.btn-primary').length).toBeLessThanOrEqual(1);
     expect(view.find('[data-testid="open-create-container-btn"]').exists()).toBe(true);
-    expect(view.find('[data-testid="docker-recreate-btn-ctr-alpine-01"]').exists()).toBe(true);
+    const menuBtn = view.find(`[data-testid="wl-actions-menu-container:${NODE_1}:ctr-alpine-01"]`).element;
+    menuBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await flushPromises();
+    await nextTick();
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).some((el) =>
+        el.textContent?.includes('Recreate'),
+      ),
+    ).toBe(true);
     view.unmount();
   });
 

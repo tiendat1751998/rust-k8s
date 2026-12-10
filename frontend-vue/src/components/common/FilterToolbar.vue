@@ -128,13 +128,14 @@ defineExpose({ flushSearch });
 
 .toolbar-left {
   flex: 1;
-  min-width: 220px;
+  min-width: 260px;
 }
 
 .search-field {
   position: relative;
-  min-width: 200px;
-  flex: 0 1 280px;
+  min-width: 260px;
+  flex: 1 1 320px;
+  max-width: 420px;
 }
 
 .search-icon {

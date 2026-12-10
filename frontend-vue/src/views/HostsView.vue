@@ -24,7 +24,7 @@ import { getWorkspaceSettings } from '@/api/settings';
 import { apiClient, requireWorkspaceId } from '@/api/client';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
-import { useTerminalStore } from '@/stores/terminalStore';
+import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import MetricBar from '@/components/common/MetricBar.vue';
@@ -182,23 +182,35 @@ let controller: AbortController | null = null;
 let pgHaController: AbortController | null = null;
 let loadEpoch = 0;
 let pgHaEpoch = 0;
+let ptyTabSeq = 0;
 
 if (route.query.tab === 'inventory') {
   void router.replace({ query: { ...route.query, tab: HOSTS_TAB.HOSTS } });
 }
 
 watch(
-  () => route.query.tab,
-  (q) => {
+  [() => route.query.tab, () => route.query.panel],
+  ([q, panel]) => {
     const normalized = normalizeHostsTab(q);
     activeTab.value = normalized;
+    const nextQuery = { ...route.query };
+    let needsReplace = false;
     if (q === 'inventory') {
-      void router.replace({ query: { ...route.query, tab: HOSTS_TAB.HOSTS } });
+      nextQuery.tab = HOSTS_TAB.HOSTS;
+      needsReplace = true;
+    }
+    if (normalized !== HOSTS_TAB.SYSOPS && panel !== undefined) {
+      delete nextQuery.panel;
+      needsReplace = true;
+    }
+    if (needsReplace) {
+      void router.replace({ query: nextQuery });
     }
     if (normalized === HOSTS_TAB.PG_HA) {
       void loadPgHaClusters();
     }
   },
+  { immediate: true },
 );
 
 watch(
@@ -621,6 +633,27 @@ async function resolveApprovedPtyTicket(hostId: string): Promise<string | undefi
   }
 }
 
+async function buildHostPtyConnection(
+  host: HostSummaryDto,
+  stepUpToken: string,
+  explicitApprovalId?: string,
+): Promise<ReconnectSessionResult> {
+  const workspaceId = requireWorkspaceId(auth.workspaceId);
+  const ticket = await apiClient.getWsTicket('pty', host.id, stepUpToken);
+  const params = new URLSearchParams({ workspace_id: workspaceId, cols: '120', rows: '36' });
+  let approvalId = explicitApprovalId?.trim() || undefined;
+  if (!approvalId && requireFourEyes.value && !auth.canBypassFourEyes) {
+    approvalId = await resolveApprovedPtyTicket(host.id);
+  }
+  if (approvalId) {
+    params.set('approval_request_id', approvalId);
+  }
+  return {
+    wsUrl: buildWsUrl(`/api/v1/hosts/${encodeURIComponent(host.id)}/pty?${params.toString()}`),
+    ticket,
+  };
+}
+
 async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string): Promise<void> {
   if (!isHostPtyAvailable(host) || !auth.isAdmin || openingPtyHostId.value === host.id) {
     return;
@@ -628,25 +661,32 @@ async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string):
   openingPtyHostId.value = host.id;
   try {
     await runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
-      const workspaceId = requireWorkspaceId(auth.workspaceId);
-      const ticket = await apiClient.getWsTicket('pty', host.id, token);
-      const params = new URLSearchParams({ workspace_id: workspaceId, cols: '120', rows: '36' });
-      let approvalId = explicitApprovalId?.trim() || undefined;
-      if (!approvalId && requireFourEyes.value && !auth.canBypassFourEyes) {
-        approvalId = await resolveApprovedPtyTicket(host.id);
-      }
-      if (approvalId) {
-        params.set('approval_request_id', approvalId);
-      }
+      const conn = await buildHostPtyConnection(host, token, explicitApprovalId);
+      const seq = ++ptyTabSeq;
+      const existingForHost = terminalStore.tabs.filter((t) =>
+        t.id.startsWith(`pty:${host.id}:`),
+      ).length;
       terminalStore.openSession({
-        id: `pty:${host.id}`,
+        id: `pty:${host.id}:${seq}`,
         kind: 'pty',
-        title: `PTY ${host.hostname}`,
+        title: existingForHost > 0 ? `PTY ${host.hostname} #${existingForHost + 1}` : `PTY ${host.hostname}`,
         subtitle: `${runtimeLabel(host.runtime_kind)} · 30m max`,
-        wsUrl: buildWsUrl(`/api/v1/hosts/${encodeURIComponent(host.id)}/pty?${params.toString()}`),
-        ticket,
+        wsUrl: conn.wsUrl,
+        ticket: conn.ticket,
         defaultTimeoutSecs: 30 * 60,
         idleResetOnActivity: false,
+        onReconnect: async () => {
+          const freshStepUp = await app.requestStepUp({
+            actionSummary: `Reconnect Host PTY (${host.hostname})`,
+            resourceId: host.id,
+            action: 'host.pty',
+            targetId: host.id,
+          });
+          if (!freshStepUp) {
+            throw new Error('Step-up verification cancelled.');
+          }
+          return buildHostPtyConnection(host, freshStepUp, explicitApprovalId);
+        },
       });
       detailHost.value = null;
     });
@@ -779,8 +819,12 @@ onUnmounted(() => {
       <button type="button" class="btn btn-secondary btn-xs" @click="loadInventory">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
     <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+
+    <CompactSummaryStrip
+      v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS"
+      :items="summaryItems"
+    />
 
     <template v-if="activeTab === HOSTS_TAB.HOSTS || activeTab === HOSTS_TAB.CLUSTERS">
       <FilterToolbar v-model:search="search" v-model:view-mode="viewMode" :search-placeholder="activeTab === HOSTS_TAB.HOSTS ? 'Search hosts...' : 'Search clusters...'" :show-view-toggle="activeTab === HOSTS_TAB.HOSTS">

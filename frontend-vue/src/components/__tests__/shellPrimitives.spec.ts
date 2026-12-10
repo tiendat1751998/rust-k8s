@@ -163,6 +163,8 @@ describe('T013 Calm Operational Shell & Primitives', () => {
       totp_enabled: true,
     });
 
+    useAppStore().availableClusters = [{ id: 'cls-1', name: 'prod' }];
+
     await router.push('/workloads');
     await router.isReady();
 

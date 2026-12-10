@@ -5,9 +5,9 @@ import { listBackupPolicies } from '@/api/backups';
 import { getWorkspaceSettings } from '@/api/settings';
 import {
   fetchNodeMetricsSeries,
-  fetchOpenIncidentsCount,
   fetchOverviewMetrics,
   fetchReadinessSnapshot,
+  getFleetMetrics,
   type ControlPlaneMetricsSnapshot,
   type MetricsRange,
   type NodeMetricPoint,
@@ -64,6 +64,9 @@ type RuntimeFilter = (typeof RUNTIME_FILTER)[keyof typeof RUNTIME_FILTER];
 type StatusFilter = typeof NODE_STATE.ALL | typeof NODE_STATE.UNHEALTHY | typeof NODE_STATE.ONLINE;
 
 const TREND_RANGES: MetricsRange[] = ['15m', '1h', '6h', '24h'];
+const SERIES_SCOPE = {
+  ALL: 'all',
+} as const;
 
 type OverviewNodeRow = NodeMetricsSummary & {
   mem_pct: number | null;
@@ -76,6 +79,7 @@ const overview = ref<OverviewMetricsResponse | null>(null);
 const workloads = ref<WorkloadSummary[]>([]);
 const seriesPoints = ref<NodeMetricPoint[]>([]);
 const selectedRange = ref<MetricsRange>('15m');
+const selectedSeriesNodeId = ref<string>(SERIES_SCOPE.ALL);
 const promSnap = ref<ControlPlaneMetricsSnapshot | null>(null);
 const openAlerts = ref<number>(0);
 const hasAlertRuleOrChannel = ref(false);
@@ -101,6 +105,19 @@ const asNode = (row: Record<string, unknown>): OverviewNodeRow =>
   row as unknown as OverviewNodeRow;
 
 const nodes = computed<NodeMetricsSummary[]>(() => overview.value?.nodes ?? []);
+const onlineNodes = computed<NodeMetricsSummary[]>(() =>
+  nodes.value.filter((n) => n.status !== NODE_STATE.OFFLINE),
+);
+const selectedSeriesNodeName = computed<string | null>(() => {
+  if (selectedSeriesNodeId.value === SERIES_SCOPE.ALL) return null;
+  return onlineNodes.value.find((n) => n.node_id === selectedSeriesNodeId.value)?.hostname ?? null;
+});
+const saturationTitle = computed<string>(() => {
+  const prefix = selectedRange.value === '15m' ? '15-Minute' : selectedRange.value.toUpperCase();
+  return selectedSeriesNodeName.value
+    ? `${prefix} Saturation · ${selectedSeriesNodeName.value}`
+    : `${prefix} Fleet Saturation`;
+});
 
 function openInspect(node: NodeMetricsSummary): void {
   selectedNode.value = node;
@@ -243,6 +260,52 @@ const columns: TableColumn[] = [
   { key: 'actions', label: 'Actions', align: 'right' },
 ];
 
+async function loadSaturationSeries(
+  range: MetricsRange,
+  signal: AbortSignal,
+  expectedEpoch: number,
+  nodeList: NodeMetricsSummary[],
+): Promise<void> {
+  const availableOnline = nodeList.filter((n) => n.status !== NODE_STATE.OFFLINE);
+  if (availableOnline.length === 0) {
+    if (!signal.aborted && expectedEpoch === seriesEpoch) {
+      selectedSeriesNodeId.value = SERIES_SCOPE.ALL;
+      seriesPoints.value = [];
+    }
+    return;
+  }
+
+  if (
+    selectedSeriesNodeId.value !== SERIES_SCOPE.ALL &&
+    !availableOnline.some((n) => n.node_id === selectedSeriesNodeId.value)
+  ) {
+    selectedSeriesNodeId.value = SERIES_SCOPE.ALL;
+  }
+
+  if (selectedSeriesNodeId.value === SERIES_SCOPE.ALL) {
+    const fleetRes = await getFleetMetrics(
+      range,
+      signal,
+      availableOnline.map((n) => n.node_id),
+    ).catch((err) => {
+      if (isAbortError(err)) throw err;
+      return null;
+    });
+    if (!signal.aborted && expectedEpoch === seriesEpoch) {
+      seriesPoints.value = fleetRes?.data?.points ?? [];
+    }
+    return;
+  }
+
+  const ser = await fetchNodeMetricsSeries(selectedSeriesNodeId.value, range, signal).catch((err) => {
+    if (isAbortError(err)) throw err;
+    return null;
+  });
+  if (!signal.aborted && expectedEpoch === seriesEpoch) {
+    seriesPoints.value = ser?.data?.points ?? [];
+  }
+}
+
 async function syncOverview(isManual = false): Promise<void> {
   activeController?.abort();
   rangeController?.abort();
@@ -255,10 +318,10 @@ async function syncOverview(isManual = false): Promise<void> {
   errorMessage.value = null;
 
   try {
-    const [ovRes, wlRes, alertCount, prom, rulesRes, policiesRes, settingsRes] = await Promise.all([
+    const [ovRes, wlRes, openIncidentsList, prom, rulesRes, policiesRes, settingsRes] = await Promise.all([
       fetchOverviewMetrics(signal),
       listWorkloads({ limit: 100 }, signal).catch(() => null),
-      fetchOpenIncidentsCount(signal).catch(() => 0),
+      app.refreshOpenIncidents({ force: isManual, signal }).catch(() => []),
       fetchReadinessSnapshot(signal),
       auth.isOperatorOrHigher
         ? listAlertRules({ limit: 1 }, signal).catch(() => null)
@@ -272,8 +335,7 @@ async function syncOverview(isManual = false): Promise<void> {
     ]);
     overview.value = ovRes.data;
     if (wlRes?.data?.items) workloads.value = wlRes.data.items;
-    openAlerts.value = alertCount;
-    app.alertCount = alertCount;
+    openAlerts.value = openIncidentsList.length;
     promSnap.value = prom;
     lastSyncIso.value = ovRes.data.checked_at ?? new Date().toISOString();
 
@@ -291,15 +353,7 @@ async function syncOverview(isManual = false): Promise<void> {
     );
     onboardingReady.value = true;
 
-    const firstOnline = ovRes.data.nodes.find((n) => n.status !== NODE_STATE.OFFLINE);
-    if (firstOnline) {
-      const ser = await fetchNodeMetricsSeries(firstOnline.node_id, selectedRange.value, signal).catch(() => null);
-      if (!signal.aborted && mySeriesEpoch === seriesEpoch) {
-        seriesPoints.value = ser?.data?.points ?? [];
-      }
-    } else if (!signal.aborted && mySeriesEpoch === seriesEpoch) {
-      seriesPoints.value = [];
-    }
+    await loadSaturationSeries(selectedRange.value, signal, mySeriesEpoch, ovRes.data.nodes);
   } catch (err) {
     if (isAbortError(err)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Unable to sync fleet overview.';
@@ -309,21 +363,26 @@ async function syncOverview(isManual = false): Promise<void> {
   }
 }
 
-async function handleRangeChange(nextRange: MetricsRange): Promise<void> {
-  selectedRange.value = nextRange;
+async function reloadSeriesOnly(): Promise<void> {
   rangeController?.abort();
   const mySeriesEpoch = ++seriesEpoch;
-  const firstOnline = overview.value?.nodes.find((n) => n.status !== NODE_STATE.OFFLINE);
-  if (!firstOnline) {
-    seriesPoints.value = [];
-    return;
-  }
   const reqCtrl = new AbortController();
   rangeController = reqCtrl;
-  const ser = await fetchNodeMetricsSeries(firstOnline.node_id, nextRange, reqCtrl.signal).catch(() => null);
-  if (!reqCtrl.signal.aborted && mySeriesEpoch === seriesEpoch && ser?.data?.points) {
-    seriesPoints.value = ser.data.points;
+  try {
+    await loadSaturationSeries(selectedRange.value, reqCtrl.signal, mySeriesEpoch, nodes.value);
+  } catch (err) {
+    if (isAbortError(err)) return;
   }
+}
+
+async function handleRangeChange(nextRange: MetricsRange): Promise<void> {
+  selectedRange.value = nextRange;
+  await reloadSeriesOnly();
+}
+
+async function handleSeriesNodeChange(event: Event): Promise<void> {
+  selectedSeriesNodeId.value = (event.target as HTMLSelectElement).value || SERIES_SCOPE.ALL;
+  await reloadSeriesOnly();
 }
 
 onMounted(() => {
@@ -383,9 +442,24 @@ onUnmounted(() => {
         :range="selectedRange"
         :ranges="TREND_RANGES"
         :window-label="selectedRange"
-        :title="selectedRange === '15m' ? '15-Minute Fleet Saturation' : `${selectedRange.toUpperCase()} Fleet Saturation`"
+        :title="saturationTitle"
         @update:range="handleRangeChange"
-      />
+      >
+        <template #controls>
+          <select
+            :value="selectedSeriesNodeId"
+            class="select select-sm saturation-node-select font-mono"
+            aria-label="Saturation chart node scope"
+            data-testid="overview-saturation-node-select"
+            @change="handleSeriesNodeChange"
+          >
+            <option :value="SERIES_SCOPE.ALL">All Online Nodes (Fleet Avg)</option>
+            <option v-for="n in onlineNodes" :key="n.node_id" :value="n.node_id">
+              {{ n.hostname }}
+            </option>
+          </select>
+        </template>
+      </SaturationTrendsCanvas>
       <FleetHostMapCard :nodes="nodes" :loading="loading" @inspect="openInspect" />
     </div>
 
@@ -479,10 +553,7 @@ onUnmounted(() => {
       </template>
 
       <template #cell-mem_used_bytes="{ row }">
-        <div class="table-meter-stack">
-          <span class="meter-readout text-right font-mono tabular-nums">
-            {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
-          </span>
+        <div class="table-meter-cell table-meter-cell-mem">
           <MetricBar
             :value="asNode(row).mem_pct"
             :tone="(asNode(row).mem_pct ?? 0) >= 70 ? 'auto' : 'emerald'"
@@ -490,6 +561,9 @@ onUnmounted(() => {
             :segments="6"
             :show-value="false"
           />
+          <span class="meter-readout meter-readout-mem font-mono tabular-nums">
+            {{ asNode(row).status === NODE_STATE.OFFLINE ? '--' : formatMemoryPair(asNode(row).mem_used_bytes, asNode(row).mem_total_bytes) }}
+          </span>
         </div>
       </template>
 
@@ -610,8 +684,10 @@ onUnmounted(() => {
 .sub-id-row { display: inline-flex; align-items: center; gap: 8px; }
 .sub-id { font-size: 11px; color: var(--text-muted); }
 .table-meter-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; width: 144px; margin-left: auto; }
-.table-meter-stack { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 156px; margin-left: auto; }
-.meter-readout { min-width: 46px; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; }
+.table-meter-cell-mem { width: 196px; }
+.meter-readout { min-width: 46px; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; text-align: right; }
+.meter-readout-mem { min-width: 98px; }
+.saturation-node-select { width: auto; min-width: 190px; max-width: 240px; }
 .row-actions, .m-card-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .m-card-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }

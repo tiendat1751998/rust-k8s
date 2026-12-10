@@ -49,6 +49,14 @@ export interface ListTracesParams {
   q?: string;
   limit?: number;
   cursor?: string;
+  include_internal?: boolean;
+}
+
+export function formatShortTraceId(traceId: string | null | undefined): string {
+  const clean = (traceId ?? '').trim();
+  if (!clean) return '--';
+  if (clean.length <= 16) return clean;
+  return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
 }
 
 export interface WaterfallRow {
@@ -85,6 +93,7 @@ export async function listOtelTraces(
     qs.set('limit', String(Math.min(100, Math.max(1, Math.trunc(params.limit)))));
   }
   if (params.cursor?.trim()) qs.set('cursor', params.cursor.trim());
+  qs.set('include_internal', params.include_internal ? 'true' : 'false');
   const suffix = qs.toString();
   return apiClient.request<TraceSummaryDto[]>(
     `/api/v1/logs/traces${suffix ? `?${suffix}` : ''}`,

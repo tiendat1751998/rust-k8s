@@ -17,10 +17,11 @@ use std::time::Duration;
 
 #[cfg(feature = "test-support")]
 use common::{
-    AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeStackActionRequest,
-    ContainerEnvSecret, ContainerMountSpec, ContainerPortBinding, CreateContainerRequest,
-    DOCKER_RECREATE_BACKUP_SUFFIX, DockerMountKind, DockerPortProtocol, DockerPullPolicy,
-    DockerRestartPolicy, EphemeralRegistryAuth, ErrorCode, FrameKind, MAX_COMPOSE_DEPLOY_LOG_BYTES,
+    AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeServiceStatus,
+    ComposeStackActionRequest, ComposeStackActionResult, ContainerEnvSecret, ContainerMountSpec,
+    ContainerPortBinding, CreateContainerRequest, DOCKER_RECREATE_BACKUP_SUFFIX, DockerMountKind,
+    DockerPortProtocol, DockerPullPolicy, DockerRestartPolicy, EphemeralRegistryAuth, ErrorCode,
+    FrameKind, MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES,
     MAX_TUNNEL_FRAME_BYTES, RecreateContainerRequest, RpcResponse, TerminalStreamFrame,
     TunnelFrame,
 };
@@ -30,6 +31,10 @@ use k8s_agent::config::{
 };
 #[cfg(feature = "test-support")]
 use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler, StreamRegistry};
+#[cfg(feature = "test-support")]
+use k8s_agent::docker_compose_cli::{
+    collect_dotenv_secret_values, enforce_compose_response_frame_cap,
+};
 #[cfg(feature = "test-support")]
 use k8s_agent::docker_ops::DockerOps;
 #[cfg(feature = "test-support")]
@@ -1646,4 +1651,366 @@ fn main() {{
         }
     ));
     assert!(!stacks_dir.join("blocked-stack").exists());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn review_regressions_compose_ssrf_dotenv_comments_symlink_and_6x_escaped_frame_cap() {
+    use std::collections::BTreeSet;
+
+    let tmp = TempDirGuard::new("m3_review_compose_reg");
+    let stacks_dir = tmp.path().join("stacks");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // P2 #2: `.env` inline `# comment` stripping for both unquoted and quoted lines.
+    let unquoted_sec = format!("{}{}", concat!("unq_", "sec_"), "11223344");
+    let quoted_sec = format!("{}{}", concat!("qtd_", "sec_"), "55667788");
+    let single_sec = format!("{}{}", concat!("sng_", "sec_"), "99001122");
+    let dotenv_with_comments = format!(
+        "PLAIN_KEY={unquoted_sec} # prod comment\nQUOTED_KEY=\"{quoted_sec}\" # trailing\nSINGLE_KEY='{single_sec}' # single\n"
+    );
+    let mut extracted = BTreeSet::new();
+    collect_dotenv_secret_values(&dotenv_with_comments, &mut extracted);
+    assert!(extracted.contains(&unquoted_sec), "got {extracted:?}");
+    assert!(extracted.contains(&quoted_sec), "got {extracted:?}");
+    assert!(extracted.contains(&single_sec), "got {extracted:?}");
+
+    // P1 #7: 6x JSON-escaped output + large services list must iteratively fit MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES!
+    let mut escaped_res = ComposeStackActionResult {
+        stack_name: "demo-stack".to_owned(),
+        action: ComposeActionKind::Logs,
+        status: ComposeDeployStatus::Succeeded,
+        exit_code: 0,
+        output: "\x01".repeat(MAX_COMPOSE_DEPLOY_LOG_BYTES),
+        truncated: false,
+        services: (0..40)
+            .map(|i| ComposeServiceStatus {
+                service: format!("svc-{i}"),
+                container_name: format!("demo-svc-{i}-1"),
+                container_id: Some(format!("cid-{i:04}")),
+                image: "nginx:1.27".to_owned(),
+                state: "running".to_owned(),
+                status: "Up 10m".to_owned(),
+                ports: vec!["8080:80/tcp".to_owned()],
+                health: None,
+            })
+            .collect(),
+        compose_sha256: None,
+        duration_ms: 10,
+    };
+    enforce_compose_response_frame_cap(&mut escaped_res);
+    assert!(escaped_res.truncated);
+    let encoded_len = serde_json::to_vec(&escaped_res).unwrap().len();
+    assert!(
+        encoded_len <= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES,
+        "encoded {encoded_len} exceeded {MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES}"
+    );
+    let frame = TunnelFrame::encode_rpc_response(&RpcResponse {
+        id: Uuid::new_v4(),
+        resp: AgentResponse::ComposeStackResult(escaped_res),
+    })
+    .unwrap();
+    assert!(frame.decode_rpc_response().is_ok());
+
+    // P1 #7b: Oversized services/ports list even with empty output must also iteratively fit frame cap.
+    let mut huge_svcs_res = ComposeStackActionResult {
+        stack_name: "demo-stack".to_owned(),
+        action: ComposeActionKind::Ps,
+        status: ComposeDeployStatus::Succeeded,
+        exit_code: 0,
+        output: String::new(),
+        truncated: false,
+        services: (0..64)
+            .map(|i| ComposeServiceStatus {
+                service: format!("svc-{i}"),
+                container_name: format!("demo-svc-{i}-1"),
+                container_id: Some(format!("cid-{i:04}")),
+                image: "nginx:1.27".to_owned(),
+                state: "running".to_owned(),
+                status: "Up 10m".to_owned(),
+                ports: vec!["\x01".repeat(120); 64],
+                health: None,
+            })
+            .collect(),
+        compose_sha256: None,
+        duration_ms: 10,
+    };
+    enforce_compose_response_frame_cap(&mut huge_svcs_res);
+    assert!(huge_svcs_res.truncated);
+    assert!(
+        serde_json::to_vec(&huge_svcs_res).unwrap().len() <= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES
+    );
+
+    // P1 #4: Compose image SSRF (IMDS IP 169.254.169.254) rejected BEFORE writing stack dir or invoking docker!
+    let cfg = agent_cfg_for_dir(&stacks_dir, &[]);
+    let dispatcher = AgentDispatcher::from_config(&cfg);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    let ssrf_yaml = "services:\n  web:\n    image: 169.254.169.254/latest/meta-data:latest\n";
+    let ssrf_resp = dispatcher
+        .handle_command_with_context(
+            1,
+            AgentCommand::ComposeStackAction(Box::new(ComposeStackActionRequest {
+                stack_name: "ssrf-stack".to_owned(),
+                action: ComposeActionKind::Up,
+                compose_yaml: Some(ssrf_yaml.to_owned()),
+                env_dotenv: None,
+                clear_env: false,
+                remove_volumes: false,
+                service: None,
+                tail_lines: None,
+                registries: Vec::new(),
+            })),
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(
+        matches!(
+            ssrf_resp,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput | ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected SSRF image rejected, got {ssrf_resp:?}"
+    );
+    assert!(!stacks_dir.join("ssrf-stack").exists());
+
+    // P1 #5: Non-regular `.env` (directory or symlink) on `Logs` must FAIL CLOSED (Forbidden), never silently ignored!
+    let logs_stack_dir = stacks_dir.join("logs-bad-env");
+    fs::create_dir_all(&logs_stack_dir).unwrap();
+    fs::write(
+        logs_stack_dir.join("compose.yml"),
+        "services:\n  web:\n    image: nginx:1.27\n",
+    )
+    .unwrap();
+    // On Unix create an actual symlink `.env -> /etc/hosts`; on Windows create a directory `.env` (both fail `is_file() && !is_symlink()`!).
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hosts", logs_stack_dir.join(".env")).unwrap();
+    #[cfg(not(unix))]
+    fs::create_dir(logs_stack_dir.join(".env")).unwrap();
+
+    let bad_env_logs = dispatcher
+        .handle_command_with_context(
+            2,
+            AgentCommand::ComposeStackAction(Box::new(ComposeStackActionRequest {
+                stack_name: "logs-bad-env".to_owned(),
+                action: ComposeActionKind::Logs,
+                compose_yaml: None,
+                env_dotenv: None,
+                clear_env: false,
+                remove_volumes: false,
+                service: None,
+                tail_lines: Some(50),
+                registries: Vec::new(),
+            })),
+            tx,
+            &streams,
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_env_logs,
+            AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "expected Forbidden on non-regular/symlink .env during Logs, got {bad_env_logs:?}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_blocks() {
+    let tmp = TempDirGuard::new("m3_review_recreate_reg");
+
+    // P1 #6c: Container with NetworkMode="default" + networks={"bridge": ..., "app-net": ...}
+    // must NOT place "bridge" into secondary_networks!
+    {
+        let (addr, state) = spawn_loopback_docker().await;
+        {
+            let mut guard = state.lock().unwrap();
+            let old_id = "orig-1122334455667788".to_owned();
+            let mut networks = HashMap::new();
+            networks.insert("bridge".to_owned(), json!({ "IPAddress": "172.17.0.2" }));
+            networks.insert(
+                "app-net".to_owned(),
+                json!({ "Aliases": ["app-alias", &old_id[..12]] }),
+            );
+            guard.containers.push(EngineContainer {
+                id: old_id.clone(),
+                name: "bridge-multi".to_owned(),
+                image: "nginx:1.27".to_owned(),
+                running: true,
+                exit_code: 0,
+                hostname: old_id[..12].to_owned(),
+                env: Vec::new(),
+                labels: HashMap::new(),
+                host_config: json!({
+                    "Privileged": false,
+                    "NetworkMode": "default",
+                }),
+                networks,
+                cmd: Vec::new(),
+                entrypoint: Vec::new(),
+            });
+        }
+
+        let docker =
+            DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+                .unwrap();
+        let cfg = agent_cfg_for_dir(&tmp.path().join("stacks_bridge"), &[]);
+        let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+        let (tx, _rx) = mpsc::channel(8);
+        let streams = StreamRegistry::standalone();
+
+        let resp = dispatcher
+            .handle_command_with_context(
+                1,
+                AgentCommand::RecreateContainer(RecreateContainerRequest {
+                    container_id: "orig-1122334455667788".to_owned(),
+                    new_image: None,
+                    pull_image: false,
+                    stop_timeout_secs: 5,
+                    registry: None,
+                }),
+                tx,
+                &streams,
+            )
+            .await;
+        match resp {
+            AgentResponse::ContainerRecreated(res) => {
+                assert!(res.recreated, "expected recreated=true: {res:?}");
+            }
+            other => panic!("expected ContainerRecreated, got {other:?}"),
+        }
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .connect_calls
+                .iter()
+                .any(|(net, _, _)| net == "bridge"),
+            "bridge must NOT be connected as a secondary network: {:?}",
+            guard.connect_calls
+        );
+        assert!(
+            guard
+                .connect_calls
+                .iter()
+                .any(|(net, _, _)| net == "app-net"),
+            "app-net must be connected as secondary network: {:?}",
+            guard.connect_calls
+        );
+    }
+
+    // P1 #6a & P0 #2: Recreate rejects pid_mode: "container:...", volumes_from, cgroupns_mode: "host",
+    // device_cgroup_rules, device_requests, and seccomp=/host/path BEFORE touching running container!
+    for (idx, bad_hc) in [
+        json!({ "Privileged": false, "PidMode": "container:other" }),
+        json!({ "Privileged": false, "IpcMode": "container:other" }),
+        json!({ "Privileged": false, "VolumesFrom": ["other:rw"] }),
+        json!({ "Privileged": false, "CgroupnsMode": "host" }),
+        json!({ "Privileged": false, "DeviceCgroupRules": ["c 1:3 rwm"] }),
+        json!({ "Privileged": false, "DeviceRequests": [{ "Driver": "nvidia", "Count": -1 }] }),
+        json!({ "Privileged": false, "SecurityOpt": ["seccomp=/etc/seccomp.json"] }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (addr, state) = spawn_loopback_docker().await;
+        seed_running_container(&state, bad_hc);
+        let docker =
+            DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+                .unwrap();
+        let cfg = agent_cfg_for_dir(&tmp.path().join(format!("stacks_esc_{idx}")), &[]);
+        let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+        let (tx, _rx) = mpsc::channel(8);
+        let streams = StreamRegistry::standalone();
+
+        let resp = dispatcher
+            .handle_command_with_context(
+                10 + idx as u64,
+                AgentCommand::RecreateContainer(RecreateContainerRequest {
+                    container_id: "orig-1122334455667788".to_owned(),
+                    new_image: None,
+                    pull_image: false,
+                    stop_timeout_secs: 5,
+                    registry: None,
+                }),
+                tx,
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput | ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "case {idx} must be rejected before stop, got {resp:?}"
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.stop_calls.load(Ordering::SeqCst), 0);
+        assert!(guard.containers[0].running);
+    }
+
+    // P1 #6b: Non-ASCII inspect container ID must be rejected cleanly without UTF-8 slicing panic.
+    {
+        let (addr, state) = spawn_loopback_docker().await;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.containers.push(EngineContainer {
+                id: "ééééééééééééé".to_owned(),
+                name: "unicode-id-ctr".to_owned(),
+                image: "nginx:1.27".to_owned(),
+                running: true,
+                exit_code: 0,
+                hostname: "unicode-host".to_owned(),
+                env: Vec::new(),
+                labels: HashMap::new(),
+                host_config: json!({ "Privileged": false }),
+                networks: HashMap::new(),
+                cmd: Vec::new(),
+                entrypoint: Vec::new(),
+            });
+        }
+        let docker =
+            DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+                .unwrap();
+        let cfg = agent_cfg_for_dir(&tmp.path().join("stacks_non_ascii_id"), &[]);
+        let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+        let (tx, _rx) = mpsc::channel(8);
+        let streams = StreamRegistry::standalone();
+
+        let resp = dispatcher
+            .handle_command_with_context(
+                99,
+                AgentCommand::RecreateContainer(RecreateContainerRequest {
+                    container_id: "unicode-id-ctr".to_owned(),
+                    new_image: None,
+                    pull_image: false,
+                    stop_timeout_secs: 5,
+                    registry: None,
+                }),
+                tx,
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    ..
+                }
+            ),
+            "expected InvalidInput for non-ASCII inspect id, got {resp:?}"
+        );
+    }
 }

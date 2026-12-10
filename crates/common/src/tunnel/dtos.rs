@@ -229,7 +229,8 @@ pub(super) fn valid_pty(cols: u16, rows: u16) -> bool {
     (1..=500).contains(&cols) && (1..=500).contains(&rows)
 }
 
-pub(crate) fn valid_docker_ident(s: &str) -> bool {
+/// Validates a strictly ASCII Docker identifier (`[A-Za-z0-9_.:-]{1,128}`, no leading `-` or `..`).
+pub fn valid_docker_ident(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s != "."
         && !s.starts_with('-')

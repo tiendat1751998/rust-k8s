@@ -1,7 +1,6 @@
 //! `bollard` Docker image list/pull/remove/prune operations with ephemeral in-memory registry auth.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use common::{AgentResponse, DockerImageDto, DockerPruneReport, EphemeralRegistry
 use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 
+pub use crate::docker_ops::extract_image_registry_host;
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
 
@@ -51,75 +51,6 @@ pub(crate) fn canonical_image_ref(image: &str) -> String {
     } else {
         format!("{repo}:{tag}")
     }
-}
-
-/// Extracts the registry host[:port] from an image reference, handling IPv6 brackets and rejecting malformed/SSRF forms.
-pub fn extract_image_registry_host(image: &str) -> Result<&str, String> {
-    let trimmed = image.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("invalid image reference".to_owned());
-    }
-    if trimmed.contains("://")
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
-    {
-        return Err("image reference must not contain URL scheme, query, or fragment".to_owned());
-    }
-    let name_part = match trimmed.split_once('@') {
-        Some((name, digest)) => {
-            if name.is_empty() || digest.is_empty() || digest.contains('@') {
-                return Err("invalid image digest reference".to_owned());
-            }
-            name
-        }
-        None => trimmed,
-    };
-
-    if let Some((first, rest)) = name_part.split_once('/') {
-        if first.is_empty() || rest.is_empty() || first.contains('@') {
-            return Err("invalid image registry reference".to_owned());
-        }
-        if first.starts_with('[') {
-            let Some(close_idx) = first.find(']') else {
-                return Err("unclosed IPv6 bracket in image registry host".to_owned());
-            };
-            if close_idx <= 1 || first[1..close_idx].contains('[') {
-                return Err("invalid IPv6 bracket syntax in image registry host".to_owned());
-            }
-            let suffix = &first[close_idx + 1..];
-            if !suffix.is_empty()
-                && (!suffix.starts_with(':')
-                    || suffix.len() < 2
-                    || !suffix[1..].bytes().all(|b| b.is_ascii_digit()))
-            {
-                return Err("invalid port syntax in IPv6 image registry host".to_owned());
-            }
-            return Ok(first);
-        }
-        if first.contains('[') || first.contains(']') {
-            return Err("invalid bracket syntax in image registry host".to_owned());
-        }
-        if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost") {
-            return Ok(first);
-        }
-        return Ok("docker.io");
-    }
-
-    if name_part.contains('[') || name_part.contains(']') || name_part.matches(':').count() > 1 {
-        return Err("invalid bare image reference syntax".to_owned());
-    }
-    let bare_repo = name_part.split(':').next().unwrap_or(name_part);
-    if bare_repo.parse::<IpAddr>().is_ok() || common::is_blocked_domain(bare_repo) {
-        return Err(format!(
-            "SSRF guard blocked bare image repository '{bare_repo}'"
-        ));
-    }
-    Ok("docker.io")
 }
 
 /// Matches `image`'s registry host against the provided `EphemeralRegistryAuth` list.

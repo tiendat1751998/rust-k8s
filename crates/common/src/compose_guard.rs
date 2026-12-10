@@ -27,6 +27,8 @@ const MAX_COMPOSE_GUARD_NETWORKS: usize = 32;
 pub struct ValidatedComposeReport {
     /// Sorted unique service names declared under `services:`.
     pub service_names: Vec<String>,
+    /// Sorted unique service `image` references declared under `services:`.
+    pub images: Vec<String>,
     /// Sorted unique absolute host bind-mount source paths requiring `AGENT_ALLOWED_VOLUME_ROOTS` confinement.
     pub bind_sources: Vec<String>,
 }
@@ -80,6 +82,10 @@ pub fn contains_compose_interpolation(raw: &str) -> bool {
     false
 }
 
+fn contains_forbidden_dollar(raw: &str) -> bool {
+    raw.contains('$')
+}
+
 /// Parses and validates a Docker Compose v2 YAML/JSON document fail-closed against host escape vectors.
 pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeReport, DomainError> {
     let root = parse_compose_yaml_subset(yaml)?;
@@ -121,6 +127,7 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
     }
 
     let mut service_names = BTreeSet::new();
+    let mut images = BTreeSet::new();
     let mut bind_sources = BTreeSet::new();
 
     for (svc_name, svc_val) in services_map {
@@ -134,12 +141,13 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
                 "compose service '{svc_name}' must be a YAML mapping"
             )));
         };
-        validate_service_security(svc_name, svc_obj, &mut bind_sources)?;
+        validate_service_security(svc_name, svc_obj, &mut images, &mut bind_sources)?;
         service_names.insert(svc_name.clone());
     }
 
     Ok(ValidatedComposeReport {
         service_names: service_names.into_iter().collect(),
+        images: images.into_iter().collect(),
         bind_sources: bind_sources.into_iter().collect(),
     })
 }
@@ -204,9 +212,9 @@ fn validate_top_level_volumes(val: &Value) -> Result<(), DomainError> {
                         "compose volume '{vol_name}' driver must be a string"
                     )));
                 };
-                if contains_compose_interpolation(drv_str) {
+                if contains_forbidden_dollar(drv_str) {
                     return Err(bad_compose(format!(
-                        "compose volume '{vol_name}' forbids variable interpolation in driver"
+                        "compose volume '{vol_name}' forbids '$' or variable interpolation in driver"
                     )));
                 }
                 validate_volume_driver(Some(drv_str)).map_err(bad_compose)?;
@@ -255,9 +263,9 @@ fn validate_top_level_networks(val: &Value) -> Result<(), DomainError> {
                     "compose network '{net_name}' driver must be a string"
                 )));
             };
-            if contains_compose_interpolation(drv_str) {
+            if contains_forbidden_dollar(drv_str) {
                 return Err(bad_compose(format!(
-                    "compose network '{net_name}' forbids variable interpolation in driver"
+                    "compose network '{net_name}' forbids '$' or variable interpolation in driver"
                 )));
             }
             validate_network_driver(Some(drv_str)).map_err(bad_compose)?;
@@ -269,14 +277,20 @@ fn validate_top_level_networks(val: &Value) -> Result<(), DomainError> {
 fn validate_service_security(
     svc_name: &str,
     svc: &Map<String, Value>,
+    images: &mut BTreeSet<String>,
     bind_sources: &mut BTreeSet<String>,
 ) -> Result<(), DomainError> {
     for forbidden_key in [
         "build",
         "extends",
         "env_file",
+        "label_file",
         "volumes_from",
         "device_cgroup_rules",
+        "gpus",
+        "credential_spec",
+        "group_add",
+        "runtime",
     ] {
         if svc.contains_key(forbidden_key) {
             return Err(bad_compose(format!(
@@ -285,31 +299,30 @@ fn validate_service_security(
         }
     }
 
+    // Block GPU / PCI device reservations nested under deploy.resources.reservations.devices.
+    if let Some(deploy_val) = svc.get("deploy")
+        && !deploy_val.is_null()
+    {
+        validate_deploy_device_reservations(svc_name, deploy_val)?;
+    }
+
     let Some(image) = svc.get("image").and_then(Value::as_str) else {
         return Err(bad_compose(format!(
             "compose service '{svc_name}' must declare a non-empty string 'image'"
         )));
     };
-    let img_trimmed = image.trim();
-    if img_trimmed.is_empty()
-        || img_trimmed.len() > 512
-        || img_trimmed.chars().any(char::is_control)
-    {
-        return Err(bad_compose(format!(
-            "compose service '{svc_name}' has invalid image reference"
-        )));
-    }
+    let img_trimmed = validate_compose_service_image(svc_name, image)?;
+    images.insert(img_trimmed.to_owned());
 
-    // privileged: fail-closed — only absent, null, or explicit false allowed (no interpolation).
+    // privileged: fail-closed — only absent, null, or explicit false allowed (no '$').
     if let Some(priv_val) = svc.get("privileged") {
         match priv_val {
             Value::Null | Value::Bool(false) => {}
             Value::String(s)
-                if !contains_compose_interpolation(s) && s.trim().eq_ignore_ascii_case("false") => {
-            }
+                if !contains_forbidden_dollar(s) && s.trim().eq_ignore_ascii_case("false") => {}
             _ => {
                 return Err(bad_compose(format!(
-                    "compose service '{svc_name}' forbids privileged mode or interpolation in 'privileged'"
+                    "compose service '{svc_name}' forbids privileged mode or '$' in 'privileged'"
                 )));
             }
         }
@@ -325,9 +338,9 @@ fn validate_service_security(
                     "compose service '{svc_name}' field '{ns_field}' must be a string"
                 )));
             };
-            if contains_compose_interpolation(ns_str) {
+            if contains_forbidden_dollar(ns_str) {
                 return Err(bad_compose(format!(
-                    "compose service '{svc_name}' forbids variable interpolation in '{ns_field}'"
+                    "compose service '{svc_name}' forbids '$' or variable interpolation in '{ns_field}'"
                 )));
             }
             let norm = ns_str.trim().to_ascii_lowercase();
@@ -356,7 +369,7 @@ fn validate_service_security(
         }
     }
 
-    // security_opt: block unconfined / label:disable / interpolation.
+    // security_opt: block unconfined / label:disable / spc_t / custom seccomp or apparmor / '$'.
     if let Some(sec_val) = svc.get("security_opt")
         && !sec_val.is_null()
     {
@@ -371,14 +384,14 @@ fn validate_service_security(
                     "compose service '{svc_name}' security_opt entries must be strings"
                 )));
             };
-            if contains_compose_interpolation(s) {
+            if contains_forbidden_dollar(s) {
                 return Err(bad_compose(format!(
-                    "compose service '{svc_name}' forbids variable interpolation in security_opt"
+                    "compose service '{svc_name}' forbids '$' or variable interpolation in security_opt"
                 )));
             }
             if is_unsafe_security_opt(s) {
                 return Err(bad_compose(format!(
-                    "compose service '{svc_name}' forbids unconfined security_opt '{s}'"
+                    "compose service '{svc_name}' forbids unsafe security_opt '{s}'"
                 )));
             }
         }
@@ -428,10 +441,116 @@ fn validate_service_security(
     Ok(())
 }
 
-/// Returns `true` for unconfined or disabled Linux security profile options.
+fn validate_deploy_device_reservations(
+    svc_name: &str,
+    deploy_val: &Value,
+) -> Result<(), DomainError> {
+    let Some(deploy_obj) = deploy_val.as_object() else {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' deploy must be a YAML mapping"
+        )));
+    };
+    let Some(res_val) = deploy_obj.get("resources") else {
+        return Ok(());
+    };
+    if res_val.is_null() {
+        return Ok(());
+    }
+    let Some(res_obj) = res_val.as_object() else {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' deploy.resources must be a YAML mapping"
+        )));
+    };
+    let Some(rsv_val) = res_obj.get("reservations") else {
+        return Ok(());
+    };
+    if rsv_val.is_null() {
+        return Ok(());
+    }
+    let Some(rsv_obj) = rsv_val.as_object() else {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' deploy.resources.reservations must be a YAML mapping"
+        )));
+    };
+    if let Some(dev_val) = rsv_obj.get("devices")
+        && !dev_val.is_null()
+    {
+        let is_empty_arr = dev_val.as_array().is_some_and(Vec::is_empty);
+        if !is_empty_arr {
+            return Err(bad_compose(format!(
+                "compose service '{svc_name}' forbids non-empty deploy.resources.reservations.devices"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_compose_service_image<'a>(
+    svc_name: &str,
+    image: &'a str,
+) -> Result<&'a str, DomainError> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains("://")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+    {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' has invalid image reference"
+        )));
+    }
+    let name_part = trimmed.split_once('@').map_or(trimmed, |(name, _)| name);
+    let host_or_repo = match name_part.split_once('/') {
+        Some((first_seg, _)) => first_seg,
+        None => name_part
+            .split_once(':')
+            .map_or(name_part, |(repo, _)| repo),
+    };
+    if host_or_repo.is_empty() || contains_forbidden_dollar(host_or_repo) {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' forbids '$' or variable interpolation in image registry/repository prefix"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Returns `true` for unconfined, disabled, SELinux super-privileged (`spc_t`/`unconfined_t`),
+/// custom `seccomp` (anything except `default`), or custom `apparmor` (anything except `docker-default`)
+/// security options, stripping all Unicode and ASCII whitespace before matching.
 pub fn is_unsafe_security_opt(raw: &str) -> bool {
-    let norm = raw.trim().to_ascii_lowercase().replace(' ', "");
-    norm.contains("unconfined") || norm.contains("label:disable") || norm.contains("label=disable")
+    let norm: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if norm.is_empty()
+        || norm.contains("unconfined")
+        || norm.contains("label:disable")
+        || norm.contains("label=disable")
+        || norm.contains("spc_t")
+        || norm.contains("unconfined_t")
+    {
+        return true;
+    }
+    if let Some(profile) = norm
+        .strip_prefix("seccomp:")
+        .or_else(|| norm.strip_prefix("seccomp="))
+        && profile != "default"
+    {
+        return true;
+    }
+    if let Some(profile) = norm
+        .strip_prefix("apparmor:")
+        .or_else(|| norm.strip_prefix("apparmor="))
+        && profile != "docker-default"
+    {
+        return true;
+    }
+    false
 }
 
 fn validate_service_volume_entry(
@@ -459,9 +578,9 @@ fn validate_short_volume_spec(
             "compose service '{svc_name}' has invalid volume mount '{spec}'"
         )));
     }
-    if contains_compose_interpolation(trimmed) {
+    if contains_forbidden_dollar(trimmed) {
         return Err(bad_compose(format!(
-            "compose service '{svc_name}' forbids variable interpolation in volume mount '{spec}'"
+            "compose service '{svc_name}' forbids '$' or variable interpolation in volume mount '{spec}'"
         )));
     }
     let Some((src, rest)) = trimmed.split_once(':') else {
@@ -503,9 +622,9 @@ fn validate_long_volume_spec(
             "compose service '{svc_name}' volume missing 'type'"
         ))
     })?;
-    if contains_compose_interpolation(raw_type) {
+    if contains_forbidden_dollar(raw_type) {
         return Err(bad_compose(format!(
-            "compose service '{svc_name}' forbids variable interpolation in volume 'type'"
+            "compose service '{svc_name}' forbids '$' or variable interpolation in volume 'type'"
         )));
     }
     let mount_type = LongMountType::parse(raw_type)?;
@@ -515,9 +634,9 @@ fn validate_long_volume_spec(
             "compose service '{svc_name}' volume missing 'target'"
         ))
     })?;
-    if contains_compose_interpolation(target) {
+    if contains_forbidden_dollar(target) {
         return Err(bad_compose(format!(
-            "compose service '{svc_name}' forbids variable interpolation in volume 'target'"
+            "compose service '{svc_name}' forbids '$' or variable interpolation in volume 'target'"
         )));
     }
     validate_container_target_path(target)
@@ -526,9 +645,9 @@ fn validate_long_volume_spec(
     let source_opt = match obj.get("source") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
-            if contains_compose_interpolation(s) {
+            if contains_forbidden_dollar(s) {
                 return Err(bad_compose(format!(
-                    "compose service '{svc_name}' forbids variable interpolation in volume 'source'"
+                    "compose service '{svc_name}' forbids '$' or variable interpolation in volume 'source'"
                 )));
             }
             Some(s.as_str())
@@ -575,6 +694,11 @@ fn is_named_volume_source(src: &str) -> bool {
 }
 
 fn validate_compose_bind_source(svc_name: &str, src: &str) -> Result<(), DomainError> {
+    if contains_forbidden_dollar(src) {
+        return Err(bad_compose(format!(
+            "compose service '{svc_name}' forbids '$' in bind mount source '{src}'"
+        )));
+    }
     if src == "."
         || src == ".."
         || src.starts_with("./")

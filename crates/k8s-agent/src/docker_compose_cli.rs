@@ -18,8 +18,8 @@ use common::{
     ComposeStackActionRequest, ComposeStackActionResult, DEFAULT_COMPOSE_LOG_TAIL_LINES,
     DOCKER_COMPOSE_SECRET_FILE_MODE, EphemeralRegistryAuth, ErrorCode, InStreamRedactor,
     MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES, MAX_COMPOSE_LOG_TAIL_LINES,
-    MAX_COMPOSE_SERVICES, MAX_COMPOSE_YAML_BYTES, MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, sha256_hex,
-    validate_compose_yaml_security, validate_safe_bind_source,
+    MAX_COMPOSE_SERVICES, MAX_COMPOSE_YAML_BYTES, MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES,
+    ValidatedComposeReport, sha256_hex, validate_compose_yaml_security, validate_safe_bind_source,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
@@ -30,7 +30,6 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::backup::BackupExecError;
 use crate::backup::path_jail::validate_contained_path;
 #[cfg(unix)]
 use crate::config::docker_compose::COMPOSE_SAFE_PATH_UNIX;
@@ -39,7 +38,10 @@ use crate::config::docker_compose::{
     verify_existing_ancestors_symlink_free,
 };
 use crate::config::{AgentConfig, DockerComposeAgentConfig};
-use crate::docker_ops::validate_registry_auth;
+use crate::docker_ops::{
+    extract_compose_image_registry_host, map_path_jail_err, truncate_utf8_bytes,
+    validate_registry_auth, validate_registry_ssrf,
+};
 
 const MIN_LITERAL_SECRET_LEN: usize = 4;
 
@@ -84,11 +86,17 @@ impl DockerComposeRunner {
             }
         }
 
-        // Validate compose YAML security & bind-mount confinement BEFORE touching disk.
-        if let Some(ref yaml) = req.compose_yaml
-            && let Err(resp) = validate_yaml_and_binds(yaml, &self.allowed_volume_roots)
-        {
-            return *resp;
+        // Validate compose YAML security, bind-mount confinement, and image registry SSRF BEFORE touching disk.
+        if let Some(ref yaml) = req.compose_yaml {
+            let report = match validate_yaml_and_binds(yaml, &self.allowed_volume_roots) {
+                Ok(r) => r,
+                Err(resp) => return *resp,
+            };
+            if matches!(req.action, ComposeActionKind::Up | ComposeActionKind::Pull)
+                && let Err(resp) = validate_compose_images_ssrf(&report.images).await
+            {
+                return *resp;
+            }
         }
 
         // Strict deadlock-free lock ordering: per-stack tokio::Mutex -> global compose_sem.
@@ -136,6 +144,15 @@ impl DockerComposeRunner {
                 };
             }
         };
+
+        // Defense-in-depth: also enforce image SSRF on pre-existing disk compose.yml for Up/Pull.
+        if req.compose_yaml.is_none()
+            && matches!(req.action, ComposeActionKind::Up | ComposeActionKind::Pull)
+            && let Err(resp) = validate_compose_images_ssrf(&prepared.disk_images).await
+        {
+            drop(prepared.docker_config_dir);
+            return *resp;
+        }
 
         let docker_bin = self.docker_program().to_owned();
         let args = build_compose_args(&req, &prepared.stack_dir, &prepared.compose_file);
@@ -234,6 +251,7 @@ struct PreparedComposeWorkspace {
     stack_dir: PathBuf,
     compose_file: PathBuf,
     compose_sha256: Option<String>,
+    disk_images: Vec<String>,
     env_literal_secrets: Vec<String>,
     docker_config_dir: Option<TempDockerConfigDir>,
 }
@@ -308,6 +326,7 @@ fn prepare_compose_workspace_blocking(
     ensure_dir_0700_no_symlink(&stack_dir)?;
 
     let compose_file = stack_dir.join("compose.yml");
+    let mut disk_images = Vec::new();
     let compose_sha256 = if let Some(yaml) = compose_yaml {
         atomic_write_file(
             &stack_dir,
@@ -319,7 +338,8 @@ fn prepare_compose_workspace_blocking(
     } else {
         // Defense-in-depth: verify existing compose.yml on disk is regular non-symlink and still passes guard.
         let disk_yaml = read_regular_file_bounded(&compose_file, MAX_COMPOSE_YAML_BYTES)?;
-        validate_yaml_and_binds(&disk_yaml, allowed_volume_roots)?;
+        let report = validate_yaml_and_binds(&disk_yaml, allowed_volume_roots)?;
+        disk_images = report.images;
         Some(sha256_hex(disk_yaml.as_bytes()))
     };
 
@@ -341,10 +361,19 @@ fn prepare_compose_workspace_blocking(
         ComposeActionKind::Up | ComposeActionKind::Pull | ComposeActionKind::Down
     ) {
         unlink_regular_file_if_exists(&env_file)?;
-    } else if fs::symlink_metadata(&env_file).is_ok()
-        && let Ok(existing_env) = read_regular_file_bounded(&env_file, MAX_COMPOSE_ENV_BYTES)
-    {
-        collect_dotenv_secret_values(&existing_env, &mut literal_secrets);
+    } else {
+        match read_regular_file_bounded(&env_file, MAX_COMPOSE_ENV_BYTES) {
+            Ok(existing_env) => collect_dotenv_secret_values(&existing_env, &mut literal_secrets),
+            Err(resp)
+                if matches!(
+                    *resp,
+                    AgentResponse::Error {
+                        code: ErrorCode::NotFound,
+                        ..
+                    }
+                ) => {}
+            Err(resp) => return Err(resp),
+        }
     }
 
     for reg in registries {
@@ -367,15 +396,29 @@ fn prepare_compose_workspace_blocking(
         stack_dir,
         compose_file,
         compose_sha256,
+        disk_images,
         env_literal_secrets,
         docker_config_dir,
     })
 }
 
+async fn validate_compose_images_ssrf(images: &[String]) -> Result<(), Box<AgentResponse>> {
+    for img in images {
+        let host = extract_compose_image_registry_host(img).map_err(|msg| {
+            Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: msg,
+            })
+        })?;
+        validate_registry_ssrf(host).await?;
+    }
+    Ok(())
+}
+
 fn validate_yaml_and_binds(
     yaml: &str,
     allowed_volume_roots: &[PathBuf],
-) -> Result<(), Box<AgentResponse>> {
+) -> Result<ValidatedComposeReport, Box<AgentResponse>> {
     let report = validate_compose_yaml_security(yaml).map_err(|err| {
         Box::new(AgentResponse::Error {
             code: err.error_code(),
@@ -413,7 +456,7 @@ fn validate_yaml_and_binds(
         #[cfg(not(unix))]
         let _ = jailed;
     }
-    Ok(())
+    Ok(report)
 }
 
 fn ensure_dir_0700_no_symlink(dir: &Path) -> Result<(), Box<AgentResponse>> {
@@ -853,8 +896,9 @@ async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bo
     (buf, truncated)
 }
 
-/// Extracts every `.env` value with `len >= 4` for exact literal scrubbing on top of `InStreamRedactor`.
-pub(crate) fn collect_dotenv_secret_values(dotenv: &str, out: &mut BTreeSet<String>) {
+/// Extracts every `.env` value with `len >= 4` (stripping inline `# comments` on both quoted and unquoted lines)
+/// for exact literal scrubbing on top of `InStreamRedactor`.
+pub fn collect_dotenv_secret_values(dotenv: &str, out: &mut BTreeSet<String>) {
     for raw_line in dotenv.lines() {
         let line = raw_line.trim_end_matches('\r').trim();
         if line.is_empty() || line.starts_with('#') {
@@ -864,19 +908,53 @@ pub(crate) fn collect_dotenv_secret_values(dotenv: &str, out: &mut BTreeSet<Stri
         let Some((_key, raw_val)) = body.split_once('=') else {
             continue;
         };
-        let trimmed = raw_val.trim();
-        let unquoted = if trimmed.len() >= 2
-            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-        {
-            &trimmed[1..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
-        if unquoted.len() >= MIN_LITERAL_SECRET_LEN {
-            out.insert(unquoted.to_owned());
+        let value = extract_dotenv_value(raw_val);
+        if value.len() >= MIN_LITERAL_SECRET_LEN {
+            out.insert(value);
         }
     }
+}
+
+fn extract_dotenv_value(raw_val: &str) -> String {
+    let trimmed = raw_val.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    match escaped {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                }
+            } else if ch == '"' {
+                return out;
+            } else {
+                out.push(ch);
+            }
+        }
+        return strip_unquoted_dotenv_comment(&out).to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end_idx) = rest.find('\'') {
+            return rest[..end_idx].to_owned();
+        }
+        return strip_unquoted_dotenv_comment(rest).to_owned();
+    }
+    strip_unquoted_dotenv_comment(trimmed).to_owned()
+}
+
+fn strip_unquoted_dotenv_comment(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return val[..i].trim_end();
+        }
+    }
+    val.trim_end()
 }
 
 fn scrub_compose_text(raw: &str, env_secrets: &[String]) -> String {
@@ -899,7 +977,10 @@ fn combine_and_cap(stdout: &str, stderr: &str) -> (String, bool) {
     if combined.len() <= MAX_COMPOSE_DEPLOY_LOG_BYTES {
         (combined, false)
     } else {
-        (truncate_utf8(&combined, MAX_COMPOSE_DEPLOY_LOG_BYTES), true)
+        (
+            truncate_utf8_bytes(&combined, MAX_COMPOSE_DEPLOY_LOG_BYTES),
+            true,
+        )
     }
 }
 
@@ -958,7 +1039,10 @@ fn map_compose_ps_item(val: &Value, env_secrets: &[String]) -> Option<ComposeSer
                     } else {
                         format!("{target}/{proto}")
                     };
-                    ports.push(truncate_utf8(&scrub_compose_text(&s, env_secrets), 128));
+                    ports.push(truncate_utf8_bytes(
+                        &scrub_compose_text(&s, env_secrets),
+                        128,
+                    ));
                 }
             }
         }
@@ -966,21 +1050,24 @@ fn map_compose_ps_item(val: &Value, env_secrets: &[String]) -> Option<ComposeSer
         for part in raw_ports.split(',').take(64) {
             let clean = part.trim();
             if !clean.is_empty() {
-                ports.push(truncate_utf8(&scrub_compose_text(clean, env_secrets), 128));
+                ports.push(truncate_utf8_bytes(
+                    &scrub_compose_text(clean, env_secrets),
+                    128,
+                ));
             }
         }
     }
 
     Some(ComposeServiceStatus {
-        service: truncate_utf8(&scrub_compose_text(&service, env_secrets), 128),
-        container_name: truncate_utf8(&scrub_compose_text(&container_name, env_secrets), 256),
+        service: truncate_utf8_bytes(&scrub_compose_text(&service, env_secrets), 128),
+        container_name: truncate_utf8_bytes(&scrub_compose_text(&container_name, env_secrets), 256),
         container_id: container_id
-            .map(|c| truncate_utf8(&scrub_compose_text(&c, env_secrets), 128)),
-        image: truncate_utf8(&scrub_compose_text(&image, env_secrets), 512),
-        state: truncate_utf8(&scrub_compose_text(&state, env_secrets), 64),
-        status: truncate_utf8(&scrub_compose_text(&status, env_secrets), 256),
+            .map(|c| truncate_utf8_bytes(&scrub_compose_text(&c, env_secrets), 128)),
+        image: truncate_utf8_bytes(&scrub_compose_text(&image, env_secrets), 512),
+        state: truncate_utf8_bytes(&scrub_compose_text(&state, env_secrets), 64),
+        status: truncate_utf8_bytes(&scrub_compose_text(&status, env_secrets), 256),
         ports,
-        health: health.map(|h| truncate_utf8(&scrub_compose_text(&h, env_secrets), 64)),
+        health: health.map(|h| truncate_utf8_bytes(&scrub_compose_text(&h, env_secrets), 64)),
     })
 }
 
@@ -990,33 +1077,76 @@ fn str_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn enforce_compose_response_frame_cap(result: &mut ComposeStackActionResult) {
-    let Ok(bytes) = serde_json::to_vec(result) else {
-        return;
-    };
-    if bytes.len() <= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES {
-        return;
-    }
-    let overflow = bytes
-        .len()
-        .saturating_sub(MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES);
-    let new_len = result
-        .output
-        .len()
-        .saturating_sub(overflow.saturating_add(512));
-    result.output = truncate_utf8(&result.output, new_len);
-    result.truncated = true;
-}
+/// Iteratively bounds `result` so its serialized JSON strictly fits within `MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES`
+/// even under worst-case 6x JSON control-character escaping or oversized `services`/`ports` lists.
+pub fn enforce_compose_response_frame_cap(result: &mut ComposeStackActionResult) {
+    for _ in 0..128 {
+        let Ok(bytes) = serde_json::to_vec(result) else {
+            return;
+        };
+        if bytes.len() <= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES {
+            return;
+        }
+        result.truncated = true;
 
-fn map_path_jail_err(err: BackupExecError) -> Box<AgentResponse> {
-    let code = match err {
-        BackupExecError::Io(_) => ErrorCode::InvalidInput,
-        ref other => other.error_code(),
-    };
-    Box::new(AgentResponse::Error {
-        code,
-        message: err.to_string(),
-    })
+        if !result.output.is_empty() {
+            let out_encoded =
+                serde_json::to_vec(&result.output).map_or(result.output.len(), |v| v.len());
+            let non_output = bytes.len().saturating_sub(out_encoded);
+            if non_output.saturating_add(128) >= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES {
+                result.output.clear();
+            } else {
+                let target_encoded = MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES
+                    .saturating_sub(non_output)
+                    .saturating_sub(128);
+                let proportional = usize::try_from(
+                    (result.output.len() as u128).saturating_mul(target_encoded as u128)
+                        / (out_encoded as u128).max(1),
+                )
+                .unwrap_or(0);
+                // Guarantee strict progress every iteration even when escaped chars cluster early in output.
+                let min_step = (result.output.len() / 8).max(1);
+                let next_len = proportional.min(result.output.len().saturating_sub(min_step));
+                result.output = truncate_utf8_bytes(&result.output, next_len);
+            }
+            continue;
+        }
+
+        if result.services.len() > 1 {
+            let overflow = bytes
+                .len()
+                .saturating_sub(MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES);
+            let drop_count = if overflow > 4096 && result.services.len() > 4 {
+                (result.services.len() / 4).max(1)
+            } else {
+                1
+            };
+            let new_len = result.services.len().saturating_sub(drop_count);
+            result.services.truncate(new_len);
+            continue;
+        }
+
+        if let Some(svc) = result.services.first_mut()
+            && !svc.ports.is_empty()
+        {
+            svc.ports.clear();
+            continue;
+        }
+
+        if result.services.pop().is_some() {
+            continue;
+        }
+
+        break;
+    }
+
+    if let Ok(bytes) = serde_json::to_vec(result)
+        && bytes.len() > MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES
+    {
+        result.output.clear();
+        result.services.clear();
+        result.truncated = true;
+    }
 }
 
 fn io_err(ctx: &str, err: io::Error) -> Box<AgentResponse> {
@@ -1024,15 +1154,4 @@ fn io_err(ctx: &str, err: io::Error) -> Box<AgentResponse> {
         code: ErrorCode::InternalError,
         message: InStreamRedactor::redact_str(&format!("{ctx}: {err}")),
     })
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
 }

@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use url::Url;
 
+use crate::backup::BackupExecError;
 use crate::dispatcher::StreamRegistry;
 
 /// Default Docker container exec idle timeout (`600s` / 10 minutes), matching control-plane WS idle limit.
@@ -622,6 +623,161 @@ fn clean_docker_meta_field(raw: Option<&str>) -> Option<String> {
     } else {
         Some(trimmed.chars().take(128).collect())
     }
+}
+
+/// Extracts the registry `host[:port]` from an image reference, handling IPv6 brackets and rejecting malformed/SSRF forms.
+pub fn extract_image_registry_host(image: &str) -> Result<&str, String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid image reference".to_owned());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+    {
+        return Err("image reference must not contain URL scheme, query, or fragment".to_owned());
+    }
+    let name_part = match trimmed.split_once('@') {
+        Some((name, digest)) => {
+            if name.is_empty() || digest.is_empty() || digest.contains('@') {
+                return Err("invalid image digest reference".to_owned());
+            }
+            name
+        }
+        None => trimmed,
+    };
+
+    if let Some((first, rest)) = name_part.split_once('/') {
+        if first.is_empty() || rest.is_empty() || first.contains('@') {
+            return Err("invalid image registry reference".to_owned());
+        }
+        if first.starts_with('[') {
+            let Some(close_idx) = first.find(']') else {
+                return Err("unclosed IPv6 bracket in image registry host".to_owned());
+            };
+            if close_idx <= 1 || first[1..close_idx].contains('[') {
+                return Err("invalid IPv6 bracket syntax in image registry host".to_owned());
+            }
+            let suffix = &first[close_idx + 1..];
+            if !suffix.is_empty()
+                && (!suffix.starts_with(':')
+                    || suffix.len() < 2
+                    || !suffix[1..].bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err("invalid port syntax in IPv6 image registry host".to_owned());
+            }
+            return Ok(first);
+        }
+        if first.contains('[') || first.contains(']') {
+            return Err("invalid bracket syntax in image registry host".to_owned());
+        }
+        if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost") {
+            return Ok(first);
+        }
+        return Ok("docker.io");
+    }
+
+    if name_part.contains('[') || name_part.contains(']') || name_part.matches(':').count() > 1 {
+        return Err("invalid bare image reference syntax".to_owned());
+    }
+    let bare_repo = name_part.split(':').next().unwrap_or(name_part);
+    if bare_repo.parse::<IpAddr>().is_ok() || common::is_blocked_domain(bare_repo) {
+        return Err(format!(
+            "SSRF guard blocked bare image repository '{bare_repo}'"
+        ));
+    }
+    Ok("docker.io")
+}
+
+/// Extracts the registry host from a Compose service `image:` reference, allowing variable interpolation
+/// in tag suffixes (e.g. `nginx:${TAG:-1.27}`) while rejecting `$` in the registry host or bare repo.
+pub(crate) fn extract_compose_image_registry_host(image: &str) -> Result<&str, String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid compose image reference".to_owned());
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+    {
+        return Err(
+            "compose image reference must not contain URL scheme, query, or fragment".to_owned(),
+        );
+    }
+    let name_part = match trimmed.split_once('@') {
+        Some((name, digest)) => {
+            if name.is_empty() || digest.is_empty() || digest.contains('@') {
+                return Err("invalid compose image digest reference".to_owned());
+            }
+            name
+        }
+        None => trimmed,
+    };
+
+    if name_part.contains('/') {
+        let host = extract_image_registry_host(trimmed)?;
+        if host.contains('$') {
+            return Err(format!(
+                "variable interpolation is forbidden in compose image registry host '{host}'"
+            ));
+        }
+        return Ok(host);
+    }
+
+    // Bare image without `/`: allow tag interpolation like `nginx:${TAG:-1.27}` while checking repo prefix.
+    let (bare_repo, tag_opt) = match name_part.split_once(':') {
+        Some((repo, tag)) => (repo, Some(tag)),
+        None => (name_part, None),
+    };
+    if bare_repo.is_empty()
+        || bare_repo.contains('$')
+        || bare_repo.contains('[')
+        || bare_repo.contains(']')
+        || (bare_repo.contains('.') && name_part.contains('$'))
+        || tag_opt.is_some_and(str::is_empty)
+    {
+        return Err("invalid bare compose image reference syntax".to_owned());
+    }
+    if bare_repo.parse::<IpAddr>().is_ok() || common::is_blocked_domain(bare_repo) {
+        return Err(format!(
+            "SSRF guard blocked bare compose image repository '{bare_repo}'"
+        ));
+    }
+    Ok("docker.io")
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Maps a bind-mount path-jail error into an [`AgentResponse::Error`].
+pub(crate) fn map_path_jail_err(err: BackupExecError) -> Box<AgentResponse> {
+    let code = match err {
+        BackupExecError::Io(_) => ErrorCode::InvalidInput,
+        ref other => other.error_code(),
+    };
+    Box::new(AgentResponse::Error {
+        code,
+        message: err.to_string(),
+    })
 }
 
 /// Rejects empty DNS result sets or any resolved IP blocked by `common::is_ssrf_blocked_ip`.

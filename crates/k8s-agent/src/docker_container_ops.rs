@@ -11,8 +11,9 @@ use bollard::container::{
     RenameContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::models::{
-    ContainerInspectResponse, ContainerStateStatusEnum, EndpointSettings, HostConfig, Mount,
-    MountPointTypeEnum, MountTypeEnum, PortBinding, PortMap, RestartPolicy, RestartPolicyNameEnum,
+    ContainerInspectResponse, ContainerStateStatusEnum, EndpointSettings, HostConfig,
+    HostConfigCgroupnsModeEnum, Mount, MountPointTypeEnum, MountTypeEnum, PortBinding, PortMap,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::network::ConnectNetworkOptions;
 use common::{
@@ -20,24 +21,27 @@ use common::{
     CreateContainerResult, DOCKER_RECREATE_BACKUP_SUFFIX, DockerMountKind, DockerPullPolicy,
     DockerRestartPolicy, ErrorCode, InStreamRedactor, MAX_CONTAINER_STOP_TIMEOUT_SECS,
     RecreateContainerRequest, RecreateContainerResult, is_reserved_network_name,
-    is_unsafe_security_opt, is_valid_docker_name, validate_safe_bind_source,
+    is_unsafe_security_opt, is_valid_docker_ident, is_valid_docker_name, validate_safe_bind_source,
 };
 use secrecy::ExposeSecret;
 use tokio::sync::Semaphore;
 
-use crate::backup::BackupExecError;
 use crate::backup::path_jail::validate_contained_path;
 use crate::docker_images::{
     ensure_image_present_for_stack, extract_image_registry_host, pull_image_stream,
     registry_hosts_match,
 };
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
-use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
+use crate::docker_ops::{
+    map_path_jail_err, truncate_utf8_bytes, validate_registry_auth, validate_registry_ssrf,
+};
 use crate::docker_resources::is_reserved_k8sagents_label;
 use crate::docker_stacks::verify_host_config_invariants;
 
 const MAX_DOCKER_CONTAINER_NAME_LEN: usize = 63;
 const RECREATE_HEX_LEN: usize = 8;
+const DOCKER_DEFAULT_NETWORK_MODE: &str = "default";
+const DOCKER_BRIDGE_NETWORK_NAME: &str = "bridge";
 
 /// Creates (and optionally starts) a hardened non-privileged standalone container via `bollard`.
 pub(crate) async fn create_container(
@@ -60,18 +64,20 @@ pub(crate) async fn create_container(
         Ok(h) => h,
         Err(msg) => return invalid_in(msg),
     };
-    if let Err(resp) = validate_registry_ssrf(image_host).await {
-        return *resp;
-    }
-    if let Some(ref reg) = req.registry {
-        if let Err(resp) = validate_registry_auth(reg).await {
+    if req.pull_policy != DockerPullPolicy::Never {
+        if let Err(resp) = validate_registry_ssrf(image_host).await {
             return *resp;
         }
-        if !registry_hosts_match(image_host, &reg.server_address) {
-            return invalid_in(format!(
-                "registry credential host '{}' does not match image registry '{image_host}'",
-                reg.server_address
-            ));
+        if let Some(ref reg) = req.registry {
+            if let Err(resp) = validate_registry_auth(reg).await {
+                return *resp;
+            }
+            if !registry_hosts_match(image_host, &reg.server_address) {
+                return invalid_in(format!(
+                    "registry credential host '{}' does not match image registry '{image_host}'",
+                    reg.server_address
+                ));
+            }
         }
     }
 
@@ -290,32 +296,31 @@ pub(crate) async fn recreate_container(
         Err(resp) => return *resp,
     };
 
-    // Validate image registry host SSRF + optional registry auth BEFORE stopping original.
+    // Step 2: Validate image syntax; if pulling, enforce registry SSRF + auth and pull BEFORE stopping original (0s downtime if pull fails!).
     let image_host = match extract_image_registry_host(&snapshot.target_image) {
         Ok(h) => h,
         Err(msg) => return invalid_in(msg),
     };
-    if let Err(resp) = validate_registry_ssrf(image_host).await {
-        return *resp;
-    }
-    if let Some(ref reg) = req.registry {
-        if let Err(resp) = validate_registry_auth(reg).await {
+    if req.pull_image {
+        if let Err(resp) = validate_registry_ssrf(image_host).await {
             return *resp;
         }
-        if !registry_hosts_match(image_host, &reg.server_address) {
-            return invalid_in(format!(
-                "registry credential host '{}' does not match image registry '{image_host}'",
-                reg.server_address
-            ));
+        if let Some(ref reg) = req.registry {
+            if let Err(resp) = validate_registry_auth(reg).await {
+                return *resp;
+            }
+            if !registry_hosts_match(image_host, &reg.server_address) {
+                return invalid_in(format!(
+                    "registry credential host '{}' does not match image registry '{image_host}'",
+                    reg.server_address
+                ));
+            }
         }
-    }
-
-    // Step 2: Pull target image BEFORE stopping original (0s downtime if pull fails!).
-    if req.pull_image
-        && let Err(resp) =
+        if let Err(resp) =
             pull_image_stream(docker, &snapshot.target_image, req.registry.as_ref()).await
-    {
-        return *resp;
+        {
+            return *resp;
+        }
     }
     let stop_timeout_secs = req.stop_timeout_secs;
     drop(req);
@@ -530,6 +535,11 @@ fn build_recreate_snapshot(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| req.container_id.clone());
+    if !is_valid_docker_ident(&old_id) {
+        return Err(Box::new(invalid_in(
+            "inspected container returned an invalid container identifier",
+        )));
+    }
     let orig_name = inspected
         .name
         .as_deref()
@@ -602,7 +612,7 @@ fn build_recreate_snapshot(
         if primary_entry.is_none()
             && primary_mode
                 .as_deref()
-                .is_some_and(|pm| pm == net_name.as_str())
+                .is_some_and(|pm| network_mode_matches_endpoint(pm, &net_name))
         {
             primary_entry = Some((net_name, ep));
         } else {
@@ -699,6 +709,12 @@ fn validate_recreate_host_config(
     Ok(())
 }
 
+fn network_mode_matches_endpoint(primary_mode: &str, net_name: &str) -> bool {
+    primary_mode == net_name
+        || (primary_mode.eq_ignore_ascii_case(DOCKER_DEFAULT_NETWORK_MODE)
+            && net_name == DOCKER_BRIDGE_NETWORK_NAME)
+}
+
 fn verify_extended_host_config_security(
     name: &str,
     host_config: &HostConfig,
@@ -708,21 +724,60 @@ fn verify_extended_host_config_security(
             "container '{name}' host device passthrough is forbidden"
         ))));
     }
+    if host_config
+        .device_cgroup_rules
+        .as_ref()
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Err(Box::new(invalid_in(format!(
+            "container '{name}' device_cgroup_rules are forbidden"
+        ))));
+    }
+    if host_config
+        .device_requests
+        .as_ref()
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Err(Box::new(invalid_in(format!(
+            "container '{name}' GPU/device_requests passthrough is forbidden"
+        ))));
+    }
+    if host_config
+        .volumes_from
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Box::new(invalid_in(format!(
+            "container '{name}' volumes_from mount inheritance is forbidden"
+        ))));
+    }
+    if host_config.cgroupns_mode == Some(HostConfigCgroupnsModeEnum::HOST) {
+        return Err(Box::new(invalid_in(format!(
+            "container '{name}' host cgroupns_mode is forbidden"
+        ))));
+    }
     if let Some(ref opts) = host_config.security_opt {
         for opt in opts {
             if is_unsafe_security_opt(opt) {
                 return Err(Box::new(invalid_in(format!(
-                    "container '{name}' unconfined security_opt '{opt}' is forbidden"
+                    "container '{name}' unsafe security_opt '{opt}' is forbidden"
                 ))));
             }
         }
     }
-    if let Some(ref nm) = host_config.network_mode
-        && nm.trim().to_ascii_lowercase().starts_with("container:")
-    {
-        return Err(Box::new(invalid_in(format!(
-            "container '{name}' container-shared network_mode '{nm}' is forbidden"
-        ))));
+    for (field, raw_opt) in [
+        ("network_mode", host_config.network_mode.as_deref()),
+        ("pid_mode", host_config.pid_mode.as_deref()),
+        ("ipc_mode", host_config.ipc_mode.as_deref()),
+        ("uts_mode", host_config.uts_mode.as_deref()),
+    ] {
+        if let Some(val) = raw_opt
+            && val.trim().to_ascii_lowercase().starts_with("container:")
+        {
+            return Err(Box::new(invalid_in(format!(
+                "container '{name}' container-shared {field} '{val}' is forbidden"
+            ))));
+        }
     }
     Ok(())
 }
@@ -830,7 +885,9 @@ async fn bring_up_replacement(
                 if let Some(st) = post.state {
                     let crashed = (st.running == Some(false) && st.exit_code != Some(0))
                         || st.dead == Some(true)
-                        || st.oom_killed == Some(true);
+                        || st.oom_killed == Some(true)
+                        || st.restarting == Some(true)
+                        || st.status == Some(ContainerStateStatusEnum::RESTARTING);
                     if crashed {
                         let code_txt = st
                             .exit_code
@@ -886,9 +943,21 @@ async fn force_remove_without_volumes(docker: &Docker, cid: &str) {
         v: false,
         link: false,
     });
-    if let Err(err) = tokio::time::timeout(DOCKER_TIMEOUT, docker.remove_container(cid, opts)).await
-    {
-        tracing::debug!(container_id = %cid, error = %err, "cleanup failed container timed out");
+    match tokio::time::timeout(DOCKER_TIMEOUT, docker.remove_container(cid, opts)).await {
+        Ok(Ok(()))
+        | Ok(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(
+                container_id = %cid,
+                error = %err,
+                "cleanup failed container returned docker error"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(container_id = %cid, error = %err, "cleanup failed container timed out");
+        }
     }
 }
 
@@ -1023,17 +1092,6 @@ pub(crate) fn build_recreate_backup_name(orig_name: &str) -> String {
     format!("{clean_prefix}{DOCKER_RECREATE_BACKUP_SUFFIX}{hex8}")
 }
 
-fn map_path_jail_err(err: BackupExecError) -> Box<AgentResponse> {
-    let code = match err {
-        BackupExecError::Io(_) => ErrorCode::InvalidInput,
-        ref other => other.error_code(),
-    };
-    Box::new(AgentResponse::Error {
-        code,
-        message: err.to_string(),
-    })
-}
-
 fn invalid_in(msg: impl Into<String>) -> AgentResponse {
     AgentResponse::Error {
         code: ErrorCode::InvalidInput,
@@ -1043,21 +1101,10 @@ fn invalid_in(msg: impl Into<String>) -> AgentResponse {
 
 fn sanitize_warning(raw: &str) -> String {
     let scrubbed = InStreamRedactor::redact_str(raw).replace('\0', "");
-    truncate_utf8(&scrubbed, 2048)
+    truncate_utf8_bytes(&scrubbed, 2048)
 }
 
 fn sanitize_error_msg(raw: &str) -> String {
     let scrubbed = InStreamRedactor::redact_str(raw).replace('\0', "");
-    truncate_utf8(&scrubbed, 4096)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
+    truncate_utf8_bytes(&scrubbed, 4096)
 }

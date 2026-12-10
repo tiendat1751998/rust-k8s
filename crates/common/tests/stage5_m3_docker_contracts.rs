@@ -330,10 +330,36 @@ networks:
         vec!["web".to_owned(), "worker".to_owned()]
     );
     assert_eq!(
+        report.images,
+        vec!["nginx:1.27-alpine".to_owned(), "redis:7-alpine".to_owned()]
+    );
+    assert_eq!(
         report.bind_sources,
         vec![
             "/srv/apps/blog/conf".to_owned(),
             "/srv/apps/blog/html".to_owned()
+        ]
+    );
+
+    // Tag interpolation (e.g. nginx:${TAG} / ghcr.io/acme/app:${VER:-1.0}) and benign security_opt remain allowed.
+    let tag_interp_yaml = r#"
+services:
+  api:
+    image: nginx:${TAG:-1.27}
+    security_opt:
+      - no-new-privileges:true
+      - label=level:s0:c100,c200
+      - seccomp=default
+      - apparmor=docker-default
+  worker:
+    image: ghcr.io/acme/worker:${WORKER_TAG}
+"#;
+    let tag_report = validate_compose_yaml_security(tag_interp_yaml).unwrap();
+    assert_eq!(
+        tag_report.images,
+        vec![
+            "ghcr.io/acme/worker:${WORKER_TAG}".to_owned(),
+            "nginx:${TAG:-1.27}".to_owned(),
         ]
     );
 }
@@ -468,6 +494,70 @@ fn compose_guard_blocks_all_adversarial_escape_vectors_fail_closed() {
         (
             "yaml anchor merge smuggling",
             "x-bad: &bad\n  privileged: true\nservices:\n  web:\n    <<: *bad\n    image: nginx:1.27\n",
+        ),
+        (
+            "P0 label_file host file read",
+            "services:\n  web:\n    image: nginx:1.27\n    label_file:\n      - /etc/shadow\n",
+        ),
+        (
+            "P0 gpus device passthrough",
+            "services:\n  web:\n    image: nginx:1.27\n    gpus: all\n",
+        ),
+        (
+            "P0 deploy.resources.reservations.devices",
+            "services:\n  web:\n    image: nginx:1.27\n    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: all\n              capabilities: [gpu]\n",
+        ),
+        (
+            "P0 credential_spec",
+            "services:\n  web:\n    image: nginx:1.27\n    credential_spec:\n      file: /etc/passwd\n",
+        ),
+        (
+            "P0 group_add host docker gid",
+            "services:\n  web:\n    image: nginx:1.27\n    group_add:\n      - docker\n",
+        ),
+        (
+            "P0 custom runtime escape",
+            "services:\n  web:\n    image: nginx:1.27\n    runtime: nvidia\n",
+        ),
+        (
+            "P0 seccomp custom host profile path",
+            "services:\n  web:\n    image: nginx:1.27\n    security_opt:\n      - seccomp=/etc/seccomp/allow-all.json\n",
+        ),
+        (
+            "P0 apparmor custom profile",
+            "services:\n  web:\n    image: nginx:1.27\n    security_opt:\n      - apparmor=custom-weak\n",
+        ),
+        (
+            "P0 selinux spc_t super privileged",
+            "services:\n  web:\n    image: nginx:1.27\n    security_opt:\n      - label=type:spc_t\n",
+        ),
+        (
+            "P0 selinux tab-obfuscated label disable",
+            "services:\n  web:\n    image: nginx:1.27\n    security_opt:\n      - \"label:\tdisable\"\n",
+        ),
+        (
+            "P1 double-dollar in short bind mount",
+            "services:\n  web:\n    image: nginx:1.27\n    volumes:\n      - /srv/$$app:/mnt\n",
+        ),
+        (
+            "P1 double-dollar in long bind source",
+            "services:\n  web:\n    image: nginx:1.27\n    volumes:\n      - type: bind\n        source: /srv/$$app\n        target: /mnt\n",
+        ),
+        (
+            "P1 double-dollar in network_mode",
+            "services:\n  web:\n    image: nginx:1.27\n    network_mode: $$NET\n",
+        ),
+        (
+            "P1 image host interpolation smuggling",
+            "services:\n  web:\n    image: ${EVIL_REG}/repo:latest\n",
+        ),
+        (
+            "P1 bare image interpolation smuggling",
+            "services:\n  web:\n    image: ${EVIL_IMAGE}:latest\n",
+        ),
+        (
+            "P1 image with scheme",
+            "services:\n  web:\n    image: http://169.254.169.254/repo:latest\n",
         ),
     ];
 

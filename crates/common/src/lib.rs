@@ -190,4 +190,5 @@ pub use tunnel::{
     MAX_TUNNEL_FRAME_BYTES, MetricsBatch, NodeMetricsSample, RpcRequest, RpcResponse,
     SecretRefName, SwarmNodeSummary, SwarmServiceInspect, SwarmServiceSummary, SystemdAction,
     TUNNEL_PROTOCOL_VERSION, TerminalStreamFrame, TunnelFrame, TunnelHeartbeat, ValidatedUnitName,
+    is_valid_docker_ident,
 };

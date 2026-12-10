@@ -9,6 +9,7 @@ mod responses;
 
 pub use crate::backup_contracts::{BackupDriver, BackupJobPhase, RetentionPolicySpec};
 pub use commands::AgentCommand;
+pub use dtos::valid_docker_ident as is_valid_docker_ident;
 pub(crate) use dtos::valid_docker_ident;
 pub use dtos::{
     BackupDestKind, BackupManifestInfo, DockerContainerInspect, DockerContainerSummary,

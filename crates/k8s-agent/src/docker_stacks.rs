@@ -24,13 +24,12 @@ use common::{
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::backup::BackupExecError;
 use crate::backup::path_jail::validate_contained_path;
 use crate::docker_images::{
     ensure_image_present_for_stack, extract_image_registry_host, match_registry_auth,
 };
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
-use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
+use crate::docker_ops::{map_path_jail_err, validate_registry_auth, validate_registry_ssrf};
 use crate::docker_resources::is_reserved_k8sagents_label;
 
 pub const LABEL_MANAGED: &str = "com.k8sagents.managed";
@@ -1164,17 +1163,6 @@ fn parse_restart_policy(raw: &str) -> Result<RestartPolicy, String> {
             Err(format!("invalid restart_policy '{raw}'"))
         }
     }
-}
-
-fn map_path_jail_err(err: BackupExecError) -> Box<AgentResponse> {
-    let code = match err {
-        BackupExecError::Io(_) => ErrorCode::InvalidInput,
-        ref other => other.error_code(),
-    };
-    Box::new(AgentResponse::Error {
-        code,
-        message: err.to_string(),
-    })
 }
 
 fn invalid_in(msg: impl Into<String>) -> Box<AgentResponse> {

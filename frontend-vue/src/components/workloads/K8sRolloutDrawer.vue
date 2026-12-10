@@ -72,11 +72,22 @@ const pendingRollbackRev = ref<number | null>(null);
 
 let revController: AbortController | null = null;
 let revEpoch = 0;
+let mutationEpoch = 0;
 
 const workloadKind = computed(() =>
   props.target ? toK8sWorkloadKind(props.target.kind) : K8S_WORKLOAD_KIND.DEPLOYMENT,
 );
 const supportsScale = computed(() => workloadKind.value !== K8S_WORKLOAD_KIND.DAEMON_SET);
+const nonCurrentRevisions = computed(() => revisions.value.filter((r) => !r.is_current));
+const defaultRolloutOp = (): RolloutOp => (supportsScale.value ? ROLLOUT_OP.SCALE : ROLLOUT_OP.RESTART);
+
+function selectApprovalOp(op: RolloutOp): void {
+  if (op === ROLLOUT_OP.SCALE && !supportsScale.value) return;
+  pendingApprovalOp.value = op;
+  if (op === ROLLOUT_OP.ROLLBACK && pendingRollbackRev.value === null) {
+    pendingRollbackRev.value = nonCurrentRevisions.value[0]?.revision ?? null;
+  }
+}
 const targetNamespace = computed(() => props.target?.namespace?.trim() || 'default');
 const targetName = computed(() => props.target?.name?.trim() || '');
 const isKubeSystem = computed(() => isKubeSystemNamespace(targetNamespace.value));
@@ -137,11 +148,16 @@ function stepReplicas(delta: number): void {
   pendingApprovalOp.value = ROLLOUT_OP.SCALE;
 }
 
-function resetState(): void {
+function abortRevisions(): void {
   revEpoch += 1;
   revController?.abort();
   revController = null;
   loadingRevs.value = false;
+}
+
+function resetState(): void {
+  abortRevisions();
+  mutationEpoch += 1;
   mutating.value = false;
   activeOp.value = null;
   revisions.value = [];
@@ -150,7 +166,7 @@ function resetState(): void {
   noticeMessage.value = null;
   approvalRequestId.value = '';
   serverRequiresFourEyes.value = false;
-  pendingApprovalOp.value = ROLLOUT_OP.SCALE;
+  pendingApprovalOp.value = defaultRolloutOp();
   pendingRollbackRev.value = null;
 }
 
@@ -160,6 +176,8 @@ async function loadRevisions(): Promise<void> {
   const ctrl = new AbortController();
   revController = ctrl;
   const myEpoch = ++revEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetKey = `${workloadKind.value}:${targetNamespace.value}:${targetName.value}`;
   loadingRevs.value = true;
   loadError.value = null;
 
@@ -171,19 +189,31 @@ async function loadRevisions(): Promise<void> {
       resolvedClusterId.value || undefined,
       ctrl.signal,
     );
-    if (myEpoch !== revEpoch || ctrl.signal.aborted) return;
+    if (
+      myEpoch !== revEpoch ||
+      ctrl.signal.aborted ||
+      !props.open ||
+      auth.workspaceId !== wsAtStart ||
+      `${workloadKind.value}:${targetNamespace.value}:${targetName.value}` !== targetKey
+    ) {
+      return;
+    }
     const list = Array.isArray(res.data?.revisions) ? res.data.revisions : [];
     revisions.value = list;
     const cur = list.find((r) => r.is_current);
     if (cur && typeof cur.replicas === 'number') {
       desiredReplicas.value = Math.max(0, Math.min(MAX_K8S_REPLICAS, cur.replicas));
     }
+    if (pendingApprovalOp.value === ROLLOUT_OP.ROLLBACK && pendingRollbackRev.value === null) {
+      pendingRollbackRev.value = list.find((r) => !r.is_current)?.revision ?? null;
+    }
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== revEpoch) return;
+    if (isAbortError(err) || myEpoch !== revEpoch || !props.open || auth.workspaceId !== wsAtStart) return;
     loadError.value = err instanceof Error ? err.message : 'Failed to load rollout revision history.';
   } finally {
     if (myEpoch === revEpoch) {
       loadingRevs.value = false;
+      if (revController === ctrl) revController = null;
     }
   }
 }
@@ -196,6 +226,19 @@ async function handleScale(): Promise<void> {
     actionError.value = aprErr;
     return;
   }
+  abortRevisions();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = auth.workspaceId;
+  const kindSnap = workloadKind.value;
+  const nsSnap = targetNamespace.value;
+  const nameSnap = targetName.value;
+  const targetKey = `${kindSnap}:${nsSnap}:${nameSnap}`;
+  const isMutCurrent = (): boolean =>
+    myMutEpoch === mutationEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${workloadKind.value}:${targetNamespace.value}:${targetName.value}` === targetKey;
+
   mutating.value = true;
   activeOp.value = ROLLOUT_OP.SCALE;
   actionError.value = null;
@@ -204,25 +247,29 @@ async function handleScale(): Promise<void> {
   try {
     const targetReplicas = clampedReplicas.value;
     await scaleK8sWorkload(
-      workloadKind.value,
-      targetNamespace.value,
-      targetName.value,
+      kindSnap,
+      nsSnap,
+      nameSnap,
       { replicas: targetReplicas, cluster_id: resolvedClusterId.value || undefined },
       undefined,
       { approvalRequestId: approvalRequestId.value.trim() || undefined },
     );
+    if (!isMutCurrent()) return;
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
-    const msg = `Scaled ${workloadKindLabel(workloadKind.value)} "${targetNamespace.value}/${targetName.value}" to ${targetReplicas} replica(s).`;
+    const msg = `Scaled ${workloadKindLabel(kindSnap)} "${nsSnap}/${nameSnap}" to ${targetReplicas} replica(s).`;
     noticeMessage.value = msg;
     emit('mutated', msg);
     void loadRevisions();
   } catch (err) {
+    if (!isMutCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) serverRequiresFourEyes.value = true;
     actionError.value = err instanceof Error ? err.message : 'Failed to scale workload.';
   } finally {
-    mutating.value = false;
-    activeOp.value = null;
+    if (myMutEpoch === mutationEpoch) {
+      mutating.value = false;
+      activeOp.value = null;
+    }
   }
 }
 
@@ -234,6 +281,19 @@ async function handleRestart(): Promise<void> {
     actionError.value = aprErr;
     return;
   }
+  abortRevisions();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = auth.workspaceId;
+  const kindSnap = workloadKind.value;
+  const nsSnap = targetNamespace.value;
+  const nameSnap = targetName.value;
+  const targetKey = `${kindSnap}:${nsSnap}:${nameSnap}`;
+  const isMutCurrent = (): boolean =>
+    myMutEpoch === mutationEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${workloadKind.value}:${targetNamespace.value}:${targetName.value}` === targetKey;
+
   mutating.value = true;
   activeOp.value = ROLLOUT_OP.RESTART;
   actionError.value = null;
@@ -241,25 +301,29 @@ async function handleRestart(): Promise<void> {
 
   try {
     await restartK8sWorkload(
-      workloadKind.value,
-      targetNamespace.value,
-      targetName.value,
+      kindSnap,
+      nsSnap,
+      nameSnap,
       { cluster_id: resolvedClusterId.value || undefined },
       undefined,
       { approvalRequestId: approvalRequestId.value.trim() || undefined },
     );
+    if (!isMutCurrent()) return;
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
-    const msg = `Triggered rolling restart for ${workloadKindLabel(workloadKind.value)} "${targetNamespace.value}/${targetName.value}".`;
+    const msg = `Triggered rolling restart for ${workloadKindLabel(kindSnap)} "${nsSnap}/${nameSnap}".`;
     noticeMessage.value = msg;
     emit('mutated', msg);
     void loadRevisions();
   } catch (err) {
+    if (!isMutCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) serverRequiresFourEyes.value = true;
     actionError.value = err instanceof Error ? err.message : 'Failed to trigger rolling restart.';
   } finally {
-    mutating.value = false;
-    activeOp.value = null;
+    if (myMutEpoch === mutationEpoch) {
+      mutating.value = false;
+      activeOp.value = null;
+    }
   }
 }
 
@@ -272,6 +336,19 @@ async function handleRollback(revision: number): Promise<void> {
     actionError.value = aprErr;
     return;
   }
+  abortRevisions();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = auth.workspaceId;
+  const kindSnap = workloadKind.value;
+  const nsSnap = targetNamespace.value;
+  const nameSnap = targetName.value;
+  const targetKey = `${kindSnap}:${nsSnap}:${nameSnap}`;
+  const isMutCurrent = (): boolean =>
+    myMutEpoch === mutationEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${workloadKind.value}:${targetNamespace.value}:${targetName.value}` === targetKey;
+
   mutating.value = true;
   activeOp.value = ROLLOUT_OP.ROLLBACK;
   actionError.value = null;
@@ -279,25 +356,29 @@ async function handleRollback(revision: number): Promise<void> {
 
   try {
     await rollbackK8sWorkload(
-      workloadKind.value,
-      targetNamespace.value,
-      targetName.value,
+      kindSnap,
+      nsSnap,
+      nameSnap,
       { revision, cluster_id: resolvedClusterId.value || undefined },
       undefined,
       { approvalRequestId: approvalRequestId.value.trim() || undefined },
     );
+    if (!isMutCurrent()) return;
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
-    const msg = `Rolled back ${workloadKindLabel(workloadKind.value)} "${targetNamespace.value}/${targetName.value}" to revision #${revision}.`;
+    const msg = `Rolled back ${workloadKindLabel(kindSnap)} "${nsSnap}/${nameSnap}" to revision #${revision}.`;
     noticeMessage.value = msg;
     emit('mutated', msg);
     void loadRevisions();
   } catch (err) {
+    if (!isMutCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) serverRequiresFourEyes.value = true;
     actionError.value = err instanceof Error ? err.message : 'Failed to roll back workload.';
   } finally {
-    mutating.value = false;
-    activeOp.value = null;
+    if (myMutEpoch === mutationEpoch) {
+      mutating.value = false;
+      activeOp.value = null;
+    }
   }
 }
 
@@ -431,17 +512,67 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <FourEyesApprovalBar
-        v-if="showFourEyes"
-        v-model="approvalRequestId"
-        :action-kind="ACTION_K8S_KUBE_SYSTEM_MUTATE"
-        :target-id="fourEyesTargetId"
-        :target-label="`${targetNamespace}/${targetName}`"
-        :payload="fourEyesPayload"
-        :mandatory="requireFourEyes || serverRequiresFourEyes"
-        input-test-id="k8s-rollout-approval-input"
-        :disabled="mutating"
-      />
+      <section v-if="showFourEyes" class="four-eyes-box" data-testid="k8s-rollout-four-eyes-section">
+        <div class="op-selector-row" data-testid="k8s-rollout-approval-op-selector">
+          <span class="field-label">Approval Operation</span>
+          <div class="segmented-control" role="group" aria-label="4-Eyes Rollout Operation">
+            <button
+              v-if="supportsScale"
+              type="button"
+              class="segmented-btn"
+              :class="{ 'is-active': pendingApprovalOp === ROLLOUT_OP.SCALE }"
+              data-testid="k8s-rollout-op-scale"
+              :disabled="mutating"
+              @click="selectApprovalOp(ROLLOUT_OP.SCALE)"
+            >
+              Scale ({{ clampedReplicas }})
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'is-active': pendingApprovalOp === ROLLOUT_OP.RESTART }"
+              data-testid="k8s-rollout-op-restart"
+              :disabled="mutating"
+              @click="selectApprovalOp(ROLLOUT_OP.RESTART)"
+            >
+              Restart
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'is-active': pendingApprovalOp === ROLLOUT_OP.ROLLBACK }"
+              data-testid="k8s-rollout-op-rollback"
+              :disabled="mutating"
+              @click="selectApprovalOp(ROLLOUT_OP.ROLLBACK)"
+            >
+              Rollback
+            </button>
+          </div>
+          <select
+            v-if="pendingApprovalOp === ROLLOUT_OP.ROLLBACK && nonCurrentRevisions.length > 0"
+            v-model.number="pendingRollbackRev"
+            class="select select-sm rev-select font-mono"
+            aria-label="Rollback target revision"
+            data-testid="k8s-rollout-op-rev-select"
+            :disabled="mutating"
+          >
+            <option v-for="rev in nonCurrentRevisions" :key="rev.revision" :value="rev.revision">
+              Rev #{{ rev.revision }}
+            </option>
+          </select>
+        </div>
+
+        <FourEyesApprovalBar
+          v-model="approvalRequestId"
+          :action-kind="ACTION_K8S_KUBE_SYSTEM_MUTATE"
+          :target-id="fourEyesTargetId"
+          :target-label="`${targetNamespace}/${targetName}`"
+          :payload="fourEyesPayload"
+          :mandatory="requireFourEyes || serverRequiresFourEyes"
+          input-test-id="k8s-rollout-approval-input"
+          :disabled="mutating"
+        />
+      </section>
 
       <!-- Revision History Table -->
       <section class="revisions-section">
@@ -531,6 +662,9 @@ onUnmounted(() => {
 .replica-input { width: 92px; text-align: center; }
 .restart-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .restart-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.four-eyes-box { display: flex; flex-direction: column; gap: 10px; }
+.op-selector-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.rev-select { width: 112px; }
 .revisions-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .rev-skeleton { display: flex; flex-direction: column; gap: 8px; }

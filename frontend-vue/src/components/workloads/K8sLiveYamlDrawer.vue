@@ -84,6 +84,8 @@ const gutterRef = ref<HTMLPreElement | null>(null);
 let loadController: AbortController | null = null;
 let diffController: AbortController | null = null;
 let loadEpoch = 0;
+let diffEpoch = 0;
+let applyEpoch = 0;
 let payloadEpoch = 0;
 let awaitingStepUp = false;
 
@@ -151,7 +153,7 @@ const parsedDiffLines = computed(() => {
 
 const showFourEyes = computed(
   () =>
-    !isReadOnlyTarget.value &&
+    canEditAndApply.value &&
     (serverRequiresFourEyes.value || (isPrivilegedTarget.value && props.requireFourEyes)),
 );
 
@@ -177,16 +179,26 @@ function cancelPendingStepUp(): void {
   }
 }
 
-function resetState(): void {
+function abortLoad(): void {
   loadEpoch += 1;
-  payloadEpoch += 1;
   loadController?.abort();
   loadController = null;
+  loading.value = false;
+}
+
+function abortDiff(): void {
+  diffEpoch += 1;
   diffController?.abort();
   diffController = null;
-  cancelPendingStepUp();
-  loading.value = false;
   diffing.value = false;
+}
+
+function resetState(): void {
+  abortLoad();
+  abortDiff();
+  applyEpoch += 1;
+  payloadEpoch += 1;
+  cancelPendingStepUp();
   applying.value = false;
   yamlDraft.value = '';
   originalYaml.value = '';
@@ -224,10 +236,20 @@ async function recomputeApprovalPayload(): Promise<void> {
 
 async function loadLiveYaml(): Promise<void> {
   if (!props.open || !props.target) return;
+  abortDiff();
   loadController?.abort();
   const ctrl = new AbortController();
   loadController = ctrl;
   const myEpoch = ++loadEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetKey = `${canonicalKind.value}:${effectiveNsSegment.value}:${props.target.name}`;
+  const isLoadCurrent = (): boolean =>
+    myEpoch === loadEpoch &&
+    !ctrl.signal.aborted &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${canonicalKind.value}:${effectiveNsSegment.value}:${props.target?.name ?? ''}` === targetKey;
+
   loading.value = true;
   loadError.value = null;
   actionError.value = null;
@@ -242,7 +264,7 @@ async function loadLiveYaml(): Promise<void> {
       resolvedClusterId.value || undefined,
       ctrl.signal,
     );
-    if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
+    if (!isLoadCurrent()) return;
     yamlDraft.value = res.data?.yaml ?? '';
     originalYaml.value = yamlDraft.value;
     resourceVersion.value = res.data?.resource_version ?? null;
@@ -250,11 +272,12 @@ async function loadLiveYaml(): Promise<void> {
     maskedSecret.value = Boolean(res.data?.masked);
     void recomputeApprovalPayload();
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== loadEpoch) return;
+    if (isAbortError(err) || !isLoadCurrent()) return;
     loadError.value = err instanceof Error ? err.message : 'Failed to load live Kubernetes YAML.';
   } finally {
     if (myEpoch === loadEpoch) {
       loading.value = false;
+      if (loadController === ctrl) loadController = null;
     }
   }
 }
@@ -264,6 +287,16 @@ async function runDryRunDiff(): Promise<void> {
   diffController?.abort();
   const ctrl = new AbortController();
   diffController = ctrl;
+  const myDiffEpoch = ++diffEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetKey = `${canonicalKind.value}:${effectiveNsSegment.value}:${props.target.name}`;
+  const isDiffCurrent = (): boolean =>
+    myDiffEpoch === diffEpoch &&
+    !ctrl.signal.aborted &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${canonicalKind.value}:${effectiveNsSegment.value}:${props.target?.name ?? ''}` === targetKey;
+
   diffing.value = true;
   actionError.value = null;
   conflictMessage.value = null;
@@ -281,15 +314,16 @@ async function runDryRunDiff(): Promise<void> {
       },
       ctrl.signal,
     );
-    if (ctrl.signal.aborted) return;
+    if (!isDiffCurrent()) return;
     diffResult.value = res.data;
     void recomputeApprovalPayload();
   } catch (err) {
-    if (isAbortError(err) || ctrl.signal.aborted) return;
+    if (isAbortError(err) || !isDiffCurrent()) return;
     actionError.value = err instanceof Error ? err.message : 'Dry-run diff failed.';
   } finally {
-    if (diffController === ctrl) {
+    if (myDiffEpoch === diffEpoch) {
       diffing.value = false;
+      if (diffController === ctrl) diffController = null;
     }
   }
 }
@@ -306,6 +340,19 @@ async function handleApplyYaml(): Promise<void> {
     actionError.value = approvalErr;
     return;
   }
+  abortLoad();
+  abortDiff();
+  const myApplyEpoch = ++applyEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetName = props.target.name;
+  const targetKindVal = targetKind.value;
+  const targetKey = `${canonicalKind.value}:${effectiveNsSegment.value}:${targetName}`;
+  const isApplyCurrent = (): boolean =>
+    myApplyEpoch === applyEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${canonicalKind.value}:${effectiveNsSegment.value}:${props.target?.name ?? ''}` === targetKey;
+
   applying.value = true;
   actionError.value = null;
   conflictMessage.value = null;
@@ -318,7 +365,7 @@ async function handleApplyYaml(): Promise<void> {
       let token: string | null = null;
       try {
         token = await app.requestStepUp({
-          actionSummary: `Apply Privileged YAML (${canonicalKind.value} ${effectiveNsSegment.value}/${props.target.name})`,
+          actionSummary: `Apply Privileged YAML (${canonicalKind.value} ${effectiveNsSegment.value}/${targetName})`,
           resourceId: targetBinding.value,
           action: STEP_UP_K8S_RESOURCE_APPLY,
           targetId: targetBinding.value,
@@ -326,14 +373,14 @@ async function handleApplyYaml(): Promise<void> {
       } finally {
         awaitingStepUp = false;
       }
-      if (!token) return;
+      if (!token || !isApplyCurrent()) return;
       stepUpToken = token;
     }
 
     const res = await applyK8sResourceYaml(
-      targetKind.value,
+      targetKindVal,
       props.target.namespace,
-      props.target.name,
+      targetName,
       {
         yaml: yamlDraft.value,
         expected_resource_version: rv,
@@ -343,6 +390,7 @@ async function handleApplyYaml(): Promise<void> {
       { approvalRequestId: approvalRequestId.value.trim() || undefined },
     );
 
+    if (!isApplyCurrent()) return;
     if (res.data?.resource_version) {
       resourceVersion.value = res.data.resource_version;
     }
@@ -350,10 +398,11 @@ async function handleApplyYaml(): Promise<void> {
     diffResult.value = null;
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
-    const msg = `Applied ${workloadKindLabel(targetKind.value)} "${props.target.name}" (rv ${res.data?.resource_version ?? 'updated'}).`;
+    const msg = `Applied ${workloadKindLabel(targetKindVal)} "${targetName}" (rv ${res.data?.resource_version ?? 'updated'}).`;
     noticeMessage.value = msg;
     emit('applied', msg);
   } catch (err) {
+    if (!isApplyCurrent()) return;
     if (isConflictError(err)) {
       conflictMessage.value =
         err instanceof Error
@@ -367,7 +416,9 @@ async function handleApplyYaml(): Promise<void> {
       actionError.value = err instanceof Error ? err.message : 'Failed to apply Kubernetes YAML.';
     }
   } finally {
-    applying.value = false;
+    if (myApplyEpoch === applyEpoch) {
+      applying.value = false;
+    }
   }
 }
 
@@ -449,7 +500,7 @@ onUnmounted(() => {
       <div v-if="loadError" class="alert-banner" role="alert">
         <BaseIcon name="alert-circle" :size="15" />
         <span class="banner-copy">{{ loadError }}</span>
-        <button type="button" class="btn btn-secondary btn-xs" @click="loadLiveYaml">Retry</button>
+        <button type="button" class="btn btn-secondary btn-xs" :disabled="isBusy" @click="loadLiveYaml">Retry</button>
       </div>
 
       <div v-if="actionError" class="alert-banner" role="alert" data-testid="k8s-yaml-error-banner">
@@ -460,7 +511,7 @@ onUnmounted(() => {
       <div v-if="conflictMessage" class="conflict-banner" role="alert" data-testid="k8s-yaml-conflict-banner">
         <BaseIcon name="alert-triangle" :size="15" />
         <span class="banner-copy">{{ conflictMessage }}</span>
-        <button type="button" class="btn btn-secondary btn-xs" data-testid="k8s-yaml-conflict-reload-btn" @click="loadLiveYaml">
+        <button type="button" class="btn btn-secondary btn-xs" data-testid="k8s-yaml-conflict-reload-btn" :disabled="isBusy" @click="loadLiveYaml">
           Reload Live YAML
         </button>
       </div>
@@ -470,7 +521,7 @@ onUnmounted(() => {
         <span class="banner-copy">
           Stale version detected: cluster live resourceVersion is now <strong class="font-mono">{{ diffResult.live_resource_version ?? 'changed' }}</strong>. Reload before applying.
         </span>
-        <button type="button" class="btn btn-secondary btn-xs" @click="loadLiveYaml">Reload Live</button>
+        <button type="button" class="btn btn-secondary btn-xs" :disabled="isBusy" @click="loadLiveYaml">Reload Live</button>
       </div>
 
       <div v-if="noticeMessage" class="notice-banner" role="status">

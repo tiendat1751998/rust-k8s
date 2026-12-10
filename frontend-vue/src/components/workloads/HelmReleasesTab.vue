@@ -417,6 +417,7 @@ defineExpose({ refresh: loadReleases });
       :chart="deployChart"
       :initial-version="deployVersion"
       :existing-release="deployExistingRelease"
+      :is-admin="isAdmin"
       :require-four-eyes="requireFourEyes"
       @close="deployOpen = false"
       @deployed="handleDeployed"

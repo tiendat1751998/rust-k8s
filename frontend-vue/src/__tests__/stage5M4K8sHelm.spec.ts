@@ -5,7 +5,8 @@ import { createMemoryHistory } from 'vue-router';
 import { nextTick } from 'vue';
 import ui from '@nuxt/ui/vue-plugin';
 import { createAppRouter } from '@/router';
-import { SOLO_DIRECT_CONFIRMATION_TOKEN } from '@/api/governance';
+import { formatApprovalActionLabel } from '@/api/approvals';
+import { GOVERNANCE_MODE, SOLO_DIRECT_CONFIRMATION_TOKEN } from '@/api/governance';
 import {
   ACTION_HELM_INSTALL,
   ACTION_HELM_REPO_DELETE,
@@ -1271,6 +1272,7 @@ describe('Stage 5 M4 Wave 4C — K8s & Helm Operations UI (Real-JSDOM 3-Class Ma
           updated_at: '2026-12-10T00:00:00Z',
           description: 'Initial',
         },
+        isAdmin: true,
         requireFourEyes: true,
       },
       global: { plugins: [ui], stubs: { teleport: true } },
@@ -1392,7 +1394,7 @@ describe('Stage 5 M4 Wave 4C — K8s & Helm Operations UI (Real-JSDOM 3-Class Ma
   });
 
   // Verify exported constants & types remain intact for 4-Eyes actions
-  it('Class 1: Exports exact Stage 5 M4 4-Eyes action constants', () => {
+  it('Class 1: Exports exact Stage 5 M4 4-Eyes action constants and friendly approval labels', () => {
     expect(ACTION_K8S_KUBE_SYSTEM_MUTATE).toBe('k8s.kube_system.mutate');
     expect(ACTION_K8S_SECRET_MUTATE).toBe('k8s.secret.mutate');
     expect(ACTION_HOST_DRAIN).toBe('host.drain');
@@ -1400,5 +1402,421 @@ describe('Stage 5 M4 Wave 4C — K8s & Helm Operations UI (Real-JSDOM 3-Class Ma
     expect(ACTION_HELM_REPO_DELETE).toBe('helm.repo.delete');
     expect(ACTION_HELM_INSTALL).toBe('helm.install');
     expect(ACTION_HELM_UPGRADE).toBe('helm.upgrade');
+    expect(formatApprovalActionLabel(ACTION_K8S_SECRET_MUTATE)).toBe('Kubernetes Secret Mutation');
+    expect(formatApprovalActionLabel(ACTION_HELM_REPO_MUTATE)).toBe('Update Helm Repository');
+    expect(formatApprovalActionLabel(ACTION_HELM_REPO_DELETE)).toBe('Delete Helm Repository');
+    expect(formatApprovalActionLabel(ACTION_HELM_INSTALL)).toBe('Install Helm Release');
+    expect(formatApprovalActionLabel(ACTION_HELM_UPGRADE)).toBe('Upgrade Helm Release');
+  });
+
+  // =========================================================================
+  // REVIEW REGRESSION SUITE (P0 + P1 + P2)
+  // =========================================================================
+  it('Review P0: In-flight Secret /reveal is aborted and ignored on drawer close/target switch with zero plaintext leak', async () => {
+    const app = useAppStore();
+    vi.spyOn(app, 'requestStepUp').mockResolvedValue(SOLO_DIRECT_CONFIRMATION_TOKEN);
+
+    const leakedVal = ['plain_', 'secret_', 'never_leak'].join('');
+    let resolveReveal!: (res: Response) => void;
+    let revealSignal: AbortSignal | undefined;
+    let metaSignal: AbortSignal | undefined;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.includes('/k8s/secrets/apps/sec-a/reveal')) {
+        revealSignal = init?.signal ?? undefined;
+        return new Promise<Response>((r) => { resolveReveal = r; });
+      }
+      if (url.includes('/k8s/secrets?') || url.endsWith('/k8s/secrets')) {
+        metaSignal = init?.signal ?? undefined;
+        return Promise.resolve(jsonRes({
+          data: {
+            cluster_id: CLUSTER_ID,
+            items: [{
+              name: 'sec-a', namespace: 'apps', secret_type: 'Opaque',
+              key_names: ['API_KEY'], keys_count: 1, resource_version: '50',
+              immutable: false, managed_by_helm: false, created_at: null,
+            }],
+          },
+          meta: { request_id: 'r-m' },
+        }));
+      }
+      return Promise.resolve(jsonRes({ data: {} }));
+    });
+
+    const drawer = mount(K8sSecretInspectorDrawer, {
+      props: {
+        open: true,
+        target: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.SECRET, namespace: 'apps', name: 'sec-a', summary: 'type=Opaque, keys=1' }),
+        clusterId: CLUSTER_ID,
+        isAdmin: true,
+        isOperatorOrHigher: true,
+        requireFourEyes: false,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // Start /reveal, then immediately close drawer before /reveal resolves
+    await drawer.find('[data-testid="k8s-secret-reveal-btn"]').trigger('click');
+    await nextTick();
+    await nextTick();
+    expect(revealSignal).toBeDefined();
+    expect(revealSignal?.aborted).toBe(false);
+    expect(metaSignal).toBeDefined();
+
+    await drawer.setProps({ open: false });
+    await nextTick();
+    expect(revealSignal?.aborted).toBe(true);
+
+    // Late resolution of stale /reveal MUST NOT populate DOM or reactive state
+    resolveReveal(jsonRes({
+      data: {
+        name: 'sec-a', namespace: 'apps', secret_type: 'Opaque', resource_version: '51', immutable: false,
+        entries: [{ key: 'API_KEY', encoding: SECRET_VALUE_ENCODING.UTF8, value: leakedVal, size_bytes: leakedVal.length }],
+      },
+      meta: { request_id: 'r-rev-late' },
+    }));
+    await flushPromises();
+
+    // Reopen drawer on another target -> zero stale plaintext present
+    await drawer.setProps({
+      open: true,
+      target: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.SECRET, namespace: 'apps', name: 'sec-b', summary: 'type=Opaque, keys=0' }),
+    });
+    await flushPromises();
+    expect(drawer.html()).not.toContain(leakedVal);
+    expect(drawer.find('[data-testid="k8s-secret-editor-table"]').exists()).toBe(false);
+    drawer.unmount();
+  });
+
+  it('Review P1 #2: Non-Admin Viewer/Operator cannot trigger Step-Up in HelmChartDeployModal or K8sNodeDrainModal', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-viewer', makeProfile({
+      workspaces: [{ id: WS_ID, name: 'Default', slug: 'default', role: 'viewer' }],
+      governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES,
+    }));
+    const app = useAppStore();
+    const stepUpSpy = vi.spyOn(app, 'requestStepUp').mockResolvedValue('should-never-run');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.match(/\/api\/v1\/workloads\/helm\/repos(\?|$)/)) {
+        return jsonRes({ data: [makeHelmRepo()], meta: { request_id: 'r-l' } });
+      }
+      if (url.includes(`/helm/repos/${REPO_ID}/charts/nginx-ingress/`)) {
+        return jsonRes({
+          data: {
+            repo_id: REPO_ID, chart: 'nginx-ingress', version: '1.2.3', app_version: '1.27.0',
+            description: 'NGINX', digest_sha256: 'c'.repeat(64), size_bytes: 512,
+            chart_yaml: 'apiVersion: v2\nname: nginx-ingress\n', values_yaml: 'replicaCount: 1\n', readme_md: '# ReadOnly\n',
+          },
+          meta: { request_id: 'r-i' },
+        });
+      }
+      if (url.includes(`/helm/repos/${REPO_ID}/charts`)) {
+        return jsonRes({ data: { repo_id: REPO_ID, repo_name: 'bitnami-internal', total: 1, charts: [makeHelmChart()] }, meta: { request_id: 'r-c' } });
+      }
+      return jsonRes({ data: {} });
+    });
+
+    // HelmReposPanel shows "Inspect Chart" for non-Admin
+    const reposPanel = mount(HelmReposPanel, {
+      props: { isAdmin: false, isOperatorOrHigher: false, requireFourEyes: true, workspaceId: WS_ID },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await reposPanel.find(`[data-testid="helm-repo-catalog-${REPO_ID}"]`).trigger('click');
+    await flushPromises();
+    expect(reposPanel.find('[data-testid="helm-chart-deploy-nginx-ingress"]').text().trim()).toBe('Inspect Chart');
+    reposPanel.unmount();
+
+    // HelmChartDeployModal hides Dry-Run & Deploy buttons and preserves Chart inspection for non-Admin
+    const deployModal = mount(HelmChartDeployModal, {
+      props: {
+        open: true, mode: HELM_DEPLOY_OP.INSTALL, clusterId: CLUSTER_ID, defaultNamespace: 'apps',
+        repo: makeHelmRepo(), chart: makeHelmChart(), initialVersion: '1.2.3', isAdmin: false, requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    expect(deployModal.find('[data-testid="helm-chart-meta-box"]').text()).toContain('replicaCount: 1');
+    expect(deployModal.find('[data-testid="helm-deploy-dryrun-btn"]').exists()).toBe(false);
+    expect(deployModal.find('[data-testid="helm-deploy-submit-btn"]').exists()).toBe(false);
+    expect(deployModal.find('[data-testid="helm-deploy-readonly-hint"]').exists()).toBe(true);
+    deployModal.unmount();
+
+    // K8sNodeDrainModal hides & guards Preview/Drain when !auth.isAdmin
+    const drainModal = mount(K8sNodeDrainModal, {
+      props: {
+        open: true,
+        node: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.NODE, namespace: null, name: 'worker-ro' }),
+        clusterId: CLUSTER_ID,
+        requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    expect(drainModal.find('[data-testid="k8s-drain-preview-btn"]').exists()).toBe(false);
+    expect(drainModal.find('[data-testid="k8s-drain-execute-btn"]').exists()).toBe(false);
+    expect(stepUpSpy).not.toHaveBeenCalled();
+    drainModal.unmount();
+  });
+
+  it('Review P1 #3 & #4 & #5: Replace-mode clears remove_keys in Secret 4-Eyes, Helm repo NONE/BASIC/CA parity, and Team 4-Eyes Helm chart-values hint', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-team', makeProfile({ governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }));
+    const app = useAppStore();
+    vi.spyOn(app, 'requestStepUp').mockResolvedValue('totp-review-tok');
+
+    // (P1 #4a) Unit parity: buildHelmRepoUpdateApprovalPayload gates secret on authKind !== NONE
+    const nonePayload = await buildHelmRepoUpdateApprovalPayload({
+      repoId: REPO_ID, name: 'repo', url: 'https://example.com/charts/',
+      authKind: HELM_REPO_AUTH_KIND.NONE, username: 'ignored', secret: ['stale_', 'secret'].join(''),
+      hasCaCert: false, caCertPem: null,
+    });
+    expect(nonePayload.secret_changed).toBe(false);
+    expect(nonePayload.secret_sha256).toBeNull();
+    expect(nonePayload.username).toBeNull();
+
+    // (P1 #3) K8sSecretInspectorDrawer: removing a key in Merge then switching to Replace clears remove_keys
+    const dynVal = ['val_', 'keep_', '123'].join('');
+    const approvalBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+      if (url.includes('/api/v1/approvals') && method === 'POST') {
+        if (body) approvalBodies.push(body);
+        return jsonRes({ data: { id: APR_UUID, status: 'pending', action_kind: body?.action_kind, target_id: body?.target_id, payload_sha256: body?.payload_sha256, requested_by: 'u1', approved_by: null, created_at: '2026-12-10T00:00:00Z', decided_at: null, expires_at: '2026-12-11T00:00:00Z' } }, 201);
+      }
+      if (url.includes('/api/v1/approvals') && method === 'GET') {
+        return jsonRes({ data: [] });
+      }
+      if (url.includes('/k8s/secrets/apps/sec-rm/reveal')) {
+        return jsonRes({
+          data: {
+            name: 'sec-rm', namespace: 'apps', secret_type: 'Opaque', resource_version: '90', immutable: false,
+            entries: [
+              { key: 'KEEP', encoding: SECRET_VALUE_ENCODING.UTF8, value: dynVal, size_bytes: dynVal.length },
+              { key: 'DROP', encoding: SECRET_VALUE_ENCODING.UTF8, value: 'x', size_bytes: 1 },
+            ],
+          },
+        });
+      }
+      if (url.includes('/k8s/secrets')) {
+        return jsonRes({
+          data: {
+            cluster_id: CLUSTER_ID,
+            items: [{
+              name: 'sec-rm', namespace: 'apps', secret_type: 'Opaque',
+              key_names: ['DROP', 'KEEP'], keys_count: 2, resource_version: '90',
+              immutable: false, managed_by_helm: false, created_at: null,
+            }],
+          },
+        });
+      }
+      if (url.includes(`/helm/repos/${REPO_ID}/charts/nginx-ingress/`)) {
+        return jsonRes({
+          data: {
+            repo_id: REPO_ID, chart: 'nginx-ingress', version: '1.2.3', app_version: '1.27.0',
+            description: 'NGINX', digest_sha256: 'd'.repeat(64), size_bytes: 1024,
+            chart_yaml: 'apiVersion: v2\nname: nginx-ingress\n', values_yaml: 'replicaCount: 1\n', readme_md: '# NGINX\n',
+          },
+        });
+      }
+      if (url.match(/\/api\/v1\/workloads\/helm\/repos(\?|$)/)) {
+        return jsonRes({
+          data: [makeHelmRepo({ auth_kind: HELM_REPO_AUTH_KIND.BASIC, username: 'ci-bot', has_auth: true, has_ca_cert: true })],
+        });
+      }
+      return jsonRes({ data: {} });
+    });
+
+    const secDrawer = mount(K8sSecretInspectorDrawer, {
+      props: {
+        open: true,
+        target: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.SECRET, namespace: 'apps', name: 'sec-rm', summary: 'type=Opaque, keys=2' }),
+        clusterId: CLUSTER_ID, isAdmin: true, isOperatorOrHigher: true, requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await secDrawer.find('[data-testid="k8s-secret-reveal-btn"]').trigger('click');
+    await flushPromises();
+    // Remove DROP row in Merge mode, then switch to Replace mode
+    await secDrawer.find('[data-testid="k8s-secret-rm-1"]').trigger('click');
+    await nextTick();
+    expect(secDrawer.text()).toContain('Scheduled for removal');
+    await secDrawer.find('[data-testid="k8s-secret-mode-replace"]').trigger('click');
+    await flushPromises();
+    expect(secDrawer.text()).not.toContain('Scheduled for removal');
+    // Request approval -> payload hash MUST match replace mode with remove_keys: []
+    const reqBtn = secDrawer.find('[data-testid="k8s-secret-request-approval-btn"]');
+    expect(reqBtn.exists()).toBe(true);
+    await reqBtn.trigger('click');
+    await flushPromises();
+    const expectedPayload = await buildK8sSecretUpdateApprovalPayload({
+      clusterId: CLUSTER_ID, namespace: 'apps', name: 'sec-rm', secretType: 'Opaque',
+      mode: SECRET_UPDATE_MODE.REPLACE, expectedResourceVersion: '90',
+      entries: [{ key: 'KEEP', encoding: SECRET_WRITE_ENCODING.UTF8, value: dynVal }],
+      finalKeyNames: ['KEEP'], removeKeys: [],
+    });
+    expect(expectedPayload.remove_keys).toEqual([]);
+    expect(approvalBodies[approvalBodies.length - 1]?.payload).toEqual(expectedPayload);
+    secDrawer.unmount();
+
+    // (P1 #4b) HelmReposPanel: edit repo with stored CA in Team 4-Eyes shows CA hint, disables request until CA resolved, preserves BASIC username, and NONE wipes secret
+    const reposPanel = mount(HelmReposPanel, {
+      props: { isAdmin: true, isOperatorOrHigher: true, requireFourEyes: true, workspaceId: WS_ID },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await reposPanel.find(`[data-testid="helm-repo-edit-${REPO_ID}"]`).trigger('click');
+    await flushPromises();
+    expect(reposPanel.find('[data-testid="helm-repo-ca-four-eyes-hint"]').exists()).toBe(true);
+    expect(reposPanel.find('[data-testid="four-eyes-request-btn"]').attributes('disabled')).toBeDefined();
+    // Clearing BASIC username input preserves existing repo.username ('ci-bot') in 4-Eyes hash once CA is cleared
+    await reposPanel.find('[data-testid="helm-repo-username-input"]').setValue('');
+    const clearCaBox = reposPanel.find('input[type="checkbox"]');
+    await clearCaBox.setValue(true);
+    await flushPromises();
+    expect(reposPanel.find('[data-testid="helm-repo-ca-four-eyes-hint"]').exists()).toBe(false);
+    approvalBodies.length = 0;
+    await reposPanel.find('[data-testid="four-eyes-request-btn"]').trigger('click');
+    await flushPromises();
+    const expectedRepoPayload = await buildHelmRepoUpdateApprovalPayload({
+      repoId: REPO_ID, name: 'bitnami-internal', url: makeHelmRepo().url,
+      authKind: HELM_REPO_AUTH_KIND.BASIC, username: 'ci-bot', secret: null, hasCaCert: false, caCertPem: null,
+    });
+    expect(approvalBodies[approvalBodies.length - 1]?.payload).toEqual(expectedRepoPayload);
+    const tmpPass = ['basic_', 'pw_', 'wipe'].join('');
+    await reposPanel.find('[data-testid="helm-repo-secret-input"]').setValue(tmpPass);
+    await reposPanel.find('[data-testid="helm-repo-auth-select"]').setValue(HELM_REPO_AUTH_KIND.NONE);
+    await nextTick();
+    expect(reposPanel.html()).not.toContain(tmpPass);
+    reposPanel.unmount();
+
+    // (P1 #5) HelmChartDeployModal in Team 4-Eyes + CHART_VALUES guides user to Pre-Rendered YAML instead of hashing sanitized JSON
+    const deployModal = mount(HelmChartDeployModal, {
+      props: {
+        open: true, mode: HELM_DEPLOY_OP.INSTALL, clusterId: CLUSTER_ID, defaultNamespace: 'apps',
+        repo: makeHelmRepo(), chart: makeHelmChart(), initialVersion: '1.2.3', isAdmin: true, requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    expect(deployModal.find('[data-testid="helm-four-eyes-rendered-hint"]').exists()).toBe(true);
+    await deployModal.find('[data-testid="helm-four-eyes-switch-rendered-btn"]').trigger('click');
+    await nextTick();
+    expect(deployModal.find('[data-testid="helm-four-eyes-rendered-hint"]').exists()).toBe(false);
+    expect(deployModal.find('[data-testid="helm-deploy-manifest-input"]').exists()).toBe(true);
+    deployModal.unmount();
+  });
+
+  it('Review P1 #6 & #7 & P2: DaemonSet kube-system defaults 4-Eyes to Restart, kube-system CronJob uses GuardModal, and stale fetches abort cleanly', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-team', makeProfile({ governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }));
+    const app = useAppStore();
+    vi.spyOn(app, 'requestStepUp').mockResolvedValue('totp-ks-tok');
+
+    let diffSignal: AbortSignal | undefined;
+    const revSignals: (AbortSignal | undefined)[] = [];
+    const cronHeadersList: Headers[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/v1/approvals')) return Promise.resolve(jsonRes({ data: [] }));
+      if (url.includes('/workloads/daemon_set/kube-system/kube-proxy/revisions')) {
+        revSignals.push(init?.signal ?? undefined);
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes('/workloads/daemon_set/kube-system/kube-proxy/restart')) {
+        return Promise.resolve(jsonRes({ data: { restarted: true, kind: 'daemon_set', namespace: 'kube-system', name: 'kube-proxy', restarted_at: '2026-12-10T00:00:00Z' } }));
+      }
+      if (url.includes('/k8s/resources?')) {
+        return Promise.resolve(jsonRes({
+          data: {
+            cluster_id: CLUSTER_ID,
+            items: [makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.CRONJOB, namespace: 'kube-system', name: 'etcd-backup', summary: '0 * * * *' })],
+          },
+        }));
+      }
+      if (url.includes('/cronjobs/kube-system/etcd-backup/trigger')) {
+        cronHeadersList.push(new Headers(init?.headers));
+        return Promise.resolve(jsonRes({ data: { job_name: 'etcd-backup-manual-1', namespace: 'kube-system', cronjob_name: 'etcd-backup', uid: 'u-cj' } }, 201));
+      }
+      if (url.includes('/dry-run-diff')) {
+        diffSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes('/yaml')) {
+        return Promise.resolve(jsonRes({
+          data: { yaml: 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: coredns\n  namespace: kube-system\n', resource_version: '77', uid: 'u-cm', masked: false },
+        }));
+      }
+      if (method === 'POST' && url.includes('/apply')) {
+        return Promise.resolve(jsonRes({ data: { applied: true, cluster_id: CLUSTER_ID, kind: 'configmap', namespace: 'kube-system', name: 'coredns', resource_version: '78', action: 'updated' } }));
+      }
+      return Promise.resolve(jsonRes({ data: {} }));
+    });
+
+    // (P1 #6a + #7) DaemonSet in kube-system defaults to RESTART op & aborts in-flight revisions fetch on Restart
+    const rollout = mount(K8sRolloutDrawer, {
+      props: {
+        open: true,
+        target: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.DAEMONSET, namespace: 'kube-system', name: 'kube-proxy' }),
+        clusterId: CLUSTER_ID, isAdmin: true, isOperatorOrHigher: true, requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    expect(rollout.find('[data-testid="k8s-rollout-op-scale"]').exists()).toBe(false);
+    expect(rollout.find('[data-testid="k8s-rollout-op-restart"]').classes()).toContain('is-active');
+    expect(revSignals[0]?.aborted).toBe(false);
+    await rollout.find('[data-testid="k8s-rollout-approval-input"]').setValue(APR_UUID);
+    await rollout.find('[data-testid="k8s-rollout-restart-btn"]').trigger('click');
+    await flushPromises();
+    expect(revSignals[0]?.aborted).toBe(true);
+    expect(revSignals.length).toBeGreaterThanOrEqual(2);
+    rollout.unmount();
+
+    // (P1 #6b) kube-system CronJob routes through K8sExplorerGuardModal with FourEyesApprovalBar
+    const exp = mount(K8sResourceExplorerPanel, {
+      props: { clusterId: CLUSTER_ID, namespace: 'kube-system', isAdmin: true, isOperatorOrHigher: true, requireFourEyes: true, workspaceId: WS_ID },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await exp.find('[data-testid="k8s-kind-pill-cronjob"]').trigger('click');
+    await flushPromises();
+    await exp.find('[data-testid="k8s-cronjob-trigger-btn-kube-system-etcd-backup"]').trigger('click');
+    await nextTick();
+    expect(exp.find('[data-testid="k8s-cronjob-trigger-guard-modal"]').exists()).toBe(true);
+    await exp.find('[data-testid="k8s-cronjob-approval-input"]').setValue(APR_UUID);
+    await exp.find('[data-testid="k8s-cronjob-trigger-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(cronHeadersList[0]?.get('X-Approval-Request-Id')).toBe(APR_UUID);
+    expect(cronHeadersList[0]?.get('X-Step-Up-Token')).toBe('totp-ks-tok');
+    exp.unmount();
+
+    // (P2 + P1 #7) K8sLiveYamlDrawer hides 4-Eyes bar for non-Admin Operator in kube-system, and aborts in-flight dry-run diff on close
+    const yamlOp = mount(K8sLiveYamlDrawer, {
+      props: {
+        open: true,
+        target: makeExplorerItem({ kind: K8S_OPS_EXPLORER_KIND.CONFIGMAP, namespace: 'kube-system', name: 'coredns' }),
+        clusterId: CLUSTER_ID, isAdmin: false, isOperatorOrHigher: true, requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    expect(yamlOp.find('[data-testid="k8s-yaml-approval-input"]').exists()).toBe(false);
+    await yamlOp.find('[data-testid="k8s-yaml-diff-btn"]').trigger('click');
+    await nextTick();
+    expect(diffSignal?.aborted).toBe(false);
+    await yamlOp.setProps({ open: false });
+    await nextTick();
+    expect(diffSignal?.aborted).toBe(true);
+    yamlOp.unmount();
   });
 });

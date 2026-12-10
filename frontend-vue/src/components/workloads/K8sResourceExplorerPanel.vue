@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
+import { isFourEyesApprovalRequiredError } from '@/api/approvals';
 import {
   listK8sEvents,
   WORKLOAD_RUNTIME,
@@ -92,6 +93,7 @@ const yamlTarget = ref<K8sExplorerItemDto | null>(null);
 const secretTarget = ref<K8sExplorerItemDto | null>(null);
 const rolloutTarget = ref<K8sExplorerItemDto | null>(null);
 const drainTarget = ref<K8sExplorerItemDto | null>(null);
+const cronTriggerTarget = ref<K8sExplorerItemDto | null>(null);
 const triggeringCronKey = ref<string | null>(null);
 
 let activeController: AbortController | null = null;
@@ -214,6 +216,10 @@ async function handleTriggerCronJob(item: K8sExplorerItemDto): Promise<void> {
   const key = itemKey(item);
   if (triggeringCronKey.value !== null || !canTriggerCronJob(item)) return;
   const ns = item.namespace?.trim() || 'default';
+  if (isKubeSystemNamespace(ns) && props.requireFourEyes) {
+    cronTriggerTarget.value = item;
+    return;
+  }
   const cid =
     item.cluster_id || resolvedClusterId.value || (props.clusterId && props.clusterId !== 'all' ? props.clusterId : undefined);
   triggeringCronKey.value = key;
@@ -222,6 +228,10 @@ async function handleTriggerCronJob(item: K8sExplorerItemDto): Promise<void> {
     emit('notice', `Triggered CronJob "${ns}/${item.name}" → created Job "${res.data.job_name}".`);
     void refresh();
   } catch (err) {
+    if (isKubeSystemNamespace(ns) && isFourEyesApprovalRequiredError(err)) {
+      cronTriggerTarget.value = item;
+      return;
+    }
     emit('error', err instanceof Error ? err.message : `Failed to trigger CronJob "${item.name}".`);
   } finally {
     triggeringCronKey.value = null;
@@ -328,6 +338,7 @@ watch(
     secretTarget.value = null;
     rolloutTarget.value = null;
     drainTarget.value = null;
+    cronTriggerTarget.value = null;
     void refresh();
   },
   { immediate: true },
@@ -621,10 +632,12 @@ defineExpose({ refresh });
     <K8sExplorerGuardModal
       :delete-target="deleteTarget"
       :cordon-target="cordonTarget"
+      :cron-trigger-target="cronTriggerTarget"
       :cluster-id="resolvedClusterId || clusterId"
       :require-four-eyes="requireFourEyes"
       @close-delete="deleteTarget = null"
       @close-cordon="cordonTarget = null"
+      @close-cron-trigger="cronTriggerTarget = null"
       @completed="handleGuardCompleted"
     />
 

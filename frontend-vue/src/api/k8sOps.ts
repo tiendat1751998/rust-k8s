@@ -155,7 +155,7 @@ export interface HelmReleaseInstallRequest extends HelmReleaseUpgradeRequest { n
 export interface HelmDeployDryRunResponse {
   dry_run: true; name: string; namespace: string; next_revision: number; chart: string; chart_version: string;
   renderer: HelmRendererKind; has_privileged_scope: boolean; resources: HelmManifestResourceDto[];
-  rendered_manifest: string; diff: K8sManifestDiffDocDto[];
+  rendered_manifest: string; manifest_sha256?: string; diff: K8sManifestDiffDocDto[];
 }
 export interface HelmDeployExecuteResponse {
   installed: boolean; upgraded: boolean; name: string; namespace: string; revision: number; status: string;
@@ -347,12 +347,13 @@ export async function buildHelmRepoUpdateApprovalPayload(opts: {
   repoId: string; name: string; url: string; authKind: HelmRepoAuthKind;
   username?: string | null; secret?: string | null; hasCaCert: boolean; caCertPem?: string | null;
 }): Promise<Record<string, unknown>> {
-  const sec = opts.secret?.trim() ? opts.secret : null;
+  const hasSecret = opts.authKind !== HELM_REPO_AUTH_KIND.NONE && Boolean(opts.secret);
+  const sec = hasSecret && opts.secret?.trim() ? opts.secret : null;
   const ca = opts.caCertPem?.trim() || null;
   return {
     repo_id: opts.repoId.trim(), name: opts.name.trim(), url: opts.url.trim().replace(/\/+$/, ''),
     auth_kind: opts.authKind, username: opts.authKind === HELM_REPO_AUTH_KIND.BASIC ? opts.username?.trim() || null : null,
-    secret_changed: Boolean(opts.secret), secret_sha256: sec ? await sha256HexUtf8(sec) : null,
+    secret_changed: hasSecret, secret_sha256: sec ? await sha256HexUtf8(sec) : null,
     has_ca_cert: Boolean(opts.hasCaCert || ca), ca_cert_sha256: ca ? await sha256HexUtf8(ca) : null,
   };
 }
@@ -361,12 +362,13 @@ export const buildHelmRepoDeleteApprovalPayload = (repoId: string): Record<strin
 
 export async function buildHelmDeployApprovalPayload(opts: {
   clusterId?: string | null; namespace: string; name: string; op: HelmDeployOp;
-  chart: string; version: string; rawManifest: string; valuesYaml?: string | null;
+  chart: string; version: string; rawManifest?: string; manifestSha256?: string; valuesYaml?: string | null;
 }): Promise<Record<string, unknown>> {
+  const manifestHash = opts.manifestSha256?.trim() || (opts.rawManifest ? await sha256HexUtf8(opts.rawManifest) : '');
   return {
     cluster_id: cleanCid(opts.clusterId) ?? null, namespace: opts.namespace.trim() || 'default',
     name: opts.name.trim(), op: opts.op, chart: opts.chart.trim() || opts.name.trim(),
-    version: opts.version.trim() || '0.0.0', manifest_sha256: await sha256HexUtf8(opts.rawManifest),
+    version: opts.version.trim() || '0.0.0', manifest_sha256: manifestHash,
     values_sha256: opts.valuesYaml ? await sha256HexUtf8(opts.valuesYaml) : null,
   };
 }
@@ -463,13 +465,13 @@ export function listK8sSecrets(
 }
 
 export function revealK8sSecret(
-  ns: string, name: string, payload: { cluster_id?: string } = {}, stepUpToken?: string, opts: K8sOpsCallOptions = {},
+  ns: string, name: string, payload: { cluster_id?: string } = {}, stepUpToken?: string, opts: K8sOpsCallOptions = {}, signal?: AbortSignal,
 ): Promise<ApiEnvelope<K8sSecretRevealResponse>> {
   const cid = cleanCid(payload.cluster_id);
   return apiClient.request<K8sSecretRevealResponse>(
     `/api/v1/workloads/k8s/secrets/${enc(ns)}/${enc(name)}/reveal`,
     govOpts('POST', {
-      body: cid ? { cluster_id: cid } : {}, stepUpToken, callOpts: opts,
+      body: cid ? { cluster_id: cid } : {}, stepUpToken, callOpts: { ...opts, signal: opts.signal ?? signal },
       stepUpMeta: { action: STEP_UP_K8S_SECRET_REVEAL, targetId: `${cid ?? NIL_CLUSTER_UUID}:${ns}:${name}`, summary: `Reveal Secret (${ns}/${name})` },
     }),
   );

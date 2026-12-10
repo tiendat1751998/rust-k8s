@@ -57,6 +57,7 @@ const props = withDefaults(
     chart?: HelmChartSummaryDto | null;
     initialVersion?: string;
     existingRelease?: HelmReleaseSummaryDto | null;
+    isAdmin?: boolean;
     requireFourEyes?: boolean;
   }>(),
   {
@@ -66,6 +67,7 @@ const props = withDefaults(
     chart: null,
     initialVersion: '',
     existingRelease: null,
+    isAdmin: false,
     requireFourEyes: false,
   },
 );
@@ -108,7 +110,10 @@ const serverRequiresFourEyes = ref(false);
 const approvalPayload = ref<Record<string, unknown> | null>(null);
 
 let inspectController: AbortController | null = null;
+let dryRunController: AbortController | null = null;
 let inspectEpoch = 0;
+let dryRunEpoch = 0;
+let submitEpoch = 0;
 let payloadEpoch = 0;
 let awaitingStepUp = false;
 
@@ -131,7 +136,16 @@ const targetBinding = computed(() => {
   return `${cid}:${releaseNamespace.value.trim() || 'default'}:${releaseName.value.trim()}`;
 });
 const showFourEyes = computed(
-  () => props.requireFourEyes || serverRequiresFourEyes.value || hasPrivilegedScope.value,
+  () =>
+    props.isAdmin &&
+    (serverRequiresFourEyes.value ||
+      (!auth.canBypassFourEyes && (props.requireFourEyes || hasPrivilegedScope.value))),
+);
+const teamChartValuesNeedsRenderedYaml = computed(
+  () =>
+    showFourEyes.value &&
+    inputMode.value === INPUT_MODE.CHART_VALUES &&
+    !dryRunResult.value?.manifest_sha256?.trim(),
 );
 
 const activeMetaText = computed(() => {
@@ -148,11 +162,25 @@ function cancelPendingStepUp(): void {
   }
 }
 
-function resetState(): void {
+function abortInspect(): void {
   inspectEpoch += 1;
-  payloadEpoch += 1;
   inspectController?.abort();
   inspectController = null;
+  inspecting.value = false;
+}
+
+function abortDryRun(): void {
+  dryRunEpoch += 1;
+  dryRunController?.abort();
+  dryRunController = null;
+  dryRunning.value = false;
+}
+
+function resetState(): void {
+  abortInspect();
+  abortDryRun();
+  submitEpoch += 1;
+  payloadEpoch += 1;
   cancelPendingStepUp();
   chartInfo.value = null;
   inspectError.value = null;
@@ -162,7 +190,6 @@ function resetState(): void {
   approvalRequestId.value = '';
   serverRequiresFourEyes.value = false;
   approvalPayload.value = null;
-  dryRunning.value = false;
   submitting.value = false;
 }
 
@@ -170,15 +197,13 @@ async function recomputeApprovalPayload(): Promise<void> {
   const myEpoch = ++payloadEpoch;
   const name = releaseName.value.trim();
   const ns = releaseNamespace.value.trim() || 'default';
-  if (!showFourEyes.value || !name) {
+  if (!showFourEyes.value || !name || teamChartValuesNeedsRenderedYaml.value) {
     approvalPayload.value = null;
     return;
   }
-  const rawManifest =
-    inputMode.value === INPUT_MODE.RENDERED_YAML
-      ? renderedManifest.value.trim()
-      : (dryRunResult.value?.rendered_manifest?.trim() ?? '');
-  if (!rawManifest) {
+  const backendManifestSha = dryRunResult.value?.manifest_sha256?.trim() || '';
+  const rawManifest = inputMode.value === INPUT_MODE.RENDERED_YAML ? renderedManifest.value.trim() : '';
+  if (!backendManifestSha && !rawManifest) {
     approvalPayload.value = null;
     return;
   }
@@ -189,7 +214,8 @@ async function recomputeApprovalPayload(): Promise<void> {
     op: props.mode,
     chart: props.chart?.name || chartLabel.value.trim() || name,
     version: selectedVersion.value.trim() || '0.0.0',
-    rawManifest,
+    rawManifest: backendManifestSha ? undefined : rawManifest,
+    manifestSha256: backendManifestSha || undefined,
     valuesYaml: valuesYaml.value.trim() ? valuesYaml.value : null,
   });
   if (myEpoch === payloadEpoch) {
@@ -203,6 +229,7 @@ async function loadChartArchiveMetadata(): Promise<void> {
   const ctrl = new AbortController();
   inspectController = ctrl;
   const myEpoch = ++inspectEpoch;
+  const wsAtStart = auth.workspaceId;
   inspecting.value = true;
   inspectError.value = null;
 
@@ -213,17 +240,18 @@ async function loadChartArchiveMetadata(): Promise<void> {
       selectedVersion.value,
       ctrl.signal,
     );
-    if (myEpoch !== inspectEpoch || ctrl.signal.aborted) return;
+    if (myEpoch !== inspectEpoch || ctrl.signal.aborted || !props.open || auth.workspaceId !== wsAtStart) return;
     chartInfo.value = res.data;
     if (!valuesYaml.value && res.data?.values_yaml) {
       valuesYaml.value = res.data.values_yaml;
     }
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== inspectEpoch) return;
+    if (isAbortError(err) || myEpoch !== inspectEpoch || !props.open || auth.workspaceId !== wsAtStart) return;
     inspectError.value = err instanceof Error ? err.message : 'Failed to inspect chart archive.';
   } finally {
     if (myEpoch === inspectEpoch) {
       inspecting.value = false;
+      if (inspectController === ctrl) inspectController = null;
     }
   }
 }
@@ -249,7 +277,7 @@ function buildPayloadBase(dryRun: boolean) {
 }
 
 async function handleDryRun(): Promise<void> {
-  if (isBusy.value) return;
+  if (!props.isAdmin || isBusy.value) return;
   const name = releaseName.value.trim();
   const ns = releaseNamespace.value.trim() || 'default';
   if (!name) {
@@ -260,6 +288,15 @@ async function handleDryRun(): Promise<void> {
     errorMessage.value = 'Supply a pre-rendered YAML manifest or switch to Chart Values mode.';
     return;
   }
+  abortInspect();
+  dryRunController?.abort();
+  const ctrl = new AbortController();
+  dryRunController = ctrl;
+  const myEpoch = ++dryRunEpoch;
+  const wsAtStart = auth.workspaceId;
+  const isDryRunCurrent = (): boolean =>
+    myEpoch === dryRunEpoch && !ctrl.signal.aborted && props.open && auth.workspaceId === wsAtStart;
+
   dryRunning.value = true;
   errorMessage.value = null;
   rendererUnavailable.value = false;
@@ -267,22 +304,27 @@ async function handleDryRun(): Promise<void> {
   try {
     const base = buildPayloadBase(true);
     const res = isUpgrade.value
-      ? await upgradeHelmRelease(ns, name, base)
-      : await installHelmRelease({ name, namespace: ns, ...base });
+      ? await upgradeHelmRelease(ns, name, base, undefined, { signal: ctrl.signal })
+      : await installHelmRelease({ name, namespace: ns, ...base }, undefined, { signal: ctrl.signal });
+    if (!isDryRunCurrent()) return;
     dryRunResult.value = res.data as HelmDeployDryRunResponse;
     void recomputeApprovalPayload();
   } catch (err) {
+    if (isAbortError(err) || !isDryRunCurrent()) return;
     if (isHelmRendererUnavailableError(err)) {
       rendererUnavailable.value = true;
     }
     errorMessage.value = err instanceof Error ? err.message : 'Helm dry-run preview failed.';
   } finally {
-    dryRunning.value = false;
+    if (myEpoch === dryRunEpoch) {
+      dryRunning.value = false;
+      if (dryRunController === ctrl) dryRunController = null;
+    }
   }
 }
 
 async function handleSubmitDeploy(): Promise<void> {
-  if (isBusy.value) return;
+  if (!props.isAdmin || isBusy.value) return;
   const name = releaseName.value.trim();
   const ns = releaseNamespace.value.trim() || 'default';
   if (!name) {
@@ -298,6 +340,12 @@ async function handleSubmitDeploy(): Promise<void> {
     errorMessage.value = aprErr;
     return;
   }
+  abortInspect();
+  abortDryRun();
+  const mySubmitEpoch = ++submitEpoch;
+  const wsAtStart = auth.workspaceId;
+  const isSubmitCurrent = (): boolean =>
+    mySubmitEpoch === submitEpoch && props.open && auth.workspaceId === wsAtStart;
 
   submitting.value = true;
   errorMessage.value = null;
@@ -316,7 +364,7 @@ async function handleSubmitDeploy(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isSubmitCurrent()) return;
 
     const base = buildPayloadBase(false);
     const res = isUpgrade.value
@@ -326,11 +374,13 @@ async function handleSubmitDeploy(): Promise<void> {
       : await installHelmRelease({ name, namespace: ns, ...base }, token, {
           approvalRequestId: approvalRequestId.value.trim() || undefined,
         });
+    if (!isSubmitCurrent()) return;
     const out = res.data as HelmDeployExecuteResponse;
     const msg = `${isUpgrade.value ? 'Upgraded' : 'Installed'} Helm release "${out.namespace}/${out.name}" (v${out.revision}, ${out.applied_resources} resources).`;
     emit('deployed', msg);
     emit('close');
   } catch (err) {
+    if (!isSubmitCurrent()) return;
     if (isHelmRendererUnavailableError(err)) {
       rendererUnavailable.value = true;
     }
@@ -340,7 +390,9 @@ async function handleSubmitDeploy(): Promise<void> {
     }
     errorMessage.value = err instanceof Error ? err.message : 'Helm deployment failed.';
   } finally {
-    submitting.value = false;
+    if (mySubmitEpoch === submitEpoch) {
+      submitting.value = false;
+    }
   }
 }
 
@@ -416,7 +468,7 @@ onUnmounted(() => {
         <header class="modal-head">
           <div class="head-meta">
             <h2 :id="titleId" class="modal-title">
-              {{ isUpgrade ? 'Upgrade Helm v3 Release' : 'Install Helm v3 Release' }}
+              {{ !isAdmin ? 'Inspect Helm Chart Archive' : isUpgrade ? 'Upgrade Helm v3 Release' : 'Install Helm v3 Release' }}
             </h2>
             <span class="sub-copy font-mono">
               {{ repo ? `${repo.name}/${chart?.name ?? chartLabel}` : 'Direct Chart or Pre-Rendered Manifest Deploy' }}
@@ -516,7 +568,7 @@ onUnmounted(() => {
             </div>
             <div class="meta-badges">
               <span v-if="chartInfo" class="sub-copy font-mono">
-                {{ formatBytes(chartInfo.size_bytes) }} · sha:{{ chartInfo.digest_sha256.slice(0, 10) }}
+                {{ formatBytes(chartInfo.size_bytes ?? 0) }} · sha:{{ (chartInfo.digest_sha256 ?? '').slice(0, 10) }}
               </span>
               <button
                 v-if="chartInfo?.values_yaml && inputMode === INPUT_MODE.CHART_VALUES"
@@ -604,6 +656,22 @@ onUnmounted(() => {
           </div>
         </section>
 
+        <div v-if="teamChartValuesNeedsRenderedYaml" class="conflict-banner" role="status" data-testid="helm-four-eyes-rendered-hint">
+          <BaseIcon name="alert-triangle" :size="15" />
+          <span class="banner-copy">
+            Team 4-Eyes peer approval hashes the exact raw manifest bytes. Switch to Pre-Rendered YAML Manifest mode so the 4-Eyes digest matches the server 1:1.
+          </span>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-testid="helm-four-eyes-switch-rendered-btn"
+            :disabled="isBusy"
+            @click="switchToRenderedYamlMode"
+          >
+            Switch to Pre-Rendered YAML
+          </button>
+        </div>
+
         <FourEyesApprovalBar
           v-if="showFourEyes"
           v-model="approvalRequestId"
@@ -613,12 +681,18 @@ onUnmounted(() => {
           :payload="approvalPayload"
           :mandatory="requireFourEyes || serverRequiresFourEyes || hasPrivilegedScope"
           input-test-id="helm-deploy-approval-input"
-          :disabled="isBusy"
+          :disabled="isBusy || teamChartValuesNeedsRenderedYaml"
         />
 
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" :disabled="isBusy" @click="emit('close')">Cancel</button>
+          <span v-if="!isAdmin" class="sub-copy readonly-hint" data-testid="helm-deploy-readonly-hint">
+            Read-only chart inspection (Admin role required to install or upgrade Helm releases).
+          </span>
+          <button type="button" class="btn btn-secondary" :disabled="isBusy" @click="emit('close')">
+            {{ isAdmin ? 'Cancel' : 'Close' }}
+          </button>
           <button
+            v-if="isAdmin"
             type="button"
             class="btn btn-secondary"
             data-testid="helm-deploy-dryrun-btn"
@@ -629,6 +703,7 @@ onUnmounted(() => {
             <span>{{ dryRunning ? 'Rendering...' : 'Dry-Run Diff' }}</span>
           </button>
           <button
+            v-if="isAdmin"
             type="button"
             class="btn btn-primary"
             data-testid="helm-deploy-submit-btn"
@@ -659,7 +734,8 @@ onUnmounted(() => {
 .meta-pre { margin: 0; padding: 8px 10px; max-height: 150px; overflow: auto; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 .diff-list { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; }
 .diff-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.modal-footer { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--color-border-subtle); }
+.modal-footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--color-border-subtle); }
+.readonly-hint { margin-right: auto; }
 @media (max-width: 767.98px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }
 }

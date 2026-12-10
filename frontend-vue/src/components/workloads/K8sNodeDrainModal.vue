@@ -66,6 +66,8 @@ const approvalRequestId = ref('');
 const serverRequiresFourEyes = ref(false);
 
 let previewController: AbortController | null = null;
+let previewEpoch = 0;
+let drainEpoch = 0;
 let awaitingStepUp = false;
 
 const nodeName = computed(() => props.node?.name?.trim() || '');
@@ -136,15 +138,21 @@ function cancelPendingStepUp(): void {
   }
 }
 
-function resetState(): void {
+function abortPreview(): void {
+  previewEpoch += 1;
   previewController?.abort();
   previewController = null;
+  previewing.value = false;
+}
+
+function resetState(): void {
+  abortPreview();
+  drainEpoch += 1;
   cancelPendingStepUp();
   ignoreEmptyDir.value = false;
   forceDeleteStandalone.value = false;
   gracePeriodRaw.value = '';
   timeoutSecs.value = DEFAULT_K8S_DRAIN_TIMEOUT_SECS;
-  previewing.value = false;
   draining.value = false;
   previewResult.value = null;
   execResult.value = null;
@@ -162,17 +170,28 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 async function runDryRunPreview(): Promise<void> {
+  if (!auth.isAdmin) return;
   if (!nodeName.value || isBusy.value) return;
   previewController?.abort();
   const ctrl = new AbortController();
   previewController = ctrl;
+  const myEpoch = ++previewEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetNode = nodeName.value;
+  const isPreviewCurrent = (): boolean =>
+    myEpoch === previewEpoch &&
+    !ctrl.signal.aborted &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    nodeName.value === targetNode;
+
   previewing.value = true;
   errorMessage.value = null;
   conflictMessage.value = null;
 
   try {
     const res = await drainK8sNode(
-      nodeName.value,
+      targetNode,
       {
         cluster_id: resolvedClusterId.value || undefined,
         dry_run: true,
@@ -184,26 +203,38 @@ async function runDryRunPreview(): Promise<void> {
       undefined,
       { signal: ctrl.signal },
     );
-    if (ctrl.signal.aborted) return;
+    if (!isPreviewCurrent()) return;
     previewResult.value = res.data;
     execResult.value = null;
   } catch (err) {
-    if (isAbortError(err) || ctrl.signal.aborted) return;
+    if (isAbortError(err) || !isPreviewCurrent()) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to preview node drain plan.';
   } finally {
-    if (previewController === ctrl) {
+    if (myEpoch === previewEpoch) {
       previewing.value = false;
+      if (previewController === ctrl) previewController = null;
     }
   }
 }
 
 async function executeDrain(): Promise<void> {
+  if (!auth.isAdmin) return;
   if (!nodeName.value || isBusy.value) return;
   const aprErr = validateOptionalApprovalUuid(approvalRequestId.value);
   if (aprErr) {
     errorMessage.value = aprErr;
     return;
   }
+  abortPreview();
+  const myDrainEpoch = ++drainEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetNode = nodeName.value;
+  const isDrainCurrent = (): boolean =>
+    myDrainEpoch === drainEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    nodeName.value === targetNode;
+
   draining.value = true;
   errorMessage.value = null;
   conflictMessage.value = null;
@@ -213,18 +244,18 @@ async function executeDrain(): Promise<void> {
     let token: string | null = null;
     try {
       token = await app.requestStepUp({
-        actionSummary: `Drain Kubernetes Node (${nodeName.value})`,
-        resourceId: nodeName.value,
+        actionSummary: `Drain Kubernetes Node (${targetNode})`,
+        resourceId: targetNode,
         action: ACTION_HOST_DRAIN,
-        targetId: nodeName.value,
+        targetId: targetNode,
       });
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isDrainCurrent()) return;
 
     const res = await drainK8sNode(
-      nodeName.value,
+      targetNode,
       {
         cluster_id: resolvedClusterId.value || undefined,
         dry_run: false,
@@ -236,14 +267,16 @@ async function executeDrain(): Promise<void> {
       token,
       { approvalRequestId: approvalRequestId.value.trim() || undefined },
     );
+    if (!isDrainCurrent()) return;
     execResult.value = res.data;
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
     emit(
       'drained',
-      `Drained node "${nodeName.value}": ${res.data.evicted_count} evicted, ${res.data.skipped_count} skipped${res.data.pdb_blocked_count > 0 ? `, ${res.data.pdb_blocked_count} PDB-blocked` : ''}.`,
+      `Drained node "${targetNode}": ${res.data.evicted_count} evicted, ${res.data.skipped_count} skipped${res.data.pdb_blocked_count > 0 ? `, ${res.data.pdb_blocked_count} PDB-blocked` : ''}.`,
     );
   } catch (err) {
+    if (!isDrainCurrent()) return;
     if (isConflictError(err)) {
       conflictMessage.value =
         err instanceof Error ? err.message : 'Another drain is currently active for this node (409).';
@@ -254,7 +287,9 @@ async function executeDrain(): Promise<void> {
       errorMessage.value = err instanceof Error ? err.message : 'Node drain execution failed.';
     }
   } finally {
-    draining.value = false;
+    if (myDrainEpoch === drainEpoch) {
+      draining.value = false;
+    }
   }
 }
 
@@ -426,7 +461,7 @@ onUnmounted(() => {
         </section>
 
         <FourEyesApprovalBar
-          v-if="requireFourEyes || serverRequiresFourEyes"
+          v-if="auth.isAdmin && (requireFourEyes || serverRequiresFourEyes)"
           v-model="approvalRequestId"
           :action-kind="ACTION_HOST_DRAIN"
           :target-id="nodeName"
@@ -443,6 +478,7 @@ onUnmounted(() => {
             Close
           </button>
           <button
+            v-if="auth.isAdmin"
             type="button"
             class="btn btn-secondary"
             data-testid="k8s-drain-preview-btn"
@@ -453,6 +489,7 @@ onUnmounted(() => {
             <span>{{ previewing ? 'Analyzing...' : 'Preview Plan (Dry-Run)' }}</span>
           </button>
           <button
+            v-if="auth.isAdmin"
             type="button"
             class="btn btn-danger"
             data-testid="k8s-drain-execute-btn"

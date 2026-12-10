@@ -112,15 +112,38 @@ let catalogController: AbortController | null = null;
 let reposEpoch = 0;
 let catalogEpoch = 0;
 let editPayloadEpoch = 0;
+let mutationEpoch = 0;
+let isUnmounted = false;
 let awaitingStepUp = false;
 
 const isEditMode = computed(() => formMode.value === FORM_MODE.EDIT && Boolean(editingRepo.value));
 const showEditFourEyes = computed(
   () => isEditMode.value && (props.requireFourEyes || editRequiresFourEyes.value),
 );
+const editCaFourEyesAmbiguous = computed(
+  () =>
+    showEditFourEyes.value &&
+    Boolean(editingRepo.value?.has_ca_cert) &&
+    !formClearCaCert.value &&
+    !formCaCertPem.value.trim(),
+);
 const deletePayload = computed(() =>
   deletingRepo.value ? buildHelmRepoDeleteApprovalPayload(deletingRepo.value.id) : null,
 );
+
+function abortRepos(): void {
+  reposEpoch += 1;
+  reposController?.abort();
+  reposController = null;
+  loadingRepos.value = false;
+}
+
+function abortCatalog(): void {
+  catalogEpoch += 1;
+  catalogController?.abort();
+  catalogController = null;
+  loadingCharts.value = false;
+}
 
 function cancelPendingStepUp(): void {
   if (awaitingStepUp) {
@@ -178,7 +201,7 @@ function closeDeleteModal(): void {
 async function recomputeEditPayload(): Promise<void> {
   const myEpoch = ++editPayloadEpoch;
   const repo = editingRepo.value;
-  if (!showEditFourEyes.value || !repo) {
+  if (!showEditFourEyes.value || !repo || editCaFourEyesAmbiguous.value) {
     editApprovalPayload.value = null;
     return;
   }
@@ -190,8 +213,11 @@ async function recomputeEditPayload(): Promise<void> {
     name: formName.value.trim() || repo.name,
     url: formUrl.value.trim() || repo.url,
     authKind: formAuthKind.value,
-    username: formAuthKind.value === HELM_REPO_AUTH_KIND.BASIC ? formUsername.value : null,
-    secret: formSecret.value || null,
+    username:
+      formAuthKind.value === HELM_REPO_AUTH_KIND.BASIC
+        ? formUsername.value.trim() || repo.username || null
+        : null,
+    secret: formAuthKind.value !== HELM_REPO_AUTH_KIND.NONE && formSecret.value ? formSecret.value : null,
     hasCaCert: hasCa,
     caCertPem: formClearCaCert.value ? null : formCaCertPem.value || null,
   });
@@ -205,19 +231,21 @@ async function loadRepos(): Promise<void> {
   const ctrl = new AbortController();
   reposController = ctrl;
   const myEpoch = ++reposEpoch;
+  const wsAtStart = props.workspaceId;
   loadingRepos.value = true;
   reposError.value = null;
 
   try {
     const res = await listHelmRepos({ limit: 100 }, ctrl.signal);
-    if (myEpoch !== reposEpoch || ctrl.signal.aborted) return;
+    if (isUnmounted || myEpoch !== reposEpoch || ctrl.signal.aborted || props.workspaceId !== wsAtStart) return;
     repos.value = Array.isArray(res.data) ? res.data : [];
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== reposEpoch) return;
+    if (isUnmounted || isAbortError(err) || myEpoch !== reposEpoch || props.workspaceId !== wsAtStart) return;
     reposError.value = err instanceof Error ? err.message : 'Failed to load Helm repositories.';
   } finally {
     if (myEpoch === reposEpoch) {
       loadingRepos.value = false;
+      if (reposController === ctrl) reposController = null;
     }
   }
 }
@@ -228,20 +256,25 @@ async function handleSaveRepo(): Promise<void> {
     formError.value = 'Repository name and HTTPS URL are required.';
     return;
   }
+  abortRepos();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = props.workspaceId;
+  const isMutCurrent = (): boolean => !isUnmounted && myMutEpoch === mutationEpoch && props.workspaceId === wsAtStart;
   formSubmitting.value = true;
   formError.value = null;
 
   try {
     if (formMode.value === FORM_MODE.CREATE) {
+      const createdName = formName.value.trim();
       await createHelmRepo({
-        name: formName.value.trim(),
+        name: createdName,
         url: formUrl.value.trim(),
         auth_kind: formAuthKind.value,
         username: formAuthKind.value === HELM_REPO_AUTH_KIND.BASIC ? formUsername.value.trim() : undefined,
-        secret: formAuthKind.value !== HELM_REPO_AUTH_KIND.NONE ? formSecret.value : undefined,
+        secret: formAuthKind.value !== HELM_REPO_AUTH_KIND.NONE && formSecret.value ? formSecret.value : undefined,
         ca_cert_pem: formCaCertPem.value.trim() || undefined,
       });
-      const createdName = formName.value.trim();
+      if (!isMutCurrent()) return;
       closeForm();
       emit('notice', `Added Helm repository "${createdName}".`);
       void loadRepos();
@@ -268,34 +301,38 @@ async function handleSaveRepo(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isMutCurrent()) return;
 
+    const updatedName = formName.value.trim();
     await updateHelmRepo(
       repo.id,
       {
-        name: formName.value.trim(),
+        name: updatedName,
         url: formUrl.value.trim(),
         auth_kind: formAuthKind.value,
         username: formAuthKind.value === HELM_REPO_AUTH_KIND.BASIC ? formUsername.value.trim() : undefined,
-        secret: formSecret.value ? formSecret.value : undefined,
+        secret: formAuthKind.value !== HELM_REPO_AUTH_KIND.NONE && formSecret.value ? formSecret.value : undefined,
         ca_cert_pem: formClearCaCert.value ? undefined : formCaCertPem.value.trim() || undefined,
         clear_ca_cert: formClearCaCert.value,
       },
       token,
       { approvalRequestId: editApprovalId.value.trim() || undefined },
     );
-    const updatedName = formName.value.trim();
+    if (!isMutCurrent()) return;
     closeForm();
     emit('notice', `Updated Helm repository "${updatedName}".`);
     void loadRepos();
   } catch (err) {
+    if (!isMutCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) {
       editRequiresFourEyes.value = true;
       void recomputeEditPayload();
     }
     formError.value = err instanceof Error ? err.message : 'Failed to save Helm repository.';
   } finally {
-    formSubmitting.value = false;
+    if (myMutEpoch === mutationEpoch) {
+      formSubmitting.value = false;
+    }
   }
 }
 
@@ -307,6 +344,11 @@ async function handleConfirmDelete(): Promise<void> {
     deleteError.value = aprErr;
     return;
   }
+  abortRepos();
+  abortCatalog();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = props.workspaceId;
+  const isMutCurrent = (): boolean => !isUnmounted && myMutEpoch === mutationEpoch && props.workspaceId === wsAtStart;
   deleteSubmitting.value = true;
   deleteError.value = null;
 
@@ -323,13 +365,14 @@ async function handleConfirmDelete(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isMutCurrent()) return;
 
     await deleteHelmRepo(
       repo.id,
       { approvalRequestId: deleteApprovalId.value.trim() || undefined },
       token,
     );
+    if (!isMutCurrent()) return;
     if (activeCatalogRepo.value?.id === repo.id) {
       activeCatalogRepo.value = null;
       charts.value = [];
@@ -339,20 +382,28 @@ async function handleConfirmDelete(): Promise<void> {
     emit('notice', `Deleted Helm repository "${deletedName}".`);
     void loadRepos();
   } catch (err) {
+    if (!isMutCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) {
       deleteRequiresFourEyes.value = true;
     }
     deleteError.value = err instanceof Error ? err.message : 'Failed to delete Helm repository.';
   } finally {
-    deleteSubmitting.value = false;
+    if (myMutEpoch === mutationEpoch) {
+      deleteSubmitting.value = false;
+    }
   }
 }
 
 async function handleSyncRepo(repo: HelmRepoDto): Promise<void> {
   if (!props.isOperatorOrHigher || syncingId.value !== null) return;
+  abortRepos();
+  const myMutEpoch = ++mutationEpoch;
+  const wsAtStart = props.workspaceId;
+  const isSyncCurrent = (): boolean => !isUnmounted && myMutEpoch === mutationEpoch && props.workspaceId === wsAtStart;
   syncingId.value = repo.id;
   try {
     const res = await syncHelmRepo(repo.id);
+    if (!isSyncCurrent()) return;
     if (res.data?.repo) {
       repos.value = repos.value.map((r) => (r.id === repo.id ? res.data.repo : r));
     }
@@ -364,10 +415,13 @@ async function handleSyncRepo(repo: HelmRepoDto): Promise<void> {
       void fetchRepoCharts(res.data?.repo ?? repo);
     }
   } catch (err) {
+    if (!isSyncCurrent()) return;
     emit('error', err instanceof Error ? err.message : `Failed to sync "${repo.name}".`);
     void loadRepos();
   } finally {
-    syncingId.value = null;
+    if (myMutEpoch === mutationEpoch) {
+      syncingId.value = null;
+    }
   }
 }
 
@@ -377,6 +431,7 @@ async function fetchRepoCharts(repo: HelmRepoDto): Promise<void> {
   const ctrl = new AbortController();
   catalogController = ctrl;
   const myEpoch = ++catalogEpoch;
+  const wsAtStart = props.workspaceId;
   loadingCharts.value = true;
   chartsError.value = null;
 
@@ -386,7 +441,7 @@ async function fetchRepoCharts(repo: HelmRepoDto): Promise<void> {
       { q: chartQuery.value.trim() || undefined, limit: 50 },
       ctrl.signal,
     );
-    if (myEpoch !== catalogEpoch || ctrl.signal.aborted) return;
+    if (isUnmounted || myEpoch !== catalogEpoch || ctrl.signal.aborted || props.workspaceId !== wsAtStart) return;
     const list = Array.isArray(res.data?.charts) ? res.data.charts : [];
     charts.value = list;
     chartsTotal.value = res.data?.total ?? list.length;
@@ -399,11 +454,12 @@ async function fetchRepoCharts(repo: HelmRepoDto): Promise<void> {
     }
     selectedVersions.value = nextVers;
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== catalogEpoch) return;
+    if (isUnmounted || isAbortError(err) || myEpoch !== catalogEpoch || props.workspaceId !== wsAtStart) return;
     chartsError.value = err instanceof Error ? err.message : 'Failed to search Helm chart catalog.';
   } finally {
     if (myEpoch === catalogEpoch) {
       loadingCharts.value = false;
+      if (catalogController === ctrl) catalogController = null;
     }
   }
 }
@@ -419,6 +475,16 @@ function triggerDeployChart(chart: HelmChartSummaryDto): void {
   emit('deploy-chart', { repo: activeCatalogRepo.value, chart, version });
 }
 
+watch(formAuthKind, (next) => {
+  if (next === HELM_REPO_AUTH_KIND.NONE) {
+    formSecret.value = '';
+    formSecretVisible.value = false;
+  }
+  if (next !== HELM_REPO_AUTH_KIND.BASIC) {
+    formUsername.value = '';
+  }
+});
+
 watch(
   [formName, formUrl, formAuthKind, formUsername, formSecret, formCaCertPem, formClearCaCert, showEditFourEyes],
   () => {
@@ -430,6 +496,10 @@ watch(
   () => props.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
+    mutationEpoch += 1;
+    abortRepos();
+    abortCatalog();
+    syncingId.value = null;
     closeForm();
     closeDeleteModal();
     activeCatalogRepo.value = null;
@@ -446,21 +516,24 @@ watch(
 );
 
 onMounted(() => {
+  isUnmounted = false;
   void loadRepos();
 });
 
 onBeforeUnmount(() => {
-  reposEpoch += 1;
-  catalogEpoch += 1;
-  reposController?.abort();
-  catalogController?.abort();
+  isUnmounted = true;
+  mutationEpoch += 1;
+  abortRepos();
+  abortCatalog();
+  syncingId.value = null;
   closeForm();
   closeDeleteModal();
 });
 
 onUnmounted(() => {
-  reposController?.abort();
-  catalogController?.abort();
+  isUnmounted = true;
+  abortRepos();
+  abortCatalog();
   wipeFormSecrets();
 });
 
@@ -610,6 +683,13 @@ defineExpose({ refresh: loadRepos });
         </label>
       </div>
 
+      <div v-if="editCaFourEyesAmbiguous" class="ca-hint-banner" role="status" data-testid="helm-repo-ca-four-eyes-hint">
+        <BaseIcon name="alert-triangle" :size="15" />
+        <span class="banner-copy">
+          This repository has a stored custom CA certificate. For 4-Eyes SHA-256 verification, either re-paste the CA certificate PEM above or check "Clear stored custom CA certificate" before requesting peer approval.
+        </span>
+      </div>
+
       <FourEyesApprovalBar
         v-if="showEditFourEyes && editingRepo"
         v-model="editApprovalId"
@@ -619,7 +699,7 @@ defineExpose({ refresh: loadRepos });
         :payload="editApprovalPayload"
         :mandatory="requireFourEyes || editRequiresFourEyes"
         input-test-id="helm-repo-edit-approval-input"
-        :disabled="formSubmitting"
+        :disabled="formSubmitting || editCaFourEyesAmbiguous"
       />
 
       <div class="form-foot">
@@ -820,7 +900,7 @@ defineExpose({ refresh: loadRepos });
                     :data-testid="`helm-chart-deploy-${ch.name}`"
                     @click="triggerDeployChart(ch)"
                   >
-                    Inspect / Deploy
+                    {{ isAdmin ? 'Inspect / Deploy' : 'Inspect Chart' }}
                   </button>
                 </div>
               </td>
@@ -890,6 +970,7 @@ defineExpose({ refresh: loadRepos });
 .desc-col { max-width: 320px; white-space: normal; }
 .skeleton-stack { display: flex; flex-direction: column; gap: 8px; }
 .banner-copy { flex: 1; min-width: 0; }
+.ca-hint-banner { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
 .del-dialog { width: min(520px, 94vw); display: flex; flex-direction: column; gap: 12px; }
 .modal-title { margin: 0; font-size: var(--text-title-sm); font-weight: 600; }
 @media (max-width: 767.98px) {

@@ -16,6 +16,7 @@ import {
   K8S_OPS_EXPLORER_KIND,
   STEP_UP_K8S_RESOURCE_DELETE,
   STEP_UP_K8S_SECRET_MUTATE,
+  buildK8sLifecycleKubeSystemApprovalPayload,
   buildK8sSecretDeleteApprovalPayload,
   deleteK8sOpsResource,
   isElevatedK8sSecret,
@@ -23,6 +24,7 @@ import {
   isK8sOpsClusterScoped,
   normalizeK8sOpsKind,
   parseSecretTypeFromSummary,
+  triggerK8sCronJob,
   type K8sOpsExplorerKind,
 } from '@/api/k8sOps';
 import { sanitizeStepUpToken } from '@/api/dockerOps';
@@ -36,16 +38,23 @@ import { workloadKindLabel } from '@/utils/format';
 
 const CORDON_OP = { CORDON: 'cordon', UNCORDON: 'uncordon' } as const;
 
-const props = defineProps<{
-  deleteTarget: K8sExplorerItemDto | null;
-  cordonTarget: K8sExplorerItemDto | null;
-  clusterId?: string;
-  requireFourEyes: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    deleteTarget: K8sExplorerItemDto | null;
+    cordonTarget: K8sExplorerItemDto | null;
+    cronTriggerTarget?: K8sExplorerItemDto | null;
+    clusterId?: string;
+    requireFourEyes: boolean;
+  }>(),
+  {
+    cronTriggerTarget: null,
+  },
+);
 
 const emit = defineEmits<{
   'close-delete': [];
   'close-cordon': [];
+  'close-cron-trigger': [];
   completed: [message: string];
 }>();
 
@@ -53,6 +62,7 @@ const app = useAppStore();
 const auth = useAuthStore();
 const deleteTitleId = `k8s-del-title-${useId()}`;
 const cordonTitleId = `k8s-crd-title-${useId()}`;
+const cronTitleId = `k8s-cron-title-${useId()}`;
 
 const deleteApprovalId = ref('');
 const deleteServerRequiresFourEyes = ref(false);
@@ -63,6 +73,11 @@ const cordonApprovalId = ref('');
 const cordonServerRequiresFourEyes = ref(false);
 const cordonSubmitting = ref(false);
 const cordonError = ref<string | null>(null);
+
+const cronApprovalId = ref('');
+const cronServerRequiresFourEyes = ref(false);
+const cronSubmitting = ref(false);
+const cronError = ref<string | null>(null);
 let awaitingStepUp = false;
 
 function cancelPendingStepUp(): void {
@@ -145,10 +160,25 @@ const cordonPayload = computed(() =>
     : null,
 );
 
+const cronTriggerNamespace = computed(() => props.cronTriggerTarget?.namespace?.trim() || 'default');
+const cronTriggerTargetId = computed(() => {
+  if (!props.cronTriggerTarget) return '';
+  return `${effectiveClusterId(props.cronTriggerTarget)}:cron_job:${cronTriggerNamespace.value}:${props.cronTriggerTarget.name}`;
+});
+const cronTriggerPayload = computed(() =>
+  props.cronTriggerTarget
+    ? buildK8sLifecycleKubeSystemApprovalPayload({
+        clusterId: effectiveClusterId(props.cronTriggerTarget),
+        action: 'trigger_cronjob',
+      })
+    : null,
+);
+
 function onKeydown(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || app.stepUpPrompt) return;
   if (props.deleteTarget && !deleteSubmitting.value) { event.preventDefault(); emit('close-delete'); }
   else if (props.cordonTarget && !cordonSubmitting.value) { event.preventDefault(); emit('close-cordon'); }
+  else if (props.cronTriggerTarget && !cronSubmitting.value) { event.preventDefault(); emit('close-cron-trigger'); }
 }
 
 watch(
@@ -170,7 +200,16 @@ watch(
   },
 );
 watch(
-  () => Boolean(props.deleteTarget || props.cordonTarget),
+  () => props.cronTriggerTarget,
+  (next) => {
+    cronApprovalId.value = '';
+    cronServerRequiresFourEyes.value = false;
+    cronError.value = null;
+    if (!next) cancelPendingStepUp();
+  },
+);
+watch(
+  () => Boolean(props.deleteTarget || props.cordonTarget || props.cronTriggerTarget),
   (open) => {
     if (open) window.addEventListener('keydown', onKeydown);
     else {
@@ -186,6 +225,7 @@ watch(
     cancelPendingStepUp();
     deleteServerRequiresFourEyes.value = false;
     cordonServerRequiresFourEyes.value = false;
+    cronServerRequiresFourEyes.value = false;
   },
 );
 onBeforeUnmount(() => {
@@ -285,6 +325,48 @@ async function confirmCordon(): Promise<void> {
     cordonSubmitting.value = false;
   }
 }
+
+async function confirmCronTrigger(): Promise<void> {
+  const target = props.cronTriggerTarget;
+  if (!target || cronSubmitting.value) return;
+  const approvalErr = validateOptionalApprovalUuid(cronApprovalId.value);
+  if (approvalErr) { cronError.value = approvalErr; return; }
+  const ns = cronTriggerNamespace.value;
+  cronSubmitting.value = true;
+  cronError.value = null;
+  try {
+    awaitingStepUp = true;
+    let token: string | null = null;
+    try {
+      token = await app.requestStepUp({
+        actionSummary: `Trigger Privileged CronJob (${ns}/${target.name})`,
+        resourceId: cronTriggerTargetId.value,
+        action: ACTION_K8S_KUBE_SYSTEM_MUTATE,
+        targetId: cronTriggerTargetId.value,
+      });
+    } finally {
+      awaitingStepUp = false;
+    }
+    if (!token) return;
+    const cid = effectiveClusterId(target);
+    const res = await triggerK8sCronJob(
+      ns,
+      target.name,
+      { cluster_id: cid !== NIL_CLUSTER_UUID ? cid : undefined },
+      sanitizeStepUpToken(token),
+      { approvalRequestId: cronApprovalId.value.trim() || undefined },
+    );
+    emit('close-cron-trigger');
+    emit('completed', `Triggered CronJob "${ns}/${target.name}" → created Job "${res.data.job_name}".`);
+  } catch (err) {
+    if (isFourEyesApprovalRequiredError(err)) {
+      cronServerRequiresFourEyes.value = true;
+    }
+    cronError.value = err instanceof Error ? err.message : `Failed to trigger CronJob "${target.name}".`;
+  } finally {
+    cronSubmitting.value = false;
+  }
+}
 </script>
 
 <template>
@@ -364,6 +446,44 @@ async function confirmCordon(): Promise<void> {
           <button type="button" class="btn btn-secondary" :disabled="cordonSubmitting" @click="emit('close-cordon')">Cancel</button>
           <button type="button" class="btn btn-primary" data-testid="k8s-cordon-confirm-btn" :disabled="cordonSubmitting" @click="confirmCordon">
             <span v-if="cordonSubmitting" class="spinner" aria-hidden="true" /><span>{{ cordonAction === CORDON_OP.CORDON ? 'Confirm Cordon' : 'Confirm Uncordon' }}</span>
+          </button>
+        </footer>
+      </section>
+    </div>
+
+    <div v-if="cronTriggerTarget" class="modal-backdrop" @click.self="!cronSubmitting && emit('close-cron-trigger')">
+      <section class="modal-dialog guard-dialog" role="dialog" aria-modal="true" :aria-labelledby="cronTitleId" data-testid="k8s-cronjob-trigger-guard-modal">
+        <header class="modal-head">
+          <h2 :id="cronTitleId" class="modal-title">Trigger Privileged CronJob</h2>
+          <button
+            type="button"
+            class="btn btn-ghost icon-btn"
+            aria-label="Close CronJob trigger dialog"
+            :disabled="cronSubmitting"
+            @click="!cronSubmitting && emit('close-cron-trigger')"
+          >
+            <BaseIcon name="x" :size="16" />
+          </button>
+        </header>
+        <p class="guard-copy">
+          Manually create an immediate Job from <strong class="font-mono">{{ cronTriggerNamespace }}/{{ cronTriggerTarget.name }}</strong>?
+          Operations inside <code class="font-mono">kube-system</code> require Admin verification{{ requireFourEyes || cronServerRequiresFourEyes ? ' and 4-Eyes peer approval' : '' }}.
+        </p>
+        <div v-if="cronError" class="alert-banner" role="alert"><BaseIcon name="alert-circle" :size="15" /><span>{{ cronError }}</span></div>
+        <FourEyesApprovalBar
+          v-model="cronApprovalId"
+          :action-kind="ACTION_K8S_KUBE_SYSTEM_MUTATE"
+          :target-id="cronTriggerTargetId"
+          :target-label="`${cronTriggerNamespace}/${cronTriggerTarget.name}`"
+          :payload="cronTriggerPayload"
+          :mandatory="requireFourEyes || cronServerRequiresFourEyes"
+          input-test-id="k8s-cronjob-approval-input"
+          :disabled="cronSubmitting"
+        />
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="cronSubmitting" @click="emit('close-cron-trigger')">Cancel</button>
+          <button type="button" class="btn btn-primary" data-testid="k8s-cronjob-trigger-confirm-btn" :disabled="cronSubmitting" @click="confirmCronTrigger">
+            <span v-if="cronSubmitting" class="spinner" aria-hidden="true" /><span>Confirm Trigger</span>
           </button>
         </footer>
       </section>

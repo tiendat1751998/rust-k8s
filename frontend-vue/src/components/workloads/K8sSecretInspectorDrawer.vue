@@ -77,7 +77,10 @@ const auth = useAuthStore();
 let nextRowId = 1;
 let metaEpoch = 0;
 let payloadEpoch = 0;
+let revealEpoch = 0;
+let saveEpoch = 0;
 let metaController: AbortController | null = null;
+let revealController: AbortController | null = null;
 let awaitingStepUp = false;
 
 const loadingMeta = ref(false);
@@ -176,8 +179,19 @@ function cancelPendingStepUp(): void {
   }
 }
 
+function abortMetaLoad(): void {
+  metaEpoch += 1;
+  metaController?.abort();
+  metaController = null;
+  loadingMeta.value = false;
+}
+
 /** Zero-retention wipe: clears every revealed plaintext value from reactive memory immediately. */
 function wipeSensitiveState(): void {
+  revealEpoch += 1;
+  revealController?.abort();
+  revealController = null;
+  revealing.value = false;
   for (const row of editorRows.value) {
     row.value = '';
     row.visible = false;
@@ -196,13 +210,10 @@ function wipeSensitiveState(): void {
 }
 
 function resetAll(): void {
-  metaEpoch += 1;
+  abortMetaLoad();
   payloadEpoch += 1;
-  metaController?.abort();
-  metaController = null;
+  saveEpoch += 1;
   cancelPendingStepUp();
-  loadingMeta.value = false;
-  revealing.value = false;
   saving.value = false;
   metadata.value = null;
   loadError.value = null;
@@ -243,7 +254,7 @@ async function recomputeUpdateApprovalPayload(): Promise<void> {
       expectedResourceVersion: resourceVersion.value,
       entries,
       finalKeyNames: computeFinalKeyNames(),
-      removeKeys: removeKeys.value,
+      removeKeys: updateMode.value === SECRET_UPDATE_MODE.MERGE ? removeKeys.value : [],
     });
     if (myEpoch === payloadEpoch) {
       updateApprovalPayload.value = built;
@@ -261,6 +272,7 @@ async function loadMetadataOnly(): Promise<void> {
   const ctrl = new AbortController();
   metaController = ctrl;
   const myEpoch = ++metaEpoch;
+  const wsAtStart = auth.workspaceId;
   loadingMeta.value = true;
   loadError.value = null;
 
@@ -273,7 +285,7 @@ async function loadMetadataOnly(): Promise<void> {
       },
       ctrl.signal,
     );
-    if (myEpoch !== metaEpoch || ctrl.signal.aborted) return;
+    if (myEpoch !== metaEpoch || ctrl.signal.aborted || !props.open || auth.workspaceId !== wsAtStart) return;
     const found = (res.data?.items ?? []).find(
       (s) => s.name === secretName.value && s.namespace === secretNamespace.value,
     );
@@ -289,7 +301,7 @@ async function loadMetadataOnly(): Promise<void> {
       created_at: props.target.created_at,
     };
   } catch (err) {
-    if (isAbortError(err) || myEpoch !== metaEpoch) return;
+    if (isAbortError(err) || myEpoch !== metaEpoch || !props.open || auth.workspaceId !== wsAtStart) return;
     loadError.value = err instanceof Error ? err.message : 'Failed to fetch Secret metadata.';
   } finally {
     if (myEpoch === metaEpoch) {
@@ -305,6 +317,20 @@ async function handleRevealValues(): Promise<void> {
     actionError.value = aprErr;
     return;
   }
+  abortMetaLoad();
+  revealController?.abort();
+  const ctrl = new AbortController();
+  revealController = ctrl;
+  const myEpoch = ++revealEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetKey = `${secretNamespace.value}/${secretName.value}`;
+  const isRevealCurrent = (): boolean =>
+    myEpoch === revealEpoch &&
+    !ctrl.signal.aborted &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${secretNamespace.value}/${secretName.value}` === targetKey;
+
   revealing.value = true;
   actionError.value = null;
   conflictMessage.value = null;
@@ -323,16 +349,18 @@ async function handleRevealValues(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isRevealCurrent()) return;
 
     const res = await revealK8sSecret(
       secretNamespace.value,
       secretName.value,
       { cluster_id: resolvedClusterId.value || undefined },
       token,
-      { approvalRequestId: revealApprovalId.value.trim() || undefined },
+      { approvalRequestId: revealApprovalId.value.trim() || undefined, signal: ctrl.signal },
     );
 
+    if (!isRevealCurrent()) return;
+    abortMetaLoad();
     if (res.data) {
       metadata.value = {
         name: res.data.name,
@@ -364,12 +392,16 @@ async function handleRevealValues(): Promise<void> {
       void recomputeUpdateApprovalPayload();
     }
   } catch (err) {
+    if (isAbortError(err) || !isRevealCurrent()) return;
     if (isFourEyesApprovalRequiredError(err)) {
       revealRequiresFourEyes.value = true;
     }
     actionError.value = err instanceof Error ? err.message : 'Failed to reveal Secret values.';
   } finally {
-    revealing.value = false;
+    if (myEpoch === revealEpoch) {
+      revealing.value = false;
+      if (revealController === ctrl) revealController = null;
+    }
   }
 }
 
@@ -438,6 +470,18 @@ async function handleSaveSecret(): Promise<void> {
     entries.push({ key: cleanKey, encoding: row.encoding, value: row.value });
   }
 
+  abortMetaLoad();
+  const mySaveEpoch = ++saveEpoch;
+  const myRevealEpoch = revealEpoch;
+  const wsAtStart = auth.workspaceId;
+  const targetKey = `${secretNamespace.value}/${secretName.value}`;
+  const isSaveCurrent = (): boolean =>
+    mySaveEpoch === saveEpoch &&
+    myRevealEpoch === revealEpoch &&
+    props.open &&
+    auth.workspaceId === wsAtStart &&
+    `${secretNamespace.value}/${secretName.value}` === targetKey;
+
   saving.value = true;
   actionError.value = null;
   conflictMessage.value = null;
@@ -456,7 +500,7 @@ async function handleSaveSecret(): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!token) return;
+    if (!token || !isSaveCurrent()) return;
 
     const res = await updateK8sSecret(
       secretNamespace.value,
@@ -472,6 +516,8 @@ async function handleSaveSecret(): Promise<void> {
       { approvalRequestId: updateApprovalId.value.trim() || undefined },
     );
 
+    if (!isSaveCurrent()) return;
+    abortMetaLoad();
     if (metadata.value && res.data) {
       metadata.value = {
         ...metadata.value,
@@ -487,6 +533,7 @@ async function handleSaveSecret(): Promise<void> {
     noticeMessage.value = msg;
     emit('updated', msg);
   } catch (err) {
+    if (!isSaveCurrent()) return;
     if (isConflictError(err)) {
       conflictMessage.value =
         err instanceof Error
@@ -500,7 +547,9 @@ async function handleSaveSecret(): Promise<void> {
       actionError.value = err instanceof Error ? err.message : 'Failed to update Secret.';
     }
   } finally {
-    saving.value = false;
+    if (mySaveEpoch === saveEpoch) {
+      saving.value = false;
+    }
   }
 }
 
@@ -519,6 +568,12 @@ watch(
   },
   { immediate: true },
 );
+
+watch(updateMode, (mode) => {
+  if (mode === SECRET_UPDATE_MODE.REPLACE && removeKeys.value.length > 0) {
+    removeKeys.value = [];
+  }
+});
 
 watch(
   [editorRows, removeKeys, updateMode, resourceVersion, showUpdateFourEyes],

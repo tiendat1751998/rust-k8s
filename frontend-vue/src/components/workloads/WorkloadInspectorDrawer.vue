@@ -89,9 +89,16 @@ const drawerTabs = computed(() => {
   return base;
 });
 
+let activeSseKey: string | null = null;
+
+function currentSseKey(): string {
+  return `${props.workload?.id ?? ''}::${props.clusterId ?? ''}::${selectedContainer.value}`;
+}
+
 function stopSse(): void {
   sseAbort?.abort();
   sseAbort = null;
+  activeSseKey = null;
 }
 
 async function loadDetail(): Promise<void> {
@@ -116,6 +123,7 @@ async function startPodSse(): Promise<void> {
   if (!props.workload || !isPod.value) return;
   podLogLines.value = [];
   podLogsError.value = null;
+  activeSseKey = currentSseKey();
   sseAbort = new AbortController();
   try {
     await streamPodLogsSse(
@@ -188,6 +196,7 @@ watch(activeTab, (tab) => {
 
 watch(selectedContainer, () => {
   if (activeTab.value === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
+    if (sseAbort && activeSseKey === currentSseKey()) return;
     void startPodSse();
   }
 });

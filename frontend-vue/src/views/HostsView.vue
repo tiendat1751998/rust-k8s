@@ -182,11 +182,6 @@ let controller: AbortController | null = null;
 let pgHaController: AbortController | null = null;
 let loadEpoch = 0;
 let pgHaEpoch = 0;
-let ptyTabSeq = 0;
-
-if (route.query.tab === 'inventory') {
-  void router.replace({ query: { ...route.query, tab: HOSTS_TAB.HOSTS } });
-}
 
 watch(
   [() => route.query.tab, () => route.query.panel],
@@ -662,14 +657,18 @@ async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string):
   try {
     await runStepUp(`Open Host PTY (${host.hostname})`, 'host.pty', host.id, async (token) => {
       const conn = await buildHostPtyConnection(host, token, explicitApprovalId);
-      const seq = ++ptyTabSeq;
-      const existingForHost = terminalStore.tabs.filter((t) =>
-        t.id.startsWith(`pty:${host.id}:`),
-      ).length;
+      const prefix = `pty:${host.id}:`;
+      const existingForHost = terminalStore.tabs.filter((t) => t.id.startsWith(prefix));
+      let maxSeq = 0;
+      for (const tab of existingForHost) {
+        const parsed = Number.parseInt(tab.id.slice(prefix.length), 10);
+        if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed;
+      }
+      const nextSeq = maxSeq + 1;
       terminalStore.openSession({
-        id: `pty:${host.id}:${seq}`,
+        id: `${prefix}${nextSeq}`,
         kind: 'pty',
-        title: existingForHost > 0 ? `PTY ${host.hostname} #${existingForHost + 1}` : `PTY ${host.hostname}`,
+        title: existingForHost.length > 0 ? `PTY ${host.hostname} #${nextSeq}` : `PTY ${host.hostname}`,
         subtitle: `${runtimeLabel(host.runtime_kind)} · 30m max`,
         wsUrl: conn.wsUrl,
         ticket: conn.ticket,
@@ -685,7 +684,7 @@ async function handleOpenPty(host: HostSummaryDto, explicitApprovalId?: string):
           if (!freshStepUp) {
             throw new Error('Step-up verification cancelled.');
           }
-          return buildHostPtyConnection(host, freshStepUp, explicitApprovalId);
+          return buildHostPtyConnection(host, freshStepUp, undefined);
         },
       });
       detailHost.value = null;
@@ -772,9 +771,6 @@ watch(
 
 onMounted(() => {
   void loadInventory();
-  if (activeTab.value === HOSTS_TAB.PG_HA) {
-    void loadPgHaClusters();
-  }
 });
 
 onUnmounted(() => {

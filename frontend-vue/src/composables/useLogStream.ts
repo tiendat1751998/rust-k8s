@@ -1,4 +1,4 @@
-import { computed, onUnmounted, ref } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { apiClient, ApiError, requireWorkspaceId } from '@/api/client';
 import {
   queryLogHistogram,
@@ -36,6 +36,7 @@ export interface IndexedLogEntry extends LogEntry {
 export type StreamConnectionState = (typeof STREAM_STATE)[keyof typeof STREAM_STATE];
 
 interface LiveTailParams {
+  workspaceId: string;
   nodeIds: string[];
   source?: string;
   filter?: string;
@@ -125,7 +126,14 @@ export function useLogStream() {
   }
 
   function scheduleReconnect(expectedEpoch: number): void {
-    if (disposed || expectedEpoch !== streamEpoch || !lastLiveParams) return;
+    if (
+      disposed ||
+      expectedEpoch !== streamEpoch ||
+      !lastLiveParams ||
+      lastLiveParams.workspaceId !== auth.workspaceId
+    ) {
+      return;
+    }
     if (reconnectTimer !== null) return;
 
     if (reconnectAttempt.value >= LOG_RECONNECT_MAX_ATTEMPTS) {
@@ -143,14 +151,27 @@ export function useLogStream() {
 
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      if (disposed || expectedEpoch !== streamEpoch || !lastLiveParams) return;
+      if (
+        disposed ||
+        expectedEpoch !== streamEpoch ||
+        !lastLiveParams ||
+        lastLiveParams.workspaceId !== auth.workspaceId
+      ) {
+        return;
+      }
       void reconnectLiveTail(expectedEpoch);
     }, delayMs);
   }
 
   async function reconnectLiveTail(expectedEpoch: number): Promise<void> {
     const params = lastLiveParams;
-    if (disposed || expectedEpoch !== streamEpoch || !params || params.nodeIds.length === 0) {
+    if (
+      disposed ||
+      expectedEpoch !== streamEpoch ||
+      !params ||
+      params.workspaceId !== auth.workspaceId ||
+      params.nodeIds.length === 0
+    ) {
       return;
     }
     detachAndCloseSockets();
@@ -167,6 +188,7 @@ export function useLogStream() {
       );
     } catch (err) {
       if (disposed || expectedEpoch !== streamEpoch) return;
+      detachAndCloseSockets();
       if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
         connectionState.value = STREAM_STATE.ERROR;
         errorMessage.value = err.message;
@@ -247,9 +269,17 @@ export function useLogStream() {
 
     ws.onopen = () => {
       if (!disposed && opts.epoch === streamEpoch) {
-        reconnectAttempt.value = 0;
-        connectionState.value = STREAM_STATE.LIVE;
-        errorMessage.value = null;
+        const expectedCount = lastLiveParams?.nodeIds.length ?? 1;
+        const allOpen =
+          activeSockets.length === expectedCount &&
+          activeSockets.every((s) => s.readyState === 1);
+        if (allOpen) {
+          reconnectAttempt.value = 0;
+        }
+        if (reconnectTimer === null) {
+          connectionState.value = STREAM_STATE.LIVE;
+          errorMessage.value = null;
+        }
       }
     };
 
@@ -302,13 +332,15 @@ export function useLogStream() {
       return;
     }
 
-    lastLiveParams = {
-      nodeIds: targets,
-      source: opts.source,
-      filter: opts.filter,
-    };
     connectionState.value = STREAM_STATE.CONNECTING;
     try {
+      const workspaceId = requireWorkspaceId(auth.workspaceId);
+      lastLiveParams = {
+        workspaceId,
+        nodeIds: targets,
+        source: opts.source,
+        filter: opts.filter,
+      };
       await Promise.all(
         targets.map((nodeId) =>
           openNodeStream({
@@ -321,6 +353,7 @@ export function useLogStream() {
       );
     } catch (err) {
       if (disposed || epoch !== streamEpoch) return;
+      detachAndCloseSockets();
       connectionState.value = STREAM_STATE.ERROR;
       errorMessage.value =
         err instanceof ApiError
@@ -448,6 +481,16 @@ export function useLogStream() {
       histogram.value = [];
     }
   }
+
+  watch(
+    () => auth.workspaceId,
+    (nextWs, prevWs) => {
+      if (nextWs !== prevWs) {
+        closeSockets();
+      }
+    },
+    { flush: 'sync' },
+  );
 
   onUnmounted(() => {
     disposed = true;

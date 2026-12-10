@@ -356,6 +356,50 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     expect(streamApi.connectionState.value).toBe('error');
     expect(streamApi.errorMessage.value).toContain('reconnect');
 
+    // Multi-node partial failure: NODE_1 opens while NODE_2 keeps closing -> reconnectAttempt MUST NOT reset (no infinite 1s storm)
+    ControlledWebSocket.instances = [];
+    await streamApi.startLiveTail({ nodeIds: [NODE_1, NODE_2] });
+    expect(ControlledWebSocket.instances).toHaveLength(2);
+    ControlledWebSocket.instances[0].emitOpen();
+    ControlledWebSocket.instances[1].emitClose(1006);
+    expect(streamApi.connectionState.value).toBe('reconnecting');
+    expect(streamApi.reconnectAttempt.value).toBe(1);
+
+    for (let attempt = 1; attempt < LOG_RECONNECT_MAX_ATTEMPTS; attempt += 1) {
+      const prevDelay =
+        LOG_RECONNECT_BACKOFF_MS[Math.min(attempt - 1, LOG_RECONNECT_BACKOFF_MS.length - 1)];
+      await vi.advanceTimersByTimeAsync(prevDelay);
+      await flushPromises();
+      const batch = ControlledWebSocket.instances.slice(-2);
+      batch[0].emitOpen(); // Node 1 connects, Node 2 fails -> counter MUST NOT reset!
+      expect(streamApi.reconnectAttempt.value).toBe(attempt);
+      batch[1].emitClose(1006);
+      expect(streamApi.reconnectAttempt.value).toBe(attempt + 1);
+    }
+    const lastDelay =
+      LOG_RECONNECT_BACKOFF_MS[
+        Math.min(LOG_RECONNECT_MAX_ATTEMPTS - 1, LOG_RECONNECT_BACKOFF_MS.length - 1)
+      ];
+    await vi.advanceTimersByTimeAsync(lastDelay);
+    await flushPromises();
+    const finalBatch = ControlledWebSocket.instances.slice(-2);
+    finalBatch[0].emitOpen();
+    finalBatch[1].emitClose(1006);
+    expect(streamApi.connectionState.value).toBe('error');
+
+    // Workspace switch while reconnecting immediately cancels timer & closes sockets (zero cross-workspace reconnect)
+    await streamApi.startLiveTail({ nodeIds: [NODE_1] });
+    const countBeforeWsSwitch = ControlledWebSocket.instances.length;
+    ControlledWebSocket.instances[countBeforeWsSwitch - 1].emitClose(1006);
+    expect(streamApi.connectionState.value).toBe('reconnecting');
+    useAuthStore().setWorkspaceId(WS_ID_B);
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(35_000);
+    await flushPromises();
+    expect(ControlledWebSocket.instances).toHaveLength(countBeforeWsSwitch);
+    expect(streamApi.connectionState.value).toBe('closed');
+    useAuthStore().setWorkspaceId(WS_ID);
+
     // Start again, drop, then unmount before backoff timer fires -> zero new sockets created!
     await streamApi.startLiveTail({ nodeIds: [NODE_1] });
     const countBeforeDrop = ControlledWebSocket.instances.length;
@@ -437,6 +481,25 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     listEl.scrollLeft = 200;
     await tabsWrap.find('[role="tablist"]').trigger('scroll');
     expect(tabsWrap.find('[data-testid="underline-tabs-scroll-left"]').exists()).toBe(true);
+
+    // Label/count update with same tabs.length still recomputes overflow state
+    Object.defineProperty(listEl, 'scrollWidth', { value: 360, configurable: true });
+    listEl.scrollLeft = 0;
+    await tabsWrap.setProps({
+      tabs: [
+        { id: 'hosts', label: 'Hosts', count: 12 },
+        { id: 'clusters', label: 'Clusters', count: 0 },
+        { id: 'drift', label: 'Drift' },
+        { id: 'pg-ha', label: 'PG HA' },
+        { id: 'doctor', label: 'Doctor' },
+        { id: 'files', label: 'Files' },
+        { id: 'sysops', label: 'SysOps' },
+      ],
+    });
+    await flushPromises();
+    await nextTick();
+    expect(tabsWrap.find('[data-testid="underline-tabs-scroll-right"]').exists()).toBe(false);
+    expect(tabsWrap.find('[data-testid="underline-tabs-scroll-left"]').exists()).toBe(false);
 
     tabsWrap.unmount();
     expect(disconnectCount).toBe(1);
@@ -804,7 +867,8 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     await podLogsBtn.trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.path).toBe('/workloads');
-    expect(e2eSseCalls.some((u) => u.includes('/api/v1/workloads/k8s/pods/default/web-0/logs'))).toBe(true);
+    expect(e2eSseCalls).toHaveLength(1);
+    expect(e2eSseCalls[0]).toContain('/api/v1/workloads/k8s/pods/default/web-0/logs');
     expect(document.body.querySelector('.drawer-panel')?.textContent).toContain('explorer-pod-sse-line');
     explorerWrap.unmount();
 
@@ -965,15 +1029,102 @@ describe('Stage 6 Track 2 — Wave 2C Core Shell, Logs, Overview, Workloads & Ho
     }
 
     expect(termStore.tabs).toHaveLength(2);
-    expect(termStore.tabs[0].id).not.toBe(termStore.tabs[1].id);
-    expect(termStore.tabs[0].id).toMatch(new RegExp(`^pty:${NODE_1}:\\d+$`));
+    expect(termStore.tabs[0].id).toBe(`pty:${NODE_1}:1`);
+    expect(termStore.tabs[1].id).toBe(`pty:${NODE_1}:2`);
+    expect(termStore.tabs[1].title).toContain('#2');
     expect(typeof termStore.tabs[0].onReconnect).toBe('function');
 
     const reconnected = await termStore.tabs[0].onReconnect!();
     expect(reconnected.ticket).toBe('pty-ticket-3');
     expect(reconnected.wsUrl).toContain(`/api/v1/hosts/${NODE_1}/pty`);
 
+    // Remount regression (P1 #2): unmounting & remounting HostsView MUST NOT collide with live pty:${NODE_1}:1..2
     hostsWrap.unmount();
+    const hostsRemount = mount(HostsView, {
+      global: { plugins: [router, ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await hostsRemount.findAll('button').find((b) => b.text().trim() === 'Inspect')?.trigger('click');
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-open-pty-btn"]')?.click();
+    await flushPromises();
+
+    expect(termStore.tabs).toHaveLength(3);
+    expect(termStore.tabs.map((t) => t.id)).toEqual([
+      `pty:${NODE_1}:1`,
+      `pty:${NODE_1}:2`,
+      `pty:${NODE_1}:3`,
+    ]);
+    expect(termStore.tabs[2].title).toContain('#3');
+    hostsRemount.unmount();
+
+    // 4-Eyes onReconnect regression (P1 #3): must NOT replay consumed single-use approval_request_id
+    termStore.closeAll();
+    useAuthStore().setSession('jwt-team-4eyes', {
+      id: 'u-adm',
+      email: 'admin@local',
+      display_name: 'Admin',
+      role: 'admin',
+      workspace_id: WS_ID,
+      totp_enabled: true,
+      governance_mode: 'team_four_eyes',
+      workspaces: [{ id: WS_ID, name: 'Primary Ops', role: 'admin' }],
+    });
+    const consumedApprovalId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const freshApprovalId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/ws-ticket')) {
+        wsTicketSeq += 1;
+        return jsonRes({ data: { ticket: `pty-4e-ticket-${wsTicketSeq}` }, meta: { request_id: 'r-tk' } });
+      }
+      if (url.includes('/api/v1/settings')) {
+        return jsonRes({
+          data: { require_four_eyes: true, governance_mode: 'team_four_eyes' },
+          meta: { request_id: 'r-set' },
+        });
+      }
+      if (url.includes('/api/v1/approvals')) {
+        return jsonRes({
+          data: [
+            {
+              id: freshApprovalId,
+              status: 'approved',
+              action_kind: 'host.pty',
+              target_id: NODE_1,
+              expires_at: '2099-01-01T00:00:00Z',
+            },
+          ],
+          meta: { request_id: 'r-apr' },
+        });
+      }
+      if (url.includes('/api/v1/hosts')) {
+        return jsonRes({ data: [makeHost(NODE_1, 'bare-ops-01')], meta: { request_id: 'r-h' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-x' } });
+    });
+
+    const teamHosts = mount(HostsView, {
+      global: { plugins: [router, ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await teamHosts.findAll('button').find((b) => b.text().trim() === 'Inspect')?.trigger('click');
+    await flushPromises();
+    const aprInput = document.body.querySelector<HTMLInputElement>('[data-testid="pty-approval-id-input"]');
+    if (aprInput) {
+      aprInput.value = consumedApprovalId;
+      aprInput.dispatchEvent(new Event('input'));
+      await nextTick();
+    }
+    document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-open-pty-btn"]')?.click();
+    await flushPromises();
+    expect(termStore.tabs).toHaveLength(1);
+    const reconnected4Eyes = await termStore.tabs[0].onReconnect!();
+    expect(reconnected4Eyes.wsUrl).not.toContain(consumedApprovalId);
+    expect(reconnected4Eyes.wsUrl).toContain(`approval_request_id=${freshApprovalId}`);
+    teamHosts.unmount();
   });
 
   it('Class 1, 2 & 3 (UI-P2 polish): coalesces concurrent incidents fetches in appStore, hides empty GlobalContextSelector, and disambiguates UUIDv7 traces with include_internal toggle', async () => {

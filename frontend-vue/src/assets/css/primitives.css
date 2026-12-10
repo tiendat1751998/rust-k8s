@@ -141,7 +141,7 @@
 
   .input,
   .select,
-  select:not([data-unstyled]) {
+  :where(select:not([data-unstyled])) {
     width: 100%;
     height: 36px;
     padding: 0 12px;
@@ -155,7 +155,7 @@
   }
 
   .select,
-  select:not([data-unstyled]) {
+  :where(select:not([data-unstyled])) {
     appearance: none;
     -webkit-appearance: none;
     padding-right: 28px;
@@ -193,6 +193,7 @@
 
   .input-sm,
   .select-sm,
+  select.select-sm,
   select.input-sm {
     height: 32px;
     font-size: var(--text-caption);
@@ -209,14 +210,14 @@
 
   .input:hover:not(:disabled):not(:focus),
   .select:hover:not(:disabled):not(:focus),
-  select:not([data-unstyled]):hover:not(:disabled):not(:focus),
+  :where(select:not([data-unstyled])):hover:not(:disabled):not(:focus),
   .textarea:hover:not(:disabled):not(:focus) {
     border-color: var(--border-interactive-hover);
   }
 
   .input:focus,
   .select:focus,
-  select:not([data-unstyled]):focus,
+  :where(select:not([data-unstyled])):focus,
   .textarea:focus {
     border-color: var(--focus-ring);
     box-shadow: var(--focus-halo);
@@ -225,7 +226,7 @@
 
   .input:focus-visible,
   .select:focus-visible,
-  select:not([data-unstyled]):focus-visible,
+  :where(select:not([data-unstyled])):focus-visible,
   .textarea:focus-visible {
     outline: var(--focus-ring-width) solid var(--focus-ring);
     outline-offset: 1px;
@@ -235,7 +236,7 @@
 
   .input:disabled,
   .select:disabled,
-  select:not([data-unstyled]):disabled,
+  :where(select:not([data-unstyled])):disabled,
   .textarea:disabled {
     opacity: 0.55;
     cursor: not-allowed;

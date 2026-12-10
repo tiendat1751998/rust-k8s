@@ -83,7 +83,7 @@ watch(
 );
 
 watch(
-  () => props.tabs.length,
+  () => props.tabs.map((t) => `${t.id}:${t.label}:${t.count ?? ''}`).join('|'),
   async () => {
     await nextTick();
     updateOverflowState();

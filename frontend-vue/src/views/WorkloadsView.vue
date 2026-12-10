@@ -748,6 +748,8 @@ watch(
     applyOpen.value = false;
     inspectTarget.value = null;
     inspectContainer.value = undefined;
+    inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
+    userSelectedTab.value = false;
     logsTarget.value = null;
     removeTarget.value = null;
     createContainerOpen.value = false;

@@ -2,6 +2,7 @@
 
 pub mod container_swap;
 pub mod docker_build;
+pub mod dockerfile_guard;
 pub mod git_clone;
 pub mod process;
 

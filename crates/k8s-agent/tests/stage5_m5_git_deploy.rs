@@ -1691,32 +1691,45 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
     );
 
     // 2. Multi-stage Dockerfile parser allows `FROM alpine:3.20 AS build` + `FROM build` + `FROM scratch`,
-    //    rejects `# syntax=` / non-`\` `# escape=` directives, and extracts `COPY --from` & `RUN --mount=...from=...`!
+    //    local `ADD ./dist/$ARCH/app /app`, UTF-8 flags without panic,
+    //    rejects `# syntax=` / non-`\` `# escape=` / remote `ADD`, and extracts spliced `FR\nOM` + quoted `--mount`!
     let parsed = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nCOPY --from=0 /a /b\nRUN echo ok\nFROM builder\nFROM scratch\n",
+        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nCOPY --from=0 /a /b\nCOPY --ééé /a /b\nADD ./dist/$ARCH/app /app\nRUN --mount=aééé echo ok\nFROM builder\nFROM scratch\n",
     )
     .unwrap();
     assert_eq!(parsed, vec!["alpine:3.20"]);
 
-    for bad_directive in [
+    for bad_df in [
         "# syntax=169.254.169.254:5000/evil\nFROM alpine:3.20\n",
         "# escape=`\nFROM alpine:3.20\n",
+        "FROM alpine:3.20\nADD http://127.0.0.1:9100/metrics /m\n",
+        "FROM alpine:3.20\nADD [\"http://169.254.169.254/latest/meta-data/\", \"/m\"]\n",
+        "FROM alpine:3.20\nADD git@github.com:org/repo.git /repo\n",
+        "FROM alpine:3.20\nADD $REMOTE_URL /m\n",
     ] {
         assert!(
-            k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(bad_directive)
-                .is_err(),
-            "must reject directive: {bad_directive}"
+            k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(bad_df).is_err(),
+            "must reject Dockerfile: {bad_df}"
         );
     }
 
-    let copy_mount_imgs = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FROM alpine:3.20 AS b\nCOPY --from=169.254.169.254:5000/evil /a /b\nRUN --mount=type=bind,from=169.254.169.254:5000/mnt,source=/,target=/mnt ls\n",
+    let spliced_and_quoted = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
+        "FR\\\nOM 169.254.169.254:5000/spliced AS b\nCOPY --fr\\\nom=169.254.169.254:5000/evil /a /b\nRUN --mount=\"from=169.254.169.254:5000/qmnt,type=bind,source=/,target=/mnt\" ls\nRUN --mount=type=bind,source=\"/a b\",from=169.254.169.254:5000/space,target=/mnt ls\n",
     )
     .unwrap();
-    assert!(copy_mount_imgs.contains(&"169.254.169.254:5000/evil".to_owned()));
-    assert!(copy_mount_imgs.contains(&"169.254.169.254:5000/mnt".to_owned()));
+    for expected in [
+        "169.254.169.254:5000/spliced",
+        "169.254.169.254:5000/evil",
+        "169.254.169.254:5000/qmnt",
+        "169.254.169.254:5000/space",
+    ] {
+        assert!(
+            spliced_and_quoted.contains(&expected.to_owned()),
+            "missing extracted image {expected} in {spliced_and_quoted:?}"
+        );
+    }
 
-    // End-to-end SSRF rejection for COPY --from & # syntax= BEFORE docker build runs!
+    // End-to-end SSRF rejection for COPY --from, # syntax=, spliced FR\OM, and ADD http:// BEFORE docker build runs!
     let (bare_copy_ssrf, _w3, _) = init_bare_git_repo(
         &repos_dir,
         "df-copy-ssrf",
@@ -1733,9 +1746,24 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
             "# syntax=169.254.169.254:5000/evil\nFROM alpine:3.20\n",
         )],
     );
+    let (bare_spliced, _w5, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-spliced",
+        &[("Dockerfile", "FR\\\nOM 169.254.169.254:5000/evil\n")],
+    );
+    let (bare_add_url, _w6, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-add-url",
+        &[(
+            "Dockerfile",
+            "FROM alpine:3.20\nADD [\"http://169.254.169.254/latest/meta-data/\", \"/m\"]\n",
+        )],
+    );
     for (slug, repo) in [
         ("df-copy-ssrf", &bare_copy_ssrf),
         ("df-syntax", &bare_syntax),
+        ("df-spliced", &bare_spliced),
+        ("df-add-url", &bare_add_url),
     ] {
         let resp = disp
             .handle_command(

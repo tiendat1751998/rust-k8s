@@ -186,6 +186,72 @@ pub fn validate_pg_readonly_sql(sql: &str) -> Result<ValidatedPgReadOnlySql, Dom
     })
 }
 
+fn is_pg_whitespace(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b
+}
+
+fn skip_pg_ws_and_comments(bytes: &[u8], start: usize) -> Result<usize, DomainError> {
+    let mut k = start;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if is_pg_whitespace(b) {
+            k += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(k + 1) == Some(&b'-') {
+            k += 2;
+            while k < bytes.len() && bytes[k] != b'\n' && bytes[k] != b'\r' {
+                k += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(k + 1) == Some(&b'*') {
+            k = skip_nested_block_comment(bytes, k)?;
+            continue;
+        }
+        break;
+    }
+    Ok(k)
+}
+
+fn skip_pg_numeric_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if bytes[i] == b'0'
+        && matches!(
+            bytes.get(i + 1),
+            Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+        )
+    {
+        i += 2;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return i;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1) != Some(&b'.') {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut exp_i = i + 1;
+        if matches!(bytes.get(exp_i), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        if bytes.get(exp_i).is_some_and(u8::is_ascii_digit) {
+            i = exp_i + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
 fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -194,7 +260,7 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
+        if is_pg_whitespace(b) {
             i += 1;
             continue;
         }
@@ -226,6 +292,14 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
         let is_e_str = matches!(b, b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'');
         if b == b'\'' || is_e_str {
             i = skip_single_quoted(bytes, i, is_e_str)?;
+            if is_e_str {
+                let next_k = skip_pg_ws_and_comments(bytes, i)?;
+                if bytes.get(next_k) == Some(&b'\'') {
+                    return Err(bad_in(
+                        "continued escape string literal E'...' '...' is forbidden",
+                    ));
+                }
+            }
             tokens.push(SqlTok::Other);
             continue;
         }
@@ -251,6 +325,9 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
         } else if b == b')' {
             tokens.push(SqlTok::RParen);
             i += 1;
+        } else if b.is_ascii_digit() {
+            i = skip_pg_numeric_literal(bytes, i);
+            tokens.push(SqlTok::Other);
         } else if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
             let start = i;
             i += 1;
@@ -611,6 +688,9 @@ mod tests {
             "EXPLAIN (\"analyze\") SELECT 1",
             "EXPLAIN (\"analyse\" true) SELECT 1",
             "SELECT 1 -- comment\rDROP TABLE users",
+            "SELECT * FROM t FOR\x0bSHARE",
+            "EXPLAIN SELECT E'a'\n'\\''; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
+            "EXPLAIN SELECT E'a' -- c\n'\\''; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
             "EXPLAIN SELECT 1 AS é$a$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- $a$",
             "EXPLAIN SELECT $é$'$é$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
             "SELECT $aé$test$aé$",

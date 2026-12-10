@@ -1,6 +1,6 @@
 //! Shell-free `docker build` and hardened Compose v2 deploy with RAII `0600` `.env` & `DOCKER_CONFIG`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use crate::docker_ops::{
     validate_registry_auth, validate_registry_ssrf,
 };
 
+pub use super::dockerfile_guard::extract_dockerfile_from_images;
 use super::git_clone::remaining_before_deadline;
 use super::process::{
     combine_logs, ensure_dir_0700_no_symlink, io_err, read_regular_file_bounded,
@@ -315,160 +316,6 @@ pub(crate) async fn build_dockerfile_image(
     let truncated = out.truncated || scrubbed.len() > MAX_DEPLOY_BUILD_LOG_BYTES;
     let bounded = truncate_utf8_bytes(&scrubbed, MAX_DEPLOY_BUILD_LOG_BYTES);
     Ok((out.success, out.exit_code, bounded, truncated))
-}
-
-/// Extracts external image refs from `Dockerfile` `FROM`, `COPY/ADD --from=`, and `RUN --mount=...from=...`
-/// while rejecting `# syntax=` / non-`\` `# escape=` parser directives and `$` registry host interpolation.
-pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, Box<AgentResponse>> {
-    let cleaned = dockerfile.strip_prefix('\u{feff}').unwrap_or(dockerfile);
-    let mut logical_lines = Vec::new();
-    let mut current = String::new();
-    let mut in_directives = true;
-
-    for raw_line in cleaned.lines() {
-        let trimmed = raw_line.trim();
-        if in_directives {
-            if let Some(comment) = trimmed.strip_prefix('#') {
-                if let Some((k, v)) = comment.trim().split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    if key.eq_ignore_ascii_case("syntax") {
-                        return Err(Box::new(AgentResponse::Error {
-                            code: ErrorCode::InvalidInput,
-                            message: "Dockerfile '# syntax=' parser directive is forbidden"
-                                .to_owned(),
-                        }));
-                    }
-                    if key.eq_ignore_ascii_case("escape") && val != "\\" {
-                        return Err(Box::new(AgentResponse::Error {
-                            code: ErrorCode::InvalidInput,
-                            message: "Dockerfile '# escape=' directive must be '\\'".to_owned(),
-                        }));
-                    }
-                }
-                continue;
-            }
-            if trimmed.is_empty() {
-                continue;
-            }
-            in_directives = false;
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if current.is_empty() && trimmed.is_empty() {
-            continue;
-        }
-        if let Some(cont) = trimmed.strip_suffix('\\') {
-            current.push_str(cont);
-            current.push(' ');
-        } else {
-            current.push_str(trimmed);
-            logical_lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.trim().is_empty() {
-        logical_lines.push(current);
-    }
-
-    let mut stages: HashSet<String> = HashSet::new();
-    let mut images = Vec::new();
-    for line in logical_lines {
-        let mut tokens = line.split_whitespace();
-        let Some(first) = tokens.next() else {
-            continue;
-        };
-        if first.eq_ignore_ascii_case("FROM") {
-            let mut image_tok: Option<&str> = None;
-            let mut stage_alias: Option<String> = None;
-            while let Some(tok) = tokens.next() {
-                if tok.starts_with("--") && image_tok.is_none() {
-                    continue;
-                }
-                if image_tok.is_none() {
-                    image_tok = Some(tok);
-                } else if tok.eq_ignore_ascii_case("AS") {
-                    if let Some(name) = tokens.next() {
-                        stage_alias = Some(name.to_ascii_lowercase());
-                    }
-                    break;
-                }
-            }
-            if let Some(img) = image_tok {
-                push_external_dockerfile_image(img, &stages, &mut images, "FROM", false)?;
-            }
-            if let Some(alias) = stage_alias {
-                stages.insert(alias);
-            }
-        } else if first.eq_ignore_ascii_case("COPY") || first.eq_ignore_ascii_case("ADD") {
-            for tok in tokens {
-                if !tok.starts_with("--") {
-                    break;
-                }
-                if tok.len() > 7 && tok[..7].eq_ignore_ascii_case("--from=") {
-                    let src = tok[7..].trim_matches(|c| c == '"' || c == '\'');
-                    push_external_dockerfile_image(
-                        src,
-                        &stages,
-                        &mut images,
-                        "COPY/ADD --from",
-                        true,
-                    )?;
-                }
-            }
-        } else if first.eq_ignore_ascii_case("RUN") {
-            for tok in tokens {
-                if !tok.starts_with("--") {
-                    break;
-                }
-                if tok.len() > 8 && tok[..8].eq_ignore_ascii_case("--mount=") {
-                    for opt in tok[8..].split(',') {
-                        if opt.len() > 5 && opt[..5].eq_ignore_ascii_case("from=") {
-                            let src = opt[5..].trim_matches(|c| c == '"' || c == '\'');
-                            push_external_dockerfile_image(
-                                src,
-                                &stages,
-                                &mut images,
-                                "RUN --mount from",
-                                true,
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(images)
-}
-
-fn push_external_dockerfile_image(
-    raw: &str,
-    stages: &HashSet<String>,
-    images: &mut Vec<String>,
-    directive: &str,
-    allow_numeric_stage: bool,
-) -> Result<(), Box<AgentResponse>> {
-    let img = raw.trim();
-    if img.is_empty() {
-        return Ok(());
-    }
-    let lower = img.to_ascii_lowercase();
-    if lower == "scratch"
-        || stages.contains(&lower)
-        || (allow_numeric_stage && img.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Ok(());
-    }
-    if img.starts_with('$') || img.split('/').next().is_some_and(|seg| seg.contains('$')) {
-        return Err(Box::new(AgentResponse::Error {
-            code: ErrorCode::InvalidInput,
-            message: format!(
-                "Dockerfile {directive} '{img}' forbids variable interpolation in image registry host"
-            ),
-        }));
-    }
-    images.push(img.to_owned());
-    Ok(())
 }
 
 pub(crate) struct ComposeDeployOpts<'a> {

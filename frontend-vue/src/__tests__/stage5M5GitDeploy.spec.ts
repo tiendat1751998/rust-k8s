@@ -1179,6 +1179,12 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
     expect(captured.vueErrors).toEqual([]);
     expect(document.body.querySelector('[data-testid="deploy-app-validation-hint"]')?.textContent).toContain('Target port must be between 1 and 65535.');
 
+    tPortIn.value = '70000';
+    tPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(captured.vueErrors).toEqual([]);
+    expect(document.body.querySelector('[data-testid="deploy-app-validation-hint"]')?.textContent).toContain('Target port must be between 1 and 65535.');
+
     tPortIn.value = '';
     tPortIn.dispatchEvent(new Event('input'));
     await nextTick();
@@ -1209,6 +1215,7 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
     let releasePhase: typeof DEPLOY_APP_STATUS.IDLE | typeof DEPLOY_APP_STATUS.QUEUED | typeof DEPLOY_APP_STATUS.SUCCEEDED =
       DEPLOY_APP_STATUS.IDLE;
     let getAppCalls = 0;
+    let releaseListCalls = 0;
 
     const idleApp = makeApp({
       last_status: DEPLOY_APP_STATUS.IDLE,
@@ -1264,6 +1271,7 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
         });
       }
       if (url.includes(`/api/v1/deploy/apps/${APP_ID}/releases`) && method === 'GET') {
+        releaseListCalls += 1;
         if (releasePhase === DEPLOY_APP_STATUS.QUEUED) {
           releasePhase = DEPLOY_APP_STATUS.SUCCEEDED;
           return jsonRes({ data: [succeededRelease], meta: { request_id: 'rel-ok' } });
@@ -1301,18 +1309,25 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
     await flushPromises();
 
     const callsBeforePoll = getAppCalls;
+    const releaseCallsBeforePoll = releaseListCalls;
     await vi.advanceTimersByTimeAsync(2100);
     await flushPromises();
 
-    // Terminal poll transition MUST fetch getDeployApp, emit sanitized updated DTO, and update both drawer + panel table!
-    expect(getAppCalls).toBeGreaterThan(callsBeforePoll);
+    // Terminal poll transition MUST fetch getDeployApp exactly once, emit sanitized updated DTO,
+    // keep drawer releases & build log intact (no watcher reset / redundant loadDrawerData), and update both drawer + panel table!
+    expect(getAppCalls).toBe(callsBeforePoll + 1);
+    expect(releaseListCalls).toBe(releaseCallsBeforePoll + 1);
     const drawerCmp = panel.findComponent(DeployAppDetailDrawer);
     const emittedUpdates = drawerCmp.emitted('updated') ?? [];
-    expect(emittedUpdates.length).toBeGreaterThanOrEqual(1);
+    expect(emittedUpdates.length).toBe(1);
     const latestEmitted = emittedUpdates[emittedUpdates.length - 1][0] as DeployAppDto;
     expect(latestEmitted.last_status).toBe(DEPLOY_APP_STATUS.SUCCEEDED);
     expect(latestEmitted.last_commit_sha).toBe(finalCommit);
     expect(latestEmitted.webhook_secret).toBeUndefined();
+
+    // Release #1 & build log remain rendered inside drawer (no destructive reset on parent props.app refresh)
+    expect(document.body.textContent).toContain('#1');
+    expect(document.body.querySelector('[data-testid="deploy-build-log-pane"]')?.textContent).toContain('Deployed cleanly');
 
     // Both drawer header badge and GitDeployAppsPanel table row reflect Succeeded + 99887766 immediately without F5
     expect(document.body.querySelector('[data-testid="drawer-app-last-status"]')?.textContent?.trim()).toBe('Succeeded');

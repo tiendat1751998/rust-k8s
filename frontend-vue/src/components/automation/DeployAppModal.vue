@@ -297,7 +297,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  () => [props.open, props.app?.id] as const,
+  [() => props.open, () => props.app?.id],
   async ([isOpen]) => {
     if (isOpen) {
       previousFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;

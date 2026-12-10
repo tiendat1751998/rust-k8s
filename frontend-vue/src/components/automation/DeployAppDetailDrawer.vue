@@ -149,7 +149,7 @@ async function syncAppStatus(
     const { webhook_secret: _drop, ...sanitized } = raw;
     if (forceEmit || (props.app && hasAppSyncDelta(props.app, sanitized))) emit('updated', sanitized);
   } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId, reqWs)) return;
+    if (isAbortError(err) || signal.aborted || !isCurrent(myEpoch, appId, reqWs)) return;
     console.warn('DeployAppDetailDrawer: failed to sync app status:', err);
   }
 }
@@ -248,7 +248,7 @@ async function loadDrawerData(): Promise<void> {
     }
     await syncAppStatus(appId, myEpoch, reqWs, ctrl.signal, false);
   } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId, reqWs)) return;
+    if (isAbortError(err) || ctrl.signal.aborted || !isCurrent(myEpoch, appId, reqWs)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load deploy app details.';
   } finally {
     if (isCurrent(myEpoch, appId, reqWs)) {
@@ -292,7 +292,7 @@ watch(envIsSecret, (sec) => {
 });
 
 watch(
-  () => [props.open, props.app?.id, props.workspaceId] as const,
+  [() => props.open, () => props.app?.id, () => props.workspaceId],
   ([isOpen]) => {
     abortAllAsync();
     wipeSecretsAndDrafts();

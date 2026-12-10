@@ -1,6 +1,9 @@
 import { apiClient, requireWorkspaceId, type ApiEnvelope } from '@/api/client';
 import type { GovernanceMode } from '@/api/governance';
 import type { WorkspaceRole } from '@/stores/authStore';
+import { formatChronoUtcRfc3339 } from '@/utils/format';
+
+export const ACTION_APIKEY_CREATE = 'apikey.create' as const;
 
 export type ChannelKind = 'webhook' | 'telegram';
 
@@ -503,10 +506,42 @@ export async function listApiKeys(signal?: AbortSignal): Promise<ApiEnvelope<Api
   return apiClient.request<ApiKeySummaryDto[]>('/api/v1/auth/api-keys', { method: 'GET', signal });
 }
 
-export async function createApiKey(payload: CreateApiKeyRequest): Promise<ApiEnvelope<CreatedApiKeyDto>> {
+export interface CreateApiKeyOptions {
+  stepUpToken?: string;
+  approvalRequestId?: string;
+  signal?: AbortSignal;
+}
+
+export function buildApiKeyCreateApprovalPayload(
+  label: string,
+  expiresAtIso?: string | null,
+): { label: string; expires_at: string | null } {
+  const cleanExp = expiresAtIso?.trim() ?? '';
+  return {
+    label: label.trim(),
+    expires_at: cleanExp ? formatChronoUtcRfc3339(cleanExp) : null,
+  };
+}
+
+export async function createApiKey(
+  payload: CreateApiKeyRequest,
+  opts?: CreateApiKeyOptions,
+): Promise<ApiEnvelope<CreatedApiKeyDto>> {
+  const cleanLabel = payload.label.trim();
+  const cleanExp = payload.expires_at?.trim() ?? '';
+  const body: CreateApiKeyRequest = {
+    label: cleanLabel,
+    ...(cleanExp ? { expires_at: formatChronoUtcRfc3339(cleanExp) } : {}),
+  };
   return apiClient.request<CreatedApiKeyDto>('/api/v1/auth/api-keys', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+    stepUpToken: opts?.stepUpToken,
+    approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+    stepUpAction: ACTION_APIKEY_CREATE,
+    stepUpTargetId: cleanLabel,
+    stepUpSummary: `Create API Key (${cleanLabel})`,
   });
 }
 

@@ -1,78 +1,166 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
+  isFourEyesApprovalRequiredError,
+  validateOptionalApprovalUuid,
+} from '@/api/approvals';
+import { ApiError } from '@/api/client';
+import {
+  ACTION_AGENT_TOKEN_ISSUE,
+  buildAgentTokenIssueApprovalPayload,
   issueAgentToken,
   type ClusterSummaryDto,
   type IssuedAgentTokenResponse,
 } from '@/api/hosts';
 import type { RuntimeKind } from '@/api/telemetry';
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import { isAbortError } from '@/utils/format';
 import { MODAL_SELECT_UI } from '@/utils/selectUi';
 
 const modalSelectUi = { ...MODAL_SELECT_UI };
 
 const STANDALONE_SENTINEL = '__standalone__';
+const HTTP_STATUS_CONFLICT = 409;
+const API_ERROR_CONFLICT = 'CONFLICT' as const;
+
+const RUNTIME_KIND_VALUE = {
+  BARE_METAL: 'bare_metal',
+  DOCKER: 'docker',
+  DOCKER_SWARM: 'docker_swarm',
+  KUBERNETES: 'kubernetes',
+} as const;
 
 const RUNTIME_ITEMS = [
-  { value: 'bare_metal', label: 'Bare-Metal Linux' },
-  { value: 'docker', label: 'Standalone Docker' },
-  { value: 'docker_swarm', label: 'Docker Swarm' },
-  { value: 'kubernetes', label: 'Kubernetes Node' },
+  { value: RUNTIME_KIND_VALUE.BARE_METAL, label: 'Bare-Metal Linux' },
+  { value: RUNTIME_KIND_VALUE.DOCKER, label: 'Standalone Docker' },
+  { value: RUNTIME_KIND_VALUE.DOCKER_SWARM, label: 'Docker Swarm' },
+  { value: RUNTIME_KIND_VALUE.KUBERNETES, label: 'Kubernetes Node' },
 ];
 
-const props = defineProps<{
-  open: boolean;
-  clusters: ClusterSummaryDto[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    clusters: ClusterSummaryDto[];
+    requireFourEyes?: boolean;
+    isSoloDevops?: boolean;
+  }>(),
+  {
+    requireFourEyes: false,
+    isSoloDevops: undefined,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
   enrolled: [];
 }>();
 
+const app = useAppStore();
+const auth = useAuthStore();
 const titleId = `enroll-title-${useId()}`;
 const hostId = `enroll-host-${useId()}`;
 const runtimeId = `enroll-rt-${useId()}`;
 const clusterIdEl = `enroll-cluster-${useId()}`;
 
 const hostname = ref('');
-const runtimeKind = ref<RuntimeKind>('bare_metal');
+const runtimeKind = ref<RuntimeKind>(RUNTIME_KIND_VALUE.BARE_METAL);
 const clusterId = ref(STANDALONE_SENTINEL);
+const approvalRequestId = ref('');
+const fourEyesRequired = ref(false);
+const conflictError = ref(false);
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const issued = ref<IssuedAgentTokenResponse | null>(null);
+
+let submitController: AbortController | null = null;
 
 const clusterItems = computed(() => [
   { value: STANDALONE_SENTINEL, label: 'None (Standalone)' },
   ...props.clusters.map((c) => ({ value: c.id, label: `${c.name} (${c.kind})` })),
 ]);
 
-function handleClose(): void {
+const normalizedHostname = computed(() => hostname.value.trim().toLowerCase());
+
+const selectedClusterId = computed<string | null>(() =>
+  clusterId.value === STANDALONE_SENTINEL ? null : clusterId.value.trim() || null,
+);
+
+const effectiveSoloBypass = computed(() =>
+  props.isSoloDevops !== undefined ? props.isSoloDevops : auth.canBypassFourEyes,
+);
+
+const showFourEyesSection = computed(
+  () =>
+    fourEyesRequired.value ||
+    (props.requireFourEyes && !effectiveSoloBypass.value),
+);
+
+const approvalError = computed(() =>
+  showFourEyesSection.value ? validateOptionalApprovalUuid(approvalRequestId.value) : null,
+);
+
+const approvalPayload = computed<Record<string, unknown> | null>(() =>
+  normalizedHostname.value
+    ? buildAgentTokenIssueApprovalPayload({
+        hostname: normalizedHostname.value,
+        runtime_kind: runtimeKind.value,
+        cluster_id: selectedClusterId.value,
+      })
+    : null,
+);
+
+function abortInFlight(): void {
+  submitController?.abort();
+  submitController = null;
+}
+
+function wipeSensitiveState(): void {
   issued.value = null;
+  approvalRequestId.value = '';
+  fourEyesRequired.value = false;
+  conflictError.value = false;
+}
+
+function resetForm(): void {
+  abortInFlight();
+  hostname.value = '';
+  runtimeKind.value = RUNTIME_KIND_VALUE.BARE_METAL;
+  clusterId.value = STANDALONE_SENTINEL;
   errorMessage.value = null;
+  wipeSensitiveState();
+}
+
+function handleClose(): void {
+  if (submitting.value) return;
+  resetForm();
   emit('close');
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open && !submitting.value) {
+  if (event.key === 'Escape' && props.open && !submitting.value && !app.stepUpPrompt) {
     event.preventDefault();
     handleClose();
   }
 }
 
 watch(
-  () => props.open,
-  (isOpen) => {
+  [() => props.open, () => auth.workspaceId],
+  ([isOpen, wsId], prev) => {
+    const wasOpen = prev?.[0] ?? false;
+    const prevWsId = prev?.[1];
     if (isOpen) {
-      hostname.value = '';
-      runtimeKind.value = 'bare_metal';
-      clusterId.value = STANDALONE_SENTINEL;
-      errorMessage.value = null;
-      issued.value = null;
+      if (!wasOpen || wsId !== prevWsId) {
+        resetForm();
+      }
       window.addEventListener('keydown', onKeydown);
     } else {
-      issued.value = null;
+      abortInFlight();
+      wipeSensitiveState();
+      errorMessage.value = null;
       window.removeEventListener('keydown', onKeydown);
     }
   },
@@ -80,25 +168,56 @@ watch(
 );
 
 onUnmounted(() => {
-  issued.value = null;
+  abortInFlight();
+  wipeSensitiveState();
   window.removeEventListener('keydown', onKeydown);
 });
 
 async function submitEnroll(): Promise<void> {
-  if (!hostname.value.trim() || submitting.value) return;
+  const cleanHost = hostname.value.trim();
+  if (!cleanHost || submitting.value || approvalError.value) return;
+  abortInFlight();
+  const ctrl = new AbortController();
+  submitController = ctrl;
   submitting.value = true;
   errorMessage.value = null;
+  conflictError.value = false;
   try {
-    const res = await issueAgentToken({
-      hostname: hostname.value.trim(),
-      runtime_kind: runtimeKind.value,
-      cluster_id: clusterId.value === STANDALONE_SENTINEL ? null : clusterId.value || null,
-    });
+    const cleanApprovalId = showFourEyesSection.value
+      ? approvalRequestId.value.trim() || undefined
+      : undefined;
+    const res = await issueAgentToken(
+      {
+        hostname: cleanHost,
+        runtime_kind: runtimeKind.value,
+        cluster_id: selectedClusterId.value,
+      },
+      { approvalRequestId: cleanApprovalId, signal: ctrl.signal },
+    );
+    if (ctrl.signal.aborted) return;
     issued.value = res.data;
+    approvalRequestId.value = '';
+    fourEyesRequired.value = false;
     emit('enrolled');
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : 'Failed to issue enrollment token.';
+    if (isAbortError(err)) return;
+    if (isFourEyesApprovalRequiredError(err)) {
+      fourEyesRequired.value = true;
+      errorMessage.value =
+        err instanceof Error ? err.message : '4-Eyes approval is required to enroll an agent host.';
+    } else if (
+      err instanceof ApiError &&
+      (err.status === HTTP_STATUS_CONFLICT || err.code === API_ERROR_CONFLICT)
+    ) {
+      conflictError.value = true;
+      errorMessage.value = `Host "${cleanHost}" is already enrolled. Use Rotate Token on the existing host instead of re-enrolling.`;
+    } else {
+      errorMessage.value = err instanceof Error ? err.message : 'Failed to issue enrollment token.';
+    }
   } finally {
+    if (submitController === ctrl) {
+      submitController = null;
+    }
     submitting.value = false;
   }
 }
@@ -115,7 +234,12 @@ async function submitEnroll(): Promise<void> {
           </button>
         </header>
 
-        <div v-if="errorMessage" class="alert-banner modal-alert" role="alert">
+        <div
+          v-if="errorMessage"
+          class="alert-banner modal-alert"
+          role="alert"
+          :data-testid="conflictError ? 'enroll-conflict-alert' : 'enroll-error-alert'"
+        >
           <BaseIcon name="alert-circle" :size="16" />
           <span>{{ errorMessage }}</span>
         </div>
@@ -126,6 +250,7 @@ async function submitEnroll(): Promise<void> {
             <input
               :id="hostId"
               v-model="hostname"
+              data-testid="enroll-hostname-input"
               type="text"
               class="input font-mono"
               placeholder="edge-node-01.lan"
@@ -170,11 +295,32 @@ async function submitEnroll(): Promise<void> {
             />
           </div>
 
+          <FourEyesApprovalBar
+            v-if="showFourEyesSection"
+            v-model="approvalRequestId"
+            :action-kind="ACTION_AGENT_TOKEN_ISSUE"
+            :target-id="normalizedHostname"
+            :target-label="normalizedHostname || 'Agent Host'"
+            :payload="approvalPayload"
+            :mandatory="requireFourEyes || fourEyesRequired"
+            :allow-solo-bypass="!fourEyesRequired"
+            :reason="normalizedHostname ? `Issue enrollment token for host '${normalizedHostname}'` : 'Issue agent enrollment token'"
+            input-test-id="enroll-approval-id-input"
+            queue-btn-test-id="enroll-queue-approval-btn"
+            toggle-helper-test-id="enroll-toggle-helper"
+            :disabled="submitting"
+          />
+
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" :disabled="submitting" @click="handleClose">
               Cancel
             </button>
-            <button type="submit" class="btn btn-primary" :disabled="submitting || !hostname.trim()">
+            <button
+              type="submit"
+              class="btn btn-primary"
+              data-testid="enroll-submit-btn"
+              :disabled="submitting || !hostname.trim() || Boolean(approvalError)"
+            >
               <span v-if="submitting" class="spinner" aria-hidden="true" />
               <span>Generate Single-Use Token</span>
             </button>
@@ -209,7 +355,7 @@ async function submitEnroll(): Promise<void> {
 </template>
 
 <style scoped>
-.enroll-dialog { width: min(520px, 95vw); }
+.enroll-dialog { width: min(560px, 95vw); max-height: 90vh; overflow-y: auto; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .modal-alert { margin-top: 12px; }

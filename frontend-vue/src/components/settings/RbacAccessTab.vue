@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import {
+  isFourEyesApprovalRequiredError,
+  validateOptionalApprovalUuid,
+} from '@/api/approvals';
 import { WORKSPACE_ROLE, type TelegramMemberDto } from '@/api/m6Gov';
 import {
+  ACTION_APIKEY_CREATE,
   addWorkspaceMember,
+  buildApiKeyCreateApprovalPayload,
   createApiKey,
   inviteWorkspaceMember,
   removeWorkspaceMember,
@@ -17,12 +23,13 @@ import { useAuthStore, type WorkspaceRole } from '@/stores/authStore';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import BindTelegramUidModal from '@/components/settings/BindTelegramUidModal.vue';
 import RotateApiKeyModal from '@/components/settings/RotateApiKeyModal.vue';
-import { formatRelativeTime } from '@/utils/format';
+import { formatRelativeTime, isAbortError } from '@/utils/format';
 import { FORM_SELECT_UI, PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const props = withDefaults(
@@ -72,11 +79,49 @@ const inviteRole = ref<WorkspaceRole>('operator');
 const issuedInviteToken = ref<string | null>(null);
 const keyFormOpen = ref(false);
 const keyLabel = ref('');
+const createKeyApprovalId = ref('');
+const createKeyFourEyesRequired = ref(false);
 const createdApiKey = ref<CreatedApiKeyDto | null>(null);
 const rotateTargetKey = ref<ApiKeySummaryDto | null>(null);
 const bindTelegramTarget = ref<TelegramMemberDto | null>(null);
 const busyId = ref<string | null>(null);
 const localError = ref<string | null>(null);
+
+let createKeyController: AbortController | null = null;
+
+const trimmedKeyLabel = computed(() => keyLabel.value.trim());
+
+const showCreateKeyFourEyes = computed(
+  () =>
+    createKeyFourEyesRequired.value ||
+    (props.requireFourEyes && !auth.canBypassFourEyes),
+);
+
+const createKeyApprovalError = computed(() =>
+  showCreateKeyFourEyes.value ? validateOptionalApprovalUuid(createKeyApprovalId.value) : null,
+);
+
+const createKeyApprovalPayload = computed<Record<string, unknown> | null>(() =>
+  trimmedKeyLabel.value ? buildApiKeyCreateApprovalPayload(trimmedKeyLabel.value, null) : null,
+);
+
+function resetCreateKeyApprovalState(): void {
+  createKeyController?.abort();
+  createKeyController = null;
+  createKeyApprovalId.value = '';
+  createKeyFourEyesRequired.value = false;
+}
+
+function toggleKeyForm(): void {
+  if (keyFormOpen.value) {
+    keyFormOpen.value = false;
+    resetCreateKeyApprovalState();
+  } else {
+    localError.value = null;
+    resetCreateKeyApprovalState();
+    keyFormOpen.value = true;
+  }
+}
 
 const asMember = (row: Record<string, unknown>): WorkspaceMemberDto => row as unknown as WorkspaceMemberDto;
 const asKey = (row: Record<string, unknown>): ApiKeySummaryDto => row as unknown as ApiKeySummaryDto;
@@ -224,19 +269,41 @@ async function handleRemoveMember(member: WorkspaceMemberDto): Promise<void> {
 }
 
 async function submitCreateKey(): Promise<void> {
-  if (!keyLabel.value.trim()) return;
+  const cleanLabel = trimmedKeyLabel.value;
+  if (!cleanLabel || busyId.value === 'create-key' || createKeyApprovalError.value) return;
   localError.value = null;
   busyId.value = 'create-key';
+  createKeyController?.abort();
+  const ctrl = new AbortController();
+  createKeyController = ctrl;
   try {
-    const res = await createApiKey({ label: keyLabel.value.trim() });
+    const cleanApprovalId = showCreateKeyFourEyes.value
+      ? createKeyApprovalId.value.trim() || undefined
+      : undefined;
+    const res = await createApiKey(
+      { label: cleanLabel },
+      { approvalRequestId: cleanApprovalId, signal: ctrl.signal },
+    );
+    if (ctrl.signal.aborted) return;
     createdApiKey.value = res.data;
     keyLabel.value = '';
+    createKeyApprovalId.value = '';
+    createKeyFourEyesRequired.value = false;
     keyFormOpen.value = false;
     emit('reload');
   } catch (err) {
+    if (isAbortError(err)) return;
+    if (isFourEyesApprovalRequiredError(err)) {
+      createKeyFourEyesRequired.value = true;
+    }
     localError.value = err instanceof Error ? err.message : 'Failed to create API key.';
   } finally {
-    busyId.value = null;
+    if (createKeyController === ctrl) {
+      createKeyController = null;
+    }
+    if (busyId.value === 'create-key') {
+      busyId.value = null;
+    }
   }
 }
 
@@ -269,12 +336,16 @@ function isOwnActiveKey(key: ApiKeySummaryDto): boolean {
 watch(
   () => auth.workspaceId,
   () => {
+    resetCreateKeyApprovalState();
+    keyFormOpen.value = false;
+    createdApiKey.value = null;
     rotateTargetKey.value = null;
     bindTelegramTarget.value = null;
   },
 );
 
 onUnmounted(() => {
+  resetCreateKeyApprovalState();
   createdApiKey.value = null;
   rotateTargetKey.value = null;
   bindTelegramTarget.value = null;
@@ -309,7 +380,7 @@ onUnmounted(() => {
         <button type="button" class="btn btn-secondary btn-sm" data-testid="invite-member-toggle-btn" @click="openMemberForm('invite')">
           Invite Member
         </button>
-        <button type="button" class="btn btn-primary btn-sm" @click="keyFormOpen = !keyFormOpen">
+        <button type="button" class="btn btn-primary btn-sm" @click="toggleKeyForm">
           Create API Key
         </button>
       </template>
@@ -350,12 +421,49 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <form v-if="keyFormOpen" class="card inline-form" @submit.prevent="submitCreateKey">
+    <form
+      v-if="keyFormOpen"
+      class="card inline-form"
+      data-testid="create-api-key-form"
+      @submit.prevent="submitCreateKey"
+    >
       <div class="field-group inline-grow">
         <label :for="keyLabelId" class="field-label">API Key Label</label>
-        <input :id="keyLabelId" v-model="keyLabel" type="text" class="input" placeholder="ci-deploy-readonly" required />
+        <input
+          :id="keyLabelId"
+          v-model="keyLabel"
+          data-testid="create-api-key-label-input"
+          type="text"
+          class="input"
+          placeholder="ci-deploy-readonly"
+          :disabled="busyId === 'create-key'"
+          required
+        />
       </div>
-      <button type="submit" class="btn btn-primary" :disabled="busyId === 'create-key'">Issue Key</button>
+      <button
+        type="submit"
+        class="btn btn-primary"
+        data-testid="create-api-key-submit-btn"
+        :disabled="busyId === 'create-key' || !trimmedKeyLabel || Boolean(createKeyApprovalError)"
+      >
+        Issue Key
+      </button>
+      <div v-if="showCreateKeyFourEyes" class="inline-full-row">
+        <FourEyesApprovalBar
+          v-model="createKeyApprovalId"
+          :action-kind="ACTION_APIKEY_CREATE"
+          :target-id="trimmedKeyLabel"
+          :target-label="trimmedKeyLabel || 'API Key'"
+          :payload="createKeyApprovalPayload"
+          :mandatory="requireFourEyes || createKeyFourEyesRequired"
+          :allow-solo-bypass="!createKeyFourEyesRequired"
+          :reason="trimmedKeyLabel ? `Create scoped API key '${trimmedKeyLabel}'` : 'Create scoped API key'"
+          input-test-id="create-apikey-approval-id-input"
+          queue-btn-test-id="create-apikey-queue-approval-btn"
+          toggle-helper-test-id="create-apikey-toggle-helper"
+          :disabled="busyId === 'create-key'"
+        />
+      </div>
     </form>
 
     <div v-if="createdApiKey" class="card reveal-box" role="status">
@@ -613,6 +721,7 @@ onUnmounted(() => {
 .role-sel { width: auto; min-width: 112px; max-width: 100%; }
 .inline-form { padding: 16px; border-radius: var(--rounded-xl); background-color: var(--surface-2); box-shadow: var(--shadow-card-specular); display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .inline-grow { flex: 1; min-width: 220px; }
+.inline-full-row { flex: 1 0 100%; min-width: 0; }
 .reveal-box { padding: 16px; border-radius: var(--rounded-lg); box-shadow: var(--shadow-card-specular); display: flex; flex-direction: column; gap: 8px; background-color: var(--color-status-online-bg); min-width: 0; }
 .reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .reveal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }

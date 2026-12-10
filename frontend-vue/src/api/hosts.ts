@@ -16,6 +16,7 @@ export type ClusterConnectionMode = 'direct' | 'agent_tunnel';
 export type ClusterAuthMode = 'kubeconfig' | 'eks_sts' | 'in_cluster_sa';
 
 export const DEFAULT_IN_CLUSTER_ENDPOINT = 'https://kubernetes.default.svc:443';
+export const ACTION_AGENT_TOKEN_ISSUE = 'agent.token.issue' as const;
 
 export interface HostSummaryDto {
   id: string;
@@ -289,12 +290,44 @@ export async function listConnectedAgents(
   });
 }
 
+export interface IssueAgentTokenOptions {
+  stepUpToken?: string;
+  approvalRequestId?: string;
+  signal?: AbortSignal;
+}
+
+export function buildAgentTokenIssueApprovalPayload(opts: {
+  hostname: string;
+  runtime_kind: RuntimeKind;
+  cluster_id?: string | null;
+}): { hostname: string; runtime_kind: RuntimeKind; cluster_id: string | null } {
+  const cleanClusterId = opts.cluster_id?.trim() ?? '';
+  return {
+    hostname: opts.hostname.trim().toLowerCase(),
+    runtime_kind: opts.runtime_kind,
+    cluster_id: cleanClusterId || null,
+  };
+}
+
 export async function issueAgentToken(
   payload: IssueAgentTokenRequest,
+  opts?: IssueAgentTokenOptions,
 ): Promise<ApiEnvelope<IssuedAgentTokenResponse>> {
+  const cleanHostname = payload.hostname.trim();
+  const normalizedTarget = cleanHostname.toLowerCase();
   return apiClient.request<IssuedAgentTokenResponse>('/api/v1/agents/tokens', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      hostname: cleanHostname,
+      runtime_kind: payload.runtime_kind,
+      cluster_id: payload.cluster_id ?? null,
+    }),
+    signal: opts?.signal,
+    stepUpToken: opts?.stepUpToken,
+    approvalRequestId: opts?.approvalRequestId?.trim() || undefined,
+    stepUpAction: ACTION_AGENT_TOKEN_ISSUE,
+    stepUpTargetId: normalizedTarget,
+    stepUpSummary: `Enroll Agent Host (${normalizedTarget})`,
   });
 }
 

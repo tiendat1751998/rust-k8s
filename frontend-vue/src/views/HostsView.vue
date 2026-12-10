@@ -1045,7 +1045,14 @@ onUnmounted(() => {
       @remediate="openRemediateModal($event.host, $event.target)"
     />
 
-    <EnrollAgentModal :open="enrollModalOpen" :clusters="clusters" @close="enrollModalOpen = false" @enrolled="loadInventory" />
+    <EnrollAgentModal
+      :open="enrollModalOpen"
+      :clusters="clusters"
+      :require-four-eyes="requireFourEyes"
+      :is-solo-devops="auth.isSoloDevops"
+      @close="enrollModalOpen = false"
+      @enrolled="loadInventory"
+    />
     <ClusterModal :open="clusterModalOpen" :hosts="hosts" :cluster="editingCluster" :require-four-eyes="requireFourEyes" @close="clusterModalOpen = false; editingCluster = null" @saved="loadInventory" />
     <PgHaClusterModal :open="pgHaModalOpen" :editing="editingPgHaCluster" :hosts="hosts" :workspace-id="auth.workspaceId" @close="pgHaModalOpen = false; editingPgHaCluster = null" @saved="handlePgHaSaved" />
     <PromotePgStandbyModal :open="Boolean(promoteTargetCluster)" :cluster="promoteTargetCluster" :hosts="hosts" @close="promoteTargetCluster = null" @promoted="handlePgHaPromoted" />

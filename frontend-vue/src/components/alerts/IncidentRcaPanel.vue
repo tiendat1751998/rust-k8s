@@ -78,8 +78,10 @@ const engineLabel = computed(() => {
   }
 });
 
+const isLlmEngine = computed(() => report.value?.engine === RCA_ENGINE.LLM);
+
 const engineBadgeClass = computed(() =>
-  report.value?.engine === RCA_ENGINE.LLM ? 'badge-k8s' : 'badge-docker',
+  isLlmEngine.value ? 'badge-k8s' : 'badge-docker',
 );
 
 const hasAnyRedaction = computed(
@@ -389,6 +391,26 @@ onUnmounted(() => {
     </div>
 
     <div v-else-if="report?.status === RCA_STATUS.COMPLETED" class="rca-completed-stack" data-testid="rca-completed-state">
+      <div
+        role="note"
+        data-testid="rca-untrusted-telemetry-notice"
+        class="rca-advisory-notice"
+        :class="isLlmEngine ? 'is-llm' : 'is-deterministic'"
+      >
+        <BaseIcon
+          :name="isLlmEngine ? 'alert-triangle' : 'info'"
+          :size="15"
+          class="rca-advisory-icon"
+          aria-hidden="true"
+        />
+        <div class="rca-advisory-body">
+          <span v-if="isLlmEngine" class="rca-advisory-title">LLM-Assisted Telemetry Advisory</span>
+          <p class="rca-advisory-copy">
+            AI-assisted RCA summaries and remediation steps are generated from untrusted host/cluster telemetry. Verify commands and root cause independently before executing.
+          </p>
+        </div>
+      </div>
+
       <div v-if="report.root_cause_summary" class="rca-summary-box">
         <div class="rca-subhead">
           <span class="rca-label font-mono">SUMMARY</span>
@@ -617,6 +639,57 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+}
+
+.rca-advisory-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--rounded-md);
+  border: 1px solid var(--border-pill-sky);
+  background-color: var(--bg-pill-sky);
+  color: var(--text-primary);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.rca-advisory-notice.is-llm {
+  border-color: var(--color-status-warning-border);
+  background-color: var(--color-status-warning-bg);
+}
+
+.rca-advisory-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--fg-pill-sky);
+}
+
+.rca-advisory-notice.is-llm .rca-advisory-icon {
+  color: var(--color-status-warning);
+}
+
+.rca-advisory-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rca-advisory-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rca-advisory-notice.is-llm .rca-advisory-title {
+  color: var(--color-status-warning);
+}
+
+.rca-advisory-copy {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .rca-summary-box,

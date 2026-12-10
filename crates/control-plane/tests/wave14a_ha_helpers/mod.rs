@@ -350,17 +350,31 @@ pub async fn authed_router_json(
     ws: WorkspaceId,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    authed_router_json_with_headers(app, method, uri, jwt, ws, &[], body).await
+}
+
+pub async fn authed_router_json_with_headers(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    jwt: &str,
+    ws: WorkspaceId,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let bytes = body
         .map(|v| serde_json::to_vec(&v).unwrap())
         .unwrap_or_default();
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
         .header("x-workspace-id", ws.to_string())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(bytes))
-        .unwrap();
+        .header(header::CONTENT_TYPE, "application/json");
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Body::from(bytes)).unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();

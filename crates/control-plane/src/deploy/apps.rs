@@ -419,9 +419,34 @@ pub async fn update_app(
     let token_raw = validate_optional_deploy_token(req.deploy_token.as_ref())?;
     let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let pre_spec = normalize_update_spec(&state, &existing, &req)?;
+    if !common::origins_match(&existing.repo_url, &pre_spec.repo_url)
+        && existing.has_deploy_token
+        && req.deploy_token.is_none()
+        && !req.clear_deploy_token
+    {
+        return Err(bad_in(
+            "changing repo_url origin while preserving an existing deploy_token is forbidden; supply a new deploy_token or set clear_deploy_token=true",
+        ));
+    }
+    let pre_repo_change_with_secrets = if existing.repo_url != pre_spec.repo_url {
+        let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let has_sec: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2 AND is_secret = true)",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_one(&mut *rtx)
+        .await?;
+        rtx.commit().await?;
+        has_sec
+    } else {
+        false
+    };
 
-    let pre_privileged =
-        existing.is_privileged_config() || existing.require_approval || pre_spec.is_privileged();
+    let pre_privileged = existing.is_privileged_config()
+        || existing.require_approval
+        || pre_spec.is_privileged()
+        || pre_repo_change_with_secrets;
     if pre_privileged {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
@@ -460,12 +485,37 @@ pub async fn update_app(
             None => (None, None),
         };
 
-    // Re-load locked row FOR UPDATE inside write TX to eliminate TOCTOU on require_approval/privileged state.
+    // Re-load locked row FOR UPDATE inside write TX to eliminate TOCTOU on require_approval/privileged/origin state.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let spec = normalize_update_spec(&state, &locked, &req)?;
-    let requires_privileged =
-        locked.is_privileged_config() || locked.require_approval || spec.is_privileged();
+    if !common::origins_match(&locked.repo_url, &spec.repo_url)
+        && locked.has_deploy_token
+        && req.deploy_token.is_none()
+        && !req.clear_deploy_token
+    {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "deploy update origin-guard rollback failed");
+        }
+        return Err(bad_in(
+            "changing repo_url origin while preserving an existing deploy_token is forbidden; supply a new deploy_token or set clear_deploy_token=true",
+        ));
+    }
+    let repo_change_with_secrets = if locked.repo_url != spec.repo_url {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2 AND is_secret = true)",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
+    let requires_privileged = locked.is_privileged_config()
+        || locked.require_approval
+        || spec.is_privileged()
+        || repo_change_with_secrets;
     if requires_privileged {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }

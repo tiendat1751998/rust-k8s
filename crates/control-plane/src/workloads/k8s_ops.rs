@@ -11,7 +11,9 @@ use crate::error::AppError;
 use crate::inventory::RuntimeKind;
 use crate::workloads::k8s::{K8sResourceKind, mask_k8s_resource_secrets, validate_k8s_ident};
 use crate::workloads::k8s_client::K8sClient;
-use crate::workloads::k8s_pss::reject_privileged_pod_spec;
+use crate::workloads::k8s_pss::{
+    harden_pod_spec_automount_false, inspect_pod_spec_privilege, reject_privileged_pod_spec,
+};
 use crate::workloads::yaml_subset::{
     MAX_MANIFEST_BYTES, MAX_YAML_MULTI_DOCS, parse_yaml_documents_bounded, parse_yaml_or_json,
 };
@@ -243,10 +245,12 @@ pub fn validate_k8s_apply_manifest(
         && let Some(pod_spec) = doc.pointer("/spec/template/spec")
     {
         reject_privileged_pod_spec(pod_spec)?;
+        let _ = inspect_pod_spec_privilege(pod_spec)?;
     } else if kind == K8sResourceKind::Pod
         && let Some(pod_spec) = doc.get("spec")
     {
         reject_privileged_pod_spec(pod_spec)?;
+        let _ = inspect_pod_spec_privilege(pod_spec)?;
     }
     Ok(ValidatedApplyManifest {
         kind,
@@ -311,9 +315,22 @@ pub struct ValidatedMultiManifestDoc {
     pub name: String,
     pub is_cluster_scoped: bool,
     pub is_privileged_scope: bool,
+    pub pod_spec_pointer: Option<&'static str>,
     pub resource_path: String,
     pub collection_path: String,
     pub body: Value,
+}
+
+impl ValidatedMultiManifestDoc {
+    /// Auto-hardens workload PodSpec JSON by injecting `automountServiceAccountToken: false`
+    /// when omitted or null (for non-Admin / non-privileged callers).
+    pub fn disable_unspecified_automount_sa_token(&mut self) {
+        if let Some(ptr) = self.pod_spec_pointer
+            && let Some(pod_spec) = self.body.pointer_mut(ptr)
+        {
+            harden_pod_spec_automount_false(pod_spec);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -442,10 +459,13 @@ pub fn resolve_k8s_manifest_doc(
         }
     };
 
+    let mut pod_requires_privileged = false;
     if let Some(ptr) = pod_spec_ptr
         && let Some(pod_spec) = doc.pointer(ptr)
     {
         reject_privileged_pod_spec(pod_spec)?;
+        let priv_report = inspect_pod_spec_privilege(pod_spec)?;
+        pod_requires_privileged = priv_report.requires_privileged_scope;
     }
 
     let (namespace, collection_path, resource_path) = if is_cluster_scoped {
@@ -468,7 +488,13 @@ pub fn resolve_k8s_manifest_doc(
         (Some(ns), coll, res)
     };
 
+    let is_privileged_kind = matches!(
+        kind_raw.as_str(),
+        "Role" | "RoleBinding" | "ServiceAccount" | "Secret"
+    );
     let is_privileged_scope = is_cluster_scoped
+        || is_privileged_kind
+        || pod_requires_privileged
         || namespace
             .as_deref()
             .is_some_and(|n| n.eq_ignore_ascii_case("kube-system"));
@@ -480,6 +506,7 @@ pub fn resolve_k8s_manifest_doc(
         name,
         is_cluster_scoped,
         is_privileged_scope,
+        pod_spec_pointer: pod_spec_ptr,
         resource_path,
         collection_path,
         body: doc,

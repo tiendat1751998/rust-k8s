@@ -72,6 +72,8 @@ pub struct CreateContainerHttpRequest {
     #[serde(default)]
     pub allow_bind_mounts: bool,
     #[serde(default)]
+    pub allow_existing_volumes: bool,
+    #[serde(default)]
     pub network: Option<String>,
     #[serde(default)]
     pub extra_networks: Vec<String>,
@@ -110,6 +112,8 @@ pub struct RecreateContainerHttpRequest {
     pub registry_id: Option<Uuid>,
     #[serde(default)]
     pub allow_bind_mounts: bool,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
 }
 
 /// RAII panic guard that releases the PG lease asynchronously if the spawned task unwinds.
@@ -377,7 +381,9 @@ pub async fn create_docker_container(
 ) -> Result<impl IntoResponse, AppError> {
     let req = map_json_rejection(payload)?;
     let has_binds = req.mounts.iter().any(|m| m.kind == DockerMountKind::Bind);
-    ctx.ws.require(if has_binds || req.allow_bind_mounts {
+    let require_privileged_mounts =
+        has_binds || req.allow_bind_mounts || req.allow_existing_volumes;
+    ctx.ws.require(if require_privileged_mounts {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
@@ -396,7 +402,7 @@ pub async fn create_docker_container(
         ports: req.ports,
         mounts: req.mounts,
         allow_bind_mounts: has_binds,
-        allow_existing_volumes: false,
+        allow_existing_volumes: req.allow_existing_volumes,
         network: req.network,
         extra_networks: req.extra_networks,
         cmd: req.cmd,
@@ -421,6 +427,7 @@ pub async fn create_docker_container(
         "node_id": node_id, "name": &cname, "image": &image_ref,
         "pull_policy": wire_req.pull_policy, "restart_policy": wire_req.restart_policy,
         "restart_max_retries": wire_req.restart_max_retries, "mounts": &wire_req.mounts,
+        "allow_existing_volumes": req.allow_existing_volumes,
         "ports": &wire_req.ports, "network": &wire_req.network,
         "extra_networks": &wire_req.extra_networks, "cmd": &wire_req.cmd,
         "entrypoint": &wire_req.entrypoint, "working_dir": &wire_req.working_dir,
@@ -433,7 +440,7 @@ pub async fn create_docker_container(
         &ctx,
         &lease_key,
         "container creation is already in progress for this name",
-        has_binds,
+        require_privileged_mounts,
         &target,
         &approval,
     )
@@ -539,7 +546,8 @@ pub async fn recreate_docker_container(
             format!("invalid recreate payload: {e}"),
         )
     })?;
-    ctx.ws.require(if req.allow_bind_mounts {
+    let require_privileged_recreate = req.allow_bind_mounts || req.allow_existing_volumes;
+    ctx.ws.require(if require_privileged_recreate {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
@@ -573,7 +581,7 @@ pub async fn recreate_docker_container(
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
-        allow_existing_volumes: false,
+        allow_existing_volumes: req.allow_existing_volumes,
         registry,
     };
     wire_req.validate()?;
@@ -584,13 +592,14 @@ pub async fn recreate_docker_container(
         "node_id": node_id, "container_id": &cid, "new_image": &req.new_image,
         "pull_image": req.pull_image, "stop_timeout_secs": req.stop_timeout_secs,
         "registry_id": req.registry_id, "allow_bind_mounts": req.allow_bind_mounts,
+        "allow_existing_volumes": req.allow_existing_volumes,
     });
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
         &ctx,
         &lease_key,
         "container recreate is already in progress for this container",
-        req.allow_bind_mounts,
+        require_privileged_recreate,
         &target,
         &approval,
     )

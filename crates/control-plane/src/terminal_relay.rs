@@ -16,6 +16,80 @@ use tokio_util::sync::CancellationToken;
 pub const WS_SUBPROTOCOL_V1: &str = "k8sagents-v1";
 pub const WS_TICKET_PROTO_PREFIX: &str = "k8sagents-ticket.";
 
+/// Validates the browser `Origin` header on WebSocket upgrade requests BEFORE consuming single-use tickets.
+///
+/// - Missing `Origin`: allowed (non-browser CLI / `tokio-tungstenite`; auth still requires a 30s single-use ticket).
+/// - Present `Origin`: rejects `"null"` / malformed / non-http(s) (`403`), and allows ONLY if matching:
+///   (a) any configured origin in `config.cors_origins()`,
+///   (b) canonical origin of `config.public_control_plane_url`, or
+///   (c) same-origin with request `Host` header (requiring `https` when `config.security.cookie_secure == true`).
+pub fn validate_ws_origin(
+    headers: &HeaderMap,
+    config: &crate::config::AppConfig,
+) -> Result<(), AppError> {
+    let Some(raw_val) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let raw = raw_val
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::new(ErrorCode::Forbidden, "invalid WebSocket Origin header"))?;
+    if raw.eq_ignore_ascii_case("null") {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "WebSocket Origin 'null' is forbidden",
+        ));
+    }
+    let origin = common::parse_canonical_origin(raw)
+        .map_err(|_| AppError::new(ErrorCode::Forbidden, "invalid WebSocket Origin header"))?;
+
+    let matches_cors = config.cors_origins().iter().any(|allowed| {
+        allowed
+            .to_str()
+            .ok()
+            .and_then(|s| common::parse_canonical_origin(s).ok())
+            .is_some_and(|allowed_origin| allowed_origin == origin)
+    });
+    if matches_cors {
+        return Ok(());
+    }
+
+    if let Some(ref pub_url) = config.public_control_plane_url {
+        let trimmed_pub = pub_url.trim();
+        let normalized_pub = if let Some(rest) = trimmed_pub.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = trimmed_pub.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            trimmed_pub.to_owned()
+        };
+        if common::parse_canonical_origin(&normalized_pub).is_ok_and(|pub_orig| pub_orig == origin)
+        {
+            return Ok(());
+        }
+    }
+
+    if let Some(host_hdr) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && (!config.security.cookie_secure || origin.scheme == "https")
+    {
+        let candidate = format!("{}://{host_hdr}", origin.scheme);
+        if common::parse_canonical_origin(&candidate).is_ok_and(|host_orig| host_orig == origin) {
+            return Ok(());
+        }
+    }
+
+    Err(AppError::new(
+        ErrorCode::Forbidden,
+        "WebSocket Origin is not allowed",
+    ))
+}
+
 /// Extracts single-use ticket strictly from `Sec-WebSocket-Protocol: k8sagents-ticket.<token>` and rejects `?ticket=`.
 pub fn extract_ws_protocol_ticket<'a>(
     headers: &'a HeaderMap,
@@ -522,5 +596,104 @@ async fn relay_ws_to_agent_stream_inner(
     RelayOutcome {
         duration_secs: started.elapsed().as_secs(),
         exit_code,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use super::validate_ws_origin;
+    use crate::config::AppConfig;
+
+    fn test_cfg(extra: &[(&str, &str)]) -> AppConfig {
+        let mek = "11".repeat(32);
+        let jwt = concat!("test-jwt-secret-", "must-be-at-least-32-bytes");
+        let mut vars: Vec<(&str, &str)> = vec![
+            ("DATABASE_URL", "postgres://127.0.0.1:5432/test"),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:8080"),
+            ("JWT_SECRET", jwt),
+            ("MASTER_ENCRYPTION_KEY", &mek),
+        ];
+        vars.extend_from_slice(extra);
+        AppConfig::from_vars(vars).unwrap()
+    }
+
+    #[test]
+    fn ws_origin_validation_enforces_cors_public_url_and_host_same_origin() {
+        let cfg = test_cfg(&[
+            ("APP_CORS_ORIGINS", "https://console.example.com"),
+            (
+                "PUBLIC_CONTROL_PLANE_URL",
+                "https://cp.example.com:8443/subpath",
+            ),
+            ("APP_COOKIE_SECURE", "true"),
+        ]);
+
+        // Absent Origin -> allowed (CLI / non-browser).
+        let empty = HeaderMap::new();
+        assert!(validate_ws_origin(&empty, &cfg).is_ok());
+
+        // "null", malformed, non-http, and evil origins -> 403 Forbidden.
+        for bad in [
+            "null",
+            "NULL",
+            "file:///etc/passwd",
+            "https://evil.example.com",
+            "http://cp.example.com:8443",
+            "not-a-url",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_str(bad).unwrap());
+            h.insert(
+                header::HOST,
+                HeaderValue::from_static("cp.example.com:8443"),
+            );
+            assert!(
+                validate_ws_origin(&h, &cfg).is_err(),
+                "expected Origin '{bad}' to be rejected"
+            );
+        }
+
+        // Matches CORS origin (default 443 normalized).
+        let mut h_cors = HeaderMap::new();
+        h_cors.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://console.example.com:443"),
+        );
+        assert!(validate_ws_origin(&h_cors, &cfg).is_ok());
+
+        // Matches public_control_plane_url.
+        let mut h_pub = HeaderMap::new();
+        h_pub.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://cp.example.com:8443"),
+        );
+        assert!(validate_ws_origin(&h_pub, &cfg).is_ok());
+
+        // Same-origin with Host header over https allowed even when not in CORS list.
+        let mut h_same_https = HeaderMap::new();
+        h_same_https.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://internal.ops.local:8080"),
+        );
+        h_same_https.insert(
+            header::HOST,
+            HeaderValue::from_static("internal.ops.local:8080"),
+        );
+        assert!(validate_ws_origin(&h_same_https, &cfg).is_ok());
+
+        // Same-origin http rejected when cookie_secure=true, allowed when cookie_secure=false.
+        let mut h_same_http = HeaderMap::new();
+        h_same_http.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        h_same_http.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(validate_ws_origin(&h_same_http, &cfg).is_err());
+
+        let cfg_insecure = test_cfg(&[("APP_COOKIE_SECURE", "false")]);
+        assert!(validate_ws_origin(&h_same_http, &cfg_insecure).is_ok());
     }
 }

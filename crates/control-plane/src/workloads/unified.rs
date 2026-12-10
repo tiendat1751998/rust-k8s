@@ -825,7 +825,7 @@ pub async fn apply_k8s_workload(
         .map(|s| validate_k8s_ident(s, "namespace"))
         .transpose()?;
     let default_ns = explicit_ns.as_deref().unwrap_or("default");
-    let docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
+    let mut docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
 
     let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
     for doc in &docs {
@@ -922,6 +922,12 @@ pub async fn apply_k8s_workload(
                 .await?;
         }
         tx1.commit().await?;
+    }
+
+    if ctx.ws.role != WorkspaceRole::Admin {
+        for doc in &mut docs {
+            doc.disable_unspecified_automount_sa_token();
+        }
     }
 
     let results = apply_k8s_manifests(&client, &docs).await?;

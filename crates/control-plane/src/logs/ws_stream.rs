@@ -23,6 +23,7 @@ use crate::http::ws_keepalive::{WsKeepalive, WsKeepaliveAction};
 use crate::inventory::{AgentStreamHandle, StreamChunk};
 use crate::terminal_relay::{
     WS_SUBPROTOCOL_V1, authenticate_ws_ticket_and_role_pg, extract_ws_protocol_ticket,
+    validate_ws_origin,
 };
 use crate::workloads::rbac_scope::check_docker_node_scope;
 
@@ -98,6 +99,7 @@ pub async fn logs_stream_ws(
     query_res: Result<Query<LogsStreamParams>, QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
+    validate_ws_origin(&headers, &state.config)?;
     let Query(params) = query_res
         .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid log stream params"))?;
 

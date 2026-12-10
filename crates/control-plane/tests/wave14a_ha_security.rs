@@ -54,7 +54,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wave14a_ha_helpers::{
-    HaReplicaNode, TEST_MESH_SECRET, authed_router_json, route_row, sign_internal_delete_headers,
+    HaReplicaNode, TEST_MESH_SECRET, authed_router_json, authed_router_json_with_headers,
+    route_row, sign_internal_delete_headers,
 };
 
 struct CaptureRestoreHandler {
@@ -283,12 +284,21 @@ async fn wave14a_cross_replica_run_restore_preserves_secrets_and_300s_timeout() 
                 create_test_session_jwt(&migrator_pool, &rep_b.state, admin_id, ws, false).await?;
 
             let router_b = build_router(rep_b.state.clone());
-            let (st, tok_resp) = authed_router_json(
+            let su_ha = pg_test_helpers::mint_bound_step_up_token(
+                &rep_b.state,
+                admin_id,
+                ws,
+                control_plane::approvals::ACTION_AGENT_TOKEN_ISSUE,
+                "ha-restore-01",
+            )
+            .await;
+            let (st, tok_resp) = authed_router_json_with_headers(
                 &router_b,
                 Method::POST,
                 "/api/v1/agents/tokens",
                 &jwt,
                 ws,
+                &[("x-step-up-token", &su_ha)],
                 Some(json!({ "hostname": "ha-restore-01", "runtime_kind": "docker" })),
             )
             .await;
@@ -424,12 +434,21 @@ async fn wave14a_forged_pg_notify_rejected_planned_drain_no_offline_and_skipped_
 
             // 3. Planned drain CAS-deletes node_tunnel_routes WITHOUT false NodeOffline or status='offline'
             let router_a = build_router(rep_a.state.clone());
-            let (st_tok, tok_resp) = authed_router_json(
+            let su_drain = pg_test_helpers::mint_bound_step_up_token(
+                &rep_a.state,
+                admin_id,
+                ws,
+                control_plane::approvals::ACTION_AGENT_TOKEN_ISSUE,
+                "drain-no-offline",
+            )
+            .await;
+            let (st_tok, tok_resp) = authed_router_json_with_headers(
                 &router_a,
                 Method::POST,
                 "/api/v1/agents/tokens",
                 &jwt,
                 ws,
+                &[("x-step-up-token", &su_drain)],
                 Some(json!({ "hostname": "drain-no-offline", "runtime_kind": "docker" })),
             )
             .await;
@@ -763,13 +782,23 @@ async fn wave14a_mesh_ws_terminate_authz_fail_closed_cross_pod_revocation_and_la
             assert!(!tok_keep.is_cancelled());
 
             // (2b) DELETE /api/v1/auth/api-keys/{id} on rep_a -> cancels tok_apikey on rep_b
-            let (st_key, key_body) = authed_router_json(
+            let ak_label = format!("ha-key-{suffix}");
+            let su_ak = pg_test_helpers::mint_bound_step_up_token(
+                &rep_a.state,
+                admin_id,
+                ws,
+                control_plane::approvals::ACTION_APIKEY_CREATE,
+                &ak_label,
+            )
+            .await;
+            let (st_key, key_body) = authed_router_json_with_headers(
                 &router_a,
                 Method::POST,
                 "/api/v1/auth/api-keys",
                 &admin_jwt,
                 ws,
-                Some(json!({ "label": format!("ha-key-{suffix}") })),
+                &[("x-step-up-token", &su_ak)],
+                Some(json!({ "label": ak_label })),
             )
             .await;
             assert_eq!(st_key, StatusCode::CREATED);

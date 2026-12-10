@@ -19,7 +19,7 @@ use axum::routing::put;
 use chrono::Utc;
 use common::{BackupRunId, ClusterId, ErrorCode, NodeId, PolicyId, UserId, WorkspaceId};
 use control_plane::approvals::{
-    ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN,
+    ACTION_APIKEY_CREATE, ACTION_BACKUP_POLICY_DELETE, ACTION_BACKUP_RESTORE, ACTION_HOST_DRAIN,
     ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_MEMBER_INVITE_ADMIN, ACTION_MEMBER_REMOVE_ADMIN,
     ACTION_SETTINGS_SECURITY_DOWNGRADE,
 };
@@ -338,7 +338,9 @@ async fn pg16_invitations_anti_oracle_siem_watermark_redaction_and_pruned_chain(
             assert_eq!(st_inv_ok, StatusCode::ACCEPTED);
             let inv_tok = inv_b["data"]["token"].as_str().unwrap().to_owned();
 
-            let (st_ak, ak_b) = api_json(&app, Method::POST, "/api/v1/auth/api-keys", &jwt1, &ws_s, &[], Some(json!({ "label": "k" }))).await;
+            let su_ak = issue_step_up_http(&migrator_pool, admin1, &app, &jwt1, &ws_s, &totp1, Some((ACTION_APIKEY_CREATE, "k"))).await;
+            let app_ak = create_and_approve(&app, &jwt1, &jwt2, &ws_s, ACTION_APIKEY_CREATE, "k", json!({ "label": "k", "expires_at": null })).await;
+            let (st_ak, ak_b) = api_json(&app, Method::POST, "/api/v1/auth/api-keys", &jwt1, &ws_s, &[("x-step-up-token", &su_ak), ("x-approval-request-id", &app_ak)], Some(json!({ "label": "k" }))).await;
             assert_eq!(st_ak, StatusCode::CREATED);
             let api_key = ak_b["data"]["api_key"].as_str().unwrap();
             assert_eq!(api_json(&app, Method::POST, "/api/v1/invitations/accept", api_key, &ws_s, &[], Some(json!({ "token": inv_tok }))).await.0, StatusCode::FORBIDDEN);

@@ -1096,14 +1096,45 @@ async fn class1_migration_0017_env_vault_container_ops_compose_studio_and_solo_e
         );
         assert!(disk_dotenv.contains("APP_MODE=prod"));
 
-        // `env_mode: keep` preserves encrypted env_keys on YAML-only edit.
+        // SEC-P1-1: Operator mutating YAML while preserving existing encrypted `.env` MUST fail 403!
         let yaml_v2 = "services:\n  web:\n    image: nginx:1.28\n    ports:\n      - \"8080:80\"\n";
-        let (st_keep, keep_body) = http
+        let (st_op_keep, op_keep_body) = http
             .call(
                 reqwest::Method::POST,
                 "/api/v1/workloads/docker/stacks/compose",
                 &op_jwt,
                 vec![],
+                Some(json!({
+                    "node_id": node_id,
+                    "name": "studio-web",
+                    "compose_yaml": yaml_v2,
+                    "env_mode": "keep",
+                    "deploy": false
+                })),
+            )
+            .await;
+        assert_eq!(
+            st_op_keep,
+            StatusCode::FORBIDDEN,
+            "operator YAML edit keeping .env must fail 403: {op_keep_body}"
+        );
+
+        // Admin + Step-Up with `env_mode: keep` preserves encrypted env_keys on YAML-only edit.
+        let keep_target = format!("{node_id}:studio-web");
+        let keep_step_up = mint_bound_step_up(
+            &state,
+            admin_uid,
+            ws,
+            control_plane::approvals::ACTION_DOCKER_STACK_BIND_MOUNT,
+            &keep_target,
+        )
+        .await;
+        let (st_keep, keep_body) = http
+            .call(
+                reqwest::Method::POST,
+                "/api/v1/workloads/docker/stacks/compose",
+                &admin_jwt,
+                vec![(X_STEP_UP_TOKEN_HEADER.as_str(), keep_step_up)],
                 Some(json!({
                     "node_id": node_id,
                     "name": "studio-web",

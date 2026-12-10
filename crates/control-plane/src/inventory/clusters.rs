@@ -540,6 +540,24 @@ pub async fn update_cluster(
         effective_k8s_policy(&state),
     )?;
 
+    let endpoint_origin_changed = match (cur_endpoint.as_deref(), prepared.normalized_ep.as_deref())
+    {
+        (Some(old_ep), Some(new_ep)) => !common::origins_match(old_ep, new_ep),
+        (old_ep, new_ep) => old_ep != new_ep,
+    };
+    if (endpoint_origin_changed
+        || cur_conn_mode != final_conn_mode
+        || cur_relay_node_id != final_relay_node_id)
+        && cur_enc.is_some()
+        && !has_new_creds
+        && !payload.clear_credentials
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing cluster endpoint origin, connection_mode, or relay_node_id while preserving stored credentials is forbidden; supply new credentials or set clear_credentials=true",
+        ));
+    }
+
     let (enc_blob, enc_key_ver) = if keep_existing_creds {
         (cur_enc, cur_key_ver)
     } else {
@@ -559,16 +577,46 @@ pub async fn update_cluster(
     };
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM clusters WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    let locked = sqlx::query(
+        "SELECT api_endpoint, connection_mode, relay_node_id, (kubeconfig_enc IS NOT NULL) AS has_creds \
+         FROM clusters WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
     )
     .bind(cluster_id.as_uuid())
     .bind(ctx.ws.workspace_id.as_uuid())
     .fetch_optional(&mut *tx)
     .await?;
-    if locked.is_none() {
-        let _ = tx.rollback().await;
+    let Some(locked_row) = locked else {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "cluster update not-found rollback failed");
+        }
         return Err(AppError::new(ErrorCode::NotFound, "cluster not found"));
+    };
+    let locked_ep: Option<String> = locked_row.try_get("api_endpoint")?;
+    let locked_conn_mode: ClusterConnectionMode = locked_row
+        .try_get::<String, _>("connection_mode")?
+        .parse()?;
+    let locked_relay_id = locked_row
+        .try_get::<Option<Uuid>, _>("relay_node_id")?
+        .map(NodeId::from_uuid);
+    let locked_has_creds: bool = locked_row.try_get("has_creds")?;
+    let locked_origin_changed = match (locked_ep.as_deref(), prepared.normalized_ep.as_deref()) {
+        (Some(old_ep), Some(new_ep)) => !common::origins_match(old_ep, new_ep),
+        (old_ep, new_ep) => old_ep != new_ep,
+    };
+    if (locked_origin_changed
+        || locked_conn_mode != final_conn_mode
+        || locked_relay_id != final_relay_node_id)
+        && locked_has_creds
+        && !has_new_creds
+        && !payload.clear_credentials
+    {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "cluster update origin-guard rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing cluster endpoint origin, connection_mode, or relay_node_id while preserving stored credentials is forbidden; supply new credentials or set clear_credentials=true",
+        ));
     }
     if let Some(relay_id) = final_relay_node_id {
         let relay_exists: Option<Uuid> =

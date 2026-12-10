@@ -91,6 +91,7 @@ pub(crate) struct NormalizedAppSpec {
 impl NormalizedAppSpec {
     pub(crate) fn is_privileged(&self) -> bool {
         self.allow_bind_mounts
+            || self.host_port.is_some_and(|p| p < 1024)
             || self
                 .k8s_namespace
                 .as_deref()

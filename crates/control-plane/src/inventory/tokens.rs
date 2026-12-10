@@ -4,6 +4,7 @@ use core::fmt;
 
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
@@ -16,13 +17,17 @@ use sqlx::{PgPool, Row};
 use subtle::ConstantTimeEq;
 
 use crate::AppState;
-use crate::auth::profile::ClientIp;
-use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::alerts::rules::map_json_rejection;
+use crate::approvals::{
+    ACTION_AGENT_TOKEN_ISSUE, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
+};
+use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
-use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::inventory::RuntimeKind;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const AGENT_TOKEN_PREFIX: &str = "k8sa_";
 const AGENT_TOKEN_SECRET_BYTES: usize = 32;
@@ -200,36 +205,61 @@ pub fn derive_tunnel_url_checked(
     Ok("wss://<CONTROL_PLANE_HOST>:8080/api/v1/agents/tunnel".to_owned())
 }
 
-/// `POST /api/v1/agents/tokens` (`admin`) — Mints a single-use enrollment token (`SHA-256` persisted).
-#[tracing::instrument(skip(state, headers, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, hostname = %payload.hostname))]
+/// `POST /api/v1/agents/tokens` (`admin` + interactive session + Step-Up + 4-Eyes) — Mints a single-use enrollment token (`SHA-256` persisted).
+#[tracing::instrument(skip(state, ctx, payload_res), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn issue_agent_token(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    headers: HeaderMap,
-    Json(payload): Json<IssueAgentTokenRequest>,
+    ctx: RequestAuditCtx,
+    payload_res: Result<Json<IssueAgentTokenRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
-    let hostname = validate_hostname(&payload.hostname)?;
+    ctx.ws.require(WorkspaceRole::Admin)?;
+    if ctx.auth.session_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "interactive user session required to issue agent enrollment tokens",
+        ));
+    }
+    let payload = map_json_rejection(payload_res)?;
+    let validated_hostname = validate_hostname(&payload.hostname)?;
+    let normalized_hostname = validated_hostname.to_ascii_lowercase();
+    let tunnel_url = derive_tunnel_url(
+        state.config.public_control_plane_url.as_deref(),
+        &ctx.headers,
+    )?;
 
-    let raw_token = generate_agent_token(ws.workspace_id);
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_AGENT_TOKEN_ISSUE, &normalized_hostname)),
+    )
+    .await?;
+
+    let approval_sha = canonical_payload_sha256(&serde_json::json!({
+        "hostname": normalized_hostname,
+        "runtime_kind": payload.runtime_kind,
+        "cluster_id": payload.cluster_id,
+    }));
+
+    let raw_token = generate_agent_token(ctx.ws.workspace_id);
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
     let token_hash_hex = hex::encode(digest);
 
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
 
     if let Some(cid) = payload.cluster_id {
         let cluster_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = $1 AND workspace_id = $2)",
         )
         .bind(cid.as_uuid())
-        .bind(ws.workspace_id.as_uuid())
+        .bind(ctx.ws.workspace_id.as_uuid())
         .fetch_one(&mut *tx)
         .await?;
         if !cluster_exists {
-            tx.rollback().await?;
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "issue_agent_token cluster not-found rollback failed");
+            }
             return Err(AppError::new(
                 ErrorCode::NotFound,
                 "cluster not found in workspace",
@@ -237,60 +267,137 @@ pub async fn issue_agent_token(
         }
     }
 
-    let row = sqlx::query(
+    // Pre-check duplicate hostname BEFORE consuming Step-Up / 4-Eyes (`LES-012`) so failed retries never burn proofs.
+    let already_enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE workspace_id = $1 AND lower(hostname) = $2)",
+    )
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(&normalized_hostname)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_enrolled {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "issue_agent_token duplicate hostname rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "host '{normalized_hostname}' is already enrolled; use POST /api/v1/hosts/{{id}}/rotate-token"
+            ),
+        ));
+    }
+
+    // Plain INSERT (no ON CONFLICT DO UPDATE!) BEFORE consuming Step-Up/4-Eyes so concurrent 23505 races
+    // never overwrite an active node's token and never burn Step-Up / 4-Eyes.
+    let row = match sqlx::query(
         "INSERT INTO nodes \
          (workspace_id, cluster_id, hostname, runtime_kind, agent_token_hash, status, host_shell_enabled) \
          VALUES ($1, $2, $3, $4, $5, 'offline', false) \
-         ON CONFLICT (workspace_id, hostname) DO UPDATE SET \
-           runtime_kind = EXCLUDED.runtime_kind, \
-           cluster_id = EXCLUDED.cluster_id, \
-           agent_token_hash = EXCLUDED.agent_token_hash, \
-           prev_agent_token_hash = NULL, \
-           prev_token_expires_at = NULL, \
-           status = 'offline', \
-           host_shell_enabled = false, \
-           updated_at = now() \
          RETURNING id, created_at",
     )
-    .bind(ws.workspace_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
     .bind(payload.cluster_id.map(|c| c.as_uuid()))
-    .bind(&hostname)
+    .bind(&normalized_hostname)
     .bind(payload.runtime_kind.as_str())
     .bind(&token_hash_hex)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(sqlx::Error::Database(ref db_err)) if db_err.code().as_deref() == Some("23505") => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "issue_agent_token 23505 rollback failed");
+            }
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "host '{normalized_hostname}' is already enrolled; use POST /api/v1/hosts/{{id}}/rotate-token"
+                ),
+            ));
+        }
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "issue_agent_token insert rollback failed");
+            }
+            return Err(err.into());
+        }
+    };
+
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
+        &mut tx,
+        &state,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.ws.role,
+        ctx.auth.session_id.is_some(),
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        ACTION_AGENT_TOKEN_ISSUE,
+        &normalized_hostname,
+        &approval_sha,
+        peeked.used_totp,
+    )
+    .await
+    {
+        Ok(audit) => audit,
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "issue_agent_token 4-eyes rollback failed");
+            }
+            return Err(err);
+        }
+    };
+    let step_up = match StepUpVerified::consume_with_governance_in_tx(
+        &mut tx,
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_AGENT_TOKEN_ISSUE, &normalized_hostname)),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "issue_agent_token step-up rollback failed");
+            }
+            return Err(err);
+        }
+    };
 
     let node_id = NodeId::from_uuid(row.try_get("id")?);
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
 
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
-            step_up: false,
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: step_up.used_totp,
             action: "agent.token.issued",
             target_type: "node",
             target_id: &node_id.to_string(),
             metadata: serde_json::json!({
-                "hostname": hostname,
+                "hostname": normalized_hostname,
                 "runtime_kind": payload.runtime_kind.as_str(),
                 "cluster_id": payload.cluster_id,
             }),
-            ip_addr,
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
 
     tx.commit().await?;
-    state
-        .tunnel_hub
-        .disconnect_node_in_workspace(ws.workspace_id, node_id)
-        .await;
 
-    let tunnel_url = derive_tunnel_url(state.config.public_control_plane_url.as_deref(), &headers)?;
     let enroll_snippet = format!(
         "sudo mkdir -p /etc/k8s-agent && sudo tee /etc/k8s-agent/secrets.env >/dev/null <<'EOF'\n\
          CONTROL_PLANE_URL={tunnel_url}\n\
@@ -299,17 +406,17 @@ pub async fn issue_agent_token(
          AGENT_ENABLE_HOST_SHELL=false\n\
          EOF\n\
          sudo chmod 0600 /etc/k8s-agent/secrets.env\n\
-         ./deploy-agent.sh <user>@{hostname}"
+         ./deploy-agent.sh <user>@{normalized_hostname}"
     );
 
     Ok((
         StatusCode::CREATED,
         ok_json(
-            &req_id,
+            &ctx.req_id,
             IssuedAgentTokenResponse {
                 node_id,
-                workspace_id: ws.workspace_id,
-                hostname,
+                workspace_id: ctx.ws.workspace_id,
+                hostname: normalized_hostname,
                 runtime_kind: payload.runtime_kind,
                 cluster_id: payload.cluster_id,
                 token: raw_token,

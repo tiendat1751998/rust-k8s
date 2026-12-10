@@ -150,8 +150,12 @@ impl DeployAppDto {
             .is_some_and(|ns| ns.eq_ignore_ascii_case("kube-system"))
     }
 
+    pub(crate) fn has_privileged_host_port(&self) -> bool {
+        self.host_port.is_some_and(|p| p < 1024)
+    }
+
     pub(crate) fn is_privileged_config(&self) -> bool {
-        self.allow_bind_mounts || self.is_kube_system()
+        self.allow_bind_mounts || self.has_privileged_host_port() || self.is_kube_system()
     }
 }
 

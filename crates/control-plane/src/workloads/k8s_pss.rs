@@ -34,6 +34,159 @@ const ALLOWED_SELINUX_TYPES: &[&str] = &[
     "container_engine_t",
 ];
 
+const HELM_RELEASE_SECRET_PREFIX: &str = "sh.helm.release.v1.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PodSpecPrivilegeReport {
+    pub requires_privileged_scope: bool,
+}
+
+fn reject_helm_release_secret_name(name: Option<&str>, location: &str) -> Result<(), AppError> {
+    if let Some(raw) = name
+        && raw
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with(HELM_RELEASE_SECRET_PREFIX)
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "referencing Helm release secret '{HELM_RELEASE_SECRET_PREFIX}*' in {location} is forbidden"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects a Kubernetes PodSpec for Helm release secret access (hard `400` reject for all roles)
+/// and Operator privilege-escalation vectors (non-default SA, SA token automount/projection, Secret mounts/envRefs).
+pub(crate) fn inspect_pod_spec_privilege(
+    pod_spec: &Value,
+) -> Result<PodSpecPrivilegeReport, AppError> {
+    let mut requires_privileged_scope = false;
+
+    for sa_field in ["serviceAccountName", "serviceAccount"] {
+        if let Some(val) = pod_spec.get(sa_field).filter(|v| !v.is_null()) {
+            let sa = val.as_str().ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Pod spec '{sa_field}' must be a string"),
+                )
+            })?;
+            let trimmed = sa.trim();
+            if !trimmed.is_empty() && trimmed != "default" {
+                requires_privileged_scope = true;
+            }
+        }
+    }
+
+    if let Some(val) = pod_spec
+        .get("automountServiceAccountToken")
+        .filter(|v| !v.is_null())
+    {
+        let flag = val.as_bool().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                "Pod spec 'automountServiceAccountToken' must be a boolean",
+            )
+        })?;
+        if flag {
+            requires_privileged_scope = true;
+        }
+    }
+
+    if let Some(pull_secrets) = pod_spec.get("imagePullSecrets").and_then(Value::as_array) {
+        for entry in pull_secrets {
+            reject_helm_release_secret_name(
+                entry.get("name").and_then(Value::as_str),
+                "imagePullSecrets",
+            )?;
+        }
+    }
+
+    if let Some(vols) = pod_spec.get("volumes").and_then(Value::as_array) {
+        for vol in vols {
+            if let Some(sec) = vol.get("secret").filter(|v| !v.is_null()) {
+                reject_helm_release_secret_name(
+                    sec.get("secretName")
+                        .or_else(|| sec.get("name"))
+                        .and_then(Value::as_str),
+                    "volumes[].secret",
+                )?;
+                requires_privileged_scope = true;
+            }
+            if let Some(sources) = vol.pointer("/projected/sources").and_then(Value::as_array) {
+                for src in sources {
+                    if src.get("serviceAccountToken").is_some_and(|v| !v.is_null()) {
+                        requires_privileged_scope = true;
+                    }
+                    if let Some(sec) = src.get("secret").filter(|v| !v.is_null()) {
+                        reject_helm_release_secret_name(
+                            sec.get("name")
+                                .or_else(|| sec.get("secretName"))
+                                .and_then(Value::as_str),
+                            "volumes[].projected.sources[].secret",
+                        )?;
+                        requires_privileged_scope = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for list_key in ["containers", "initContainers", "ephemeralContainers"] {
+        let Some(containers) = pod_spec.get(list_key).and_then(Value::as_array) else {
+            continue;
+        };
+        for c in containers {
+            if let Some(envs) = c.get("env").and_then(Value::as_array) {
+                for env in envs {
+                    if let Some(sk) = env
+                        .pointer("/valueFrom/secretKeyRef")
+                        .filter(|v| !v.is_null())
+                    {
+                        reject_helm_release_secret_name(
+                            sk.get("name").and_then(Value::as_str),
+                            "env[].valueFrom.secretKeyRef",
+                        )?;
+                        requires_privileged_scope = true;
+                    }
+                }
+            }
+            if let Some(env_from) = c.get("envFrom").and_then(Value::as_array) {
+                for ef in env_from {
+                    if let Some(sr) = ef.get("secretRef").filter(|v| !v.is_null()) {
+                        reject_helm_release_secret_name(
+                            sr.get("name").and_then(Value::as_str),
+                            "envFrom[].secretRef",
+                        )?;
+                        requires_privileged_scope = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PodSpecPrivilegeReport {
+        requires_privileged_scope,
+    })
+}
+
+/// Auto-hardens a PodSpec for non-privileged callers by injecting `automountServiceAccountToken: false`
+/// when the field is omitted or null.
+pub(crate) fn harden_pod_spec_automount_false(pod_spec: &mut Value) {
+    if let Some(obj) = pod_spec.as_object_mut()
+        && obj
+            .get("automountServiceAccountToken")
+            .is_none_or(Value::is_null)
+    {
+        obj.insert(
+            "automountServiceAccountToken".to_owned(),
+            Value::Bool(false),
+        );
+    }
+}
+
 /// Enforces Kubernetes Pod Security Standards (Restricted profile) on a pod spec template.
 pub(crate) fn reject_privileged_pod_spec(pod_spec: &Value) -> Result<(), AppError> {
     for flag in ["hostNetwork", "hostPID", "hostIPC"] {
@@ -271,7 +424,9 @@ fn check_container_pss_restricted(
 mod tests {
     use serde_json::json;
 
-    use super::reject_privileged_pod_spec;
+    use super::{
+        harden_pod_spec_automount_false, inspect_pod_spec_privilege, reject_privileged_pod_spec,
+    };
 
     #[test]
     fn rejects_non_pss_restricted_and_accepts_compliant_specs() {
@@ -319,5 +474,57 @@ mod tests {
             }]
         });
         assert!(reject_privileged_pod_spec(&valid).is_ok());
+    }
+
+    #[test]
+    fn pod_spec_privilege_inspection_and_auto_hardening_enforced()
+    -> Result<(), crate::error::AppError> {
+        let mut plain = json!({
+            "containers": [{ "name": "app", "image": "nginx:1.27" }]
+        });
+        assert!(!inspect_pod_spec_privilege(&plain)?.requires_privileged_scope);
+        harden_pod_spec_automount_false(&mut plain);
+        assert_eq!(plain["automountServiceAccountToken"], json!(false));
+
+        // Explicit default SA does not elevate.
+        let default_sa = json!({
+            "serviceAccountName": "default",
+            "automountServiceAccountToken": false,
+            "containers": [{ "name": "app" }]
+        });
+        assert!(!inspect_pod_spec_privilege(&default_sa)?.requires_privileged_scope);
+
+        // Non-default SA, deprecated serviceAccount, automount true, projected SA token, and Secret refs all elevate.
+        for elevated in [
+            json!({ "serviceAccountName": "cluster-admin-sa", "containers": [] }),
+            json!({ "serviceAccount": "legacy-sa", "containers": [] }),
+            json!({ "automountServiceAccountToken": true, "containers": [] }),
+            json!({ "volumes": [{ "name": "t", "projected": { "sources": [{ "serviceAccountToken": { "path": "tok" } }] } }] }),
+            json!({ "volumes": [{ "name": "s", "secret": { "secretName": "app-db" } }] }),
+            json!({ "volumes": [{ "name": "s", "projected": { "sources": [{ "secret": { "name": "app-db" } }] } }] }),
+            json!({ "containers": [{ "name": "c", "env": [{ "name": "PW", "valueFrom": { "secretKeyRef": { "name": "db", "key": "pw" } } }] }] }),
+            json!({ "initContainers": [{ "name": "i", "envFrom": [{ "secretRef": { "name": "db" } }] }] }),
+            json!({ "ephemeralContainers": [{ "name": "e", "envFrom": [{ "secretRef": { "name": "db" } }] }] }),
+        ] {
+            assert!(
+                inspect_pod_spec_privilege(&elevated)?.requires_privileged_scope,
+                "expected privileged scope for {elevated}"
+            );
+        }
+
+        // Helm release secrets are hard-rejected for ALL roles across all 5 ref surfaces.
+        for helm_secret_ref in [
+            json!({ "volumes": [{ "name": "h", "secret": { "secretName": "sh.helm.release.v1.prod.v1" } }] }),
+            json!({ "volumes": [{ "name": "h", "projected": { "sources": [{ "secret": { "name": "SH.HELM.RELEASE.V1.prod.v2" } }] } }] }),
+            json!({ "containers": [{ "name": "c", "env": [{ "name": "H", "valueFrom": { "secretKeyRef": { "name": "sh.helm.release.v1.prod.v1", "key": "release" } } }] }] }),
+            json!({ "initContainers": [{ "name": "i", "envFrom": [{ "secretRef": { "name": "sh.helm.release.v1.prod.v1" } }] }] }),
+            json!({ "imagePullSecrets": [{ "name": "sh.helm.release.v1.prod.v1" }] }),
+        ] {
+            assert!(
+                inspect_pod_spec_privilege(&helm_secret_ref).is_err(),
+                "expected hard 400 reject for Helm release secret {helm_secret_ref}"
+            );
+        }
+        Ok(())
     }
 }

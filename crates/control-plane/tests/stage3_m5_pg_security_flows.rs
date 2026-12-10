@@ -21,7 +21,7 @@ use common::{
 };
 use control_plane::AppState;
 use control_plane::approvals::{
-    ACTION_APIKEY_ROTATE, ACTION_DRIFT_ACCEPT, ACTION_HOST_ROTATE_TOKEN,
+    ACTION_APIKEY_CREATE, ACTION_APIKEY_ROTATE, ACTION_DRIFT_ACCEPT, ACTION_HOST_ROTATE_TOKEN,
     X_APPROVAL_REQUEST_ID_HEADER,
 };
 use control_plane::auth::rbac::{
@@ -1340,12 +1340,45 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
                 .map_err(|e| format!("{e}"))?;
 
             // API Key Grace Rotation (`POST /api/v1/auth/api-keys/{id}/rotate`)
+            let (st_c_ak1, c_ak1) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/approvals",
+                    &jwt_adm1,
+                    vec![],
+                    Some(json!({
+                        "action_kind": ACTION_APIKEY_CREATE,
+                        "target_id": "ci-deploy",
+                        "payload": { "label": "ci-deploy", "expires_at": Value::Null },
+                        "reason": "mint ci-deploy key",
+                    })),
+                )
+                .await;
+            assert_eq!(st_c_ak1, StatusCode::CREATED, "create ak1 approval: {c_ak1}");
+            let appr_ak1 = c_ak1["data"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                tc.call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{appr_ak1}/approve"),
+                    &jwt_adm2,
+                    vec![],
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            let su_ak1 =
+                mint_bound_step_up(&state, adm1, ws_a, ACTION_APIKEY_CREATE, "ci-deploy").await;
             let (st_ak, ak_body) = tc
                 .call(
                     reqwest::Method::POST,
                     "/api/v1/auth/api-keys",
                     &jwt_adm1,
-                    vec![],
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_ak1),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_ak1),
+                    ],
                     Some(json!({ "label": "ci-deploy", "max_role": "operator" })),
                 )
                 .await;
@@ -1354,12 +1387,46 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
             let k1_secret = ak_body["data"]["api_key"].as_str().unwrap().to_owned();
 
             // Admin2 (`Bob`) mints an admin-scoped API key to verify interactive-session-only 4-Eyes enforcement
+            let (st_c_ak2, c_ak2) = tc
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/approvals",
+                    &jwt_adm2,
+                    vec![],
+                    Some(json!({
+                        "action_kind": ACTION_APIKEY_CREATE,
+                        "target_id": "bob-automation",
+                        "payload": { "label": "bob-automation", "expires_at": Value::Null },
+                        "reason": "mint bob-automation key",
+                    })),
+                )
+                .await;
+            assert_eq!(st_c_ak2, StatusCode::CREATED, "create ak2 approval: {c_ak2}");
+            let appr_ak2 = c_ak2["data"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                tc.call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{appr_ak2}/approve"),
+                    &jwt_adm1,
+                    vec![],
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            let su_ak2 =
+                mint_bound_step_up(&state, adm2, ws_a, ACTION_APIKEY_CREATE, "bob-automation")
+                    .await;
             let (st_bob_ak, bob_ak_body) = tc
                 .call(
                     reqwest::Method::POST,
                     "/api/v1/auth/api-keys",
                     &jwt_adm2,
-                    vec![],
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER.as_str(), su_ak2),
+                        (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_ak2),
+                    ],
                     Some(json!({ "label": "bob-automation", "max_role": "admin" })),
                 )
                 .await;

@@ -260,13 +260,24 @@ pub(crate) async fn execute_k8s_manifest_release(
     )
     .await?;
 
-    let docs = validate_k8s_multi_manifests(&fetched.manifest_yaml, app_ns, false)?;
-    for doc in &docs {
+    let mut docs = validate_k8s_multi_manifests(&fetched.manifest_yaml, app_ns, false)?;
+    let app_allows_privileged_k8s = job.app.is_privileged_config() && job.app.require_approval;
+    for doc in &mut docs {
         if doc.is_cluster_scoped {
+            if !app_allows_privileged_k8s || job.scope.allowed_namespaces.is_some() {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "cluster-scoped manifest '{} {}' is forbidden in Git-to-Deploy manifests",
+                        doc.kind, doc.name
+                    ),
+                ));
+            }
+        } else if doc.is_privileged_scope && !app_allows_privileged_k8s {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
                 format!(
-                    "cluster-scoped manifest '{} {}' is forbidden in Git-to-Deploy manifests",
+                    "privileged-scope manifest '{} {}' (RBAC, ServiceAccount, custom SA, Secret mount, or kube-system) is forbidden for non-privileged Git-to-Deploy apps",
                     doc.kind, doc.name
                 ),
             ));
@@ -282,6 +293,9 @@ pub(crate) async fn execute_k8s_manifest_release(
             ));
         }
         job.scope.check_namespace(doc_ns)?;
+        if !app_allows_privileged_k8s {
+            doc.disable_unspecified_automount_sa_token();
+        }
     }
 
     let client =
@@ -373,7 +387,7 @@ pub(crate) async fn execute_agent_deploy_release(
                 target_port: job.app.target_port,
                 host_port: job.app.host_port,
                 allow_bind_mounts: job.app.allow_bind_mounts,
-                allow_privileged_ports: false,
+                allow_privileged_ports: job.app.has_privileged_host_port(),
                 deploy_username: job.app.git_username.clone(),
                 deploy_token: materials.deploy_token.clone(),
                 registries: materials.registries.clone(),

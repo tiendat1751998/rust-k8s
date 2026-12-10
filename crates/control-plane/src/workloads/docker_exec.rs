@@ -30,7 +30,8 @@ use crate::inventory::pty_recording::{
 use crate::terminal_relay::{
     AuthenticatedWsTicket, RelayTimeoutMode, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_detailed_pg,
     extract_ws_protocol_ticket, relay_ws_to_agent_stream_recorded_fenced,
-    require_ws_step_up_or_solo_admin, resolve_ws_workspace_id_strict, verify_ws_ticket_target,
+    require_ws_step_up_or_solo_admin, resolve_ws_workspace_id_strict, validate_ws_origin,
+    verify_ws_ticket_target,
 };
 
 use super::docker::{CommandOutcomeDto, DockerWorkloadsAdapter};
@@ -116,6 +117,7 @@ async fn exec_container_ws_with_timeout(
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
+    validate_ws_origin(&headers, &state.config)?;
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
     let AuthenticatedWsTicket {

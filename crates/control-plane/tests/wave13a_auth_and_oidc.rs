@@ -171,6 +171,14 @@ async fn pg16_ephemeral_tokens_sid_strictness_and_api_key_hardening() {
             .await;
             assert_eq!(st_ttl, StatusCode::BAD_REQUEST);
 
+            let su_ak = pg_test_helpers::mint_bound_step_up_token(
+                &state,
+                admin_id,
+                ws,
+                control_plane::approvals::ACTION_APIKEY_CREATE,
+                "ro-ci-key",
+            )
+            .await;
             let (st_ak, _, ak_body) = req_http(
                 &app,
                 Method::POST,
@@ -178,6 +186,7 @@ async fn pg16_ephemeral_tokens_sid_strictness_and_api_key_hardening() {
                 vec![
                     ("authorization", &format!("Bearer {jwt}")),
                     ("x-workspace-id", &ws_s),
+                    ("x-step-up-token", &su_ak),
                 ],
                 Some(json!({
                     "label": "ro-ci-key",

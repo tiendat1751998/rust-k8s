@@ -280,3 +280,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage5_m5_db_ops_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t1_control_plane_hardening_pg16"
+required-features = ["test-support"]

@@ -537,6 +537,10 @@ pub async fn apply_k8s_resource_yaml(
         );
     }
 
+    if ctx.ws.role != WorkspaceRole::Admin {
+        doc.disable_unspecified_automount_sa_token();
+    }
+
     let (action, applied_obj) = ssa_apply_or_fallback(&client, &doc, false).await?;
     let new_rv = applied_obj
         .pointer("/metadata/resourceVersion")

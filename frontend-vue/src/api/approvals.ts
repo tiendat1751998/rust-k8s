@@ -131,6 +131,13 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'apikey.rotate': 'Rotate API Key',
   'pg.promote': 'PG Standby Promote',
   'gitops.sync': 'GitOps Sync',
+  'deploy.app.mutate': 'Mutate Deploy App',
+  'deploy.app.delete': 'Delete Deploy App',
+  'deploy.app.trigger': 'Trigger Deploy App',
+  'deploy.app.rollback': 'Rollback Deploy App',
+  'db_ops.conn.mutate': 'Mutate DB Connection',
+  'db_ops.conn.delete': 'Delete DB Connection',
+  'db_ops.conn.dump': 'Logical Database Dump',
 };
 
 export function formatApprovalActionLabel(actionKind: string | null | undefined): string {

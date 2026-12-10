@@ -29,6 +29,7 @@ import StorageTab from '@/components/backups/StorageTab.vue';
 import BackupPolicyDrawer from '@/components/backups/BackupPolicyDrawer.vue';
 import BackupJobLogDrawer from '@/components/backups/BackupJobLogDrawer.vue';
 import RestoreBackupModal from '@/components/backups/RestoreBackupModal.vue';
+import DbOpsPanel from '@/components/backups/DbOpsPanel.vue';
 import { computeRatioPct, formatBytes, formatRelativeTime, isAbortError } from '@/utils/format';
 
 const BACKUP_STATUS = {
@@ -43,16 +44,28 @@ const DEST_KIND = {
   LOCAL_NFS: 'local_nfs',
 } as const;
 
-type BackupsTab = 'snapshots' | 'policies' | 'storage';
+const BACKUPS_TAB = {
+  SNAPSHOTS: 'snapshots',
+  POLICIES: 'policies',
+  STORAGE: 'storage',
+  DB_OPS: 'db-ops',
+} as const;
+type BackupsTab = (typeof BACKUPS_TAB)[keyof typeof BACKUPS_TAB];
+
+function normalizeBackupsTab(raw: unknown): BackupsTab {
+  if (raw === BACKUPS_TAB.POLICIES || raw === BACKUPS_TAB.STORAGE || raw === BACKUPS_TAB.DB_OPS) {
+    return raw;
+  }
+  return BACKUPS_TAB.SNAPSHOTS;
+}
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
 
-const activeTab = ref<BackupsTab>(
-  route.query.tab === 'policies' || route.query.tab === 'storage' ? route.query.tab : 'snapshots',
-);
+const activeTab = ref<BackupsTab>(normalizeBackupsTab(route.query.tab));
+const dbOpsRef = ref<InstanceType<typeof DbOpsPanel> | null>(null);
 const runs = ref<BackupRunDto[]>([]);
 const runsCursor = ref<string | null>(null);
 const runsHasMore = ref(false);
@@ -99,7 +112,7 @@ function upsertRunInList(nextRun: BackupRunDto): void {
 watch(
   () => route.query.tab,
   (q) => {
-    if (q === 'snapshots' || q === 'policies' || q === 'storage') activeTab.value = q;
+    activeTab.value = normalizeBackupsTab(q);
   },
 );
 
@@ -221,10 +234,21 @@ const summaryItems = computed<SummaryStripItem[]>(() => {
 });
 
 const tabs = computed(() => [
-  { id: 'snapshots', label: 'Snapshots', count: runs.value.length },
-  { id: 'policies', label: 'Policies', count: policies.value.length },
-  { id: 'storage', label: 'Storage & X25519 Keys' },
+  { id: BACKUPS_TAB.SNAPSHOTS, label: 'Snapshots', count: runs.value.length },
+  { id: BACKUPS_TAB.POLICIES, label: 'Policies', count: policies.value.length },
+  { id: BACKUPS_TAB.STORAGE, label: 'Storage & X25519 Keys' },
+  { id: BACKUPS_TAB.DB_OPS, label: 'Database Ops' },
 ]);
+
+const isDbOpsTab = computed(() => activeTab.value === BACKUPS_TAB.DB_OPS);
+
+function handleSyncOrRefresh(): void {
+  if (isDbOpsTab.value) {
+    void dbOpsRef.value?.refreshAll();
+    return;
+  }
+  void loadAll();
+}
 
 async function refreshStorageSummaryOnly(): Promise<void> {
   const reqWs = auth.workspaceId;
@@ -483,24 +507,24 @@ onUnmounted(() => {
         >
           <BaseIcon name="plus" :size="14" /><span>New Policy</span>
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadAll">
-          <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
-          <span>Sync Vault</span>
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && !isDbOpsTab" @click="handleSyncOrRefresh">
+          <span v-if="loading && !isDbOpsTab" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
+          <span>{{ isDbOpsTab ? 'Refresh' : 'Sync Vault' }}</span>
         </button>
       </template>
     </PageHeader>
 
-    <div v-if="actionNotice" class="notice-banner" role="status">
+    <div v-if="actionNotice && !isDbOpsTab" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
       <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
     </div>
 
-    <div v-if="errorMessage" class="alert-banner" role="alert">
+    <div v-if="errorMessage && !isDbOpsTab" class="alert-banner" role="alert">
       <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip :items="summaryItems" />
+    <CompactSummaryStrip v-if="!isDbOpsTab" :items="summaryItems" />
     <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
     <SnapshotsTab
@@ -544,6 +568,16 @@ onUnmounted(() => {
       @trigger="handleTriggerPolicy"
       @toggle-enabled="handleTogglePolicy"
       @retry="loadAll"
+    />
+
+    <DbOpsPanel
+      v-else-if="activeTab === BACKUPS_TAB.DB_OPS"
+      ref="dbOpsRef"
+      :hosts="hosts"
+      :policies="policies"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :workspace-id="auth.workspaceId"
     />
 
     <StorageTab

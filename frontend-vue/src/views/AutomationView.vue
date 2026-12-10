@@ -27,6 +27,7 @@ import PlaybookEditorDrawer from '@/components/automation/PlaybookEditorDrawer.v
 import ExecutionOutputDrawer from '@/components/automation/ExecutionOutputDrawer.vue';
 import GitOpsWebhooksTab from '@/components/automation/GitOpsWebhooksTab.vue';
 import ScriptRunnerPanel from '@/components/automation/ScriptRunnerPanel.vue';
+import GitDeployAppsPanel from '@/components/automation/GitDeployAppsPanel.vue';
 import { capitalizeLabel, computeRatioPct, formatRelativeTime, isAbortError, playbookCommandLabel, triggerKindLabel } from '@/utils/format';
 
 const EXEC_STATUS = {
@@ -39,6 +40,7 @@ const AUTOMATION_TAB = {
   SCRIPTS: 'scripts',
   HISTORY: 'history',
   GITOPS: 'gitops',
+  DEPLOY: 'deploy',
 } as const;
 type AutomationTab = (typeof AUTOMATION_TAB)[keyof typeof AUTOMATION_TAB];
 
@@ -47,6 +49,7 @@ const AUTOMATION_TAB_MAP: Record<string, AutomationTab> = {
   scripts: AUTOMATION_TAB.SCRIPTS,
   history: AUTOMATION_TAB.HISTORY,
   gitops: AUTOMATION_TAB.GITOPS,
+  deploy: AUTOMATION_TAB.DEPLOY,
 };
 
 function normalizeAutomationTab(raw: unknown): AutomationTab {
@@ -61,6 +64,7 @@ const auth = useAuthStore();
 const activeTab = ref<AutomationTab>(normalizeAutomationTab(route.query.tab));
 const gitopsRef = ref<InstanceType<typeof GitOpsWebhooksTab> | null>(null);
 const scriptsRef = ref<InstanceType<typeof ScriptRunnerPanel> | null>(null);
+const deployRef = ref<InstanceType<typeof GitDeployAppsPanel> | null>(null);
 const playbooks = ref<PlaybookDto[]>([]);
 const auditEvents = ref<AuditEventDto[]>([]);
 const sessionRuns = ref<ExecutionHistoryEntry[]>([]);
@@ -197,10 +201,14 @@ const tabs = computed(() => [
   { id: AUTOMATION_TAB.HISTORY, label: 'Execution History' },
   { id: AUTOMATION_TAB.GITOPS, label: 'GitOps Webhooks' },
   { id: AUTOMATION_TAB.SCRIPTS, label: 'Script Runner' },
+  { id: AUTOMATION_TAB.DEPLOY, label: 'Git Deploy Apps' },
 ]);
 
 const isStandaloneTab = computed(
-  () => activeTab.value === AUTOMATION_TAB.GITOPS || activeTab.value === AUTOMATION_TAB.SCRIPTS,
+  () =>
+    activeTab.value === AUTOMATION_TAB.GITOPS ||
+    activeTab.value === AUTOMATION_TAB.SCRIPTS ||
+    activeTab.value === AUTOMATION_TAB.DEPLOY,
 );
 
 function handleRefresh(): void {
@@ -210,6 +218,10 @@ function handleRefresh(): void {
   }
   if (activeTab.value === AUTOMATION_TAB.SCRIPTS) {
     void scriptsRef.value?.refreshAll();
+    return;
+  }
+  if (activeTab.value === AUTOMATION_TAB.DEPLOY) {
+    void deployRef.value?.refreshAll();
     return;
   }
   void loadAll();
@@ -432,6 +444,15 @@ onUnmounted(() => controller?.abort());
       :is-operator-or-higher="auth.isOperatorOrHigher"
       :workspace-id="auth.workspaceId"
       :playbooks="playbooks"
+    />
+
+    <GitDeployAppsPanel
+      v-else-if="activeTab === AUTOMATION_TAB.DEPLOY"
+      ref="deployRef"
+      :hosts="hosts"
+      :is-admin="auth.isAdmin"
+      :is-operator-or-higher="auth.isOperatorOrHigher"
+      :workspace-id="auth.workspaceId"
     />
 
     <template v-else>

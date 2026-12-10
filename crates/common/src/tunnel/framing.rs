@@ -7,6 +7,9 @@ use uuid::Uuid;
 use crate::backup_contracts::{
     BackupDriver, BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
 };
+use crate::db_ops::{
+    serialize_wire_db_dump_prepare, serialize_wire_db_inspect, serialize_wire_db_query,
+};
 use crate::docker_ops_contracts::{
     serialize_wire_compose_stack_action, serialize_wire_create_container,
     serialize_wire_recreate_container,
@@ -16,6 +19,10 @@ use crate::docker_stacks::{
     is_valid_docker_name,
 };
 use crate::error::{DomainError, MAX_PAGE_LIMIT};
+use crate::git_deploy::{
+    serialize_wire_git_deploy_build, serialize_wire_git_deploy_rollback,
+    serialize_wire_git_fetch_manifest,
+};
 use crate::ids::BackupRunId;
 use crate::log_archive::LogArchiveManifestFrame;
 
@@ -189,6 +196,16 @@ impl serde::Serialize for WireCmd<'_> {
             AgentCommand::ComposeStackAction(req) => {
                 serialize_wire_compose_stack_action(req, serializer)
             }
+            AgentCommand::GitDeployBuild(req) => serialize_wire_git_deploy_build(req, serializer),
+            AgentCommand::GitDeployRollback(req) => {
+                serialize_wire_git_deploy_rollback(req, serializer)
+            }
+            AgentCommand::GitFetchManifest(req) => {
+                serialize_wire_git_fetch_manifest(req, serializer)
+            }
+            AgentCommand::DbInspect(req) => serialize_wire_db_inspect(req, serializer),
+            AgentCommand::DbQuery(req) => serialize_wire_db_query(req, serializer),
+            AgentCommand::DbDumpPrepare(req) => serialize_wire_db_dump_prepare(req, serializer),
             other => other.serialize(serializer),
         }
     }
@@ -581,6 +598,13 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::CreateContainer(r) => return r.validate(),
         AgentCommand::RecreateContainer(r) => return r.validate(),
         AgentCommand::ComposeStackAction(r) => return r.validate(),
+        AgentCommand::GitDeployBuild(r) => return r.validate(),
+        AgentCommand::GitDeployRollback(r) => return r.validate(),
+        AgentCommand::GitFetchManifest(r) => return r.validate(),
+        AgentCommand::DbInspect(r) => return r.validate(),
+        AgentCommand::DbQuery(r) => return r.validate(),
+        AgentCommand::DbDumpPrepare(r) => return r.validate(),
+        AgentCommand::DbDumpReadChunk(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

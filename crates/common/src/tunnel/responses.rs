@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::db_ops::{DbDumpChunkResult, DbDumpPreparedResult, DbInspectSnapshot, DbQueryOutput};
 use crate::devsecops::{AgentTokenRotatedAck, HostBaselineSnapshot};
 use crate::docker_ops_contracts::{
     ComposeStackActionResult, CreateContainerResult, RecreateContainerResult,
@@ -11,6 +12,7 @@ use crate::docker_stacks::{
     validate_container_logs_response,
 };
 use crate::error::{DomainError, ErrorCode};
+use crate::git_deploy::{GitDeployOutcome, GitManifestFetchedResult};
 use crate::host_files::{HostDirListing, HostFileChunk, HostFileWriteResult, HostFileWriteStaged};
 use crate::host_telemetry::HostDeepTelemetrySnapshot;
 use crate::k8s_discovery::K8sClusterDiscoverySnapshot;
@@ -139,6 +141,12 @@ pub enum AgentResponse {
     ContainerCreated(CreateContainerResult),
     ContainerRecreated(RecreateContainerResult),
     ComposeStackResult(ComposeStackActionResult),
+    GitDeployResult(GitDeployOutcome),
+    GitManifestFetched(GitManifestFetchedResult),
+    DbInspectResult(Box<DbInspectSnapshot>),
+    DbQueryResult(DbQueryOutput),
+    DbDumpPrepared(DbDumpPreparedResult),
+    DbDumpChunk(DbDumpChunkResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -181,6 +189,12 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::ContainerCreated(res) => res.validate(),
         AgentResponse::ContainerRecreated(res) => res.validate(),
         AgentResponse::ComposeStackResult(res) => res.validate(),
+        AgentResponse::GitDeployResult(res) => res.validate(),
+        AgentResponse::GitManifestFetched(res) => res.validate(),
+        AgentResponse::DbInspectResult(snap) => snap.validate(),
+        AgentResponse::DbQueryResult(res) => res.validate(),
+        AgentResponse::DbDumpPrepared(res) => res.validate(),
+        AgentResponse::DbDumpChunk(res) => res.validate(),
         _ => Ok(()),
     }
 }

@@ -5,6 +5,7 @@
 pub mod backup;
 pub mod baseline;
 pub mod config;
+pub mod db_ops;
 pub mod dispatcher;
 pub mod docker_compose_cli;
 #[cfg(any(unix, test, feature = "test-support"))]
@@ -16,6 +17,7 @@ pub mod docker_ops;
 pub mod docker_resources;
 #[cfg(any(unix, test, feature = "test-support"))]
 pub mod docker_stacks;
+pub mod git_deploy;
 pub mod health;
 pub mod host_files;
 pub mod host_ops;

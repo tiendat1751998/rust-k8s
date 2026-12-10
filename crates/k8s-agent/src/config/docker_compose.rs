@@ -103,51 +103,53 @@ fn parse_stacks_dir(raw: Option<String>) -> anyhow::Result<PathBuf> {
 
 /// Validates `AGENT_COMPOSE_STACKS_DIR`: absolute, non-root, traversal-free, non-system, symlink-free.
 pub fn validate_compose_stacks_dir(path: &Path) -> anyhow::Result<PathBuf> {
+    validate_jailed_agent_dir(path, "AGENT_COMPOSE_STACKS_DIR")
+}
+
+/// Validates an agent state directory: absolute, non-root, traversal-free, non-system, symlink-free.
+pub(crate) fn validate_jailed_agent_dir(path: &Path, var_name: &str) -> anyhow::Result<PathBuf> {
     let raw = path.to_string_lossy();
     ensure!(
         !raw.trim().is_empty() && !raw.contains('\0') && !raw.chars().any(char::is_control),
-        "AGENT_COMPOSE_STACKS_DIR must be a non-empty printable path without NUL bytes"
+        "{var_name} must be a non-empty printable path without NUL bytes"
     );
     ensure!(
         !raw.starts_with("\\\\?\\")
             && !raw.starts_with("//?/")
             && !raw.starts_with("\\\\?/")
             && !raw.starts_with("//?\\"),
-        "AGENT_COMPOSE_STACKS_DIR must not use verbatim path prefixes"
+        "{var_name} must not use verbatim path prefixes"
     );
     ensure!(
         !raw.split(['/', '\\']).any(|seg| seg == "..")
             && !path.components().any(|c| matches!(c, Component::ParentDir)),
-        "AGENT_COMPOSE_STACKS_DIR must not contain '..' path traversal"
+        "{var_name} must not contain '..' path traversal"
     );
     #[cfg(unix)]
-    ensure!(
-        path.is_absolute(),
-        "AGENT_COMPOSE_STACKS_DIR must be an absolute path"
-    );
+    ensure!(path.is_absolute(), "{var_name} must be an absolute path");
     #[cfg(not(unix))]
     ensure!(
         raw.starts_with('/') || path.is_absolute(),
-        "AGENT_COMPOSE_STACKS_DIR must be an absolute path"
+        "{var_name} must be an absolute path"
     );
 
     let norm_slash = raw.replace('\\', "/");
     let trimmed_slash = norm_slash.trim_end_matches('/');
     ensure!(
         !trimmed_slash.is_empty() && path.parent().is_some(),
-        "AGENT_COMPOSE_STACKS_DIR must not point to filesystem root"
+        "{var_name} must not point to filesystem root"
     );
     #[cfg(windows)]
     {
         let lower = trimmed_slash.to_ascii_lowercase();
         ensure!(
             !(lower.len() == 2 && lower.ends_with(':')),
-            "AGENT_COMPOSE_STACKS_DIR must not point to a Windows drive root"
+            "{var_name} must not point to a Windows drive root"
         );
         for denied in WINDOWS_FORBIDDEN_ROOTS {
             ensure!(
                 lower != *denied && !lower.starts_with(&format!("{denied}/")),
-                "AGENT_COMPOSE_STACKS_DIR targets forbidden Windows system directory"
+                "{var_name} targets forbidden Windows system directory"
             );
         }
     }
@@ -155,16 +157,23 @@ pub fn validate_compose_stacks_dir(path: &Path) -> anyhow::Result<PathBuf> {
     for denied in UNIX_FORBIDDEN_ROOTS {
         ensure!(
             lower_unix != *denied && !lower_unix.starts_with(&format!("{denied}/")),
-            "AGENT_COMPOSE_STACKS_DIR targets forbidden system directory '{denied}'"
+            "{var_name} targets forbidden system directory '{denied}'"
         );
     }
 
-    verify_existing_ancestors_symlink_free(path)?;
+    verify_existing_ancestors_symlink_free_labeled(path, var_name)?;
     Ok(path.to_path_buf())
 }
 
 /// Walks every existing path prefix from root downward and rejects any symlink or non-directory component.
 pub(crate) fn verify_existing_ancestors_symlink_free(path: &Path) -> anyhow::Result<()> {
+    verify_existing_ancestors_symlink_free_labeled(path, "AGENT_COMPOSE_STACKS_DIR")
+}
+
+pub(crate) fn verify_existing_ancestors_symlink_free_labeled(
+    path: &Path,
+    var_name: &str,
+) -> anyhow::Result<()> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
@@ -175,13 +184,13 @@ pub(crate) fn verify_existing_ancestors_symlink_free(path: &Path) -> anyhow::Res
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     bail!(
-                        "AGENT_COMPOSE_STACKS_DIR component `{}` must not be a symlink",
+                        "{var_name} component `{}` must not be a symlink",
                         cur.display()
                     );
                 }
                 if !meta.is_dir() {
                     bail!(
-                        "AGENT_COMPOSE_STACKS_DIR component `{}` exists and is not a directory",
+                        "{var_name} component `{}` exists and is not a directory",
                         cur.display()
                     );
                 }
@@ -189,10 +198,7 @@ pub(crate) fn verify_existing_ancestors_symlink_free(path: &Path) -> anyhow::Res
             Err(err) if err.kind() == io::ErrorKind::NotFound => break,
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!(
-                        "inspecting AGENT_COMPOSE_STACKS_DIR component `{}`",
-                        cur.display()
-                    )
+                    format!("inspecting {var_name} component `{}`", cur.display())
                 });
             }
         }

@@ -4,10 +4,12 @@
 
 pub mod backup_contracts;
 pub mod compose_guard;
+pub mod db_ops;
 pub mod devsecops;
 pub mod docker_ops_contracts;
 pub mod docker_stacks;
 pub mod error;
+pub mod git_deploy;
 pub mod governance;
 pub mod host_files;
 pub mod host_telemetry;
@@ -99,6 +101,19 @@ pub use systemd_units::{
     SystemdUnitsSnapshot,
 };
 
+pub use db_ops::{
+    DB_DUMP_CHUNK_BYTES, DB_DUMP_DIR_MODE, DB_DUMP_FILE_MODE, DB_DUMP_STAGED_TTL_SECS,
+    DB_PG_LOCK_TIMEOUT_MS, DB_PG_STATEMENT_TIMEOUT_MS, DbAccessMode, DbConnectionCredentials,
+    DbConnectionStatus, DbDumpChunkResult, DbDumpDestination, DbDumpPrepareRequest,
+    DbDumpPreparedResult, DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbInspectSnapshot,
+    DbQueryOutput, DbQueryRequest, DbTargetSpec, DbTlsMode, MAX_DB_DUMP_CHUNK_B64_LEN,
+    MAX_DB_DUMP_COMPRESSED_BYTES, MAX_DB_INSPECT_QUERIES, MAX_DB_INSPECT_TABLES,
+    MAX_DB_OPS_RESPONSE_FRAME_BYTES, MAX_DB_QUERY_BYTES, MAX_DB_QUERY_OUTPUT_BYTES,
+    MAX_DB_QUERY_ROWS, MAX_DB_STAGED_DUMPS, MAX_REDIS_COLLECTION_ITEMS, MAX_REDIS_DUMP_KEYS,
+    MAX_REDIS_SCAN_COUNT, MAX_REDIS_SLOWLOG_COUNT, PgActiveQueryDto, PgTableStatDto,
+    RedisKeyPreviewDto, RedisReadOnlyCommand, ValidatedPgReadOnlySql, validate_pg_readonly_sql,
+    validate_redis_readonly_command,
+};
 pub use devsecops::{
     AgentTokenRotatedAck, CaptureHostBaselineRequest, HostBaselineSnapshot,
     MAX_HOST_BASELINE_SYSCTL_KEYS, MAX_HOST_BASELINE_SYSTEMD_UNITS, MAX_TOKEN_GRACE_SECS,
@@ -107,6 +122,15 @@ pub use devsecops::{
 pub use error::{
     ApiEnvelope, ApiErrorBody, ApiErrorEnvelope, DEFAULT_PAGE_LIMIT, DomainError, EnvelopeMeta,
     ErrorCode, MAX_PAGE_LIMIT, PageCursor, clamp_limit,
+};
+pub use git_deploy::{
+    DEPLOY_DIR_MODE, DEPLOY_IMAGE_PREFIX, DEPLOY_SECRET_FILE_MODE, DeployAppStatus,
+    DeployBuildKind, DeployReleaseStatus, DeployRuntimeEnvSecret, DeployTriggerKind,
+    GitDeployBuildRequest, GitDeployOutcome, GitDeployRollbackRequest, GitFetchManifestRequest,
+    GitManifestFetchedResult, MAX_DEPLOY_BUILD_ARGS, MAX_DEPLOY_BUILD_LOG_BYTES,
+    MAX_DEPLOY_ENV_VARS, MAX_DEPLOY_MANIFEST_BYTES, MAX_GIT_DEPLOY_RESPONSE_FRAME_BYTES,
+    validate_commit_sha, validate_deploy_image_tag, validate_deploy_slug, validate_git_branch,
+    validate_relative_repo_path,
 };
 pub use governance::GovernanceMode;
 pub use host_files::{

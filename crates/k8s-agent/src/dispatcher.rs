@@ -16,14 +16,18 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backup::aws_creds::AwsCredentialProvider;
+#[cfg(any(test, feature = "test-support"))]
+use crate::backup::s3_writer::S3WriterConfig;
 use crate::backup::{
     BackupExecOptions, BackupRequest, BackupRuntimeConfig, RestoreExecRequest,
     execute_run_backup_with_options, execute_run_restore_with_options,
 };
 use crate::baseline;
 use crate::config::{AgentConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
+use crate::db_ops::DbOpsService;
 use crate::docker_compose_cli::DockerComposeRunner;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
+use crate::git_deploy::GitDeployService;
 use crate::health::AgentTelemetryState;
 use crate::host_files::HostFileService;
 use crate::host_ops;
@@ -296,6 +300,8 @@ pub struct AgentDispatcher {
     script_runner: ScriptRunner,
     sysops: HostSysOpsService,
     docker_compose: DockerComposeRunner,
+    git_deploy: GitDeployService,
+    db_ops: DbOpsService,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -360,6 +366,8 @@ impl AgentDispatcher {
         } else {
             None
         };
+        let git_deploy = GitDeployService::from_agent_config(config, docker.clone());
+        let db_ops = DbOpsService::from_agent_config(config, docker.clone(), aws_creds.clone());
         Self {
             hostname: config.hostname.clone(),
             host_shell_enabled: config.enable_host_shell,
@@ -407,6 +415,8 @@ impl AgentDispatcher {
             ),
             sysops: HostSysOpsService::from_agent_config(config),
             docker_compose: DockerComposeRunner::from_agent_config(config),
+            git_deploy,
+            db_ops,
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -485,6 +495,52 @@ impl AgentDispatcher {
         self.docker_compose
             .set_docker_bin_override(Some(docker_bin));
         self
+    }
+
+    /// Overrides CLI binaries, local repo root, and timeout used by [`GitDeployService`] in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_git_deploy_overrides(
+        mut self,
+        git_bin: Option<String>,
+        docker_bin: Option<String>,
+        local_repo_root: Option<PathBuf>,
+        timeout: Option<Duration>,
+    ) -> Self {
+        self.git_deploy.set_git_bin_override(git_bin);
+        self.git_deploy.set_docker_bin_override(docker_bin);
+        self.git_deploy
+            .set_allowed_local_repo_root_for_tests(local_repo_root);
+        if let Some(t) = timeout {
+            self.git_deploy.set_timeout_for_tests(t);
+        }
+        self
+    }
+
+    /// Overrides CLI binaries, staged dump TTL, and S3 writer used by [`DbOpsService`] in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_db_ops_overrides(
+        mut self,
+        psql_bin: Option<String>,
+        pg_dump_bin: Option<String>,
+        redis_bin: Option<String>,
+        staged_ttl: Option<Duration>,
+        s3_writer: Option<S3WriterConfig>,
+    ) -> Self {
+        self.db_ops
+            .set_bin_overrides(psql_bin, pg_dump_bin, redis_bin);
+        if let Some(ttl) = staged_ttl {
+            self.db_ops.set_staged_ttl_for_tests(ttl);
+        }
+        if s3_writer.is_some() {
+            self.db_ops.set_s3_writer_for_tests(s3_writer);
+        }
+        self
+    }
+
+    /// Explicitly evicts expired staged DB dump files (for deterministic TTL cleanup tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evict_expired_db_dumps(&self) {
+        self.db_ops.evict_expired_dumps();
     }
 
     /// Attaches a shared [`LiveAgentToken`] handle coordinating hot rotations and tunnel reconnects.
@@ -1110,6 +1166,16 @@ impl CommandHandler for AgentDispatcher {
                     .await
             }
             AgentCommand::ComposeStackAction(req) => self.docker_compose.execute(*req).await,
+            AgentCommand::GitDeployBuild(req) => self.git_deploy.execute_build(*req).await,
+            AgentCommand::GitDeployRollback(req) => self.git_deploy.execute_rollback(*req).await,
+            AgentCommand::GitFetchManifest(req) => {
+                self.git_deploy.execute_fetch_manifest(*req).await
+            }
+            AgentCommand::DbInspect(req) => self.db_ops.inspect(*req).await,
+            AgentCommand::DbQuery(req) => self.db_ops.query(*req).await,
+            AgentCommand::DbDumpPrepare(req) => self.db_ops.dump_prepare(*req).await,
+            AgentCommand::DbDumpReadChunk(req) => self.db_ops.dump_read_chunk(req).await,
+            AgentCommand::DbDumpAbort { dump_id } => self.db_ops.dump_abort(dump_id),
         }
     }
 
@@ -1128,6 +1194,7 @@ impl CommandHandler for AgentDispatcher {
     fn on_tunnel_disconnected(&self) {
         self.host_files.abort_all_staged();
         self.script_runner.cancel_all();
+        self.db_ops.abort_all_staged_dumps();
     }
 
     fn on_tunnel_connected(

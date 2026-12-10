@@ -46,11 +46,9 @@ const props = withDefaults(
     open: boolean;
     clusters: ClusterSummaryDto[];
     requireFourEyes?: boolean;
-    isSoloDevops?: boolean;
   }>(),
   {
     requireFourEyes: false,
-    isSoloDevops: undefined,
   },
 );
 
@@ -89,14 +87,10 @@ const selectedClusterId = computed<string | null>(() =>
   clusterId.value === STANDALONE_SENTINEL ? null : clusterId.value.trim() || null,
 );
 
-const effectiveSoloBypass = computed(() =>
-  props.isSoloDevops !== undefined ? props.isSoloDevops : auth.canBypassFourEyes,
-);
-
 const showFourEyesSection = computed(
   () =>
     fourEyesRequired.value ||
-    (props.requireFourEyes && !effectiveSoloBypass.value),
+    (props.requireFourEyes && !auth.canBypassFourEyes),
 );
 
 const approvalError = computed(() =>
@@ -229,7 +223,13 @@ async function submitEnroll(): Promise<void> {
       <section class="modal-dialog enroll-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="modal-head">
           <h2 :id="titleId" class="modal-title">Enroll Zero-SSH Edge Host</h2>
-          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close modal" @click="handleClose">
+          <button
+            type="button"
+            class="btn btn-ghost icon-btn"
+            aria-label="Close modal"
+            :disabled="submitting"
+            @click="handleClose"
+          >
             <BaseIcon name="x" :size="16" />
           </button>
         </header>
@@ -303,7 +303,7 @@ async function submitEnroll(): Promise<void> {
             :target-label="normalizedHostname || 'Agent Host'"
             :payload="approvalPayload"
             :mandatory="requireFourEyes || fourEyesRequired"
-            :allow-solo-bypass="!fourEyesRequired"
+            :allow-solo-bypass="auth.canBypassFourEyes && !fourEyesRequired"
             :reason="normalizedHostname ? `Issue enrollment token for host '${normalizedHostname}'` : 'Issue agent enrollment token'"
             input-test-id="enroll-approval-id-input"
             queue-btn-test-id="enroll-queue-approval-btn"

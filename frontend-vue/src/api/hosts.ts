@@ -320,7 +320,7 @@ export async function issueAgentToken(
     body: JSON.stringify({
       hostname: cleanHostname,
       runtime_kind: payload.runtime_kind,
-      cluster_id: payload.cluster_id ?? null,
+      cluster_id: payload.cluster_id?.trim() || null,
     }),
     signal: opts?.signal,
     stepUpToken: opts?.stepUpToken,

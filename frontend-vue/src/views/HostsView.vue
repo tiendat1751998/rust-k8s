@@ -1049,7 +1049,6 @@ onUnmounted(() => {
       :open="enrollModalOpen"
       :clusters="clusters"
       :require-four-eyes="requireFourEyes"
-      :is-solo-devops="auth.isSoloDevops"
       @close="enrollModalOpen = false"
       @enrolled="loadInventory"
     />

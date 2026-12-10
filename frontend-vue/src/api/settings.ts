@@ -327,6 +327,8 @@ export interface ApiKeySummaryDto {
 export interface CreateApiKeyRequest {
   label: string;
   expires_at?: string;
+  max_role?: WorkspaceRole | null;
+  allowed_cidrs?: string[] | null;
 }
 
 export interface CreatedApiKeyDto {
@@ -334,6 +336,8 @@ export interface CreatedApiKeyDto {
   label: string;
   api_key: string;
   workspace_id: string;
+  max_role?: WorkspaceRole | null;
+  allowed_cidrs?: string[] | null;
   expires_at: string;
   created_at: string;
 }
@@ -512,14 +516,38 @@ export interface CreateApiKeyOptions {
   signal?: AbortSignal;
 }
 
+export type ApiKeyCreateApprovalPayload = {
+  label: string;
+  expires_at: string | null;
+  max_role: string | null;
+  allowed_cidrs: string[] | null;
+};
+
+function normalizeApiKeyMaxRole(maxRole?: string | null): string | null {
+  const clean = maxRole?.trim().toLowerCase() ?? '';
+  return clean || null;
+}
+
+function normalizeApiKeyAllowedCidrs(allowedCidrs?: readonly string[] | null): string[] | null {
+  if (!allowedCidrs || allowedCidrs.length === 0) return null;
+  const unique = Array.from(
+    new Set(allowedCidrs.map((cidr) => cidr.trim()).filter((cidr) => cidr.length > 0)),
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return unique.length > 0 ? unique : null;
+}
+
 export function buildApiKeyCreateApprovalPayload(
   label: string,
   expiresAtIso?: string | null,
-): { label: string; expires_at: string | null } {
+  maxRole?: string | null,
+  allowedCidrs?: readonly string[] | null,
+): ApiKeyCreateApprovalPayload {
   const cleanExp = expiresAtIso?.trim() ?? '';
   return {
     label: label.trim(),
     expires_at: cleanExp ? formatChronoUtcRfc3339(cleanExp) : null,
+    max_role: normalizeApiKeyMaxRole(maxRole),
+    allowed_cidrs: normalizeApiKeyAllowedCidrs(allowedCidrs),
   };
 }
 
@@ -529,9 +557,13 @@ export async function createApiKey(
 ): Promise<ApiEnvelope<CreatedApiKeyDto>> {
   const cleanLabel = payload.label.trim();
   const cleanExp = payload.expires_at?.trim() ?? '';
+  const normalizedMaxRole = normalizeApiKeyMaxRole(payload.max_role) as WorkspaceRole | null;
+  const normalizedCidrs = normalizeApiKeyAllowedCidrs(payload.allowed_cidrs);
   const body: CreateApiKeyRequest = {
     label: cleanLabel,
     ...(cleanExp ? { expires_at: formatChronoUtcRfc3339(cleanExp) } : {}),
+    ...(normalizedMaxRole ? { max_role: normalizedMaxRole } : {}),
+    ...(normalizedCidrs ? { allowed_cidrs: normalizedCidrs } : {}),
   };
   return apiClient.request<CreatedApiKeyDto>('/api/v1/auth/api-keys', {
     method: 'POST',

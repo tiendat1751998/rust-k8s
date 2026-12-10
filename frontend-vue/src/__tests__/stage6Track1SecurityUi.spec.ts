@@ -6,6 +6,11 @@ import { nextTick } from 'vue';
 import ui from '@nuxt/ui/vue-plugin';
 import type { IncidentDto } from '@/api/alerts';
 import {
+  canonicalJsonStringify,
+  computeCanonicalSha256Hex,
+  formatApprovalActionLabel,
+} from '@/api/approvals';
+import {
   ACTION_AGENT_TOKEN_ISSUE,
   buildAgentTokenIssueApprovalPayload,
   issueAgentToken,
@@ -18,6 +23,7 @@ import {
   createApiKey,
 } from '@/api/settings';
 import IncidentRcaPanel from '@/components/alerts/IncidentRcaPanel.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import RbacAccessTab from '@/components/settings/RbacAccessTab.vue';
 import HostsView from '@/views/HostsView.vue';
@@ -26,6 +32,7 @@ import { useAppStore } from '@/stores/appStore';
 import { useAuthStore, type AuthUserProfile } from '@/stores/authStore';
 
 const WS_ID = '11111111-2222-4333-8444-555555555555';
+const WS_ID_B = '11111111-2222-4333-8444-666666666666';
 const USER_ADMIN = 'aaaa1111-2222-4333-8444-555555555555';
 const CLUSTER_ID = 'bbbb1111-2222-4333-8444-555555555555';
 const INCIDENT_ID = 'cccc1111-2222-4333-8444-555555555555';
@@ -138,16 +145,60 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     document.body.innerHTML = '';
   });
 
-  it('Class 1 (SEC-P1-4 API Keys): builds canonical payload, attaches Step-Up/4-Eyes headers, and retries 403 STEP_UP_REQUIRED bound to apikey.create', async () => {
+  it('Class 1 & 2 (SEC-P1-4 API Keys): binds max_role & sorted allowed_cidrs into canonical payload, formats approval labels, distinguishes tampered digests, and wires Step-Up/4-Eyes headers', async () => {
     expect(ACTION_APIKEY_CREATE).toBe('apikey.create');
+    expect(formatApprovalActionLabel(ACTION_APIKEY_CREATE)).toBe('Create API Key');
+    expect(formatApprovalActionLabel(ACTION_AGENT_TOKEN_ISSUE)).toBe('Issue Agent Token');
+
     expect(buildApiKeyCreateApprovalPayload('  ci-deploy-ro  ', '2027-02-01T12:00:00Z')).toEqual({
       label: 'ci-deploy-ro',
       expires_at: '2027-02-01T12:00:00+00:00',
+      max_role: null,
+      allowed_cidrs: null,
     });
     expect(buildApiKeyCreateApprovalPayload('  ci-deploy-ro  ', null)).toEqual({
       label: 'ci-deploy-ro',
       expires_at: null,
+      max_role: null,
+      allowed_cidrs: null,
     });
+
+    const restrictedPayload = buildApiKeyCreateApprovalPayload(
+      '  ci-deploy-ro  ',
+      '2027-02-01T12:00:00Z',
+      '  Viewer  ',
+      [' 10.0.1.5/32 ', '10.0.0.0/24', '10.0.1.5/32', '   '],
+    );
+    expect(restrictedPayload).toEqual({
+      label: 'ci-deploy-ro',
+      expires_at: '2027-02-01T12:00:00+00:00',
+      max_role: 'viewer',
+      allowed_cidrs: ['10.0.0.0/24', '10.0.1.5/32'],
+    });
+    expect(canonicalJsonStringify(restrictedPayload)).toBe(
+      '{"allowed_cidrs":["10.0.0.0/24","10.0.1.5/32"],"expires_at":"2027-02-01T12:00:00+00:00","label":"ci-deploy-ro","max_role":"viewer"}',
+    );
+    expect(
+      buildApiKeyCreateApprovalPayload('  ci-deploy-ro  ', null, '   ', ['   ']),
+    ).toEqual({
+      label: 'ci-deploy-ro',
+      expires_at: null,
+      max_role: null,
+      allowed_cidrs: null,
+    });
+
+    // Class 2 adversarial: restricted viewer+CIDR approval hash must differ from unrestricted payload hash
+    const unrestrictedPayload = buildApiKeyCreateApprovalPayload(
+      'ci-deploy-ro',
+      '2027-02-01T12:00:00Z',
+      null,
+      null,
+    );
+    const restrictedSha = await computeCanonicalSha256Hex(restrictedPayload);
+    const unrestrictedSha = await computeCanonicalSha256Hex(unrestrictedPayload);
+    expect(restrictedSha).toBeTruthy();
+    expect(unrestrictedSha).toBeTruthy();
+    expect(restrictedSha).not.toBe(unrestrictedSha);
 
     const app = useAppStore();
     const stepUpSpy = vi
@@ -197,12 +248,21 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     expect(retryHeaders.get('X-Approval-Request-Id')).toBe(APPROVAL_ID);
 
     await createApiKey(
-      { label: 'direct-stepup-key' },
+      {
+        label: 'direct-stepup-key',
+        max_role: 'viewer',
+        allowed_cidrs: [' 10.0.1.5/32 ', '10.0.0.0/24', '10.0.1.5/32'],
+      },
       { stepUpToken: 'preverified-su-tok', approvalRequestId: APPROVAL_ID },
     );
     const directHeaders = fetchMock.mock.calls[2]?.[1]?.headers as Headers;
     expect(directHeaders.get('X-Step-Up-Token')).toBe('preverified-su-tok');
     expect(directHeaders.get('X-Approval-Request-Id')).toBe(APPROVAL_ID);
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body ?? '{}'))).toEqual({
+      label: 'direct-stepup-key',
+      max_role: 'viewer',
+      allowed_cidrs: ['10.0.0.0/24', '10.0.1.5/32'],
+    });
   });
 
   it('Class 1 & 2 (SEC-P1-4 RbacAccessTab): renders FourEyesApprovalBar in Team mode, sends X-Approval-Request-Id, reveals on 403 APPROVAL_REQUIRED, and hides/direct-submits in Solo DevOps mode', async () => {
@@ -273,6 +333,13 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     expect(teamWrap.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(true);
     await teamWrap.find('[data-testid="create-api-key-label-input"]').setValue('prod-ci-key');
     await flushPromises();
+
+    expect(teamWrap.findComponent(FourEyesApprovalBar).props('payload')).toEqual({
+      label: 'prod-ci-key',
+      expires_at: null,
+      max_role: null,
+      allowed_cidrs: null,
+    });
 
     await teamWrap.find('[data-testid="create-api-key-form"]').trigger('submit');
     await flushPromises();
@@ -364,6 +431,19 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     await fbToggle?.trigger('click');
     await nextTick();
     expect(fallbackWrap.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(false);
+
+    // Switching workspace wipes draft keyLabel and closes form
+    await fallbackWrap.find('[data-testid="create-api-key-label-input"]').setValue('ws-a-draft-key');
+    await nextTick();
+    useAuthStore().setWorkspaceId(WS_ID_B);
+    await nextTick();
+    expect(fallbackWrap.find('[data-testid="create-api-key-form"]').exists()).toBe(false);
+    await fbToggle?.trigger('click');
+    await nextTick();
+    expect(
+      (fallbackWrap.find('[data-testid="create-api-key-label-input"]').element as HTMLInputElement)
+        .value,
+    ).toBe('');
     fallbackWrap.unmount();
   });
 
@@ -421,10 +501,15 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
           403,
         ),
       )
-      .mockResolvedValueOnce(jsonRes({ data: issuedDto, meta: { request_id: 'r-ag-1' } }, 201));
+      .mockResolvedValueOnce(jsonRes({ data: issuedDto, meta: { request_id: 'r-ag-1' } }, 201))
+      .mockResolvedValueOnce(jsonRes({ data: issuedDto, meta: { request_id: 'r-ag-2' } }, 201));
 
     const res = await issueAgentToken(
-      { hostname: '  Edge-Node-01.LAN  ', runtime_kind: 'kubernetes', cluster_id: CLUSTER_ID },
+      {
+        hostname: '  Edge-Node-01.LAN  ',
+        runtime_kind: 'kubernetes',
+        cluster_id: `  ${CLUSTER_ID}  `,
+      },
       { approvalRequestId: APPROVAL_ID },
     );
     expect(res.data.node_id).toBe('node-new-1');
@@ -438,6 +523,22 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     const retryHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
     expect(retryHeaders.get('X-Step-Up-Token')).toBe('stepup-agent-issue-1');
     expect(retryHeaders.get('X-Approval-Request-Id')).toBe(APPROVAL_ID);
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body ?? '{}'))).toEqual({
+      hostname: 'Edge-Node-01.LAN',
+      runtime_kind: 'kubernetes',
+      cluster_id: CLUSTER_ID,
+    });
+
+    await issueAgentToken({
+      hostname: 'bare-01',
+      runtime_kind: 'bare_metal',
+      cluster_id: '   ',
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body ?? '{}'))).toEqual({
+      hostname: 'bare-01',
+      runtime_kind: 'bare_metal',
+      cluster_id: null,
+    });
   });
 
   it('Class 1 & 2 (SEC-P1-4 EnrollAgentModal & HostsView): wires FourEyesApprovalBar from HostsView, guides Admin to Rotate Token on 409 CONFLICT, and preserves draft on clusters prop refresh', async () => {
@@ -502,7 +603,7 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
       return jsonRes({ data: [], meta: { request_id: 'r-empty' } });
     });
 
-    // Verify HostsView passes requireFourEyes & isSoloDevops into EnrollAgentModal
+    // Verify HostsView passes requireFourEyes into EnrollAgentModal and aligns 4-Eyes bypass with auth.canBypassFourEyes
     const router = createAppRouter(createMemoryHistory());
     await router.push('/hosts?enroll=1');
     await router.isReady();
@@ -515,7 +616,7 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     const modalComp = hostsWrap.findComponent(EnrollAgentModal);
     expect(modalComp.exists()).toBe(true);
     expect(modalComp.props('requireFourEyes')).toBe(true);
-    expect(modalComp.props('isSoloDevops')).toBe(false);
+    expect(modalComp.findComponent(FourEyesApprovalBar).props('allowSoloBypass')).toBe(false);
     expect(document.body.querySelector('[data-testid="four-eyes-approval-bar"]')).not.toBeNull();
     hostsWrap.unmount();
 
@@ -525,7 +626,6 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
         open: true,
         clusters: [makeCluster()],
         requireFourEyes: true,
-        isSoloDevops: false,
       },
       global: { plugins: [ui] },
       attachTo: document.body,
@@ -581,7 +681,6 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
         open: true,
         clusters: [],
         requireFourEyes: true,
-        isSoloDevops: true,
       },
       global: { plugins: [ui] },
       attachTo: document.body,
@@ -650,9 +749,9 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     rbacWrap.unmount();
     expect(keySignal?.aborted).toBe(true);
 
-    // Double-submit + unmount abort on EnrollAgentModal
+    // Double-submit + in-flight close lock + unmount abort on EnrollAgentModal
     const enrollWrap = mount(EnrollAgentModal, {
-      props: { open: true, clusters: [], requireFourEyes: false, isSoloDevops: true },
+      props: { open: true, clusters: [], requireFourEyes: false },
       global: { plugins: [ui] },
       attachTo: document.body,
     });
@@ -667,6 +766,13 @@ describe('Stage 6 Track 1 Wave 1C — Security Hardening UI (SEC-P1-4 & SEC-P2-4
     await nextTick();
     const form = document.body.querySelector('.enroll-form');
     form?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await nextTick();
+    const headerCloseBtn = document.body.querySelector<HTMLButtonElement>(
+      '.enroll-dialog header button[aria-label="Close modal"]',
+    );
+    expect(headerCloseBtn?.disabled).toBe(true);
+    headerCloseBtn?.click();
+    expect(enrollWrap.emitted('close')).toBeUndefined();
     form?.dispatchEvent(new Event('submit', { cancelable: true }));
     expect(agentPosts).toBe(1);
     expect(agentSignal?.aborted).toBe(false);

@@ -101,8 +101,18 @@ const createKeyApprovalError = computed(() =>
   showCreateKeyFourEyes.value ? validateOptionalApprovalUuid(createKeyApprovalId.value) : null,
 );
 
+const DEFAULT_CREATE_KEY_MAX_ROLE: WorkspaceRole | null = null;
+const DEFAULT_CREATE_KEY_ALLOWED_CIDRS: string[] | null = null;
+
 const createKeyApprovalPayload = computed<Record<string, unknown> | null>(() =>
-  trimmedKeyLabel.value ? buildApiKeyCreateApprovalPayload(trimmedKeyLabel.value, null) : null,
+  trimmedKeyLabel.value
+    ? buildApiKeyCreateApprovalPayload(
+        trimmedKeyLabel.value,
+        null,
+        DEFAULT_CREATE_KEY_MAX_ROLE,
+        DEFAULT_CREATE_KEY_ALLOWED_CIDRS,
+      )
+    : null,
 );
 
 function resetCreateKeyApprovalState(): void {
@@ -281,7 +291,11 @@ async function submitCreateKey(): Promise<void> {
       ? createKeyApprovalId.value.trim() || undefined
       : undefined;
     const res = await createApiKey(
-      { label: cleanLabel },
+      {
+        label: cleanLabel,
+        max_role: DEFAULT_CREATE_KEY_MAX_ROLE,
+        allowed_cidrs: DEFAULT_CREATE_KEY_ALLOWED_CIDRS,
+      },
       { approvalRequestId: cleanApprovalId, signal: ctrl.signal },
     );
     if (ctrl.signal.aborted) return;
@@ -337,6 +351,7 @@ watch(
   () => auth.workspaceId,
   () => {
     resetCreateKeyApprovalState();
+    keyLabel.value = '';
     keyFormOpen.value = false;
     createdApiKey.value = null;
     rotateTargetKey.value = null;

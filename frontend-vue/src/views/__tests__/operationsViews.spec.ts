@@ -313,9 +313,12 @@ describe('T014 Operations Views (/, /hosts, /workloads, /logs)', () => {
     expect(ptyWs?.url).not.toContain('pty-ticket-1');
     expect(ptyWs?.protocols).toEqual(['k8sagents-v1', 'k8sagents-ticket.pty-ticket-1']);
     const terminalStore = useTerminalStore();
-    expect(terminalStore.tabs.some((t) => t.id === 'pty:h-2' && t.kind === 'pty' && t.defaultTimeoutSecs === 30 * 60 && !t.idleResetOnActivity)).toBe(true);
+    const ptyTab = terminalStore.tabs.find(
+      (t) => t.id.startsWith('pty:h-2:') && t.kind === 'pty' && t.defaultTimeoutSecs === 30 * 60 && !t.idleResetOnActivity,
+    );
+    expect(ptyTab).toBeDefined();
     expect(wrapper.find('.terminal-dock').exists()).toBe(true);
-    terminalStore.closeTab('pty:h-2');
+    if (ptyTab) terminalStore.closeTab(ptyTab.id);
     await nextTick();
 
     await hostsView.findAll('[role="tab"]')[1].trigger('click');

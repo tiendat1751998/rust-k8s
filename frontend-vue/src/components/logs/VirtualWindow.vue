@@ -128,7 +128,11 @@ onUnmounted(() => {
         {{ emptyMessage }}
       </div>
       <div v-else class="virtual-spacer" :style="{ height: `${totalHeight}px` }">
-        <div class="virtual-window" :style="{ transform: `translateY(${offsetTop}px)` }">
+        <div
+          class="virtual-window"
+          :class="{ 'is-unwrapped': !wrapLines }"
+          :style="{ transform: `translateY(${offsetTop}px)` }"
+        >
           <div
             v-for="entry in visibleItems"
             :key="entry.id"
@@ -177,8 +181,8 @@ onUnmounted(() => {
 <style scoped>
 .virtual-terminal-wrap {
   position: relative;
-  flex: 1;
-  min-height: 240px;
+  flex: 1 1 0%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background-color: var(--bg-terminal);
@@ -204,6 +208,7 @@ onUnmounted(() => {
 
 .virtual-spacer {
   position: relative;
+  min-width: 100%;
   width: 100%;
 }
 
@@ -212,6 +217,12 @@ onUnmounted(() => {
   top: 0;
   left: 0;
   right: 0;
+}
+
+.virtual-window.is-unwrapped {
+  right: auto;
+  min-width: 100%;
+  width: max-content;
 }
 
 .log-row {
@@ -267,21 +278,23 @@ onUnmounted(() => {
 .lvl-info { color: var(--text-muted); }
 
 .log-source {
-  border: 0;
+  border: 1px solid var(--border-pill-teal);
   padding: 2px 8px;
   border-radius: var(--rounded-sm);
-  background-color: var(--color-surface-inset);
-  color: var(--color-badge-docker-fg);
+  background-color: var(--bg-pill-teal);
+  color: var(--fg-pill-teal);
   font-size: 11px;
   line-height: 1.3;
   flex-shrink: 0;
   max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
 }
 
 .log-source:hover {
   background-color: var(--color-surface-active);
+  border-color: var(--border-interactive-hover);
 }
 
 .log-msg {

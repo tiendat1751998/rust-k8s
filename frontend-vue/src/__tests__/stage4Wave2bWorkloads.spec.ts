@@ -502,7 +502,14 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
 
       if (url.startsWith('/api/v1/workloads?') || url === '/api/v1/workloads') {
         return jsonRes({
-          data: { k8s_configured: true, items: [makeDockerWorkload('web-1'), makePodWorkload('default', 'api-0')] },
+          data: {
+            k8s_configured: true,
+            items: [
+              makeDockerWorkload('web-1'),
+              { ...makeDockerWorkload('web-2'), name: 'edge-stopped', status: 'exited' },
+              makePodWorkload('default', 'api-0'),
+            ],
+          },
           meta: { request_id: 'r-wl' },
         });
       }
@@ -533,15 +540,16 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     await router.isReady();
 
     const wrapper = mount(WorkloadsView, {
-      global: { plugins: [router, ui], stubs: { teleport: true } },
+      global: { plugins: [router, ui] },
+      attachTo: document.body,
     });
     await flushPromises();
 
     // 3-tab invariant preserved
     expect(wrapper.findAll('[role="tab"]').length).toBe(3);
 
-    // Click Docker Start & Stop quick controls / actions
-    await wrapper.find('[data-testid="docker-start-btn-web-1"]').trigger('click');
+    // Contextual Docker Start (on stopped web-2) & Stop (on running web-1) quick controls
+    await wrapper.find('[data-testid="docker-start-btn-web-2"]').trigger('click');
     await flushPromises();
     expect(fetchCalls.some((c) => c.method === 'POST' && c.url.includes('/containers/') && c.url.endsWith('/start'))).toBe(true);
 
@@ -559,12 +567,23 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
     expect(wsTicketCall?.headers.get('X-Step-Up-Token')).toBe('stepup-tok-exec');
     expect(termStore.tabs.length).toBeGreaterThan(0);
 
-    // Docker Remove confirmation modal with 4-Eyes + Step-Up
-    await wrapper.find('[data-testid="docker-remove-btn-web-1"]').trigger('click');
+    // Docker Remove via compact actions ⋮ menu -> confirmation modal with 4-Eyes + Step-Up
+    const menuTrigger = wrapper.find(`[data-testid="wl-actions-menu-container:${NODE_DOCKER}:web-1"]`).element;
+    menuTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await flushPromises();
-    expect(wrapper.find('[data-testid="four-eyes-approval-bar"]').exists()).toBe(true);
-    await wrapper.find('[data-testid="docker-remove-approval-input"]').setValue(APR_TICKET);
-    await wrapper.find('[data-testid="docker-remove-confirm-btn"]').trigger('click');
+    await nextTick();
+    const removeMenuItem = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((el) =>
+      el.textContent?.includes('Remove'),
+    );
+    expect(removeMenuItem).toBeDefined();
+    removeMenuItem?.click();
+    await flushPromises();
+    expect(document.body.querySelector('[data-testid="four-eyes-approval-bar"]')).not.toBeNull();
+    const aprInput = document.body.querySelector<HTMLInputElement>('[data-testid="docker-remove-approval-input"]')!;
+    aprInput.value = APR_TICKET;
+    aprInput.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="docker-remove-confirm-btn"]')?.click();
     await flushPromises();
     const rmCall = fetchCalls.find((c) => c.method === 'DELETE' && c.url.includes('/docker/containers/'));
     expect(rmCall?.headers.get('X-Step-Up-Token')).toBe('stepup-tok-exec');

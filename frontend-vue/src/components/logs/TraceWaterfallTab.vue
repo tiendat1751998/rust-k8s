@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { ApiError } from '@/api/client';
-import { listOtelTraces, type TraceSummaryDto } from '@/api/traces';
+import { formatShortTraceId, listOtelTraces, type TraceSummaryDto } from '@/api/traces';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
@@ -28,6 +28,7 @@ const props = defineProps<{
 
 const serviceSelectId = `trace-svc-${useId()}`;
 const minDurInputId = `trace-dur-${useId()}`;
+const includeInternalId = `trace-internal-${useId()}`;
 const toolbarRef = ref<InstanceType<typeof FilterToolbar> | null>(null);
 
 const traces = ref<TraceSummaryDto[]>([]);
@@ -41,6 +42,7 @@ const selectedService = ref('all');
 const statusFilter = ref<TraceStatusFilter>('all');
 const minDurationInput = ref<string | number>('');
 const searchQuery = ref('');
+const includeInternal = ref(false);
 const selectedTraceId = ref<string | null>(null);
 
 let controller: AbortController | null = null;
@@ -152,6 +154,7 @@ async function loadTraces(append = false): Promise<void> {
         q: searchQuery.value.trim() || undefined,
         cursor: append && nextCursor.value ? nextCursor.value : undefined,
         limit: 50,
+        include_internal: includeInternal.value,
       },
       ctrl.signal,
     );
@@ -203,6 +206,7 @@ watch(
     statusFilter.value = 'all';
     minDurationInput.value = '';
     searchQuery.value = '';
+    includeInternal.value = false;
     selectedTraceId.value = null;
     loadError.value = null;
     void loadTraces(false);
@@ -292,6 +296,18 @@ defineExpose({ refresh: () => loadTraces(false) });
             @change="loadTraces(false)"
           />
         </div>
+
+        <label :for="includeInternalId" class="internal-spans-toggle">
+          <input
+            :id="includeInternalId"
+            v-model="includeInternal"
+            type="checkbox"
+            class="ui-switch"
+            data-testid="trace-include-internal-toggle"
+            @change="loadTraces(false)"
+          />
+          <span>Show internal DB spans</span>
+        </label>
       </template>
 
       <template #actions>
@@ -336,7 +352,7 @@ defineExpose({ refresh: () => loadTraces(false) });
             :data-testid="`trace-row-${asTrace(row).trace_id}`"
             @click.stop="selectedTraceId = asTrace(row).trace_id"
           >
-            {{ asTrace(row).trace_id.slice(0, 12) }}
+            {{ formatShortTraceId(asTrace(row).trace_id) }}
           </button>
           <CopyButton :value="asTrace(row).trace_id" size="xs" aria-label="Copy trace ID" />
         </span>
@@ -406,7 +422,7 @@ defineExpose({ refresh: () => loadTraces(false) });
           <span>{{ formatRelativeTime(asTrace(row).started_at) }}</span>
         </div>
         <div class="m-foot">
-          <span class="font-mono trace-id-muted">{{ asTrace(row).trace_id.slice(0, 12) }}</span>
+          <span class="font-mono trace-id-muted" :title="asTrace(row).trace_id">{{ formatShortTraceId(asTrace(row).trace_id) }}</span>
           <button
             type="button"
             class="btn btn-secondary btn-xs"
@@ -468,6 +484,21 @@ defineExpose({ refresh: () => loadTraces(false) });
 
 .dur-input {
   width: 86px;
+}
+
+.internal-spans-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--rounded-md);
+  background-color: var(--bg-tonal-subtle);
+  border: 1px solid var(--color-border-subtle);
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 .trace-id-btn {

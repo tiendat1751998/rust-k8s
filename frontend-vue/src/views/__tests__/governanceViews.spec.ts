@@ -295,7 +295,8 @@ describe('T015 Governance Views (/alerts, /backups, /automation, /settings)', ()
   });
 
   it('AutomationView enforces closed AgentCommand <select> with zero shell <textarea>, renders future next_run_at, and avoids duplicate admin Trigger Now history rows', async () => {
-    expect(formatRelativeTime(new Date(Date.now() + 30_000).toISOString())).toMatch(/^in \d+s$/);
+    expect(formatRelativeTime(new Date(Date.now() + 30_000).toISOString())).toBe('just now');
+    expect(formatRelativeTime(new Date(Date.now() + 120_000).toISOString())).toMatch(/^in \d+m$/);
     expect(formatRelativeTime(new Date(Date.now() + 90 * 86_400_000).toISOString())).toBe('in 90d');
 
     useAuthStore().setSession('jwt-adm', makeUser('admin'));

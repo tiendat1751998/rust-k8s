@@ -811,6 +811,7 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     await router.push('/hosts');
     await router.isReady();
 
+    app.availableClusters = [{ id: 'cls-1', name: 'prod' }];
     const ctxSel = mount(GlobalContextSelector, { global: { plugins: [ui] } });
     const clusterSel = ctxSel.find('#hud-cluster-select');
     const nsSel = ctxSel.find('#hud-namespace-select');
@@ -821,6 +822,7 @@ describe('UI v4 Obsidian & Porcelain 2026 foundation', () => {
     expect(nsSel.classes()).toContain('min-h-8');
     expect(nsSel.classes()).not.toContain('h-[30px]');
     ctxSel.unmount();
+    app.availableClusters = [];
 
     const hud = mount(TopHud, { global: { plugins: [router, ui] } });
     const themeBtn = hud.find('button[aria-label="Switch to light theme"], button[aria-label="Switch to dark theme"]');

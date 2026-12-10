@@ -9,8 +9,13 @@ import {
   type LogSourceInfoDto,
 } from '@/api/logs';
 import { useAuthStore } from '@/stores/authStore';
-import { useLogStream, type IndexedLogEntry } from '@/composables/useLogStream';
+import {
+  LOG_RECONNECT_MAX_ATTEMPTS,
+  useLogStream,
+  type IndexedLogEntry,
+} from '@/composables/useLogStream';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import VirtualWindow from '@/components/logs/VirtualWindow.vue';
 import LogStreamToolbar, {
   type LogLevelFilter,
@@ -444,25 +449,24 @@ onUnmounted(() => {
 
 <template>
   <div class="logs-workspace">
-    <header class="logs-workbench-head">
-      <div class="logs-head-copy">
-        <h1 class="logs-head-title">Observability &amp; Logs</h1>
-      </div>
-      <div class="segmented-control workbench-tabs" role="group" aria-label="Observability Workbench Views">
-        <button
-          v-for="tab in WORKBENCH_TABS"
-          :key="tab.id"
-          type="button"
-          class="segmented-btn"
-          :class="{ 'is-active': activeWorkbenchTab === tab.id }"
-          :aria-pressed="activeWorkbenchTab === tab.id"
-          :data-testid="`logs-tab-${tab.id}`"
-          @click="selectWorkbenchTab(tab.id)"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
-    </header>
+    <PageHeader title="Observability & Logs" class="logs-page-header">
+      <template #actions>
+        <div class="segmented-control workbench-tabs" role="group" aria-label="Observability Workbench Views">
+          <button
+            v-for="tab in WORKBENCH_TABS"
+            :key="tab.id"
+            type="button"
+            class="segmented-btn"
+            :class="{ 'is-active': activeWorkbenchTab === tab.id }"
+            :aria-pressed="activeWorkbenchTab === tab.id"
+            :data-testid="`logs-tab-${tab.id}`"
+            @click="selectWorkbenchTab(tab.id)"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+      </template>
+    </PageHeader>
 
     <template v-if="activeWorkbenchTab === 'stream'">
       <LogStreamToolbar
@@ -512,6 +516,17 @@ onUnmounted(() => {
         <button type="button" class="btn btn-secondary btn-xs" @click="switchToHistory">
           Query Last Ring Buffer
         </button>
+      </div>
+
+      <div
+        v-if="stream.connectionState.value === 'reconnecting'"
+        class="banner-warn"
+        role="status"
+      >
+        <span class="spinner" aria-hidden="true" />
+        <span class="banner-copy">
+          Reconnecting live log stream (attempt {{ stream.reconnectAttempt.value }} / {{ LOG_RECONNECT_MAX_ATTEMPTS }})...
+        </span>
       </div>
 
       <div v-if="stream.errorMessage.value" class="alert-banner" role="alert">
@@ -566,6 +581,8 @@ onUnmounted(() => {
 <style scoped>
 .logs-workspace {
   flex: 1 1 0%;
+  height: 100%;
+  max-height: 100%;
   min-height: 0;
   min-width: 0;
   max-width: 100%;
@@ -575,24 +592,8 @@ onUnmounted(() => {
   gap: 12px;
 }
 
-.logs-workbench-head {
+.logs-page-header {
   flex-shrink: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
-.logs-head-copy {
-  min-width: 0;
-}
-
-.logs-head-title {
-  font-size: var(--text-title-sm);
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  color: var(--text-primary);
 }
 
 .workbench-tabs {

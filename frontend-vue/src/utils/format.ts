@@ -89,13 +89,19 @@ function formatDurationUnit(secs: number): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+const FUTURE_CLOCK_SKEW_TOLERANCE_MS = 60_000;
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '--';
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return '--';
   const now = Date.now();
-  if (ms > now) {
-    const futureSecs = Math.max(1, Math.ceil((ms - now) / 1000));
+  const deltaMs = ms - now;
+  if (deltaMs > 0) {
+    if (deltaMs <= FUTURE_CLOCK_SKEW_TOLERANCE_MS) {
+      return 'just now';
+    }
+    const futureSecs = Math.max(1, Math.ceil(deltaMs / 1000));
     return `in ${formatDurationUnit(futureSecs)}`;
   }
   const pastSecs = Math.max(0, Math.floor((now - ms) / 1000));

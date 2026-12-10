@@ -1,6 +1,12 @@
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
+import { listIncidents, type IncidentDto } from '@/api/alerts';
 import { SOLO_DIRECT_CONFIRMATION_TOKEN } from '@/api/governance';
+
+const INCIDENTS_DEDUP_TTL_MS = 10_000;
+const INCIDENT_STATE = {
+  OPEN: 'open',
+} as const;
 
 export const THEME_MODE = {
   DARK: 'dark',
@@ -54,7 +60,19 @@ export const useAppStore = defineStore('app', () => {
   const availableClusters = ref<{ id: string; name: string }[]>([]);
   const availableNamespaces = ref<string[]>([]);
   const alertCount = ref<number>(0);
+  const openIncidents = ref<IncidentDto[]>([]);
+  const openIncidentsLoaded = ref<boolean>(false);
   const stepUpPrompt = ref<StepUpPromptState | null>(null);
+
+  let incidentsFetchedAt = 0;
+  let incidentsEpoch = 0;
+  let inFlightIncidents: {
+    promise: Promise<IncidentDto[]>;
+    controller: AbortController;
+    totalSignals: number;
+    abortedSignals: number;
+    hasNonCancellable: boolean;
+  } | null = null;
 
   function initTheme(): void {
     const current = loadSavedTheme();
@@ -110,8 +128,100 @@ export const useAppStore = defineStore('app', () => {
     availableClusters.value = [];
     availableNamespaces.value = [];
     alertCount.value = 0;
+    openIncidents.value = [];
+    openIncidentsLoaded.value = false;
+    incidentsFetchedAt = 0;
+    incidentsEpoch += 1;
+    if (inFlightIncidents) {
+      inFlightIncidents.controller.abort();
+      inFlightIncidents = null;
+    }
     approvalsInboxOpen.value = false;
     cancelStepUp();
+  }
+
+  function removeOpenIncident(incidentId: string): void {
+    openIncidents.value = openIncidents.value.filter((item) => item.id !== incidentId);
+    alertCount.value = openIncidents.value.length;
+  }
+
+  async function refreshOpenIncidents(opts?: {
+    force?: boolean;
+    signal?: AbortSignal;
+  }): Promise<IncidentDto[]> {
+    const force = Boolean(opts?.force);
+    const callerSignal = opts?.signal;
+    if (callerSignal?.aborted) {
+      return openIncidents.value;
+    }
+
+    if (
+      !force &&
+      openIncidentsLoaded.value &&
+      Date.now() - incidentsFetchedAt < INCIDENTS_DEDUP_TTL_MS
+    ) {
+      return openIncidents.value;
+    }
+
+    if (force && inFlightIncidents) {
+      inFlightIncidents.controller.abort();
+      inFlightIncidents = null;
+    }
+
+    if (!inFlightIncidents) {
+      const controller = new AbortController();
+      const myEpoch = ++incidentsEpoch;
+      const entry = {
+        controller,
+        totalSignals: 0,
+        abortedSignals: 0,
+        hasNonCancellable: false,
+        promise: Promise.resolve<IncidentDto[]>([]),
+      };
+      entry.promise = listIncidents({ status: INCIDENT_STATE.OPEN, limit: 100 }, controller.signal)
+        .then((res) => {
+          if (myEpoch !== incidentsEpoch || controller.signal.aborted) {
+            return openIncidents.value;
+          }
+          const raw = Array.isArray(res.data) ? res.data : [];
+          const filtered = raw.filter(
+            (item) => item.status === undefined || item.status === INCIDENT_STATE.OPEN,
+          );
+          openIncidents.value = filtered;
+          alertCount.value = filtered.length;
+          openIncidentsLoaded.value = true;
+          incidentsFetchedAt = Date.now();
+          return filtered;
+        })
+        .finally(() => {
+          if (inFlightIncidents === entry) {
+            inFlightIncidents = null;
+          }
+        });
+      inFlightIncidents = entry;
+    }
+
+    const active = inFlightIncidents;
+    if (callerSignal) {
+      active.totalSignals += 1;
+      callerSignal.addEventListener(
+        'abort',
+        () => {
+          active.abortedSignals += 1;
+          if (!active.hasNonCancellable && active.abortedSignals >= active.totalSignals) {
+            active.controller.abort();
+            if (inFlightIncidents === active) {
+              inFlightIncidents = null;
+            }
+          }
+        },
+        { once: true },
+      );
+    } else {
+      active.hasNonCancellable = true;
+    }
+
+    return active.promise;
   }
 
   function requestStepUp(opts: {
@@ -191,6 +301,8 @@ export const useAppStore = defineStore('app', () => {
     availableClusters,
     availableNamespaces,
     alertCount,
+    openIncidents,
+    openIncidentsLoaded,
     stepUpPrompt,
     initTheme,
     setTheme,
@@ -203,6 +315,8 @@ export const useAppStore = defineStore('app', () => {
     openApprovalsInbox,
     closeApprovalsInbox,
     resetWorkspaceContext,
+    refreshOpenIncidents,
+    removeOpenIncident,
     requestStepUp,
     confirmSoloDirect,
     submitStepUpCode,

@@ -8,6 +8,60 @@ export const WORKLOAD_RUNTIME = {
   SWARM: 'swarm',
 } as const;
 
+export const WORKLOAD_HEALTH = {
+  RUNNING: 'running',
+  STOPPED: 'stopped',
+  DEGRADED: 'degraded',
+} as const;
+
+export type WorkloadHealth = (typeof WORKLOAD_HEALTH)[keyof typeof WORKLOAD_HEALTH];
+
+const RUNNING_WORKLOAD_STATUSES = new Set([
+  'ready',
+  'running',
+  'available',
+  'active',
+  'clusterip',
+  'succeeded',
+  'completed',
+  'healthy',
+  'up',
+]);
+
+const STOPPED_WORKLOAD_STATUSES = new Set([
+  'stopped',
+  'exited',
+  'created',
+  'paused',
+  'dead',
+  'removing',
+  'restarting',
+  'updating',
+  'pending',
+  'inactive',
+  'scaled_to_zero',
+]);
+
+export function classifyWorkloadHealth(status: string | null | undefined): WorkloadHealth {
+  const norm = (status ?? '').trim().toLowerCase();
+  if (!norm) return WORKLOAD_HEALTH.STOPPED;
+  if (RUNNING_WORKLOAD_STATUSES.has(norm) || norm.startsWith('up ')) {
+    return WORKLOAD_HEALTH.RUNNING;
+  }
+  if (
+    STOPPED_WORKLOAD_STATUSES.has(norm) ||
+    norm.startsWith('exited') ||
+    norm.startsWith('stopped') ||
+    norm.startsWith('paused') ||
+    norm.startsWith('created') ||
+    norm.startsWith('updating') ||
+    norm.startsWith('pending')
+  ) {
+    return WORKLOAD_HEALTH.STOPPED;
+  }
+  return WORKLOAD_HEALTH.DEGRADED;
+}
+
 export const WORKLOAD_KIND = {
   DEPLOYMENT: 'deployment',
   POD: 'pod',
@@ -532,6 +586,8 @@ export interface ListStacksFilter {
 export interface DockerNodeResourceList<T> {
   node_id: string;
   items: T[];
+  truncated?: boolean;
+  total_count?: number;
 }
 
 export interface DockerVolumeDto {

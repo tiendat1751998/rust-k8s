@@ -567,6 +567,7 @@ function syncChart(forceRebuild = false): void {
         grid: { stroke: tokens.grid, width: 1 },
         ticks: { stroke: tokens.grid, width: 1 },
         font: `11px ${tokens.mono}`,
+        space: 80,
       },
       {
         scale: 'pct',
@@ -583,7 +584,7 @@ function syncChart(forceRebuild = false): void {
         grid: { show: false },
         ticks: { stroke: tokens.grid, width: 1 },
         font: `11px ${tokens.mono}`,
-        size: 68,
+        size: 88,
         values: (_u, vals) => vals.map((v) => formatRateBytes(v)),
       },
     ],
@@ -664,6 +665,7 @@ onUnmounted(() => {
       </div>
 
       <div class="trends-head-right">
+        <slot name="controls" />
         <div
           v-if="ranges && ranges.length > 0"
           class="trends-range-pills"

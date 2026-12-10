@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
-import { ackIncident, listIncidents, type IncidentDto } from '@/api/alerts';
+import { ackIncident, type IncidentDto } from '@/api/alerts';
 import {
   APPROVAL_STATUS,
   approveApproval,
@@ -46,7 +46,7 @@ function abortInFlight(): void {
   }
 }
 
-async function refreshNotifications(): Promise<void> {
+async function refreshNotifications(force = false): Promise<void> {
   if (!auth.isAuthenticated || !auth.workspaceId.trim()) {
     incidents.value = [];
     approvals.value = [];
@@ -62,13 +62,13 @@ async function refreshNotifications(): Promise<void> {
 
   try {
     const canViewApprovals = auth.isOperatorOrHigher;
-    const [incRes, aprRes] = await Promise.all([
-      listIncidents({ status: 'open', limit: 10 }, controller.signal).catch((err) => {
+    const [openList, aprRes] = await Promise.all([
+      app.refreshOpenIncidents({ force, signal: controller.signal }).catch((err) => {
         if (!isAbortError(err)) throw err;
         return null;
       }),
       canViewApprovals
-        ? listApprovals({ status: 'pending', limit: 10 }, controller.signal).catch((err) => {
+        ? listApprovals({ status: APPROVAL_STATUS.PENDING, limit: 10 }, controller.signal).catch((err) => {
             if (!isAbortError(err)) throw err;
             return null;
           })
@@ -77,9 +77,8 @@ async function refreshNotifications(): Promise<void> {
 
     if (controller.signal.aborted) return;
 
-    if (incRes && Array.isArray(incRes.data)) {
-      incidents.value = incRes.data.filter((item) => item.status === 'open');
-      app.alertCount = incidents.value.length;
+    if (openList) {
+      incidents.value = openList.slice(0, 10);
       hasLoaded.value = true;
     }
     if (canViewApprovals && aprRes && Array.isArray(aprRes.data)) {
@@ -112,8 +111,8 @@ async function handleAck(incidentId: string): Promise<void> {
 
   try {
     await ackIncident(incidentId);
+    app.removeOpenIncident(incidentId);
     incidents.value = incidents.value.filter((item) => item.id !== incidentId);
-    app.alertCount = incidents.value.length;
   } catch (err) {
     actionError.value =
       err instanceof Error && err.message
@@ -199,7 +198,7 @@ watch(
   open,
   (isOpen) => {
     if (isOpen) {
-      void refreshNotifications();
+      void refreshNotifications(false);
       if (typeof window !== 'undefined') {
         window.addEventListener('keydown', onKeydown);
       }
@@ -219,7 +218,7 @@ watch(
     fetchError.value = null;
     actionError.value = null;
     if (isAuth && wsId.trim()) {
-      void refreshNotifications();
+      void refreshNotifications(false);
     } else {
       abortInFlight();
     }
@@ -287,7 +286,7 @@ onUnmounted(() => {
               class="btn btn-ghost btn-xs icon-btn"
               aria-label="Refresh notifications"
               :disabled="loading"
-              @click="refreshNotifications"
+              @click="refreshNotifications(true)"
             >
               <span v-if="loading" class="spinner" aria-hidden="true" />
               <BaseIcon v-else name="refresh" :size="13" />
@@ -307,7 +306,7 @@ onUnmounted(() => {
           <div v-if="fetchError" class="alert-banner" role="alert">
             <BaseIcon name="alert-circle" :size="14" />
             <span class="flex-1">{{ fetchError }}</span>
-            <button type="button" class="btn btn-secondary btn-xs" @click="refreshNotifications">
+            <button type="button" class="btn btn-secondary btn-xs" @click="refreshNotifications(true)">
               Retry
             </button>
           </div>

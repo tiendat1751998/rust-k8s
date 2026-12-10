@@ -1,6 +1,19 @@
+<script lang="ts">
+export const DRAWER_TAB = {
+  OVERVIEW: 'overview',
+  ENV: 'env',
+  MANIFEST: 'manifest',
+  EVENTS: 'events',
+  POD_LOGS: 'pod_logs',
+} as const;
+
+export type DrawerTab = (typeof DRAWER_TAB)[keyof typeof DRAWER_TAB];
+</script>
+
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import {
+  extractRawWorkloadId,
   inspectWorkload,
   streamPodLogsSse,
   WORKLOAD_KIND,
@@ -14,12 +27,21 @@ import CopyButton from '@/components/common/CopyButton.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import { runtimeLabel, workloadKindLabel } from '@/utils/format';
 
-const DRAWER_TAB = { OVERVIEW: 'overview', ENV: 'env', MANIFEST: 'manifest', EVENTS: 'events', POD_LOGS: 'pod_logs' } as const;
-type DrawerTab = (typeof DRAWER_TAB)[keyof typeof DRAWER_TAB];
-
 const props = withDefaults(
-  defineProps<{ open: boolean; workload: WorkloadSummary | null; clusterId?: string; initialContainer?: string; isOperatorOrHigher?: boolean }>(),
-  { clusterId: undefined, initialContainer: undefined, isOperatorOrHigher: true },
+  defineProps<{
+    open: boolean;
+    workload: WorkloadSummary | null;
+    clusterId?: string;
+    initialContainer?: string;
+    initialTab?: DrawerTab;
+    isOperatorOrHigher?: boolean;
+  }>(),
+  {
+    clusterId: undefined,
+    initialContainer: undefined,
+    initialTab: DRAWER_TAB.OVERVIEW,
+    isOperatorOrHigher: true,
+  },
 );
 
 const emit = defineEmits<{ close: []; 'open-exec': [workload: WorkloadSummary, container?: string]; 'open-docker-logs': [workload: WorkloadSummary] }>();
@@ -38,6 +60,14 @@ let sseAbort: AbortController | null = null;
 const isPod = computed(() => props.workload?.runtime === WORKLOAD_RUNTIME.K8S && props.workload?.kind === WORKLOAD_KIND.POD);
 const isDockerContainer = computed(() => props.workload?.runtime === WORKLOAD_RUNTIME.DOCKER);
 const canExec = computed(() => Boolean(props.isOperatorOrHigher && props.workload && (isDockerContainer.value || isPod.value)));
+const displayWorkloadId = computed<string>(() => {
+  if (!props.workload) return '--';
+  const raw = extractRawWorkloadId(props.workload);
+  if (isDockerContainer.value || props.workload.id.length > 36) {
+    return raw.length > 12 ? raw.slice(0, 12) : raw;
+  }
+  return props.workload.id;
+});
 
 const podContainers = computed<string[]>(() => {
   if (!isPod.value) return [];
@@ -59,9 +89,16 @@ const drawerTabs = computed(() => {
   return base;
 });
 
+let activeSseKey: string | null = null;
+
+function currentSseKey(): string {
+  return `${props.workload?.id ?? ''}::${props.clusterId ?? ''}::${selectedContainer.value}`;
+}
+
 function stopSse(): void {
   sseAbort?.abort();
   sseAbort = null;
+  activeSseKey = null;
 }
 
 async function loadDetail(): Promise<void> {
@@ -86,6 +123,7 @@ async function startPodSse(): Promise<void> {
   if (!props.workload || !isPod.value) return;
   podLogLines.value = [];
   podLogsError.value = null;
+  activeSseKey = currentSseKey();
   sseAbort = new AbortController();
   try {
     await streamPodLogsSse(
@@ -106,15 +144,26 @@ async function startPodSse(): Promise<void> {
   }
 }
 
+function resolveOpenTab(): DrawerTab {
+  if (props.initialTab === DRAWER_TAB.POD_LOGS) {
+    return isPod.value ? DRAWER_TAB.POD_LOGS : DRAWER_TAB.OVERVIEW;
+  }
+  return props.initialTab ?? DRAWER_TAB.OVERVIEW;
+}
+
 watch(
-  [() => props.open, () => props.workload?.id],
+  [() => props.open, () => props.workload?.id, () => props.initialTab],
   ([isOpen]) => {
     stopSse();
     if (isOpen && props.workload) {
-      activeTab.value = DRAWER_TAB.OVERVIEW;
+      const targetTab = resolveOpenTab();
+      activeTab.value = targetTab;
       detail.value = null;
       selectedContainer.value = props.initialContainer ?? '';
       void loadDetail();
+      if (targetTab === DRAWER_TAB.POD_LOGS && isPod.value) {
+        void startPodSse();
+      }
     } else {
       inspectAbort?.abort();
     }
@@ -137,7 +186,9 @@ watch(podContainers, (list) => {
 
 watch(activeTab, (tab) => {
   if (tab === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
-    void startPodSse();
+    if (!sseAbort) {
+      void startPodSse();
+    }
   } else {
     stopSse();
   }
@@ -145,6 +196,7 @@ watch(activeTab, (tab) => {
 
 watch(selectedContainer, () => {
   if (activeTab.value === DRAWER_TAB.POD_LOGS && props.open && isPod.value) {
+    if (sseAbort && activeSseKey === currentSseKey()) return;
     void startPodSse();
   }
 });
@@ -201,7 +253,7 @@ onUnmounted(() => {
             <dt>ID</dt>
             <dd class="font-mono">
               <span class="inline-flex items-center gap-2">
-                <span>{{ workload.id }}</span>
+                <span :title="workload.id" data-testid="inspector-short-id">{{ displayWorkloadId }}</span>
                 <CopyButton :value="workload.id" size="xs" aria-label="Copy workload ID" />
               </span>
             </dd>
@@ -236,7 +288,13 @@ onUnmounted(() => {
       </template>
 
       <template v-else-if="activeTab === DRAWER_TAB.EVENTS">
-        <p v-if="!detail || detail.events.length === 0" class="muted-note">No recent Kubernetes events.</p>
+        <p v-if="!detail || detail.events.length === 0" class="muted-note">
+          {{
+            isDockerContainer
+              ? 'Container events are not available for Docker runtimes.'
+              : 'No recent Kubernetes events.'
+          }}
+        </p>
         <pre v-else class="json-pre font-mono">{{ JSON.stringify(detail.events, null, 2) }}</pre>
       </template>
 

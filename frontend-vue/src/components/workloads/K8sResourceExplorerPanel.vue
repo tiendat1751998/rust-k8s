@@ -383,14 +383,14 @@ defineExpose({ refresh });
         <span class="badge badge-neutral font-mono">{{ visibleItems.length }} items</span>
         <button
           type="button"
-          class="btn btn-secondary btn-xs"
+          class="btn btn-secondary btn-sm"
           data-testid="k8s-explorer-refresh-btn"
           :disabled="loading"
           @click="refresh"
         >
           <span v-if="loading" class="spinner" aria-hidden="true" />
-          <BaseIcon v-else name="refresh" :size="13" />
-          <span>Sync</span>
+          <BaseIcon v-else name="refresh" :size="14" />
+          <span>Refresh</span>
         </button>
       </div>
     </div>

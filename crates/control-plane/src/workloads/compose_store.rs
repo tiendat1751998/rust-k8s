@@ -503,6 +503,7 @@ pub(crate) async fn delete_compose_stack_on_agent(
         clear_env: true,
         remove_volumes: args.remove_volumes,
         remove_files: true,
+        allow_existing_volumes: false,
         service: None,
         tail_lines: None,
         registries: Vec::new(),

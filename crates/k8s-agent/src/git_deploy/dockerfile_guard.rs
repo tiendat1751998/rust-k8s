@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use common::{AgentResponse, ErrorCode};
+use common::{AgentResponse, ErrorCode, is_blocked_proxy_env_key};
+
+use crate::config::git_deploy::DeployBuildNetwork;
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.as_bytes().get(..prefix.len())?;
@@ -143,8 +145,18 @@ fn split_instruction_flags_and_rest(line: &str) -> Option<(&str, Vec<String>, &s
 }
 
 /// Extracts external image refs from `Dockerfile` `FROM`, `COPY/ADD --from=`, and `RUN --mount=...from=...`
-/// while rejecting `# syntax=` / non-`\` `# escape=` directives, remote `ADD` URLs, and `$` registry host interpolation.
+/// while enforcing strict `DeployBuildNetwork::None` network isolation and rejecting `ONBUILD`,
+/// `# syntax=` / non-`\` `# escape=` directives, remote `ADD` URLs, and `$` registry host interpolation.
 pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, Box<AgentResponse>> {
+    extract_dockerfile_from_images_for_network(dockerfile, DeployBuildNetwork::None)
+}
+
+/// Extracts external image refs from `Dockerfile` while enforcing `RUN --network=` parity against `build_network`
+/// (`None` allows ONLY `--network=none`; `Default` allows `--network=none|default`, always rejecting `host`).
+pub fn extract_dockerfile_from_images_for_network(
+    dockerfile: &str,
+    build_network: DeployBuildNetwork,
+) -> Result<Vec<String>, Box<AgentResponse>> {
     let cleaned = dockerfile.strip_prefix('\u{feff}').unwrap_or(dockerfile);
     let mut logical_lines = Vec::new();
     let mut current = String::new();
@@ -158,18 +170,27 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
                 if let Some((k, v)) = comment.trim().split_once('=') {
                     let key = k.trim();
                     let val = v.trim();
-                    if key.eq_ignore_ascii_case("syntax") {
-                        return Err(Box::new(AgentResponse::Error {
-                            code: ErrorCode::InvalidInput,
-                            message: "Dockerfile '# syntax=' parser directive is forbidden"
-                                .to_owned(),
-                        }));
-                    }
-                    if key.eq_ignore_ascii_case("escape") && val != "\\" {
-                        return Err(Box::new(AgentResponse::Error {
-                            code: ErrorCode::InvalidInput,
-                            message: "Dockerfile '# escape=' directive must be '\\'".to_owned(),
-                        }));
+                    let is_directive_ident = !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    if is_directive_ident {
+                        if key.eq_ignore_ascii_case("escape") {
+                            if val != "\\" {
+                                return Err(Box::new(AgentResponse::Error {
+                                    code: ErrorCode::InvalidInput,
+                                    message: "Dockerfile '# escape=' directive must be '\\'"
+                                        .to_owned(),
+                                }));
+                            }
+                        } else {
+                            return Err(Box::new(AgentResponse::Error {
+                                code: ErrorCode::InvalidInput,
+                                message: format!(
+                                    "Dockerfile '# {key}=' parser directive is forbidden"
+                                ),
+                            }));
+                        }
                     }
                 }
                 continue;
@@ -209,6 +230,13 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
         let Some((first, flags, rest)) = split_instruction_flags_and_rest(&line) else {
             continue;
         };
+        if first.eq_ignore_ascii_case("ONBUILD") {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "Dockerfile ONBUILD instruction is forbidden by security policy"
+                    .to_owned(),
+            }));
+        }
         if first.eq_ignore_ascii_case("FROM") {
             let mut tokens = split_dockerfile_tokens(rest).into_iter();
             let image_tok = tokens.next();
@@ -250,27 +278,177 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
                 validate_add_sources_local_only(rest)?;
             }
         } else if first.eq_ignore_ascii_case("RUN") {
-            for tok in &flags {
-                if let Some(raw_mount) = strip_ascii_prefix_ignore_case(tok, "--mount=") {
-                    let mount_val = unquote_matching(raw_mount);
-                    for opt in split_unquoted_csv(mount_val) {
-                        let opt_clean = opt.trim().trim_matches(|c| c == '"' || c == '\'');
-                        if let Some(raw_from) = strip_ascii_prefix_ignore_case(opt_clean, "from=") {
-                            let src = unquote_matching(raw_from);
-                            push_external_dockerfile_image(
-                                src,
-                                &stages,
-                                &mut images,
-                                "RUN --mount from",
-                                true,
-                            )?;
-                        }
-                    }
-                }
-            }
+            validate_run_flags_fail_closed(&flags, &stages, build_network)?;
+        } else if first.eq_ignore_ascii_case("ARG") {
+            validate_arg_not_proxy_env(rest)?;
+        } else if first.eq_ignore_ascii_case("ENV") {
+            validate_env_not_proxy_env(rest)?;
         }
     }
     Ok(images)
+}
+
+fn validate_run_flags_fail_closed(
+    flags: &[String],
+    stages: &HashSet<String>,
+    build_network: DeployBuildNetwork,
+) -> Result<(), Box<AgentResponse>> {
+    for tok in flags {
+        if tok.contains('$') {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!("Dockerfile RUN flag '{tok}' forbids variable interpolation"),
+            }));
+        }
+        if let Some(raw_net) = strip_ascii_prefix_ignore_case(tok, "--network=") {
+            let net = unquote_matching(raw_net).to_ascii_lowercase();
+            let allowed = match build_network {
+                DeployBuildNetwork::None => net == "none",
+                DeployBuildNetwork::Default => matches!(net.as_str(), "default" | "none"),
+            };
+            if !allowed {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: format!(
+                        "Dockerfile RUN --network='{net}' is forbidden under build network mode '{}'",
+                        build_network.as_docker_flag_value()
+                    ),
+                }));
+            }
+        } else if let Some(raw_sec) = strip_ascii_prefix_ignore_case(tok, "--security=") {
+            let sec = unquote_matching(raw_sec).to_ascii_lowercase();
+            if sec != "sandbox" {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: format!(
+                        "Dockerfile RUN --security='{sec}' is forbidden; only 'sandbox' allowed"
+                    ),
+                }));
+            }
+        } else if let Some(raw_mount) = strip_ascii_prefix_ignore_case(tok, "--mount=") {
+            validate_run_mount_option(unquote_matching(raw_mount), stages)?;
+        } else {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!("Dockerfile RUN flag '{tok}' is not on the security allowlist"),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_run_mount_option(
+    mount_val: &str,
+    stages: &HashSet<String>,
+) -> Result<(), Box<AgentResponse>> {
+    if mount_val.is_empty() || mount_val.contains('$') {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: "Dockerfile RUN --mount forbids empty values or variable interpolation"
+                .to_owned(),
+        }));
+    }
+    let mut mount_type: Option<String> = None;
+    let mut saw_from = false;
+
+    for opt in split_unquoted_csv(mount_val) {
+        let opt_clean = opt.trim().trim_matches(|c| c == '"' || c == '\'');
+        if opt_clean.is_empty() {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "Dockerfile RUN --mount contains empty option".to_owned(),
+            }));
+        }
+        if let Some(raw_ty) = strip_ascii_prefix_ignore_case(opt_clean, "type=") {
+            if mount_type.is_some() {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "Dockerfile RUN --mount must not specify duplicate type=".to_owned(),
+                }));
+            }
+            let ty = unquote_matching(raw_ty).to_ascii_lowercase();
+            if !matches!(ty.as_str(), "cache" | "tmpfs") {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: format!(
+                        "Dockerfile RUN --mount type='{ty}' is forbidden; only explicit type=cache or type=tmpfs allowed"
+                    ),
+                }));
+            }
+            mount_type = Some(ty);
+        } else if let Some(raw_from) = strip_ascii_prefix_ignore_case(opt_clean, "from=") {
+            saw_from = true;
+            let src = unquote_matching(raw_from).trim().to_ascii_lowercase();
+            if src.is_empty() || !stages.contains(&src) {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: format!("Dockerfile RUN --mount external from='{src}' is forbidden"),
+                }));
+            }
+        }
+    }
+
+    match mount_type.as_deref() {
+        Some("cache") => Ok(()),
+        Some("tmpfs") if !saw_from => Ok(()),
+        Some("tmpfs") => Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: "Dockerfile RUN --mount type=tmpfs forbids from=".to_owned(),
+        })),
+        _ => Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: "Dockerfile RUN --mount requires explicit type=cache or type=tmpfs".to_owned(),
+        })),
+    }
+}
+
+fn validate_arg_not_proxy_env(rest: &str) -> Result<(), Box<AgentResponse>> {
+    for tok in split_dockerfile_tokens(rest) {
+        let key = tok.split_once('=').map_or(tok.as_str(), |(k, _)| k);
+        let clean = unquote_matching(key);
+        if is_blocked_proxy_env_key(clean) {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!(
+                    "Dockerfile ARG '{clean}' is a blocked proxy environment variable"
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_not_proxy_env(rest: &str) -> Result<(), Box<AgentResponse>> {
+    let tokens = split_dockerfile_tokens(rest);
+    let Some(first) = tokens.first() else {
+        return Ok(());
+    };
+    if first.contains('=') {
+        for tok in &tokens {
+            if let Some((k, _)) = tok.split_once('=') {
+                let clean = unquote_matching(k);
+                if is_blocked_proxy_env_key(clean) {
+                    return Err(Box::new(AgentResponse::Error {
+                        code: ErrorCode::InvalidInput,
+                        message: format!(
+                            "Dockerfile ENV '{clean}' is a blocked proxy environment variable"
+                        ),
+                    }));
+                }
+            }
+        }
+    } else {
+        let clean = unquote_matching(first);
+        if is_blocked_proxy_env_key(clean) {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!(
+                    "Dockerfile ENV '{clean}' is a blocked proxy environment variable"
+                ),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn validate_add_sources_local_only(rest: &str) -> Result<(), Box<AgentResponse>> {

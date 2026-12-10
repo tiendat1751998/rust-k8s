@@ -176,6 +176,8 @@ pub enum AgentCommand {
         spec: DockerStackSpec,
         #[serde(default)]
         registries: Vec<EphemeralRegistryAuth>,
+        #[serde(default)]
+        allow_existing_volumes: bool,
     },
     InspectDockerStack {
         stack_name: String,
@@ -429,6 +431,8 @@ enum AgentCommandDef {
         spec: DockerStackSpec,
         #[serde(default)]
         registries: Vec<EphemeralRegistryAuth>,
+        #[serde(default)]
+        allow_existing_volumes: bool,
     },
     InspectDockerStack {
         stack_name: String,

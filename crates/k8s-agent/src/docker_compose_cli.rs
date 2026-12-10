@@ -14,12 +14,13 @@ use base64::engine::general_purpose::STANDARD as B64;
 #[cfg(unix)]
 use common::DOCKER_COMPOSE_PROJECT_DIR_MODE;
 use common::{
-    AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeServiceStatus,
-    ComposeStackActionRequest, ComposeStackActionResult, DEFAULT_COMPOSE_LOG_TAIL_LINES,
-    DOCKER_COMPOSE_SECRET_FILE_MODE, EphemeralRegistryAuth, ErrorCode, InStreamRedactor,
-    MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES, MAX_COMPOSE_LOG_TAIL_LINES,
-    MAX_COMPOSE_SERVICES, MAX_COMPOSE_YAML_BYTES, MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES,
-    ValidatedComposeReport, sha256_hex, validate_compose_yaml_security, validate_safe_bind_source,
+    AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeNamedVolumeRef,
+    ComposeServiceStatus, ComposeStackActionRequest, ComposeStackActionResult,
+    DEFAULT_COMPOSE_LOG_TAIL_LINES, DOCKER_COMPOSE_SECRET_FILE_MODE, EphemeralRegistryAuth,
+    ErrorCode, InStreamRedactor, MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES,
+    MAX_COMPOSE_LOG_TAIL_LINES, MAX_COMPOSE_SERVICES, MAX_COMPOSE_YAML_BYTES,
+    MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, ValidatedComposeReport, sha256_hex,
+    validate_compose_yaml_security, validate_safe_bind_source,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
@@ -39,8 +40,11 @@ use crate::config::docker_compose::{
 };
 use crate::config::{AgentConfig, DockerComposeAgentConfig};
 use crate::docker_ops::{
-    extract_compose_image_registry_host, map_path_jail_err, truncate_utf8_bytes,
+    DockerOps, extract_compose_image_registry_host, map_path_jail_err, truncate_utf8_bytes,
     validate_registry_auth, validate_registry_ssrf,
+};
+use crate::docker_volume_policy::{
+    NamedVolumeVerifyMode, resolve_compose_volume_names, verify_named_volumes_with_docker_ops,
 };
 
 const MIN_LITERAL_SECRET_LEN: usize = 4;
@@ -48,6 +52,7 @@ const MIN_LITERAL_SECRET_LEN: usize = 4;
 /// Bounded shell-free `docker compose` v2 runner for edge nodes.
 pub struct DockerComposeRunner {
     cfg: DockerComposeAgentConfig,
+    docker: Option<Arc<DockerOps>>,
     docker_sock_path: PathBuf,
     allowed_volume_roots: Vec<PathBuf>,
     compose_sem: Arc<Semaphore>,
@@ -56,8 +61,16 @@ pub struct DockerComposeRunner {
 
 impl DockerComposeRunner {
     pub fn from_agent_config(config: &AgentConfig) -> Self {
+        Self::from_agent_config_with_docker(config, None)
+    }
+
+    pub fn from_agent_config_with_docker(
+        config: &AgentConfig,
+        docker: Option<Arc<DockerOps>>,
+    ) -> Self {
         Self {
             cfg: config.docker_compose.clone(),
+            docker,
             docker_sock_path: config.docker_sock_path.clone(),
             allowed_volume_roots: config.allowed_volume_roots.clone(),
             compose_sem: Arc::new(Semaphore::new(config.docker_compose.max_concurrency)),
@@ -86,7 +99,7 @@ impl DockerComposeRunner {
             }
         }
 
-        // Validate compose YAML security, bind-mount confinement, and image registry SSRF BEFORE touching disk.
+        // Validate compose YAML security, bind-mount confinement, named-volume policy, and image registry SSRF BEFORE touching disk.
         if let Some(ref yaml) = req.compose_yaml {
             let report = match validate_yaml_and_binds(yaml, &self.allowed_volume_roots) {
                 Ok(r) => r,
@@ -96,6 +109,21 @@ impl DockerComposeRunner {
                 && let Err(resp) = validate_compose_images_ssrf(&report.images).await
             {
                 return *resp;
+            }
+            if req.action == ComposeActionKind::Up {
+                let effective_vols =
+                    resolve_compose_volume_names(&req.stack_name, &report.named_volumes);
+                if let Err((code, message)) = verify_named_volumes_with_docker_ops(
+                    self.docker.as_deref(),
+                    &effective_vols,
+                    req.allow_existing_volumes,
+                    Some(&req.stack_name),
+                    NamedVolumeVerifyMode::CreateOrDeploy,
+                )
+                .await
+                {
+                    return AgentResponse::Error { code, message };
+                }
             }
         }
 
@@ -145,13 +173,29 @@ impl DockerComposeRunner {
             }
         };
 
-        // Defense-in-depth: also enforce image SSRF on pre-existing disk compose.yml for Up/Pull.
+        // Defense-in-depth: also enforce image SSRF and named-volume policy on pre-existing disk compose.yml for Up/Pull.
         if req.compose_yaml.is_none()
             && matches!(req.action, ComposeActionKind::Up | ComposeActionKind::Pull)
             && let Err(resp) = validate_compose_images_ssrf(&prepared.disk_images).await
         {
             drop(prepared.docker_config_dir);
             return *resp;
+        }
+        if req.compose_yaml.is_none() && req.action == ComposeActionKind::Up {
+            let effective_vols =
+                resolve_compose_volume_names(&req.stack_name, &prepared.disk_named_volumes);
+            if let Err((code, message)) = verify_named_volumes_with_docker_ops(
+                self.docker.as_deref(),
+                &effective_vols,
+                req.allow_existing_volumes,
+                Some(&req.stack_name),
+                NamedVolumeVerifyMode::CreateOrDeploy,
+            )
+            .await
+            {
+                drop(prepared.docker_config_dir);
+                return AgentResponse::Error { code, message };
+            }
         }
 
         let docker_bin = self.docker_program().to_owned();
@@ -289,6 +333,7 @@ struct PreparedComposeWorkspace {
     compose_file: PathBuf,
     compose_sha256: Option<String>,
     disk_images: Vec<String>,
+    disk_named_volumes: Vec<ComposeNamedVolumeRef>,
     env_literal_secrets: Vec<String>,
     docker_config_dir: Option<TempDockerConfigDir>,
 }
@@ -364,6 +409,7 @@ fn prepare_compose_workspace_blocking(
 
     let compose_file = stack_dir.join("compose.yml");
     let mut disk_images = Vec::new();
+    let mut disk_named_volumes = Vec::new();
     let compose_sha256 = if let Some(yaml) = compose_yaml {
         atomic_write_file(
             &stack_dir,
@@ -377,6 +423,7 @@ fn prepare_compose_workspace_blocking(
         let disk_yaml = read_regular_file_bounded(&compose_file, MAX_COMPOSE_YAML_BYTES)?;
         let report = validate_yaml_and_binds(&disk_yaml, allowed_volume_roots)?;
         disk_images = report.images;
+        disk_named_volumes = report.named_volumes;
         Some(sha256_hex(disk_yaml.as_bytes()))
     };
 
@@ -458,6 +505,7 @@ fn prepare_compose_workspace_blocking(
         compose_file,
         compose_sha256,
         disk_images,
+        disk_named_volumes,
         env_literal_secrets,
         docker_config_dir,
     })

@@ -495,6 +495,33 @@ async fn spawn_mock_docker_engine() -> (SocketAddr, Arc<Mutex<MockEngineState>>)
                             json!({"Volumes": vols, "Warnings": []}).to_string(),
                         )
                     }
+                    ("GET", path) if path.starts_with("volumes/") => {
+                        let name = decode_path_segment(path.strip_prefix("volumes/").unwrap_or(""));
+                        let guard = st.lock().unwrap();
+                        guard.http_hits.fetch_add(1, Ordering::SeqCst);
+                        if let Some(v) = guard.volumes.iter().find(|v| v.name == name) {
+                            (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "Name": v.name,
+                                    "Driver": v.driver,
+                                    "Mountpoint": format!("/var/lib/docker/volumes/{}/_data", v.name),
+                                    "CreatedAt": "2026-12-01T00:00:00Z",
+                                    "Labels": v.labels,
+                                    "Scope": "local",
+                                    "Options": {},
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "404 Not Found",
+                                "application/json",
+                                json!({"message": format!("no such volume: {name}")}).to_string(),
+                            )
+                        }
+                    }
                     ("POST", "volumes/create") => {
                         let payload: Value = serde_json::from_slice(body_bytes).unwrap_or_default();
                         let name = payload
@@ -1049,6 +1076,7 @@ async fn class1_bind_mount_fail_closed_empty_roots_outside_root_and_symlink_esca
                 spec_sha256: spec_sha.clone(),
                 spec: bind_spec.clone(),
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1081,6 +1109,7 @@ async fn class1_bind_mount_fail_closed_empty_roots_outside_root_and_symlink_esca
                 spec_sha256: escape_sha,
                 spec: escape_spec,
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx2,
             &streams2,
@@ -1290,6 +1319,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
                     secret: Zeroizing::new("stack_reg_secret".to_owned()),
                     tls_verify: true,
                 }],
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1354,6 +1384,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
                 spec_sha256: spec_sha.clone(),
                 spec: spec.clone(),
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1389,6 +1420,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
                 spec_sha256: scaled_sha.clone(),
                 spec: scaled_spec,
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1468,6 +1500,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
                 spec_sha256: spec_sha.clone(),
                 spec,
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1788,6 +1821,7 @@ async fn class2_ssrf_unauth_mismatched_auth_and_label_poisoning_regressions() {
                     spec_sha256: sha,
                     spec: bad_spec,
                     registries: Vec::new(),
+                    allow_existing_volumes: false,
                 },
                 tx.clone(),
                 &streams,
@@ -1922,6 +1956,7 @@ async fn class2_ssrf_unauth_mismatched_auth_and_label_poisoning_regressions() {
                 spec_sha256: poison_sha,
                 spec: poison_stack,
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,
@@ -1963,6 +1998,7 @@ async fn class2_ssrf_unauth_mismatched_auth_and_label_poisoning_regressions() {
                 spec_sha256: sec_sha,
                 spec: sec_spec,
                 registries: Vec::new(),
+                allow_existing_volumes: false,
             },
             tx.clone(),
             &streams,

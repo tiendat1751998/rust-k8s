@@ -32,6 +32,8 @@ use k8s_agent::sysops::SysOpsBinOverrides;
 use k8s_agent::sysops::firewall::{
     parse_iptables_rules, parse_nft_ruleset, parse_ufw_status_numbered,
 };
+#[cfg(feature = "test-support")]
+use k8s_agent::sysops::nginx::inspect_ssl_cert_pem_path_in_roots;
 use k8s_agent::sysops::nginx::{inspect_ssl_cert_pem_path, parse_nginx_vhost_directives};
 use k8s_agent::sysops::packages::parse_apt_upgradable;
 use k8s_agent::sysops::process::{is_protected_process_comm, sanitize_process_name};
@@ -391,28 +393,54 @@ fn nginx_ssl_cert_scanner_uses_real_rcgen_x509_and_never_reads_private_keys() {
     fs::write(&cert_path, &ca.cert_pem).unwrap();
     fs::write(&key_path, ca.key_pem.as_bytes()).unwrap();
 
-    let status = inspect_ssl_cert_pem_path(&cert_path.to_string_lossy(), Utc::now());
-    assert_eq!(status.status, NginxCertHealthStatus::Ok);
-    assert!(status.days_remaining.unwrap() >= 43);
-    assert!(
-        status
-            .subject
-            .as_deref()
-            .unwrap()
-            .contains("app.example.com")
-    );
-
-    // Even if misconfigured to point at a private key file, scanner MUST refuse it as Invalid.
-    let key_status = inspect_ssl_cert_pem_path(&key_path.to_string_lossy(), Utc::now());
-    assert_eq!(key_status.status, NginxCertHealthStatus::Invalid);
-    assert!(key_status.subject.is_none());
-
-    // Missing file reports Missing.
+    // SEC-P0-1: Default scanner enforces ALLOWED_NGINX_CERT_INSPECT_ROOTS and returns uniform Invalid
+    // for paths outside allowed roots (zero existence oracle for both existing & missing paths).
+    let out_of_root = inspect_ssl_cert_pem_path(&cert_path.to_string_lossy(), Utc::now());
+    assert_eq!(out_of_root.status, NginxCertHealthStatus::Invalid);
+    assert!(out_of_root.subject.is_none());
     let missing = inspect_ssl_cert_pem_path(
         &dir.path().join("nonexistent.pem").to_string_lossy(),
         Utc::now(),
     );
-    assert_eq!(missing.status, NginxCertHealthStatus::Missing);
+    assert_eq!(missing.status, NginxCertHealthStatus::Invalid);
+
+    // With injectable test roots, valid rcgen PEM parses cleanly while private keys & missing files fail as Invalid.
+    #[cfg(feature = "test-support")]
+    {
+        let roots = [dir.path()];
+        let status = inspect_ssl_cert_pem_path_in_roots(
+            &cert_path.to_string_lossy(),
+            Utc::now(),
+            &roots,
+            &roots,
+        );
+        assert_eq!(status.status, NginxCertHealthStatus::Ok);
+        assert!(status.days_remaining.unwrap() >= 43);
+        assert!(
+            status
+                .subject
+                .as_deref()
+                .unwrap()
+                .contains("app.example.com")
+        );
+
+        let key_status = inspect_ssl_cert_pem_path_in_roots(
+            &key_path.to_string_lossy(),
+            Utc::now(),
+            &roots,
+            &roots,
+        );
+        assert_eq!(key_status.status, NginxCertHealthStatus::Invalid);
+        assert!(key_status.subject.is_none());
+
+        let missing_in_root = inspect_ssl_cert_pem_path_in_roots(
+            &dir.path().join("nonexistent.pem").to_string_lossy(),
+            Utc::now(),
+            &roots,
+            &roots,
+        );
+        assert_eq!(missing_in_root.status, NginxCertHealthStatus::Invalid);
+    }
 }
 
 #[tokio::test]
@@ -888,14 +916,14 @@ fn main() {{
     ));
     assert_eq!(fs::read_to_string(&vhost_path).unwrap(), v1_content);
 
-    // 3. Apply broken syntax -> nginx -t fails -> automatic byte-for-byte rollback, NO reload!
+    // 3. Apply vhost that passes AST allowlist yet fails `nginx -t` -> automatic byte-for-byte rollback, NO reload!
     let broken_resp = disp
         .handle_command(
             0,
             AgentCommand::ApplyHostNginxVhost(ApplyHostNginxVhostRequest {
                 name: "app.conf".into(),
                 layout: Some(NginxVhostLayout::SitesAvailable),
-                content: "server { BROKEN_SYNTAX }\n".into(),
+                content: "# BROKEN_SYNTAX\nserver { listen 80; }\n".into(),
                 enabled: false,
                 expected_sha256: Some(v1_sha.clone()),
             }),
@@ -922,7 +950,7 @@ fn main() {{
             AgentCommand::ApplyHostNginxVhost(ApplyHostNginxVhostRequest {
                 name: "bad-new.conf".into(),
                 layout: Some(NginxVhostLayout::SitesAvailable),
-                content: "server { BROKEN_SYNTAX }\n".into(),
+                content: "# BROKEN_SYNTAX\nserver { listen 80; }\n".into(),
                 enabled: true,
                 expected_sha256: None,
             }),

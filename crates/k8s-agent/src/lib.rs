@@ -17,6 +17,7 @@ pub mod docker_ops;
 pub mod docker_resources;
 #[cfg(any(unix, test, feature = "test-support"))]
 pub mod docker_stacks;
+pub(crate) mod docker_volume_policy;
 pub mod git_deploy;
 pub mod health;
 pub mod host_files;

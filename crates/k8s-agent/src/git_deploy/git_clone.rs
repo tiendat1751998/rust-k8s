@@ -78,11 +78,13 @@ pub(crate) enum ValidatedGitTarget {
     Https {
         url: String,
         origin_prefix: String,
+        host: String,
+        port: u16,
+        is_ip_literal: bool,
+        resolved_addrs: Vec<std::net::IpAddr>,
     },
     #[cfg(any(test, feature = "test-support"))]
-    LocalBareTestRepo {
-        path: String,
-    },
+    LocalBareTestRepo { path: String },
 }
 
 pub(crate) fn git_program(cfg: &GitDeployConfig) -> &str {
@@ -147,6 +149,7 @@ pub(crate) async fn validate_git_repo_url(
     #[cfg(not(any(test, feature = "test-support")))]
     let skip_dns = false;
 
+    let mut resolved_addrs: Vec<std::net::IpAddr> = Vec::new();
     if !skip_dns && validated.ip.is_none() {
         let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
             GIT_DEPLOY_DNS_TIMEOUT,
@@ -166,18 +169,32 @@ pub(crate) async fn validate_git_repo_url(
             })
         })?
         .collect();
-        validate_resolved_addrs(&addrs, &cfg.allow_private_git_cidrs).map_err(|err| {
-            Box::new(AgentResponse::Error {
-                code: ErrorCode::InvalidInput,
-                message: err.to_string(),
-            })
-        })?;
+        let validated_addrs = validate_resolved_addrs(&addrs, &cfg.allow_private_git_cidrs)
+            .map_err(|err| {
+                Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: err.to_string(),
+                })
+            })?;
+        for sa in validated_addrs {
+            let ip = sa.ip();
+            if !resolved_addrs.contains(&ip) {
+                resolved_addrs.push(ip);
+                if resolved_addrs.len() >= 8 {
+                    break;
+                }
+            }
+        }
     }
 
     let origin_prefix = format!("{}/", validated.url.origin().ascii_serialization());
     Ok(ValidatedGitTarget::Https {
         url: validated.url.to_string(),
         origin_prefix,
+        host: validated.host,
+        port: validated.port,
+        is_ip_literal: validated.ip.is_some(),
+        resolved_addrs,
     })
 }
 
@@ -232,12 +249,21 @@ pub(crate) async fn clone_repo_hardened(
     .map_err(|e| internal_err(format!("clone dir join failed: {e}")))??;
 
     let work_dir = clone_parent.path().join("repo");
-    let (target_url, origin_prefix, allow_local_file) = match &target {
-        ValidatedGitTarget::Https { url, origin_prefix } => {
-            (url.as_str(), Some(origin_prefix.as_str()), false)
+    let (target_url, origin_prefix, dns_pin, allow_local_file) = match &target {
+        ValidatedGitTarget::Https {
+            url,
+            origin_prefix,
+            host,
+            port,
+            is_ip_literal,
+            resolved_addrs,
+        } => {
+            let pin = (!*is_ip_literal && !resolved_addrs.is_empty())
+                .then(|| format_git_curlopt_resolve(host, *port, resolved_addrs));
+            (url.as_str(), Some(origin_prefix.as_str()), pin, false)
         }
         #[cfg(any(test, feature = "test-support"))]
-        ValidatedGitTarget::LocalBareTestRepo { path } => (path.as_str(), None, true),
+        ValidatedGitTarget::LocalBareTestRepo { path } => (path.as_str(), None, None, true),
     };
 
     let mut args = hardened_git_base_args(allow_local_file);
@@ -260,6 +286,7 @@ pub(crate) async fn clone_repo_hardened(
         cfg,
         clone_parent.path(),
         origin_prefix,
+        dns_pin.as_deref(),
         deploy_username,
         deploy_token,
         allow_local_file,
@@ -301,7 +328,15 @@ pub(crate) async fn clone_repo_hardened(
             "--detach".to_owned(),
             sha.to_owned(),
         ]);
-        let co_env = build_git_env(cfg, clone_parent.path(), None, None, None, allow_local_file);
+        let co_env = build_git_env(
+            cfg,
+            clone_parent.path(),
+            None,
+            None,
+            None,
+            None,
+            allow_local_file,
+        );
         let co_budget = remaining_before_deadline(deadline, "git checkout")?;
         let co_out = run_command_bounded(
             git_bin,
@@ -338,7 +373,15 @@ pub(crate) async fn clone_repo_hardened(
         "rev-parse".to_owned(),
         "HEAD".to_owned(),
     ]);
-    let rev_env = build_git_env(cfg, clone_parent.path(), None, None, None, allow_local_file);
+    let rev_env = build_git_env(
+        cfg,
+        clone_parent.path(),
+        None,
+        None,
+        None,
+        None,
+        allow_local_file,
+    );
     let rev_budget = remaining_before_deadline(deadline, "git rev-parse")?;
     let rev_out = run_command_bounded(
         git_bin,
@@ -402,10 +445,69 @@ fn hardened_git_base_args(allow_local_file: bool) -> Vec<String> {
     ]
 }
 
+/// Formats a curl `CURLOPT_RESOLVE` permanent DNS-pinning string (`<host>:<port>:<ip1>,<ip2>`),
+/// omitting `+` so libcurl pins DNS for the entire process lifetime and wrapping IPv6 literals in `[...]`.
+pub fn format_git_curlopt_resolve(host: &str, port: u16, addrs: &[std::net::IpAddr]) -> String {
+    let joined = addrs
+        .iter()
+        .take(8)
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{host}:{port}:{joined}")
+}
+
+/// Builds deterministic `GIT_CONFIG_*` entries in strict order:
+/// 0 (only when `deploy_token` present): `http.<origin>.extraHeader` = `Authorization: Basic ...`
+/// next (when non-IP host & validated IPs present): `http.curloptResolve` = `<host>:<port>:<ips>`
+/// next: `http.followRedirects` = `false`
+pub fn build_git_config_env_entries(
+    origin_prefix: Option<&str>,
+    curlopt_resolve: Option<&str>,
+    deploy_username: Option<&str>,
+    deploy_token: Option<&SecretString>,
+) -> Vec<(String, Zeroizing<String>)> {
+    let mut pairs: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(3);
+    if let (Some(tok), Some(origin)) = (deploy_token, origin_prefix) {
+        let user = deploy_username.unwrap_or("x-access-token");
+        let pair = Zeroizing::new(format!("{user}:{}", tok.expose_secret()));
+        let b64 = Zeroizing::new(B64.encode(pair.as_bytes()));
+        pairs.push((
+            format!("http.{origin}.extraHeader"),
+            Zeroizing::new(format!("Authorization: Basic {}", b64.as_str())),
+        ));
+    }
+    if let Some(resolve_val) = curlopt_resolve {
+        pairs.push((
+            "http.curloptResolve".to_owned(),
+            Zeroizing::new(resolve_val.to_owned()),
+        ));
+    }
+    pairs.push((
+        "http.followRedirects".to_owned(),
+        Zeroizing::new("false".to_owned()),
+    ));
+
+    let mut out = Vec::with_capacity(1 + pairs.len() * 2);
+    out.push((
+        "GIT_CONFIG_COUNT".to_owned(),
+        Zeroizing::new(pairs.len().to_string()),
+    ));
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        out.push((format!("GIT_CONFIG_KEY_{idx}"), Zeroizing::new(k)));
+        out.push((format!("GIT_CONFIG_VALUE_{idx}"), v));
+    }
+    out
+}
+
 fn build_git_env(
     cfg: &GitDeployConfig,
     home_dir: &Path,
     origin_prefix: Option<&str>,
+    curlopt_resolve: Option<&str>,
     deploy_username: Option<&str>,
     deploy_token: Option<&SecretString>,
     allow_local_file: bool,
@@ -443,23 +545,12 @@ fn build_git_env(
     #[cfg(not(windows))]
     let _ = cfg;
 
-    if let (Some(tok), Some(origin)) = (deploy_token, origin_prefix) {
-        let user = deploy_username.unwrap_or("x-access-token");
-        let pair = Zeroizing::new(format!("{user}:{}", tok.expose_secret()));
-        let b64 = Zeroizing::new(B64.encode(pair.as_bytes()));
-        env.push((
-            "GIT_CONFIG_COUNT".to_owned(),
-            Zeroizing::new("1".to_owned()),
-        ));
-        env.push((
-            "GIT_CONFIG_KEY_0".to_owned(),
-            Zeroizing::new(format!("http.{origin}.extraHeader")),
-        ));
-        env.push((
-            "GIT_CONFIG_VALUE_0".to_owned(),
-            Zeroizing::new(format!("Authorization: Basic {}", b64.as_str())),
-        ));
-    }
+    env.extend(build_git_config_env_entries(
+        origin_prefix,
+        curlopt_resolve,
+        deploy_username,
+        deploy_token,
+    ));
     env
 }
 

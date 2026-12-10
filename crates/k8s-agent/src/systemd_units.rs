@@ -187,8 +187,11 @@ async fn run_bounded_systemctl(
     args: &[&str],
 ) -> Result<String, (ErrorCode, String)> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args).env_clear();
+    for (k, v) in crate::config::collect_minimal_systemd_env() {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

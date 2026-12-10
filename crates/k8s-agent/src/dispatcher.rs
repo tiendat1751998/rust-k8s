@@ -366,6 +366,10 @@ impl AgentDispatcher {
         } else {
             None
         };
+        let docker_compose = DockerComposeRunner::from_agent_config_with_docker(
+            config,
+            Some(Arc::new(docker.clone())),
+        );
         let git_deploy = GitDeployService::from_agent_config(config, docker.clone());
         let db_ops = DbOpsService::from_agent_config(config, docker.clone(), aws_creds.clone());
         Self {
@@ -414,7 +418,7 @@ impl AgentDispatcher {
                 crate::host_files::HostFileJail::from_agent_config(config),
             ),
             sysops: HostSysOpsService::from_agent_config(config),
-            docker_compose: DockerComposeRunner::from_agent_config(config),
+            docker_compose,
             git_deploy,
             db_ops,
             #[cfg(any(test, feature = "test-support"))]
@@ -871,6 +875,7 @@ impl CommandHandler for AgentDispatcher {
                 spec_sha256,
                 spec,
                 registries,
+                allow_existing_volumes,
             } => {
                 self.docker
                     .deploy_docker_stack(
@@ -879,6 +884,7 @@ impl CommandHandler for AgentDispatcher {
                         spec,
                         registries,
                         &self.backup_cfg.allowed_volume_roots,
+                        allow_existing_volumes,
                     )
                     .await
             }

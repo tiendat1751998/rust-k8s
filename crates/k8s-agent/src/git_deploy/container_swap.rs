@@ -17,6 +17,7 @@ pub(crate) struct AppSwapParams<'a> {
     pub(crate) preserve_existing_ports_if_none: bool,
     pub(crate) target_port: Option<u16>,
     pub(crate) host_port: Option<u16>,
+    pub(crate) allow_privileged_ports: bool,
     pub(crate) secrets: &'a [String],
 }
 
@@ -48,6 +49,18 @@ pub(crate) async fn swap_app_container_zero_downtime(
     use crate::docker_container_ops::build_recreate_backup_name;
     use crate::docker_ops::unix::DOCKER_TIMEOUT;
     use crate::docker_stacks::verify_host_config_invariants;
+
+    if let Some(hp) = params.host_port
+        && hp < 1024
+        && !params.allow_privileged_ports
+    {
+        return Err(AppSwapFailure {
+            reason: format!(
+                "host_port {hp} (< 1024) requires explicit allow_privileged_ports=true"
+            ),
+            rolled_back: false,
+        });
+    }
 
     let Some(docker) = docker_ops.client() else {
         return Err(AppSwapFailure {
@@ -142,6 +155,33 @@ pub(crate) async fn swap_app_container_zero_downtime(
             exposed_ports.insert(k.clone(), HashMap::new());
         }
         port_bindings = old_pb;
+    }
+
+    if !params.allow_privileged_ports {
+        for bindings in port_bindings.values().flatten() {
+            for pb in bindings {
+                if let Some(raw_hp) = pb.host_port.as_deref() {
+                    let trimmed = raw_hp.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed_hp = trimmed.parse::<u16>().map_err(|_| AppSwapFailure {
+                        reason: format!(
+                            "host_port '{trimmed}' is invalid and requires explicit port override"
+                        ),
+                        rolled_back: false,
+                    })?;
+                    if parsed_hp < 1024 {
+                        return Err(AppSwapFailure {
+                            reason: format!(
+                                "preserved host_port {parsed_hp} (< 1024) requires explicit allow_privileged_ports=true"
+                            ),
+                            rolled_back: false,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     let host_config = HostConfig {
@@ -413,6 +453,7 @@ pub(crate) async fn swap_app_container_zero_downtime(
         preserve_existing_ports_if_none,
         target_port,
         host_port,
+        allow_privileged_ports,
         secrets,
     } = params;
     let _ = (
@@ -421,8 +462,18 @@ pub(crate) async fn swap_app_container_zero_downtime(
         preserve_existing_env_if_empty,
         preserve_existing_ports_if_none,
         target_port,
-        host_port,
     );
+    if let Some(hp) = host_port
+        && hp < 1024
+        && !allow_privileged_ports
+    {
+        return Err(AppSwapFailure {
+            reason: format!(
+                "host_port {hp} (< 1024) requires explicit allow_privileged_ports=true"
+            ),
+            rolled_back: false,
+        });
+    }
     Err(AppSwapFailure {
         reason: scrub_deploy_text(
             &format!(

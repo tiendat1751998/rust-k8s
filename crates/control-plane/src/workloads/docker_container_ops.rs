@@ -396,6 +396,7 @@ pub async fn create_docker_container(
         ports: req.ports,
         mounts: req.mounts,
         allow_bind_mounts: has_binds,
+        allow_existing_volumes: false,
         network: req.network,
         extra_networks: req.extra_networks,
         cmd: req.cmd,
@@ -572,6 +573,7 @@ pub async fn recreate_docker_container(
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
+        allow_existing_volumes: false,
         registry,
     };
     wire_req.validate()?;

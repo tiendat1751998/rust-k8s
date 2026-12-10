@@ -36,10 +36,53 @@ const PERMANENT_DENIED_PATHS: &[&str] = &[
     "/etc/k8s-agent",
     "/var/lib/k8s-agent",
     "/root/.ssh",
+    "/etc/cron.d",
+    "/etc/crontab",
+    "/etc/cron.daily",
+    "/etc/cron.hourly",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/etc/systemd/system",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/profile.d",
+    "/etc/profile",
+    "/etc/pam.d",
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d",
+    "/etc/kubernetes",
+    "/etc/ssl/private",
+    "/var/spool/cron",
+    "/etc/init.d",
+    "/lib/systemd/system",
 ];
 
-/// Glob-prefix permanent denylist blocking backup/temp siblings (e.g. `/etc/shadow.bak`, `/etc/shadow~`, `/etc/sudoers.rpmsave`).
-const PERMANENT_DENIED_PATH_PREFIXES: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers"];
+/// Glob-prefix permanent denylist blocking backup/temp siblings (e.g. `/etc/shadow.bak`, `/etc/crontab~`, `/etc/ssh/sshd_config.rpmsave`).
+const PERMANENT_DENIED_PATH_PREFIXES: &[&str] = &[
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/crontab",
+    "/etc/ld.so.preload",
+    "/etc/ssh/sshd_config",
+];
+
+/// Backup/editor suffixes stripped iteratively before secret/key filename matching.
+const DENIED_BACKUP_SUFFIXES: &[&str] = &[
+    ".bak",
+    ".old",
+    ".orig",
+    "~",
+    ".swp",
+    ".swo",
+    ".tmp",
+    ".rpmsave",
+    ".rpmnew",
+    ".1",
+    ".backup",
+    ".dpkg-old",
+];
 
 #[cfg(windows)]
 const WINDOWS_DENIED_PATHS: &[&str] = &[
@@ -576,14 +619,54 @@ fn is_denied_filename(name: &str) -> bool {
     if lower.starts_with(TEMP_FILE_PREFIX) {
         return true;
     }
-    let stem = lower.strip_suffix(".bak").unwrap_or(lower.as_str());
+    let mut stem = lower.as_str();
+    let mut stripped_vim_swap = false;
+    loop {
+        let mut stripped = false;
+        for suffix in DENIED_BACKUP_SUFFIXES {
+            if let Some(next) = stem.strip_suffix(suffix) {
+                if matches!(*suffix, ".swp" | ".swo") {
+                    stripped_vim_swap = true;
+                }
+                stem = next;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if matches_denied_secret_stem(stem) {
+        return true;
+    }
+    if stripped_vim_swap
+        && let Some(unprefixed) = stem.strip_prefix('.')
+        && matches_denied_secret_stem(unprefixed)
+    {
+        return true;
+    }
+    false
+}
+
+fn matches_denied_secret_stem(stem: &str) -> bool {
     stem == "secrets.env"
+        || stem == ".env"
+        || stem.starts_with(".env.")
+        || stem == "admin.conf"
+        || stem == "kubeconfig"
+        || stem == "authorized_keys"
+        || stem == ".pgpass"
+        || stem == ".netrc"
+        || stem.ends_with(".pem")
         || stem.ends_with(".key")
         || stem.ends_with(".p12")
         || stem.ends_with(".pfx")
         || (stem.starts_with("ssh_host_") && stem.ends_with("_key"))
         || stem.starts_with("id_rsa")
         || stem.starts_with("id_ed25519")
+        || stem.starts_with("id_ecdsa")
+        || stem.starts_with("id_dsa")
 }
 
 fn check_no_denied_components(rel: &Path) -> Result<(), HostFileError> {

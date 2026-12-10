@@ -21,11 +21,16 @@ use zeroize::Zeroizing;
 use crate::backup::path_jail::validate_contained_path;
 use crate::config::git_deploy::{DEFAULT_DEPLOY_DOCKER_BIN, GitDeployConfig};
 use crate::docker_ops::{
-    extract_compose_image_registry_host, map_path_jail_err, truncate_utf8_bytes,
+    DockerOps, extract_compose_image_registry_host, map_path_jail_err, truncate_utf8_bytes,
     validate_registry_auth, validate_registry_ssrf,
 };
+use crate::docker_volume_policy::{
+    NamedVolumeVerifyMode, resolve_compose_volume_names, verify_named_volumes_with_docker_ops,
+};
 
-pub use super::dockerfile_guard::extract_dockerfile_from_images;
+pub use super::dockerfile_guard::{
+    extract_dockerfile_from_images, extract_dockerfile_from_images_for_network,
+};
 use super::git_clone::remaining_before_deadline;
 use super::process::{
     combine_logs, ensure_dir_0700_no_symlink, io_err, read_regular_file_bounded,
@@ -338,7 +343,8 @@ pub(crate) async fn build_dockerfile_image(
             message: format!("dockerfile read join failed: {e}"),
         })
     })??;
-    let from_images = extract_dockerfile_from_images(&dockerfile_src)?;
+    let from_images =
+        extract_dockerfile_from_images_for_network(&dockerfile_src, cfg.build_network)?;
     for img in &from_images {
         let host = extract_compose_image_registry_host(img).map_err(|msg| {
             Box::new(AgentResponse::Error {
@@ -363,6 +369,9 @@ pub(crate) async fn build_dockerfile_image(
 
     let mut args = vec![
         "build".to_owned(),
+        format!("--network={}", cfg.build_network.as_docker_flag_value()),
+        "--add-host=host.docker.internal:0.0.0.0".to_owned(),
+        "--add-host=metadata.google.internal:0.0.0.0".to_owned(),
         "-t".to_owned(),
         image_tag.to_owned(),
         "-f".to_owned(),
@@ -374,7 +383,12 @@ pub(crate) async fn build_dockerfile_image(
     }
     args.push(context_abs.to_string_lossy().into_owned());
 
-    let extra_env = docker_cfg.env_vars();
+    let mut extra_env = docker_cfg.env_vars();
+    extra_env.push(("DOCKER_BUILDKIT".to_owned(), Zeroizing::new("1".to_owned())));
+    extra_env.push((
+        "BUILDKIT_PROGRESS".to_owned(),
+        Zeroizing::new("plain".to_owned()),
+    ));
     let build_budget = remaining_before_deadline(deadline, "docker build")?;
     let out = run_command_bounded(
         docker_program(cfg),
@@ -396,6 +410,7 @@ pub(crate) async fn build_dockerfile_image(
 }
 
 pub(crate) struct ComposeDeployOpts<'a> {
+    pub(crate) docker: &'a DockerOps,
     pub(crate) docker_sock_path: &'a Path,
     pub(crate) allowed_volume_roots: &'a [PathBuf],
     pub(crate) slug: &'a str,
@@ -415,6 +430,7 @@ pub(crate) async fn deploy_compose_from_clone(
     opts: ComposeDeployOpts<'_>,
 ) -> Result<(bool, i32, String, bool), Box<AgentResponse>> {
     let ComposeDeployOpts {
+        docker,
         docker_sock_path,
         allowed_volume_roots,
         slug,
@@ -493,6 +509,20 @@ pub(crate) async fn deploy_compose_from_clone(
         validate_registry_ssrf(host).await?;
     }
 
+    let project_name = format!("{DEPLOY_IMAGE_PREFIX}{slug}");
+    let effective_vols = resolve_compose_volume_names(&project_name, &report.named_volumes);
+    if !effective_vols.is_empty() {
+        verify_named_volumes_with_docker_ops(
+            Some(docker),
+            &effective_vols,
+            false,
+            Some(&project_name),
+            NamedVolumeVerifyMode::CreateOrDeploy,
+        )
+        .await
+        .map_err(|(code, message)| Box::new(AgentResponse::Error { code, message }))?;
+    }
+
     let apps_dir = cfg.apps_dir.clone();
     let slug_owned = slug.to_owned();
     let src_dir = clone_repo_dir.to_path_buf();
@@ -518,7 +548,6 @@ pub(crate) async fn deploy_compose_from_clone(
     })??;
 
     let compose_file = app_dir.join(compose_rel_path);
-    let project_name = format!("{DEPLOY_IMAGE_PREFIX}{slug}");
     let args = vec![
         "compose".to_owned(),
         "-p".to_owned(),

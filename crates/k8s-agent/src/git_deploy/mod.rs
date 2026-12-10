@@ -252,6 +252,7 @@ impl GitDeployService {
                 preserve_existing_ports_if_none: false,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                allow_privileged_ports: req.allow_privileged_ports,
                 secrets: ctx.secrets,
             },
         )
@@ -314,6 +315,7 @@ impl GitDeployService {
         let (ok, exit_code, compose_log, comp_trunc) = match deploy_compose_from_clone(
             &self.cfg,
             ComposeDeployOpts {
+                docker: &self.docker,
                 docker_sock_path: &self.docker_sock_path,
                 allowed_volume_roots: &self.allowed_volume_roots,
                 slug: &req.slug,
@@ -393,6 +395,7 @@ impl GitDeployService {
                 preserve_existing_ports_if_none: true,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                allow_privileged_ports: false,
                 secrets: &secrets,
             },
         )

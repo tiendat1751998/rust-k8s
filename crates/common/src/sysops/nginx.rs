@@ -399,6 +399,7 @@ impl ApplyHostNginxVhostRequest {
                 "nginx vhost content must be 1..={MAX_NGINX_VHOST_BYTES} non-NUL bytes"
             )));
         }
+        super::nginx_validate::validate_nginx_vhost_content(&self.content)?;
         if let Some(ref sha) = self.expected_sha256 {
             validate_sha256_hex(sha)?;
         }

@@ -120,6 +120,7 @@ pub fn validate_deploy_env_entry(
             target_port: None,
             host_port: None,
             allow_bind_mounts: false,
+            allow_privileged_ports: false,
             deploy_username: None,
             deploy_token: None,
             registries: Vec::new(),

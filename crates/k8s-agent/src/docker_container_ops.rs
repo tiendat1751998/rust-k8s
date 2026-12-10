@@ -1,6 +1,6 @@
 //! `bollard 0.18` standalone container create & atomic pull-before-stop recreate with automatic rollback.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +42,7 @@ const MAX_DOCKER_CONTAINER_NAME_LEN: usize = 63;
 const RECREATE_HEX_LEN: usize = 8;
 const DOCKER_DEFAULT_NETWORK_MODE: &str = "default";
 const DOCKER_BRIDGE_NETWORK_NAME: &str = "bridge";
+const DOCKER_LOCAL_VOLUME_DRIVER: &str = "local";
 
 /// Creates (and optionally starts) a hardened non-privileged standalone container via `bollard`.
 pub(crate) async fn create_container(
@@ -295,6 +296,12 @@ pub(crate) async fn recreate_container(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Err(resp) =
+        verify_named_volumes_local_no_options(docker, &snapshot.orig_name, &snapshot.named_volumes)
+            .await
+    {
+        return *resp;
+    }
 
     // Step 2: Validate image syntax; if pulling, enforce registry SSRF + auth and pull BEFORE stopping original (0s downtime if pull fails!).
     let image_host = match extract_image_registry_host(&snapshot.target_image) {
@@ -523,6 +530,7 @@ struct RecreateSnapshot {
     target_image: String,
     new_cfg: Config<String>,
     secondary_networks: Vec<(String, EndpointSettings)>,
+    named_volumes: BTreeSet<String>,
 }
 
 fn build_recreate_snapshot(
@@ -572,7 +580,7 @@ fn build_recreate_snapshot(
         .ok_or_else(|| Box::new(invalid_in("container has no image configured")))?;
 
     let mut host_config = inspected.host_config.unwrap_or_default();
-    validate_recreate_host_config(
+    let named_volumes = validate_recreate_host_config(
         &orig_name,
         &host_config,
         inspected.mounts.as_deref(),
@@ -642,6 +650,7 @@ fn build_recreate_snapshot(
         target_image,
         new_cfg,
         secondary_networks,
+        named_volumes,
     })
 }
 
@@ -667,56 +676,232 @@ fn sanitize_endpoint_settings(
     }
 }
 
+fn forbidden_mount(name: &str, detail: &str) -> Box<AgentResponse> {
+    Box::new(AgentResponse::Error {
+        code: ErrorCode::Forbidden,
+        message: format!("container '{name}': {detail}"),
+    })
+}
+
+fn is_path_like_mount_source(src: &str) -> bool {
+    src.starts_with('/')
+        || src.starts_with('.')
+        || src.starts_with('~')
+        || src.contains('/')
+        || src.contains('\\')
+}
+
+fn split_legacy_bind_source(spec: &str) -> Option<&str> {
+    let bytes = spec.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return spec[2..].find(':').map(|rel| &spec[..2 + rel]);
+    }
+    spec.split_once(':').map(|(src, _)| src)
+}
+
 fn validate_recreate_host_config(
     name: &str,
     host_config: &HostConfig,
     inspected_mounts: Option<&[bollard::models::MountPoint]>,
     allow_bind_mounts: bool,
     allowed_volume_roots: &[PathBuf],
-) -> Result<(), Box<AgentResponse>> {
+) -> Result<BTreeSet<String>, Box<AgentResponse>> {
     verify_host_config_invariants(name, host_config)?;
     verify_extended_host_config_security(name, host_config)?;
 
     let check_bind = |src: &str| -> Result<(), Box<AgentResponse>> {
         if !allow_bind_mounts {
-            return Err(Box::new(AgentResponse::Error {
-                code: ErrorCode::Forbidden,
-                message: format!(
-                    "container '{name}' uses bind mount '{src}'; admin allow_bind_mounts approval is required to recreate"
+            return Err(forbidden_mount(
+                name,
+                &format!(
+                    "uses bind mount '{src}'; admin allow_bind_mounts approval is required to recreate"
                 ),
-            }));
+            ));
         }
         verify_bind_source_contained(name, src, allowed_volume_roots)?;
         Ok(())
     };
 
-    // Check HostConfig.mounts bind sources
+    let mut named_volumes = BTreeSet::new();
+
+    // Exhaustively validate HostConfig.mounts (fail closed on unsupported/unspecified mount types and volume driver overrides).
     if let Some(ref mounts) = host_config.mounts {
         for m in mounts {
-            if m.typ == Some(MountTypeEnum::BIND) {
-                check_bind(m.source.as_deref().unwrap_or(""))?;
+            match m.typ {
+                Some(MountTypeEnum::BIND) => {
+                    check_bind(m.source.as_deref().unwrap_or(""))?;
+                }
+                Some(MountTypeEnum::TMPFS) => {}
+                Some(MountTypeEnum::VOLUME) => {
+                    if let Some(ref vo) = m.volume_options
+                        && let Some(ref dc) = vo.driver_config
+                    {
+                        if dc.options.as_ref().is_some_and(|opts| !opts.is_empty()) {
+                            return Err(forbidden_mount(
+                                name,
+                                "volume mount with custom driver_config.options is forbidden",
+                            ));
+                        }
+                        if dc
+                            .name
+                            .as_deref()
+                            .is_some_and(|d| !d.is_empty() && d != DOCKER_LOCAL_VOLUME_DRIVER)
+                        {
+                            return Err(forbidden_mount(
+                                name,
+                                "volume mount with non-local driver_config.name is forbidden",
+                            ));
+                        }
+                    }
+                    if let Some(src) = m.source.as_deref().filter(|s| !s.is_empty()) {
+                        if is_path_like_mount_source(src) || !is_valid_docker_name(src) {
+                            return Err(forbidden_mount(
+                                name,
+                                &format!("volume mount source '{src}' is not a safe named volume"),
+                            ));
+                        }
+                        named_volumes.insert(src.to_owned());
+                    }
+                }
+                Some(MountTypeEnum::NPIPE | MountTypeEnum::CLUSTER | MountTypeEnum::EMPTY)
+                | None => {
+                    return Err(forbidden_mount(
+                        name,
+                        &format!(
+                            "unsupported or unspecified mount type {:?} is forbidden",
+                            m.typ
+                        ),
+                    ));
+                }
             }
         }
     }
-    // Check legacy HostConfig.binds (`host_src:container_dst[:opts]`)
+
+    // Check legacy HostConfig.binds (`host_src:container_dst[:opts]` or `volume_name:container_dst[:opts]`).
     if let Some(ref binds) = host_config.binds {
         for b in binds {
-            let src = b.split(':').next().unwrap_or("");
-            if src.starts_with('/')
-                || src.starts_with('.')
-                || src.contains('/')
-                || src.contains('\\')
-            {
+            let Some(src) = split_legacy_bind_source(b).filter(|s| !s.is_empty()) else {
+                return Err(forbidden_mount(
+                    name,
+                    "malformed legacy HostConfig.Binds entry is forbidden",
+                ));
+            };
+            if is_path_like_mount_source(src) {
                 check_bind(src)?;
+            } else {
+                if !is_valid_docker_name(src) {
+                    return Err(forbidden_mount(
+                        name,
+                        &format!("invalid named volume '{src}' in HostConfig.Binds"),
+                    ));
+                }
+                named_volumes.insert(src.to_owned());
             }
         }
     }
-    // Check runtime MountPoints reported by inspect
+
+    // Exhaustively validate runtime MountPoints reported by inspect.
     if let Some(mps) = inspected_mounts {
         for mp in mps {
-            if mp.typ == Some(MountPointTypeEnum::BIND) {
-                check_bind(mp.source.as_deref().unwrap_or(""))?;
+            match mp.typ {
+                Some(MountPointTypeEnum::BIND) => {
+                    check_bind(mp.source.as_deref().unwrap_or(""))?;
+                }
+                Some(MountPointTypeEnum::TMPFS) => {}
+                Some(MountPointTypeEnum::VOLUME) => {
+                    if mp
+                        .driver
+                        .as_deref()
+                        .is_some_and(|d| !d.is_empty() && d != DOCKER_LOCAL_VOLUME_DRIVER)
+                    {
+                        return Err(forbidden_mount(
+                            name,
+                            "inspected volume mount with non-local driver is forbidden",
+                        ));
+                    }
+                    match mp.name.as_deref().filter(|s| !s.is_empty()) {
+                        Some(vol_name) => {
+                            if is_path_like_mount_source(vol_name)
+                                || !is_valid_docker_name(vol_name)
+                            {
+                                return Err(forbidden_mount(
+                                    name,
+                                    &format!("inspected volume name '{vol_name}' is invalid"),
+                                ));
+                            }
+                            named_volumes.insert(vol_name.to_owned());
+                        }
+                        None if mp.source.as_deref().is_some_and(|s| !s.is_empty()) => {
+                            return Err(forbidden_mount(
+                                name,
+                                "inspected volume mount missing volume name is forbidden",
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                Some(
+                    MountPointTypeEnum::NPIPE
+                    | MountPointTypeEnum::CLUSTER
+                    | MountPointTypeEnum::EMPTY,
+                )
+                | None => {
+                    return Err(forbidden_mount(
+                        name,
+                        &format!("unsupported inspected mount type {:?} is forbidden", mp.typ),
+                    ));
+                }
             }
+        }
+    }
+    Ok(named_volumes)
+}
+
+async fn verify_named_volumes_local_no_options(
+    docker: &Docker,
+    container_name: &str,
+    named_volumes: &BTreeSet<String>,
+) -> Result<(), Box<AgentResponse>> {
+    for vol_name in named_volumes {
+        let vol = match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_volume(vol_name)).await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return Err(forbidden_mount(
+                    container_name,
+                    &format!(
+                        "named volume '{vol_name}' could not be inspected ({})",
+                        InStreamRedactor::redact_str(&err.to_string())
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(forbidden_mount(
+                    container_name,
+                    &format!("timed out inspecting named volume '{vol_name}'"),
+                ));
+            }
+        };
+        if vol.driver != DOCKER_LOCAL_VOLUME_DRIVER {
+            return Err(forbidden_mount(
+                container_name,
+                &format!(
+                    "named volume '{vol_name}' uses non-local driver '{}' which is forbidden",
+                    vol.driver
+                ),
+            ));
+        }
+        if !vol.options.is_empty() {
+            return Err(forbidden_mount(
+                container_name,
+                &format!(
+                    "named volume '{vol_name}' defines custom driver options which are forbidden"
+                ),
+            ));
         }
     }
     Ok(())

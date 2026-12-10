@@ -1014,7 +1014,7 @@ fn extract_dotenv_value(raw_val: &str) -> String {
     let trimmed = raw_val.trim_start();
     if let Some(rest) = trimmed.strip_prefix('"') {
         let mut out = String::with_capacity(rest.len());
-        let mut chars = rest.chars();
+        let mut chars = rest.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\\' {
                 if let Some(escaped) = chars.next() {
@@ -1025,6 +1025,9 @@ fn extract_dotenv_value(raw_val: &str) -> String {
                         other => out.push(other),
                     }
                 }
+            } else if ch == '$' && chars.peek() == Some(&'$') {
+                chars.next();
+                out.push('$');
             } else if ch == '"' {
                 return out;
             } else {
@@ -1249,4 +1252,28 @@ fn io_err(ctx: &str, err: io::Error) -> Box<AgentResponse> {
         code: ErrorCode::InternalError,
         message: InStreamRedactor::redact_str(&format!("{ctx}: {err}")),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_dotenv_value_unescapes_dollar_and_scrubs_quote_dollar_secret() {
+        let raw_secret = format!("{}'${}", concat!("agent_", "mix"), "9988");
+        let dotenv = format!("MIXED_VAR=\"{}'$${}\"\n", concat!("agent_", "mix"), "9988");
+        let mut secrets = BTreeSet::new();
+        collect_dotenv_secret_values(&dotenv, &mut secrets);
+        assert!(
+            secrets.contains(&raw_secret),
+            "expected unescaped secret in {secrets:?}"
+        );
+        let list: Vec<String> = secrets.into_iter().collect();
+        let scrubbed = scrub_compose_text(&format!("leak={raw_secret}"), &list);
+        assert!(
+            !scrubbed.contains(&raw_secret) && scrubbed.contains("[REDACTED]"),
+            "agent-side scrubber must redact quote+dollar secret: {scrubbed}"
+        );
+    }
 }

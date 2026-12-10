@@ -252,6 +252,8 @@ struct LoopbackDockerState {
     exec_cmds_seen: Vec<Vec<String>>,
     exec_seq: AtomicUsize,
     exec_results: HashMap<String, (Vec<String>, i64)>,
+    volumes: HashMap<String, Value>,
+    inspected_mounts: HashMap<String, Vec<Value>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -273,6 +275,8 @@ impl LoopbackDockerState {
             exec_cmds_seen: Vec::new(),
             exec_seq: AtomicUsize::new(1),
             exec_results: HashMap::new(),
+            volumes: HashMap::new(),
+            inspected_mounts: HashMap::new(),
         }
     }
 }
@@ -515,7 +519,7 @@ async fn spawn_loopback_docker() -> (SocketAddr, Arc<Mutex<LoopbackDockerState>>
                         if let Some(c) =
                             guard.containers.iter().find(|c| c.id == id || c.name == id)
                         {
-                            let body = json!({
+                            let mut obj = json!({
                                 "Id": c.id,
                                 "Name": format!("/{}", c.name),
                                 "State": {
@@ -535,13 +539,28 @@ async fn spawn_loopback_docker() -> (SocketAddr, Arc<Mutex<LoopbackDockerState>>
                                 "NetworkSettings": {
                                     "Networks": c.networks,
                                 },
-                            })
-                            .to_string();
-                            ("200 OK", body)
+                            });
+                            if let Some(mps) = guard.inspected_mounts.get(&c.id) {
+                                obj["Mounts"] = Value::Array(mps.clone());
+                            }
+                            ("200 OK", obj.to_string())
                         } else {
                             (
                                 "404 Not Found",
                                 json!({"message": "no such container"}).to_string(),
+                            )
+                        }
+                    }
+                    ("GET", path) if path.starts_with("volumes/") => {
+                        let vol_name = path.strip_prefix("volumes/").unwrap_or("");
+                        let guard = st.lock().unwrap();
+                        if let Some(vol) = guard.volumes.get(vol_name) {
+                            ("200 OK", vol.to_string())
+                        } else {
+                            (
+                                "404 Not Found",
+                                json!({"message": format!("no such volume: {vol_name}")})
+                                    .to_string(),
                             )
                         }
                     }
@@ -2123,4 +2142,202 @@ async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
     }
     #[cfg(not(unix))]
     let _ = tx;
+}
+
+#[cfg(feature = "test-support")]
+async fn run_recreate_case(
+    stacks_dir: &Path,
+    hc: Value,
+    inspected_mp: Option<Value>,
+    vol_entry: Option<(&str, Value)>,
+    allow_bind_mounts: bool,
+) -> (AgentResponse, usize, bool) {
+    let (addr, state) = spawn_loopback_docker().await;
+    seed_running_container(&state, hc);
+    if let Some(mp) = inspected_mp {
+        state
+            .lock()
+            .unwrap()
+            .inspected_mounts
+            .insert("orig-1122334455667788".to_owned(), vec![mp]);
+    }
+    if let Some((vname, vobj)) = vol_entry {
+        state.lock().unwrap().volumes.insert(vname.to_owned(), vobj);
+    }
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+            .unwrap();
+    let cfg = agent_cfg_for_dir(stacks_dir, &[]);
+    let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+    let resp = dispatcher
+        .handle_command_with_context(
+            1,
+            AgentCommand::RecreateContainer(RecreateContainerRequest {
+                container_id: "orig-1122334455667788".to_owned(),
+                new_image: None,
+                pull_image: false,
+                stop_timeout_secs: 5,
+                allow_bind_mounts,
+                registry: None,
+            }),
+            tx,
+            &streams,
+        )
+        .await;
+    let guard = state.lock().unwrap();
+    (
+        resp,
+        guard.stop_calls.load(Ordering::SeqCst),
+        guard.containers[0].running,
+    )
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn class2_recreate_mount_and_volume_driver_hardening() {
+    let tmp = TempDirGuard::new("m3_recreate_vol_hardening");
+    let vol_json = |name: &str, driver: &str, opts: Value| {
+        json!({
+            "Name": name,
+            "Driver": driver,
+            "Mountpoint": format!("/var/lib/docker/volumes/{name}/_data"),
+            "Labels": {},
+            "Scope": "local",
+            "Options": opts,
+        })
+    };
+    let evil_vol_hc = json!({
+        "Privileged": false,
+        "Mounts": [{
+            "Type": "volume",
+            "Source": "evilvol",
+            "Target": "/data",
+            "VolumeOptions": {
+                "DriverConfig": { "Name": "local", "Options": { "type": "none", "o": "bind", "device": "/etc" } }
+            }
+        }]
+    });
+
+    // 1) Volume with driver_config.options (o=bind, device=/etc) & non-local driver_config.name fail closed for BOTH allow_bind_mounts=false and true.
+    // 2) Unsupported / unspecified mount types (NPIPE, None) & inspected MountPoint npipe/non-local driver fail closed.
+    // 3a) Pre-existing named Docker volume backed by `o=bind, device=/etc`, non-local `nfs`, or missing `404` -> Forbidden before stop!
+    let denied_cases = [
+        (
+            evil_vol_hc.clone(),
+            None,
+            None,
+            false,
+            "driver_config.options",
+        ),
+        (evil_vol_hc, None, None, true, "driver_config.options"),
+        (
+            json!({ "Privileged": false, "Mounts": [{ "Type": "volume", "Source": "remvol", "Target": "/data", "VolumeOptions": { "DriverConfig": { "Name": "nfs" } } }] }),
+            None,
+            None,
+            true,
+            "driver_config.name",
+        ),
+        (
+            json!({ "Privileged": false, "Mounts": [{ "Type": "npipe", "Source": "\\\\.\\pipe\\docker_engine", "Target": "\\\\.\\pipe\\docker_engine" }] }),
+            None,
+            None,
+            true,
+            "unsupported or unspecified mount type",
+        ),
+        (
+            json!({ "Privileged": false, "Mounts": [{ "Source": "/etc", "Target": "/data" }] }),
+            None,
+            None,
+            true,
+            "unsupported or unspecified mount type",
+        ),
+        (
+            json!({ "Privileged": false }),
+            Some(json!({ "Type": "npipe", "Source": "\\\\.\\pipe\\x", "Destination": "/x" })),
+            None,
+            true,
+            "unsupported inspected mount type",
+        ),
+        (
+            json!({ "Privileged": false }),
+            Some(
+                json!({ "Type": "volume", "Name": "extvol", "Driver": "nfs", "Destination": "/x" }),
+            ),
+            None,
+            true,
+            "non-local driver",
+        ),
+        (
+            json!({ "Privileged": false, "Binds": ["bindvol:/data:rw"] }),
+            None,
+            Some((
+                "bindvol",
+                vol_json(
+                    "bindvol",
+                    "local",
+                    json!({ "type": "none", "o": "bind", "device": "/etc" }),
+                ),
+            )),
+            false,
+            "custom driver options",
+        ),
+        (
+            json!({ "Privileged": false, "Mounts": [{ "Type": "volume", "Source": "nfsvol", "Target": "/data" }] }),
+            None,
+            Some(("nfsvol", vol_json("nfsvol", "nfs", json!({})))),
+            false,
+            "non-local driver",
+        ),
+        (
+            json!({ "Privileged": false, "Binds": ["missingvol:/data"] }),
+            None,
+            None,
+            false,
+            "could not be inspected",
+        ),
+    ];
+    for (idx, (hc, mp, vol, allow_binds, expected_substr)) in denied_cases.into_iter().enumerate() {
+        let (resp, stops, running) = run_recreate_case(
+            &tmp.path().join(format!("d_{idx}")),
+            hc,
+            mp,
+            vol,
+            allow_binds,
+        )
+        .await;
+        match resp {
+            AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message,
+            } => assert!(
+                message.contains(expected_substr),
+                "case {idx}: expected '{expected_substr}' in Forbidden message, got '{message}'"
+            ),
+            other => {
+                panic!("denied mount/volume case {idx} must fail closed Forbidden, got {other:?}")
+            }
+        }
+        assert_eq!(stops, 0, "case {idx} must not stop original container");
+        assert!(running, "case {idx} must keep original container running");
+    }
+
+    // 3b) Clean `local` volume with empty `Options: {}` recreates cleanly!
+    let (ok_resp, _, _) = run_recreate_case(
+        &tmp.path().join("safe_vol"),
+        json!({
+            "Privileged": false,
+            "Binds": ["safevol:/data"],
+            "Mounts": [{ "Type": "volume", "Source": "safevol", "Target": "/data2" }]
+        }),
+        None,
+        Some(("safevol", vol_json("safevol", "local", json!({})))),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(ok_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated),
+        "safe local volume with empty options must succeed, got {ok_resp:?}"
+    );
 }

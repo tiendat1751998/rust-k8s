@@ -29,6 +29,7 @@ pub const MAX_HELM_TAR_INFLATED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HELM_TAR_ENTRIES: usize = 512;
 pub const MAX_HELM_EXTRACTED_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_HELM_REDIRECT_HOPS: usize = 3;
+const MAX_HELM_LOCATION_BYTES: usize = 2048;
 const HELM_USER_AGENT: &str = "k8sagents-control-plane/helm-repo-client";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,13 +210,14 @@ fn build_auth_header(auth: &DecryptedHelmRepoAuth) -> Result<Option<HeaderValue>
                 .map(String::as_str)
                 .unwrap_or_default();
             let encoded = Zeroizing::new(B64.encode(format!("{user}:{pass}")));
-            let val =
+            let mut val =
                 HeaderValue::from_str(&format!("Basic {}", encoded.as_str())).map_err(|_| {
                     AppError::new(
                         ErrorCode::InvalidInput,
                         "invalid Helm Basic authorization header value",
                     )
                 })?;
+            val.set_sensitive(true);
             Ok(Some(val))
         }
         HelmRepoAuthKind::Bearer => {
@@ -224,12 +226,13 @@ fn build_auth_header(auth: &DecryptedHelmRepoAuth) -> Result<Option<HeaderValue>
                 .as_deref()
                 .map(String::as_str)
                 .unwrap_or_default();
-            let val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+            let mut val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
                 AppError::new(
                     ErrorCode::InvalidInput,
                     "invalid Helm Bearer authorization header value",
                 )
             })?;
+            val.set_sensitive(true);
             Ok(Some(val))
         }
     }
@@ -385,7 +388,7 @@ pub async fn fetch_pinned_helm_bytes(
                     ),
                 ));
             }
-            let raw_location = resp
+            let raw_loc_str = resp
                 .headers()
                 .get(LOCATION)
                 .ok_or_else(|| {
@@ -403,12 +406,18 @@ pub async fn fetch_pinned_helm_bytes(
                         ErrorCode::InvalidInput,
                         "Helm repository HTTP redirect Location header is invalid",
                     )
-                })?
-                .trim();
-            if raw_location.is_empty() {
+                })?;
+            if raw_loc_str.bytes().any(|b| b.is_ascii_control()) {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
-                    "Helm repository HTTP redirect Location header is empty",
+                    "Helm repository HTTP redirect Location header contains control characters",
+                ));
+            }
+            let raw_location = raw_loc_str.trim();
+            if raw_location.is_empty() || raw_location.len() > MAX_HELM_LOCATION_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Helm repository HTTP redirect Location header is empty or exceeds 2048 bytes",
                 ));
             }
             let next_url = validated.url.join(raw_location).map_err(|err| {
@@ -1218,12 +1227,67 @@ mod tests {
                 }),
             )
             .route("/missing-loc", get(|| async { StatusCode::FOUND }))
+            .route(
+                "/empty-loc",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "   ")]) }),
+            )
+            .route(
+                "/tab-scheme-loc",
+                get({
+                    let loc =
+                        HeaderValue::from_bytes(format!("ht\ttp://{addr_a}/final-auth").as_bytes())
+                            .unwrap();
+                    move || {
+                        let loc = loc.clone();
+                        async move { (StatusCode::FOUND, [(header::LOCATION, loc)]) }
+                    }
+                }),
+            )
+            .route(
+                "/tab-path-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_bytes(b"/final-au\tth").unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
+            .route(
+                "/non-utf8-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_bytes(b"/same-\xff").unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
+            .route(
+                "/oversize-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_str(&format!("/{}", "a".repeat(2049))).unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
             .with_state(exp_a);
         tokio::spawn(async move {
             let _ = axum::serve(listener_a, app_a).await;
         });
 
         let state = build_redirect_test_state();
+
+        // Authorization headers must always be marked sensitive so logs/debug never expose credentials.
+        assert!(
+            build_auth_header(&auth).unwrap().unwrap().is_sensitive(),
+            "Basic Authorization header must be marked sensitive"
+        );
+        let bearer_auth = DecryptedHelmRepoAuth {
+            kind: HelmRepoAuthKind::Bearer,
+            username: None,
+            secret: Some(Zeroizing::new(secret.to_owned())),
+        };
+        assert!(
+            build_auth_header(&bearer_auth)
+                .unwrap()
+                .unwrap()
+                .is_sensitive(),
+            "Bearer Authorization header must be marked sensitive"
+        );
 
         // 1. Exactly 3 same-origin hops succeed and retain Authorization.
         let (bytes, _) = fetch_pinned_helm_bytes(
@@ -1261,12 +1325,17 @@ mod tests {
         .expect("bounce-back must succeed without re-attaching auth");
         assert_eq!(bounce_bytes, b"no-auth-reattached");
 
-        // 4. Adversarial redirect rejections (>3 hops, IMDS SSRF, non-HTTPS http://, missing Location).
+        // 4. Adversarial redirect rejections (>3 hops, IMDS SSRF, non-HTTPS http://, malformed Location).
         for (path, label) in [
             ("/too-many-1", ">3 redirect hops"),
             ("/ssrf-imds", "SSRF IMDS redirect"),
             ("/ssrf-http", "non-HTTPS external redirect"),
             ("/missing-loc", "missing Location header"),
+            ("/empty-loc", "empty Location header"),
+            ("/tab-scheme-loc", "tab in scheme Location header"),
+            ("/tab-path-loc", "tab in path Location header"),
+            ("/non-utf8-loc", "non-UTF8 Location header"),
+            ("/oversize-loc", ">2048-byte Location header"),
         ] {
             let err = fetch_pinned_helm_bytes(
                 &state,

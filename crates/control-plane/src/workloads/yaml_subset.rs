@@ -388,7 +388,6 @@ fn scan_yaml_lines<'a>(
             pending_blanks += 1;
             continue;
         }
-        let raw_body = &line[leading..];
         let (cleaned_raw, had_cmt) = strip_yaml_comment_checked(line);
         let cleaned = cleaned_raw.trim_end();
         let trimmed = cleaned.trim();
@@ -396,6 +395,7 @@ fn scan_yaml_lines<'a>(
             pending_comment = true;
             continue;
         }
+        let raw_body = &cleaned_raw[leading..];
         if trimmed == "---" || trimmed.starts_with("--- ") {
             if allow_multi_doc {
                 flush_doc(&mut docs, &mut current, max_docs)?;
@@ -796,6 +796,7 @@ const SIMPLE_ESC_CHARS: &[char] = &[
     '\0', '\u{0007}', '\u{0008}', '\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{001B}', ' ', '"',
     '/', '\\', '\u{0085}', '\u{00A0}', '\u{2028}', '\u{2029}', '\t',
 ];
+const _: () = assert!(SIMPLE_ESC_BYTES.len() == SIMPLE_ESC_CHARS.len());
 
 fn unescape_unicode_escape(inner: &str, i: &mut usize, esc: u8) -> Result<char, AppError> {
     let (digits, label) = match esc {
@@ -1466,5 +1467,18 @@ entries:
         assert!(parse_yaml_or_json("a: 'unterminated\n  line\n").is_err());
         assert!(parse_yaml_or_json("a: \"bad \\q escape\"\n").is_err());
         assert!(parse_yaml_or_json("a: \"unterminated\n---\nb: 2\n").is_err());
+
+        // Comments containing unmatched quotes must never trigger multi-line quote mode.
+        let doc_cmt = parse_yaml_or_json("--- # source: \"chart\napiVersion: v1\n").unwrap();
+        assert_eq!(doc_cmt["apiVersion"], "v1");
+        let seq_cmt = parse_yaml_or_json("args:\n- --foo # ref: \"123\n- --bar=\"baz\"\n").unwrap();
+        assert_eq!(seq_cmt["args"][0], "--foo");
+        assert_eq!(seq_cmt["args"][1], "--bar=\"baz\"");
+
+        // Multi-byte UTF-8, surrogate pairs, and malformed UTF-8 escapes must never panic.
+        let utf8 = parse_yaml_or_json("msg: \"café 🚀\n  日本語\\uD83D\\uDE80\"\n").unwrap();
+        assert_eq!(utf8["msg"], "café 🚀 日本語🚀");
+        assert!(parse_yaml_or_json("a: \"\\é\"\n").is_err());
+        assert!(parse_yaml_or_json("a: \"\\u12é\"\n").is_err());
     }
 }

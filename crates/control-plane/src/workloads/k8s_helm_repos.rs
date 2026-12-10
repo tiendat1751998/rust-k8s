@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use common::{
-    DomainError, ErrorCode, InStreamRedactor, PageCursor, WorkspaceId, clamp_limit,
+    DomainError, ErrorCode, InStreamRedactor, PageCursor, WorkspaceId, clamp_limit, sha256_hex,
     validate_public_ca_pem_only,
 };
 use http::StatusCode;
@@ -594,6 +594,7 @@ pub async fn update_helm_repo(
         cur.try_get("ca_cert_pem")?
     };
 
+    let new_secret_sha256 = new_secret.as_deref().map(|s| sha256_hex(s.as_bytes()));
     let (next_enc, next_kv) = match (next_kind, new_secret) {
         (HelmRepoAuthKind::None, _) => (None, 1_i16),
         (_, Some(sec)) => {
@@ -609,7 +610,10 @@ pub async fn update_helm_repo(
     let approval_sha = canonical_payload_sha256(&json!({
         "repo_id": repo_id, "name": next_name, "url": next_url,
         "auth_kind": next_kind.as_str(), "username": next_user,
-        "secret_changed": req.secret.is_some(), "has_ca_cert": next_ca.is_some(),
+        "secret_changed": req.secret.is_some(),
+        "secret_sha256": new_secret_sha256,
+        "has_ca_cert": next_ca.is_some(),
+        "ca_cert_sha256": next_ca.as_deref().map(|p| sha256_hex(p.as_bytes())),
     }));
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let (used_totp, approval_audit) = match consume_governance_gates_on_tx(

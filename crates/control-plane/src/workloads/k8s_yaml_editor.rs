@@ -431,6 +431,7 @@ pub async fn apply_k8s_resource_yaml(
     Path((raw_kind, raw_ns, raw_name)): Path<(String, String, String)>,
     payload: Result<Json<K8sYamlApplyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
+    ctx.ws.require(WorkspaceRole::Operator)?;
     let req = map_json_rejection(payload)?;
     let expected_rv = validate_expected_rv(&req.expected_resource_version)?;
     let (kind, ns_opt, name) = validate_path_target(&raw_kind, &raw_ns, &raw_name, false)?;
@@ -438,8 +439,6 @@ pub async fn apply_k8s_resource_yaml(
 
     if doc.is_privileged_scope {
         ctx.ws.require(WorkspaceRole::Admin)?;
-    } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
     }
 
     let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;

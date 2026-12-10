@@ -397,6 +397,9 @@ fn parse_sequence(
     depth: usize,
     max_depth: usize,
 ) -> Result<(Value, usize), AppError> {
+    if depth >= max_depth {
+        return Err(bad_yaml("YAML nesting depth exceeds limit"));
+    }
     let mut items = Vec::new();
     while idx < lines.len() {
         let line = &lines[idx];
@@ -454,6 +457,9 @@ fn parse_mapping(
     depth: usize,
     max_depth: usize,
 ) -> Result<(Value, usize), AppError> {
+    if depth >= max_depth {
+        return Err(bad_yaml("YAML nesting depth exceeds limit"));
+    }
     let mut obj = Map::new();
     while idx < lines.len() {
         let line = &lines[idx];
@@ -1042,6 +1048,17 @@ data:
         deep.push_str(&format!("{}leaf: ok\n", "  ".repeat(10)));
         assert!(parse_yaml_with_limit(&deep, 4096, 6).is_err());
         assert!(parse_yaml_with_limit(&deep, 4096, MAX_YAML_DEPTH).is_ok());
+
+        // Alternating `- k:` sequence-mapping levels must ALSO respect MAX_YAML_DEPTH (no bypass!).
+        let mut alt = String::new();
+        for i in 0..36 {
+            alt.push_str(&format!("{}- k{i}:\n", "  ".repeat(i)));
+        }
+        alt.push_str(&format!("{}leaf: boom\n", "  ".repeat(36)));
+        assert!(
+            parse_yaml_or_json(&alt).is_err(),
+            "alternating - k: depth > MAX_YAML_DEPTH must be rejected"
+        );
     }
 
     #[test]

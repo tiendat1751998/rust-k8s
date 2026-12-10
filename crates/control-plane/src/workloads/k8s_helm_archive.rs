@@ -1,5 +1,6 @@
 //! SSRF-pinned Helm repository HTTP client, bounded `index.yaml` parser, and tar-slip-safe `.tgz` chart extractor.
 
+use core::fmt;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Component;
@@ -13,6 +14,7 @@ use flate2::read::GzDecoder;
 use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use subtle::ConstantTimeEq as _;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -58,11 +60,21 @@ impl HelmRepoAuthKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecryptedHelmRepoAuth {
     pub kind: HelmRepoAuthKind,
     pub username: Option<String>,
     pub secret: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for DecryptedHelmRepoAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedHelmRepoAuth")
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -267,7 +279,12 @@ pub async fn fetch_pinned_helm_bytes(
         builder
     };
     #[cfg(all(target_os = "windows", target_env = "gnu"))]
-    let _ = ca_cert_pem;
+    if ca_cert_pem.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "custom Helm repository CA certificate requires non-windows-gnu TLS build",
+        ));
+    }
 
     let client = builder.build().map_err(|err| {
         AppError::new(
@@ -533,26 +550,80 @@ pub async fn download_verified_chart_tgz(
 
     let actual_sha = sha256_hex(&bytes);
     if let Some(expected_raw) = entry.digest.as_deref() {
-        let expected = expected_raw
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_raw)
-            .trim()
-            .to_ascii_lowercase();
-        if !expected.is_empty() && expected != actual_sha {
-            return Err(AppError::new(
-                ErrorCode::InvalidInput,
-                "downloaded Helm chart archive failed SHA-256 digest verification",
-            ));
-        }
+        verify_helm_digest_hex(expected_raw, &actual_sha)?;
     }
     Ok((bytes, actual_sha))
 }
 
-/// Safely extracts `Chart.yaml`, `values.yaml`, and `README.md` from a `.tgz` chart archive with tar-slip/symlink/bomb guards.
-pub fn extract_chart_metadata_files(
-    tgz_bytes: &[u8],
-    digest_sha256: String,
-) -> Result<ExtractedChartFiles, AppError> {
+/// Verifies an optional `index.yaml` `digest` field using constant-time equality, rejecting blank/malformed digests.
+pub fn verify_helm_digest_hex(expected_raw: &str, actual_sha: &str) -> Result<(), AppError> {
+    let trimmed = expected_raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid SHA-256 digest in Helm repository index.yaml",
+        ));
+    }
+    if stripped.as_bytes().ct_eq(actual_sha.as_bytes()).unwrap_u8() != 1 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "downloaded Helm chart archive failed SHA-256 digest verification",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tar_entry_path_cross_platform(path: &std::path::Path) -> Result<Vec<String>, AppError> {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || raw.split('/').any(|seg| seg == "..")
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Helm chart archive contains forbidden path traversal, backslash, drive prefix, or absolute entry",
+        ));
+    }
+    let mut norm_parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => norm_parts.push(seg.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Helm chart archive contains forbidden path traversal or absolute entry",
+                ));
+            }
+        }
+    }
+    Ok(norm_parts)
+}
+
+fn is_allowed_chart_tar_entry_type(etype: tar::EntryType) -> bool {
+    matches!(
+        etype,
+        tar::EntryType::Regular
+            | tar::EntryType::Directory
+            | tar::EntryType::GNULongName
+            | tar::EntryType::GNULongLink
+            | tar::EntryType::XHeader
+            | tar::EntryType::XGlobalHeader
+    )
+}
+
+/// Validates a `.tgz` Helm chart archive (`<= 32 MiB` inflated, `<= 512` entries, strict entry-type allowlist, cross-platform path safety) and returns inflated tar bytes.
+pub fn validate_chart_tgz_archive(tgz_bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     let gz = GzDecoder::new(tgz_bytes);
     let mut inflated = Vec::new();
     gz.take((MAX_HELM_TAR_INFLATED_BYTES as u64).saturating_add(1))
@@ -577,8 +648,6 @@ pub fn extract_chart_metadata_files(
             format!("invalid tar Helm chart archive: {err}"),
         )
     })?;
-
-    let (mut chart_yaml, mut values_yaml, mut readme_md) = (None, None, None);
     let mut count = 0usize;
     for entry_res in entries {
         count += 1;
@@ -588,14 +657,14 @@ pub fn extract_chart_metadata_files(
                 format!("Helm chart archive exceeds maximum {MAX_HELM_TAR_ENTRIES} tar entries"),
             ));
         }
-        let mut entry = entry_res.map_err(|err| {
+        let entry = entry_res.map_err(|err| {
             AppError::new(ErrorCode::InvalidInput, format!("corrupt tar entry: {err}"))
         })?;
         let etype = entry.header().entry_type();
-        if etype.is_symlink() || etype.is_hard_link() {
+        if !is_allowed_chart_tar_entry_type(etype) {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "Helm chart archive contains forbidden symlink or hardlink entry",
+                "Helm chart archive contains forbidden tar entry type (symlink/hardlink/device/fifo)",
             ));
         }
         let path = entry.path().map_err(|err| {
@@ -604,20 +673,42 @@ pub fn extract_chart_metadata_files(
                 format!("invalid tar entry path: {err}"),
             )
         })?;
-        let mut norm_parts: Vec<String> = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::Normal(seg) => norm_parts.push(seg.to_string_lossy().into_owned()),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Helm chart archive contains forbidden path traversal or absolute entry",
-                    ));
-                }
-            }
+        let _ = validate_tar_entry_path_cross_platform(&path)?;
+    }
+    Ok(inflated)
+}
+
+/// Safely extracts `Chart.yaml`, `values.yaml`, and `README.md` from a `.tgz` chart archive with tar-slip/symlink/device/bomb guards.
+pub fn extract_chart_metadata_files(
+    tgz_bytes: &[u8],
+    digest_sha256: String,
+) -> Result<ExtractedChartFiles, AppError> {
+    let inflated = validate_chart_tgz_archive(tgz_bytes)?;
+    let mut archive = tar::Archive::new(std::io::Cursor::new(&inflated));
+    let entries = archive.entries().map_err(|err| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid tar Helm chart archive: {err}"),
+        )
+    })?;
+
+    let (mut chart_yaml, mut values_yaml, mut readme_md) = (None, None, None);
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| {
+            AppError::new(ErrorCode::InvalidInput, format!("corrupt tar entry: {err}"))
+        })?;
+        let etype = entry.header().entry_type();
+        if etype != tar::EntryType::Regular {
+            continue;
         }
-        if !etype.is_file() || norm_parts.is_empty() {
+        let path = entry.path().map_err(|err| {
+            AppError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid tar entry path: {err}"),
+            )
+        })?;
+        let norm_parts = validate_tar_entry_path_cross_platform(&path)?;
+        if norm_parts.is_empty() {
             continue;
         }
         // Standard Helm chart layout: `<chart-dir>/<file>` (depth 2) or root `<file>` (depth 1).
@@ -668,4 +759,77 @@ pub fn extract_chart_metadata_files(
         digest_sha256,
         size_bytes: tgz_bytes.len(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    fn make_raw_tgz(raw_name: &[u8], etype: tar::EntryType, data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut enc);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(etype);
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.as_gnu_mut().unwrap().name[..raw_name.len()].copy_from_slice(raw_name);
+            hdr.set_cksum();
+            tar.append(&hdr, data).unwrap();
+            tar.finish().unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn validate_chart_tgz_rejects_devices_symlinks_backslashes_drive_prefixes_and_blank_digest() {
+        for (name, etype, label) in [
+            (b"chart/link" as &[u8], tar::EntryType::Symlink, "symlink"),
+            (b"chart/hlink", tar::EntryType::Link, "hardlink"),
+            (b"chart/devc", tar::EntryType::Char, "char device"),
+            (b"chart/devb", tar::EntryType::Block, "block device"),
+            (b"chart/pipe", tar::EntryType::Fifo, "fifo"),
+            (
+                b"chart\\..\\evil.txt",
+                tar::EntryType::Regular,
+                "backslash traversal",
+            ),
+            (b"C:evil.txt", tar::EntryType::Regular, "drive prefix"),
+            (b"/etc/passwd", tar::EntryType::Regular, "absolute path"),
+        ] {
+            let tgz = make_raw_tgz(name, etype, b"x");
+            assert!(
+                validate_chart_tgz_archive(&tgz).is_err(),
+                "{label} must be rejected"
+            );
+        }
+
+        let good = make_raw_tgz(
+            b"mychart/Chart.yaml",
+            tar::EntryType::Regular,
+            b"name: ok\n",
+        );
+        assert!(validate_chart_tgz_archive(&good).is_ok());
+
+        // Blank/malformed digest must fail closed!
+        let sha = sha256_hex(&good);
+        assert!(verify_helm_digest_hex("sha256:   ", &sha).is_err());
+        assert!(verify_helm_digest_hex("", &sha).is_err());
+        assert!(verify_helm_digest_hex("not-hex", &sha).is_err());
+        assert!(verify_helm_digest_hex(&format!("sha256:{sha}"), &sha).is_ok());
+
+        // Debug redaction on DecryptedHelmRepoAuth
+        let sentinel = concat!("helm_", "auth_", "sentinel_999");
+        let auth = DecryptedHelmRepoAuth {
+            kind: HelmRepoAuthKind::Bearer,
+            username: None,
+            secret: Some(Zeroizing::new(sentinel.to_owned())),
+        };
+        let dbg = format!("{auth:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(sentinel));
+    }
 }

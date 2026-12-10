@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::approvals::{ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE};
-use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::approvals::{
+    ACTION_HOST_DRAIN, ACTION_K8S_KUBE_SYSTEM_MUTATE, ACTION_K8S_SECRET_MUTATE,
+    canonical_payload_sha256,
+};
+use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -19,8 +22,12 @@ use crate::http::ok_json;
 use crate::workloads::docker_resources::authorize_and_consume_destructive_gates;
 use crate::workloads::k8s::{resolve_workspace_k8s_client_pg, validate_k8s_ident};
 use crate::workloads::k8s_ops::map_k8s_http_status;
+use crate::workloads::k8s_secrets::{
+    HELM_RELEASE_SECRET_TYPE, SA_TOKEN_SECRET_TYPE, STEP_UP_K8S_SECRET_MUTATE,
+};
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
+    RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
+    load_member_rbac_scope,
 };
 
 const DEFAULT_EXPLORER_LIMIT: u16 = 100;
@@ -862,8 +869,65 @@ pub async fn delete_k8s_explorer_resource(
         })?
         .with_mutation_timeout();
 
+    let item_path = kind.item_path(ns_opt.as_deref(), &name)?;
     let target_binding = format!("{cluster_id}:{}:{effective_ns}:{name}", kind.as_str());
-    let used_totp = if elevated {
+    let used_totp = if kind == K8sExplorerKind::Secret {
+        // Pre-fetch Secret metadata BEFORE burning Step-Up / 4-Eyes or deleting!
+        let (get_st, sec_obj) = client
+            .request_json(Method::GET, &item_path, None, None)
+            .await?;
+        if !get_st.is_success() {
+            return Err(map_k8s_http_status(
+                get_st,
+                &sec_obj,
+                "preflight secret delete",
+            ));
+        }
+        let secret_type = sec_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("Opaque");
+        if secret_type == HELM_RELEASE_SECRET_TYPE || name.starts_with("sh.helm.release.v1.") {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Helm release metadata Secrets must be managed via Helm uninstall, not raw resource delete",
+            ));
+        }
+        let elevated_secret = elevated || secret_type == SA_TOKEN_SECRET_TYPE;
+        if elevated_secret {
+            ctx.ws.require(WorkspaceRole::Admin)?;
+        }
+        let (step_up_act, four_eyes_act) = if elevated_secret {
+            (STEP_UP_K8S_RESOURCE_DELETE, ACTION_K8S_KUBE_SYSTEM_MUTATE)
+        } else {
+            (STEP_UP_K8S_SECRET_MUTATE, ACTION_K8S_SECRET_MUTATE)
+        };
+        let peeked = StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((step_up_act, &target_binding)),
+        )
+        .await?;
+        let approval_sha = canonical_payload_sha256(&json!({
+            "action": "delete",
+            "cluster_id": cluster_id,
+            "kind": kind.as_str(),
+            "namespace": effective_ns,
+            "name": name,
+            "secret_type": secret_type,
+        }));
+        consume_governance_gates_in_tx(
+            &state,
+            &ctx,
+            step_up_act,
+            &target_binding,
+            Some((four_eyes_act, &approval_sha)),
+            peeked.used_totp,
+        )
+        .await?
+    } else if elevated {
         authorize_and_consume_destructive_gates(
             &state,
             &ctx,
@@ -883,7 +947,6 @@ pub async fn delete_k8s_explorer_resource(
         false
     };
 
-    let item_path = kind.item_path(ns_opt.as_deref(), &name)?;
     let (st, val) = client
         .request_json(Method::DELETE, &item_path, None, None)
         .await?;

@@ -1030,13 +1030,15 @@ pub async fn drain_host(
 
     let outcome = match runtime_kind {
         RuntimeKind::Kubernetes => {
-            let client = require_k8s_client(&state, ctx.ws.workspace_id, cluster_id)
+            let resolved_cid =
+                check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, cluster_id).await?;
+            let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cid)
                 .await?
                 .with_mutation_timeout();
             let drain_resp = execute_k8s_node_drain_leased(
                 &state,
                 ctx.ws.workspace_id,
-                cluster_id,
+                resolved_cid,
                 client,
                 hostname.clone(),
                 DrainExecutionOpts {

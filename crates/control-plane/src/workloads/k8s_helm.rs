@@ -45,7 +45,7 @@ use crate::workloads::k8s_ops::{
 use crate::workloads::rbac_scope::{
     MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
 };
-use crate::workloads::yaml_subset::parse_yaml_documents_bounded;
+use crate::workloads::yaml_subset::{MAX_YAML_DEPTH, parse_yaml_documents_with_limit};
 
 const MAX_HELM_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HELM_RELEASE_B64_BYTES: usize = 8 * 1024 * 1024;
@@ -237,7 +237,12 @@ pub(crate) fn sanitize_helm_manifest(
     if raw_manifest.trim().is_empty() {
         return Ok((String::new(), Vec::new()));
     }
-    let docs = parse_yaml_documents_bounded(raw_manifest, MAX_HELM_MANIFEST_DOCS)?;
+    let docs = parse_yaml_documents_with_limit(
+        raw_manifest,
+        MAX_HELM_MANIFEST_DOCS,
+        MAX_HELM_RELEASE_JSON_BYTES,
+        MAX_YAML_DEPTH,
+    )?;
     let mut rendered_chunks = Vec::with_capacity(docs.len());
     let mut summaries = Vec::with_capacity(docs.len());
     for mut doc in docs {
@@ -739,7 +744,12 @@ fn validate_helm_manifest_docs(
     if raw_manifest.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let docs = parse_yaml_documents_bounded(raw_manifest, MAX_HELM_MANIFEST_DOCS)?;
+    let docs = parse_yaml_documents_with_limit(
+        raw_manifest,
+        MAX_HELM_MANIFEST_DOCS,
+        MAX_HELM_RELEASE_JSON_BYTES,
+        MAX_YAML_DEPTH,
+    )?;
     let mut validated = Vec::with_capacity(docs.len());
     for doc in docs {
         validated.push(resolve_k8s_manifest_doc(doc, default_ns, true)?);
@@ -871,9 +881,6 @@ pub async fn rollback_helm_release(
         ssa_apply_or_fallback(&client, doc, false).await?;
     }
 
-    // Mark active previous revision(s) as superseded.
-    supersede_helm_release_revisions(&client, &safe_ns, &revisions).await?;
-
     let new_rev = max_rev.saturating_add(1);
     let now_rfc3339 = Utc::now().to_rfc3339();
     let mut new_rel = target.raw_release_json.clone();
@@ -932,6 +939,9 @@ pub async fn rollback_helm_release(
             "create rolled back helm secret",
         ));
     }
+
+    // Crash-safe ordering: supersede previous revision(s) ONLY AFTER persisting vN.
+    supersede_helm_release_revisions(&client, &safe_ns, &revisions).await?;
 
     let mut tx2 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     record_audit_event(

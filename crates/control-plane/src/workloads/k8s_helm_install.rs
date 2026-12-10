@@ -1,5 +1,7 @@
 //! Pure-Rust Helm v3 Release Install & Upgrade with Dual Rendering (offline `HELM_BIN_PATH` `helm template` + `rendered_manifest`).
 
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -31,7 +33,9 @@ use crate::workloads::k8s_helm::{
     HelmReleaseCodec, MAX_HELM_MANIFEST_DOCS, check_helm_docs_scope, encode_helm_release_payload,
     fetch_helm_release_secrets, sanitize_helm_manifest, supersede_helm_release_revisions,
 };
-use crate::workloads::k8s_helm_archive::{download_verified_chart_tgz, fetch_and_parse_helm_index};
+use crate::workloads::k8s_helm_archive::{
+    download_verified_chart_tgz, fetch_and_parse_helm_index, validate_chart_tgz_archive,
+};
 use crate::workloads::k8s_helm_repos::load_decrypted_helm_repo;
 use crate::workloads::k8s_ops::{
     diff_k8s_manifests, map_k8s_http_status, resolve_k8s_manifest_doc, ssa_apply_or_fallback,
@@ -159,44 +163,58 @@ impl Drop for EphemeralTempDir {
     }
 }
 
+fn write_private_file(path: &FsPath, bytes: &[u8], label: &str) -> Result<(), AppError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed creating private Helm {label} file: {err}"),
+        )
+    })?;
+    file.write_all(bytes).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed writing Helm {label} file: {err}"),
+        )
+    })
+}
+
 fn create_private_temp_dir(
     tgz_bytes: &[u8],
     values_yaml: Option<&str>,
 ) -> Result<(EphemeralTempDir, PathBuf, Option<PathBuf>), AppError> {
+    // Validate `.tgz` archive (entry types, path safety, <=32 MiB inflated, <=512 entries) BEFORE touching disk or invoking `helm`!
+    let _ = validate_chart_tgz_archive(tgz_bytes)?;
+
     let dir_path = std::env::temp_dir().join(format!("k8sagents-helm-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir_path).map_err(|err| {
+    #[cfg(unix)]
+    let db = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut b = DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let db = DirBuilder::new();
+    db.create(&dir_path).map_err(|err| {
         AppError::new(
             ErrorCode::InternalError,
-            format!("failed creating ephemeral Helm render directory: {err}"),
+            format!("failed creating atomic ephemeral Helm render directory: {err}"),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700));
-    }
     let guard = EphemeralTempDir(dir_path.clone());
     let chart_path = dir_path.join("chart.tgz");
-    std::fs::write(&chart_path, tgz_bytes).map_err(|err| {
-        AppError::new(
-            ErrorCode::InternalError,
-            format!("failed writing Helm chart archive to temp dir: {err}"),
-        )
-    })?;
+    write_private_file(&chart_path, tgz_bytes, "chart archive")?;
     let values_path = match values_yaml {
         Some(v) if !v.trim().is_empty() => {
             let vp = dir_path.join("values.yaml");
-            std::fs::write(&vp, v.as_bytes()).map_err(|err| {
-                AppError::new(
-                    ErrorCode::InternalError,
-                    format!("failed writing Helm values to temp dir: {err}"),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&vp, std::fs::Permissions::from_mode(0o600));
-            }
+            write_private_file(&vp, v.as_bytes(), "values")?;
             Some(vp)
         }
         _ => None,
@@ -207,8 +225,10 @@ fn create_private_temp_dir(
 async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
+    drain_after_cap: bool,
 ) -> Result<(Vec<u8>, bool), AppError> {
     let mut out = Vec::new();
+    let mut overflow = false;
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await.map_err(|err| {
@@ -218,12 +238,30 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
             )
         })?;
         if n == 0 {
-            return Ok((out, false));
+            return Ok((out, overflow));
+        }
+        if overflow {
+            continue;
         }
         if out.len().saturating_add(n) > max_bytes {
-            return Ok((out, true));
+            let remain = max_bytes.saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..remain]);
+            overflow = true;
+            if !drain_after_cap {
+                return Ok((out, true));
+            }
+            continue;
         }
         out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn reap_helm_child(child: &mut tokio::process::Child) {
+    if let Err(err) = child.start_kill() {
+        tracing::warn!(error = %err, "failed killing helm template child process");
+    }
+    if let Err(err) = child.wait().await {
+        tracing::warn!(error = %err, "failed reaping helm template child process");
     }
 }
 
@@ -247,18 +285,20 @@ async fn render_chart_via_helm_bin(
 
     let mut cmd = tokio::process::Command::new(helm_bin);
     cmd.env_clear()
+        .current_dir(&guard.0)
         .arg("template")
+        .arg("--namespace")
+        .arg(namespace);
+    if let Some(ref vp) = values_path {
+        cmd.arg("--values").arg(vp);
+    }
+    cmd.arg("--")
         .arg(release_name)
         .arg(&chart_path)
-        .arg("--namespace")
-        .arg(namespace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(ref vp) = values_path {
-        cmd.arg("--values").arg(vp);
-    }
 
     let mut child = cmd.spawn().map_err(|err| {
         AppError::new(
@@ -276,21 +316,32 @@ async fn render_chart_via_helm_bin(
         .ok_or_else(|| AppError::new(ErrorCode::InternalError, "helm stderr pipe unavailable"))?;
 
     let timeout_dur = Duration::from_secs(HELM_TEMPLATE_TIMEOUT_SECS);
-    let outcome = tokio::time::timeout(timeout_dur, async {
+    let timed = tokio::time::timeout(timeout_dur, async {
         let (out_res, err_res, wait_res) = tokio::join!(
-            read_bounded_pipe(stdout, MAX_HELM_RENDERED_BYTES),
-            read_bounded_pipe(stderr, MAX_HELM_STDERR_BYTES),
+            read_bounded_pipe(stdout, MAX_HELM_RENDERED_BYTES, false),
+            read_bounded_pipe(stderr, MAX_HELM_STDERR_BYTES, true),
             child.wait()
         );
         Ok::<_, AppError>((out_res?, err_res?, wait_res))
     })
-    .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorCode::UpstreamTimeout,
-            "offline helm template rendering exceeded 30s timeout",
-        )
-    })??;
+    .await;
+
+    let outcome = match timed {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            reap_helm_child(&mut child).await;
+            drop(guard);
+            return Err(err);
+        }
+        Err(_) => {
+            reap_helm_child(&mut child).await;
+            drop(guard);
+            return Err(AppError::new(
+                ErrorCode::UpstreamTimeout,
+                "offline helm template rendering exceeded 30s timeout",
+            ));
+        }
+    };
     drop(guard);
 
     let ((stdout_bytes, stdout_overflow), (stderr_bytes, _), wait_res) = outcome;
@@ -623,15 +674,29 @@ async fn execute_helm_install_or_upgrade(
     )?;
     let mut validated_docs = Vec::with_capacity(raw_docs.len());
     for doc in raw_docs {
-        validated_docs.push(resolve_k8s_manifest_doc(doc, &safe_ns, true)?);
+        let resolved = resolve_k8s_manifest_doc(doc, &safe_ns, true)?;
+        if resolved.kind.eq_ignore_ascii_case("Secret")
+            && (resolved.name.starts_with("sh.helm.release.v1.")
+                || resolved
+                    .body
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "helm.sh/release.v1"))
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "chart manifests must not define helm.sh/release.v1 release metadata Secrets",
+            ));
+        }
+        validated_docs.push(resolved);
     }
     let action_label = match input.op {
         HelmReleaseOp::Install => "install",
         HelmReleaseOp::Upgrade => "upgrade",
     };
     check_helm_docs_scope(&scope, &validated_docs, action_label)?;
-    let has_privileged =
-        safe_ns == "kube-system" || validated_docs.iter().any(|d| d.is_privileged_scope);
+    let has_privileged = safe_ns.eq_ignore_ascii_case("kube-system")
+        || validated_docs.iter().any(|d| d.is_privileged_scope);
 
     let client = resolve_workspace_k8s_client_pg(state, ctx.ws.workspace_id, resolved_cid)
         .await?

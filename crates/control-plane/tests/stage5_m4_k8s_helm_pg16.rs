@@ -435,6 +435,16 @@ fn seed_default_k8s_store(secret_utf8: &str) -> K8sStore {
             "data": { "k": B64.encode(b"locked") }
         }),
     );
+    s.secrets.insert(
+        ("prod".to_owned(), "sa-token-sec".to_owned()),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/service-account-token",
+            "metadata": { "name": "sa-token-sec", "namespace": "prod", "resourceVersion": "43" },
+            "data": { "token": B64.encode(b"sa-jwt-placeholder") }
+        }),
+    );
     let dummy_helm_enc = encode_helm_release_payload(&json!({
         "name": "existing",
         "namespace": "prod",
@@ -683,7 +693,8 @@ async fn spawn_stateful_k8s_server(store: Arc<Mutex<K8sStore>>) -> SocketAddr {
             "/api/v1/namespaces/{ns}/secrets/{name}",
             get(k8s_get_secret)
                 .put(k8s_put_secret)
-                .patch(k8s_patch_misc),
+                .patch(k8s_patch_misc)
+                .delete(k8s_delete_secret),
         )
         .route(
             "/apis/apps/v1/namespaces/{ns}/{kind}/{name}",
@@ -747,6 +758,13 @@ async fn k8s_patch_cm(
 ) -> Response {
     let incoming: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let dry_run = q.get("dryRun").is_some_and(|v| v == "All");
+    if !dry_run && name == "fail-apply-cm" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": "injected apply failure" })),
+        )
+            .into_response();
+    }
     let mut guard = s.lock().unwrap();
     let existing = guard.configmaps.get(&(ns.clone(), name.clone())).cloned();
     if let (Some(live), Some(req_rv)) = (
@@ -931,6 +949,20 @@ async fn k8s_put_secret(
     }
     guard.secrets.insert((ns, name), sec.clone());
     (StatusCode::OK, Json(sec)).into_response()
+}
+
+async fn k8s_delete_secret(
+    AxumState(s): AxumState<Arc<Mutex<K8sStore>>>,
+    AxumPath((ns, name)): AxumPath<(String, String)>,
+) -> Response {
+    match s.lock().unwrap().secrets.remove(&(ns, name)) {
+        Some(_) => (StatusCode::OK, Json(json!({ "status": "Success" }))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "secret not found" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn k8s_get_workload(
@@ -1352,14 +1384,24 @@ fn main() {
         eprintln!("env_clear failed: parent secret env leaked");
         std::process::exit(3);
     }
-    let release = &args[1];
-    let chart_tgz = &args[2];
+    // Verify flags precede `-- <release> <chart_tgz>` (prevents option-injection via release/path args).
+    let Some(sep) = args.iter().position(|a| a == "--") else {
+        eprintln!("missing `--` separator in args: {args:?}");
+        std::process::exit(5);
+    };
+    let flags = &args[1..sep];
+    let pos = &args[sep + 1..];
+    if pos.len() != 2 {
+        eprintln!("expected <release> <chart_tgz> after `--`, got: {pos:?}");
+        std::process::exit(6);
+    }
+    let (release, chart_tgz) = (&pos[0], &pos[1]);
     if !Path::new(chart_tgz).exists() {
         eprintln!("chart archive missing: {chart_tgz}");
         std::process::exit(4);
     }
-    let ns = args.windows(2).find(|w| w[0] == "--namespace").map(|w| w[1].as_str()).unwrap_or("default");
-    let has_values = args.windows(2).find(|w| w[0] == "--values").is_some_and(|w| fs::read_to_string(&w[1]).is_ok());
+    let ns = flags.windows(2).find(|w| w[0] == "--namespace").map(|w| w[1].as_str()).unwrap_or("default");
+    let has_values = flags.windows(2).find(|w| w[0] == "--values").is_some_and(|w| fs::read_to_string(&w[1]).is_ok());
     println!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {release}-cfg\n  namespace: {ns}\ndata:\n  rendered_by: helm_bin_shim\n  has_values: \"{has_values}\"\n");
 }
 "##;
@@ -1404,44 +1446,30 @@ async fn class1_yaml_editor_secrets_lifecycle_and_cronjob_pg16() {
             seed_mock_k8s_cluster(&app_pool, &state, ws, cid, "prod-eks", k8s_addr, "tok-1").await;
 
             // 1. Live YAML GET strips managedFields/status/uid AND preserves `#` block scalar!
-            let (st, _, body) = send_req(
-                layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                Method::GET,
-                &format!("/api/v1/workloads/k8s/resources/configmap/prod/app-cfg/yaml?cluster_id={cid}"),
-                None,
-                &[],
-            )
-            .await;
+            let (st, body) = call_as(
+                &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/k8s/resources/configmap/prod/app-cfg/yaml?cluster_id={cid}"), None,
+            ).await;
             assert_eq!(st, StatusCode::OK, "get yaml: {body}");
             let yaml = body["data"]["yaml"].as_str().unwrap();
-            assert!(!yaml.contains("managedFields"));
-            assert!(!yaml.contains("last-applied-configuration"));
-            assert!(!yaml.contains("transient"));
+            assert!(!yaml.contains("managedFields") && !yaml.contains("last-applied-configuration") && !yaml.contains("transient"));
             assert!(yaml.contains("# keep this shell comment"), "yaml={yaml}");
             assert_eq!(body["data"]["resource_version"], "10");
             assert_eq!(body["data"]["masked"], false);
 
             // Cluster-scoped Node YAML GET with ns="_"
-            let (st, _, node_yaml) = send_req(
-                layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                Method::GET,
-                &format!("/api/v1/workloads/k8s/resources/node/_/worker-01/yaml?cluster_id={cid}"),
-                None,
-                &[],
-            )
-            .await;
+            let (st, node_yaml) = call_as(
+                &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/k8s/resources/node/_/worker-01/yaml?cluster_id={cid}"), None,
+            ).await;
             assert_eq!(st, StatusCode::OK, "node yaml: {node_yaml}");
             assert_eq!(node_yaml["data"]["resource_version"], "30");
 
             // Secret YAML GET returns masked values ONLY!
-            let (st, _, sec_yaml) = send_req(
-                layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                Method::GET,
-                &format!("/api/v1/workloads/k8s/resources/secret/prod/app-secret/yaml?cluster_id={cid}"),
-                None,
-                &[],
-            )
-            .await;
+            let (st, sec_yaml) = call_as(
+                &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/k8s/resources/secret/prod/app-secret/yaml?cluster_id={cid}"), None,
+            ).await;
             assert_eq!(st, StatusCode::OK, "secret yaml: {sec_yaml}");
             assert_eq!(sec_yaml["data"]["masked"], true);
             let sy = sec_yaml["data"]["yaml"].as_str().unwrap();
@@ -1449,67 +1477,56 @@ async fn class1_yaml_editor_secrets_lifecycle_and_cronjob_pg16() {
 
             // 2. SSA Dry-Run Unified Diff + CAS Apply
             let edited_yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\n  namespace: prod\ndata:\n  init.sh: |\n    #!/bin/sh\n    # updated comment\n    echo v2\n";
-            let (st, _, diff_resp) = send_req(
-                layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                Method::POST,
+            let (st, diff_resp) = call_as(
+                &state, op, ws, WorkspaceRole::Operator, Method::POST,
                 "/api/v1/workloads/k8s/resources/configmap/prod/app-cfg/dry-run-diff",
                 Some(json!({ "yaml": edited_yaml, "expected_resource_version": "10", "cluster_id": cid })),
-                &[],
-            )
-            .await;
+            ).await;
             assert_eq!(st, StatusCode::OK, "dry-run-diff: {diff_resp}");
             assert_eq!(diff_resp["data"]["changed"], true);
             assert_eq!(diff_resp["data"]["stale"], false);
-            assert!(
-                diff_resp["data"]["unified_diff"]
-                    .as_str()
-                    .unwrap()
-                    .contains("+    # updated comment"),
-                "diff={}",
-                diff_resp["data"]["unified_diff"]
-            );
+            assert!(diff_resp["data"]["unified_diff"].as_str().unwrap().contains("+    # updated comment"));
 
-            let (st, _, apply_resp) = send_req(
-                layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                Method::POST,
+            let (st, apply_resp) = call_as(
+                &state, op, ws, WorkspaceRole::Operator, Method::POST,
                 "/api/v1/workloads/k8s/resources/configmap/prod/app-cfg/apply",
                 Some(json!({ "yaml": edited_yaml, "expected_resource_version": "10", "cluster_id": cid })),
-                &[],
-            )
-            .await;
+            ).await;
             assert_eq!(st, StatusCode::OK, "apply: {apply_resp}");
             assert_eq!(apply_resp["data"]["applied"], true);
             assert_ne!(apply_resp["data"]["resource_version"], "10");
 
             // 3. Pillar 2: Explorer Secret metadata-only + /secrets list + audited /reveal + CAS PUT
-            let (st, _, exp_sec) = send_req(
-                layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                Method::GET,
-                &format!("/api/v1/workloads/k8s/resources?kind=secret&namespace=prod&cluster_id={cid}"),
-                None,
-                &[],
-            )
-            .await;
+            let (st, exp_sec) = call_as(
+                &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/k8s/resources?kind=secret&namespace=prod&cluster_id={cid}"), None,
+            ).await;
             assert_eq!(st, StatusCode::OK, "explorer secret: {exp_sec}");
-            assert!(!exp_sec.to_string().contains(&secret_sentinel));
-            assert!(!exp_sec.to_string().contains(&B64.encode(secret_sentinel.as_bytes())));
+            assert!(!exp_sec.to_string().contains(&secret_sentinel) && !exp_sec.to_string().contains(&B64.encode(secret_sentinel.as_bytes())));
 
-            let (st, _, list_sec) = send_req(
-                layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                Method::GET,
-                &format!("/api/v1/workloads/k8s/secrets?namespace=prod&cluster_id={cid}"),
-                None,
-                &[],
-            )
-            .await;
+            let (st, list_sec) = call_as(
+                &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/k8s/secrets?namespace=prod&cluster_id={cid}"), None,
+            ).await;
             assert_eq!(st, StatusCode::OK, "list secrets: {list_sec}");
             assert!(!list_sec.to_string().contains(&secret_sentinel));
 
+            // Operator MUST be denied Secret reveal (`Admin` only); Admin succeeds with `Cache-Control: no-store`.
             let reveal_target = format!("{cid}:prod:app-secret");
-            let stp_reveal =
-                mint_step_up_token(&state, op, ws, STEP_UP_K8S_SECRET_REVEAL, &reveal_target).await;
-            let (st, hdrs, rev_resp) = send_req(
+            let stp_op_rev = mint_step_up_token(&state, op, ws, STEP_UP_K8S_SECRET_REVEAL, &reveal_target).await;
+            let (st, _, _) = send_req(
                 layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
+                Method::POST,
+                "/api/v1/workloads/k8s/secrets/prod/app-secret/reveal",
+                Some(json!({ "cluster_id": cid })),
+                &[(X_STEP_UP_TOKEN_HEADER, &stp_op_rev)],
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "Operator must be denied Secret reveal");
+
+            let stp_reveal = mint_step_up_token(&state, admin, ws, STEP_UP_K8S_SECRET_REVEAL, &reveal_target).await;
+            let (st, hdrs, rev_resp) = send_req(
+                layered_m4_app(state.clone(), admin, ws, WorkspaceRole::Admin, true),
                 Method::POST,
                 "/api/v1/workloads/k8s/secrets/prod/app-secret/reveal",
                 Some(json!({ "cluster_id": cid })),
@@ -1570,78 +1587,56 @@ async fn class1_yaml_editor_secrets_lifecycle_and_cronjob_pg16() {
 
             // 4. Pillar 3: Scale (Deployment + StatefulSet), Restart + Revisions + Rollback (all 3), CronJob Trigger
             for (kind, name) in [("deployment", "web"), ("statefulset", "db")] {
-                let (st, _, sc) = send_req(
-                    layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                    Method::POST,
+                let (st, sc) = call_as(
+                    &state, op, ws, WorkspaceRole::Operator, Method::POST,
                     &format!("/api/v1/workloads/k8s/workloads/{kind}/prod/{name}/scale"),
                     Some(json!({ "replicas": 4, "cluster_id": cid })),
-                    &[],
-                )
-                .await;
+                ).await;
                 assert_eq!(st, StatusCode::OK, "scale {kind}: {sc}");
             }
             assert!(store.lock().unwrap().scale_subresource_hits >= 2);
 
-            // Legacy /scale delegation for StatefulSet
-            let (st, _, leg_sc) = send_req(
-                layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                Method::POST,
+            let (st, leg_sc) = call_as(
+                &state, op, ws, WorkspaceRole::Operator, Method::POST,
                 "/api/v1/workloads/k8s/statefulset:prod:db/scale",
                 Some(json!({ "replicas": 3, "cluster_id": cid })),
-                &[],
-            )
-            .await;
+            ).await;
             assert_eq!(st, StatusCode::OK, "legacy sts scale: {leg_sc}");
 
             for (kind, name) in [("deployment", "web"), ("statefulset", "db"), ("daemonset", "fluentd")] {
-                let (st, _, rst) = send_req(
-                    layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                    Method::POST,
+                let (st, rst) = call_as(
+                    &state, op, ws, WorkspaceRole::Operator, Method::POST,
                     &format!("/api/v1/workloads/k8s/workloads/{kind}/prod/{name}/restart"),
                     Some(json!({ "cluster_id": cid })),
-                    &[],
-                )
-                .await;
+                ).await;
                 assert_eq!(st, StatusCode::OK, "restart {kind}: {rst}");
 
-                let (st, _, revs) = send_req(
-                    layered_m4_app(state.clone(), viewer, ws, WorkspaceRole::Viewer, true),
-                    Method::GET,
-                    &format!("/api/v1/workloads/k8s/workloads/{kind}/prod/{name}/revisions?cluster_id={cid}"),
-                    None,
-                    &[],
-                )
-                .await;
+                let (st, revs) = call_as(
+                    &state, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                    &format!("/api/v1/workloads/k8s/workloads/{kind}/prod/{name}/revisions?cluster_id={cid}"), None,
+                ).await;
                 assert_eq!(st, StatusCode::OK, "revisions {kind}: {revs}");
                 let rev_arr = revs["data"]["revisions"].as_array().unwrap();
                 assert_eq!(rev_arr.len(), 2, "must filter by ownerReferences uid: {revs}");
-                assert_eq!(rev_arr[0]["revision"], 2);
-                assert_eq!(rev_arr[1]["revision"], 1);
+                assert_eq!((&rev_arr[0]["revision"], &rev_arr[1]["revision"]), (&json!(2), &json!(1)));
 
-                let (st, _, rb) = send_req(
-                    layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                    Method::POST,
+                let (st, rb) = call_as(
+                    &state, op, ws, WorkspaceRole::Operator, Method::POST,
                     &format!("/api/v1/workloads/k8s/workloads/{kind}/prod/{name}/rollback"),
                     Some(json!({ "cluster_id": cid })),
-                    &[],
-                )
-                .await;
+                ).await;
                 assert_eq!(st, StatusCode::OK, "rollback {kind}: {rb}");
                 assert_eq!(rb["data"]["revision"], 1);
             }
-            // Verify pod-template-hash stripped on Deployment rollback!
             let dep_after = store.lock().unwrap().deployments.get(&("prod".to_owned(), "web".to_owned())).unwrap().clone();
             assert!(dep_after.pointer("/spec/template/metadata/labels/pod-template-hash").is_none());
 
             // Manual CronJob Trigger
-            let (st, _, cj) = send_req(
-                layered_m4_app(state.clone(), op, ws, WorkspaceRole::Operator, true),
-                Method::POST,
+            let (st, cj) = call_as(
+                &state, op, ws, WorkspaceRole::Operator, Method::POST,
                 "/api/v1/workloads/k8s/cronjobs/prod/nightly-backup/trigger",
                 Some(json!({ "cluster_id": cid })),
-                &[],
-            )
-            .await;
+            ).await;
             assert_eq!(st, StatusCode::CREATED, "cronjob trigger: {cj}");
             let created_job = store.lock().unwrap().created_jobs.first().unwrap().clone();
             assert_eq!(
@@ -1967,6 +1962,32 @@ async fn class1_helm_repos_inspect_and_dual_render_install_upgrade_pg16() {
             assert_eq!(hist[1]["status"], "superseded");
             assert!(!rel_info.to_string().contains(&vals_secret));
 
+            // 5b. Partial-apply failure persists revision 1 with `status="failed"` + rejects helm.sh/release.v1 Secret in manifest!
+            let helm_sec_manifest = "apiVersion: v1\nkind: Secret\ntype: helm.sh/release.v1\nmetadata:\n  name: forge-rel\n  namespace: prod\n";
+            let (st, _) = call_as(
+                &state_no_bin, admin, ws, WorkspaceRole::Admin, Method::POST,
+                "/api/v1/workloads/helm/releases/install",
+                Some(json!({ "name": "forge-app", "namespace": "prod", "cluster_id": cid, "rendered_manifest": helm_sec_manifest })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "chart-rendered helm.sh/release.v1 Secret must 400");
+
+            let fail_manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ok-cm\n  namespace: prod\ndata:\n  a: \"1\"\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: fail-apply-cm\n  namespace: prod\ndata:\n  b: \"2\"\n";
+            let (st, _) = call_as(
+                &state_no_bin, admin, ws, WorkspaceRole::Admin, Method::POST,
+                "/api/v1/workloads/helm/releases/install",
+                Some(json!({ "name": "fail-rel", "namespace": "prod", "cluster_id": cid, "rendered_manifest": fail_manifest })),
+            )
+            .await;
+            assert!(st.is_server_error(), "partial apply must return error status, got {st}");
+            let (st, fail_info) = call_as(
+                &state_no_bin, viewer, ws, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/helm/releases/prod/fail-rel?cluster_id={cid}"), None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "inspect failed release: {fail_info}");
+            assert_eq!(fail_info["data"]["release"]["status"], "failed");
+
             // 6. Update & Delete Helm Repo (solo_devops interactive Admin)
             let (st, upd_repo) = call_as(
                 &state_with_bin, admin, ws, WorkspaceRole::Admin, Method::PUT,
@@ -2182,8 +2203,61 @@ async fn class2_and_class3_adversarial_rls_ssrf_rbac_governance_cas_and_tarslip(
             .await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "PSS privileged pod must 400");
 
-            // 6. Governance: solo_devops NEVER bypasses for API-key Admin (`interactive_session=false`)!
+            // 5b. Explorer DELETE /resources/secret/... & SA-token Admin + 4-Eyes enforcement
+            let (st, _) = call_as(
+                &test_state, admin_a, ws_a, WorkspaceRole::Admin, Method::DELETE,
+                &format!("/api/v1/workloads/k8s/resources/secret/prod/sh.helm.release.v1.existing.v1?cluster_id={cid}"), None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "Explorer delete helm release secret must 400");
+
+            let (st, _) = call_as(
+                &test_state, op_a, ws_a, WorkspaceRole::Operator, Method::DELETE,
+                &format!("/api/v1/workloads/k8s/resources/secret/prod/app-secret?cluster_id={cid}"), None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "Explorer delete secret without Step-Up/4-Eyes must 403");
+
+            let sa_target = format!("{cid}:prod:sa-token-sec");
+            let (st, _) = call_as(
+                &test_state, op_a, ws_a, WorkspaceRole::Operator, Method::PUT,
+                "/api/v1/workloads/k8s/secrets/prod/sa-token-sec",
+                Some(json!({ "cluster_id": cid, "expected_resource_version": "43", "mode": "merge", "entries": [{ "key": "k", "encoding": "utf8", "value": "v" }] })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "Operator cannot mutate SA token secret");
+
+            let stp_sa_rev = mint_step_up_token(&test_state, admin_a, ws_a, STEP_UP_K8S_SECRET_REVEAL, &sa_target).await;
+            let (st, _, _) = send_req(
+                layered_m4_app(test_state.clone(), admin_a, ws_a, WorkspaceRole::Admin, true),
+                Method::POST,
+                "/api/v1/workloads/k8s/secrets/prod/sa-token-sec/reveal",
+                Some(json!({ "cluster_id": cid })),
+                &[(X_STEP_UP_TOKEN_HEADER, &stp_sa_rev)],
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "SA token reveal in team_four_eyes requires 4-Eyes");
+
+            let stp_sa_mut = mint_step_up_token(&test_state, admin_a, ws_a, STEP_UP_K8S_SECRET_MUTATE, &sa_target).await;
+            let (st, _, _) = send_req(
+                layered_m4_app(test_state.clone(), admin_a, ws_a, WorkspaceRole::Admin, true),
+                Method::PUT,
+                "/api/v1/workloads/k8s/secrets/prod/sa-token-sec",
+                Some(json!({ "cluster_id": cid, "expected_resource_version": "43", "mode": "merge", "entries": [{ "key": "k", "encoding": "utf8", "value": "v" }] })),
+                &[(X_STEP_UP_TOKEN_HEADER, &stp_sa_mut)],
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "SA token update in team_four_eyes requires 4-Eyes");
+
+            // 6. Governance: solo_devops NEVER bypasses for API-key Admin (`interactive_session=false`),
+            //    while interactive Admin CAN delete a non-Helm Secret cleanly via Explorer!
             set_workspace_governance_mode(&app_pool, ws_a, "solo_devops", false).await;
+            let (st, _) = call_as(
+                &test_state, admin_a, ws_a, WorkspaceRole::Admin, Method::DELETE,
+                &format!("/api/v1/workloads/k8s/resources/secret/prod/imm-secret?cluster_id={cid}"), None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "Explorer delete secret works for interactive Admin in solo_devops");
             let (st, _, _) = send_req(
                 layered_m4_app(test_state.clone(), admin_a, ws_a, WorkspaceRole::Admin, false),
                 Method::DELETE,

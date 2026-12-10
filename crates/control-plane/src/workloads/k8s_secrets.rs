@@ -44,8 +44,8 @@ pub const STEP_UP_K8S_SECRET_REVEAL: &str = "k8s.secret.reveal";
 pub const STEP_UP_K8S_SECRET_MUTATE: &str = "k8s.secret.mutate";
 const DEFAULT_SECRETS_LIMIT: u16 = 100;
 const MAX_SECRETS_LIMIT: u16 = 200;
-const HELM_RELEASE_SECRET_TYPE: &str = "helm.sh/release.v1";
-const SA_TOKEN_SECRET_TYPE: &str = "kubernetes.io/service-account-token";
+pub(crate) const HELM_RELEASE_SECRET_TYPE: &str = "helm.sh/release.v1";
+pub(crate) const SA_TOKEN_SECRET_TYPE: &str = "kubernetes.io/service-account-token";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -439,7 +439,7 @@ pub async fn list_k8s_secrets(
     ))
 }
 
-/// `POST /api/v1/workloads/k8s/secrets/{namespace}/{name}/reveal` (`operator+`; `admin` for `kube-system` or service-account-token).
+/// `POST /api/v1/workloads/k8s/secrets/{namespace}/{name}/reveal` (`admin`; 4-Eyes for `kube-system` or service-account-token).
 #[tracing::instrument(skip(state, ctx, query_res, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, ns = %raw_ns, name = %raw_name))]
 pub async fn reveal_k8s_secret(
     State(state): State<AppState>,
@@ -448,15 +448,10 @@ pub async fn reveal_k8s_secret(
     query_res: Result<Query<K8sClusterScopeQuery>, QueryRejection>,
     raw_body: Bytes,
 ) -> Result<Response, AppError> {
+    ctx.ws.require(WorkspaceRole::Admin)?;
     let ns = validate_k8s_ident(&raw_ns, "namespace")?;
     let name = validate_k8s_ident(&raw_name, "secret name")?;
     let is_kube_system = ns.eq_ignore_ascii_case("kube-system");
-
-    if is_kube_system {
-        ctx.ws.require(WorkspaceRole::Admin)?;
-    } else {
-        ctx.ws.require(WorkspaceRole::Operator)?;
-    }
 
     let Query(query) = query_res.map_err(|rej| {
         AppError::new(
@@ -515,25 +510,24 @@ pub async fn reveal_k8s_secret(
     }
 
     let meta = extract_secret_metadata(&secret_obj);
-    if meta.secret_type == HELM_RELEASE_SECRET_TYPE {
+    if meta.secret_type == HELM_RELEASE_SECRET_TYPE || name.starts_with("sh.helm.release.v1.") {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "helm.sh/release.v1 Secrets cannot be revealed via the Secret Editor; use the Helm Inspector",
         ));
     }
-    if meta.secret_type == SA_TOKEN_SECRET_TYPE {
-        ctx.ws.require(WorkspaceRole::Admin)?;
-    }
+    let requires_elevated_four_eyes = is_kube_system || meta.secret_type == SA_TOKEN_SECRET_TYPE;
 
     let decoded_map = decode_secret_data_map(&secret_obj)?;
 
     // Consume governance gates + record mandatory `k8s.secret.revealed` audit atomically in a single PG TX.
-    let approval_sha = is_kube_system.then(|| {
+    let approval_sha = requires_elevated_four_eyes.then(|| {
         canonical_payload_sha256(&json!({
             "action": "reveal_secret",
             "cluster_id": cluster_id,
             "namespace": ns,
             "name": name,
+            "secret_type": meta.secret_type,
         }))
     });
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
@@ -690,11 +684,16 @@ pub async fn update_k8s_secret(
     }
 
     let live_meta = extract_secret_metadata(&live_obj);
-    if live_meta.secret_type == HELM_RELEASE_SECRET_TYPE {
+    if live_meta.secret_type == HELM_RELEASE_SECRET_TYPE || name.starts_with("sh.helm.release.v1.")
+    {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "helm.sh/release.v1 Secrets cannot be modified via the Secret Editor",
         ));
+    }
+    let requires_elevated_admin = is_kube_system || live_meta.secret_type == SA_TOKEN_SECRET_TYPE;
+    if requires_elevated_admin {
+        ctx.ws.require(WorkspaceRole::Admin)?;
     }
     if live_meta.immutable {
         return Err(AppError::new(
@@ -753,7 +752,7 @@ pub async fn update_k8s_secret(
     let final_key_names: Vec<String> = final_map.keys().cloned().collect();
     let entries_sha256 = compute_entries_sha256(req.mode, &decoded_inputs, &remove_set);
 
-    let four_eyes_action = if is_kube_system {
+    let four_eyes_action = if requires_elevated_admin {
         ACTION_K8S_KUBE_SYSTEM_MUTATE
     } else {
         ACTION_K8S_SECRET_MUTATE
@@ -762,6 +761,7 @@ pub async fn update_k8s_secret(
         "cluster_id": cluster_id,
         "namespace": ns,
         "name": name,
+        "secret_type": live_meta.secret_type,
         "mode": req.mode,
         "expected_resource_version": expected_rv,
         "entries_sha256": entries_sha256,

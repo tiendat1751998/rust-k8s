@@ -141,10 +141,6 @@ impl K8sDrainLeaseGuard {
         }
     }
 
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-
     pub(crate) async fn release_now(mut self) {
         self.armed = false;
         release_drain_lease_with_warn(&self.pool, &self.lease_key, self.owner_id).await;
@@ -558,6 +554,7 @@ pub(crate) async fn execute_k8s_node_drain_leased(
     node_name: String,
     opts: DrainExecutionOpts,
 ) -> Result<K8sNodeDrainResponse, AppError> {
+    let node_name = validate_k8s_ident(&node_name, "node name")?;
     let lease_key = k8s_drain_lease_key(workspace_id, cluster_id, &node_name);
     let lease_owner = Uuid::new_v4();
     let acquired = try_acquire_lease_async(
@@ -585,7 +582,7 @@ async fn spawn_guarded_drain(
     audit: Option<(AppState, ClusterId, OwnedDrainAuditCtx)>,
 ) -> Result<K8sNodeDrainResponse, AppError> {
     let handle = tokio::spawn(async move {
-        let mut lease_guard = guard;
+        let lease_guard = guard;
         let result = execute_drain_loop(&client, &node_name, opts).await;
         if let (Ok(resp), Some((st, cid, actx))) = (&result, audit) {
             let target_id = format!("{cid}:node:{node_name}");
@@ -622,13 +619,7 @@ async fn spawn_guarded_drain(
                 }
             }
         }
-        lease_guard.disarm();
-        release_drain_lease_with_warn(
-            &lease_guard.pool,
-            &lease_guard.lease_key,
-            lease_guard.owner_id,
-        )
-        .await;
+        lease_guard.release_now().await;
         result
     });
 
@@ -785,6 +776,8 @@ pub async fn drain_k8s_node_handler(
         "node": node_name,
         "ignore_empty_dir": req.ignore_empty_dir,
         "force_delete_standalone": req.force_delete_standalone,
+        "grace_period_secs": req.grace_period_secs,
+        "timeout_secs": timeout_secs,
     }));
     let used_totp = match consume_governance_gates_in_tx(
         &state,

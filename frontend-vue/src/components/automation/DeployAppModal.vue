@@ -79,8 +79,8 @@ const dockerfilePath = ref(DEFAULT_DOCKERFILE_PATH);
 const composePath = ref(DEFAULT_COMPOSE_PATH);
 const manifestPath = ref('deploy/manifest.yaml');
 const buildContextDir = ref(DEFAULT_DEPLOY_CONTEXT_DIR);
-const targetPort = ref('');
-const hostPort = ref('');
+const targetPort = ref<string | number>('');
+const hostPort = ref<string | number>('');
 const clearPorts = ref(false);
 const publicDomain = ref('');
 const clearPublicDomain = ref(false);
@@ -103,7 +103,7 @@ const isK8sKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.K8S_MANIF
 const isComposeKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.COMPOSE);
 const isDockerfileKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.DOCKERFILE);
 
-function parseOptPort(raw: string | number): number | null {
+function parseOptPort(raw: string | number | null | undefined): number | null {
   const t = String(raw ?? '').trim();
   if (!t || !/^\d+$/.test(t)) return null;
   const n = Number.parseInt(t, 10);
@@ -176,14 +176,18 @@ const validationError = computed<string | null>(() => {
     return 'Select a target Docker host node.';
   }
   if (!clearPorts.value) {
-    if (targetPort.value.trim() && parseOptPort(targetPort.value) === null) {
+    const rawTargetPort = String(targetPort.value ?? '').trim();
+    const rawHostPort = String(hostPort.value ?? '').trim();
+    const parsedTargetPort = parseOptPort(rawTargetPort);
+    const parsedHostPort = parseOptPort(rawHostPort);
+    if (rawTargetPort && parsedTargetPort === null) {
       return 'Target port must be between 1 and 65535.';
     }
-    if (hostPort.value.trim() && parseOptPort(hostPort.value) === null) {
+    if (rawHostPort && parsedHostPort === null) {
       return 'Host port must be between 1 and 65535.';
     }
-    const effTarget = parseOptPort(targetPort.value) ?? (isEditMode.value ? props.app?.target_port ?? null : null);
-    if (hostPort.value.trim() && effTarget === null) {
+    const effTarget = parsedTargetPort ?? (isEditMode.value ? props.app?.target_port ?? null : null);
+    if (rawHostPort && effTarget === null) {
       return 'Host port requires a target port.';
     }
   }
@@ -378,6 +382,8 @@ async function handleSubmit(): Promise<void> {
       }
     }
 
+    const parsedTargetPort = parseOptPort(targetPort.value);
+    const parsedHostPort = parseOptPort(hostPort.value);
     let savedDto: DeployAppDto;
     if (isEditMode.value && props.app) {
       const req: UpdateDeployAppRequest = {
@@ -414,8 +420,8 @@ async function handleSubmit(): Promise<void> {
         ...(clearPorts.value
           ? { clear_ports: true }
           : {
-              ...(parseOptPort(targetPort.value) !== null ? { target_port: parseOptPort(targetPort.value) } : {}),
-              ...(parseOptPort(hostPort.value) !== null ? { host_port: parseOptPort(hostPort.value) } : {}),
+              ...(parsedTargetPort !== null ? { target_port: parsedTargetPort } : {}),
+              ...(parsedHostPort !== null ? { host_port: parsedHostPort } : {}),
             }),
         ...(clearPublicDomain.value
           ? { clear_public_domain: true }
@@ -454,8 +460,8 @@ async function handleSubmit(): Promise<void> {
             }),
         ...(gitUsername.value.trim() ? { git_username: gitUsername.value.trim() } : {}),
         ...(tokenDraft ? { deploy_token: tokenDraft } : {}),
-        ...(parseOptPort(targetPort.value) !== null ? { target_port: parseOptPort(targetPort.value) } : {}),
-        ...(parseOptPort(hostPort.value) !== null ? { host_port: parseOptPort(hostPort.value) } : {}),
+        ...(parsedTargetPort !== null ? { target_port: parsedTargetPort } : {}),
+        ...(parsedHostPort !== null ? { host_port: parsedHostPort } : {}),
         ...(publicDomain.value.trim() ? { public_domain: publicDomain.value.trim() } : {}),
       };
       const res = await createDeployApp(req, stepUpToken, {

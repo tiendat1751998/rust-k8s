@@ -1119,4 +1119,278 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
     expect(document.body.querySelector<HTMLInputElement>('[data-testid="deploy-rollback-approval-input"]')!.value).toBe('');
     drawer.unmount();
   });
+
+  it('C1.4 handles Vue numeric v-model coercion on Target Port / Host Port <input type="number"> without throwing and serializes integer ports cleanly', async () => {
+    const captured: { postBody: Record<string, unknown> | null; vueErrors: unknown[] } = {
+      postBody: null,
+      vueErrors: [],
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/deploy/apps') && method === 'POST') {
+        captured.postBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonRes({ data: makeApp({ target_port: 80, host_port: 8088 }), meta: { request_id: 'np-1' } }, 201);
+      }
+      return jsonRes({ data: [], meta: { request_id: 'np-def' } });
+    });
+
+    const modal = mount(DeployAppModal, {
+      props: { open: true, app: null, hosts: [makeHost()], clusters: [makeCluster()] },
+      global: {
+        plugins: [ui],
+        config: {
+          errorHandler: (err: unknown) => {
+            captured.vueErrors.push(err);
+          },
+        },
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    const nameIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-name-input"]')!;
+    const repoIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-repo-input"]')!;
+    const tPortIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-target-port-input"]')!;
+    const hPortIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-host-port-input"]')!;
+
+    nameIn.value = 'Nginx Edge';
+    nameIn.dispatchEvent(new Event('input'));
+    repoIn.value = 'https://example.com/org/nginx-edge.git';
+    repoIn.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    // Typing numeric values into <input type="number"> causes Vue v-model to assign JS numbers (80, 8088)
+    tPortIn.value = '80';
+    tPortIn.dispatchEvent(new Event('input'));
+    hPortIn.value = '8088';
+    hPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    expect(captured.vueErrors).toEqual([]);
+    expect(document.body.querySelector('[data-testid="deploy-app-validation-hint"]')).toBeNull();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-app-save-btn"]')!;
+    expect(saveBtn.disabled).toBe(false);
+
+    // Out-of-range numeric port (0 and 70000) and host port without target port must validate cleanly without crashing
+    tPortIn.value = '0';
+    tPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(captured.vueErrors).toEqual([]);
+    expect(document.body.querySelector('[data-testid="deploy-app-validation-hint"]')?.textContent).toContain('Target port must be between 1 and 65535.');
+
+    tPortIn.value = '';
+    tPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(captured.vueErrors).toEqual([]);
+    expect(document.body.querySelector('[data-testid="deploy-app-validation-hint"]')?.textContent).toContain('Host port requires a target port.');
+
+    // Restore valid numeric ports 80 / 8088 and submit
+    tPortIn.value = '80';
+    tPortIn.dispatchEvent(new Event('input'));
+    hPortIn.value = '8088';
+    hPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(captured.vueErrors).toEqual([]);
+    expect(saveBtn.disabled).toBe(false);
+
+    saveBtn.click();
+    await flushPromises();
+    expect(captured.postBody?.target_port).toBe(80);
+    expect(captured.postBody?.host_port).toBe(8088);
+    expect(modal.emitted('saved')?.[0]?.[0]).toBeTruthy();
+    modal.unmount();
+  });
+
+  it('C1.5 syncs DeployAppDetailDrawer and GitDeployAppsPanel status + commit via getDeployApp when release polling transitions queued -> succeeded (stripping webhook_secret)', async () => {
+    vi.useFakeTimers();
+    const leakedSecret = synthSecret('poll_strip');
+    const finalCommit = '99887766aabbccddeeff00112233445566778899';
+    let releasePhase: typeof DEPLOY_APP_STATUS.IDLE | typeof DEPLOY_APP_STATUS.QUEUED | typeof DEPLOY_APP_STATUS.SUCCEEDED =
+      DEPLOY_APP_STATUS.IDLE;
+    let getAppCalls = 0;
+
+    const idleApp = makeApp({
+      last_status: DEPLOY_APP_STATUS.IDLE,
+      last_commit_sha: null,
+      last_deployed_at: null,
+      active_release_id: null,
+    });
+    const succeededApp = makeApp({
+      last_status: DEPLOY_APP_STATUS.SUCCEEDED,
+      last_commit_sha: finalCommit,
+      last_deployed_at: '2026-12-10T14:05:00Z',
+      active_release_id: REL_NEW_ID,
+      updated_at: '2026-12-10T14:05:00Z',
+      webhook_secret: leakedSecret,
+    });
+    const queuedRelease = makeRelease({
+      id: REL_NEW_ID,
+      release_number: 1,
+      status: DEPLOY_RELEASE_STATUS.QUEUED,
+      commit_sha: null,
+      duration_ms: null,
+      finished_at: null,
+    });
+    const succeededRelease = makeRelease({
+      id: REL_NEW_ID,
+      release_number: 1,
+      status: DEPLOY_RELEASE_STATUS.SUCCEEDED,
+      commit_sha: finalCommit,
+      duration_ms: 1450,
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/clusters')) return jsonRes({ data: [makeCluster()], meta: { request_id: 'cl' } });
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/deploy`) && method === 'POST') {
+        releasePhase = DEPLOY_APP_STATUS.QUEUED;
+        return jsonRes({ data: queuedRelease, meta: { request_id: 'dep' } }, 202);
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/releases/${REL_NEW_ID}/log`)) {
+        return jsonRes({
+          data: {
+            release_id: REL_NEW_ID,
+            app_id: APP_ID,
+            release_number: 1,
+            status: DEPLOY_RELEASE_STATUS.SUCCEEDED,
+            build_log: 'Deployed cleanly',
+            log_truncated: false,
+            error_message: null,
+            duration_ms: 1450,
+          },
+          meta: { request_id: 'lg' },
+        });
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/releases`) && method === 'GET') {
+        if (releasePhase === DEPLOY_APP_STATUS.QUEUED) {
+          releasePhase = DEPLOY_APP_STATUS.SUCCEEDED;
+          return jsonRes({ data: [succeededRelease], meta: { request_id: 'rel-ok' } });
+        }
+        return jsonRes({ data: [], meta: { request_id: 'rel-init' } });
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/env`)) {
+        return jsonRes({ data: [], meta: { request_id: 'env' } });
+      }
+      if (url.endsWith(`/api/v1/deploy/apps/${APP_ID}`) && method === 'GET') {
+        getAppCalls += 1;
+        return jsonRes({
+          data: releasePhase === DEPLOY_APP_STATUS.SUCCEEDED ? succeededApp : idleApp,
+          meta: { request_id: 'app-get' },
+        });
+      }
+      if (url.includes('/api/v1/deploy/apps') && method === 'GET') {
+        return jsonRes({ data: [idleApp], meta: { request_id: 'list' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'def' } });
+    });
+
+    const panel = mount(GitDeployAppsPanel, {
+      props: { hosts: [makeHost()], isAdmin: true, isOperatorOrHigher: true, workspaceId: WS_ID },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    expect(panel.text()).toContain('Idle');
+
+    // Open detail drawer and trigger Deploy Now
+    await panel.find(`[data-testid="inspect-deploy-app-${APP_ID}"]`).trigger('click');
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-deploy-now-btn"]')!.click();
+    await flushPromises();
+
+    const callsBeforePoll = getAppCalls;
+    await vi.advanceTimersByTimeAsync(2100);
+    await flushPromises();
+
+    // Terminal poll transition MUST fetch getDeployApp, emit sanitized updated DTO, and update both drawer + panel table!
+    expect(getAppCalls).toBeGreaterThan(callsBeforePoll);
+    const drawerCmp = panel.findComponent(DeployAppDetailDrawer);
+    const emittedUpdates = drawerCmp.emitted('updated') ?? [];
+    expect(emittedUpdates.length).toBeGreaterThanOrEqual(1);
+    const latestEmitted = emittedUpdates[emittedUpdates.length - 1][0] as DeployAppDto;
+    expect(latestEmitted.last_status).toBe(DEPLOY_APP_STATUS.SUCCEEDED);
+    expect(latestEmitted.last_commit_sha).toBe(finalCommit);
+    expect(latestEmitted.webhook_secret).toBeUndefined();
+
+    // Both drawer header badge and GitDeployAppsPanel table row reflect Succeeded + 99887766 immediately without F5
+    expect(document.body.querySelector('[data-testid="drawer-app-last-status"]')?.textContent?.trim()).toBe('Succeeded');
+    expect(panel.text()).toContain('Succeeded');
+    expect(panel.text()).toContain('99887766');
+    expect(document.body.textContent).not.toContain(leakedSecret);
+    panel.unmount();
+  });
+
+  it('C3.4 syncs stale status on loadDrawerData, ignores getDeployApp 500 without throwing into UI, and drops stale getDeployApp on app switch', async () => {
+    const staleAppGetResolver: { fn: ((r: Response) => void) | null } = { fn: null };
+    let failGetApp = false;
+    const failedApp = makeApp({
+      id: APP_ID,
+      last_status: DEPLOY_APP_STATUS.FAILED,
+      updated_at: '2026-12-10T14:10:00Z',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith(`/api/v1/deploy/apps/${APP_ID}`) && method === 'GET') {
+        if (failGetApp) {
+          return Promise.resolve(
+            jsonRes({ error: { code: 'INTERNAL', message: 'transient db blip', request_id: 'e500' } }, 500),
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          staleAppGetResolver.fn = resolve;
+        });
+      }
+      if (url.endsWith(`/api/v1/deploy/apps/${APP_ID_2}`) && method === 'GET') {
+        return Promise.resolve(
+          jsonRes({
+            data: makeApp({ id: APP_ID_2, name: 'App Two', slug: 'app-two', last_status: DEPLOY_APP_STATUS.FAILED, updated_at: '2026-12-10T14:11:00Z' }),
+            meta: { request_id: 'a2-get' },
+          }),
+        );
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'def' } }));
+    });
+
+    const drawer = mount(DeployAppDetailDrawer, {
+      props: {
+        open: true,
+        app: makeApp({ id: APP_ID, last_status: DEPLOY_APP_STATUS.QUEUED }),
+        workspaceId: WS_ID,
+        isAdmin: true,
+        isOperatorOrHigher: true,
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Switch to APP_ID_2 while APP_ID's getDeployApp is still pending
+    await drawer.setProps({
+      app: makeApp({ id: APP_ID_2, name: 'App Two', slug: 'app-two', last_status: DEPLOY_APP_STATUS.QUEUED }),
+    });
+    await flushPromises();
+
+    // loadDrawerData synced APP_ID_2's stale QUEUED -> FAILED status
+    const updatesAfterSwitch = (drawer.emitted('updated') ?? []).map((e) => e[0] as DeployAppDto);
+    expect(updatesAfterSwitch.some((a) => a.id === APP_ID_2 && a.last_status === DEPLOY_APP_STATUS.FAILED)).toBe(true);
+
+    // Resolve stale APP_ID getDeployApp late -> must be dropped by epoch/appId guard
+    staleAppGetResolver.fn?.(jsonRes({ data: failedApp, meta: { request_id: 'late' } }));
+    await flushPromises();
+    const updatesAfterLate = (drawer.emitted('updated') ?? []).map((e) => e[0] as DeployAppDto);
+    expect(updatesAfterLate.some((a) => a.id === APP_ID)).toBe(false);
+
+    // Transient 500 on getDeployApp must NOT surface error banner into drawer UI (logged via console.warn only)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    failGetApp = true;
+    await drawer.setProps({ app: makeApp({ id: APP_ID, last_status: DEPLOY_APP_STATUS.IDLE }) });
+    await flushPromises();
+    expect(document.body.querySelector('.alert-banner')).toBeNull();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    drawer.unmount();
+  });
 });

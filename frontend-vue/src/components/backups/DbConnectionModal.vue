@@ -64,7 +64,7 @@ const dbEngine = ref<DbEngine>(DB_ENGINE.POSTGRES);
 const accessMode = ref<DbAccessMode>(DB_ACCESS_MODE.DOCKER_CONTAINER);
 const containerName = ref('');
 const hostAddr = ref(DEFAULT_DB_HOST);
-const port = ref<string>(String(DEFAULT_PG_PORT));
+const port = ref<string | number>(String(DEFAULT_PG_PORT));
 const portCustomized = ref(false);
 const databaseName = ref('postgres');
 const clearDatabaseName = ref(false);
@@ -89,7 +89,7 @@ const isRedis = computed(() => dbEngine.value === DB_ENGINE.REDIS);
 const isDockerAccess = computed(() => accessMode.value === DB_ACCESS_MODE.DOCKER_CONTAINER);
 const tlsOptions = computed(() => (isRedis.value ? REDIS_TLS_MODE_OPTIONS : PG_TLS_MODE_OPTIONS));
 
-function parsePortValue(raw: string | number): number | null {
+function parsePortValue(raw: string | number | null | undefined): number | null {
   const t = String(raw ?? '').trim();
   if (!t || !/^\d+$/.test(t)) return null;
   const n = Number.parseInt(t, 10);
@@ -113,7 +113,7 @@ const approvalPayload = computed<Record<string, unknown> | null>(() => {
       : null,
     host: hostAddr.value.trim() || ex?.host || DEFAULT_DB_HOST,
     port: parsePortValue(port.value) ?? ex?.port ?? defaultPortForEngine(dbEngine.value),
-    database_name: clearDatabaseName.value ? null : databaseName.value.trim() || ex?.database_name || null,
+    database_name: clearDatabaseName.value ? null : String(databaseName.value ?? '').trim() || ex?.database_name || null,
     username: clearUsername.value ? null : username.value.trim() || ex?.username || null,
     tls_mode: tlsMode.value,
   };
@@ -134,9 +134,9 @@ const validationError = computed<string | null>(() => {
     return 'Host address is required for Host TCP access mode.';
   }
   if (parsePortValue(port.value) === null) return 'Port must be between 1 and 65535.';
-  if (isRedis.value && !clearDatabaseName.value && databaseName.value.trim()) {
-    const rawIdx = databaseName.value.trim();
-    const idx = /^\d+$/.test(rawIdx) ? Number.parseInt(rawIdx, 10) : -1;
+  const rawDbName = String(databaseName.value ?? '').trim();
+  if (isRedis.value && !clearDatabaseName.value && rawDbName) {
+    const idx = /^\d+$/.test(rawDbName) ? Number.parseInt(rawDbName, 10) : -1;
     if (!Number.isInteger(idx) || idx < 0 || idx > 15) {
       return 'Redis DB index must be an integer between 0 and 15.';
     }
@@ -279,6 +279,7 @@ async function handleSubmit(): Promise<void> {
   const cleanApproval = approvalRequestId.value.trim() || undefined;
   const pwDraft = dbPassword.value;
   const parsedPort = parsePortValue(port.value) ?? defaultPortForEngine(dbEngine.value);
+  const cleanDbName = String(databaseName.value ?? '').trim();
 
   try {
     awaitingStepUp = true;
@@ -310,8 +311,8 @@ async function handleSubmit(): Promise<void> {
         read_only_only: true,
         ...(clearDatabaseName.value
           ? { clear_database_name: true }
-          : databaseName.value.trim()
-            ? { database_name: databaseName.value.trim() }
+          : cleanDbName
+            ? { database_name: cleanDbName }
             : {}),
         ...(clearUsername.value
           ? { clear_username: true }
@@ -338,7 +339,7 @@ async function handleSubmit(): Promise<void> {
         ...(isDockerAccess.value ? { container_name: containerName.value.trim() } : {}),
         host: hostAddr.value.trim() || DEFAULT_DB_HOST,
         port: parsedPort,
-        ...(databaseName.value.trim() ? { database_name: databaseName.value.trim() } : {}),
+        ...(cleanDbName ? { database_name: cleanDbName } : {}),
         ...(username.value.trim() ? { username: username.value.trim() } : {}),
         ...(pwDraft.length > 0 ? { password: pwDraft } : {}),
         tls_mode: tlsMode.value,

@@ -6,7 +6,7 @@ import {
   DEPLOY_POLL_INTERVAL_MS, buildDeployAppRotateWebhookApprovalPayload, buildDeployEnvMutateApprovalPayload,
   buildDeployRollbackApprovalPayload, buildDeployTriggerApprovalPayload, buildDeployWebhookUrl,
   canRollbackDeployRelease, deleteDeployEnvVar, deployBuildKindLabel, deployStatusBadgeClass,
-  getDeployReleaseLog, isActiveDeployReleaseStatus, isPrivilegedDeployConfig, listDeployEnvVars,
+  getDeployApp, getDeployReleaseLog, isActiveDeployReleaseStatus, isPrivilegedDeployConfig, listDeployEnvVars,
   listDeployReleases, rollbackDeployRelease, rotateDeployWebhookSecret, triggerDeployApp,
   upsertDeployEnvVars, type DeployAppDto, type DeployEnvVarDto, type DeployReleaseDto, type DeployReleaseLogDto,
 } from '@/api/deployApps';
@@ -126,8 +126,32 @@ const rotateApprovalPayload = computed<Record<string, unknown> | null>(() =>
   props.app ? buildDeployAppRotateWebhookApprovalPayload(props.app.id) : null,
 );
 
-function isCurrent(epoch: number, appId: string | undefined): boolean {
-  return epoch === drawerEpoch && props.open && props.app?.id === appId;
+function isCurrent(epoch: number, appId: string | undefined, reqWs?: string): boolean {
+  return epoch === drawerEpoch && props.open && props.app?.id === appId && (!reqWs || props.workspaceId === reqWs);
+}
+
+function hasAppSyncDelta(prev: DeployAppDto, next: DeployAppDto): boolean {
+  return (
+    prev.last_status !== next.last_status || prev.last_commit_sha !== next.last_commit_sha ||
+    prev.last_deployed_at !== next.last_deployed_at || prev.active_release_id !== next.active_release_id ||
+    prev.updated_at !== next.updated_at
+  );
+}
+
+async function syncAppStatus(
+  appId: string, myEpoch: number, reqWs: string, signal: AbortSignal, forceEmit: boolean,
+): Promise<void> {
+  try {
+    const appRes = await getDeployApp(appId, signal);
+    if (!isCurrent(myEpoch, appId, reqWs) || signal.aborted) return;
+    const raw = appRes?.data;
+    if (!raw || Array.isArray(raw) || raw.id !== appId) return;
+    const { webhook_secret: _drop, ...sanitized } = raw;
+    if (forceEmit || (props.app && hasAppSyncDelta(props.app, sanitized))) emit('updated', sanitized);
+  } catch (err) {
+    if (isAbortError(err) || !isCurrent(myEpoch, appId, reqWs)) return;
+    console.warn('DeployAppDetailDrawer: failed to sync app status:', err);
+  }
 }
 
 function stopPolling(): void {
@@ -202,6 +226,7 @@ async function fetchReleaseLog(releaseId: string): Promise<void> {
 async function loadDrawerData(): Promise<void> {
   if (!props.open || !props.app) return;
   const appId = props.app.id;
+  const reqWs = props.workspaceId;
   const myEpoch = drawerEpoch;
   loadController?.abort();
   const ctrl = new AbortController();
@@ -214,18 +239,19 @@ async function loadDrawerData(): Promise<void> {
       listDeployReleases(appId, { limit: 30 }, ctrl.signal),
       listDeployEnvVars(appId, ctrl.signal),
     ]);
-    if (!isCurrent(myEpoch, appId) || ctrl.signal.aborted) return;
+    if (!isCurrent(myEpoch, appId, reqWs) || ctrl.signal.aborted) return;
     releases.value = Array.isArray(relRes.data) ? relRes.data : [];
     envVars.value = Array.isArray(envRes.data) ? envRes.data : [];
     if (hasActiveRelease.value) ensurePolling();
     if (releases.value[0] && !selectedReleaseId.value) {
       void fetchReleaseLog(releases.value[0].id);
     }
+    await syncAppStatus(appId, myEpoch, reqWs, ctrl.signal, false);
   } catch (err) {
-    if (isAbortError(err) || !isCurrent(myEpoch, appId)) return;
+    if (isAbortError(err) || !isCurrent(myEpoch, appId, reqWs)) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load deploy app details.';
   } finally {
-    if (isCurrent(myEpoch, appId)) {
+    if (isCurrent(myEpoch, appId, reqWs)) {
       loadingReleases.value = false;
       loadingEnv.value = false;
     }
@@ -235,6 +261,7 @@ async function loadDrawerData(): Promise<void> {
 async function pollReleases(): Promise<void> {
   if (!props.open || !props.app || pollInFlight) return;
   const appId = props.app.id;
+  const reqWs = props.workspaceId;
   const myEpoch = drawerEpoch;
   pollInFlight = true;
   pollController?.abort();
@@ -242,13 +269,17 @@ async function pollReleases(): Promise<void> {
   pollController = ctrl;
   try {
     const res = await listDeployReleases(appId, { limit: 30 }, ctrl.signal);
-    if (!isCurrent(myEpoch, appId) || ctrl.signal.aborted) return;
+    if (!isCurrent(myEpoch, appId, reqWs) || ctrl.signal.aborted) return;
     releases.value = Array.isArray(res.data) ? res.data : [];
     const targetId = selectedReleaseId.value ?? releases.value[0]?.id;
     if (targetId) void fetchReleaseLog(targetId);
-    if (!hasActiveRelease.value) stopPolling();
+    if (!hasActiveRelease.value) {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      await syncAppStatus(appId, myEpoch, reqWs, ctrl.signal, true);
+      if (pollController === ctrl && !hasActiveRelease.value && !ctrl.signal.aborted) stopPolling();
+    }
   } catch (err) {
-    if (!isAbortError(err) && isCurrent(myEpoch, appId)) {
+    if (!isAbortError(err) && isCurrent(myEpoch, appId, reqWs)) {
       errorMessage.value = err instanceof Error ? err.message : 'Failed to poll release progress.';
     }
   } finally {
@@ -558,7 +589,7 @@ async function handleRotateWebhookSecret(): Promise<void> {
       <section v-if="activeSubTab === SUBTAB.RELEASES" class="section-stack">
         <div class="toolbar-row">
           <div class="meta-pills">
-            <span class="badge" :class="deployStatusBadgeClass(app.last_status)">{{ capitalizeLabel(app.last_status) }}</span>
+            <span class="badge" :class="deployStatusBadgeClass(app.last_status)" data-testid="drawer-app-last-status">{{ capitalizeLabel(app.last_status) }}</span>
             <span v-if="hasActiveRelease" class="badge badge-amber">Polling every 2s...</span>
           </div>
           <div class="btn-row">

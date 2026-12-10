@@ -37,6 +37,9 @@ use crate::docker_ops::{
 };
 use crate::docker_resources::is_reserved_k8sagents_label;
 use crate::docker_stacks::verify_host_config_invariants;
+use crate::docker_volume_policy::{
+    NamedVolumeVerifyMode, extract_owned_stack_from_labels, verify_named_volumes_policy,
+};
 
 const MAX_DOCKER_CONTAINER_NAME_LEN: usize = 63;
 const RECREATE_HEX_LEN: usize = 8;
@@ -93,12 +96,32 @@ pub(crate) async fn create_container(
         Err(resp) => return *resp,
     };
 
+    let named_volumes: BTreeSet<String> = req
+        .mounts
+        .iter()
+        .filter(|m| m.kind == DockerMountKind::Volume)
+        .map(|m| m.source.clone())
+        .collect();
+
     let Ok(_permit) = Arc::clone(op_sem).acquire_owned().await else {
         return AgentResponse::Error {
             code: ErrorCode::InternalError,
             message: "docker operation semaphore closed".to_owned(),
         };
     };
+
+    if !named_volumes.is_empty()
+        && let Err((code, message)) = verify_named_volumes_policy(
+            docker,
+            &named_volumes,
+            req.allow_existing_volumes,
+            None,
+            NamedVolumeVerifyMode::CreateOrDeploy,
+        )
+        .await
+    {
+        return AgentResponse::Error { code, message };
+    }
 
     match req.pull_policy {
         DockerPullPolicy::Always => {
@@ -296,11 +319,16 @@ pub(crate) async fn recreate_container(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    if let Err(resp) =
-        verify_named_volumes_local_no_options(docker, &snapshot.orig_name, &snapshot.named_volumes)
-            .await
+    if let Err((code, message)) = verify_named_volumes_policy(
+        docker,
+        &snapshot.named_volumes,
+        req.allow_existing_volumes,
+        snapshot.owned_stack_name.as_deref(),
+        NamedVolumeVerifyMode::Recreate,
+    )
+    .await
     {
-        return *resp;
+        return AgentResponse::Error { code, message };
     }
 
     // Step 2: Validate image syntax; if pulling, enforce registry SSRF + auth and pull BEFORE stopping original (0s downtime if pull fails!).
@@ -531,6 +559,7 @@ struct RecreateSnapshot {
     new_cfg: Config<String>,
     secondary_networks: Vec<(String, EndpointSettings)>,
     named_volumes: BTreeSet<String>,
+    owned_stack_name: Option<String>,
 }
 
 fn build_recreate_snapshot(
@@ -643,6 +672,8 @@ fn build_recreate_snapshot(
     });
     new_cfg.host_config = Some(host_config);
 
+    let owned_stack_name = extract_owned_stack_from_labels(new_cfg.labels.as_ref());
+
     Ok(RecreateSnapshot {
         old_id,
         orig_name,
@@ -651,6 +682,7 @@ fn build_recreate_snapshot(
         new_cfg,
         secondary_networks,
         named_volumes,
+        owned_stack_name,
     })
 }
 
@@ -870,52 +902,6 @@ fn validate_recreate_host_config(
         }
     }
     Ok(named_volumes)
-}
-
-async fn verify_named_volumes_local_no_options(
-    docker: &Docker,
-    container_name: &str,
-    named_volumes: &BTreeSet<String>,
-) -> Result<(), Box<AgentResponse>> {
-    for vol_name in named_volumes {
-        let vol = match tokio::time::timeout(DOCKER_TIMEOUT, docker.inspect_volume(vol_name)).await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return Err(forbidden_mount(
-                    container_name,
-                    &format!(
-                        "named volume '{vol_name}' could not be inspected ({})",
-                        InStreamRedactor::redact_str(&err.to_string())
-                    ),
-                ));
-            }
-            Err(_) => {
-                return Err(forbidden_mount(
-                    container_name,
-                    &format!("timed out inspecting named volume '{vol_name}'"),
-                ));
-            }
-        };
-        if vol.driver != DOCKER_LOCAL_VOLUME_DRIVER {
-            return Err(forbidden_mount(
-                container_name,
-                &format!(
-                    "named volume '{vol_name}' uses non-local driver '{}' which is forbidden",
-                    vol.driver
-                ),
-            ));
-        }
-        if !vol.options.is_empty() {
-            return Err(forbidden_mount(
-                container_name,
-                &format!(
-                    "named volume '{vol_name}' defines custom driver options which are forbidden"
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn network_mode_matches_endpoint(primary_mode: &str, net_name: &str) -> bool {

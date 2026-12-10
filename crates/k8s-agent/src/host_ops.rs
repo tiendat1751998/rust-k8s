@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub use common::ValidatedUnitName;
 use common::{
     AgentResponse, ErrorCode, HostDiskInfo, HostInspectInfo, HostProcessInfo, InStreamRedactor,
-    SystemdAction,
+    SystemdAction, is_permanently_denied_systemd_unit,
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -29,19 +29,6 @@ const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
     ".scope",
     ".swap",
     ".device",
-];
-
-const PERMANENT_DENYLIST: &[&str] = &[
-    "k8s-agent",
-    "sshd",
-    "ssh",
-    "openssh",
-    "openssh-server",
-    "dbus",
-    "reboot",
-    "poweroff",
-    "shutdown",
-    "halt",
 ];
 
 fn strip_systemd_type(raw: &str) -> Option<String> {
@@ -73,27 +60,18 @@ fn normalize_unit_stem(raw: &str) -> Option<String> {
     Some(stem.to_owned())
 }
 
-/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`, `dbus`, reboot/power units,
-/// and `systemd-*`) across all unit types and template instances (used for read-only inspection).
+/// Enforces the shared permanent systemd denylist across all unit types and template instances
+/// (used for read-only inspection such as `ReadJournal`, `ListSystemdUnits`, and `SystemdAction::Status`).
 pub fn validate_systemd_unit_denylist_only(
     unit: &ValidatedUnitName,
 ) -> Result<(), (ErrorCode, String)> {
-    let Some(_unit_without_type) = strip_systemd_type(unit.as_str()) else {
+    if strip_systemd_type(unit.as_str()).is_none() || normalize_unit_stem(unit.as_str()).is_none() {
         return Err((
             ErrorCode::InvalidInput,
             format!("invalid systemd unit name `{}`", unit.as_str()),
         ));
-    };
-    let Some(denylist_stem) = normalize_unit_stem(unit.as_str()) else {
-        return Err((
-            ErrorCode::InvalidInput,
-            format!("invalid systemd unit name `{}`", unit.as_str()),
-        ));
-    };
-    if PERMANENT_DENYLIST.contains(&denylist_stem.as_str())
-        || denylist_stem.starts_with("systemd-")
-        || denylist_stem.starts_with("openssh")
-    {
+    }
+    if is_permanently_denied_systemd_unit(unit) {
         return Err((
             ErrorCode::Forbidden,
             format!(
@@ -105,8 +83,9 @@ pub fn validate_systemd_unit_denylist_only(
     Ok(())
 }
 
-/// Enforces permanent denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`, `dbus`, reboot/power units,
-/// and `systemd-*`) across all unit types and template instances, plus optional allowlist for mutations.
+/// Enforces the shared permanent denylist AND fail-closed `AGENT_ALLOWED_SYSTEMD_UNITS` allowlist
+/// for all mutating systemd operations (`Start`, `Stop`, `Restart`). When `allowed_units` is empty,
+/// ALL mutations are rejected with `Forbidden`.
 pub fn validate_systemd_unit_policy(
     unit: &ValidatedUnitName,
     allowed_units: &[String],
@@ -118,15 +97,20 @@ pub fn validate_systemd_unit_policy(
             format!("invalid systemd unit name `{}`", unit.as_str()),
         ));
     };
-    if !allowed_units.is_empty()
-        && !allowed_units.iter().any(|allowed| {
-            let Some(allowed_norm) = strip_systemd_type(allowed) else {
-                return false;
-            };
-            allowed_norm == unit_without_type
-                || (allowed_norm.ends_with('@') && unit_without_type.starts_with(&allowed_norm))
-        })
-    {
+    if allowed_units.is_empty() {
+        return Err((
+            ErrorCode::Forbidden,
+            "AGENT_ALLOWED_SYSTEMD_UNITS is empty; systemd mutations are disabled fail-closed"
+                .to_owned(),
+        ));
+    }
+    if !allowed_units.iter().any(|allowed| {
+        let Some(allowed_norm) = strip_systemd_type(allowed) else {
+            return false;
+        };
+        allowed_norm == unit_without_type
+            || (allowed_norm.ends_with('@') && unit_without_type.starts_with(&allowed_norm))
+    }) {
         return Err((
             ErrorCode::Forbidden,
             format!(

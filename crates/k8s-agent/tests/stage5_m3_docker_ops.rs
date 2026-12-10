@@ -834,6 +834,7 @@ async fn class1_create_container_pulls_configures_hardened_host_config_and_enfor
                     read_only: false,
                 }],
                 allow_bind_mounts: false,
+                allow_existing_volumes: false,
                 network: Some("frontend".to_owned()),
                 extra_networks: vec!["metrics".to_owned()],
                 cmd: vec!["nginx".to_owned()],
@@ -906,6 +907,7 @@ async fn class1_create_container_pulls_configures_hardened_host_config_and_enfor
                     read_only: true,
                 }],
                 allow_bind_mounts: true,
+                allow_existing_volumes: false,
                 network: None,
                 extra_networks: Vec::new(),
                 cmd: Vec::new(),
@@ -966,6 +968,7 @@ async fn class1_recreate_container_happy_path_preserves_multi_net_strips_self_id
                 pull_image: true,
                 stop_timeout_secs: 10,
                 allow_bind_mounts: false,
+                allow_existing_volumes: false,
                 registry: None,
             }),
             tx,
@@ -1062,6 +1065,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     pull_image: true,
                     stop_timeout_secs: 10,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -1105,6 +1109,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -1168,6 +1173,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -1220,6 +1226,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -1459,6 +1466,7 @@ fn main() {{
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: None,
                 registries: vec![EphemeralRegistryAuth {
@@ -1527,6 +1535,7 @@ fn main() {{
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1558,6 +1567,7 @@ fn main() {{
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: Some(500),
                 registries: Vec::new(),
@@ -1598,6 +1608,7 @@ fn main() {{
             clear_env: false,
             remove_volumes: false,
             remove_files: false,
+            allow_existing_volumes: false,
             service: None,
             tail_lines: None,
             registries: Vec::new(),
@@ -1631,6 +1642,7 @@ fn main() {{
                 clear_env: true,
                 remove_volumes: true,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1665,6 +1677,7 @@ fn main() {{
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1790,6 +1803,7 @@ async fn review_regressions_compose_ssrf_dotenv_comments_symlink_and_6x_escaped_
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1835,6 +1849,7 @@ async fn review_regressions_compose_ssrf_dotenv_comments_symlink_and_6x_escaped_
                 clear_env: false,
                 remove_volumes: false,
                 remove_files: false,
+                allow_existing_volumes: false,
                 service: None,
                 tail_lines: Some(50),
                 registries: Vec::new(),
@@ -1909,6 +1924,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -1973,6 +1989,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -2031,6 +2048,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: false,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -2095,6 +2113,7 @@ async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
                 pull_image: false,
                 stop_timeout_secs: 5,
                 allow_bind_mounts: false,
+                allow_existing_volumes: false,
                 registry: None,
             }),
             tx.clone(),
@@ -2129,6 +2148,7 @@ async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
                     pull_image: false,
                     stop_timeout_secs: 5,
                     allow_bind_mounts: true,
+                    allow_existing_volumes: false,
                     registry: None,
                 }),
                 tx,
@@ -2151,6 +2171,7 @@ async fn run_recreate_case(
     inspected_mp: Option<Value>,
     vol_entry: Option<(&str, Value)>,
     allow_bind_mounts: bool,
+    allow_existing_volumes: bool,
 ) -> (AgentResponse, usize, bool) {
     let (addr, state) = spawn_loopback_docker().await;
     seed_running_container(&state, hc);
@@ -2180,6 +2201,7 @@ async fn run_recreate_case(
                 pull_image: false,
                 stop_timeout_secs: 5,
                 allow_bind_mounts,
+                allow_existing_volumes,
                 registry: None,
             }),
             tx,
@@ -2297,6 +2319,17 @@ async fn class2_recreate_mount_and_volume_driver_hardening() {
             false,
             "could not be inspected",
         ),
+        (
+            json!({
+                "Privileged": false,
+                "Binds": ["safevol:/data"],
+                "Mounts": [{ "Type": "volume", "Source": "safevol", "Target": "/data2" }]
+            }),
+            None,
+            Some(("safevol", vol_json("safevol", "local", json!({})))),
+            false,
+            "allow_existing_volumes",
+        ),
     ];
     for (idx, (hc, mp, vol, allow_binds, expected_substr)) in denied_cases.into_iter().enumerate() {
         let (resp, stops, running) = run_recreate_case(
@@ -2305,6 +2338,7 @@ async fn class2_recreate_mount_and_volume_driver_hardening() {
             mp,
             vol,
             allow_binds,
+            false,
         )
         .await;
         match resp {
@@ -2323,40 +2357,33 @@ async fn class2_recreate_mount_and_volume_driver_hardening() {
         assert!(running, "case {idx} must keep original container running");
     }
 
-    // 3b) Clean `local` named volume and 64-char hex anonymous volume with empty `Options: {}` recreate cleanly!
+    // 3b) Clean `local` volume succeeds with `allow_existing_volumes=true`; 64-char hex anonymous volume succeeds with `false`.
+    let safe_hc = json!({
+        "Privileged": false,
+        "Binds": ["safevol:/data"],
+        "Mounts": [{ "Type": "volume", "Source": "safevol", "Target": "/data2" }]
+    });
     let (ok_resp, _, _) = run_recreate_case(
-        &tmp.path().join("safe_vol"),
-        json!({
-            "Privileged": false,
-            "Binds": ["safevol:/data"],
-            "Mounts": [{ "Type": "volume", "Source": "safevol", "Target": "/data2" }]
-        }),
+        &tmp.path().join("safe_vol_allowed"),
+        safe_hc,
         None,
         Some(("safevol", vol_json("safevol", "local", json!({})))),
         false,
+        true,
     )
     .await;
-    assert!(
-        matches!(ok_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated),
-        "safe local volume with empty options must succeed, got {ok_resp:?}"
-    );
+    assert!(matches!(ok_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated));
+
     let anon_vol = "a".repeat(64);
+    let anon_mp = json!({ "Type": "volume", "Name": &anon_vol, "Source": format!("/var/lib/docker/volumes/{anon_vol}/_data"), "Destination": "/var/lib/postgresql/data", "Driver": "local" });
     let (anon_resp, _, _) = run_recreate_case(
         &tmp.path().join("anon_vol"),
         json!({ "Privileged": false }),
-        Some(json!({
-            "Type": "volume",
-            "Name": &anon_vol,
-            "Source": format!("/var/lib/docker/volumes/{anon_vol}/_data"),
-            "Destination": "/var/lib/postgresql/data",
-            "Driver": "local"
-        })),
+        Some(anon_mp),
         Some((anon_vol.as_str(), vol_json(&anon_vol, "local", json!({})))),
+        false,
         false,
     )
     .await;
-    assert!(
-        matches!(anon_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated),
-        "64-char hex anonymous local volume must succeed on recreate, got {anon_resp:?}"
-    );
+    assert!(matches!(anon_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated));
 }

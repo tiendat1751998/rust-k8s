@@ -844,6 +844,7 @@ mod tests {
                 secret: Zeroizing::new("secret-token-xyz".to_owned()),
                 tls_verify: true,
             }],
+            allow_existing_volumes: false,
         };
         let dbg = format!("{cmd:?}");
         assert!(

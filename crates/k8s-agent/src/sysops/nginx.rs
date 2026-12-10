@@ -24,9 +24,11 @@ use crate::config::sysops::{
     NGINX_RELOAD_STEP_TIMEOUT, NGINX_TEST_STEP_TIMEOUT, SYSOPS_DEFAULT_FILE_MODE,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+pub use super::nginx_parse::inspect_ssl_cert_pem_path_in_roots;
 pub use super::nginx_parse::{
-    ParsedNginxDirectives, inspect_ssl_cert_pem_path, parse_nginx_version,
-    parse_nginx_vhost_directives,
+    ParsedNginxDirectives, filter_nginx_test_stderr, inspect_ssl_cert_pem_path,
+    parse_nginx_version, parse_nginx_vhost_directives,
 };
 use super::{
     SysOpsCmdError, busy_err, cap_utf8_str, combine_bounded_output, run_sysops_command,
@@ -210,6 +212,11 @@ pub async fn apply_host_nginx_vhost(
         Ok(res) if res.success => res,
         Ok(res) => {
             let (stderr_out, _) = combine_bounded_output(&res.stderr, &res.stdout);
+            let filtered = filter_nginx_test_stderr(
+                &stderr_out,
+                &snapshot.target_path,
+                snapshot.enabled_path.as_deref(),
+            );
             let layout = snapshot.layout;
             let path_str = snapshot.target_path.to_string_lossy().into_owned();
             let (rolled_back, restore_error) = restore_snapshot_async(snapshot).await;
@@ -218,7 +225,7 @@ pub async fn apply_host_nginx_vhost(
                 layout,
                 path: path_str,
                 exit_code: res.exit_code,
-                stderr: sanitize_output_block(&stderr_out),
+                stderr: sanitize_output_block(&filtered),
                 rolled_back,
                 restore_error,
             };
@@ -250,7 +257,12 @@ pub async fn apply_host_nginx_vhost(
         }
     };
 
-    let (test_output, _) = combine_bounded_output(&test_res.stdout, &test_res.stderr);
+    let (raw_test_output, _) = combine_bounded_output(&test_res.stdout, &test_res.stderr);
+    let test_output = filter_nginx_test_stderr(
+        &raw_test_output,
+        &snapshot.target_path,
+        snapshot.enabled_path.as_deref(),
+    );
     let reload_timeout = cfg.nginx_timeout.min(NGINX_RELOAD_STEP_TIMEOUT);
     let systemctl = systemctl_program(cfg);
     let reload_args = vec!["reload".to_owned(), "nginx".to_owned()];
@@ -352,6 +364,11 @@ pub async fn delete_host_nginx_vhost(
         Ok(res) if res.success => res,
         Ok(res) => {
             let (stderr_out, _) = combine_bounded_output(&res.stderr, &res.stdout);
+            let filtered = filter_nginx_test_stderr(
+                &stderr_out,
+                &snapshot.target_path,
+                snapshot.enabled_path.as_deref(),
+            );
             let layout = snapshot.layout;
             let path_str = snapshot.target_path.to_string_lossy().into_owned();
             let (rolled_back, restore_error) = restore_snapshot_async(snapshot).await;
@@ -360,7 +377,7 @@ pub async fn delete_host_nginx_vhost(
                 layout,
                 path: path_str,
                 exit_code: res.exit_code,
-                stderr: sanitize_output_block(&stderr_out),
+                stderr: sanitize_output_block(&filtered),
                 rolled_back,
                 restore_error,
             };
@@ -392,7 +409,12 @@ pub async fn delete_host_nginx_vhost(
         }
     };
 
-    let (test_output, _) = combine_bounded_output(&test_res.stdout, &test_res.stderr);
+    let (raw_test_output, _) = combine_bounded_output(&test_res.stdout, &test_res.stderr);
+    let test_output = filter_nginx_test_stderr(
+        &raw_test_output,
+        &snapshot.target_path,
+        snapshot.enabled_path.as_deref(),
+    );
     let reload_timeout = cfg.nginx_timeout.min(NGINX_RELOAD_STEP_TIMEOUT);
     let systemctl = systemctl_program(cfg);
     let reload_args = vec!["reload".to_owned(), "nginx".to_owned()];

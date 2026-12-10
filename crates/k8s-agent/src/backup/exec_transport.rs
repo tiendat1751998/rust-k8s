@@ -456,8 +456,11 @@ fn spawn_host_streaming_exec(
     let (program, args) =
         resolve_host_command_argv(&spec.program, &spec.args, has_nice, has_ionice);
     let mut cmd = Command::new(&program);
-    cmd.args(&args)
-        .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    cmd.args(&args).env_clear();
+    for (k, v) in crate::config::collect_safe_child_env() {
+        cmd.env(k, v);
+    }
+    cmd.envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(if stdin_rx.is_some() {
             Stdio::piped()
         } else {
@@ -466,6 +469,8 @@ fn spawn_host_streaming_exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (_, val) in &mut spec.env {
         val.zeroize();
     }
@@ -485,6 +490,7 @@ fn spawn_host_streaming_exec(
     let program_name = spec.program;
 
     let wait_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut pgid_guard = crate::pty_session::ChildPgidDropGuard::from_child(&child);
         let stdout_task = AbortOnDrop::new(tokio::spawn(pump_host_stdout(stdout_pipe, tx_out)));
         let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded_stderr(stderr_pipe)));
         let mut stdin_task = stdin_rx.zip(stdin_pipe).map(|(mut rx, mut pipe)| {
@@ -522,17 +528,16 @@ fn spawn_host_streaming_exec(
         };
 
         let (status, stderr_raw) = match tokio::time::timeout(timeout, wait_fut).await {
-            Ok(res) => res?,
+            Ok(res) => {
+                pgid_guard.disarm();
+                res?
+            }
             Err(_) => {
                 if let Some(mut st) = stdin_task.take() {
                     st.abort_now();
                 }
-                if let Err(err) = child.kill().await {
-                    tracing::debug!(program = %program_name, error = %err, "kill timed-out host process failed");
-                }
-                if let Err(err) = child.wait().await {
-                    tracing::debug!(program = %program_name, error = %err, "reap timed-out host process failed");
-                }
+                crate::pty_session::reap_child_process_group(&mut child).await;
+                pgid_guard.disarm();
                 return Err(BackupExecError::Timeout(format!(
                     "{program_name} timed out after {}s",
                     timeout.as_secs()

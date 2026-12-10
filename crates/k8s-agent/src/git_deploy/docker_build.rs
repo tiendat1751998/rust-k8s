@@ -363,6 +363,9 @@ pub(crate) async fn build_dockerfile_image(
 
     let mut args = vec![
         "build".to_owned(),
+        format!("--network={}", cfg.build_network.as_docker_flag_value()),
+        "--add-host=host.docker.internal:0.0.0.0".to_owned(),
+        "--add-host=metadata.google.internal:0.0.0.0".to_owned(),
         "-t".to_owned(),
         image_tag.to_owned(),
         "-f".to_owned(),
@@ -374,7 +377,12 @@ pub(crate) async fn build_dockerfile_image(
     }
     args.push(context_abs.to_string_lossy().into_owned());
 
-    let extra_env = docker_cfg.env_vars();
+    let mut extra_env = docker_cfg.env_vars();
+    extra_env.push(("DOCKER_BUILDKIT".to_owned(), Zeroizing::new("1".to_owned())));
+    extra_env.push((
+        "BUILDKIT_PROGRESS".to_owned(),
+        Zeroizing::new("plain".to_owned()),
+    ));
     let build_budget = remaining_before_deadline(deadline, "docker build")?;
     let out = run_command_bounded(
         docker_program(cfg),

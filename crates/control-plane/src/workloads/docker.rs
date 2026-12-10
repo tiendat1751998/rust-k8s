@@ -523,6 +523,7 @@ impl DockerWorkloadsAdapter {
                     spec_sha256,
                     spec,
                     registries,
+                    allow_existing_volumes: false,
                 },
                 LONG_OPS_RPC_TIMEOUT,
             )

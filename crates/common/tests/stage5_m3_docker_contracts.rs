@@ -114,6 +114,7 @@ fn wire_cmd_redacts_create_container_secrets_in_debug_and_json_yet_roundtrips_tu
             read_only: false,
         }],
         allow_bind_mounts: false,
+        allow_existing_volumes: false,
         network: Some("backend".to_owned()),
         extra_networks: vec!["metrics".to_owned()],
         cmd: vec!["serve".to_owned()],
@@ -204,6 +205,7 @@ volumes:
         clear_env: false,
         remove_volumes: false,
         remove_files: false,
+        allow_existing_volumes: false,
         service: None,
         tail_lines: None,
         registries: vec![EphemeralRegistryAuth {
@@ -249,6 +251,7 @@ volumes:
         pull_image: true,
         stop_timeout_secs: 15,
         allow_bind_mounts: true,
+        allow_existing_volumes: false,
         registry: Some(EphemeralRegistryAuth {
             server_address: "ghcr.io".to_owned(),
             username: Some("ci-bot".to_owned()),

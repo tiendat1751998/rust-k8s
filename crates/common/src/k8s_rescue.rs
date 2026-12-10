@@ -42,17 +42,22 @@ const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
     ".device",
 ];
 
-const PERMANENT_SYSTEMD_DENYLIST: &[&str] = &[
+const PERMANENT_SYSTEMD_EXACT_DENYLIST: &[&str] =
+    &["ssh", "reboot", "poweroff", "shutdown", "halt"];
+
+const PERMANENT_SYSTEMD_PREFIX_DENYLIST: &[&str] = &[
     "k8s-agent",
+    "k8s-control-plane",
     "sshd",
-    "ssh",
     "openssh",
-    "openssh-server",
+    "systemd-",
     "dbus",
-    "reboot",
-    "poweroff",
-    "shutdown",
-    "halt",
+    "ufw",
+    "firewalld",
+    "nftables",
+    "fail2ban",
+    "auditd",
+    "apparmor",
 ];
 
 const fn default_journal_lines() -> u16 {
@@ -116,15 +121,17 @@ fn normalize_unit_stem(raw: &str) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_owned())
 }
 
-/// Enforces the permanent systemd unit denylist (`k8s-agent`, `sshd`, `ssh`, `openssh*`,
-/// `dbus`, power units, and `systemd-*`) across all unit suffixes and template instances.
+/// Enforces the permanent systemd unit denylist (`k8s-agent*`, `k8s-control-plane*`, `sshd*`,
+/// `ssh`, `openssh*`, `systemd-*`, `dbus*`, `ufw*`, `firewalld*`, `nftables*`, `fail2ban*`,
+/// `auditd*`, `apparmor*`, and power units) across all unit suffixes and template instances.
 pub fn is_permanently_denied_systemd_unit(unit: &ValidatedUnitName) -> bool {
     let Some(stem) = normalize_unit_stem(unit.as_str()) else {
         return true;
     };
-    PERMANENT_SYSTEMD_DENYLIST.contains(&stem.as_str())
-        || stem.starts_with("systemd-")
-        || stem.starts_with("openssh")
+    PERMANENT_SYSTEMD_EXACT_DENYLIST.contains(&stem.as_str())
+        || PERMANENT_SYSTEMD_PREFIX_DENYLIST
+            .iter()
+            .any(|prefix| stem.starts_with(prefix))
 }
 
 /// Strictly closed allowlist of Kubernetes node rescue remediation actions.

@@ -522,6 +522,7 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
             spec_sha256,
             spec,
             registries,
+            ..
         } => return validate_docker_stack_deploy(stack_name, spec_sha256, spec, registries),
         AgentCommand::InspectDockerStack { stack_name }
         | AgentCommand::RemoveDockerStack { stack_name, .. }

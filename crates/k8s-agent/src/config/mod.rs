@@ -1,6 +1,7 @@
 //! Fail-fast edge daemon configuration centralizing all env reads, security allowlists, auxv page-size parsing, and redaction.
 
 mod aws;
+pub mod child_env;
 pub mod db_ops;
 pub mod docker_compose;
 pub mod git_deploy;
@@ -44,6 +45,10 @@ use crate::mtls::{
 use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
+pub use child_env::{
+    CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, DEFAULT_SAFE_PATH, SAFE_CHILD_ENV_KEYS,
+    collect_safe_child_env,
+};
 pub use db_ops::{
     DEFAULT_DB_OPS_DUMP_DIR, DEFAULT_DB_OPS_DUMP_TIMEOUT_SECS, DEFAULT_DB_OPS_MAX_CONCURRENCY,
     DEFAULT_ENABLE_DB_OPS, DbOpsConfig,
@@ -54,7 +59,7 @@ pub use docker_compose::{
 };
 pub use git_deploy::{
     DEFAULT_DEPLOY_APPS_DIR, DEFAULT_DEPLOY_MAX_CONCURRENCY, DEFAULT_DEPLOY_TIMEOUT_SECS,
-    DEFAULT_ENABLE_GIT_DEPLOY, GitDeployConfig,
+    DEFAULT_ENABLE_GIT_DEPLOY, DeployBuildNetwork, GitDeployConfig,
 };
 pub use host_files::{
     DEFAULT_ALLOWED_FILE_ROOTS, DEFAULT_HOST_DIR_MODE, DEFAULT_HOST_FILE_MODE,

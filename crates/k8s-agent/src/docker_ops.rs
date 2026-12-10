@@ -409,6 +409,7 @@ impl DockerOps {
         spec: DockerStackSpec,
         registries: Vec<EphemeralRegistryAuth>,
         allowed_volume_roots: &[PathBuf],
+        allow_existing_volumes: bool,
     ) -> AgentResponse {
         #[cfg(any(unix, test, feature = "test-support"))]
         if let Some(docker) = &self.client {
@@ -420,6 +421,7 @@ impl DockerOps {
                 spec,
                 registries,
                 allowed_volume_roots,
+                allow_existing_volumes,
             )
             .await;
         }
@@ -429,6 +431,7 @@ impl DockerOps {
             spec,
             registries,
             allowed_volume_roots,
+            allow_existing_volumes,
         );
         runtime_unavailable()
     }

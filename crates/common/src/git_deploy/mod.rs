@@ -30,6 +30,23 @@ pub const DEPLOY_DIR_MODE: u32 = 0o700;
 pub const DEPLOY_SECRET_FILE_MODE: u32 = 0o600;
 pub const MAX_GIT_DEPLOY_RESPONSE_FRAME_BYTES: usize = MAX_TUNNEL_FRAME_BYTES - 2048;
 
+/// Proxy environment variable keys blocked in build args, runtime env, and Dockerfiles (case-insensitive).
+pub const PROXY_ENV_DENYLIST: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+];
+
+/// Returns `true` if `key` matches any blocked proxy environment variable (case-insensitive).
+pub fn is_blocked_proxy_env_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    PROXY_ENV_DENYLIST
+        .iter()
+        .any(|blocked| trimmed.eq_ignore_ascii_case(blocked))
+}
+
 const MAX_SLUG_LEN: usize = 48;
 const MAX_BRANCH_LEN: usize = 128;
 const MAX_REPO_PATH_LEN: usize = 512;
@@ -339,6 +356,12 @@ impl DeployRuntimeEnvSecret {
         if !is_valid_env_key(&self.key) {
             return Err(bad_in(format!("invalid deploy env key '{}'", self.key)));
         }
+        if is_blocked_proxy_env_key(&self.key) {
+            return Err(bad_in(format!(
+                "deploy env '{}' is a blocked proxy environment variable",
+                self.key
+            )));
+        }
         let val = self.value.expose_secret();
         if val.len() > MAX_ENV_VALUE_LEN || val.contains('\0') {
             return Err(bad_in(format!(
@@ -377,6 +400,8 @@ pub struct GitDeployBuildRequest {
     pub host_port: Option<u16>,
     #[serde(default)]
     pub allow_bind_mounts: bool,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_username: Option<String>,
     #[serde(
@@ -447,6 +472,11 @@ impl GitDeployBuildRequest {
             if !is_valid_env_key(k) || v.len() > MAX_BUILD_ARG_VALUE_LEN || v.contains('\0') {
                 return Err(bad_in("invalid build_args"));
             }
+            if is_blocked_proxy_env_key(k) {
+                return Err(bad_in(format!(
+                    "build_arg '{k}' is a blocked proxy environment variable"
+                )));
+            }
             if is_sensitive_build_arg_key(k) || is_sensitive_build_arg_value(v) {
                 return Err(bad_in(format!(
                     "build_arg '{k}' looks like a secret; pass secrets via runtime env_vars instead"
@@ -459,6 +489,14 @@ impl GitDeployBuildRequest {
             }
         }
         validate_ports_and_env(&self.env_vars, self.target_port, self.host_port)?;
+        if let Some(hp) = self.host_port
+            && hp < 1024
+            && !self.allow_privileged_ports
+        {
+            return Err(bad_in(format!(
+                "host_port {hp} (< 1024) requires explicit allow_privileged_ports=true"
+            )));
+        }
         if self.registries.len() > 32 {
             return Err(bad_in("too many registry credentials (max 32)"));
         }
@@ -675,6 +713,7 @@ mod tests {
                 target_port: None,
                 host_port: None,
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 deploy_username: None,
                 deploy_token: None,
                 registries: Vec::new(),

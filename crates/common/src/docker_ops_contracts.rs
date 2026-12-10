@@ -376,6 +376,8 @@ pub struct CreateContainerRequest {
     pub mounts: Vec<ContainerMountSpec>,
     #[serde(default)]
     pub allow_bind_mounts: bool,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
     #[serde(default)]
@@ -416,6 +418,7 @@ impl fmt::Debug for CreateContainerRequest {
             .field("ports", &self.ports)
             .field("mounts", &self.mounts)
             .field("allow_bind_mounts", &self.allow_bind_mounts)
+            .field("allow_existing_volumes", &self.allow_existing_volumes)
             .field("network", &self.network)
             .field("extra_networks", &self.extra_networks)
             .field("cmd", &self.cmd)
@@ -562,6 +565,8 @@ pub struct RecreateContainerRequest {
     pub stop_timeout_secs: u16,
     #[serde(default)]
     pub allow_bind_mounts: bool,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -578,6 +583,7 @@ impl fmt::Debug for RecreateContainerRequest {
             .field("pull_image", &self.pull_image)
             .field("stop_timeout_secs", &self.stop_timeout_secs)
             .field("allow_bind_mounts", &self.allow_bind_mounts)
+            .field("allow_existing_volumes", &self.allow_existing_volumes)
             .field("registry", &self.registry)
             .finish()
     }
@@ -623,6 +629,8 @@ pub struct ComposeStackActionRequest {
     pub remove_volumes: bool,
     #[serde(default)]
     pub remove_files: bool,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +655,7 @@ impl fmt::Debug for ComposeStackActionRequest {
             .field("clear_env", &self.clear_env)
             .field("remove_volumes", &self.remove_volumes)
             .field("remove_files", &self.remove_files)
+            .field("allow_existing_volumes", &self.allow_existing_volumes)
             .field("service", &self.service)
             .field("tail_lines", &self.tail_lines)
             .field("registries", &self.registries)
@@ -930,6 +939,7 @@ pub(crate) fn serialize_wire_create_container<S: Serializer>(
         ports: &'a [ContainerPortBinding],
         mounts: &'a [ContainerMountSpec],
         allow_bind_mounts: bool,
+        allow_existing_volumes: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         network: Option<&'a str>,
         extra_networks: &'a [String],
@@ -969,6 +979,7 @@ pub(crate) fn serialize_wire_create_container<S: Serializer>(
         ports: &req.ports,
         mounts: &req.mounts,
         allow_bind_mounts: req.allow_bind_mounts,
+        allow_existing_volumes: req.allow_existing_volumes,
         network: req.network.as_deref(),
         extra_networks: &req.extra_networks,
         cmd: &req.cmd,
@@ -997,6 +1008,7 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         pull_image: bool,
         stop_timeout_secs: u16,
         allow_bind_mounts: bool,
+        allow_existing_volumes: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         registry: Option<&'a EphemeralRegistryAuth>,
     }
@@ -1008,6 +1020,7 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
+        allow_existing_volumes: req.allow_existing_volumes,
         registry: req.registry.as_ref(),
     }
     .serialize(serializer)
@@ -1029,6 +1042,7 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
         clear_env: bool,
         remove_volumes: bool,
         remove_files: bool,
+        allow_existing_volumes: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         service: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1045,6 +1059,7 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
         clear_env: req.clear_env,
         remove_volumes: req.remove_volumes,
         remove_files: req.remove_files,
+        allow_existing_volumes: req.allow_existing_volumes,
         service: req.service.as_deref(),
         tail_lines: req.tail_lines,
         registries: &req.registries,

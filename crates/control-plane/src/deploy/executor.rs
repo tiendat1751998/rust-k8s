@@ -373,6 +373,7 @@ pub(crate) async fn execute_agent_deploy_release(
                 target_port: job.app.target_port,
                 host_port: job.app.host_port,
                 allow_bind_mounts: job.app.allow_bind_mounts,
+                allow_privileged_ports: false,
                 deploy_username: job.app.git_username.clone(),
                 deploy_token: materials.deploy_token.clone(),
                 registries: materials.registries.clone(),

@@ -747,6 +747,7 @@ fn main() {{
         build_context_dir: Some(".".to_owned()),
         compose_path: None,
         allow_bind_mounts: false,
+        allow_privileged_ports: false,
         target_port: Some(8080),
         host_port: Some(18080),
         build_args: BTreeMap::from([("APP_VERSION".to_owned(), "2.1.0".to_owned())]),
@@ -831,6 +832,7 @@ fn main() {{
                 build_context_dir: Some(".".to_owned()),
                 compose_path: None,
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: Some(8080),
                 host_port: Some(18080),
                 build_args: BTreeMap::new(),
@@ -955,6 +957,7 @@ fn main() {{
                 build_context_dir: None,
                 compose_path: Some("docker-compose.yml".to_owned()),
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: None,
                 host_port: None,
                 build_args: BTreeMap::new(),
@@ -1156,6 +1159,8 @@ fn main() {{
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_KEY_0",
         "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_KEY_1",
+        "GIT_CONFIG_VALUE_1",
         "GIT_ALLOW_PROTOCOL",
     ] {{
         lines.push(format!("{{}}={{}}", key, env::var(key).unwrap_or_default()));
@@ -1224,11 +1229,13 @@ fn main() {{
     assert!(captured.contains("GIT_TERMINAL_PROMPT=0"));
     assert!(captured.contains("GIT_LFS_SKIP_SMUDGE=1"));
     assert!(captured.contains("GIT_CONFIG_NOSYSTEM=1"));
-    assert!(captured.contains("GIT_CONFIG_COUNT=1"));
+    assert!(captured.contains("GIT_CONFIG_COUNT=2"));
     assert!(captured.contains("GIT_CONFIG_KEY_0=http.https://10.99.0.10/.extraHeader"));
     assert!(captured.contains(&format!(
         "GIT_CONFIG_VALUE_0=Authorization: Basic {expected_b64}"
     )));
+    assert!(captured.contains("GIT_CONFIG_KEY_1=http.followRedirects"));
+    assert!(captured.contains("GIT_CONFIG_VALUE_1=false"));
 }
 
 #[cfg(feature = "test-support")]
@@ -1279,6 +1286,7 @@ async fn class2_compose_guard_rejects_privileged_and_unapproved_bind_before_dock
                 build_context_dir: None,
                 compose_path: Some("docker-compose.yml".to_owned()),
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: None,
                 host_port: None,
                 build_args: BTreeMap::new(),
@@ -1471,6 +1479,7 @@ fn main() {{
             build_context_dir: None,
             compose_path: Some("docker-compose.yml".to_owned()),
             allow_bind_mounts: false,
+            allow_privileged_ports: false,
             target_port: None,
             host_port: None,
             build_args: BTreeMap::new(),
@@ -1560,6 +1569,7 @@ fn main() {
                 build_context_dir: Some(".".to_owned()),
                 compose_path: None,
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: None,
                 host_port: None,
                 build_args: BTreeMap::new(),
@@ -1665,6 +1675,7 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
                     build_context_dir: Some(".".to_owned()),
                     compose_path: None,
                     allow_bind_mounts: false,
+                    allow_privileged_ports: false,
                     target_port: None,
                     host_port: None,
                     build_args: BTreeMap::new(),
@@ -1694,16 +1705,18 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
     );
 
     // 2. Multi-stage Dockerfile parser allows `FROM alpine:3.20 AS build` + `FROM build` + `FROM scratch`,
-    //    local `ADD ./dist/$ARCH/app /app`, UTF-8 flags without panic,
-    //    rejects `# syntax=` / non-`\` `# escape=` / remote `ADD`, and extracts spliced `FR\nOM` + quoted `--mount`!
+    //    local `ADD ./dist/$ARCH/app /app`, safe `RUN --mount=type=cache`, UTF-8 COPY flags without panic,
+    //    rejects `# syntax=` / `# check=` / non-`\` `# escape=` / remote `ADD` / `RUN --mount=type=bind`,
+    //    and extracts spliced `FR\nOM` + `COPY --from=`!
     let parsed = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nCOPY --from=0 /a /b\nCOPY --ééé /a /b\nADD ./dist/$ARCH/app /app\nRUN --mount=aééé echo ok\nFROM builder\nFROM scratch\n",
+        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nCOPY --from=0 /a /b\nCOPY --ééé /a /b\nADD ./dist/$ARCH/app /app\nRUN --mount=type=cache,target=/root/.cache echo ok\nFROM builder\nFROM scratch\n",
     )
     .unwrap();
     assert_eq!(parsed, vec!["alpine:3.20"]);
 
     for bad_df in [
         "# syntax=169.254.169.254:5000/evil\nFROM alpine:3.20\n",
+        "# check=skip=all\nFROM alpine:3.20\n",
         "# escape=`\nFROM alpine:3.20\n",
         "FROM alpine:3.20\nADD http://127.0.0.1:9100/metrics /m\n",
         "FROM alpine:3.20\nADD [\"http://169.254.169.254/latest/meta-data/\", \"/m\"]\n",
@@ -1711,6 +1724,10 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
         "FROM alpine:3.20\nADD $REMOTE_URL /m\n",
         "FROM alpine:3.20\nADD h$P /tmp/m\n",
         "FROM alpine:3.20\nADD http:/$S /tmp/m\n",
+        "FROM alpine:3.20\nRUN --mount=aééé echo ok\n",
+        "FROM alpine:3.20\nRUN --mount=\"from=169.254.169.254:5000/qmnt,type=bind,source=/,target=/mnt\" ls\n",
+        "FROM alpine:3.20\nRUN --mount=type=bind,\"from=169.254.169.254:5000/fieldq\",source=/,target=/mnt ls\n",
+        "FROM alpine:3.20\nRUN --mount=type=bind,source=\"/a b\",from=169.254.169.254:5000/space,target=/mnt ls\n",
     ] {
         assert!(
             k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(bad_df).is_err(),
@@ -1718,21 +1735,18 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
         );
     }
 
-    let spliced_and_quoted = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FROM \\\n\n169.254.169.254:5000/blankline\nFR\\\nOM 169.254.169.254:5000/spliced AS b\nCOPY --fr\\\nom=169.254.169.254:5000/evil /a /b\nRUN --mount=\"from=169.254.169.254:5000/qmnt,type=bind,source=/,target=/mnt\" ls\nRUN --mount=type=bind,\"from=169.254.169.254:5000/fieldq\",source=/,target=/mnt ls\nRUN --mount=type=bind,source=\"/a b\",from=169.254.169.254:5000/space,target=/mnt ls\n",
+    let spliced = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
+        "FROM \\\n\n169.254.169.254:5000/blankline\nFR\\\nOM 169.254.169.254:5000/spliced AS b\nCOPY --fr\\\nom=169.254.169.254:5000/evil /a /b\n",
     )
     .unwrap();
     for expected in [
         "169.254.169.254:5000/blankline",
         "169.254.169.254:5000/spliced",
         "169.254.169.254:5000/evil",
-        "169.254.169.254:5000/qmnt",
-        "169.254.169.254:5000/fieldq",
-        "169.254.169.254:5000/space",
     ] {
         assert!(
-            spliced_and_quoted.contains(&expected.to_owned()),
-            "missing extracted image {expected} in {spliced_and_quoted:?}"
+            spliced.contains(&expected.to_owned()),
+            "missing extracted image {expected} in {spliced:?}"
         );
     }
 
@@ -1786,6 +1800,7 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
                     build_context_dir: Some(".".to_owned()),
                     compose_path: None,
                     allow_bind_mounts: false,
+                    allow_privileged_ports: false,
                     target_port: None,
                     host_port: None,
                     build_args: BTreeMap::new(),
@@ -2022,6 +2037,7 @@ fn main() {{
                 build_context_dir: Some(".".to_owned()),
                 compose_path: None,
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: Some(8080),
                 host_port: None,
                 build_args: BTreeMap::new(),
@@ -2058,6 +2074,7 @@ fn main() {{
                 build_context_dir: None,
                 compose_path: Some("docker-compose.yml".to_owned()),
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: None,
                 host_port: None,
                 build_args: BTreeMap::new(),
@@ -2096,6 +2113,7 @@ fn main() {{
                 build_context_dir: None,
                 compose_path: Some("docker-compose.yml".to_owned()),
                 allow_bind_mounts: false,
+                allow_privileged_ports: false,
                 target_port: None,
                 host_port: None,
                 build_args: BTreeMap::new(),

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -22,6 +22,17 @@ const MAX_COMPOSE_GUARD_SERVICES: usize = 64;
 const MAX_COMPOSE_GUARD_VOLUMES: usize = 64;
 const MAX_COMPOSE_GUARD_NETWORKS: usize = 32;
 
+/// Named Docker volume declared in top-level `volumes:` or referenced by a Compose service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeNamedVolumeRef {
+    /// Logical volume key in Compose YAML.
+    pub key: String,
+    /// Optional explicit Docker volume `name:` (or legacy `external.name:`).
+    pub explicit_name: Option<String>,
+    /// Whether the volume is declared `external: true` (or `external: { ... }`).
+    pub is_external: bool,
+}
+
 /// Validated metadata extracted from a Docker Compose v2 YAML document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedComposeReport {
@@ -31,6 +42,17 @@ pub struct ValidatedComposeReport {
     pub images: Vec<String>,
     /// Sorted unique absolute host bind-mount source paths requiring `AGENT_ALLOWED_VOLUME_ROOTS` confinement.
     pub bind_sources: Vec<String>,
+    /// Sorted unique named volume declarations/references extracted from top-level `volumes:` and services.
+    pub named_volumes: Vec<ComposeNamedVolumeRef>,
+}
+
+impl ValidatedComposeReport {
+    /// Returns `true` if any declared/referenced named volume uses `external: true` or an explicit `name:`.
+    pub fn has_external_or_explicit_volumes(&self) -> bool {
+        self.named_volumes
+            .iter()
+            .any(|v| v.is_external || v.explicit_name.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +129,9 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
     if let Some(secrets_val) = root_map.get("secrets") {
         validate_top_level_file_backed_map("secrets", secrets_val)?;
     }
+    let mut named_volumes_map: BTreeMap<String, ComposeNamedVolumeRef> = BTreeMap::new();
     if let Some(volumes_val) = root_map.get("volumes") {
-        validate_top_level_volumes(volumes_val)?;
+        validate_top_level_volumes(volumes_val, &mut named_volumes_map)?;
     }
     if let Some(networks_val) = root_map.get("networks") {
         validate_top_level_networks(networks_val)?;
@@ -141,7 +164,13 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
                 "compose service '{svc_name}' must be a YAML mapping"
             )));
         };
-        validate_service_security(svc_name, svc_obj, &mut images, &mut bind_sources)?;
+        validate_service_security(
+            svc_name,
+            svc_obj,
+            &mut images,
+            &mut bind_sources,
+            &mut named_volumes_map,
+        )?;
         service_names.insert(svc_name.clone());
     }
 
@@ -149,6 +178,7 @@ pub fn validate_compose_yaml_security(yaml: &str) -> Result<ValidatedComposeRepo
         service_names: service_names.into_iter().collect(),
         images: images.into_iter().collect(),
         bind_sources: bind_sources.into_iter().collect(),
+        named_volumes: named_volumes_map.into_values().collect(),
     })
 }
 
@@ -185,7 +215,10 @@ fn validate_top_level_file_backed_map(section: &str, val: &Value) -> Result<(), 
     Ok(())
 }
 
-fn validate_top_level_volumes(val: &Value) -> Result<(), DomainError> {
+fn validate_top_level_volumes(
+    val: &Value,
+    named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
+) -> Result<(), DomainError> {
     if val.is_null() {
         return Ok(());
     }
@@ -203,6 +236,8 @@ fn validate_top_level_volumes(val: &Value) -> Result<(), DomainError> {
                 "compose volume name '{vol_name}' is invalid"
             )));
         }
+        let mut explicit_name: Option<String> = None;
+        let mut is_external = false;
         if let Some(obj) = vol_val.as_object() {
             if let Some(drv_val) = obj.get("driver")
                 && !drv_val.is_null()
@@ -229,7 +264,76 @@ fn validate_top_level_volumes(val: &Value) -> Result<(), DomainError> {
                     )));
                 }
             }
+            if let Some(name_val) = obj.get("name")
+                && !name_val.is_null()
+            {
+                let Some(name_str) = name_val.as_str() else {
+                    return Err(bad_compose(format!(
+                        "compose volume '{vol_name}' name must be a string"
+                    )));
+                };
+                if contains_forbidden_dollar(name_str) || !is_valid_docker_name(name_str) {
+                    return Err(bad_compose(format!(
+                        "compose volume '{vol_name}' explicit name '{name_str}' is invalid"
+                    )));
+                }
+                explicit_name = Some(name_str.to_owned());
+            }
+            if let Some(ext_val) = obj.get("external")
+                && !ext_val.is_null()
+            {
+                match ext_val {
+                    Value::Bool(b) => is_external = *b,
+                    Value::String(s) if !contains_forbidden_dollar(s) => {
+                        let norm = s.trim().to_ascii_lowercase();
+                        match norm.as_str() {
+                            "true" => is_external = true,
+                            "false" => is_external = false,
+                            _ => {
+                                return Err(bad_compose(format!(
+                                    "compose volume '{vol_name}' external must be boolean or mapping"
+                                )));
+                            }
+                        }
+                    }
+                    Value::Object(ext_obj) => {
+                        is_external = true;
+                        if let Some(ext_name_val) = ext_obj.get("name")
+                            && !ext_name_val.is_null()
+                        {
+                            let Some(ext_name_str) = ext_name_val.as_str() else {
+                                return Err(bad_compose(format!(
+                                    "compose volume '{vol_name}' external.name must be a string"
+                                )));
+                            };
+                            if contains_forbidden_dollar(ext_name_str)
+                                || !is_valid_docker_name(ext_name_str)
+                            {
+                                return Err(bad_compose(format!(
+                                    "compose volume '{vol_name}' external.name '{ext_name_str}' is invalid"
+                                )));
+                            }
+                            if explicit_name.is_none() {
+                                explicit_name = Some(ext_name_str.to_owned());
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(bad_compose(format!(
+                            "compose volume '{vol_name}' external must be boolean or mapping without '$'"
+                        )));
+                    }
+                }
+            }
         }
+        named_volumes.insert(
+            vol_name.clone(),
+            ComposeNamedVolumeRef {
+                key: vol_name.clone(),
+                explicit_name,
+                is_external,
+            },
+        );
     }
     Ok(())
 }
@@ -279,6 +383,7 @@ fn validate_service_security(
     svc: &Map<String, Value>,
     images: &mut BTreeSet<String>,
     bind_sources: &mut BTreeSet<String>,
+    named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
 ) -> Result<(), DomainError> {
     for forbidden_key in [
         "build",
@@ -434,7 +539,7 @@ fn validate_service_security(
             )));
         }
         for entry in vols {
-            validate_service_volume_entry(svc_name, entry, bind_sources)?;
+            validate_service_volume_entry(svc_name, entry, bind_sources, named_volumes)?;
         }
     }
 
@@ -557,10 +662,13 @@ fn validate_service_volume_entry(
     svc_name: &str,
     entry: &Value,
     bind_sources: &mut BTreeSet<String>,
+    named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
 ) -> Result<(), DomainError> {
     match entry {
-        Value::String(spec) => validate_short_volume_spec(svc_name, spec, bind_sources),
-        Value::Object(obj) => validate_long_volume_spec(svc_name, obj, bind_sources),
+        Value::String(spec) => {
+            validate_short_volume_spec(svc_name, spec, bind_sources, named_volumes)
+        }
+        Value::Object(obj) => validate_long_volume_spec(svc_name, obj, bind_sources, named_volumes),
         _ => Err(bad_compose(format!(
             "compose service '{svc_name}' volume entry must be a string or mapping"
         ))),
@@ -571,6 +679,7 @@ fn validate_short_volume_spec(
     svc_name: &str,
     spec: &str,
     bind_sources: &mut BTreeSet<String>,
+    named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
 ) -> Result<(), DomainError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
@@ -605,6 +714,13 @@ fn validate_short_volume_spec(
         .map_err(|msg| bad_compose(format!("compose service '{svc_name}': {msg}")))?;
 
     if is_named_volume_source(src) {
+        named_volumes
+            .entry(src.to_owned())
+            .or_insert_with(|| ComposeNamedVolumeRef {
+                key: src.to_owned(),
+                explicit_name: None,
+                is_external: false,
+            });
         return Ok(());
     }
     validate_compose_bind_source(svc_name, src)?;
@@ -616,6 +732,7 @@ fn validate_long_volume_spec(
     svc_name: &str,
     obj: &Map<String, Value>,
     bind_sources: &mut BTreeSet<String>,
+    named_volumes: &mut BTreeMap<String, ComposeNamedVolumeRef>,
 ) -> Result<(), DomainError> {
     let raw_type = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
         bad_compose(format!(
@@ -672,11 +789,19 @@ fn validate_long_volume_spec(
         LongMountType::Volume => {
             if let Some(src) = source_opt
                 && !src.is_empty()
-                && !is_named_volume_source(src)
             {
-                return Err(bad_compose(format!(
-                    "compose service '{svc_name}' named volume '{src}' is invalid"
-                )));
+                if !is_named_volume_source(src) {
+                    return Err(bad_compose(format!(
+                        "compose service '{svc_name}' named volume '{src}' is invalid"
+                    )));
+                }
+                named_volumes
+                    .entry(src.to_owned())
+                    .or_insert_with(|| ComposeNamedVolumeRef {
+                        key: src.to_owned(),
+                        explicit_name: None,
+                        is_external: false,
+                    });
             }
         }
         LongMountType::Tmpfs => {}

@@ -14,6 +14,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, collect_safe_child_env};
 use crate::dispatcher::StreamRegistry;
 
 pub const DEFAULT_PTY_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
@@ -109,14 +110,19 @@ pub async fn open_host_pty(
     let (cols, rows) = TerminalStreamFrame::clamped_dims(opts.cols, opts.rows);
     let max_duration = opts.max_duration;
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .env("TERM", "xterm-256color")
+    cmd.args(&spec.args).env_clear();
+    for (k, v) in collect_safe_child_env() {
+        cmd.env(k, v);
+    }
+    cmd.env("TERM", "xterm-256color")
         .env("COLUMNS", cols.to_string())
         .env("LINES", rows.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let (rx, cancel) = streams.register(stream_id, 128);
     let child = match cmd.spawn() {
@@ -147,6 +153,7 @@ async fn drive_child_stream(
     cancel: CancellationToken,
     streams: StreamRegistry,
 ) {
+    let _pgid_guard = ChildPgidDropGuard::from_child(&child);
     let mut stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -259,13 +266,114 @@ async fn handle_terminal_stdin(payload: &[u8], stdin_pipe: &mut Option<ChildStdi
     }
 }
 
-async fn reap_child(child: &mut Child) {
+/// RAII drop guard ensuring an abandoned Unix child process group (`-pgid`) is killed if its driving task is cancelled.
+pub(crate) struct ChildPgidDropGuard {
+    #[cfg(unix)]
+    pgid: Option<rustix::process::Pid>,
+}
+
+impl ChildPgidDropGuard {
+    pub(crate) fn from_child(child: &Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|raw| i32::try_from(raw).ok())
+                .and_then(rustix::process::Pid::from_raw);
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ChildPgidDropGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take()
+            && let Err(err) =
+                rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
+            && err != rustix::io::Errno::SRCH
+        {
+            tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "drop-guard SIGKILL process group failed");
+        }
+    }
+}
+
+/// Reaps a child process and its entire Unix process group (`SIGTERM` -> `500ms` poll -> `SIGKILL` + `wait`).
+pub(crate) async fn reap_child_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = child
+            .id()
+            .and_then(|raw| i32::try_from(raw).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let grace_deadline = std::time::Instant::now() + CHILD_PGID_REAP_GRACE;
+            if let Err(err) =
+                rustix::process::kill_process_group(pgid, rustix::process::Signal::TERM)
+            {
+                tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGTERM child process group failed");
+            }
+
+            let wait_budget = grace_deadline.saturating_duration_since(std::time::Instant::now());
+            let child_reaped = matches!(
+                tokio::time::timeout(wait_budget, child.wait()).await,
+                Ok(Ok(_))
+            );
+
+            if child_reaped {
+                loop {
+                    match rustix::process::test_kill_process_group(pgid) {
+                        Err(rustix::io::Errno::SRCH) => return,
+                        Ok(()) | Err(_) => {
+                            let remaining =
+                                grace_deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(remaining.min(CHILD_PGID_REAP_POLL)).await;
+                        }
+                    }
+                }
+            }
+
+            if let Err(err) =
+                rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
+            {
+                tracing::debug!(pgid = pgid.as_raw_pid(), error = %err, "SIGKILL child process group failed");
+            }
+            if child_reaped {
+                return;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL);
+    }
+
     if let Err(err) = child.kill().await {
         tracing::debug!(error = %err, "child kill on teardown");
     }
     if let Err(err) = child.wait().await {
         tracing::debug!(error = %err, "child reap wait on teardown");
     }
+}
+
+async fn reap_child(child: &mut Child) {
+    reap_child_process_group(child).await;
 }
 
 async fn forward_stream_reader<R: AsyncRead + Unpin>(

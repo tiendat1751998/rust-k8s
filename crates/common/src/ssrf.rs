@@ -619,6 +619,58 @@ fn validate_resolved_addrs_inner(
     Ok(addrs.to_vec())
 }
 
+/// Canonical RFC 6454 HTTP(S) origin with lowercased scheme/host and resolved default port.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalOrigin {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Parses an `http://` or `https://` URL/origin into a canonical `(scheme, host, port)` tuple.
+/// Rejects control chars, non-http(s) schemes, userinfo (`user:pass@`), missing hosts, port `0`, and invalid URLs.
+pub fn parse_canonical_origin(raw: &str) -> Result<CanonicalOrigin, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control)
+    {
+        return Err(DomainError::InvalidInput("invalid origin URL".to_owned()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| DomainError::InvalidInput("invalid origin URL".to_owned()))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Err(DomainError::InvalidInput(
+            "origin scheme must be http or https".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DomainError::InvalidInput(
+            "origin URL must not contain userinfo".to_owned(),
+        ));
+    }
+    let host_str = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| DomainError::InvalidInput("origin URL missing host".to_owned()))?;
+    let port = parsed
+        .port_or_known_default()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| DomainError::InvalidInput("origin URL missing valid port".to_owned()))?;
+    Ok(CanonicalOrigin {
+        scheme,
+        host: host_str.to_ascii_lowercase(),
+        port,
+    })
+}
+
+/// Fail-closed origin comparison returning `false` on any parse error or `(scheme, host, port)` mismatch.
+pub fn origins_match(a: &str, b: &str) -> bool {
+    matches!(
+        (parse_canonical_origin(a), parse_canonical_origin(b)),
+        (Ok(oa), Ok(ob)) if oa == ob
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

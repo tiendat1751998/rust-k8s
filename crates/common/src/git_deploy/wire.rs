@@ -57,6 +57,7 @@ pub(crate) fn serialize_wire_git_deploy_build<S: Serializer>(
         #[serde(skip_serializing_if = "Option::is_none")]
         host_port: Option<u16>,
         allow_bind_mounts: bool,
+        allow_privileged_ports: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         deploy_username: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +82,7 @@ pub(crate) fn serialize_wire_git_deploy_build<S: Serializer>(
         target_port: r.target_port,
         host_port: r.host_port,
         allow_bind_mounts: r.allow_bind_mounts,
+        allow_privileged_ports: r.allow_privileged_ports,
         deploy_username: r.deploy_username.as_deref(),
         deploy_token: r.deploy_token.as_ref().map(ExposeSecret::expose_secret),
         registries: &r.registries,
@@ -184,6 +186,7 @@ mod tests {
             target_port: Some(8080),
             host_port: Some(18080),
             allow_bind_mounts: false,
+            allow_privileged_ports: false,
             deploy_username: Some("ci-bot".to_owned()),
             deploy_token: Some(SecretString::from(pat.clone())),
             registries: vec![EphemeralRegistryAuth {

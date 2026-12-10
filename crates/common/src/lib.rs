@@ -36,8 +36,8 @@ pub use backup_contracts::{
     validate_backup_exec_params,
 };
 pub use compose_guard::{
-    ValidatedComposeReport, contains_compose_interpolation, is_unsafe_security_opt,
-    parse_compose_yaml_subset, validate_compose_yaml_security,
+    ComposeNamedVolumeRef, ValidatedComposeReport, contains_compose_interpolation,
+    is_unsafe_security_opt, parse_compose_yaml_subset, validate_compose_yaml_security,
 };
 pub use docker_ops_contracts::{
     ComposeActionKind, ComposeDeployStatus, ComposeEnvUpdateMode, ComposeServiceStatus,
@@ -76,24 +76,27 @@ pub use k8s_discovery::{
     contains_forbidden_discovery_secret, validate_public_ca_pem_only,
 };
 pub use sysops::{
-    AddFirewallRuleRequest, ApplyHostNginxVhostRequest, AptUpgradeMode, CronJobDto,
-    DeleteFirewallRuleRequest, DeleteHostNginxVhostRequest, DeleteManagedCronJobRequest,
-    FirewallBackend, FirewallDirection, FirewallProtocol, FirewallRuleAction, FirewallRuleDto,
-    FirewallRuleMutated, HostFirewallSnapshot, HostNginxSnapshot, HostNginxVhostApplied,
-    HostNginxVhostContent, HostNginxVhostDeleted, HostPackageUpdateDto, HostPackagesOpResult,
-    HostPackagesSnapshot, HostProcessSignal, HostProcessSignaled, HostSchedulesSnapshot,
-    InspectHostFirewallRequest, InspectHostNginxRequest, LINUX_PF_KTHREAD, ListHostPackagesRequest,
-    ListHostSchedulesRequest, MANAGED_CRON_FILE_PREFIX, MAX_APT_LIST_PACKAGES,
-    MAX_APT_UPGRADE_PACKAGES, MAX_CRON_JOBS, MAX_FIREWALL_RULES, MAX_NGINX_VHOST_BYTES,
-    MAX_NGINX_VHOSTS, MAX_SYSOPS_OUTPUT_BYTES, MAX_SYSOPS_RESPONSE_FRAME_BYTES, MAX_SYSTEMD_TIMERS,
+    ALLOWED_NGINX_CERT_CANONICAL_ROOTS, ALLOWED_NGINX_CERT_INSPECT_ROOTS, ALLOWED_NGINX_KEY_ROOTS,
+    ALLOWED_NGINX_LOG_ROOT, AddFirewallRuleRequest, ApplyHostNginxVhostRequest, AptUpgradeMode,
+    CronJobDto, DeleteFirewallRuleRequest, DeleteHostNginxVhostRequest,
+    DeleteManagedCronJobRequest, FirewallBackend, FirewallDirection, FirewallProtocol,
+    FirewallRuleAction, FirewallRuleDto, FirewallRuleMutated, HostFirewallSnapshot,
+    HostNginxSnapshot, HostNginxVhostApplied, HostNginxVhostContent, HostNginxVhostDeleted,
+    HostPackageUpdateDto, HostPackagesOpResult, HostPackagesSnapshot, HostProcessSignal,
+    HostProcessSignaled, HostSchedulesSnapshot, InspectHostFirewallRequest,
+    InspectHostNginxRequest, LINUX_PF_KTHREAD, ListHostPackagesRequest, ListHostSchedulesRequest,
+    MANAGED_CRON_FILE_PREFIX, MAX_APT_LIST_PACKAGES, MAX_APT_UPGRADE_PACKAGES, MAX_CRON_JOBS,
+    MAX_FIREWALL_RULES, MAX_NGINX_AST_DEPTH, MAX_NGINX_VHOST_BYTES, MAX_NGINX_VHOSTS,
+    MAX_SYSOPS_OUTPUT_BYTES, MAX_SYSOPS_RESPONSE_FRAME_BYTES, MAX_SYSTEMD_TIMERS,
     ManagedCronJobDto, NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed,
     NginxRevisionChangeKind, NginxVhostLayout, NginxVhostSummaryDto, PROTECTED_FIREWALL_TCP_PORTS,
     ReadHostNginxVhostRequest, RefreshAptIndexRequest, SignalHostProcessRequest, SystemdTimerDto,
-    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest, port_range_overlaps_protected,
-    validate_cron_command, validate_cron_schedule, validate_cron_username,
-    validate_debian_package_name, validate_firewall_comment, validate_firewall_port_spec,
-    validate_firewall_rule_fingerprint, validate_firewall_source_cidr, validate_managed_cron_slug,
-    validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
+    UpgradeHostPackagesRequest, UpsertManagedCronJobRequest, is_confined_nginx_posix_path,
+    port_range_overlaps_protected, validate_cron_command, validate_cron_schedule,
+    validate_cron_username, validate_debian_package_name, validate_firewall_comment,
+    validate_firewall_port_spec, validate_firewall_rule_fingerprint, validate_firewall_source_cidr,
+    validate_managed_cron_slug, validate_nginx_vhost_content, validate_nginx_vhost_for_layout,
+    validate_nginx_vhost_name,
 };
 pub use systemd_units::{
     DEFAULT_SYSTEMD_UNITS_LIMIT, ListSystemdUnitsRequest, MAX_SYSTEMD_SEARCH_LEN,
@@ -129,8 +132,8 @@ pub use git_deploy::{
     GitDeployBuildRequest, GitDeployOutcome, GitDeployRollbackRequest, GitFetchManifestRequest,
     GitManifestFetchedResult, MAX_DEPLOY_BUILD_ARGS, MAX_DEPLOY_BUILD_LOG_BYTES,
     MAX_DEPLOY_ENV_VARS, MAX_DEPLOY_MANIFEST_BYTES, MAX_GIT_DEPLOY_RESPONSE_FRAME_BYTES,
-    validate_commit_sha, validate_deploy_image_tag, validate_deploy_slug, validate_git_branch,
-    validate_relative_repo_path,
+    PROXY_ENV_DENYLIST, is_blocked_proxy_env_key, validate_commit_sha, validate_deploy_image_tag,
+    validate_deploy_slug, validate_git_branch, validate_relative_repo_path,
 };
 pub use governance::GovernanceMode;
 pub use host_files::{
@@ -194,8 +197,9 @@ pub use script_runner::{
     ScriptShellKind, ScriptTargetStatus,
 };
 pub use ssrf::{
-    IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain, is_in_cluster_k8s_host,
-    is_ssrf_blocked_ip, resolve_and_validate_host, validate_http_or_https_url_with_allowed_private,
+    CanonicalOrigin, IpCidr, SsrfValidationError, ValidatedUrl, is_blocked_domain,
+    is_in_cluster_k8s_host, is_ssrf_blocked_ip, origins_match, parse_canonical_origin,
+    resolve_and_validate_host, validate_http_or_https_url_with_allowed_private,
     validate_https_url_and_port, validate_https_url_with_allowed_private, validate_k8s_https_url,
     validate_resolved_addrs,
 };

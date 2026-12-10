@@ -36,6 +36,25 @@ pub const GIT_DEPLOY_STOP_TIMEOUT_SECS: i64 = 10;
 #[cfg(windows)]
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
 
+/// Build-time container network isolation policy parsed exclusively from `AGENT_DEPLOY_BUILD_NETWORK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeployBuildNetwork {
+    /// Fail-closed default (`--network=none`): blocks outbound/IMDS network access during `docker build`.
+    #[default]
+    None,
+    /// Explicitly opted-in default bridge network (`--network=default`). Never allows `host`.
+    Default,
+}
+
+impl DeployBuildNetwork {
+    pub const fn as_docker_flag_value(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Default => "default",
+        }
+    }
+}
+
 /// Validated agent-local configuration for Stage 5 M5 Coolify-style Git-to-Deploy CI/CD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitDeployConfig {
@@ -44,6 +63,7 @@ pub struct GitDeployConfig {
     pub timeout: Duration,
     pub max_concurrency: usize,
     pub allow_private_git_cidrs: Vec<IpCidr>,
+    pub build_network: DeployBuildNetwork,
     #[cfg(windows)]
     pub windows_system_root: PathBuf,
     #[cfg(windows)]
@@ -77,6 +97,7 @@ pub(crate) fn parse_git_deploy_config(
         "AGENT_ALLOW_PRIVATE_GIT_CIDRS",
         false,
     )?;
+    let build_network = parse_deploy_build_network(map.remove("AGENT_DEPLOY_BUILD_NETWORK"))?;
 
     #[cfg(windows)]
     let windows_system_root = map
@@ -108,6 +129,7 @@ pub(crate) fn parse_git_deploy_config(
         timeout,
         max_concurrency,
         allow_private_git_cidrs,
+        build_network,
         #[cfg(windows)]
         windows_system_root,
         #[cfg(windows)]
@@ -123,6 +145,19 @@ pub(crate) fn parse_git_deploy_config(
 
 pub fn validate_deploy_apps_dir(path: &Path) -> anyhow::Result<PathBuf> {
     validate_jailed_agent_dir(path, "AGENT_DEPLOY_APPS_DIR")
+}
+
+fn parse_deploy_build_network(raw: Option<String>) -> anyhow::Result<DeployBuildNetwork> {
+    let Some(val) = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return Ok(DeployBuildNetwork::None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "none" => Ok(DeployBuildNetwork::None),
+        "default" => Ok(DeployBuildNetwork::Default),
+        other => bail!(
+            "AGENT_DEPLOY_BUILD_NETWORK must be 'none' or 'default' (host network is forbidden), got '{other}'"
+        ),
+    }
 }
 
 fn parse_bool_default(raw: Option<String>, default: bool, name: &str) -> anyhow::Result<bool> {

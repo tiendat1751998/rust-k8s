@@ -31,6 +31,7 @@ use crate::docker_images::{
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 use crate::docker_ops::{map_path_jail_err, validate_registry_auth, validate_registry_ssrf};
 use crate::docker_resources::is_reserved_k8sagents_label;
+use crate::docker_volume_policy::{NamedVolumeVerifyMode, verify_named_volumes_policy};
 
 pub const LABEL_MANAGED: &str = "com.k8sagents.managed";
 pub const LABEL_STACK: &str = "com.k8sagents.stack";
@@ -252,6 +253,7 @@ pub fn verify_host_config_invariants(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deploy_docker_stack(
     docker: &Docker,
     op_sem: &Arc<Semaphore>,
@@ -260,6 +262,7 @@ pub(crate) async fn deploy_docker_stack(
     spec: DockerStackSpec,
     registries: Vec<EphemeralRegistryAuth>,
     allowed_volume_roots: &[PathBuf],
+    allow_existing_volumes: bool,
 ) -> AgentResponse {
     if let Err(resp) = validate_deploy_inputs(stack_name, spec_sha256, &spec) {
         return *resp;
@@ -298,6 +301,20 @@ pub(crate) async fn deploy_docker_stack(
         Ok(list) => list,
         Err(resp) => return *resp,
     };
+
+    let named_volumes = collect_stack_named_volumes(stack_name, &spec);
+    if !named_volumes.is_empty()
+        && let Err((code, message)) = verify_named_volumes_policy(
+            docker,
+            &named_volumes,
+            allow_existing_volumes,
+            Some(stack_name),
+            NamedVolumeVerifyMode::CreateOrDeploy,
+        )
+        .await
+    {
+        return AgentResponse::Error { code, message };
+    }
 
     if let Err(resp) = ensure_stack_networks(docker, stack_name, &spec).await {
         return *resp;
@@ -919,6 +936,30 @@ async fn list_stack_containers(
         Ok(Err(err)) => Err(Box::new(map_bollard_err("list_stack_containers", err))),
         Err(_) => Err(Box::new(timeout_err("list_stack_containers"))),
     }
+}
+
+fn collect_stack_named_volumes(stack_name: &str, spec: &DockerStackSpec) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (vol_name, vol_spec) in &spec.volumes {
+        if vol_spec.external {
+            out.insert(vol_name.clone());
+        } else {
+            out.insert(format!("{stack_name}_{vol_name}"));
+        }
+    }
+    for svc in spec.services.values() {
+        for m in &svc.volumes {
+            if m.kind == DockerMountKind::Volume {
+                let is_external = spec.volumes.get(&m.source).is_some_and(|v| v.external);
+                if is_external {
+                    out.insert(m.source.clone());
+                } else {
+                    out.insert(format!("{stack_name}_{}", m.source));
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn ensure_stack_networks(

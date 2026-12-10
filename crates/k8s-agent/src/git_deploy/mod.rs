@@ -252,6 +252,7 @@ impl GitDeployService {
                 preserve_existing_ports_if_none: false,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                allow_privileged_ports: req.allow_privileged_ports,
                 secrets: ctx.secrets,
             },
         )
@@ -393,6 +394,7 @@ impl GitDeployService {
                 preserve_existing_ports_if_none: true,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                allow_privileged_ports: false,
                 secrets: &secrets,
             },
         )

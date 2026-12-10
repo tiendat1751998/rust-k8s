@@ -4,6 +4,7 @@
 
 pub mod firewall;
 pub mod nginx;
+pub mod nginx_validate;
 pub mod packages;
 pub mod process;
 pub mod schedules;
@@ -49,6 +50,11 @@ pub use nginx::{
     NginxCertHealthStatus, NginxCertStatusDto, NginxConfigTestFailed, NginxRevisionChangeKind,
     NginxVhostLayout, NginxVhostSummaryDto, ReadHostNginxVhostRequest,
     validate_nginx_vhost_for_layout, validate_nginx_vhost_name,
+};
+pub use nginx_validate::{
+    ALLOWED_NGINX_CERT_CANONICAL_ROOTS, ALLOWED_NGINX_CERT_INSPECT_ROOTS, ALLOWED_NGINX_KEY_ROOTS,
+    ALLOWED_NGINX_LOG_ROOT, MAX_NGINX_AST_DEPTH, is_confined_nginx_posix_path,
+    validate_nginx_vhost_content,
 };
 pub use packages::{
     AptUpgradeMode, HostPackageUpdateDto, HostPackagesOpResult, HostPackagesSnapshot,

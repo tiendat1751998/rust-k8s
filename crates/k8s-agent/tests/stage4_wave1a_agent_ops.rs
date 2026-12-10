@@ -224,9 +224,9 @@ openssh-server.service loaded inactive dead OpenSSH server
     assert!(units[4].denied);
     assert!(!units[4].mutation_allowed);
 
-    // Empty allowlist permits mutation on non-denied units only.
+    // SEC-P1-5: Empty AGENT_ALLOWED_SYSTEMD_UNITS fails closed — no unit mutations permitted.
     let (all_units, _, _) = parse_systemctl_list_units(raw, None, 10, &[]);
-    assert!(all_units[1].mutation_allowed);
+    assert!(!all_units[1].mutation_allowed);
     assert!(!all_units[2].mutation_allowed);
 
     // Search + truncation bounds.

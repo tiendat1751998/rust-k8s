@@ -1221,61 +1221,75 @@ struct HelmRepoServerState {
     chart_v2_tgz: Vec<u8>,
     tarslip_tgz: Vec<u8>,
     index_yaml: String,
+    cdn_loc: HeaderValue,
 }
 
 async fn spawn_loopback_helm_repo(
     expected_basic_user: &str,
     expected_basic_pass: &str,
 ) -> SocketAddr {
-    let v1_tgz = build_chart_tgz(&[
-        (
-            "demo-web/Chart.yaml",
-            "apiVersion: v2\nname: demo-web\nversion: 1.0.0\nappVersion: \"1.27\"\n",
-        ),
-        (
-            "demo-web/values.yaml",
-            "replicaCount: 1\nimage:\n  tag: \"1.27\"\n",
-        ),
-        ("demo-web/README.md", "# Demo Web Chart v1\n"),
-    ]);
-    let v2_tgz = build_chart_tgz(&[
-        (
-            "demo-web/Chart.yaml",
-            "apiVersion: v2\nname: demo-web\nversion: 2.0.0\nappVersion: \"1.28\"\n",
-        ),
-        (
-            "demo-web/values.yaml",
-            "replicaCount: 2\nimage:\n  tag: \"1.28\"\n",
-        ),
-        ("demo-web/README.md", "# Demo Web Chart v2\n"),
-    ]);
-    let tarslip_tgz = build_tarslip_tgz();
-    let v1_sha = sha256_hex(&v1_tgz);
-    let v2_sha = sha256_hex(&v2_tgz);
-    let slip_sha = sha256_hex(&tarslip_tgz);
+    let make_demo = |ver: &str, app_ver: &str, rep: u8, title: &str| {
+        let c =
+            format!("apiVersion: v2\nname: demo-web\nversion: {ver}\nappVersion: \"{app_ver}\"\n");
+        let v = format!("replicaCount: {rep}\nimage:\n  tag: \"{app_ver}\"\n");
+        let r = format!("# Demo Web Chart {title}\n");
+        build_chart_tgz(&[
+            ("demo-web/Chart.yaml", &c),
+            ("demo-web/values.yaml", &v),
+            ("demo-web/README.md", &r),
+        ])
+    };
+    let (v1_tgz, v2_tgz, tarslip_tgz) = (
+        make_demo("1.0.0", "1.27", 1, "v1"),
+        make_demo("2.0.0", "1.28", 2, "v2"),
+        build_tarslip_tgz(),
+    );
+    let (v1_sha, v2_sha, slip_sha) = (
+        sha256_hex(&v1_tgz),
+        sha256_hex(&v2_tgz),
+        sha256_hex(&tarslip_tgz),
+    );
+
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_body = v2_tgz.clone();
+    let cdn_app = Router::new().route(
+        "/cdn/demo-web-2.0.0.tgz",
+        get(move |h: HeaderMap| async move {
+            if h.contains_key(header::AUTHORIZATION) {
+                StatusCode::FORBIDDEN.into_response()
+            } else {
+                (StatusCode::OK, cdn_body.clone()).into_response()
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(cdn_listener, cdn_app).await;
+    });
 
     let index_yaml = format!(
-        "apiVersion: v1\nentries:\n  demo-web:\n  - name: demo-web\n    version: \"2.0.0\"\n    appVersion: \"1.28\"\n    description: Demo web app chart\n    digest: \"{v2_sha}\"\n    urls:\n    - charts/demo-web-2.0.0.tgz\n  - name: demo-web\n    version: \"1.0.0\"\n    appVersion: \"1.27\"\n    description: Demo web app chart\n    digest: \"{v1_sha}\"\n    urls:\n    - charts/demo-web-1.0.0.tgz\n  evil-ssrf:\n  - name: evil-ssrf\n    version: \"1.0.0\"\n    description: Poisoned IMDS chart URL\n    urls:\n    - http://169.254.169.254/latest/meta-data.tgz\n  evil-redirect:\n  - name: evil-redirect\n    version: \"1.0.0\"\n    description: Redirecting chart URL\n    urls:\n    - redirect.tgz\n  evil-tarslip:\n  - name: evil-tarslip\n    version: \"1.0.0\"\n    description: Tar slip archive\n    digest: \"{slip_sha}\"\n    urls:\n    - charts/tarslip.tgz\n"
+        "apiVersion: v1\nentries:\n  demo-web:\n  - name: demo-web\n    version: \"2.0.0\"\n    appVersion: \"1.28\"\n    description: Demo web app\n      chart\n    digest: \"{v2_sha}\"\n    urls:\n    - charts/demo-web-2.0.0.tgz\n  - name: demo-web\n    version: \"1.0.0\"\n    appVersion: \"1.27\"\n    description: Demo web app chart\n    digest: \"{v1_sha}\"\n    urls:\n    - charts/demo-web-1.0.0.tgz\n  evil-ssrf:\n  - name: evil-ssrf\n    version: \"1.0.0\"\n    description: Poisoned IMDS chart URL\n    urls:\n    - http://169.254.169.254/latest/meta-data.tgz\n  evil-redirect:\n  - name: evil-redirect\n    version: \"1.0.0\"\n    description: Redirecting IMDS chart URL\n    urls:\n    - redirect.tgz\n  - name: evil-redirect\n    version: \"1.0.1\"\n    description: Redirecting non-HTTPS chart URL\n    urls:\n    - redirect-http.tgz\n  - name: evil-redirect\n    version: \"1.0.2\"\n    description: Redirect loop >3 hops\n    urls:\n    - redirect-loop.tgz\n  - name: evil-redirect\n    version: \"1.0.3\"\n    description: Valid cross-origin CDN redirect\n    digest: \"{v2_sha}\"\n    urls:\n    - redirect-cdn.tgz\n  evil-tarslip:\n  - name: evil-tarslip\n    version: \"1.0.0\"\n    description: Tar slip archive\n    digest: \"{slip_sha}\"\n    urls:\n    - charts/tarslip.tgz\n"
     );
     let expected_auth = Some(format!(
         "Basic {}",
         B64.encode(format!("{expected_basic_user}:{expected_basic_pass}"))
     ));
+    let cdn_loc =
+        HeaderValue::from_str(&format!("http://{cdn_addr}/cdn/demo-web-2.0.0.tgz")).unwrap();
     let st = Arc::new(HelmRepoServerState {
         expected_auth,
         chart_v1_tgz: v1_tgz,
         chart_v2_tgz: v2_tgz,
         tarslip_tgz,
         index_yaml,
+        cdn_loc,
     });
 
     let app = Router::new()
         .route("/index.yaml", get(helm_serve_index))
-        .route("/charts/demo-web-1.0.0.tgz", get(helm_serve_v1))
-        .route("/charts/demo-web-2.0.0.tgz", get(helm_serve_v2))
-        .route("/charts/tarslip.tgz", get(helm_serve_tarslip))
-        .route("/redirect.tgz", get(helm_serve_redirect))
+        .route("/charts/{name}", get(helm_serve_chart))
         .route("/oversize/index.yaml", get(helm_serve_oversize))
+        .route("/{redir}", get(helm_serve_redirect))
         .with_state(st);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1287,14 +1301,11 @@ async fn spawn_loopback_helm_repo(
 }
 
 fn check_helm_auth(hdrs: &HeaderMap, st: &HelmRepoServerState) -> bool {
-    match st.expected_auth.as_deref() {
-        None => true,
-        Some(exp) => {
-            hdrs.get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                == Some(exp)
-        }
-    }
+    st.expected_auth.as_deref().is_none_or(|exp| {
+        hdrs.get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(exp)
+    })
 }
 
 async fn helm_serve_index(
@@ -1312,45 +1323,40 @@ async fn helm_serve_index(
         .into_response()
 }
 
-async fn helm_serve_v1(
+async fn helm_serve_chart(
     AxumState(st): AxumState<Arc<HelmRepoServerState>>,
+    AxumPath(name): AxumPath<String>,
     hdrs: HeaderMap,
 ) -> Response {
     if !check_helm_auth(&hdrs, &st) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    (StatusCode::OK, st.chart_v1_tgz.clone()).into_response()
+    match name.as_str() {
+        "demo-web-1.0.0.tgz" => (StatusCode::OK, st.chart_v1_tgz.clone()).into_response(),
+        "demo-web-2.0.0.tgz" => (StatusCode::OK, st.chart_v2_tgz.clone()).into_response(),
+        "tarslip.tgz" => (StatusCode::OK, st.tarslip_tgz.clone()).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
-async fn helm_serve_v2(
+async fn helm_serve_redirect(
     AxumState(st): AxumState<Arc<HelmRepoServerState>>,
+    AxumPath(redir): AxumPath<String>,
     hdrs: HeaderMap,
 ) -> Response {
-    if !check_helm_auth(&hdrs, &st) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    (StatusCode::OK, st.chart_v2_tgz.clone()).into_response()
-}
-
-async fn helm_serve_tarslip(
-    AxumState(st): AxumState<Arc<HelmRepoServerState>>,
-    hdrs: HeaderMap,
-) -> Response {
-    if !check_helm_auth(&hdrs, &st) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    (StatusCode::OK, st.tarslip_tgz.clone()).into_response()
-}
-
-async fn helm_serve_redirect() -> Response {
-    (
-        StatusCode::FOUND,
-        [(
-            header::LOCATION,
-            HeaderValue::from_static("http://169.254.169.254/latest"),
-        )],
-    )
-        .into_response()
+    let loc = match redir.as_str() {
+        "redirect.tgz" => HeaderValue::from_static("http://169.254.169.254/latest"),
+        "redirect-http.tgz" => HeaderValue::from_static("http://charts.example.com/a.tgz"),
+        "redirect-loop.tgz" => HeaderValue::from_static("/redirect-loop.tgz"),
+        "redirect-cdn.tgz" => {
+            if !check_helm_auth(&hdrs, &st) {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            st.cdn_loc.clone()
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
 }
 
 async fn helm_serve_oversize() -> Response {
@@ -2094,10 +2100,12 @@ async fn class2_and_class3_adversarial_rls_ssrf_rbac_governance_cas_and_tarslip(
             .await;
             assert_eq!(st, StatusCode::NOT_FOUND, "cross-workspace sync must 404");
 
-            // 3. Poisoned index.yaml SSRF (.tgz -> 169.254.169.254), 302 redirect, tar-slip `../`, and >4 MiB index.yaml
+            // 3. Poisoned index.yaml SSRF (.tgz -> 169.254.169.254), SSRF/non-HTTPS/>3-hop redirects, tar-slip, valid cross-origin redirect stripping Authorization, and >4 MiB index.yaml
             for (chart, ver, label) in [
                 ("evil-ssrf", "1.0.0", "poisoned IMDS tgz"),
-                ("evil-redirect", "1.0.0", "302 redirect tgz"),
+                ("evil-redirect", "1.0.0", "302 IMDS redirect tgz"),
+                ("evil-redirect", "1.0.1", "302 non-HTTPS redirect tgz"),
+                ("evil-redirect", "1.0.2", "302 >3-hop redirect loop"),
                 ("evil-tarslip", "1.0.0", "tar-slip ../"),
             ] {
                 let (st, err_b) = call_as(
@@ -2107,6 +2115,12 @@ async fn class2_and_class3_adversarial_rls_ssrf_rbac_governance_cas_and_tarslip(
                 .await;
                 assert_eq!(st, StatusCode::BAD_REQUEST, "{label} must return 400: {err_b}");
             }
+            let (st, cdn_ok) = call_as(
+                &test_state, viewer_a, ws_a, WorkspaceRole::Viewer, Method::GET,
+                &format!("/api/v1/workloads/helm/repos/{repo_id}/charts/evil-redirect/1.0.3"), None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "valid cross-origin redirect must succeed with auth stripped: {cdn_ok}");
 
             // > 4 MiB index.yaml rejection
             let (st, big_repo) = call_as(

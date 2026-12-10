@@ -1,5 +1,7 @@
 //! Pure-Rust YAML 1.2 subset / JSON parser and deterministic YAML emitter for Kubernetes & Helm.
 
+use std::borrow::Cow;
+
 use common::ErrorCode;
 use serde_json::{Map, Number, Value};
 
@@ -10,11 +12,22 @@ pub const MAX_HELM_INDEX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_YAML_MULTI_DOCS: usize = 16;
 pub const MAX_YAML_DEPTH: usize = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Line<'a> {
     indent: usize,
-    text: &'a str,
+    text: Cow<'a, str>,
     is_block_blank: bool,
+    blank_lines_before: usize,
+    had_comment_before: bool,
+    ended_with_comment: bool,
+}
+
+struct ActiveQuote {
+    quote: u8,
+    indent: usize,
+    blanks: usize,
+    had_cmt: bool,
+    buf: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +41,7 @@ enum BlockChomp {
 struct BlockScalarHeader {
     folded: bool,
     chomp: BlockChomp,
+    explicit_indent: Option<usize>,
 }
 
 fn bad_yaml(msg: impl Into<String>) -> AppError {
@@ -35,16 +49,28 @@ fn bad_yaml(msg: impl Into<String>) -> AppError {
 }
 
 fn parse_block_scalar_header(trimmed: &str) -> Option<BlockScalarHeader> {
-    let (folded, chomp) = match trimmed {
-        "|" => (false, BlockChomp::Clip),
-        "|-" => (false, BlockChomp::Strip),
-        "|+" => (false, BlockChomp::Keep),
-        ">" => (true, BlockChomp::Clip),
-        ">-" => (true, BlockChomp::Strip),
-        ">+" => (true, BlockChomp::Keep),
+    let mut chars = trimmed.chars();
+    let folded = match chars.next()? {
+        '|' => false,
+        '>' => true,
         _ => return None,
     };
-    Some(BlockScalarHeader { folded, chomp })
+    let (mut chomp, mut explicit_indent) = (BlockChomp::Clip, None);
+    for ch in chars {
+        match ch {
+            '-' if chomp == BlockChomp::Clip => chomp = BlockChomp::Strip,
+            '+' if chomp == BlockChomp::Clip => chomp = BlockChomp::Keep,
+            '1'..='9' if explicit_indent.is_none() => {
+                explicit_indent = Some((ch as u8 - b'0') as usize)
+            }
+            _ => return None,
+        }
+    }
+    Some(BlockScalarHeader {
+        folded,
+        chomp,
+        explicit_indent,
+    })
 }
 
 /// Parses either JSON or a single Kubernetes YAML document (`<= 256 KiB`) into [`Value`].
@@ -75,11 +101,15 @@ pub fn parse_yaml_with_limit(
         return Ok(val);
     }
 
-    let lines = preprocess_lines(raw)?;
+    let lines = scan_yaml_lines(raw, false, 1)?.pop().unwrap_or_default();
     if lines.is_empty() {
         return Err(bad_yaml("YAML document contains no entries"));
     }
-    let (val, next_idx) = parse_block(&lines, 0, lines[0].indent, 0, effective_max_depth)?;
+    parse_single_doc(&lines, effective_max_depth)
+}
+
+fn parse_single_doc(lines: &[Line<'_>], max_depth: usize) -> Result<Value, AppError> {
+    let (val, next_idx) = parse_block(lines, 0, lines[0].indent, 0, max_depth)?;
     if next_idx < lines.len() {
         return Err(bad_yaml(format!(
             "unexpected trailing YAML content near '{}'",
@@ -134,22 +164,14 @@ pub fn parse_yaml_documents_with_limit(
         return Ok(arr);
     }
 
-    let doc_blocks = split_yaml_document_blocks(raw, max_docs)?;
+    let doc_blocks = scan_yaml_lines(raw, true, max_docs)?;
     if doc_blocks.is_empty() {
         return Err(bad_yaml("YAML stream contains no documents"));
     }
-    let mut parsed_docs = Vec::with_capacity(doc_blocks.len());
-    for block in doc_blocks {
-        let (val, next_idx) = parse_block(&block, 0, block[0].indent, 0, effective_max_depth)?;
-        if next_idx < block.len() {
-            return Err(bad_yaml(format!(
-                "unexpected trailing YAML content near '{}'",
-                block[next_idx].text
-            )));
-        }
-        parsed_docs.push(val);
-    }
-    Ok(parsed_docs)
+    doc_blocks
+        .iter()
+        .map(|block| parse_single_doc(block, effective_max_depth))
+        .collect()
 }
 
 fn verify_json_depth(val: &Value, depth: usize, max_depth: usize) -> Result<(), AppError> {
@@ -180,29 +202,120 @@ fn detect_block_scalar_parent_indent(leading: usize, text: &str) -> Option<usize
         if parse_block_scalar_header(rest).is_some() {
             return Some(leading);
         }
-        if let Some((_, val_rest)) = split_map_entry(rest)
-            && parse_block_scalar_header(val_rest.trim()).is_some()
-        {
-            return Some(leading + (text.len() - rest.len()));
-        }
-        return None;
+        return split_map_entry(rest)
+            .filter(|(_, v)| parse_block_scalar_header(v.trim()).is_some())
+            .map(|_| leading + (text.len() - rest.len()));
     }
-    if let Some((_, rest)) = split_map_entry(text)
-        && parse_block_scalar_header(rest.trim()).is_some()
-    {
-        return Some(leading);
+    split_map_entry(text)
+        .filter(|(_, v)| parse_block_scalar_header(v.trim()).is_some())
+        .map(|_| leading)
+}
+
+fn push_block_blanks(dst: &mut Vec<Line<'_>>, indent: usize, count: usize) {
+    dst.extend((0..count).map(|_| Line {
+        indent,
+        is_block_blank: true,
+        ..Line::default()
+    }));
+}
+
+fn flush_doc<'a>(
+    docs: &mut Vec<Vec<Line<'a>>>,
+    current: &mut Vec<Line<'a>>,
+    max_docs: usize,
+) -> Result<(), AppError> {
+    if !current.is_empty() {
+        if docs.len() >= max_docs {
+            return Err(bad_yaml(format!(
+                "YAML stream exceeds maximum {max_docs} documents"
+            )));
+        }
+        docs.push(std::mem::take(current));
+    }
+    Ok(())
+}
+
+fn is_quote_start_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t' | b':' | b',' | b'[' | b'{')
+}
+
+fn find_unquoted_byte(text: &str, pred: impl Fn(&[u8], usize) -> bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut in_s, mut in_d, mut esc, mut i) = (false, false, false, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_d {
+            (in_d, esc) = if esc {
+                (true, false)
+            } else if b == b'\\' {
+                (true, true)
+            } else {
+                (b != b'"', false)
+            };
+        } else if in_s {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_s = false;
+            }
+        } else if b == b'"' && is_quote_start_boundary(bytes, i) {
+            in_d = true;
+        } else if b == b'\'' && is_quote_start_boundary(bytes, i) {
+            in_s = true;
+        } else if pred(bytes, i) {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
 
-fn push_block_blanks(dst: &mut Vec<Line<'_>>, indent: usize, count: usize) {
-    for _ in 0..count {
-        dst.push(Line {
-            indent,
-            text: "",
-            is_block_blank: true,
-        });
+fn scan_quote_close_from(s: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut i, mut esc) = (start, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                return Some(i + 1);
+            }
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
     }
+    None
+}
+
+fn unclosed_quote_on_value(val: &str) -> Option<u8> {
+    match val.as_bytes().first().copied() {
+        Some(q @ (b'"' | b'\'')) if scan_quote_close_from(val, 1, q).is_none() => Some(q),
+        _ => None,
+    }
+}
+
+fn detect_unclosed_quote(text: &str) -> Option<u8> {
+    if let Some(q) = unclosed_quote_on_value(text) {
+        return Some(q);
+    }
+    if let Some(after_dash) = text.strip_prefix('-')
+        && (after_dash.is_empty() || after_dash.starts_with(' '))
+    {
+        let rest = after_dash.trim_start();
+        return unclosed_quote_on_value(rest)
+            .or_else(|| split_map_entry(rest).and_then(|(_, v)| unclosed_quote_on_value(v)));
+    }
+    split_map_entry(text).and_then(|(_, v)| unclosed_quote_on_value(v))
 }
 
 fn scan_yaml_lines<'a>(
@@ -213,14 +326,42 @@ fn scan_yaml_lines<'a>(
     let (mut docs, mut current) = (Vec::new(), Vec::new());
     let (mut started_doc, mut saw_doc_end) = (false, false);
     let (mut block_parent_indent, mut pending_block_blanks) = (None::<usize>, 0usize);
+    let (mut pending_blanks, mut pending_comment) = (0usize, false);
+    let mut active_quote: Option<ActiveQuote> = None;
 
     for raw_line in raw.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(mut aq) = active_quote.take() {
+            if line == "---" || line == "..." {
+                return Err(bad_yaml(
+                    "unterminated multi-line quoted YAML scalar before document marker",
+                ));
+            }
+            aq.buf.push('\n');
+            if let Some(end) = scan_quote_close_from(line, 0, aq.quote) {
+                aq.buf.push_str(&line[..end]);
+                let (tail, had_cmt) = strip_yaml_comment_checked(&line[end..]);
+                aq.buf.push_str(tail.trim_end());
+                current.push(Line {
+                    indent: aq.indent,
+                    text: Cow::Owned(aq.buf),
+                    blank_lines_before: aq.blanks,
+                    had_comment_before: aq.had_cmt,
+                    ended_with_comment: had_cmt,
+                    ..Line::default()
+                });
+                (pending_blanks, pending_comment) = (0, false);
+            } else {
+                aq.buf.push_str(line);
+                active_quote = Some(aq);
+            }
+            continue;
+        }
+
         let leading = line
             .bytes()
             .take_while(|b| matches!(b, b' ' | b'\t'))
             .count();
-
         if let Some(parent_indent) = block_parent_indent {
             if line.trim().is_empty() {
                 pending_block_blanks += 1;
@@ -232,8 +373,8 @@ fn scan_yaml_lines<'a>(
             if leading_spaces > parent_indent {
                 current.push(Line {
                     indent: leading_spaces,
-                    text: &line[leading_spaces..],
-                    is_block_blank: false,
+                    text: Cow::Borrowed(&line[leading_spaces..]),
+                    ..Line::default()
                 });
                 continue;
             }
@@ -243,51 +384,58 @@ fn scan_yaml_lines<'a>(
         if line[..leading].contains('\t') {
             return Err(bad_yaml("YAML indentation cannot contain tab characters"));
         }
-        let cleaned = strip_yaml_comment(line).trim_end();
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
+            pending_blanks += 1;
             continue;
         }
+        let (cleaned_raw, had_cmt) = strip_yaml_comment_checked(line);
+        let cleaned = cleaned_raw.trim_end();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            pending_comment = true;
+            continue;
+        }
+        let raw_body = &cleaned_raw[leading..];
         if trimmed == "---" || trimmed.starts_with("--- ") {
             if allow_multi_doc {
-                if !current.is_empty() {
-                    if docs.len() >= max_docs {
-                        return Err(bad_yaml(format!(
-                            "YAML stream exceeds maximum {max_docs} documents"
-                        )));
-                    }
-                    docs.push(std::mem::take(&mut current));
-                }
+                flush_doc(&mut docs, &mut current, max_docs)?;
             } else if started_doc || !current.is_empty() {
                 return Err(bad_yaml(
                     "multi-document YAML streams are not supported; supply one document",
                 ));
             }
             started_doc = true;
+            (pending_blanks, pending_comment) = (0, false);
+            let raw_rest = raw_body.strip_prefix("---").unwrap_or("").trim_start();
+            if let Some(quote) = detect_unclosed_quote(raw_rest) {
+                active_quote = Some(ActiveQuote {
+                    quote,
+                    indent: leading,
+                    blanks: 0,
+                    had_cmt: false,
+                    buf: raw_rest.to_owned(),
+                });
+                continue;
+            }
             let rest = trimmed.strip_prefix("---").unwrap_or("").trim();
             if !rest.is_empty() {
                 block_parent_indent = detect_block_scalar_parent_indent(leading, rest);
                 current.push(Line {
                     indent: leading,
-                    text: rest,
-                    is_block_blank: false,
+                    text: Cow::Borrowed(rest),
+                    ended_with_comment: had_cmt,
+                    ..Line::default()
                 });
             }
             continue;
         }
         if trimmed == "..." {
             if allow_multi_doc {
-                if !current.is_empty() {
-                    if docs.len() >= max_docs {
-                        return Err(bad_yaml(format!(
-                            "YAML stream exceeds maximum {max_docs} documents"
-                        )));
-                    }
-                    docs.push(std::mem::take(&mut current));
-                }
+                flush_doc(&mut docs, &mut current, max_docs)?;
             } else {
                 saw_doc_end = true;
             }
+            (pending_blanks, pending_comment) = (0, false);
             continue;
         }
         if !allow_multi_doc && saw_doc_end {
@@ -296,71 +444,51 @@ fn scan_yaml_lines<'a>(
             ));
         }
         started_doc = true;
+        if let Some(quote) = detect_unclosed_quote(raw_body) {
+            active_quote = Some(ActiveQuote {
+                quote,
+                indent: leading,
+                blanks: pending_blanks,
+                had_cmt: pending_comment,
+                buf: raw_body.to_owned(),
+            });
+            (pending_blanks, pending_comment) = (0, false);
+            continue;
+        }
         let text = &cleaned[leading..];
         block_parent_indent = detect_block_scalar_parent_indent(leading, text);
         current.push(Line {
             indent: leading,
-            text,
-            is_block_blank: false,
+            text: Cow::Borrowed(text),
+            blank_lines_before: pending_blanks,
+            had_comment_before: pending_comment,
+            ended_with_comment: had_cmt,
+            ..Line::default()
         });
+        (pending_blanks, pending_comment) = (0, false);
     }
 
+    if active_quote.is_some() {
+        return Err(bad_yaml("unterminated multi-line quoted YAML scalar"));
+    }
     if let Some(parent_indent) = block_parent_indent {
         push_block_blanks(&mut current, parent_indent + 1, pending_block_blanks);
     }
-    if !current.is_empty() {
-        if allow_multi_doc && docs.len() >= max_docs {
-            return Err(bad_yaml(format!(
-                "YAML stream exceeds maximum {max_docs} documents"
-            )));
-        }
+    if allow_multi_doc {
+        flush_doc(&mut docs, &mut current, max_docs)?;
+    } else if !current.is_empty() {
         docs.push(current);
     }
     Ok(docs)
 }
 
-fn split_yaml_document_blocks<'a>(
-    raw: &'a str,
-    max_docs: usize,
-) -> Result<Vec<Vec<Line<'a>>>, AppError> {
-    scan_yaml_lines(raw, true, max_docs)
-}
-
-fn preprocess_lines(raw: &str) -> Result<Vec<Line<'_>>, AppError> {
-    let mut docs = scan_yaml_lines(raw, false, 1)?;
-    Ok(docs.pop().unwrap_or_default())
-}
-
-fn strip_yaml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => return &line[..idx],
-            _ => {}
-        }
+fn strip_yaml_comment_checked(line: &str) -> (&str, bool) {
+    match find_unquoted_byte(line, |b, i| {
+        b[i] == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace())
+    }) {
+        Some(idx) => (&line[..idx], true),
+        None => (line, false),
     }
-    line
 }
 
 fn parse_block(
@@ -377,12 +505,12 @@ fn parse_block(
         return Ok((Value::Null, idx));
     }
     let cur = &lines[idx];
-    if is_seq_item(cur.text) {
+    if is_seq_item(&cur.text) {
         parse_sequence(lines, idx, expected_indent, depth, max_depth)
-    } else if split_map_entry(cur.text).is_some() {
+    } else if split_map_entry(&cur.text).is_some() {
         parse_mapping(lines, idx, expected_indent, depth, max_depth)
     } else {
-        Ok((parse_inline_value(cur.text, depth, max_depth)?, idx + 1))
+        parse_plain_or_inline_scalar(lines, idx, &cur.text, expected_indent, depth, max_depth)
     }
 }
 
@@ -403,7 +531,7 @@ fn parse_sequence(
     let mut items = Vec::new();
     while idx < lines.len() {
         let line = &lines[idx];
-        if line.indent < seq_indent || !is_seq_item(line.text) {
+        if line.indent < seq_indent || !is_seq_item(&line.text) {
             break;
         }
         if line.indent > seq_indent {
@@ -432,7 +560,7 @@ fn parse_sequence(
             idx = next;
             if idx < lines.len()
                 && lines[idx].indent >= item_indent
-                && !is_seq_item(lines[idx].text)
+                && !is_seq_item(&lines[idx].text)
             {
                 let (rest_val, after) =
                     parse_mapping(lines, idx, lines[idx].indent, depth + 1, max_depth)?;
@@ -443,8 +571,16 @@ fn parse_sequence(
             }
             items.push(Value::Object(obj));
         } else {
-            items.push(parse_inline_value(rest, depth + 1, max_depth)?);
-            idx += 1;
+            let (val, next) = parse_plain_or_inline_scalar(
+                lines,
+                idx,
+                rest,
+                seq_indent + 1,
+                depth + 1,
+                max_depth,
+            )?;
+            items.push(val);
+            idx = next;
         }
     }
     Ok((Value::Array(items), idx))
@@ -463,7 +599,7 @@ fn parse_mapping(
     let mut obj = Map::new();
     while idx < lines.len() {
         let line = &lines[idx];
-        if line.indent < map_indent || is_seq_item(line.text) {
+        if line.indent < map_indent || is_seq_item(&line.text) {
             break;
         }
         if line.indent > map_indent {
@@ -472,7 +608,7 @@ fn parse_mapping(
                 line.text
             )));
         }
-        let Some((key, rest)) = split_map_entry(line.text) else {
+        let Some((key, rest)) = split_map_entry(&line.text) else {
             return Err(bad_yaml(format!(
                 "expected YAML key: value pair near '{}'",
                 line.text
@@ -503,7 +639,7 @@ fn parse_map_value(
             return Ok((Value::Null, next_idx));
         }
         let next = &lines[next_idx];
-        if is_seq_item(next.text) && next.indent >= key_indent {
+        if is_seq_item(&next.text) && next.indent >= key_indent {
             return parse_sequence(lines, next_idx, next.indent, depth + 1, max_depth);
         }
         if next.indent > key_indent {
@@ -511,7 +647,62 @@ fn parse_map_value(
         }
         return Ok((Value::Null, next_idx));
     }
-    Ok((parse_inline_value(trimmed, depth + 1, max_depth)?, idx + 1))
+    parse_plain_or_inline_scalar(lines, idx, trimmed, key_indent + 1, depth + 1, max_depth)
+}
+
+fn is_plain_scalar_start(trimmed: &str) -> bool {
+    !trimmed.is_empty() && !trimmed.starts_with(['"', '\'', '{', '['])
+}
+
+fn find_unquoted_colon_idx(text: &str) -> Option<usize> {
+    find_unquoted_byte(text, |b, i| {
+        b[i] == b':' && (i + 1 == b.len() || b[i + 1].is_ascii_whitespace())
+    })
+}
+
+fn parse_plain_or_inline_scalar(
+    lines: &[Line<'_>],
+    start_idx: usize,
+    first_text: &str,
+    min_cont_indent: usize,
+    depth: usize,
+    max_depth: usize,
+) -> Result<(Value, usize), AppError> {
+    let trimmed = first_text.trim();
+    if !is_plain_scalar_start(trimmed) || lines[start_idx].ended_with_comment {
+        return Ok((
+            parse_inline_value(trimmed, depth, max_depth)?,
+            start_idx + 1,
+        ));
+    }
+    let mut idx = start_idx + 1;
+    let mut folded: Option<String> = None;
+    while idx < lines.len() {
+        let next = &lines[idx];
+        if next.is_block_blank
+            || next.had_comment_before
+            || next.indent < min_cont_indent
+            || is_seq_item(&next.text)
+            || find_unquoted_colon_idx(&next.text).is_some()
+        {
+            break;
+        }
+        let buf = folded.get_or_insert_with(|| trimmed.to_owned());
+        if next.blank_lines_before == 0 {
+            buf.push(' ');
+        } else {
+            buf.extend(std::iter::repeat_n('\n', next.blank_lines_before));
+        }
+        buf.push_str(next.text.trim());
+        idx += 1;
+        if next.ended_with_comment {
+            break;
+        }
+    }
+    match folded {
+        Some(s) => Ok((Value::String(s), idx)),
+        None => Ok((parse_inline_value(trimmed, depth, max_depth)?, idx)),
+    }
 }
 
 fn parse_block_scalar(
@@ -521,7 +712,7 @@ fn parse_block_scalar(
     header: BlockScalarHeader,
 ) -> (Value, usize) {
     let mut parts: Vec<String> = Vec::new();
-    let mut block_indent: Option<usize> = None;
+    let mut block_indent: Option<usize> = header.explicit_indent.map(|rel| parent_indent + rel);
     let mut trailing_blanks: usize = 0;
 
     while idx < lines.len() {
@@ -535,9 +726,7 @@ fn parse_block_scalar(
             continue;
         }
         let base = *block_indent.get_or_insert(line.indent);
-        for _ in 0..trailing_blanks {
-            parts.push(String::new());
-        }
+        parts.extend((0..trailing_blanks).map(|_| String::new()));
         trailing_blanks = 0;
         let pad = " ".repeat(line.indent.saturating_sub(base));
         parts.push(format!("{pad}{}", line.text));
@@ -549,24 +738,12 @@ fn parse_block_scalar(
     } else {
         parts.join("\n")
     };
-
-    match header.chomp {
-        BlockChomp::Strip => {}
-        BlockChomp::Clip => {
-            if !parts.is_empty() {
-                rendered.push('\n');
-            }
-        }
-        BlockChomp::Keep => {
-            if !parts.is_empty() {
-                rendered.push('\n');
-            }
-            for _ in 0..trailing_blanks {
-                rendered.push('\n');
-            }
-        }
+    if !parts.is_empty() && header.chomp != BlockChomp::Strip {
+        rendered.push('\n');
     }
-
+    if header.chomp == BlockChomp::Keep {
+        rendered.extend(std::iter::repeat_n('\n', trailing_blanks));
+    }
     (Value::String(rendered), idx)
 }
 
@@ -574,11 +751,11 @@ fn fold_block_lines(parts: &[String]) -> String {
     let mut out = String::new();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            if part.is_empty() || parts[i - 1].is_empty() {
-                out.push('\n');
+            out.push(if part.is_empty() || parts[i - 1].is_empty() {
+                '\n'
             } else {
-                out.push(' ');
-            }
+                ' '
+            });
         }
         out.push_str(part);
     }
@@ -586,53 +763,134 @@ fn fold_block_lines(parts: &[String]) -> String {
 }
 
 fn split_map_entry(text: &str) -> Option<(String, &str)> {
-    let bytes = text.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
+    let idx = find_unquoted_colon_idx(text)?;
+    let key = unquote_scalar(text[..idx].trim())?;
+    Some((key, text[idx + 1..].trim_start()))
+}
+
+fn consume_flow_folded_breaks(bytes: &[u8], i: &mut usize) -> usize {
+    let mut empty_lines = 0usize;
+    loop {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+            *i += 1;
         }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b':' if idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace() => {
-                let raw_key = text[..idx].trim();
-                let key = unquote_scalar(raw_key)?;
-                let rest = text[idx + 1..].trim_start();
-                return Some((key, rest));
-            }
-            _ => {}
+        if *i < bytes.len() && bytes[*i] == b'\n' {
+            empty_lines += 1;
+            *i += 1;
+        } else {
+            return empty_lines;
         }
     }
-    None
+}
+
+fn parse_hex_escape(inner: &str, start: usize, len: usize) -> Result<u32, AppError> {
+    inner
+        .get(start..start + len)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .ok_or_else(|| bad_yaml("invalid hex escape in double-quoted YAML string"))
+}
+
+const SIMPLE_ESC_BYTES: &[u8] = b"0abtnvfre \"/\\N_LP\t";
+const SIMPLE_ESC_CHARS: &[char] = &[
+    '\0', '\u{0007}', '\u{0008}', '\t', '\n', '\u{000B}', '\u{000C}', '\r', '\u{001B}', ' ', '"',
+    '/', '\\', '\u{0085}', '\u{00A0}', '\u{2028}', '\u{2029}', '\t',
+];
+const _: () = assert!(SIMPLE_ESC_BYTES.len() == SIMPLE_ESC_CHARS.len());
+
+fn unescape_unicode_escape(inner: &str, i: &mut usize, esc: u8) -> Result<char, AppError> {
+    let (digits, label) = match esc {
+        b'x' => (2, "\\x"),
+        b'u' => (4, "\\u"),
+        b'U' => (8, "\\U"),
+        _ => return Err(bad_yaml("invalid escape sequence in YAML string")),
+    };
+    let code = parse_hex_escape(inner, *i + 1, digits)?;
+    *i += 1 + digits;
+    if esc == b'u' && (0xD800..=0xDBFF).contains(&code) {
+        if inner.as_bytes().get(*i..*i + 2) != Some(b"\\u") {
+            return Err(bad_yaml("unpaired high surrogate in YAML string"));
+        }
+        let low = parse_hex_escape(inner, *i + 2, 4)?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return Err(bad_yaml("invalid low surrogate in YAML string"));
+        }
+        *i += 6;
+        let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+        return char::from_u32(cp).ok_or_else(|| bad_yaml("invalid surrogate pair in YAML string"));
+    }
+    char::from_u32(code).ok_or_else(|| bad_yaml(format!("invalid {label} escape in YAML string")))
+}
+
+fn unescape_quoted(raw: &str, quote: u8) -> Result<String, AppError> {
+    let qch = quote as char;
+    if raw.len() < 2 || !raw.starts_with(qch) || !raw.ends_with(qch) {
+        return Err(bad_yaml("invalid quoted YAML string"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let (mut out, mut non_trim_len, mut i) = (String::with_capacity(inner.len()), 0usize, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+                non_trim_len = out.len();
+                continue;
+            }
+            return Err(bad_yaml("unexpected unescaped quote in YAML string"));
+        }
+        if matches!(b, b' ' | b'\t') {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            out.truncate(non_trim_len);
+            i += 1;
+            let empty = consume_flow_folded_breaks(bytes, &mut i);
+            if empty == 0 {
+                out.push(' ');
+            } else {
+                out.extend(std::iter::repeat_n('\n', empty));
+            }
+            non_trim_len = out.len();
+            continue;
+        }
+        if quote == b'"' && b == b'\\' {
+            i += 1;
+            let Some(&esc) = bytes.get(i) else {
+                return Err(bad_yaml("unterminated escape in double-quoted YAML string"));
+            };
+            if esc == b'\n' {
+                i += 1;
+                let empty = consume_flow_folded_breaks(bytes, &mut i);
+                out.extend(std::iter::repeat_n('\n', empty));
+            } else if let Some(pos) = SIMPLE_ESC_BYTES.iter().position(|&k| k == esc) {
+                out.push(SIMPLE_ESC_CHARS[pos]);
+                i += 1;
+            } else {
+                out.push(unescape_unicode_escape(inner, &mut i, esc)?);
+            }
+            non_trim_len = out.len();
+            continue;
+        }
+        let Some(ch) = inner[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+        non_trim_len = out.len();
+    }
+    Ok(out)
 }
 
 fn unquote_scalar(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return None;
+    match raw.as_bytes().first().copied()? {
+        q @ (b'"' | b'\'') => unescape_quoted(raw, q).ok(),
+        _ => Some(raw.to_owned()),
     }
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        return serde_json::from_str::<String>(raw).ok();
-    }
-    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return Some(raw[1..raw.len() - 1].replace("''", "'"));
-    }
-    Some(raw.to_owned())
 }
 
 fn parse_inline_value(raw: &str, depth: usize, max_depth: usize) -> Result<Value, AppError> {
@@ -646,11 +904,8 @@ fn parse_inline_value(raw: &str, depth: usize, max_depth: usize) -> Result<Value
     if t.starts_with('[') && t.ends_with(']') {
         return parse_flow_array(&t[1..t.len() - 1], depth, max_depth);
     }
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
-        let s = unquote_scalar(t).ok_or_else(|| bad_yaml("invalid quoted YAML string"))?;
-        return Ok(Value::String(s));
+    if let Some(q @ (b'"' | b'\'')) = t.as_bytes().first().copied() {
+        return Ok(Value::String(unescape_quoted(t, q)?));
     }
     match t {
         "null" | "~" => Ok(Value::Null),
@@ -932,23 +1187,12 @@ fn needs_yaml_quotes(s: &str) -> bool {
         return true;
     }
     let lower = s.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "true"
-            | "false"
-            | "yes"
-            | "no"
-            | "on"
-            | "off"
-            | "y"
-            | "n"
-            | "null"
-            | "~"
-            | ".inf"
-            | "+.inf"
-            | "-.inf"
-            | ".nan"
-    ) || s.parse::<i64>().is_ok()
+    const RESERVED: &[&str] = &[
+        "true", "false", "yes", "no", "on", "off", "y", "n", "null", "~", ".inf", "+.inf", "-.inf",
+        ".nan",
+    ];
+    RESERVED.contains(&lower.as_str())
+        || s.parse::<i64>().is_ok()
         || s.parse::<f64>().is_ok_and(f64::is_finite)
         || lower.starts_with("0x")
         || lower.starts_with("0o")
@@ -1101,5 +1345,140 @@ data:
         assert!(yaml_a.contains("\"true\""));
         let roundtrip = parse_yaml_or_json(&yaml_a).unwrap();
         assert_eq!(roundtrip, val);
+    }
+
+    #[test]
+    fn parses_multiline_plain_scalars_in_mappings_and_sequences_with_blank_line_folding() {
+        let yaml = r#"
+apiVersion: v1
+entries:
+  ingress-nginx:
+  - apiVersion: v2
+    description: Ingress controller for Kubernetes using NGINX as a reverse proxy
+      and load balancer
+    notes: First paragraph
+      continues on next line
+
+      Second paragraph
+
+
+      Third paragraph
+    apostrophe: Don't break on NGINX's apostrophe
+      and keep folding https://kubernetes.github.io/ingress-nginx
+    nextLinePlain:
+      starts on next indented line
+      and continues cleanly
+    keywords:
+    - ingress controller for kubernetes
+      using nginx as a reverse proxy
+    - plain item # trailing comment ends plain scalar
+    version: 4.15.1
+  - description: First key in sequence mapping wraps
+      across a continuation line
+    name: second-entry
+"#;
+        let parsed = parse_yaml_or_json(yaml).unwrap();
+        let entry = &parsed["entries"]["ingress-nginx"][0];
+        assert_eq!(
+            parsed["entries"]["ingress-nginx"][1]["description"],
+            "First key in sequence mapping wraps across a continuation line"
+        );
+        assert_eq!(
+            parsed["entries"]["ingress-nginx"][1]["name"],
+            "second-entry"
+        );
+        assert_eq!(
+            entry["description"],
+            "Ingress controller for Kubernetes using NGINX as a reverse proxy and load balancer"
+        );
+        assert_eq!(
+            entry["notes"],
+            "First paragraph continues on next line\nSecond paragraph\n\nThird paragraph"
+        );
+        assert_eq!(
+            entry["apostrophe"],
+            "Don't break on NGINX's apostrophe and keep folding https://kubernetes.github.io/ingress-nginx"
+        );
+        assert_eq!(
+            entry["nextLinePlain"],
+            "starts on next indented line and continues cleanly"
+        );
+        assert_eq!(
+            entry["keywords"][0],
+            "ingress controller for kubernetes using nginx as a reverse proxy"
+        );
+        assert_eq!(entry["keywords"][1], "plain item");
+        assert_eq!(entry["version"], "4.15.1");
+
+        // Bad indentation of a mapping key must still be rejected (not swallowed as plain continuation).
+        assert!(parse_yaml_or_json("a: 1\n  b: 2\n").is_err());
+        // Comment-only line terminates plain scalar so indented line after it is invalid.
+        assert!(parse_yaml_or_json("a: hello\n# comment\n  world\n").is_err());
+        // Inline comment terminates plain scalar.
+        assert!(parse_yaml_or_json("a: hello # cmt\n  world\n").is_err());
+    }
+
+    #[test]
+    fn parses_multiline_double_and_single_quoted_scalars_and_yaml_escapes() {
+        let yaml = concat!(
+            "annotations:\n",
+            "  artifacthub.io/changes: \"- \\\"#8219 Some change\\n  \\   Add keepalive\\\"\\n- \\\"next\\\"\"\n",
+            "  wrapped_double: \"- \\\"#8219 Some change\\n\\\n",
+            "    \\   Add keepalive\\\"\\n\n",
+            "    # hash inside double quotes\n",
+            "\n",
+            "    second para\" # trailing comment stripped\n",
+            "  escaped_slash_eol: \"path\\\\\n",
+            "    next\"\n",
+            "  space_before_cont: \"hello \\\n",
+            "    world\"\n",
+            "  wrapped_single: 'it''s a multi-line\n",
+            "    # hash inside single quotes\n",
+            "    with literal \\n backslash\n",
+            "\n",
+            "    second para' # trailing comment stripped\n",
+            "items:\n",
+            "- \"seq double\n",
+            "  continued\"\n",
+            "- 'seq single\n",
+            "  ''quoted'' continued'\n",
+        );
+        let parsed = parse_yaml_or_json(yaml).unwrap();
+        let ann = &parsed["annotations"];
+        assert_eq!(
+            ann["artifacthub.io/changes"],
+            "- \"#8219 Some change\n     Add keepalive\"\n- \"next\""
+        );
+        assert_eq!(
+            ann["wrapped_double"],
+            "- \"#8219 Some change\n   Add keepalive\"\n # hash inside double quotes\nsecond para"
+        );
+        assert_eq!(ann["escaped_slash_eol"], "path\\ next");
+        assert_eq!(ann["space_before_cont"], "hello world");
+        assert_eq!(
+            ann["wrapped_single"],
+            "it's a multi-line # hash inside single quotes with literal \\n backslash\nsecond para"
+        );
+        assert_eq!(parsed["items"][0], "seq double continued");
+        assert_eq!(parsed["items"][1], "seq single 'quoted' continued");
+
+        // Unterminated quotes and invalid escapes must fail closed.
+        assert!(parse_yaml_or_json("a: \"unterminated\n  line\n").is_err());
+        assert!(parse_yaml_or_json("a: 'unterminated\n  line\n").is_err());
+        assert!(parse_yaml_or_json("a: \"bad \\q escape\"\n").is_err());
+        assert!(parse_yaml_or_json("a: \"unterminated\n---\nb: 2\n").is_err());
+
+        // Comments containing unmatched quotes must never trigger multi-line quote mode.
+        let doc_cmt = parse_yaml_or_json("--- # source: \"chart\napiVersion: v1\n").unwrap();
+        assert_eq!(doc_cmt["apiVersion"], "v1");
+        let seq_cmt = parse_yaml_or_json("args:\n- --foo # ref: \"123\n- --bar=\"baz\"\n").unwrap();
+        assert_eq!(seq_cmt["args"][0], "--foo");
+        assert_eq!(seq_cmt["args"][1], "--bar=\"baz\"");
+
+        // Multi-byte UTF-8, surrogate pairs, and malformed UTF-8 escapes must never panic.
+        let utf8 = parse_yaml_or_json("msg: \"café 🚀\n  日本語\\uD83D\\uDE80\"\n").unwrap();
+        assert_eq!(utf8["msg"], "café 🚀 日本語🚀");
+        assert!(parse_yaml_or_json("a: \"\\é\"\n").is_err());
+        assert!(parse_yaml_or_json("a: \"\\u12é\"\n").is_err());
     }
 }

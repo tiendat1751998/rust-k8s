@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use common::ssrf::{ValidatedUrl, is_ssrf_blocked_ip, validate_https_url_with_allowed_private};
 use common::{ErrorCode, InStreamRedactor, sha256_hex};
 use flate2::read::MultiGzDecoder;
-use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue, LOCATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
@@ -28,6 +28,8 @@ pub const MAX_HELM_CHART_TGZ_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HELM_TAR_INFLATED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HELM_TAR_ENTRIES: usize = 512;
 pub const MAX_HELM_EXTRACTED_FILE_BYTES: usize = 512 * 1024;
+pub const MAX_HELM_REDIRECT_HOPS: usize = 3;
+const MAX_HELM_LOCATION_BYTES: usize = 2048;
 const HELM_USER_AGENT: &str = "k8sagents-control-plane/helm-repo-client";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,13 +210,14 @@ fn build_auth_header(auth: &DecryptedHelmRepoAuth) -> Result<Option<HeaderValue>
                 .map(String::as_str)
                 .unwrap_or_default();
             let encoded = Zeroizing::new(B64.encode(format!("{user}:{pass}")));
-            let val =
+            let mut val =
                 HeaderValue::from_str(&format!("Basic {}", encoded.as_str())).map_err(|_| {
                     AppError::new(
                         ErrorCode::InvalidInput,
                         "invalid Helm Basic authorization header value",
                     )
                 })?;
+            val.set_sensitive(true);
             Ok(Some(val))
         }
         HelmRepoAuthKind::Bearer => {
@@ -223,12 +226,13 @@ fn build_auth_header(auth: &DecryptedHelmRepoAuth) -> Result<Option<HeaderValue>
                 .as_deref()
                 .map(String::as_str)
                 .unwrap_or_default();
-            let val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+            let mut val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
                 AppError::new(
                     ErrorCode::InvalidInput,
                     "invalid Helm Bearer authorization header value",
                 )
             })?;
+            val.set_sensitive(true);
             Ok(Some(val))
         }
     }
@@ -243,26 +247,28 @@ fn same_origin(base: &Url, target: &Url) -> bool {
         && base.port_or_known_default() == target.port_or_known_default()
 }
 
-/// Executes an SSRF-pinned HTTP GET bounded by `state.helm_repo_fetch_sem`, `redirect::Policy::none()`, `no_proxy()`, and `max_bytes`.
-pub async fn fetch_pinned_helm_bytes(
-    state: &AppState,
-    raw_url: &str,
-    auth: Option<&DecryptedHelmRepoAuth>,
-    ca_cert_pem: Option<&str>,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, Option<String>), AppError> {
-    let _permit =
-        state.helm_repo_fetch_sem.acquire().await.map_err(|_| {
-            AppError::service_unavailable("Helm repository fetch limiter is closed")
-        })?;
-    let (validated, pinned_addrs) = resolve_and_pin_helm_url(state, raw_url).await?;
-    let timeout: Duration = state.config.timings.helm_repo_http_timeout;
+fn is_followable_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
 
+fn build_pinned_helm_client(
+    validated: &ValidatedUrl,
+    pinned_addrs: &[SocketAddr],
+    ca_cert_pem: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client, AppError> {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(timeout)
-        .resolve_to_addrs(&validated.host, &pinned_addrs);
+        .resolve_to_addrs(&validated.host, pinned_addrs);
 
     #[cfg(not(all(target_os = "windows", target_env = "gnu")))]
     let builder = if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
@@ -286,50 +292,169 @@ pub async fn fetch_pinned_helm_bytes(
         ));
     }
 
-    let client = builder.build().map_err(|err| {
+    builder.build().map_err(|err| {
         AppError::new(
             ErrorCode::InternalError,
             format!("failed to construct Helm repository HTTP client: {err}"),
         )
-    })?;
+    })
+}
 
-    let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static(HELM_USER_AGENT));
-    if let Some(repo_auth) = auth
-        && let Some(val) = build_auth_header(repo_auth)?
-    {
-        headers.insert(AUTHORIZATION, val);
-    }
-
-    let resp = client
-        .get(validated.url.as_str())
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|err| {
-            let safe = InStreamRedactor::redact_str(&err.to_string());
-            AppError::new(
-                ErrorCode::AgentUnreachable,
-                format!("Helm repository request failed: {safe}"),
-            )
+/// Executes an SSRF-pinned HTTP GET bounded by `state.helm_repo_fetch_sem`, `redirect::Policy::none()`,
+/// a manual SSRF-pinned redirect loop (`<= MAX_HELM_REDIRECT_HOPS` hops, stripping `Authorization` on
+/// cross-origin redirects), `no_proxy()`, shared timeout budget, and `max_bytes`.
+pub async fn fetch_pinned_helm_bytes(
+    state: &AppState,
+    raw_url: &str,
+    auth: Option<&DecryptedHelmRepoAuth>,
+    ca_cert_pem: Option<&str>,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), AppError> {
+    let _permit =
+        state.helm_repo_fetch_sem.acquire().await.map_err(|_| {
+            AppError::service_unavailable("Helm repository fetch limiter is closed")
         })?;
+    let auth_header = match auth {
+        Some(repo_auth) => build_auth_header(repo_auth)?,
+        None => None,
+    };
+    let deadline = tokio::time::Instant::now() + state.config.timings.helm_repo_http_timeout;
+    let mut current_url = raw_url.to_owned();
+    let mut initial_url: Option<Url> = None;
+    let mut send_auth = auth_header.is_some();
+    let mut final_resp = None;
 
-    let status = resp.status();
-    if status.is_redirection() {
-        return Err(AppError::new(
+    for hop in 0..=MAX_HELM_REDIRECT_HOPS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::new(
+                ErrorCode::AgentUnreachable,
+                "Helm repository request timed out",
+            ));
+        }
+        let (validated, pinned_addrs) =
+            tokio::time::timeout(remaining, resolve_and_pin_helm_url(state, &current_url))
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::AgentUnreachable,
+                        "Helm repository DNS resolution timed out",
+                    )
+                })??;
+        match &initial_url {
+            None => initial_url = Some(validated.url.clone()),
+            Some(orig) => {
+                // Permanently strip credentials once any redirect leaves the initial origin.
+                send_auth = send_auth && same_origin(orig, &validated.url);
+            }
+        }
+
+        let req_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if req_remaining.is_zero() {
+            return Err(AppError::new(
+                ErrorCode::AgentUnreachable,
+                "Helm repository request timed out",
+            ));
+        }
+        let client =
+            build_pinned_helm_client(&validated, &pinned_addrs, ca_cert_pem, req_remaining)?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(HELM_USER_AGENT));
+        if send_auth && let Some(ref val) = auth_header {
+            headers.insert(AUTHORIZATION, val.clone());
+        }
+
+        let resp = client
+            .get(validated.url.as_str())
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|err| {
+                let safe = InStreamRedactor::redact_str(&err.to_string());
+                AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    format!("Helm repository request failed: {safe}"),
+                )
+            })?;
+
+        let status = resp.status();
+        if is_followable_redirect(status) {
+            if hop == MAX_HELM_REDIRECT_HOPS {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "Helm repository HTTP redirect exceeded maximum {MAX_HELM_REDIRECT_HOPS} hops"
+                    ),
+                ));
+            }
+            let raw_loc_str = resp
+                .headers()
+                .get(LOCATION)
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "Helm repository HTTP redirect ({}) is missing Location header",
+                            status.as_u16()
+                        ),
+                    )
+                })?
+                .to_str()
+                .map_err(|_| {
+                    AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Helm repository HTTP redirect Location header is invalid",
+                    )
+                })?;
+            if raw_loc_str.bytes().any(|b| b.is_ascii_control()) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Helm repository HTTP redirect Location header contains control characters",
+                ));
+            }
+            let raw_location = raw_loc_str.trim();
+            if raw_location.is_empty() || raw_location.len() > MAX_HELM_LOCATION_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "Helm repository HTTP redirect Location header is empty or exceeds 2048 bytes",
+                ));
+            }
+            let next_url = validated.url.join(raw_location).map_err(|err| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("invalid Helm repository redirect Location URL: {err}"),
+                )
+            })?;
+            current_url = next_url.into();
+            drop(resp);
+            continue;
+        }
+        if status.is_redirection() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Helm repository HTTP redirect ({}) is blocked by SSRF policy",
+                    status.as_u16()
+                ),
+            ));
+        }
+        if !status.is_success() {
+            return Err(AppError::new(
+                ErrorCode::AgentUnreachable,
+                format!("Helm repository returned HTTP {}", status.as_u16()),
+            ));
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let mut resp = final_resp.ok_or_else(|| {
+        AppError::new(
             ErrorCode::InvalidInput,
-            format!(
-                "Helm repository HTTP redirect ({}) is blocked by SSRF policy",
-                status.as_u16()
-            ),
-        ));
-    }
-    if !status.is_success() {
-        return Err(AppError::new(
-            ErrorCode::AgentUnreachable,
-            format!("Helm repository returned HTTP {}", status.as_u16()),
-        ));
-    }
+            format!("Helm repository HTTP redirect exceeded maximum {MAX_HELM_REDIRECT_HOPS} hops"),
+        )
+    })?;
 
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
@@ -348,7 +473,6 @@ pub async fn fetch_pinned_helm_bytes(
         .filter(|s| !s.is_empty());
 
     let mut out = Vec::new();
-    let mut resp = resp;
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
         let safe = InStreamRedactor::redact_str(&err.to_string());
         AppError::new(
@@ -867,5 +991,372 @@ mod tests {
             validate_chart_tgz_archive(&smuggled).is_err(),
             "multi-member gzip smuggling a tar symlink must be rejected"
         );
+    }
+
+    fn build_redirect_test_state() -> AppState {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mek = "00".repeat(32);
+        let jwt = concat!("test-jwt-secret-", "must-be-at-least-32-bytes");
+        let mut cfg = crate::AppConfig::from_vars([
+            ("DATABASE_URL", "postgres://127.0.0.1:5432/test"),
+            ("CONTROL_PLANE_ADDR", "127.0.0.1:0"),
+            ("JWT_SECRET", jwt),
+            ("MASTER_ENCRYPTION_KEY", mek.as_str()),
+            ("APP_CORS_ORIGINS", "https://console.example.com"),
+        ])
+        .unwrap();
+        cfg.allow_loopback_helm_repo_for_tests = true;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:5432/test")
+            .unwrap();
+        let (_tx, readiness) = tokio::sync::watch::channel(crate::ReadinessSnapshot::initial());
+        AppState::try_new(
+            pool,
+            Arc::new(cfg),
+            readiness,
+            Arc::new(AtomicBool::new(true)),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_pinned_helm_bytes_follows_bounded_redirects_strips_cross_origin_auth_and_blocks_ssrf()
+     {
+        use std::sync::Arc;
+
+        use axum::Router;
+        use axum::extract::State as AxumState;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::IntoResponse as _;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let secret = concat!("helm_", "redir_", "sentinel_123");
+        let expected_auth = format!("Basic {}", B64.encode(format!("helmuser:{secret}")));
+        let auth = DecryptedHelmRepoAuth {
+            kind: HelmRepoAuthKind::Basic,
+            username: Some("helmuser".to_owned()),
+            secret: Some(Zeroizing::new(secret.to_owned())),
+        };
+
+        // Origin B (cross-origin CDN listener on distinct port).
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        // Origin A (primary repo listener).
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+
+        let app_b = Router::new()
+            .route(
+                "/asset.tgz",
+                get(|hdrs: HeaderMap| async move {
+                    if hdrs.contains_key(header::AUTHORIZATION) {
+                        return (StatusCode::FORBIDDEN, "leaked auth").into_response();
+                    }
+                    (StatusCode::OK, "cdn-chart-bytes").into_response()
+                }),
+            )
+            .route(
+                "/bounce-to-a",
+                get({
+                    let target = format!("http://{addr_a}/expect-no-auth");
+                    move |hdrs: HeaderMap| {
+                        let target = target.clone();
+                        async move {
+                            if hdrs.contains_key(header::AUTHORIZATION) {
+                                return (StatusCode::FORBIDDEN, "leaked auth on B").into_response();
+                            }
+                            (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+                        }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let exp_a = Arc::new(expected_auth);
+        let app_a = Router::new()
+            .route(
+                "/same-1",
+                get(
+                    |AxumState(exp): AxumState<Arc<String>>, hdrs: HeaderMap| async move {
+                        if hdrs
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some(exp.as_str())
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (StatusCode::FOUND, [(header::LOCATION, "/same-2")]).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/same-2",
+                get(
+                    |AxumState(exp): AxumState<Arc<String>>, hdrs: HeaderMap| async move {
+                        if hdrs
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some(exp.as_str())
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [(header::LOCATION, "same-3")],
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/same-3",
+                get(
+                    |AxumState(exp): AxumState<Arc<String>>, hdrs: HeaderMap| async move {
+                        if hdrs
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some(exp.as_str())
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (
+                            StatusCode::MOVED_PERMANENTLY,
+                            [(header::LOCATION, "/final-auth")],
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/final-auth",
+                get(
+                    |AxumState(exp): AxumState<Arc<String>>, hdrs: HeaderMap| async move {
+                        if hdrs
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some(exp.as_str())
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (StatusCode::OK, "same-origin-ok").into_response()
+                    },
+                ),
+            )
+            .route(
+                "/too-many-1",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/too-many-2")]) }),
+            )
+            .route(
+                "/too-many-2",
+                get(|| async { (StatusCode::SEE_OTHER, [(header::LOCATION, "/too-many-3")]) }),
+            )
+            .route(
+                "/too-many-3",
+                get(|| async {
+                    (
+                        StatusCode::PERMANENT_REDIRECT,
+                        [(header::LOCATION, "/too-many-4")],
+                    )
+                }),
+            )
+            .route(
+                "/too-many-4",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/final-auth")]) }),
+            )
+            .route(
+                "/cross-origin",
+                get({
+                    let target = format!("http://{addr_b}/asset.tgz");
+                    move |AxumState(exp): AxumState<Arc<String>>, hdrs: HeaderMap| {
+                        let target = target.clone();
+                        async move {
+                            if hdrs
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                != Some(exp.as_str())
+                            {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/bounce-back",
+                get({
+                    let target = format!("http://{addr_b}/bounce-to-a");
+                    move || {
+                        let target = target.clone();
+                        async move { (StatusCode::FOUND, [(header::LOCATION, target)]) }
+                    }
+                }),
+            )
+            .route(
+                "/expect-no-auth",
+                get(|hdrs: HeaderMap| async move {
+                    if hdrs.contains_key(header::AUTHORIZATION) {
+                        return (StatusCode::FORBIDDEN, "re-attached auth").into_response();
+                    }
+                    (StatusCode::OK, "no-auth-reattached").into_response()
+                }),
+            )
+            .route(
+                "/ssrf-imds",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "http://169.254.169.254/latest")],
+                    )
+                }),
+            )
+            .route(
+                "/ssrf-http",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "http://example.com/chart.tgz")],
+                    )
+                }),
+            )
+            .route("/missing-loc", get(|| async { StatusCode::FOUND }))
+            .route(
+                "/empty-loc",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "   ")]) }),
+            )
+            .route(
+                "/tab-scheme-loc",
+                get({
+                    let loc =
+                        HeaderValue::from_bytes(format!("ht\ttp://{addr_a}/final-auth").as_bytes())
+                            .unwrap();
+                    move || {
+                        let loc = loc.clone();
+                        async move { (StatusCode::FOUND, [(header::LOCATION, loc)]) }
+                    }
+                }),
+            )
+            .route(
+                "/tab-path-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_bytes(b"/final-au\tth").unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
+            .route(
+                "/non-utf8-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_bytes(b"/same-\xff").unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
+            .route(
+                "/oversize-loc",
+                get(|| async {
+                    let loc = HeaderValue::from_str(&format!("/{}", "a".repeat(2049))).unwrap();
+                    (StatusCode::FOUND, [(header::LOCATION, loc)])
+                }),
+            )
+            .with_state(exp_a);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let state = build_redirect_test_state();
+
+        // Authorization headers must always be marked sensitive so logs/debug never expose credentials.
+        assert!(
+            build_auth_header(&auth).unwrap().unwrap().is_sensitive(),
+            "Basic Authorization header must be marked sensitive"
+        );
+        let bearer_auth = DecryptedHelmRepoAuth {
+            kind: HelmRepoAuthKind::Bearer,
+            username: None,
+            secret: Some(Zeroizing::new(secret.to_owned())),
+        };
+        assert!(
+            build_auth_header(&bearer_auth)
+                .unwrap()
+                .unwrap()
+                .is_sensitive(),
+            "Bearer Authorization header must be marked sensitive"
+        );
+
+        // 1. Exactly 3 same-origin hops succeed and retain Authorization.
+        let (bytes, _) = fetch_pinned_helm_bytes(
+            &state,
+            &format!("http://{addr_a}/same-1"),
+            Some(&auth),
+            None,
+            1024,
+        )
+        .await
+        .expect("3 same-origin hops must succeed");
+        assert_eq!(bytes, b"same-origin-ok");
+
+        // 2. Cross-origin redirect succeeds and strips Authorization.
+        let (cdn_bytes, _) = fetch_pinned_helm_bytes(
+            &state,
+            &format!("http://{addr_a}/cross-origin"),
+            Some(&auth),
+            None,
+            1024,
+        )
+        .await
+        .expect("cross-origin redirect must succeed with auth stripped");
+        assert_eq!(cdn_bytes, b"cdn-chart-bytes");
+
+        // 3. Cross-origin bounce-back to origin A does NOT re-attach Authorization.
+        let (bounce_bytes, _) = fetch_pinned_helm_bytes(
+            &state,
+            &format!("http://{addr_a}/bounce-back"),
+            Some(&auth),
+            None,
+            1024,
+        )
+        .await
+        .expect("bounce-back must succeed without re-attaching auth");
+        assert_eq!(bounce_bytes, b"no-auth-reattached");
+
+        // 4. Adversarial redirect rejections (>3 hops, IMDS SSRF, non-HTTPS http://, malformed Location).
+        for (path, label) in [
+            ("/too-many-1", ">3 redirect hops"),
+            ("/ssrf-imds", "SSRF IMDS redirect"),
+            ("/ssrf-http", "non-HTTPS external redirect"),
+            ("/missing-loc", "missing Location header"),
+            ("/empty-loc", "empty Location header"),
+            ("/tab-scheme-loc", "tab in scheme Location header"),
+            ("/tab-path-loc", "tab in path Location header"),
+            ("/non-utf8-loc", "non-UTF8 Location header"),
+            ("/oversize-loc", ">2048-byte Location header"),
+        ] {
+            let err = fetch_pinned_helm_bytes(
+                &state,
+                &format!("http://{addr_a}{path}"),
+                Some(&auth),
+                None,
+                1024,
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{label}: {err:?}");
+        }
+
+        // 5. Class 3 concurrency: 12 parallel cross-origin redirected fetches bounded by helm_repo_fetch_sem.
+        let cross_url = format!("http://{addr_a}/cross-origin");
+        let futs =
+            (0..12).map(|_| fetch_pinned_helm_bytes(&state, &cross_url, Some(&auth), None, 1024));
+        let results = futures_util::future::join_all(futs).await;
+        assert_eq!(results.len(), 12);
+        for res in results {
+            assert_eq!(res.unwrap().0, b"cdn-chart-bytes");
+        }
     }
 }

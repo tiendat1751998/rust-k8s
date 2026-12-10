@@ -22,6 +22,7 @@ use crate::backup::{
 };
 use crate::baseline;
 use crate::config::{AgentConfig, K8sRescueAgentConfig, LogArchiveAgentConfig};
+use crate::docker_compose_cli::DockerComposeRunner;
 use crate::docker_ops::{DockerOps, ExecContainerOpts};
 use crate::health::AgentTelemetryState;
 use crate::host_files::HostFileService;
@@ -294,6 +295,7 @@ pub struct AgentDispatcher {
     host_files: HostFileService,
     script_runner: ScriptRunner,
     sysops: HostSysOpsService,
+    docker_compose: DockerComposeRunner,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -404,6 +406,7 @@ impl AgentDispatcher {
                 crate::host_files::HostFileJail::from_agent_config(config),
             ),
             sysops: HostSysOpsService::from_agent_config(config),
+            docker_compose: DockerComposeRunner::from_agent_config(config),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -473,6 +476,14 @@ impl AgentDispatcher {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_sysops_bin_overrides(mut self, overrides: SysOpsBinOverrides) -> Self {
         self.sysops.set_bin_overrides(overrides);
+        self
+    }
+
+    /// Overrides the `docker` CLI binary used by [`DockerComposeRunner`] in isolated integration tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_docker_compose_bin_override(mut self, docker_bin: String) -> Self {
+        self.docker_compose
+            .set_docker_bin_override(Some(docker_bin));
         self
     }
 
@@ -637,6 +648,7 @@ impl CommandHandler for AgentDispatcher {
                 cmd: exec_cmd,
                 cols,
                 rows,
+                fallback_to_sh,
             } => {
                 self.docker
                     .exec_container(
@@ -646,6 +658,7 @@ impl CommandHandler for AgentDispatcher {
                             cmd: exec_cmd,
                             cols,
                             rows,
+                            fallback_to_sh,
                         },
                         outbound,
                         streams,
@@ -1086,6 +1099,17 @@ impl CommandHandler for AgentDispatcher {
             AgentCommand::ReadHostNginxVhost(req) => self.sysops.read_nginx_vhost(req).await,
             AgentCommand::ApplyHostNginxVhost(req) => self.sysops.apply_nginx_vhost(req).await,
             AgentCommand::DeleteHostNginxVhost(req) => self.sysops.delete_nginx_vhost(req).await,
+            AgentCommand::CreateContainer(req) => {
+                self.docker
+                    .create_container(*req, &self.backup_cfg.allowed_volume_roots)
+                    .await
+            }
+            AgentCommand::RecreateContainer(req) => {
+                self.docker
+                    .recreate_container(req, &self.backup_cfg.allowed_volume_roots)
+                    .await
+            }
+            AgentCommand::ComposeStackAction(req) => self.docker_compose.execute(*req).await,
         }
     }
 

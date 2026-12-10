@@ -1,6 +1,7 @@
 //! Fail-fast edge daemon configuration centralizing all env reads, security allowlists, auxv page-size parsing, and redaction.
 
 mod aws;
+pub mod docker_compose;
 pub mod host_files;
 mod k8s;
 pub mod k8s_rescue;
@@ -41,6 +42,10 @@ use crate::mtls::{
 use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
+pub use docker_compose::{
+    DEFAULT_COMPOSE_MAX_CONCURRENCY, DEFAULT_COMPOSE_STACKS_DIR, DEFAULT_COMPOSE_TIMEOUT_SECS,
+    DockerComposeAgentConfig,
+};
 pub use host_files::{
     DEFAULT_ALLOWED_FILE_ROOTS, DEFAULT_HOST_DIR_MODE, DEFAULT_HOST_FILE_MODE,
     HostFilesAgentConfig, STAGED_FILE_TTL, parse_allowed_file_roots,
@@ -116,6 +121,7 @@ pub struct AgentConfig {
     pub host_files: HostFilesAgentConfig,
     pub script_runner: ScriptRunnerAgentConfig,
     pub sysops: SysOpsAgentConfig,
+    pub docker_compose: DockerComposeAgentConfig,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -244,6 +250,7 @@ impl AgentConfig {
         let host_files = host_files::parse_host_files_config(&mut map)?;
         let script_runner = script_runner::parse_script_runner_config(&mut map)?;
         let sysops = sysops::parse_sysops_config(&mut map, &control_plane_url)?;
+        let docker_compose = docker_compose::parse_docker_compose_config(&mut map)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
@@ -342,6 +349,7 @@ impl AgentConfig {
             host_files,
             script_runner,
             sysops,
+            docker_compose,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -417,6 +425,7 @@ impl fmt::Debug for AgentConfig {
             .field("host_files", &self.host_files)
             .field("script_runner", &self.script_runner)
             .field("sysops", &self.sysops)
+            .field("docker_compose", &self.docker_compose)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

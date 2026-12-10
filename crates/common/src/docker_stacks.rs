@@ -26,7 +26,7 @@ pub fn is_valid_docker_name(raw: &str) -> bool {
 }
 
 /// Validates a POSIX container target path (`/app/data`, no `..`, no control chars).
-fn validate_container_target_path(target: &str) -> Result<(), String> {
+pub(crate) fn validate_container_target_path(target: &str) -> Result<(), String> {
     if target.is_empty()
         || target.len() > 1024
         || !target.starts_with('/')
@@ -39,7 +39,7 @@ fn validate_container_target_path(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-const FORBIDDEN_BIND_PREFIXES: &[&str] = &[
+pub const FORBIDDEN_BIND_PREFIXES: &[&str] = &[
     "/proc",
     "/sys",
     "/etc",
@@ -60,7 +60,7 @@ const FORBIDDEN_BIND_PREFIXES: &[&str] = &[
     "/lib64",
 ];
 
-const FORBIDDEN_SOCKET_SUFFIXES: &[&str] = &[
+pub const FORBIDDEN_SOCKET_SUFFIXES: &[&str] = &[
     "/docker.sock",
     "/containerd.sock",
     "/crio.sock",

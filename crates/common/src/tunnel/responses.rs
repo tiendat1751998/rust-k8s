@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::devsecops::{AgentTokenRotatedAck, HostBaselineSnapshot};
+use crate::docker_ops_contracts::{
+    ComposeStackActionResult, CreateContainerResult, RecreateContainerResult,
+};
 use crate::docker_stacks::{
     DockerImageDto, DockerNetworkDto, DockerPruneReport, DockerStackInspectReport, DockerVolumeDto,
     validate_container_logs_response,
@@ -133,6 +136,9 @@ pub enum AgentResponse {
     HostNginxVhostApplied(HostNginxVhostApplied),
     HostNginxVhostDeleted(HostNginxVhostDeleted),
     NginxConfigTestFailed(NginxConfigTestFailed),
+    ContainerCreated(CreateContainerResult),
+    ContainerRecreated(RecreateContainerResult),
+    ComposeStackResult(ComposeStackActionResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -172,6 +178,9 @@ pub(super) fn validate_rpc_response(resp: &AgentResponse) -> Result<(), DomainEr
         AgentResponse::HostNginxVhostApplied(applied) => applied.validate(),
         AgentResponse::HostNginxVhostDeleted(deleted) => deleted.validate(),
         AgentResponse::NginxConfigTestFailed(failed) => failed.validate(),
+        AgentResponse::ContainerCreated(res) => res.validate(),
+        AgentResponse::ContainerRecreated(res) => res.validate(),
+        AgentResponse::ComposeStackResult(res) => res.validate(),
         _ => Ok(()),
     }
 }

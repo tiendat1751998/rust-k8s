@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod backup_contracts;
+pub mod compose_guard;
 pub mod devsecops;
+pub mod docker_ops_contracts;
 pub mod docker_stacks;
 pub mod error;
 pub mod governance;
@@ -31,16 +33,32 @@ pub use backup_contracts::{
     MIN_BACKUP_BWLIMIT_KBPS, MIN_BACKUP_TIMEOUT_SECS, RetentionPolicySpec,
     validate_backup_exec_params,
 };
+pub use compose_guard::{
+    ValidatedComposeReport, contains_compose_interpolation, is_unsafe_security_opt,
+    parse_compose_yaml_subset, validate_compose_yaml_security,
+};
+pub use docker_ops_contracts::{
+    ComposeActionKind, ComposeDeployStatus, ComposeEnvUpdateMode, ComposeServiceStatus,
+    ComposeStackActionRequest, ComposeStackActionResult, ContainerEnvSecret, ContainerMountSpec,
+    ContainerPortBinding, ContainerShellPreset, CreateContainerRequest, CreateContainerResult,
+    DEFAULT_COMPOSE_LOG_TAIL_LINES, DOCKER_COMPOSE_PROJECT_DIR_MODE,
+    DOCKER_COMPOSE_SECRET_FILE_MODE, DOCKER_RECREATE_BACKUP_SUFFIX, DockerPortProtocol,
+    DockerPullPolicy, DockerRestartPolicy, DockerStackKind, EXEC_SHELL_PROBE_TIMEOUT_SECS,
+    MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES, MAX_COMPOSE_LOG_TAIL_LINES,
+    MAX_COMPOSE_SERVICES, MAX_CONTAINER_CMD_ARGS, MAX_CONTAINER_ENV_VARS, MAX_CONTAINER_LABELS,
+    MAX_CONTAINER_MOUNTS, MAX_CONTAINER_PORTS, MAX_CONTAINER_RETRIES_ON_FAILURE,
+    MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, RecreateContainerRequest, RecreateContainerResult,
+};
 pub use docker_stacks::{
     DEFAULT_CONTAINER_LOG_TAIL_LINES, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, DockerImageDto,
     DockerMountKind, DockerMountSpec, DockerNetworkDto, DockerPortPublishSpec, DockerPruneReport,
     DockerStackInspectReport, DockerStackNetworkSpec, DockerStackServiceSpec,
     DockerStackServiceStatus, DockerStackSpec, DockerStackVolumeSpec, DockerVolumeDto,
-    EphemeralRegistryAuth, MAX_COMPOSE_YAML_BYTES, MAX_CONTAINER_LOG_TAIL_LINES,
-    MAX_CONTAINER_LOGS_BYTES, MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_STACK_NETWORKS,
-    MAX_STACK_REPLICAS, MAX_STACK_SERVICES, MAX_STACK_VOLUMES, is_reserved_network_name,
-    is_valid_docker_name, validate_network_driver, validate_safe_bind_source,
-    validate_volume_driver,
+    EphemeralRegistryAuth, FORBIDDEN_BIND_PREFIXES, FORBIDDEN_SOCKET_SUFFIXES,
+    MAX_COMPOSE_YAML_BYTES, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_LOGS_BYTES,
+    MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_STACK_NETWORKS, MAX_STACK_REPLICAS, MAX_STACK_SERVICES,
+    MAX_STACK_VOLUMES, is_reserved_network_name, is_valid_docker_name, validate_network_driver,
+    validate_safe_bind_source, validate_volume_driver,
 };
 pub use host_telemetry::{
     ContainerLiveStatsDto, DEFAULT_HOST_TELEMETRY_PROCESS_LIMIT, HostDeepTelemetrySnapshot,

@@ -1,0 +1,1038 @@
+//! Shell-free `docker compose` v2 Studio runner with atomic `0700`/`0600` workspace files,
+//! RAII `DOCKER_CONFIG` auth cleanup, bounded per-stack locks, and literal `.env` secret scrubbing.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+#[cfg(unix)]
+use common::DOCKER_COMPOSE_PROJECT_DIR_MODE;
+use common::{
+    AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeServiceStatus,
+    ComposeStackActionRequest, ComposeStackActionResult, DEFAULT_COMPOSE_LOG_TAIL_LINES,
+    DOCKER_COMPOSE_SECRET_FILE_MODE, EphemeralRegistryAuth, ErrorCode, InStreamRedactor,
+    MAX_COMPOSE_DEPLOY_LOG_BYTES, MAX_COMPOSE_ENV_BYTES, MAX_COMPOSE_LOG_TAIL_LINES,
+    MAX_COMPOSE_SERVICES, MAX_COMPOSE_YAML_BYTES, MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES, sha256_hex,
+    validate_compose_yaml_security, validate_safe_bind_source,
+};
+use secrecy::ExposeSecret;
+use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::backup::BackupExecError;
+use crate::backup::path_jail::validate_contained_path;
+#[cfg(unix)]
+use crate::config::docker_compose::COMPOSE_SAFE_PATH_UNIX;
+use crate::config::docker_compose::{
+    COMPOSE_SAFE_LC_ALL, DEFAULT_DOCKER_BIN, MAX_STACK_LOCKS,
+    verify_existing_ancestors_symlink_free,
+};
+use crate::config::{AgentConfig, DockerComposeAgentConfig};
+use crate::docker_ops::validate_registry_auth;
+
+const MIN_LITERAL_SECRET_LEN: usize = 4;
+
+/// Bounded shell-free `docker compose` v2 runner for edge nodes.
+pub struct DockerComposeRunner {
+    cfg: DockerComposeAgentConfig,
+    docker_sock_path: PathBuf,
+    allowed_volume_roots: Vec<PathBuf>,
+    compose_sem: Arc<Semaphore>,
+    stack_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl DockerComposeRunner {
+    pub fn from_agent_config(config: &AgentConfig) -> Self {
+        Self {
+            cfg: config.docker_compose.clone(),
+            docker_sock_path: config.docker_sock_path.clone(),
+            allowed_volume_roots: config.allowed_volume_roots.clone(),
+            compose_sem: Arc::new(Semaphore::new(config.docker_compose.max_concurrency)),
+            stack_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_docker_bin_override(&mut self, bin: Option<String>) {
+        self.cfg.docker_bin_override = bin;
+    }
+
+    /// Executes a validated `ComposeStackActionRequest` strictly inside `<stacks_dir>/<stack_name>/`.
+    pub async fn execute(&self, req: ComposeStackActionRequest) -> AgentResponse {
+        let started = Instant::now();
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+
+        for reg in &req.registries {
+            if let Err(resp) = validate_registry_auth(reg).await {
+                return *resp;
+            }
+        }
+
+        // Validate compose YAML security & bind-mount confinement BEFORE touching disk.
+        if let Some(ref yaml) = req.compose_yaml
+            && let Err(resp) = validate_yaml_and_binds(yaml, &self.allowed_volume_roots)
+        {
+            return *resp;
+        }
+
+        // Strict deadlock-free lock ordering: per-stack tokio::Mutex -> global compose_sem.
+        let stack_lock = match self.acquire_stack_lock_handle(&req.stack_name) {
+            Ok(lock) => lock,
+            Err(resp) => return *resp,
+        };
+        let _stack_guard = stack_lock.lock_owned().await;
+        let Ok(_sem_permit) = Arc::clone(&self.compose_sem).acquire_owned().await else {
+            return AgentResponse::Error {
+                code: ErrorCode::InternalError,
+                message: "docker compose semaphore closed".to_owned(),
+            };
+        };
+
+        let stacks_dir = self.cfg.stacks_dir.clone();
+        let allowed_roots = self.allowed_volume_roots.clone();
+        let stack_name = req.stack_name.clone();
+        let action = req.action;
+        let compose_yaml = req.compose_yaml.clone();
+        let env_dotenv = req.env_dotenv.clone();
+        let clear_env = req.clear_env;
+        let registries = req.registries.clone();
+
+        let prepared = match tokio::task::spawn_blocking(move || {
+            prepare_compose_workspace_blocking(
+                &stacks_dir,
+                &stack_name,
+                action,
+                compose_yaml.as_deref(),
+                env_dotenv.as_ref().map(ExposeSecret::expose_secret),
+                clear_env,
+                &registries,
+                &allowed_roots,
+            )
+        })
+        .await
+        {
+            Ok(Ok(prep)) => prep,
+            Ok(Err(resp)) => return *resp,
+            Err(err) => {
+                return AgentResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: format!("compose workspace preparation join failed: {err}"),
+                };
+            }
+        };
+
+        let docker_bin = self.docker_program().to_owned();
+        let args = build_compose_args(&req, &prepared.stack_dir, &prepared.compose_file);
+        let run_res = run_compose_subprocess(
+            &self.cfg,
+            &docker_bin,
+            &args,
+            &prepared.stack_dir,
+            prepared
+                .docker_config_dir
+                .as_ref()
+                .map(TempDockerConfigDir::path),
+            &self.docker_sock_path,
+        )
+        .await;
+
+        // Explicitly drop ephemeral DOCKER_CONFIG auth directory as soon as subprocess terminates.
+        drop(prepared.docker_config_dir);
+
+        let cmd_out = match run_res {
+            Ok(out) => out,
+            Err(resp) => return *resp,
+        };
+
+        let env_secrets = prepared.env_literal_secrets;
+        let scrubbed_stdout = scrub_compose_text(&cmd_out.stdout, &env_secrets);
+        let scrubbed_stderr = scrub_compose_text(&cmd_out.stderr, &env_secrets);
+        let services = if req.action == ComposeActionKind::Ps && cmd_out.success {
+            parse_compose_ps_json(&scrubbed_stdout, &env_secrets)
+        } else {
+            Vec::new()
+        };
+
+        let (combined_output, combine_trunc) = combine_and_cap(&scrubbed_stdout, &scrubbed_stderr);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let status = if cmd_out.success {
+            ComposeDeployStatus::Succeeded
+        } else {
+            ComposeDeployStatus::Failed
+        };
+
+        let mut result = ComposeStackActionResult {
+            stack_name: req.stack_name,
+            action: req.action,
+            status,
+            exit_code: cmd_out.exit_code,
+            output: combined_output,
+            truncated: cmd_out.truncated || combine_trunc,
+            services,
+            compose_sha256: prepared.compose_sha256,
+            duration_ms,
+        };
+        enforce_compose_response_frame_cap(&mut result);
+        AgentResponse::ComposeStackResult(result)
+    }
+
+    fn docker_program(&self) -> &str {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ref bin) = self.cfg.docker_bin_override {
+            return bin.as_str();
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = self;
+        DEFAULT_DOCKER_BIN
+    }
+
+    fn acquire_stack_lock_handle(
+        &self,
+        stack_name: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, Box<AgentResponse>> {
+        let mut map = self
+            .stack_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(stack_name) {
+            return Ok(Arc::clone(existing));
+        }
+        if map.len() >= MAX_STACK_LOCKS {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        if map.len() >= MAX_STACK_LOCKS {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Conflict,
+                message: format!(
+                    "maximum {MAX_STACK_LOCKS} concurrent compose stack locks reached"
+                ),
+            }));
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(stack_name.to_owned(), Arc::clone(&lock));
+        Ok(lock)
+    }
+}
+
+struct PreparedComposeWorkspace {
+    stack_dir: PathBuf,
+    compose_file: PathBuf,
+    compose_sha256: Option<String>,
+    env_literal_secrets: Vec<String>,
+    docker_config_dir: Option<TempDockerConfigDir>,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0
+            && let Err(err) = fs::remove_file(p)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(path = %p.display(), error = %err, "cleanup temp compose file failed");
+        }
+    }
+}
+
+struct TempDockerConfigDir(PathBuf);
+
+impl TempDockerConfigDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDockerConfigDir {
+    fn drop(&mut self) {
+        let cfg_file = self.0.join("config.json");
+        if let Err(err) = fs::remove_file(&cfg_file)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(path = %cfg_file.display(), error = %err, "cleanup temp docker config.json failed");
+        }
+        if let Err(err) = fs::remove_dir_all(&self.0)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(path = %self.0.display(), error = %err, "cleanup temp DOCKER_CONFIG dir failed");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_compose_workspace_blocking(
+    stacks_dir: &Path,
+    stack_name: &str,
+    action: ComposeActionKind,
+    compose_yaml: Option<&str>,
+    env_dotenv: Option<&str>,
+    clear_env: bool,
+    registries: &[EphemeralRegistryAuth],
+    allowed_volume_roots: &[PathBuf],
+) -> Result<PreparedComposeWorkspace, Box<AgentResponse>> {
+    verify_existing_ancestors_symlink_free(stacks_dir).map_err(|err| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: err.to_string(),
+        })
+    })?;
+    ensure_dir_0700_no_symlink(stacks_dir)?;
+
+    let stack_dir = stacks_dir.join(stack_name);
+    ensure_dir_0700_no_symlink(&stack_dir)?;
+
+    let compose_file = stack_dir.join("compose.yml");
+    let compose_sha256 = if let Some(yaml) = compose_yaml {
+        atomic_write_file(
+            &stack_dir,
+            "compose.yml",
+            yaml.as_bytes(),
+            DOCKER_COMPOSE_SECRET_FILE_MODE,
+        )?;
+        Some(sha256_hex(yaml.as_bytes()))
+    } else {
+        // Defense-in-depth: verify existing compose.yml on disk is regular non-symlink and still passes guard.
+        let disk_yaml = read_regular_file_bounded(&compose_file, MAX_COMPOSE_YAML_BYTES)?;
+        validate_yaml_and_binds(&disk_yaml, allowed_volume_roots)?;
+        Some(sha256_hex(disk_yaml.as_bytes()))
+    };
+
+    let env_file = stack_dir.join(".env");
+    let mut literal_secrets = BTreeSet::new();
+
+    if clear_env {
+        unlink_regular_file_if_exists(&env_file)?;
+    } else if let Some(dotenv_text) = env_dotenv {
+        collect_dotenv_secret_values(dotenv_text, &mut literal_secrets);
+        atomic_write_file(
+            &stack_dir,
+            ".env",
+            dotenv_text.as_bytes(),
+            DOCKER_COMPOSE_SECRET_FILE_MODE,
+        )?;
+    } else if matches!(
+        action,
+        ComposeActionKind::Up | ComposeActionKind::Pull | ComposeActionKind::Down
+    ) {
+        unlink_regular_file_if_exists(&env_file)?;
+    } else if fs::symlink_metadata(&env_file).is_ok()
+        && let Ok(existing_env) = read_regular_file_bounded(&env_file, MAX_COMPOSE_ENV_BYTES)
+    {
+        collect_dotenv_secret_values(&existing_env, &mut literal_secrets);
+    }
+
+    for reg in registries {
+        if reg.secret.len() >= MIN_LITERAL_SECRET_LEN {
+            literal_secrets.insert(reg.secret.as_str().to_owned());
+        }
+    }
+
+    let docker_config_dir = if !registries.is_empty() {
+        Some(create_ephemeral_docker_config_dir(stacks_dir, registries)?)
+    } else {
+        None
+    };
+
+    let mut env_literal_secrets: Vec<String> = literal_secrets.into_iter().collect();
+    // Sort descending by length so longer secrets replace before shorter substrings.
+    env_literal_secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+    Ok(PreparedComposeWorkspace {
+        stack_dir,
+        compose_file,
+        compose_sha256,
+        env_literal_secrets,
+        docker_config_dir,
+    })
+}
+
+fn validate_yaml_and_binds(
+    yaml: &str,
+    allowed_volume_roots: &[PathBuf],
+) -> Result<(), Box<AgentResponse>> {
+    let report = validate_compose_yaml_security(yaml).map_err(|err| {
+        Box::new(AgentResponse::Error {
+            code: err.error_code(),
+            message: err.to_string(),
+        })
+    })?;
+    for src in &report.bind_sources {
+        if let Err(msg) = validate_safe_bind_source(src) {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: msg,
+            }));
+        }
+        if allowed_volume_roots.is_empty() {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: format!(
+                    "compose bind mount '{src}' rejected: AGENT_ALLOWED_VOLUME_ROOTS is empty"
+                ),
+            }));
+        }
+        let jailed = validate_contained_path(
+            Path::new(src),
+            allowed_volume_roots,
+            "AGENT_ALLOWED_VOLUME_ROOTS",
+        )
+        .map_err(map_path_jail_err)?;
+        #[cfg(unix)]
+        if let Err(msg) = validate_safe_bind_source(&jailed.to_string_lossy()) {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: format!("resolved compose bind mount rejected: {msg}"),
+            }));
+        }
+        #[cfg(not(unix))]
+        let _ = jailed;
+    }
+    Ok(())
+}
+
+fn ensure_dir_0700_no_symlink(dir: &Path) -> Result<(), Box<AgentResponse>> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!(
+                        "compose directory `{}` must be a real non-symlink directory",
+                        dir.display()
+                    ),
+                }));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(DOCKER_COMPOSE_PROJECT_DIR_MODE)
+                    .create(dir)
+                    .map_err(|e| io_err("creating compose directory", e))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir).map_err(|e| io_err("creating compose directory", e))?;
+            }
+        }
+        Err(err) => return Err(io_err("inspecting compose directory", err)),
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dir,
+            fs::Permissions::from_mode(DOCKER_COMPOSE_PROJECT_DIR_MODE),
+        )
+        .map_err(|e| io_err("setting 0700 permissions on compose directory", e))?;
+    }
+    Ok(())
+}
+
+fn atomic_write_file(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), Box<AgentResponse>> {
+    let target = dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: format!(
+                "compose target `{}` must not be a symlink or directory",
+                target.display()
+            ),
+        }));
+    }
+
+    let tmp_path = dir.join(format!(".k8sagents-{file_name}-{}.tmp", Uuid::new_v4()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| io_err("creating temp compose file", e))?;
+    file.write_all(bytes)
+        .map_err(|e| io_err("writing temp compose file", e))?;
+    file.flush()
+        .map_err(|e| io_err("flushing temp compose file", e))?;
+    file.sync_all()
+        .map_err(|e| io_err("syncing temp compose file", e))?;
+    drop(file);
+
+    fs::rename(&tmp_path, &target).map_err(|e| io_err("renaming temp compose file", e))?;
+    guard.disarm();
+
+    #[cfg(unix)]
+    if let Ok(dir_handle) = File::open(dir)
+        && let Err(err) = dir_handle.sync_all()
+    {
+        tracing::debug!(path = %dir.display(), error = %err, "fsync compose dir failed");
+    }
+    Ok(())
+}
+
+fn unlink_regular_file_if_exists(path: &Path) -> Result<(), Box<AgentResponse>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!("refusing to unlink non-regular file `{}`", path.display()),
+                }));
+            }
+            fs::remove_file(path).map_err(|e| io_err("removing stale .env file", e))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err("inspecting .env file", err)),
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<String, Box<AgentResponse>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::NotFound,
+                message: format!("compose file `{}` not found on host", path.display()),
+            }));
+        }
+        Err(err) => return Err(io_err("inspecting compose file", err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: format!(
+                "compose file `{}` must be a regular non-symlink file",
+                path.display()
+            ),
+        }));
+    }
+    let file = File::open(path).map_err(|e| io_err("opening compose file", e))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| io_err("reading compose file", e))?;
+    if buf.len() > max_bytes {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: format!("compose file exceeds {max_bytes} byte limit"),
+        }));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: "compose file must contain valid UTF-8".to_owned(),
+        })
+    })
+}
+
+fn create_ephemeral_docker_config_dir(
+    stacks_dir: &Path,
+    registries: &[EphemeralRegistryAuth],
+) -> Result<TempDockerConfigDir, Box<AgentResponse>> {
+    let dir_path = stacks_dir.join(format!(".docker-cfg-{}", Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(DOCKER_COMPOSE_PROJECT_DIR_MODE)
+            .create(&dir_path)
+            .map_err(|e| io_err("creating ephemeral DOCKER_CONFIG dir", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&dir_path).map_err(|e| io_err("creating ephemeral DOCKER_CONFIG dir", e))?;
+    }
+    let guard = TempDockerConfigDir(dir_path.clone());
+
+    let mut auths = Map::new();
+    for reg in registries {
+        let user = reg.username.as_deref().unwrap_or("");
+        let pair = Zeroizing::new(format!("{user}:{}", reg.secret.as_str()));
+        let encoded = Zeroizing::new(B64.encode(pair.as_bytes()));
+        let mut entry = Map::new();
+        entry.insert(
+            "auth".to_owned(),
+            Value::String(encoded.as_str().to_owned()),
+        );
+        auths.insert(reg.server_address.clone(), Value::Object(entry));
+    }
+    let mut root = Map::new();
+    root.insert("auths".to_owned(), Value::Object(auths));
+    let payload = Zeroizing::new(serde_json::to_vec(&Value::Object(root)).map_err(|e| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("serializing ephemeral docker config failed: {e}"),
+        })
+    })?);
+
+    let cfg_path = dir_path.join("config.json");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(DOCKER_COMPOSE_SECRET_FILE_MODE);
+    }
+    let mut file = opts
+        .open(&cfg_path)
+        .map_err(|e| io_err("creating ephemeral config.json", e))?;
+    file.write_all(&payload)
+        .map_err(|e| io_err("writing ephemeral config.json", e))?;
+    file.flush()
+        .map_err(|e| io_err("flushing ephemeral config.json", e))?;
+    file.sync_all()
+        .map_err(|e| io_err("syncing ephemeral config.json", e))?;
+
+    Ok(guard)
+}
+
+fn build_compose_args(
+    req: &ComposeStackActionRequest,
+    stack_dir: &Path,
+    compose_file: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "compose".to_owned(),
+        "--project-name".to_owned(),
+        req.stack_name.clone(),
+        "--project-directory".to_owned(),
+        stack_dir.to_string_lossy().into_owned(),
+        "-f".to_owned(),
+        compose_file.to_string_lossy().into_owned(),
+    ];
+    match req.action {
+        ComposeActionKind::Up => {
+            args.extend([
+                "up".to_owned(),
+                "-d".to_owned(),
+                "--remove-orphans".to_owned(),
+            ]);
+            if let Some(ref svc) = req.service {
+                args.push(svc.clone());
+            }
+        }
+        ComposeActionKind::Pull => {
+            args.push("pull".to_owned());
+            if let Some(ref svc) = req.service {
+                args.push(svc.clone());
+            }
+        }
+        ComposeActionKind::Down => {
+            args.push("down".to_owned());
+            if req.remove_volumes {
+                args.push("--volumes".to_owned());
+            }
+            args.push("--remove-orphans".to_owned());
+        }
+        ComposeActionKind::Logs => {
+            let tail = req
+                .tail_lines
+                .unwrap_or(DEFAULT_COMPOSE_LOG_TAIL_LINES)
+                .clamp(1, MAX_COMPOSE_LOG_TAIL_LINES);
+            args.extend([
+                "logs".to_owned(),
+                "--no-color".to_owned(),
+                "--tail".to_owned(),
+                tail.to_string(),
+            ]);
+            if let Some(ref svc) = req.service {
+                args.push(svc.clone());
+            }
+        }
+        ComposeActionKind::Ps => {
+            args.extend([
+                "ps".to_owned(),
+                "-a".to_owned(),
+                "--format".to_owned(),
+                "json".to_owned(),
+            ]);
+            if let Some(ref svc) = req.service {
+                args.push(svc.clone());
+            }
+        }
+    }
+    args
+}
+
+struct SubprocessOutput {
+    exit_code: i32,
+    success: bool,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+struct TaskAbortGuard<T>(Option<JoinHandle<T>>);
+
+impl<T> TaskAbortGuard<T> {
+    async fn join(&mut self) -> Option<T> {
+        match self.0.take() {
+            Some(handle) => handle.await.ok(),
+            None => None,
+        }
+    }
+}
+
+impl<T> Drop for TaskAbortGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_compose_subprocess(
+    cfg: &DockerComposeAgentConfig,
+    docker_bin: &str,
+    args: &[String],
+    working_dir: &Path,
+    docker_config_dir: Option<&Path>,
+    docker_sock_path: &Path,
+) -> Result<SubprocessOutput, Box<AgentResponse>> {
+    let mut cmd = Command::new(docker_bin);
+    cmd.args(args)
+        .current_dir(working_dir)
+        .env_clear()
+        .env("LC_ALL", COMPOSE_SAFE_LC_ALL)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.env("PATH", COMPOSE_SAFE_PATH_UNIX);
+        if !docker_sock_path.as_os_str().is_empty() {
+            cmd.env(
+                "DOCKER_HOST",
+                format!("unix://{}", docker_sock_path.display()),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = docker_sock_path;
+        cmd.env("SYSTEMROOT", &cfg.windows_system_root);
+    }
+    if let Some(dc) = docker_config_dir {
+        cmd.env("DOCKER_CONFIG", dc);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::AgentUnreachable,
+                message: format!("RUNTIME_UNAVAILABLE: '{docker_bin}' binary is not installed"),
+            }));
+        }
+        Err(err) => {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InternalError,
+                message: InStreamRedactor::redact_str(&format!(
+                    "failed spawning '{docker_bin} compose': {err}"
+                )),
+            }));
+        }
+    };
+
+    let mut out_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stdout.take()))));
+    let mut err_task = TaskAbortGuard(Some(tokio::spawn(read_capped_pipe(child.stderr.take()))));
+
+    let waited = tokio::time::timeout(cfg.timeout, async {
+        let exit = child.wait().await?;
+        let (out_bytes, out_trunc) = out_task.join().await.unwrap_or_default();
+        let (err_bytes, err_trunc) = err_task.join().await.unwrap_or_default();
+        Ok::<_, io::Error>((exit, out_bytes, out_trunc, err_bytes, err_trunc))
+    })
+    .await;
+
+    let (exit, out_bytes, out_trunc, err_bytes, err_trunc) = match waited {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InternalError,
+                message: InStreamRedactor::redact_str(&format!(
+                    "docker compose wait failed: {err}"
+                )),
+            }));
+        }
+        Err(_) => {
+            drop((out_task, err_task));
+            if let Err(err) = child.kill().await {
+                tracing::debug!(error = %err, "kill timed-out docker compose child failed");
+            }
+            if let Err(err) = child.wait().await {
+                tracing::debug!(error = %err, "reap timed-out docker compose child failed");
+            }
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::UpstreamTimeout,
+                message: format!("docker compose timed out after {}s", cfg.timeout.as_secs()),
+            }));
+        }
+    };
+
+    Ok(SubprocessOutput {
+        exit_code: exit.code().unwrap_or(-1),
+        success: exit.success(),
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        truncated: out_trunc || err_trunc,
+    })
+}
+
+async fn read_capped_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> (Vec<u8>, bool) {
+    let Some(mut reader) = pipe else {
+        return (Vec::new(), false);
+    };
+    let cap = MAX_COMPOSE_DEPLOY_LOG_BYTES;
+    let mut buf = Vec::with_capacity(4096);
+    {
+        let mut limited = (&mut reader).take(cap as u64 + 1);
+        if let Err(err) = limited.read_to_end(&mut buf).await {
+            tracing::debug!(error = %err, "compose command pipe read failed");
+        }
+    }
+    let truncated = buf.len() > cap;
+    if truncated {
+        buf.truncate(cap);
+        // Drain remaining output in fixed 8 KiB scratch buffer so `docker compose` never hits SIGPIPE.
+        let mut discard = [0u8; 8192];
+        loop {
+            match reader.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+    (buf, truncated)
+}
+
+/// Extracts every `.env` value with `len >= 4` for exact literal scrubbing on top of `InStreamRedactor`.
+pub(crate) fn collect_dotenv_secret_values(dotenv: &str, out: &mut BTreeSet<String>) {
+    for raw_line in dotenv.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let body = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some((_key, raw_val)) = body.split_once('=') else {
+            continue;
+        };
+        let trimmed = raw_val.trim();
+        let unquoted = if trimmed.len() >= 2
+            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        if unquoted.len() >= MIN_LITERAL_SECRET_LEN {
+            out.insert(unquoted.to_owned());
+        }
+    }
+}
+
+fn scrub_compose_text(raw: &str, env_secrets: &[String]) -> String {
+    let mut text = InStreamRedactor::redact_str(raw).replace('\0', "");
+    for secret in env_secrets {
+        if secret.len() >= MIN_LITERAL_SECRET_LEN && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    text
+}
+
+fn combine_and_cap(stdout: &str, stderr: &str) -> (String, bool) {
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+    if combined.len() <= MAX_COMPOSE_DEPLOY_LOG_BYTES {
+        (combined, false)
+    } else {
+        (truncate_utf8(&combined, MAX_COMPOSE_DEPLOY_LOG_BYTES), true)
+    }
+}
+
+fn parse_compose_ps_json(stdout: &str, env_secrets: &[String]) -> Vec<ComposeServiceStatus> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<Value> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|line| {
+                let l = line.trim();
+                if l.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<Value>(l).ok()
+                }
+            })
+            .collect()
+    };
+
+    items
+        .into_iter()
+        .take(MAX_COMPOSE_SERVICES)
+        .filter_map(|val| map_compose_ps_item(&val, env_secrets))
+        .collect()
+}
+
+fn map_compose_ps_item(val: &Value, env_secrets: &[String]) -> Option<ComposeServiceStatus> {
+    let obj = val.as_object()?;
+    let service = str_field(obj, &["Service", "service"])?;
+    let container_name = str_field(obj, &["Name", "name"]).unwrap_or_default();
+    let container_id = str_field(obj, &["ID", "Id", "id"]).filter(|s| !s.is_empty());
+    let image = str_field(obj, &["Image", "image"]).unwrap_or_default();
+    let state = str_field(obj, &["State", "state"]).unwrap_or_else(|| "unknown".to_owned());
+    let status = str_field(obj, &["Status", "status"]).unwrap_or_default();
+    let health = str_field(obj, &["Health", "health"]).filter(|s| !s.is_empty());
+
+    let mut ports = Vec::new();
+    if let Some(pubs) = obj.get("Publishers").and_then(Value::as_array) {
+        for p in pubs.iter().take(64) {
+            if let Some(po) = p.as_object() {
+                let target = po.get("TargetPort").and_then(Value::as_u64).unwrap_or(0);
+                let published = po.get("PublishedPort").and_then(Value::as_u64).unwrap_or(0);
+                let proto = po
+                    .get("Protocol")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tcp");
+                if target > 0 {
+                    let s = if published > 0 {
+                        format!("{published}:{target}/{proto}")
+                    } else {
+                        format!("{target}/{proto}")
+                    };
+                    ports.push(truncate_utf8(&scrub_compose_text(&s, env_secrets), 128));
+                }
+            }
+        }
+    } else if let Some(raw_ports) = str_field(obj, &["Ports", "ports"]) {
+        for part in raw_ports.split(',').take(64) {
+            let clean = part.trim();
+            if !clean.is_empty() {
+                ports.push(truncate_utf8(&scrub_compose_text(clean, env_secrets), 128));
+            }
+        }
+    }
+
+    Some(ComposeServiceStatus {
+        service: truncate_utf8(&scrub_compose_text(&service, env_secrets), 128),
+        container_name: truncate_utf8(&scrub_compose_text(&container_name, env_secrets), 256),
+        container_id: container_id
+            .map(|c| truncate_utf8(&scrub_compose_text(&c, env_secrets), 128)),
+        image: truncate_utf8(&scrub_compose_text(&image, env_secrets), 512),
+        state: truncate_utf8(&scrub_compose_text(&state, env_secrets), 64),
+        status: truncate_utf8(&scrub_compose_text(&status, env_secrets), 256),
+        ports,
+        health: health.map(|h| truncate_utf8(&scrub_compose_text(&h, env_secrets), 64)),
+    })
+}
+
+fn str_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+fn enforce_compose_response_frame_cap(result: &mut ComposeStackActionResult) {
+    let Ok(bytes) = serde_json::to_vec(result) else {
+        return;
+    };
+    if bytes.len() <= MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES {
+        return;
+    }
+    let overflow = bytes
+        .len()
+        .saturating_sub(MAX_DOCKER_OPS_RESPONSE_FRAME_BYTES);
+    let new_len = result
+        .output
+        .len()
+        .saturating_sub(overflow.saturating_add(512));
+    result.output = truncate_utf8(&result.output, new_len);
+    result.truncated = true;
+}
+
+fn map_path_jail_err(err: BackupExecError) -> Box<AgentResponse> {
+    let code = match err {
+        BackupExecError::Io(_) => ErrorCode::InvalidInput,
+        ref other => other.error_code(),
+    };
+    Box::new(AgentResponse::Error {
+        code,
+        message: err.to_string(),
+    })
+}
+
+fn io_err(ctx: &str, err: io::Error) -> Box<AgentResponse> {
+    Box::new(AgentResponse::Error {
+        code: ErrorCode::InternalError,
+        message: InStreamRedactor::redact_str(&format!("{ctx}: {err}")),
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}

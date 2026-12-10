@@ -6,6 +6,9 @@ pub mod backup;
 pub mod baseline;
 pub mod config;
 pub mod dispatcher;
+pub mod docker_compose_cli;
+#[cfg(any(unix, test, feature = "test-support"))]
+pub mod docker_container_ops;
 #[cfg(any(unix, test, feature = "test-support"))]
 pub mod docker_images;
 pub mod docker_ops;

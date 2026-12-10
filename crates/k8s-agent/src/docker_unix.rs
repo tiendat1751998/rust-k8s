@@ -19,9 +19,9 @@ use bollard::models::LocalNodeState;
 use chrono::{DateTime, Utc};
 use common::{
     AgentResponse, ContainerLiveStatsDto, DockerContainerInspect, DockerContainerSummary,
-    ErrorCode, FrameKind, InStreamRedactor, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_LOGS_BYTES,
-    MAX_CONTAINER_STOP_TIMEOUT_SECS, MAX_TELEMETRY_CONTAINERS, MAX_TERMINAL_STDIN_B64_LEN,
-    TerminalStreamFrame, TunnelFrame,
+    EXEC_SHELL_PROBE_TIMEOUT_SECS, ErrorCode, FrameKind, InStreamRedactor,
+    MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_LOGS_BYTES, MAX_CONTAINER_STOP_TIMEOUT_SECS,
+    MAX_TELEMETRY_CONTAINERS, MAX_TERMINAL_STDIN_B64_LEN, TerminalStreamFrame, TunnelFrame,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -561,10 +561,21 @@ pub(super) async fn exec_container(
 ) -> AgentResponse {
     let crate::docker_ops::ExecContainerOpts {
         container_id,
-        cmd,
+        mut cmd,
         cols,
         rows,
+        fallback_to_sh,
     } = opts;
+    if fallback_to_sh
+        && cmd.first().is_some_and(|bin| bin == "/bin/bash")
+        && !probe_container_bash(&docker, container_id).await
+    {
+        tracing::debug!(
+            container_id,
+            "bash probe failed or timed out; falling back to /bin/sh -i"
+        );
+        cmd = vec!["/bin/sh".to_owned(), "-i".to_owned()];
+    }
     let exec_cfg = CreateExecOptions {
         attach_stdin: Some(true),
         attach_stdout: Some(true),
@@ -709,6 +720,45 @@ pub(super) async fn exec_container(
     });
 
     AgentResponse::StreamOpened { stream_id }
+}
+
+async fn probe_container_bash(docker: &Docker, container_id: &str) -> bool {
+    let probe_timeout = Duration::from_secs(EXEC_SHELL_PROBE_TIMEOUT_SECS);
+    let probe_fut = async {
+        let probe_cfg = CreateExecOptions {
+            attach_stdin: Some(false),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(false),
+            cmd: Some(vec!["/bin/bash", "-c", "true"]),
+            ..Default::default()
+        };
+        let Ok(created) = docker.create_exec(container_id, probe_cfg).await else {
+            return false;
+        };
+        let start_opts = Some(StartExecOptions {
+            detach: false,
+            tty: false,
+            output_capacity: None,
+        });
+        match docker.start_exec(&created.id, start_opts).await {
+            Ok(StartExecResults::Attached { mut output, .. }) => {
+                let mut chunks: usize = 0;
+                while chunks < 64 && output.next().await.is_some() {
+                    chunks += 1;
+                }
+            }
+            Ok(StartExecResults::Detached) => {}
+            Err(_) => return false,
+        }
+        match docker.inspect_exec(&created.id).await {
+            Ok(info) => info.running != Some(true) && info.exit_code == Some(0),
+            Err(_) => false,
+        }
+    };
+    tokio::time::timeout(probe_timeout, probe_fut)
+        .await
+        .unwrap_or(false)
 }
 
 pub(crate) fn map_bollard_err(op: &str, err: bollard::errors::Error) -> AgentResponse {

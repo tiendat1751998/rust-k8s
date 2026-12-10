@@ -7,6 +7,10 @@ use uuid::Uuid;
 use crate::backup_contracts::{
     BackupDriver, BackupDriverOptions, BackupProgressFrame, validate_backup_exec_params,
 };
+use crate::docker_ops_contracts::{
+    serialize_wire_compose_stack_action, serialize_wire_create_container,
+    serialize_wire_recreate_container,
+};
 use crate::docker_stacks::{
     MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_STOP_TIMEOUT_SECS, is_reserved_network_name,
     is_valid_docker_name,
@@ -177,6 +181,13 @@ impl serde::Serialize for WireCmd<'_> {
                     grace_secs: req.grace_secs,
                 }
                 .serialize(serializer)
+            }
+            AgentCommand::CreateContainer(req) => serialize_wire_create_container(req, serializer),
+            AgentCommand::RecreateContainer(req) => {
+                serialize_wire_recreate_container(req, serializer)
+            }
+            AgentCommand::ComposeStackAction(req) => {
+                serialize_wire_compose_stack_action(req, serializer)
             }
             other => other.serialize(serializer),
         }
@@ -437,6 +448,7 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
             cmd,
             cols: c,
             rows: r,
+            ..
         } if !valid_docker_ident(id) || !valid_exec_cmd(cmd) || !valid_pty(*c, *r) => {
             "bad exec params"
         }
@@ -566,6 +578,9 @@ pub(super) fn validate_agent_command(cmd: &AgentCommand) -> Result<(), DomainErr
         AgentCommand::ReadHostNginxVhost(r) => return r.validate(),
         AgentCommand::ApplyHostNginxVhost(r) => return r.validate(),
         AgentCommand::DeleteHostNginxVhost(r) => return r.validate(),
+        AgentCommand::CreateContainer(r) => return r.validate(),
+        AgentCommand::RecreateContainer(r) => return r.validate(),
+        AgentCommand::ComposeStackAction(r) => return r.validate(),
         AgentCommand::ShipLogArchives { s3_uri } => {
             crate::s3::parse_s3_uri_parts(s3_uri, false).map_err(bad_in)?;
             return Ok(());

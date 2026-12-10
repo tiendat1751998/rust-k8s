@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::backup_contracts::{BackupDriver, BackupDriverOptions};
 use crate::devsecops::{CaptureHostBaselineRequest, RotateAgentTokenRequest};
+use crate::docker_ops_contracts::{
+    ComposeStackActionRequest, CreateContainerRequest, RecreateContainerRequest,
+};
 use crate::docker_stacks::{
     DockerStackSpec, EphemeralRegistryAuth, default_container_log_tail, default_stop_timeout_secs,
 };
@@ -95,6 +98,8 @@ pub enum AgentCommand {
         cmd: Vec<String>,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        fallback_to_sh: bool,
     },
     RunBackup {
         run_id: BackupRunId,
@@ -276,6 +281,9 @@ pub enum AgentCommand {
     ReadHostNginxVhost(ReadHostNginxVhostRequest),
     ApplyHostNginxVhost(ApplyHostNginxVhostRequest),
     DeleteHostNginxVhost(DeleteHostNginxVhostRequest),
+    CreateContainer(Box<CreateContainerRequest>),
+    RecreateContainer(RecreateContainerRequest),
+    ComposeStackAction(Box<ComposeStackActionRequest>),
 }
 
 #[derive(Deserialize)]
@@ -338,6 +346,8 @@ enum AgentCommandDef {
         cmd: Vec<String>,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        fallback_to_sh: bool,
     },
     RunBackup {
         run_id: BackupRunId,
@@ -514,6 +524,9 @@ enum AgentCommandDef {
     ReadHostNginxVhost(ReadHostNginxVhostRequest),
     ApplyHostNginxVhost(ApplyHostNginxVhostRequest),
     DeleteHostNginxVhost(DeleteHostNginxVhostRequest),
+    CreateContainer(Box<CreateContainerRequest>),
+    RecreateContainer(RecreateContainerRequest),
+    ComposeStackAction(Box<ComposeStackActionRequest>),
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
-    AgentResponse, ContainerLiveStatsDto, DockerStackSpec, EphemeralRegistryAuth, ErrorCode,
-    InStreamRedactor, TunnelFrame,
+    AgentResponse, ContainerLiveStatsDto, CreateContainerRequest, DockerStackSpec,
+    EphemeralRegistryAuth, ErrorCode, InStreamRedactor, RecreateContainerRequest, TunnelFrame,
 };
 #[cfg(any(unix, test, feature = "test-support"))]
 use tokio::sync::Semaphore;
@@ -35,6 +35,7 @@ pub struct ExecContainerOpts<'a> {
     pub cmd: Vec<String>,
     pub cols: u16,
     pub rows: u16,
+    pub fallback_to_sh: bool,
 }
 
 /// Default bare-metal / Docker Swarm status flags safe to share across tasks.
@@ -267,6 +268,44 @@ impl DockerOps {
             return unix::read_container_logs(docker, container_id, tail_lines).await;
         }
         let _unused = (container_id, tail_lines);
+        runtime_unavailable()
+    }
+
+    pub async fn create_container(
+        &self,
+        req: CreateContainerRequest,
+        allowed_volume_roots: &[PathBuf],
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_container_ops::create_container(
+                docker,
+                &self.op_sem,
+                req,
+                allowed_volume_roots,
+            )
+            .await;
+        }
+        let _unused = (req, allowed_volume_roots);
+        runtime_unavailable()
+    }
+
+    pub async fn recreate_container(
+        &self,
+        req: RecreateContainerRequest,
+        allowed_volume_roots: &[PathBuf],
+    ) -> AgentResponse {
+        #[cfg(any(unix, test, feature = "test-support"))]
+        if let Some(docker) = &self.client {
+            return crate::docker_container_ops::recreate_container(
+                docker,
+                &self.op_sem,
+                req,
+                allowed_volume_roots,
+            )
+            .await;
+        }
+        let _unused = (req, allowed_volume_roots);
         runtime_unavailable()
     }
 

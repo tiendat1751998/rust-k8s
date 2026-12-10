@@ -715,6 +715,7 @@ async fn loopback_http_docker_ops_exercises_bollard_list_inspect_restart_and_exe
                 cmd: vec!["/bin/sh".into()],
                 cols: 120,
                 rows: 40,
+                fallback_to_sh: false,
             },
             out_tx,
             &streams,

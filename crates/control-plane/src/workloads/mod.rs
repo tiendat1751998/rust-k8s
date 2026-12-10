@@ -355,7 +355,7 @@ pub fn rest_router() -> Router<AppState> {
         )
         .route(
             "/api/v1/workloads/docker/stacks/{id}",
-            get(stacks::get_stack).delete(stacks::delete_stack),
+            get(stacks::get_stack),
         )
         .route(
             "/api/v1/workloads/docker/stacks/{id}/deploy-log",
@@ -417,6 +417,10 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/stacks",
             post(stacks::deploy_stack).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/{id}",
+            axum::routing::delete(stacks::delete_stack),
         )
         .route(
             "/api/v1/workloads/docker/stacks/{id}/reconcile",

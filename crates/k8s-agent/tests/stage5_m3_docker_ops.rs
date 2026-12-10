@@ -946,6 +946,7 @@ async fn class1_recreate_container_happy_path_preserves_multi_net_strips_self_id
                 new_image: Some("nginx:1.28".to_owned()),
                 pull_image: true,
                 stop_timeout_secs: 10,
+                allow_bind_mounts: false,
                 registry: None,
             }),
             tx,
@@ -1041,6 +1042,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     new_image: Some("nginx:nonexistent".to_owned()),
                     pull_image: true,
                     stop_timeout_secs: 10,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1083,6 +1085,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1145,6 +1148,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1196,6 +1200,7 @@ async fn class2_recreate_container_auto_rolls_back_on_start_500_liveness_crash_a
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1434,6 +1439,7 @@ fn main() {{
                 env_dotenv: Some(SecretString::from(dotenv)),
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: None,
                 registries: vec![EphemeralRegistryAuth {
@@ -1501,6 +1507,7 @@ fn main() {{
                 env_dotenv: None,
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1531,6 +1538,7 @@ fn main() {{
                 env_dotenv: None,
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: Some(500),
                 registries: Vec::new(),
@@ -1570,6 +1578,7 @@ fn main() {{
             env_dotenv: None,
             clear_env: false,
             remove_volumes: false,
+            remove_files: false,
             service: None,
             tail_lines: None,
             registries: Vec::new(),
@@ -1602,6 +1611,7 @@ fn main() {{
                 env_dotenv: None,
                 clear_env: true,
                 remove_volumes: true,
+                remove_files: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1635,6 +1645,7 @@ fn main() {{
                 env_dotenv: None,
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1759,6 +1770,7 @@ async fn review_regressions_compose_ssrf_dotenv_comments_symlink_and_6x_escaped_
                 env_dotenv: None,
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: None,
                 registries: Vec::new(),
@@ -1803,6 +1815,7 @@ async fn review_regressions_compose_ssrf_dotenv_comments_symlink_and_6x_escaped_
                 env_dotenv: None,
                 clear_env: false,
                 remove_volumes: false,
+                remove_files: false,
                 service: None,
                 tail_lines: Some(50),
                 registries: Vec::new(),
@@ -1876,6 +1889,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1939,6 +1953,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -1996,6 +2011,7 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
                     new_image: None,
                     pull_image: false,
                     stop_timeout_secs: 5,
+                    allow_bind_mounts: false,
                     registry: None,
                 }),
                 tx,
@@ -2013,4 +2029,98 @@ async fn review_regressions_recreate_default_bridge_multi_net_and_host_escape_bl
             "expected InvalidInput for non-ASCII inspect id, got {resp:?}"
         );
     }
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn class2_recreate_bind_mount_fails_closed_without_allow_bind_mounts() {
+    let tmp = TempDirGuard::new("m3_recreate_bind_gate");
+    let allowed_root = tmp.path().join("allowed_data");
+    let bind_dir = allowed_root.join("web");
+    fs::create_dir_all(&bind_dir).unwrap();
+    let bind_src = bind_dir.to_string_lossy().into_owned();
+
+    let (addr, state) = spawn_loopback_docker().await;
+    seed_running_container(
+        &state,
+        json!({
+            "Privileged": false,
+            "NetworkMode": "frontend",
+            "Mounts": [{
+                "Type": "bind",
+                "Source": bind_src,
+                "Target": "/data",
+                "ReadOnly": true,
+            }],
+        }),
+    );
+
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+            .unwrap();
+    let cfg = agent_cfg_for_dir(
+        &tmp.path().join("stacks"),
+        std::slice::from_ref(&allowed_root),
+    );
+    let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker);
+    let (tx, _rx) = mpsc::channel(8);
+    let streams = StreamRegistry::standalone();
+
+    // P0: Even when bind source IS inside AGENT_ALLOWED_VOLUME_ROOTS, `allow_bind_mounts: false` MUST fail closed with 403 Forbidden BEFORE stopping container!
+    let denied = dispatcher
+        .handle_command_with_context(
+            1,
+            AgentCommand::RecreateContainer(RecreateContainerRequest {
+                container_id: "orig-1122334455667788".to_owned(),
+                new_image: None,
+                pull_image: false,
+                stop_timeout_secs: 5,
+                allow_bind_mounts: false,
+                registry: None,
+            }),
+            tx.clone(),
+            &streams,
+        )
+        .await;
+    assert!(
+        matches!(
+            denied,
+            AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ),
+        "bind-mounted container recreate MUST fail closed with Forbidden when allow_bind_mounts=false, got {denied:?}"
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.stop_calls.load(Ordering::SeqCst), 0);
+        assert!(guard.containers[0].running);
+    }
+
+    // With `allow_bind_mounts: true`, valid jailed bind mount recreates cleanly (on Unix where absolute `/` paths satisfy `validate_safe_bind_source`).
+    #[cfg(unix)]
+    {
+        let allowed = dispatcher
+            .handle_command_with_context(
+                2,
+                AgentCommand::RecreateContainer(RecreateContainerRequest {
+                    container_id: "orig-1122334455667788".to_owned(),
+                    new_image: None,
+                    pull_image: false,
+                    stop_timeout_secs: 5,
+                    allow_bind_mounts: true,
+                    registry: None,
+                }),
+                tx,
+                &streams,
+            )
+            .await;
+        assert!(
+            matches!(allowed, AgentResponse::ContainerRecreated(ref r) if r.recreated),
+            "allow_bind_mounts=true with jailed bind mount must succeed: {allowed:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = tx;
 }

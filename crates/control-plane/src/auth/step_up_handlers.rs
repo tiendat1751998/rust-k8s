@@ -159,13 +159,16 @@ pub(crate) fn requires_totp_step_up(inputs: StepUpPolicyInputs) -> bool {
     !inputs.allow_single_admin_transition
 }
 
-async fn load_step_up_policy_inputs(
-    state: &AppState,
+async fn load_step_up_policy_inputs<'e, E>(
+    executor: E,
     headers: &HeaderMap,
     auth: &AuthUser,
     ws: WorkspaceContext,
     allow_single_admin_transition: bool,
-) -> Result<StepUpPolicyInputs, AppError> {
+) -> Result<StepUpPolicyInputs, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let header_present = headers.contains_key(&X_STEP_UP_TOKEN_HEADER);
     let row = sqlx::query(
         "SELECT u.totp_enabled, w.governance_mode, \
@@ -175,7 +178,7 @@ async fn load_step_up_policy_inputs(
     )
     .bind(auth.user_id.as_uuid())
     .bind(ws.workspace_id.as_uuid())
-    .fetch_optional(&state.pool)
+    .fetch_optional(executor)
     .await?
     .ok_or_else(|| {
         AppError::new(
@@ -227,6 +230,39 @@ impl StepUpVerified {
     ) -> Result<Self, AppError> {
         Self::check_with_governance_inner(state, headers, auth, ws, expected_binding, true, false)
             .await
+    }
+
+    /// Governance-aware atomic `X-Step-Up-Token` consumption running strictly on the caller's open
+    /// PostgreSQL transaction so consumption rolls back on error and never acquires a 2nd pool conn.
+    pub async fn consume_with_governance_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        state: &AppState,
+        headers: &HeaderMap,
+        auth: &AuthUser,
+        ws: WorkspaceContext,
+        expected_binding: Option<(&str, &str)>,
+    ) -> Result<Self, AppError> {
+        let inputs = load_step_up_policy_inputs(&mut **tx, headers, auth, ws, false).await?;
+        if requires_totp_step_up(inputs) {
+            let raw_token = extract_step_up_token(headers)?;
+            let payload = state
+                .ephemeral_tokens
+                .consume_in_tx(tx, raw_token, EphemeralTokenKind::StepUp)
+                .await
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::StepUpRequired,
+                        "step-up token missing, expired, or already used",
+                    )
+                })?;
+            verify_step_up_payload(&payload, auth.user_id, ws.workspace_id, expected_binding)
+        } else {
+            Ok(Self {
+                user_id: auth.user_id,
+                workspace_id: ws.workspace_id,
+                used_totp: false,
+            })
+        }
     }
 
     /// Governance-aware peek specifically permitting single-Admin `team_four_eyes -> solo_devops`
@@ -282,9 +318,14 @@ impl StepUpVerified {
         consume: bool,
         allow_single_admin_transition: bool,
     ) -> Result<Self, AppError> {
-        let inputs =
-            load_step_up_policy_inputs(state, headers, auth, ws, allow_single_admin_transition)
-                .await?;
+        let inputs = load_step_up_policy_inputs(
+            &state.pool,
+            headers,
+            auth,
+            ws,
+            allow_single_admin_transition,
+        )
+        .await?;
         if requires_totp_step_up(inputs) {
             if consume {
                 Self::consume_for_action_from_headers(

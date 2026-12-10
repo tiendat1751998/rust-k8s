@@ -576,6 +576,7 @@ fn build_recreate_snapshot(
         &orig_name,
         &host_config,
         inspected.mounts.as_deref(),
+        req.allow_bind_mounts,
         allowed_volume_roots,
     )?;
 
@@ -670,17 +671,30 @@ fn validate_recreate_host_config(
     name: &str,
     host_config: &HostConfig,
     inspected_mounts: Option<&[bollard::models::MountPoint]>,
+    allow_bind_mounts: bool,
     allowed_volume_roots: &[PathBuf],
 ) -> Result<(), Box<AgentResponse>> {
     verify_host_config_invariants(name, host_config)?;
     verify_extended_host_config_security(name, host_config)?;
 
+    let check_bind = |src: &str| -> Result<(), Box<AgentResponse>> {
+        if !allow_bind_mounts {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: format!(
+                    "container '{name}' uses bind mount '{src}'; admin allow_bind_mounts approval is required to recreate"
+                ),
+            }));
+        }
+        verify_bind_source_contained(name, src, allowed_volume_roots)?;
+        Ok(())
+    };
+
     // Check HostConfig.mounts bind sources
     if let Some(ref mounts) = host_config.mounts {
         for m in mounts {
             if m.typ == Some(MountTypeEnum::BIND) {
-                let src = m.source.as_deref().unwrap_or("");
-                verify_bind_source_contained(name, src, allowed_volume_roots)?;
+                check_bind(m.source.as_deref().unwrap_or(""))?;
             }
         }
     }
@@ -693,7 +707,7 @@ fn validate_recreate_host_config(
                 || src.contains('/')
                 || src.contains('\\')
             {
-                verify_bind_source_contained(name, src, allowed_volume_roots)?;
+                check_bind(src)?;
             }
         }
     }
@@ -701,8 +715,7 @@ fn validate_recreate_host_config(
     if let Some(mps) = inspected_mounts {
         for mp in mps {
             if mp.typ == Some(MountPointTypeEnum::BIND) {
-                let src = mp.source.as_deref().unwrap_or("");
-                verify_bind_source_contained(name, src, allowed_volume_roots)?;
+                check_bind(mp.source.as_deref().unwrap_or(""))?;
             }
         }
     }

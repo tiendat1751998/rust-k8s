@@ -1,6 +1,6 @@
 //! Stage 5 M3 hardened standalone Docker container create & pull-before-stop recreate REST handlers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -14,15 +14,16 @@ use common::{
     DockerRestartPolicy, EphemeralRegistryAuth, ErrorCode, InStreamRedactor, NodeId,
     RecreateContainerRequest, RecreateContainerResult, WorkspaceId,
 };
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::NodeTargetQuery;
 use super::docker::DockerWorkloadsAdapter;
 use super::docker_exec::{
     OwnedAuditCtx, map_docker_ops_agent_err, release_docker_lease_with_warn, unexpected_resp_err,
-    warn_container_audit, write_container_audit,
 };
 use super::rbac_scope::{
     RequestAuditCtx, check_docker_node_scope, resolve_scoped_single_docker_node,
@@ -36,10 +37,12 @@ use crate::approvals::{
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::rbac::{StepUpVerified, WorkspaceRole};
-use crate::db::begin_workspace_tx;
+use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::try_acquire_lease_async;
 use crate::error::AppError;
 use crate::http::ok_json;
+
+const MIN_SCRUB_LITERAL_LEN: usize = 4;
 
 const fn default_true() -> bool {
     true
@@ -109,6 +112,28 @@ pub struct RecreateContainerHttpRequest {
     pub allow_bind_mounts: bool,
 }
 
+/// RAII panic guard that releases the PG lease asynchronously if the spawned task unwinds.
+struct DockerLeasePanicGuard {
+    pool: sqlx::PgPool,
+    key: String,
+    owner: Uuid,
+    armed: bool,
+}
+
+impl Drop for DockerLeasePanicGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (pool, key, owner) = (self.pool.clone(), self.key.clone(), self.owner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                release_docker_lease_with_warn(&pool, &key, owner).await;
+            });
+        }
+    }
+}
+
 pub(crate) fn create_lease_key(ws: WorkspaceId, node: NodeId, name: &str) -> String {
     format!("docker_create_lease:{ws}:{node}:{name}")
 }
@@ -117,18 +142,87 @@ pub(crate) fn recreate_lease_key(ws: WorkspaceId, node: NodeId, cid: &str) -> St
     format!("docker_recreate_lease:{ws}:{node}:{cid}")
 }
 
+fn collect_container_scrub_literals(
+    env: &[ContainerEnvSecret],
+    registry: Option<&EphemeralRegistryAuth>,
+) -> Vec<Zeroizing<String>> {
+    let mut set: BTreeSet<String> = env
+        .iter()
+        .map(|e| e.value.expose_secret())
+        .filter(|v| v.len() >= MIN_SCRUB_LITERAL_LEN)
+        .map(str::to_owned)
+        .collect();
+    if let Some(reg) = registry
+        && reg.secret.len() >= MIN_SCRUB_LITERAL_LEN
+    {
+        set.insert(reg.secret.as_str().to_owned());
+    }
+    let mut out: Vec<Zeroizing<String>> = set.into_iter().map(Zeroizing::new).collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out
+}
+
+fn scrub_with_literals(raw: &str, literals: &[Zeroizing<String>]) -> String {
+    let mut text = InStreamRedactor::redact_str(raw).replace('\0', "");
+    for secret in literals {
+        if secret.len() >= MIN_SCRUB_LITERAL_LEN && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    text
+}
+
 async fn decrypt_optional_registry(
     state: &AppState,
     ws_id: WorkspaceId,
     registry_id: Option<Uuid>,
 ) -> Result<Option<EphemeralRegistryAuth>, AppError> {
-    if let Some(rid) = registry_id {
-        return Ok(decrypt_registries_outside_tx(state, ws_id, &[rid])
-            .await?
-            .into_iter()
-            .next());
+    let Some(rid) = registry_id else {
+        return Ok(None);
+    };
+    Ok(decrypt_registries_outside_tx(state, ws_id, &[rid])
+        .await?
+        .into_iter()
+        .next())
+}
+
+async fn write_container_audit(
+    state: &AppState,
+    ctx: OwnedAuditCtx,
+    step_up: bool,
+    action: &str,
+    target_id: &str,
+    metadata: Value,
+) -> Result<(), AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, ctx.workspace_id).await?;
+    let ev = AuditEventInsert {
+        workspace_id: ctx.workspace_id,
+        actor_user_id: Some(ctx.actor_user_id),
+        request_id: ctx.request_id,
+        step_up,
+        action,
+        target_type: "docker_container",
+        target_id,
+        metadata,
+        ip_addr: ctx.ip_addr,
+    };
+    record_audit_event(&mut tx, state.audit_chain_key.as_bytes(), ev).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn warn_container_audit(
+    state: &AppState,
+    ctx: OwnedAuditCtx,
+    step_up: bool,
+    action: &str,
+    target_id: &str,
+    metadata: Value,
+) {
+    if let Err(err) = write_container_audit(state, ctx, step_up, action, target_id, metadata).await
+    {
+        tracing::warn!(error = ?err, action, target_id, "failed recording container op audit");
     }
-    Ok(None)
 }
 
 async fn acquire_lease_and_bind_gov(
@@ -175,9 +269,15 @@ async fn acquire_lease_and_bind_gov(
             peek_totp,
         )
         .await?;
-        let step_up =
-            StepUpVerified::consume_with_governance(state, &ctx.headers, &ctx.auth, ctx.ws, scope)
-                .await?;
+        let step_up = StepUpVerified::consume_with_governance_in_tx(
+            &mut tx,
+            state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            scope,
+        )
+        .await?;
         if let Some(a) = audit {
             a.record(&mut tx, state.audit_chain_key.as_bytes()).await?;
         }
@@ -213,19 +313,22 @@ fn parse_composite_node_and_cid(
     Ok((explicit_node, raw_id.to_owned()))
 }
 
-fn scrub_recreate_result(mut res: RecreateContainerResult) -> RecreateContainerResult {
+fn scrub_recreate_result(
+    mut res: RecreateContainerResult,
+    literals: &[Zeroizing<String>],
+) -> RecreateContainerResult {
     res.failure_reason = res
         .failure_reason
         .as_deref()
-        .map(InStreamRedactor::redact_str);
+        .map(|s| scrub_with_literals(s, literals));
     res.rollback_error = res
         .rollback_error
         .as_deref()
-        .map(InStreamRedactor::redact_str);
+        .map(|s| scrub_with_literals(s, literals));
     res.warnings = res
         .warnings
         .into_iter()
-        .map(|w| InStreamRedactor::redact_str(&w))
+        .map(|w| scrub_with_literals(&w, literals))
         .collect();
     res
 }
@@ -245,15 +348,23 @@ async fn dispatch_container_ops_rpc(
     ws_id: WorkspaceId,
     node_id: NodeId,
     cmd: AgentCommand,
+    literals: &[Zeroizing<String>],
 ) -> Result<AgentResponse, AppError> {
     let timeout = state.config.timings.docker_container_ops_rpc_timeout;
     match state
         .tunnel_hub
         .dispatch_rpc_in_workspace(ws_id, node_id, cmd, timeout)
-        .await?
+        .await
     {
-        AgentResponse::Error { code, message } => Err(map_docker_ops_agent_err(code, &message)),
-        resp => Ok(resp),
+        Ok(AgentResponse::Error { code, message }) => Err(map_docker_ops_agent_err(
+            code,
+            &scrub_with_literals(&message, literals),
+        )),
+        Ok(resp) => Ok(resp),
+        Err(err) => Err(AppError::new(
+            err.code(),
+            scrub_with_literals(err.message(), literals),
+        )),
     }
 }
 
@@ -299,18 +410,22 @@ pub async fn create_docker_container(
     };
     wire_req.validate()?;
     let env_keys: Vec<String> = wire_req.env.iter().map(|e| e.key.clone()).collect();
-    let bind_sources: Vec<String> = wire_req
-        .mounts
-        .iter()
-        .filter(|m| m.kind == DockerMountKind::Bind)
-        .map(|m| m.source.clone())
-        .collect();
+    let scrub_literals =
+        collect_container_scrub_literals(&wire_req.env, wire_req.registry.as_ref());
     let (cname, image_ref) = (wire_req.name.clone(), wire_req.image.clone());
     let target = format!("{node_id}:{cname}");
     let lease_key = create_lease_key(ctx.ws.workspace_id, node_id, &cname);
+    // Bind ALL security-relevant container spec fields (env_keys ONLY, NEVER env values!) into 4-Eyes SHA.
     let approval = json!({
         "node_id": node_id, "name": &cname, "image": &image_ref,
-        "bind_sources": &bind_sources, "registry_id": req.registry_id,
+        "pull_policy": wire_req.pull_policy, "restart_policy": wire_req.restart_policy,
+        "restart_max_retries": wire_req.restart_max_retries, "mounts": &wire_req.mounts,
+        "ports": &wire_req.ports, "network": &wire_req.network,
+        "extra_networks": &wire_req.extra_networks, "cmd": &wire_req.cmd,
+        "entrypoint": &wire_req.entrypoint, "working_dir": &wire_req.working_dir,
+        "hostname": &wire_req.hostname, "labels": &wire_req.labels,
+        "memory_limit_bytes": wire_req.memory_limit_bytes, "nano_cpus": wire_req.nano_cpus,
+        "start": wire_req.start, "env_keys": &env_keys, "registry_id": req.registry_id,
     });
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
@@ -325,15 +440,29 @@ pub async fn create_docker_container(
 
     let (st, audit_ctx, req_id) = (state.clone(), OwnedAuditCtx::from(&ctx), ctx.req_id.clone());
     let handle = tokio::spawn(async move {
+        let mut guard = DockerLeasePanicGuard {
+            pool: st.pool.clone(),
+            key: lease_key.clone(),
+            owner: lease_owner,
+            armed: true,
+        };
         let rpc = dispatch_container_ops_rpc(
             &st,
             audit_ctx.workspace_id,
             node_id,
             AgentCommand::CreateContainer(Box::new(wire_req)),
+            &scrub_literals,
         )
         .await
         .and_then(|resp| match resp {
-            AgentResponse::ContainerCreated(r) => Ok(r),
+            AgentResponse::ContainerCreated(mut r) => {
+                r.warnings = r
+                    .warnings
+                    .into_iter()
+                    .map(|w| scrub_with_literals(&w, &scrub_literals))
+                    .collect();
+                Ok(r)
+            }
             other => Err(unexpected_resp_err(other)),
         });
         let out = match rpc {
@@ -352,14 +481,15 @@ pub async fn create_docker_container(
                     &tid,
                     meta,
                 )
-                .await?;
-                Ok((StatusCode::CREATED, ok_json(&req_id, res)).into_response())
+                .await
+                .map(|()| (StatusCode::CREATED, ok_json(&req_id, res)).into_response())
             }
             Err(err) => {
+                let safe_msg = scrub_with_literals(err.message(), &scrub_literals);
                 let meta = json!({
                     "node_id": node_id, "name": &cname, "image": &image_ref, "has_bind_mounts": has_binds,
                     "env_keys": &env_keys, "env_count": env_keys.len(),
-                    "error_code": err.code(), "error": InStreamRedactor::redact_str(err.message()),
+                    "error_code": err.code(), "error": &safe_msg,
                 });
                 warn_container_audit(
                     &st,
@@ -370,10 +500,11 @@ pub async fn create_docker_container(
                     meta,
                 )
                 .await;
-                Err(err)
+                Err(AppError::new(err.code(), safe_msg))
             }
         };
         release_docker_lease_with_warn(&st.pool, &lease_key, lease_owner).await;
+        guard.armed = false;
         out
     });
     handle
@@ -434,11 +565,13 @@ pub async fn recreate_docker_container(
     .await?;
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
     let registry = decrypt_optional_registry(&state, ctx.ws.workspace_id, req.registry_id).await?;
+    let scrub_literals = collect_container_scrub_literals(&[], registry.as_ref());
     let wire_req = RecreateContainerRequest {
         container_id: cid.clone(),
         new_image: req.new_image.clone(),
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
+        allow_bind_mounts: req.allow_bind_mounts,
         registry,
     };
     wire_req.validate()?;
@@ -463,15 +596,22 @@ pub async fn recreate_docker_container(
 
     let (st, audit_ctx, req_id) = (state.clone(), OwnedAuditCtx::from(&ctx), ctx.req_id.clone());
     let handle = tokio::spawn(async move {
+        let mut guard = DockerLeasePanicGuard {
+            pool: st.pool.clone(),
+            key: lease_key.clone(),
+            owner: lease_owner,
+            armed: true,
+        };
         let rpc = dispatch_container_ops_rpc(
             &st,
             audit_ctx.workspace_id,
             node_id,
             AgentCommand::RecreateContainer(wire_req),
+            &scrub_literals,
         )
         .await
         .and_then(|resp| match resp {
-            AgentResponse::ContainerRecreated(r) => Ok(scrub_recreate_result(r)),
+            AgentResponse::ContainerRecreated(r) => Ok(scrub_recreate_result(r, &scrub_literals)),
             other => Err(unexpected_resp_err(other)),
         });
         let out = match rpc {
@@ -492,14 +632,16 @@ pub async fn recreate_docker_container(
                     )
                     .with_details(details))
                 } else {
-                    write_container_audit(&st, audit_ctx, used_totp, act, &target, meta).await?;
-                    Ok(ok_json(&req_id, res).into_response())
+                    write_container_audit(&st, audit_ctx, used_totp, act, &target, meta)
+                        .await
+                        .map(|()| ok_json(&req_id, res).into_response())
                 }
             }
             Err(err) => {
+                let safe_msg = scrub_with_literals(err.message(), &scrub_literals);
                 let meta = json!({
                     "node_id": node_id, "container_id": &cid, "error_code": err.code(),
-                    "error": InStreamRedactor::redact_str(err.message()),
+                    "error": &safe_msg,
                 });
                 warn_container_audit(
                     &st,
@@ -510,10 +652,11 @@ pub async fn recreate_docker_container(
                     meta,
                 )
                 .await;
-                Err(err)
+                Err(AppError::new(err.code(), safe_msg))
             }
         };
         release_docker_lease_with_warn(&st.pool, &lease_key, lease_owner).await;
+        guard.armed = false;
         out
     });
     handle.await.map_err(|e| {
@@ -530,7 +673,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lease_keys_recreate_outcome_classification_and_composite_ids() {
+    fn lease_keys_recreate_outcome_classification_and_scrubbing() {
         let (ws, node) = (WorkspaceId::new_v4(), NodeId::new_v4());
         assert_eq!(
             create_lease_key(ws, node, "web"),
@@ -566,10 +709,9 @@ mod tests {
             classify_recreate_audit_action(&r),
             "docker.container.recreate_failed"
         );
-        assert_eq!(
-            map_docker_ops_agent_err(ErrorCode::Conflict, "dup").code(),
-            ErrorCode::Conflict
-        );
+        let sec = format!("{}{}", concat!("env_", "lit_"), "998877");
+        let scrubbed = scrub_with_literals(&format!("warn {sec}"), &[Zeroizing::new(sec.clone())]);
+        assert!(!scrubbed.contains(&sec) && scrubbed.contains("[REDACTED]"));
         assert_eq!(
             parse_composite_node_and_cid(&format!("{node}:c1"), None).unwrap(),
             (Some(node), "c1".into())

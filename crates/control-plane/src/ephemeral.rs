@@ -214,6 +214,38 @@ impl EphemeralTokenStore {
             .map(|j| j.0)
     }
 
+    /// Atomically consumes a token once inside an existing PostgreSQL transaction so consumption
+    /// participates in the caller's ACID rollback and never acquires a second pool connection.
+    pub async fn consume_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        token: &str,
+        expected_kind: EphemeralTokenKind,
+    ) -> Option<EphemeralTokenPayload> {
+        let _ = &self.pool;
+        if token.trim().is_empty() {
+            return None;
+        }
+        let digest = token_digest(token);
+        let row = sqlx::query(
+            "DELETE FROM ephemeral_tokens \
+             WHERE token_hash = $1 AND kind = $2 AND expires_at > now() \
+             RETURNING payload",
+        )
+        .bind(&digest[..])
+        .bind(expected_kind.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = ?err, "failed to consume ephemeral token in transaction");
+            err
+        })
+        .ok()??;
+        row.try_get::<sqlx::types::Json<EphemeralTokenPayload>, _>("payload")
+            .ok()
+            .map(|j| j.0)
+    }
+
     /// Inspects an unexpired token matching `expected_kind` without consuming it.
     pub async fn peek_async(
         &self,

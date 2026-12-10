@@ -174,8 +174,45 @@ impl DockerComposeRunner {
 
         let cmd_out = match run_res {
             Ok(out) => out,
-            Err(resp) => return *resp,
+            Err(resp) => {
+                if req.action == ComposeActionKind::Down && req.clear_env {
+                    let env_path = prepared.stack_dir.join(".env");
+                    if let Err(join_err) = tokio::task::spawn_blocking(move || {
+                        if let Err(err) = unlink_regular_file_if_exists(&env_path) {
+                            tracing::warn!(error = ?err, "post-down .env cleanup failed");
+                        }
+                    })
+                    .await
+                    {
+                        tracing::warn!(error = ?join_err, "post-down .env cleanup join failed");
+                    }
+                }
+                return *resp;
+            }
         };
+
+        // Post-`down` cleanup: `.env` stays intact during `docker compose down` for variable
+        // interpolation (`${VAR:?...}` / `${PORT}:80`), then is removed (or stack dir purged on `remove_files`).
+        if req.action == ComposeActionKind::Down
+            && (req.clear_env || (req.remove_files && cmd_out.success))
+        {
+            let stacks_root = self.cfg.stacks_dir.clone();
+            let stack_dir_cleanup = prepared.stack_dir.clone();
+            let remove_dir = req.remove_files && cmd_out.success;
+            let clear_env = req.clear_env;
+            if let Err(join_err) = tokio::task::spawn_blocking(move || {
+                cleanup_compose_down_files_blocking(
+                    &stacks_root,
+                    &stack_dir_cleanup,
+                    remove_dir,
+                    clear_env,
+                );
+            })
+            .await
+            {
+                tracing::warn!(error = ?join_err, "post-down compose cleanup task join failed");
+            }
+        }
 
         let env_secrets = prepared.env_literal_secrets;
         let scrubbed_stdout = scrub_compose_text(&cmd_out.stdout, &env_secrets);
@@ -346,7 +383,34 @@ fn prepare_compose_workspace_blocking(
     let env_file = stack_dir.join(".env");
     let mut literal_secrets = BTreeSet::new();
 
-    if clear_env {
+    if action == ComposeActionKind::Down {
+        // Keep `.env` available during `docker compose down` so `${VAR:?...}` interpolation succeeds;
+        // post-`down` cleanup unlinks `.env` / purges the stack directory after the subprocess finishes.
+        if let Some(dotenv_text) = env_dotenv {
+            collect_dotenv_secret_values(dotenv_text, &mut literal_secrets);
+            atomic_write_file(
+                &stack_dir,
+                ".env",
+                dotenv_text.as_bytes(),
+                DOCKER_COMPOSE_SECRET_FILE_MODE,
+            )?;
+        } else {
+            match read_regular_file_bounded(&env_file, MAX_COMPOSE_ENV_BYTES) {
+                Ok(existing_env) => {
+                    collect_dotenv_secret_values(&existing_env, &mut literal_secrets)
+                }
+                Err(resp)
+                    if matches!(
+                        *resp,
+                        AgentResponse::Error {
+                            code: ErrorCode::NotFound,
+                            ..
+                        }
+                    ) => {}
+                Err(resp) => return Err(resp),
+            }
+        }
+    } else if clear_env {
         unlink_regular_file_if_exists(&env_file)?;
     } else if let Some(dotenv_text) = env_dotenv {
         collect_dotenv_secret_values(dotenv_text, &mut literal_secrets);
@@ -356,10 +420,7 @@ fn prepare_compose_workspace_blocking(
             dotenv_text.as_bytes(),
             DOCKER_COMPOSE_SECRET_FILE_MODE,
         )?;
-    } else if matches!(
-        action,
-        ComposeActionKind::Up | ComposeActionKind::Pull | ComposeActionKind::Down
-    ) {
+    } else if matches!(action, ComposeActionKind::Up | ComposeActionKind::Pull) {
         unlink_regular_file_if_exists(&env_file)?;
     } else {
         match read_regular_file_bounded(&env_file, MAX_COMPOSE_ENV_BYTES) {
@@ -555,6 +616,40 @@ fn atomic_write_file(
         tracing::debug!(path = %dir.display(), error = %err, "fsync compose dir failed");
     }
     Ok(())
+}
+
+fn cleanup_compose_down_files_blocking(
+    stacks_root: &Path,
+    stack_dir: &Path,
+    remove_dir: bool,
+    clear_env: bool,
+) {
+    let env_file = stack_dir.join(".env");
+    if clear_env && let Err(err) = unlink_regular_file_if_exists(&env_file) {
+        tracing::warn!(error = ?err, path = %env_file.display(), "post-down .env unlink failed");
+    }
+    if remove_dir {
+        if let Err(err) = verify_existing_ancestors_symlink_free(stacks_root) {
+            tracing::warn!(error = %err, "skipping post-down remove_files: stacks_root symlink check failed");
+            return;
+        }
+        match fs::symlink_metadata(stack_dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                if let Err(err) = fs::remove_dir_all(stack_dir)
+                    && err.kind() != ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %err, path = %stack_dir.display(), "post-down stack_dir removal failed");
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(path = %stack_dir.display(), "refusing to remove non-directory or symlink stack_dir");
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(error = %err, path = %stack_dir.display(), "inspect stack_dir for removal failed");
+            }
+        }
+    }
 }
 
 fn unlink_regular_file_if_exists(path: &Path) -> Result<(), Box<AgentResponse>> {

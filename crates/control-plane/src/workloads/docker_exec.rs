@@ -348,45 +348,6 @@ pub(crate) async fn rollback_with_warn(tx: sqlx::Transaction<'_, sqlx::Postgres>
     }
 }
 
-pub(crate) async fn write_container_audit(
-    state: &AppState,
-    ctx: OwnedAuditCtx,
-    step_up: bool,
-    action: &str,
-    target_id: &str,
-    metadata: serde_json::Value,
-) -> Result<(), AppError> {
-    let mut tx = crate::db::begin_workspace_tx(&state.pool, ctx.workspace_id).await?;
-    let ev = crate::db::AuditEventInsert {
-        workspace_id: ctx.workspace_id,
-        actor_user_id: Some(ctx.actor_user_id),
-        request_id: ctx.request_id,
-        step_up,
-        action,
-        target_type: "docker_container",
-        target_id,
-        metadata,
-        ip_addr: ctx.ip_addr,
-    };
-    crate::db::record_audit_event(&mut tx, state.audit_chain_key.as_bytes(), ev).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-pub(crate) async fn warn_container_audit(
-    state: &AppState,
-    ctx: OwnedAuditCtx,
-    step_up: bool,
-    action: &str,
-    target_id: &str,
-    metadata: serde_json::Value,
-) {
-    if let Err(err) = write_container_audit(state, ctx, step_up, action, target_id, metadata).await
-    {
-        tracing::warn!(error = ?err, action, target_id, "failed recording container op audit");
-    }
-}
-
 pub(crate) fn map_docker_ops_agent_err(code: ErrorCode, raw_message: &str) -> AppError {
     let msg = common::InStreamRedactor::redact_str(raw_message);
     match code {

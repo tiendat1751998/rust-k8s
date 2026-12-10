@@ -2,11 +2,13 @@
 
 use common::{
     AgentCommand, AgentResponse, ComposeActionKind, ComposeDeployStatus, ComposeStackActionRequest,
-    ComposeStackActionResult, ErrorCode, InStreamRedactor, NodeId, WorkspaceId,
+    ComposeStackActionResult, ErrorCode, NodeId, WorkspaceId,
 };
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::compose_env::{ResolvedComposeEnv, scrub_action_result, scrub_compose_text};
 use super::docker::DockerStackRemovedReport;
@@ -49,6 +51,7 @@ pub(crate) struct FinalizeComposeArgs {
     pub node_id: NodeId,
     pub stack_name: String,
     pub action: ComposeActionKind,
+    pub is_upsert_deploy: bool,
     pub prev_status: String,
     pub spec_sha256: Option<String>,
     pub has_bind_mounts: bool,
@@ -56,7 +59,74 @@ pub(crate) struct FinalizeComposeArgs {
     pub remove_files: bool,
     pub used_totp: bool,
     pub env_keys: Vec<String>,
-    pub literals: Vec<String>,
+    pub literals: Vec<Zeroizing<String>>,
+}
+
+/// RAII panic guard that releases the PG lease and unlocks `docker_stacks` if a spawned task unwinds.
+pub(crate) struct ComposeMutationPanicGuard {
+    pool: sqlx::PgPool,
+    ws_id: WorkspaceId,
+    stack_id: Uuid,
+    lease_key: String,
+    lease_owner: Uuid,
+    armed: bool,
+}
+
+impl ComposeMutationPanicGuard {
+    pub(crate) fn new(
+        pool: sqlx::PgPool,
+        ws_id: WorkspaceId,
+        stack_id: Uuid,
+        lease_key: String,
+        lease_owner: Uuid,
+    ) -> Self {
+        Self {
+            pool,
+            ws_id,
+            stack_id,
+            lease_key,
+            lease_owner,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ComposeMutationPanicGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pool = self.pool.clone();
+        let ws_id = self.ws_id;
+        let stack_id = self.stack_id;
+        let lease_key = self.lease_key.clone();
+        let lease_owner = self.lease_owner;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(mut tx) = begin_workspace_tx(&pool, ws_id).await {
+                    if let Err(err) = sqlx::query(
+                        "UPDATE docker_stacks SET status = 'failed', last_deploy_status = 'failed', \
+                         last_error = 'compose action aborted unexpectedly', locked_until = NULL, \
+                         updated_at = now() WHERE id = $1 AND workspace_id = $2",
+                    )
+                    .bind(stack_id)
+                    .bind(ws_id.as_uuid())
+                    .execute(&mut *tx)
+                    .await
+                    {
+                        tracing::warn!(error = ?err, %stack_id, "panic guard stack unlock failed");
+                    } else if let Err(err) = tx.commit().await {
+                        tracing::warn!(error = ?err, %stack_id, "panic guard stack unlock commit failed");
+                    }
+                }
+                release_docker_lease_with_warn(&pool, &lease_key, lease_owner).await;
+            });
+        }
+    }
 }
 
 pub(crate) const fn compose_action_str(action: ComposeActionKind) -> &'static str {
@@ -102,7 +172,7 @@ pub(crate) async fn record_compose_audit(
     Ok(())
 }
 
-/// Atomically consumes optional 4-Eyes + Step-Up governance and optional save audit before committing TX.
+/// Atomically consumes optional 4-Eyes + in-TX Step-Up governance and optional save audit before commit.
 pub(crate) async fn commit_tx_with_gov_and_lease(
     mut tx: Transaction<'_, Postgres>,
     state: &AppState,
@@ -130,7 +200,8 @@ pub(crate) async fn commit_tx_with_gov_and_lease(
                 g.peek_totp,
             )
             .await?;
-            let step_up = StepUpVerified::consume_with_governance(
+            let step_up = StepUpVerified::consume_with_governance_in_tx(
+                &mut tx,
                 state,
                 &ctx.headers,
                 &ctx.auth,
@@ -185,7 +256,7 @@ pub(crate) async fn commit_tx_with_gov_and_lease(
     Ok(used_totp)
 }
 
-/// Inserts or updates a `compose_yaml` row guarded by CAS (`locked_until`) so concurrent deploys return `None`.
+/// Inserts or updates a `compose_yaml` row guarded by CAS (`locked_until`) and same-kind `stack_kind` check.
 pub(crate) async fn upsert_compose_row_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     args: UpsertComposeRowArgs<'_>,
@@ -198,14 +269,15 @@ pub(crate) async fn upsert_compose_row_in_tx(
              VALUES ($1, $2, $3, 'compose_yaml', $4, $5, $6, 'reconciling', $7, $8, $9, $10, \
               'running', NULL, now() + make_interval(secs => $11)) \
              ON CONFLICT (workspace_id, node_id, name) DO UPDATE SET \
-              stack_kind = 'compose_yaml', compose_yaml = EXCLUDED.compose_yaml, \
+              compose_yaml = EXCLUDED.compose_yaml, \
               normalized_spec = EXCLUDED.normalized_spec, spec_sha256 = EXCLUDED.spec_sha256, \
               status = 'reconciling', services_count = EXCLUDED.services_count, \
               env_enc = EXCLUDED.env_enc, env_key_version = EXCLUDED.env_key_version, \
               env_keys = EXCLUDED.env_keys, last_deploy_status = 'running', last_error = NULL, \
               locked_until = now() + make_interval(secs => $11), updated_at = now() \
-             WHERE docker_stacks.status <> 'reconciling' OR docker_stacks.locked_until IS NULL \
-                OR docker_stacks.locked_until < now() RETURNING {STACK_COLS}"
+             WHERE docker_stacks.stack_kind = 'compose_yaml' \
+               AND (docker_stacks.status <> 'reconciling' OR docker_stacks.locked_until IS NULL \
+                    OR docker_stacks.locked_until < now()) RETURNING {STACK_COLS}"
         )
     } else {
         format!(
@@ -213,12 +285,13 @@ pub(crate) async fn upsert_compose_row_in_tx(
               normalized_spec, spec_sha256, status, services_count, env_enc, env_key_version, env_keys) \
              VALUES ($1, $2, $3, 'compose_yaml', $4, $5, $6, 'pending', $7, $8, $9, $10) \
              ON CONFLICT (workspace_id, node_id, name) DO UPDATE SET \
-              stack_kind = 'compose_yaml', compose_yaml = EXCLUDED.compose_yaml, \
+              compose_yaml = EXCLUDED.compose_yaml, \
               normalized_spec = EXCLUDED.normalized_spec, spec_sha256 = EXCLUDED.spec_sha256, \
               services_count = EXCLUDED.services_count, env_enc = EXCLUDED.env_enc, \
               env_key_version = EXCLUDED.env_key_version, env_keys = EXCLUDED.env_keys, updated_at = now() \
-             WHERE docker_stacks.status <> 'reconciling' OR docker_stacks.locked_until IS NULL \
-                OR docker_stacks.locked_until < now() RETURNING {STACK_COLS}"
+             WHERE docker_stacks.stack_kind = 'compose_yaml' \
+               AND (docker_stacks.status <> 'reconciling' OR docker_stacks.locked_until IS NULL \
+                    OR docker_stacks.locked_until < now()) RETURNING {STACK_COLS}"
         )
     };
     let mut q = sqlx::query(&sql)
@@ -299,10 +372,10 @@ async fn finalize_compose_mutation(
                 Some(row_to_stack_dto(&row)?)
             };
             let audit_act = match (ok, args.action) {
-                (true, ComposeActionKind::Up) if args.spec_sha256.is_some() => {
+                (true, ComposeActionKind::Up) if args.is_upsert_deploy => {
                     "docker.compose.deployed".to_owned()
                 }
-                (false, ComposeActionKind::Up) if args.spec_sha256.is_some() => {
+                (false, ComposeActionKind::Up) if args.is_upsert_deploy => {
                     "docker.compose.deploy_failed".to_owned()
                 }
                 (true, _) => format!("docker.compose.{act}"),
@@ -342,7 +415,7 @@ async fn finalize_compose_mutation(
             .bind(&err_summary)
             .execute(&mut *tx2)
             .await?;
-            let fail_act = if args.spec_sha256.is_some() {
+            let fail_act = if args.is_upsert_deploy {
                 "docker.compose.deploy_failed"
             } else {
                 "docker.compose.action_failed"
@@ -363,12 +436,12 @@ async fn finalize_compose_mutation(
             )
             .await?;
             tx2.commit().await?;
-            Err(err)
+            Err(AppError::new(err.code(), scrubbed))
         }
     }
 }
 
-/// Runs a mutating Compose RPC inside a cancel-safe `tokio::spawn` and releases the lease unconditionally.
+/// Runs a mutating Compose RPC inside a cancel-safe `tokio::spawn` with panic guard + unconditional lease release.
 pub(crate) async fn spawn_compose_rpc_and_finalize(
     state: AppState,
     wire_req: ComposeStackActionRequest,
@@ -377,6 +450,13 @@ pub(crate) async fn spawn_compose_rpc_and_finalize(
     lease_owner: Uuid,
 ) -> Result<(Option<DockerStackDto>, ComposeStackActionResult), AppError> {
     let handle = tokio::spawn(async move {
+        let mut panic_guard = ComposeMutationPanicGuard::new(
+            state.pool.clone(),
+            fin.audit_ctx.workspace_id,
+            fin.stack_id,
+            lease_key.clone(),
+            lease_owner,
+        );
         let timeout = state.config.timings.docker_compose_rpc_timeout;
         let rpc_res = state
             .tunnel_hub
@@ -389,6 +469,7 @@ pub(crate) async fn spawn_compose_rpc_and_finalize(
             .await;
         let out = finalize_compose_mutation(&state, &fin, rpc_res).await;
         release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+        panic_guard.disarm();
         out
     });
     handle.await.map_err(|e| {
@@ -399,22 +480,29 @@ pub(crate) async fn spawn_compose_rpc_and_finalize(
     })?
 }
 
-/// Dispatches `docker compose down` for `stacks::delete_stack` when deleting a `compose_yaml` stack.
+pub(crate) struct DeleteComposeStackArgs<'a> {
+    pub ws_id: WorkspaceId,
+    pub node_id: NodeId,
+    pub stack_name: String,
+    pub compose_yaml: String,
+    pub env_dotenv: Option<SecretString>,
+    pub remove_volumes: bool,
+    pub literals: &'a [Zeroizing<String>],
+}
+
+/// Dispatches `docker compose down` with decrypted `.env` intact during teardown and `remove_files: true`.
 pub(crate) async fn delete_compose_stack_on_agent(
     state: &AppState,
-    ws_id: WorkspaceId,
-    node_id: NodeId,
-    stack_name: String,
-    compose_yaml: String,
-    remove_volumes: bool,
+    args: DeleteComposeStackArgs<'_>,
 ) -> Result<DockerStackRemovedReport, AppError> {
     let cmd = AgentCommand::ComposeStackAction(Box::new(ComposeStackActionRequest {
-        stack_name: stack_name.clone(),
+        stack_name: args.stack_name.clone(),
         action: ComposeActionKind::Down,
-        compose_yaml: Some(compose_yaml),
-        env_dotenv: None,
+        compose_yaml: Some(args.compose_yaml),
+        env_dotenv: args.env_dotenv,
         clear_env: true,
-        remove_volumes,
+        remove_volumes: args.remove_volumes,
+        remove_files: true,
         service: None,
         tail_lines: None,
         registries: Vec::new(),
@@ -422,8 +510,8 @@ pub(crate) async fn delete_compose_stack_on_agent(
     match state
         .tunnel_hub
         .dispatch_rpc_in_workspace(
-            ws_id,
-            node_id,
+            args.ws_id,
+            args.node_id,
             cmd,
             state.config.timings.docker_compose_rpc_timeout,
         )
@@ -431,26 +519,29 @@ pub(crate) async fn delete_compose_stack_on_agent(
     {
         AgentResponse::ComposeStackResult(res) if res.status == ComposeDeployStatus::Succeeded => {
             Ok(DockerStackRemovedReport {
-                stack_name,
+                stack_name: args.stack_name,
                 removed_containers: 0,
                 removed_networks: 0,
-                removed_volumes: u32::from(remove_volumes),
+                removed_volumes: u32::from(args.remove_volumes),
             })
         }
         AgentResponse::ComposeStackResult(res) => Err(AppError::new(
             ErrorCode::AgentUnreachable,
-            InStreamRedactor::redact_str(&res.output),
+            scrub_compose_text(&res.output, args.literals),
         )),
         AgentResponse::Error {
             code: ErrorCode::NotFound,
             ..
         } => Ok(DockerStackRemovedReport {
-            stack_name,
+            stack_name: args.stack_name,
             removed_containers: 0,
             removed_networks: 0,
             removed_volumes: 0,
         }),
-        AgentResponse::Error { code, message } => Err(map_docker_ops_agent_err(code, &message)),
+        AgentResponse::Error { code, message } => Err(map_docker_ops_agent_err(
+            code,
+            &scrub_compose_text(&message, args.literals),
+        )),
         other => Err(unexpected_resp_err(other)),
     }
 }

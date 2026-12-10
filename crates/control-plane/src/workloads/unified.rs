@@ -1100,7 +1100,7 @@ pub async fn exec_unified_ws(
 ) -> Result<Response, AppError> {
     match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
-            let k8s_cmd = query.cmd.or_else(|| {
+            let k8s_cmd = query.cmd.filter(|s| !s.trim().is_empty()).or_else(|| {
                 query.shell.map(|preset| match preset {
                     ContainerShellPreset::Bash => "/bin/bash -i".to_owned(),
                     ContainerShellPreset::Auto | ContainerShellPreset::Sh => {

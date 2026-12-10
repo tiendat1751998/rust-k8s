@@ -203,6 +203,7 @@ volumes:
         env_dotenv: Some(SecretString::from(dotenv.clone())),
         clear_env: false,
         remove_volumes: false,
+        remove_files: false,
         service: None,
         tail_lines: None,
         registries: vec![EphemeralRegistryAuth {
@@ -247,6 +248,7 @@ volumes:
         new_image: Some("ghcr.io/acme/web:1.5".to_owned()),
         pull_image: true,
         stop_timeout_secs: 15,
+        allow_bind_mounts: true,
         registry: Some(EphemeralRegistryAuth {
             server_address: "ghcr.io".to_owned(),
             username: Some("ci-bot".to_owned()),
@@ -263,6 +265,7 @@ volumes:
     .unwrap();
     match rec_frame.decode_rpc_request().unwrap().cmd {
         AgentCommand::RecreateContainer(got) => {
+            assert!(got.allow_bind_mounts);
             assert_eq!(got.registry.unwrap().secret.as_str(), reg_secret);
         }
         other => panic!("expected RecreateContainer, got {other:?}"),

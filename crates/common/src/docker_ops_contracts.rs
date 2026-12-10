@@ -560,6 +560,8 @@ pub struct RecreateContainerRequest {
     pub pull_image: bool,
     #[serde(default = "default_stop_timeout_secs")]
     pub stop_timeout_secs: u16,
+    #[serde(default)]
+    pub allow_bind_mounts: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -575,6 +577,7 @@ impl fmt::Debug for RecreateContainerRequest {
             .field("new_image", &self.new_image)
             .field("pull_image", &self.pull_image)
             .field("stop_timeout_secs", &self.stop_timeout_secs)
+            .field("allow_bind_mounts", &self.allow_bind_mounts)
             .field("registry", &self.registry)
             .finish()
     }
@@ -618,6 +621,8 @@ pub struct ComposeStackActionRequest {
     pub clear_env: bool,
     #[serde(default)]
     pub remove_volumes: bool,
+    #[serde(default)]
+    pub remove_files: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -641,6 +646,7 @@ impl fmt::Debug for ComposeStackActionRequest {
             )
             .field("clear_env", &self.clear_env)
             .field("remove_volumes", &self.remove_volumes)
+            .field("remove_files", &self.remove_files)
             .field("service", &self.service)
             .field("tail_lines", &self.tail_lines)
             .field("registries", &self.registries)
@@ -686,6 +692,9 @@ impl ComposeStackActionRequest {
             return Err(bad_in(format!(
                 "tail_lines must be within 1..={MAX_COMPOSE_LOG_TAIL_LINES}"
             )));
+        }
+        if self.remove_files && self.action != ComposeActionKind::Down {
+            return Err(bad_in("remove_files is only valid for 'down' action"));
         }
         if self.registries.len() > 32 {
             return Err(bad_in("too many registry credentials (max 32)"));
@@ -987,6 +996,7 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         new_image: Option<&'a str>,
         pull_image: bool,
         stop_timeout_secs: u16,
+        allow_bind_mounts: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         registry: Option<&'a EphemeralRegistryAuth>,
     }
@@ -997,6 +1007,7 @@ pub(crate) fn serialize_wire_recreate_container<S: Serializer>(
         new_image: req.new_image.as_deref(),
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
+        allow_bind_mounts: req.allow_bind_mounts,
         registry: req.registry.as_ref(),
     }
     .serialize(serializer)
@@ -1017,6 +1028,7 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
         env_dotenv: Option<&'a str>,
         clear_env: bool,
         remove_volumes: bool,
+        remove_files: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         service: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1032,6 +1044,7 @@ pub(crate) fn serialize_wire_compose_stack_action<S: Serializer>(
         env_dotenv: req.env_dotenv.as_ref().map(ExposeSecret::expose_secret),
         clear_env: req.clear_env,
         remove_volumes: req.remove_volumes,
+        remove_files: req.remove_files,
         service: req.service.as_deref(),
         tail_lines: req.tail_lines,
         registries: &req.registries,

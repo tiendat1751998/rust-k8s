@@ -518,9 +518,10 @@ pub async fn deploy_stack(
                last_error = NULL, \
                locked_until = now() + interval '300 seconds', \
                updated_at = now() \
-           WHERE docker_stacks.status <> 'reconciling' \
-              OR docker_stacks.locked_until IS NULL \
-              OR docker_stacks.locked_until < now() \
+           WHERE docker_stacks.stack_kind = 'structured' \
+             AND (docker_stacks.status <> 'reconciling' \
+                  OR docker_stacks.locked_until IS NULL \
+                  OR docker_stacks.locked_until < now()) \
          RETURNING id",
     )
     .bind(ctx.ws.workspace_id.as_uuid())
@@ -537,7 +538,9 @@ pub async fn deploy_stack(
         tx1.rollback().await?;
         return Err(AppError::new(
             ErrorCode::Conflict,
-            format!("stack '{stack_name}' is already reconciling"),
+            format!(
+                "stack '{stack_name}' is already reconciling or exists as a compose_yaml stack"
+            ),
         ));
     };
 
@@ -963,7 +966,7 @@ pub async fn delete_stack(
 
     let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let row = sqlx::query(
-        "SELECT node_id, name, stack_kind, compose_yaml \
+        "SELECT node_id, name, stack_kind, compose_yaml, env_enc \
          FROM docker_stacks WHERE id = $1 AND workspace_id = $2",
     )
     .bind(id)
@@ -977,6 +980,7 @@ pub async fn delete_stack(
     let name: String = row.try_get("name")?;
     let stack_kind = parse_stack_kind(&row.try_get::<String, _>("stack_kind")?)?;
     let compose_yaml: String = row.try_get("compose_yaml")?;
+    let env_enc: Option<Vec<u8>> = row.try_get("env_enc")?;
 
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
@@ -995,10 +999,57 @@ pub async fn delete_stack(
         false
     };
 
-    let mut tx1 = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let cas_id: Option<Uuid> = sqlx::query_scalar(
+    let (env_dotenv, env_literals) = if stack_kind == DockerStackKind::ComposeYaml {
+        super::compose_env::decrypt_optional_env_with_literals(
+            &state,
+            ctx.ws.workspace_id,
+            node_id,
+            &name,
+            env_enc.as_deref(),
+        )
+        .await?
+    } else {
+        (None, Vec::new())
+    };
+
+    let compose_lease = if stack_kind == DockerStackKind::ComposeYaml {
+        let lease_ttl = state.config.timings.docker_compose_lease_ttl;
+        let lease_key =
+            super::compose_studio::compose_lease_key(ctx.ws.workspace_id, node_id, &name);
+        let lease_owner = Uuid::new_v4();
+        if !crate::ephemeral::try_acquire_lease_async(
+            &state.pool,
+            &lease_key,
+            lease_owner,
+            lease_ttl,
+        )
+        .await?
+        {
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                format!("stack '{name}' is already running an action"),
+            ));
+        }
+        Some((lease_key, lease_owner, lease_ttl))
+    } else {
+        None
+    };
+
+    let lock_secs = compose_lease
+        .as_ref()
+        .map_or(60.0_f64, |(_, _, ttl)| ttl.as_secs() as f64);
+    let mut tx1 = match begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await {
+        Ok(t) => t,
+        Err(err) => {
+            if let Some((ref k, o, _)) = compose_lease {
+                super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+            }
+            return Err(err.into());
+        }
+    };
+    let cas_id: Option<Uuid> = match sqlx::query_scalar(
         "UPDATE docker_stacks \
-         SET status = 'reconciling', locked_until = now() + interval '60 seconds', \
+         SET status = 'reconciling', locked_until = now() + make_interval(secs => $3), \
              last_error = NULL, updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 \
            AND (status <> 'reconciling' OR locked_until IS NULL OR locked_until < now()) \
@@ -1006,10 +1057,24 @@ pub async fn delete_stack(
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(lock_secs)
     .fetch_optional(&mut *tx1)
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            super::docker_exec::rollback_with_warn(tx1, "delete stack cas").await;
+            if let Some((ref k, o, _)) = compose_lease {
+                super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+            }
+            return Err(err.into());
+        }
+    };
     if cas_id.is_none() {
-        tx1.rollback().await?;
+        super::docker_exec::rollback_with_warn(tx1, "delete stack busy").await;
+        if let Some((ref k, o, _)) = compose_lease {
+            super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+        }
         return Err(AppError::new(
             ErrorCode::Conflict,
             format!("stack '{name}' is currently reconciling"),
@@ -1021,54 +1086,65 @@ pub async fn delete_stack(
             "stack_id": id,
             "remove_volumes": true,
         }));
-        let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
-            &mut tx1,
-            &state,
-            ctx.ws.workspace_id,
-            ctx.auth.user_id,
-            ctx.ws.role,
-            ctx.auth.session_id.is_some(),
-            ctx.req_id.as_uuid(),
-            ctx.ip_addr,
-            &ctx.headers,
-            ACTION_DOCKER_STACK_REMOVE_VOLUMES,
-            &target_binding,
-            &approval_sha,
-            peek_totp,
-        )
-        .await
-        {
-            Ok(audit) => audit,
+        let gov_res: Result<_, AppError> = async {
+            let audit = consume_four_eyes_defer_audit_in_tx_with_governance(
+                &mut tx1,
+                &state,
+                ctx.ws.workspace_id,
+                ctx.auth.user_id,
+                ctx.ws.role,
+                ctx.auth.session_id.is_some(),
+                ctx.req_id.as_uuid(),
+                ctx.ip_addr,
+                &ctx.headers,
+                ACTION_DOCKER_STACK_REMOVE_VOLUMES,
+                &target_binding,
+                &approval_sha,
+                peek_totp,
+            )
+            .await?;
+            let step_up = StepUpVerified::consume_with_governance_in_tx(
+                &mut tx1,
+                &state,
+                &ctx.headers,
+                &ctx.auth,
+                ctx.ws,
+                Some(("stack.remove_volumes", &target_binding)),
+            )
+            .await?;
+            Ok((step_up.used_totp, audit))
+        }
+        .await;
+        match gov_res {
+            Ok(pair) => pair,
             Err(err) => {
-                let _ = tx1.rollback().await;
+                super::docker_exec::rollback_with_warn(tx1, "delete stack gov").await;
+                if let Some((ref k, o, _)) = compose_lease {
+                    super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+                }
                 return Err(err);
             }
-        };
-        let used_totp = match StepUpVerified::consume_with_governance(
-            &state,
-            &ctx.headers,
-            &ctx.auth,
-            ctx.ws,
-            Some(("stack.remove_volumes", &target_binding)),
-        )
-        .await
-        {
-            Ok(s) => s.used_totp,
-            Err(err) => {
-                let _ = tx1.rollback().await;
-                return Err(err);
-            }
-        };
-        (used_totp, audit)
+        }
     } else {
         (false, None)
     };
-    if let Some(audit) = approval_audit {
-        audit
+    if let Some(audit) = approval_audit
+        && let Err(err) = audit
             .record(&mut tx1, state.audit_chain_key.as_bytes())
-            .await?;
+            .await
+    {
+        super::docker_exec::rollback_with_warn(tx1, "delete stack audit").await;
+        if let Some((ref k, o, _)) = compose_lease {
+            super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+        }
+        return Err(err);
     }
-    tx1.commit().await?;
+    if let Err(err) = tx1.commit().await {
+        if let Some((ref k, o, _)) = compose_lease {
+            super::docker_exec::release_docker_lease_with_warn(&state.pool, k, o).await;
+        }
+        return Err(err.into());
+    }
 
     let spawn_state = state.clone();
     let ws_id = ctx.ws.workspace_id;
@@ -1079,92 +1155,116 @@ pub async fn delete_stack(
     let del_name = name.clone();
 
     let handle = tokio::spawn(async move {
-        let rpc_res = if stack_kind == DockerStackKind::ComposeYaml {
-            super::compose_studio::delete_compose_stack_on_agent(
-                &spawn_state,
+        let mut panic_guard = compose_lease.as_ref().map(|(k, o, _)| {
+            super::compose_studio::ComposeMutationPanicGuard::new(
+                spawn_state.pool.clone(),
                 ws_id,
-                node_id,
-                del_name.clone(),
-                compose_yaml,
-                remove_volumes,
+                id,
+                k.clone(),
+                *o,
             )
-            .await
-        } else {
-            DockerWorkloadsAdapter::new(spawn_state.clone())
-                .remove_docker_stack(ws_id, node_id, del_name.clone(), remove_volumes)
+        });
+        let out: Result<super::docker::DockerStackRemovedReport, AppError> = async {
+            let rpc_res = if stack_kind == DockerStackKind::ComposeYaml {
+                super::compose_studio::delete_compose_stack_on_agent(
+                    &spawn_state,
+                    super::compose_studio::DeleteComposeStackArgs {
+                        ws_id,
+                        node_id,
+                        stack_name: del_name.clone(),
+                        compose_yaml,
+                        env_dotenv,
+                        remove_volumes,
+                        literals: &env_literals,
+                    },
+                )
                 .await
-        };
-        let mut tx2 = begin_workspace_tx(&spawn_state.pool, ws_id).await?;
-        match rpc_res {
-            Ok(removed) => {
-                sqlx::query("DELETE FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
+            } else {
+                DockerWorkloadsAdapter::new(spawn_state.clone())
+                    .remove_docker_stack(ws_id, node_id, del_name.clone(), remove_volumes)
+                    .await
+            };
+            let mut tx2 = begin_workspace_tx(&spawn_state.pool, ws_id).await?;
+            match rpc_res {
+                Ok(removed) => {
+                    sqlx::query("DELETE FROM docker_stacks WHERE id = $1 AND workspace_id = $2")
+                        .bind(id)
+                        .bind(ws_id.as_uuid())
+                        .execute(&mut *tx2)
+                        .await?;
+                    record_audit_event(
+                        &mut tx2,
+                        spawn_state.audit_chain_key.as_bytes(),
+                        AuditEventInsert {
+                            workspace_id: ws_id,
+                            actor_user_id: Some(actor_user_id),
+                            request_id: req_id_uuid,
+                            step_up: step_up_used,
+                            action: "docker.stack.removed",
+                            target_type: "docker_stack",
+                            target_id: &target_binding,
+                            metadata: json!({
+                                "node_id": node_id,
+                                "name": del_name,
+                                "remove_volumes": remove_volumes,
+                                "removed": removed,
+                            }),
+                            ip_addr,
+                        },
+                    )
+                    .await?;
+                    tx2.commit().await?;
+                    Ok(removed)
+                }
+                Err(err) => {
+                    let scrubbed =
+                        super::compose_env::scrub_compose_text(err.message(), &env_literals);
+                    let err_summary = truncate_error_msg(&scrubbed);
+                    sqlx::query(
+                        "UPDATE docker_stacks \
+                         SET status = 'failed', locked_until = NULL, last_error = $3, updated_at = now() \
+                         WHERE id = $1 AND workspace_id = $2",
+                    )
                     .bind(id)
                     .bind(ws_id.as_uuid())
+                    .bind(&err_summary)
                     .execute(&mut *tx2)
                     .await?;
-                record_audit_event(
-                    &mut tx2,
-                    spawn_state.audit_chain_key.as_bytes(),
-                    AuditEventInsert {
-                        workspace_id: ws_id,
-                        actor_user_id: Some(actor_user_id),
-                        request_id: req_id_uuid,
-                        step_up: step_up_used,
-                        action: "docker.stack.removed",
-                        target_type: "docker_stack",
-                        target_id: &target_binding,
-                        metadata: json!({
-                            "node_id": node_id,
-                            "name": del_name,
-                            "remove_volumes": remove_volumes,
-                            "removed": removed,
-                        }),
-                        ip_addr,
-                    },
-                )
-                .await?;
-                tx2.commit().await?;
-                Ok(removed)
-            }
-            Err(err) => {
-                let scrubbed = InStreamRedactor::redact_str(err.message());
-                let err_summary = truncate_error_msg(&scrubbed);
-                sqlx::query(
-                    "UPDATE docker_stacks \
-                     SET status = 'failed', locked_until = NULL, last_error = $3, updated_at = now() \
-                     WHERE id = $1 AND workspace_id = $2",
-                )
-                .bind(id)
-                .bind(ws_id.as_uuid())
-                .bind(&err_summary)
-                .execute(&mut *tx2)
-                .await?;
-                record_audit_event(
-                    &mut tx2,
-                    spawn_state.audit_chain_key.as_bytes(),
-                    AuditEventInsert {
-                        workspace_id: ws_id,
-                        actor_user_id: Some(actor_user_id),
-                        request_id: req_id_uuid,
-                        step_up: step_up_used,
-                        action: "docker.stack.remove_failed",
-                        target_type: "docker_stack",
-                        target_id: &target_binding,
-                        metadata: json!({
-                            "node_id": node_id,
-                            "name": del_name,
-                            "remove_volumes": remove_volumes,
-                            "error_code": err.code(),
-                            "error": err_summary,
-                        }),
-                        ip_addr,
-                    },
-                )
-                .await?;
-                tx2.commit().await?;
-                Err(err)
+                    record_audit_event(
+                        &mut tx2,
+                        spawn_state.audit_chain_key.as_bytes(),
+                        AuditEventInsert {
+                            workspace_id: ws_id,
+                            actor_user_id: Some(actor_user_id),
+                            request_id: req_id_uuid,
+                            step_up: step_up_used,
+                            action: "docker.stack.remove_failed",
+                            target_type: "docker_stack",
+                            target_id: &target_binding,
+                            metadata: json!({
+                                "node_id": node_id,
+                                "name": del_name,
+                                "remove_volumes": remove_volumes,
+                                "error_code": err.code(),
+                                "error": err_summary,
+                            }),
+                            ip_addr,
+                        },
+                    )
+                    .await?;
+                    tx2.commit().await?;
+                    Err(AppError::new(err.code(), scrubbed))
+                }
             }
         }
+        .await;
+        if let Some((ref k, o, _)) = compose_lease {
+            super::docker_exec::release_docker_lease_with_warn(&spawn_state.pool, k, o).await;
+        }
+        if let Some(ref mut g) = panic_guard {
+            g.disarm();
+        }
+        out
     });
 
     let removed = handle.await.map_err(|err| {

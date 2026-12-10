@@ -97,7 +97,7 @@ fn read_dotenv_val(dir: &str, key: &str) -> Option<String> {
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once('=') {
             if k.trim() == key {
-                return Some(v.trim().trim_matches('"').to_owned());
+                return Some(v.trim().trim_matches('"').trim_matches('\'').to_owned());
             }
         }
     }
@@ -136,7 +136,8 @@ fn main() {
         }
         "down" => {
             let has_v = args.iter().any(|a| a == "--volumes");
-            println!("Removing {project}-web-1 volumes={has_v} ... done");
+            let has_env = Path::new(&proj_dir).join(".env").exists();
+            println!("Removing {project}-web-1 volumes={has_v} env_present={has_env} ... done");
         }
         other => {
             eprintln!("unexpected subcmd: {other}");
@@ -1455,12 +1456,13 @@ async fn class2_rls_isolation_recreate_rollback_compose_guard_rbac_and_secret_sc
         );
 
         let mut pg_tx = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
-        let db_log: String =
-            sqlx::query_scalar("SELECT last_deploy_log FROM docker_stacks WHERE id = $1")
-                .bind(Uuid::parse_str(&stack_id).unwrap())
-                .fetch_one(&mut *pg_tx)
-                .await
-                .unwrap();
+        let (db_log, spec_sha256): (String, String) = sqlx::query_as(
+            "SELECT last_deploy_log, spec_sha256 FROM docker_stacks WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&stack_id).unwrap())
+        .fetch_one(&mut *pg_tx)
+        .await
+        .unwrap();
         let audit_leaks: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND metadata::text LIKE $2",
         )
@@ -1607,8 +1609,12 @@ async fn class2_rls_isolation_recreate_rollback_compose_guard_rbac_and_secret_sc
                 ACTION_DOCKER_STACK_REMOVE_VOLUMES,
                 &stack_id,
                 json!({
+                    "node_id": node_a,
                     "stack_id": stack_id,
                     "action": "down",
+                    "spec_sha256": spec_sha256,
+                    "bind_sources": [],
+                    "service": null,
                     "remove_volumes": true,
                     "remove_files": false,
                     "registry_ids": []
@@ -1640,12 +1646,153 @@ async fn class2_rls_isolation_recreate_rollback_compose_guard_rbac_and_secret_sc
             StatusCode::OK,
             "admin 4-eyes compose down remove_volumes: {down_body}"
         );
+        let down_out = down_body["data"]["output"].as_str().unwrap();
         assert!(
-            down_body["data"]["output"]
-                .as_str()
-                .unwrap()
-                .contains("volumes=true")
+            down_out.contains("volumes=true") && down_out.contains("env_present=true"),
+            "compose down must run with .env intact and --volumes: {down_out}"
         );
+        assert!(
+            !stacks_dir.join("sec-stack").join(".env").exists(),
+            "compose down must unlink .env after subprocess completes"
+        );
+
+        // 4b. P0 fail-closed allow_bind_mounts on RecreateContainer:
+        // Operator attempting recreate on an existing bind-mounted container MUST get 403 BOTH when
+        // allow_bind_mounts is omitted (false -> agent rejects!) AND when allow_bind_mounts=true (CP RBAC rejects!).
+        let bind_cid = "bbbb11112222deadbeef00000000".to_owned();
+        docker_state.lock().unwrap().containers.push(EngineContainer {
+            id: bind_cid.clone(),
+            name: "existing-bind-ctr".to_owned(),
+            image: "nginx:1.27".to_owned(),
+            running: true,
+            exit_code: 0,
+            hostname: "existing-bind".to_owned(),
+            env: Vec::new(),
+            labels: HashMap::new(),
+            host_config: json!({
+                "Privileged": false,
+                "Mounts": [{ "Type": "bind", "Source": "/srv/data", "Target": "/data", "ReadOnly": true }]
+            }),
+            networks: HashMap::new(),
+            cmd: Vec::new(),
+            entrypoint: Vec::new(),
+        });
+        let (st_op_rc_false, rc_false_body) = http
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/v1/workloads/docker/containers/{bind_cid}/recreate"),
+                &jwt_op,
+                vec![],
+                Some(json!({ "node_id": node_a, "new_image": "nginx:1.28" })),
+            )
+            .await;
+        assert_eq!(
+            st_op_rc_false,
+            StatusCode::FORBIDDEN,
+            "Operator recreate of bind-mounted container without allow_bind_mounts MUST fail closed 403: {rc_false_body}"
+        );
+        let (st_op_rc_true, rc_true_body) = http
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/v1/workloads/docker/containers/{bind_cid}/recreate"),
+                &jwt_op,
+                vec![],
+                Some(json!({
+                    "node_id": node_a,
+                    "new_image": "nginx:1.28",
+                    "allow_bind_mounts": true
+                })),
+            )
+            .await;
+        assert_eq!(
+            st_op_rc_true,
+            StatusCode::FORBIDDEN,
+            "Operator recreate with allow_bind_mounts=true MUST fail closed 403: {rc_true_body}"
+        );
+        {
+            let g = docker_state.lock().unwrap();
+            let orig = g.containers.iter().find(|c| c.id == bind_cid).unwrap();
+            assert!(orig.running, "rejected bind-mount recreate must not stop container");
+            assert_eq!(orig.image, "nginx:1.27");
+        }
+
+        // 4c. P2 cross-kind stack_kind guards & P1 DELETE /stacks/{id} on compose_yaml (long_ops_router).
+        let legacy_stack_id = Uuid::new_v4();
+        let legacy_sha = "a".repeat(64);
+        {
+            let mut ltx = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
+            sqlx::query(
+                "INSERT INTO docker_stacks \
+                 (id, workspace_id, node_id, name, stack_kind, normalized_spec, compose_yaml, \
+                  spec_sha256, status, services_count) \
+                 VALUES ($1, $2, $3, 'legacy-struct', 'structured', '{}'::jsonb, $4, $5, 'running', 1)",
+            )
+            .bind(legacy_stack_id)
+            .bind(ws_a.as_uuid())
+            .bind(node_a.as_uuid())
+            .bind(yaml)
+            .bind(&legacy_sha)
+            .execute(&mut *ltx)
+            .await
+            .unwrap();
+            ltx.commit().await.unwrap();
+        }
+        let (st_xkind_upsert, xk_up_body) = http
+            .call(
+                reqwest::Method::POST,
+                "/api/v1/workloads/docker/stacks/compose",
+                &jwt_op,
+                vec![],
+                Some(json!({ "node_id": node_a, "name": "legacy-struct", "compose_yaml": yaml, "deploy": false })),
+            )
+            .await;
+        assert_eq!(
+            st_xkind_upsert,
+            StatusCode::CONFLICT,
+            "compose upsert colliding with structured stack must return 409: {xk_up_body}"
+        );
+        let (st_xkind_act, xk_act_body) = http
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/v1/workloads/docker/stacks/{legacy_stack_id}/compose/up"),
+                &jwt_op,
+                vec![],
+                None,
+            )
+            .await;
+        assert_eq!(
+            st_xkind_act,
+            StatusCode::BAD_REQUEST,
+            "compose action on structured stack must return 400: {xk_act_body}"
+        );
+        let (st_del_compose, del_compose_body) = http
+            .call(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/workloads/docker/stacks/{stack_id}"),
+                &jwt_op,
+                vec![],
+                None,
+            )
+            .await;
+        assert_eq!(
+            st_del_compose,
+            StatusCode::OK,
+            "DELETE compose_yaml stack via long_ops_router must succeed: {del_compose_body}"
+        );
+        assert!(
+            !stacks_dir.join("sec-stack").exists(),
+            "DELETE compose_yaml stack must purge stack directory on disk"
+        );
+        let (st_gone, _) = http
+            .call(
+                reqwest::Method::GET,
+                &format!("/api/v1/workloads/docker/stacks/{stack_id}"),
+                &jwt_op,
+                vec![],
+                None,
+            )
+            .await;
+        assert_eq!(st_gone, StatusCode::NOT_FOUND);
 
         // 5. Recreate automatic rollback (200 with rolled_back=true) AND double-failure (502).
         let (st_c, c_body) = http

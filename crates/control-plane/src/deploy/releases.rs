@@ -74,7 +74,7 @@ pub async fn trigger_deploy(
         None => None,
     };
 
-    let peek_totp = if app.is_privileged_config() || app.require_approval {
+    if app.is_privileged_config() || app.require_approval {
         let target_binding = app.id.to_string();
         StepUpVerified::peek_with_governance(
             &state,
@@ -83,11 +83,8 @@ pub async fn trigger_deploy(
             ctx.ws,
             Some((ACTION_DEPLOY_APP_TRIGGER, &target_binding)),
         )
-        .await?
-        .used_totp
-    } else {
-        false
-    };
+        .await?;
+    }
 
     let dto = enqueue_and_spawn_deploy(
         &state,
@@ -95,7 +92,6 @@ pub async fn trigger_deploy(
             app,
             scope,
             actor_user_id: ctx.auth.user_id,
-            actor_role: ctx.ws.role,
             request_id: ctx.req_id.as_uuid(),
             ip_addr: ctx.ip_addr,
             trigger_kind: DeployTriggerKind::Manual,
@@ -105,10 +101,7 @@ pub async fn trigger_deploy(
             registry_ids: req.registry_ids,
             update_last_webhook_at: false,
             audit_action: "deploy.release.queued",
-            gov: DeployGovContext::Trigger {
-                ctx: &ctx,
-                peek_totp,
-            },
+            gov: DeployGovContext::Trigger { ctx: &ctx },
         },
     )
     .await?;
@@ -189,15 +182,14 @@ pub async fn rollback_release(
     };
 
     let target_binding = format!("{id}:{release_id}");
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DEPLOY_APP_ROLLBACK, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let dto = enqueue_and_spawn_deploy(
         &state,
@@ -205,7 +197,6 @@ pub async fn rollback_release(
             app,
             scope,
             actor_user_id: ctx.auth.user_id,
-            actor_role: ctx.ws.role,
             request_id: ctx.req_id.as_uuid(),
             ip_addr: ctx.ip_addr,
             trigger_kind: DeployTriggerKind::Rollback,
@@ -218,7 +209,6 @@ pub async fn rollback_release(
             gov: DeployGovContext::Rollback {
                 ctx: &ctx,
                 target_release_id: release_id,
-                peek_totp,
             },
         },
     )

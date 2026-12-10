@@ -1076,10 +1076,15 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                         "release_id": rel1_id,
                         "commit_sha": SHA_V1,
                         "image_tag": expected_img1,
+                        "repo_url": "https://git.example.com/acme/web-api.git",
                         "build_kind": "dockerfile",
                         "node_id": node_id,
                         "cluster_id": null,
                         "k8s_namespace": null,
+                        "dockerfile_path": "Dockerfile",
+                        "compose_path": null,
+                        "manifest_path": null,
+                        "build_context_dir": ".",
                         "allow_bind_mounts": false,
                     }),
                 )
@@ -1322,10 +1327,15 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                         "release_id": krel1_id,
                         "commit_sha": SHA_V1,
                         "image_tag": null,
+                        "repo_url": "https://git.example.com/acme/k8s-app.git",
                         "build_kind": "k8s_manifest",
                         "node_id": node_id,
                         "cluster_id": cluster_id,
                         "k8s_namespace": "default",
+                        "dockerfile_path": null,
+                        "compose_path": null,
+                        "manifest_path": "deploy/manifest.yaml",
+                        "build_context_dir": ".",
                         "allow_bind_mounts": false,
                     }),
                 )
@@ -1578,6 +1588,78 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                 .execute(&mig_pool)
                 .await
                 .unwrap();
+
+            // Privileged app (`allow_bind_mounts: true`, `require_approval: false`):
+            // PUT /env in `team_four_eyes` without 4-Eyes MUST return 403!
+            let bm_ap = api
+                .approve_four_eyes(
+                    &jwt_a1,
+                    &jwt_a2,
+                    ACTION_DEPLOY_APP_MUTATE,
+                    "priv-bind-app",
+                    json!({
+                        "slug": "priv-bind-app",
+                        "build_kind": "dockerfile",
+                        "node_id": node_id,
+                        "cluster_id": null,
+                        "k8s_namespace": null,
+                        "repo_url": "https://git.example.com/acme/priv-bind.git",
+                        "branch": "main",
+                        "dockerfile_path": "Dockerfile",
+                        "compose_path": null,
+                        "manifest_path": null,
+                        "build_context_dir": ".",
+                        "allow_bind_mounts": true,
+                        "auto_deploy": false,
+                        "require_approval": false,
+                        "target_port": null,
+                        "host_port": null,
+                    }),
+                )
+                .await;
+            let bm_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_MUTATE, "priv-bind-app")
+                    .await;
+            let (st_bm, bm_resp) = api
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/deploy/apps",
+                    &jwt_a1,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER, bm_stp),
+                        (X_APPROVAL_REQUEST_ID_HEADER, bm_ap),
+                    ],
+                    Some(json!({
+                        "name": "Priv Bind App",
+                        "slug": "priv-bind-app",
+                        "build_kind": "dockerfile",
+                        "node_id": node_id,
+                        "repo_url": "https://git.example.com/acme/priv-bind.git",
+                        "allow_bind_mounts": true,
+                        "require_approval": false,
+                    })),
+                )
+                .await;
+            assert_eq!(st_bm, StatusCode::CREATED, "create priv bind app: {bm_resp}");
+            let bm_id = bm_resp["data"]["id"].as_str().unwrap().to_owned();
+            let bm_env_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_MUTATE, &bm_id).await;
+            let (st_bm_env_no4e, _) = api
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/deploy/apps/{bm_id}/env"),
+                    &jwt_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, bm_env_stp)],
+                    Some(json!({
+                        "entries": [{ "key": "BIND_OPT", "value": "1", "is_secret": false, "is_build_arg": false }]
+                    })),
+                )
+                .await;
+            assert_eq!(
+                st_bm_env_no4e,
+                StatusCode::FORBIDDEN,
+                "PUT /env on allow_bind_mounts=true, require_approval=false app must require 4-Eyes in team_four_eyes"
+            );
 
             // Disabled auto_deploy on kapp -> webhook returns uniform 401!
             let kwh_secret = kapp_resp["data"]["webhook_secret"].as_str().unwrap();

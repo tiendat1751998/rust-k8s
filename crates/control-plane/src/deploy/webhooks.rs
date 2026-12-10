@@ -162,7 +162,7 @@ async fn queue_webhook_approval_in_tx(
     let policy = EffectiveWorkspacePolicy::resolve(&settings_val, &state.config);
     let expires_at = Utc::now() + chrono::Duration::seconds(policy.approval_ttl_secs);
     // Shared canonical digest matching POST /api/v1/deploy/apps/{id}/deploy so approval is consumable!
-    let payload_sha = deploy_trigger_payload_sha(app, branch, commit_sha);
+    let payload_sha = deploy_trigger_payload_sha(app, branch, commit_sha, &[]);
     let reason = format!(
         "Deploy webhook push for '{}' on branch '{}'",
         app.slug, branch
@@ -342,7 +342,6 @@ pub async fn ingest_deploy_webhook(
         ReadyToDeploy {
             app: DeployAppDto,
             creator_auth: crate::auth::AuthUser,
-            creator_role: crate::auth::WorkspaceRole,
         },
     }
 
@@ -360,7 +359,7 @@ pub async fn ingest_deploy_webhook(
                 expected_branch: app.branch,
             });
         }
-        let (creator_auth, creator_role) = verify_active_deploy_creator_in_tx(
+        let (creator_auth, _creator_role) = verify_active_deploy_creator_in_tx(
             &mut tx,
             ws_id,
             app.created_by,
@@ -389,11 +388,7 @@ pub async fn ingest_deploy_webhook(
             });
         }
         tx.commit().await?;
-        Ok(WebhookDecision::ReadyToDeploy {
-            app,
-            creator_auth,
-            creator_role,
-        })
+        Ok(WebhookDecision::ReadyToDeploy { app, creator_auth })
     }
     .await;
 
@@ -446,11 +441,7 @@ pub async fn ingest_deploy_webhook(
                 ),
             ))
         }
-        WebhookDecision::ReadyToDeploy {
-            app,
-            creator_auth,
-            creator_role,
-        } => {
+        WebhookDecision::ReadyToDeploy { app, creator_auth } => {
             let scope_res = check_app_member_scope(
                 &state,
                 ws_id,
@@ -474,7 +465,6 @@ pub async fn ingest_deploy_webhook(
                     app,
                     scope: creator_scope,
                     actor_user_id: creator_auth.user_id,
-                    actor_role: creator_role,
                     request_id: req_id.as_uuid(),
                     ip_addr,
                     trigger_kind: DeployTriggerKind::Webhook,

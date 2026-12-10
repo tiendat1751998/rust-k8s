@@ -509,9 +509,8 @@ pub(crate) fn db_dump_lease_key(ws: WorkspaceId, conn_id: Uuid) -> String {
     format!("db_dump_lease:{ws}:{conn_id}")
 }
 
-/// Mandatory governance gate for DB ops: requires 2nd-Admin ticket in `team_four_eyes`
-/// (even with empty `settings`), permits interactive `Admin` bypass in `solo_devops`,
-/// and always blocks API-key solo bypass.
+/// Mandatory governance gate for DB ops: consumes Step-Up first (atomically inside `tx`) and
+/// passes the authoritative `step_up.used_totp` into 4-Eyes so `approval.consumed` records exact `step_up`.
 pub(crate) async fn consume_db_mandatory_gov_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -519,8 +518,16 @@ pub(crate) async fn consume_db_mandatory_gov_in_tx(
     action: &str,
     target_binding: &str,
     payload_sha: &[u8; 32],
-    peek_totp: bool,
 ) -> Result<(bool, GovernanceApprovalAudit), AppError> {
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((action, target_binding)),
+    )
+    .await?;
     let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
         tx,
         ctx.ws.workspace_id,
@@ -533,16 +540,7 @@ pub(crate) async fn consume_db_mandatory_gov_in_tx(
         action,
         target_binding,
         payload_sha,
-        peek_totp,
-    )
-    .await?;
-    let step_up = StepUpVerified::consume_with_governance_in_tx(
-        tx,
-        state,
-        &ctx.headers,
-        &ctx.auth,
-        ctx.ws,
-        Some((action, target_binding)),
+        step_up.used_totp,
     )
     .await?;
     Ok((step_up.used_totp, audit))

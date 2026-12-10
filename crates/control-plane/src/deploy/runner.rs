@@ -51,12 +51,10 @@ pub(crate) enum DeployExecMode {
 pub(crate) enum DeployGovContext<'a> {
     Trigger {
         ctx: &'a RequestAuditCtx,
-        peek_totp: bool,
     },
     Rollback {
         ctx: &'a RequestAuditCtx,
         target_release_id: Uuid,
-        peek_totp: bool,
     },
     WebhookUnauthenticated,
 }
@@ -65,7 +63,6 @@ pub(crate) struct EnqueueDeployParams<'a> {
     pub app: DeployAppDto,
     pub scope: MemberRbacScope,
     pub actor_user_id: UserId,
-    pub actor_role: WorkspaceRole,
     pub request_id: Option<Uuid>,
     pub ip_addr: Option<IpAddr>,
     pub trigger_kind: DeployTriggerKind,
@@ -256,7 +253,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
     let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id).await?;
 
     let (used_totp, approval_audit, effective_mode) = match params.gov {
-        DeployGovContext::Trigger { ctx, peek_totp } => {
+        DeployGovContext::Trigger { ctx } => {
             if locked_app.is_privileged_config() {
                 ctx.ws.require(WorkspaceRole::Admin)?;
             }
@@ -265,7 +262,12 @@ pub(crate) async fn enqueue_and_spawn_deploy(
                     DeployExecMode::Build { pinned_commit_sha } => pinned_commit_sha.as_deref(),
                     DeployExecMode::DockerfileRollback { commit_sha, .. } => commit_sha.as_deref(),
                 };
-                let sha = deploy_trigger_payload_sha(&locked_app, &params.branch, pinned);
+                let sha = deploy_trigger_payload_sha(
+                    &locked_app,
+                    &params.branch,
+                    pinned,
+                    &params.registry_ids,
+                );
                 let target_binding = locked_app.id.to_string();
                 let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
                     &mut tx,
@@ -274,7 +276,6 @@ pub(crate) async fn enqueue_and_spawn_deploy(
                     ACTION_DEPLOY_APP_TRIGGER,
                     &target_binding,
                     &sha,
-                    peek_totp,
                 )
                 .await?;
                 (totp, Some(audit), params.mode)
@@ -285,7 +286,6 @@ pub(crate) async fn enqueue_and_spawn_deploy(
         DeployGovContext::Rollback {
             ctx,
             target_release_id,
-            peek_totp,
         } => {
             if locked_app.is_privileged_config() {
                 ctx.ws.require(WorkspaceRole::Admin)?;
@@ -354,7 +354,6 @@ pub(crate) async fn enqueue_and_spawn_deploy(
                 ACTION_DEPLOY_APP_ROLLBACK,
                 &target_binding,
                 &sha,
-                peek_totp,
             )
             .await?;
             (totp, Some(audit), resolved_mode)
@@ -468,7 +467,6 @@ pub(crate) async fn enqueue_and_spawn_deploy(
 
     // Disarm pre-TX1 lease guard and transfer lease ownership to detached worker + panic guard.
     lease_guard.armed = false;
-    let _ = params.actor_role;
     tokio::spawn(run_deploy_release_task(
         DeployReleaseJob {
             state: state.clone(),

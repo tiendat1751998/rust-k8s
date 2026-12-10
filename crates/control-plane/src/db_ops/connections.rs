@@ -317,15 +317,14 @@ pub async fn create_connection(
     })?;
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, norm.node_id).await?;
 
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DB_CONN_MUTATE, &norm.name)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let conn_id = Uuid::new_v4();
     let (pw_enc, pw_ver) = match req.password.as_ref() {
@@ -353,7 +352,6 @@ pub async fn create_connection(
         ACTION_DB_CONN_MUTATE,
         &norm.name,
         &sha,
-        peek_totp,
     )
     .await?;
 
@@ -428,15 +426,14 @@ pub async fn update_connection(
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, pre_norm.node_id).await?;
 
     let target_binding = id.to_string();
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DB_CONN_MUTATE, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let (pw_update, pw_ver_update): (Option<Option<Vec<u8>>>, Option<i16>) =
         match req.password.as_ref() {
@@ -468,7 +465,6 @@ pub async fn update_connection(
         ACTION_DB_CONN_MUTATE,
         &target_binding,
         &sha,
-        peek_totp,
     )
     .await?;
 
@@ -532,15 +528,14 @@ pub async fn delete_connection(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let _existing = load_db_connection_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DB_CONN_DELETE, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let locked = load_db_connection_locked_in_tx(&mut tx, ctx.ws.workspace_id, id, true).await?;
@@ -552,7 +547,6 @@ pub async fn delete_connection(
         ACTION_DB_CONN_DELETE,
         &target_binding,
         &sha,
-        peek_totp,
     )
     .await?;
     let deleted: Option<String> = sqlx::query_scalar(

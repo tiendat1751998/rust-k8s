@@ -213,7 +213,6 @@ struct DumpPrepareOpts {
     destination: DbDumpDestination,
     resolved_s3_uri: Option<String>,
     effective_timeout_secs: u32,
-    peek_totp: bool,
 }
 
 /// Locks `db_connections FOR SHARE`, verifies mandatory 4-Eyes + Step-Up against the locked row,
@@ -230,7 +229,6 @@ async fn prepare_and_audit_dump(
         destination,
         resolved_s3_uri,
         effective_timeout_secs,
-        peek_totp,
     } = opts;
     let target_binding = conn_id.to_string();
 
@@ -248,7 +246,6 @@ async fn prepare_and_audit_dump(
             ACTION_DB_CONN_DUMP,
             &target_binding,
             &approval_sha,
-            peek_totp,
         )
         .await?;
         approval_audit
@@ -451,15 +448,14 @@ pub async fn dump_connection(
     };
 
     let target_binding = id.to_string();
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DB_CONN_DUMP, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let lease_key = db_dump_lease_key(ctx.ws.workspace_id, id);
     let lease_owner = Uuid::new_v4();
@@ -486,7 +482,6 @@ pub async fn dump_connection(
             destination: req.destination,
             resolved_s3_uri,
             effective_timeout_secs,
-            peek_totp,
         },
         guard,
     )

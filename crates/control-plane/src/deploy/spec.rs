@@ -542,8 +542,8 @@ pub(crate) async fn verify_active_deploy_creator_in_tx(
     ))
 }
 
-/// Mandatory governance gate: requires 2nd-Admin ticket in `team_four_eyes` (even with empty `settings`),
-/// permits interactive `Admin` bypass in `solo_devops`, and always blocks API-key solo bypass.
+/// Mandatory governance gate: consumes Step-Up first (atomically inside `tx`) and passes the
+/// authoritative `step_up.used_totp` into 4-Eyes so `approval.consumed` always records accurate `step_up`.
 pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -551,8 +551,16 @@ pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
     action: &str,
     target_binding: &str,
     payload_sha: &[u8; 32],
-    peek_totp: bool,
 ) -> Result<(bool, GovernanceApprovalAudit), AppError> {
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((action, target_binding)),
+    )
+    .await?;
     let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
         tx,
         ctx.ws.workspace_id,
@@ -565,16 +573,7 @@ pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
         action,
         target_binding,
         payload_sha,
-        peek_totp,
-    )
-    .await?;
-    let step_up = StepUpVerified::consume_with_governance_in_tx(
-        tx,
-        state,
-        &ctx.headers,
-        &ctx.auth,
-        ctx.ws,
-        Some((action, target_binding)),
+        step_up.used_totp,
     )
     .await?;
     Ok((step_up.used_totp, audit))
@@ -640,7 +639,10 @@ pub(crate) fn deploy_trigger_payload_sha(
     app: &DeployAppDto,
     branch: &str,
     commit_sha: Option<&str>,
+    registry_ids: &[Uuid],
 ) -> [u8; 32] {
+    let mut sorted_registries = registry_ids.to_vec();
+    sorted_registries.sort();
     canonical_payload_sha256(&json!({
         "app_id": app.id,
         "repo_url": &app.repo_url,
@@ -650,7 +652,12 @@ pub(crate) fn deploy_trigger_payload_sha(
         "node_id": app.node_id,
         "cluster_id": app.cluster_id,
         "k8s_namespace": &app.k8s_namespace,
+        "dockerfile_path": &app.dockerfile_path,
+        "compose_path": &app.compose_path,
+        "manifest_path": &app.manifest_path,
+        "build_context_dir": &app.build_context_dir,
         "allow_bind_mounts": app.allow_bind_mounts,
+        "registry_ids": sorted_registries,
     }))
 }
 
@@ -665,10 +672,15 @@ pub(crate) fn deploy_rollback_payload_sha(
         "release_id": release_id,
         "commit_sha": commit_sha,
         "image_tag": image_tag,
+        "repo_url": &app.repo_url,
         "build_kind": build_kind_as_str(app.build_kind),
         "node_id": app.node_id,
         "cluster_id": app.cluster_id,
         "k8s_namespace": &app.k8s_namespace,
+        "dockerfile_path": &app.dockerfile_path,
+        "compose_path": &app.compose_path,
+        "manifest_path": &app.manifest_path,
+        "build_context_dir": &app.build_context_dir,
         "allow_bind_mounts": app.allow_bind_mounts,
     }))
 }

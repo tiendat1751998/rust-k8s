@@ -264,7 +264,7 @@ pub async fn upsert_env_vars(
     }
 
     let target_binding = id.to_string();
-    let peek_totp = if app.require_approval {
+    if app.is_privileged_config() || app.require_approval {
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -272,11 +272,8 @@ pub async fn upsert_env_vars(
             ctx.ws,
             Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
         )
-        .await?
-        .used_totp
-    } else {
-        false
-    };
+        .await?;
+    }
 
     // Short read TX solely to validate flag-only updates against existing plaintext (when is_build_arg=true).
     let existing_snapshot: HashMap<String, (Vec<u8>, bool)> = {
@@ -374,22 +371,22 @@ pub async fn upsert_env_vars(
     if locked_app.is_privileged_config() || locked_app.require_approval {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
-    let (used_totp, approval_audit) = if locked_app.require_approval {
-        let sha = deploy_env_mutate_payload_sha(id, &sorted_keys, "upsert");
-        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
-            &mut tx,
-            &state,
-            &ctx,
-            ACTION_DEPLOY_APP_MUTATE,
-            &target_binding,
-            &sha,
-            peek_totp,
-        )
-        .await?;
-        (totp, Some(audit))
-    } else {
-        (false, None)
-    };
+    let (used_totp, approval_audit) =
+        if locked_app.is_privileged_config() || locked_app.require_approval {
+            let sha = deploy_env_mutate_payload_sha(id, &sorted_keys, "upsert");
+            let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+                &mut tx,
+                &state,
+                &ctx,
+                ACTION_DEPLOY_APP_MUTATE,
+                &target_binding,
+                &sha,
+            )
+            .await?;
+            (totp, Some(audit))
+        } else {
+            (false, None)
+        };
 
     if !new_upserts.is_empty() {
         let keys: Vec<String> = new_upserts.iter().map(|i| i.key.clone()).collect();
@@ -550,7 +547,7 @@ pub async fn delete_env_var(
 
     let clean_key = key.trim().to_owned();
     let target_binding = id.to_string();
-    let peek_totp = if app.require_approval {
+    if app.is_privileged_config() || app.require_approval {
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -558,33 +555,30 @@ pub async fn delete_env_var(
             ctx.ws,
             Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
         )
-        .await?
-        .used_totp
-    } else {
-        false
-    };
+        .await?;
+    }
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     if locked_app.is_privileged_config() || locked_app.require_approval {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
-    let (used_totp, approval_audit) = if locked_app.require_approval {
-        let sha = deploy_env_mutate_payload_sha(id, std::slice::from_ref(&clean_key), "delete");
-        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
-            &mut tx,
-            &state,
-            &ctx,
-            ACTION_DEPLOY_APP_MUTATE,
-            &target_binding,
-            &sha,
-            peek_totp,
-        )
-        .await?;
-        (totp, Some(audit))
-    } else {
-        (false, None)
-    };
+    let (used_totp, approval_audit) =
+        if locked_app.is_privileged_config() || locked_app.require_approval {
+            let sha = deploy_env_mutate_payload_sha(id, std::slice::from_ref(&clean_key), "delete");
+            let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+                &mut tx,
+                &state,
+                &ctx,
+                ACTION_DEPLOY_APP_MUTATE,
+                &target_binding,
+                &sha,
+            )
+            .await?;
+            (totp, Some(audit))
+        } else {
+            (false, None)
+        };
 
     let deleted: Option<Uuid> = sqlx::query_scalar(
         "DELETE FROM deploy_env_vars \

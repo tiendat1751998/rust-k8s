@@ -280,7 +280,7 @@ pub async fn create_app(
     )
     .await?;
 
-    let peek_totp = if spec.is_privileged() {
+    if spec.is_privileged() {
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -288,11 +288,8 @@ pub async fn create_app(
             ctx.ws,
             Some((ACTION_DEPLOY_APP_MUTATE, &spec.slug)),
         )
-        .await?
-        .used_totp
-    } else {
-        false
-    };
+        .await?;
+    }
 
     let app_id = Uuid::new_v4();
     let raw_webhook_secret = generate_webhook_secret_hex();
@@ -371,7 +368,6 @@ pub async fn create_app(
             ACTION_DEPLOY_APP_MUTATE,
             &spec.slug,
             &sha,
-            peek_totp,
         )
         .await?;
         (totp, Some(audit))
@@ -440,7 +436,7 @@ pub async fn update_app(
     .await?;
 
     let target_binding = id.to_string();
-    let peek_totp = if pre_privileged {
+    if pre_privileged {
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -448,11 +444,8 @@ pub async fn update_app(
             ctx.ws,
             Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
         )
-        .await?
-        .used_totp
-    } else {
-        false
-    };
+        .await?;
+    }
 
     let (token_enc_update, token_ver_update): (Option<Option<Vec<u8>>>, Option<i16>) =
         match token_raw {
@@ -487,7 +480,6 @@ pub async fn update_app(
             ACTION_DEPLOY_APP_MUTATE,
             &target_binding,
             &sha,
-            peek_totp,
         )
         .await?;
         (totp, Some(audit))
@@ -565,15 +557,14 @@ pub async fn delete_app(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DEPLOY_APP_DELETE, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
@@ -585,7 +576,6 @@ pub async fn delete_app(
         ACTION_DEPLOY_APP_DELETE,
         &target_binding,
         &sha,
-        peek_totp,
     )
     .await?;
     sqlx::query(
@@ -631,15 +621,14 @@ pub async fn rotate_webhook_secret(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
-    let peek_totp = StepUpVerified::peek_with_governance(
+    StepUpVerified::peek_with_governance(
         &state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
         Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
     )
-    .await?
-    .used_totp;
+    .await?;
 
     let raw_secret = generate_webhook_secret_hex();
     let sealed = state
@@ -661,7 +650,6 @@ pub async fn rotate_webhook_secret(
         ACTION_DEPLOY_APP_MUTATE,
         &target_binding,
         &sha,
-        peek_totp,
     )
     .await?;
     let sql = format!(

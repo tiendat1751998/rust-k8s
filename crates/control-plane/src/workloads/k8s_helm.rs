@@ -49,7 +49,7 @@ use crate::workloads::yaml_subset::parse_yaml_documents_bounded;
 
 const MAX_HELM_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HELM_RELEASE_B64_BYTES: usize = 8 * 1024 * 1024;
-const MAX_HELM_MANIFEST_DOCS: usize = 128;
+pub(crate) const MAX_HELM_MANIFEST_DOCS: usize = 128;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HelmManifestResourceDto {
@@ -230,7 +230,7 @@ fn collect_helm_resource_summaries(
     });
 }
 
-fn sanitize_helm_manifest(
+pub(crate) fn sanitize_helm_manifest(
     raw_manifest: &str,
     default_ns: &str,
 ) -> Result<(String, Vec<HelmManifestResourceDto>), AppError> {
@@ -417,6 +417,14 @@ pub fn decode_helm_release_secret(
 }
 
 impl HelmReleaseCodec {
+    pub(crate) fn is_deployed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("deployed")
+    }
+
+    pub(crate) fn is_uninstalled(&self) -> bool {
+        self.status.eq_ignore_ascii_case("uninstalled")
+    }
+
     fn to_summary(&self) -> HelmReleaseSummaryDto {
         HelmReleaseSummaryDto {
             name: self.name.clone(),
@@ -484,7 +492,7 @@ fn filter_and_decode_helm_secrets(
     Ok(releases)
 }
 
-async fn fetch_helm_release_secrets(
+pub(crate) async fn fetch_helm_release_secrets(
     client: &K8sClient,
     namespace: Option<&str>,
     filter_release_name: Option<&str>,
@@ -702,7 +710,7 @@ pub async fn diff_helm_release(
     ))
 }
 
-fn check_helm_docs_scope(
+pub(crate) fn check_helm_docs_scope(
     scope: &MemberRbacScope,
     docs: &[ValidatedMultiManifestDoc],
     action: &str,
@@ -864,38 +872,7 @@ pub async fn rollback_helm_release(
     }
 
     // Mark active previous revision(s) as superseded.
-    for prev in &revisions {
-        if prev.status == "deployed" {
-            let mut prev_rel = prev.raw_release_json.clone();
-            if let Some(info) = prev_rel.get_mut("info").and_then(Value::as_object_mut) {
-                info.insert("status".to_owned(), json!("superseded"));
-            }
-            let encoded = encode_helm_release_payload(&prev_rel)?;
-            let mut sec_obj = prev.raw_secret_obj.clone();
-            if let Some(labels) = sec_obj
-                .pointer_mut("/metadata/labels")
-                .and_then(Value::as_object_mut)
-            {
-                labels.insert("status".to_owned(), json!("superseded"));
-            }
-            if let Some(data) = sec_obj.get_mut("data").and_then(Value::as_object_mut) {
-                data.insert("release".to_owned(), json!(encoded));
-            }
-            let body = serde_json::to_vec(&sec_obj).map_err(|_| {
-                AppError::new(
-                    ErrorCode::InternalError,
-                    "failed to encode superseded Secret",
-                )
-            })?;
-            let path = format!("/api/v1/namespaces/{safe_ns}/secrets/{}", prev.secret_name);
-            let (st, val) = client
-                .request_json(Method::PUT, &path, Some("application/json"), Some(body))
-                .await?;
-            if !st.is_success() {
-                return Err(map_k8s_http_status(st, &val, "supersede helm secret"));
-            }
-        }
-    }
+    supersede_helm_release_revisions(&client, &safe_ns, &revisions).await?;
 
     let new_rev = max_rev.saturating_add(1);
     let now_rfc3339 = Utc::now().to_rfc3339();
@@ -992,6 +969,46 @@ pub async fn rollback_helm_release(
             "applied_resources": docs.len(),
         }),
     ))
+}
+
+pub(crate) async fn supersede_helm_release_revisions(
+    client: &K8sClient,
+    safe_ns: &str,
+    revisions: &[HelmReleaseCodec],
+) -> Result<(), AppError> {
+    for prev in revisions {
+        if prev.is_deployed() {
+            let mut prev_rel = prev.raw_release_json.clone();
+            if let Some(info) = prev_rel.get_mut("info").and_then(Value::as_object_mut) {
+                info.insert("status".to_owned(), json!("superseded"));
+            }
+            let encoded = encode_helm_release_payload(&prev_rel)?;
+            let mut sec_obj = prev.raw_secret_obj.clone();
+            if let Some(labels) = sec_obj
+                .pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert("status".to_owned(), json!("superseded"));
+            }
+            if let Some(data) = sec_obj.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert("release".to_owned(), json!(encoded));
+            }
+            let body = serde_json::to_vec(&sec_obj).map_err(|_| {
+                AppError::new(
+                    ErrorCode::InternalError,
+                    "failed to encode superseded Secret",
+                )
+            })?;
+            let path = format!("/api/v1/namespaces/{safe_ns}/secrets/{}", prev.secret_name);
+            let (st, val) = client
+                .request_json(Method::PUT, &path, Some("application/json"), Some(body))
+                .await?;
+            if !st.is_success() {
+                return Err(map_k8s_http_status(st, &val, "supersede helm secret"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `DELETE /api/v1/workloads/helm/releases/{namespace}/{name}?cluster_id=...&keep_history=...` (`long_ops_router()`, `admin` + `StepUpVerified` + 4-Eyes).

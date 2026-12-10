@@ -27,7 +27,7 @@ const DEFAULT_EXPLORER_LIMIT: u16 = 100;
 const MAX_EXPLORER_LIMIT: u16 = 200;
 const STEP_UP_K8S_RESOURCE_DELETE: &str = "k8s.resource.delete";
 
-/// Canonical 13 Kubernetes resource kinds supported by the Stage 4 Explorer.
+/// Canonical 14 Kubernetes resource kinds supported by the Kubernetes Explorer (`Secret` is strictly metadata-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum K8sExplorerKind {
@@ -41,6 +41,7 @@ pub enum K8sExplorerKind {
     Ingress,
     Pvc,
     ConfigMap,
+    Secret,
     Namespace,
     Node,
     Event,
@@ -59,6 +60,7 @@ impl K8sExplorerKind {
             Self::Ingress => "ingress",
             Self::Pvc => "pvc",
             Self::ConfigMap => "config_map",
+            Self::Secret => "secret",
             Self::Namespace => "namespace",
             Self::Node => "node",
             Self::Event => "event",
@@ -81,6 +83,7 @@ impl K8sExplorerKind {
             "ingress" | "ingresses" | "ing" => Ok(Self::Ingress),
             "pvc" | "pvcs" | "persistentvolumeclaim" | "persistentvolumeclaims" => Ok(Self::Pvc),
             "configmap" | "config_map" | "configmaps" | "cm" => Ok(Self::ConfigMap),
+            "secret" | "secrets" => Ok(Self::Secret),
             "namespace" | "namespaces" | "ns" => Ok(Self::Namespace),
             "node" | "nodes" | "no" => Ok(Self::Node),
             "event" | "events" | "ev" => Ok(Self::Event),
@@ -103,6 +106,7 @@ impl K8sExplorerKind {
             Self::Ingress => ("/apis/networking.k8s.io/v1", "ingresses"),
             Self::Pvc => ("/api/v1", "persistentvolumeclaims"),
             Self::ConfigMap => ("/api/v1", "configmaps"),
+            Self::Secret => ("/api/v1", "secrets"),
             Self::Namespace => ("/api/v1", "namespaces"),
             Self::Node => ("/api/v1", "nodes"),
             Self::Event => ("/api/v1", "events"),
@@ -475,6 +479,18 @@ pub fn normalize_k8s_explorer_item(
                 format!("{} key(s)", keys.saturating_add(bin_keys)),
             )
         }
+        K8sExplorerKind::Secret => {
+            // Strictly metadata-only summary: NEVER expose Secret data/stringData values in Explorer!
+            let sec_type = item.get("type").and_then(Value::as_str).unwrap_or("Opaque");
+            let keys = item
+                .get("data")
+                .and_then(Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            (
+                "Active".to_owned(),
+                format!("type={sec_type}, {keys} key(s)"),
+            )
+        }
         K8sExplorerKind::Namespace => {
             let phase = item
                 .pointer("/status/phase")
@@ -783,6 +799,12 @@ pub async fn delete_k8s_explorer_resource(
         ));
     }
     let name = validate_k8s_ident(&raw_name, "name")?;
+    if kind == K8sExplorerKind::Secret && name.starts_with("sh.helm.release.v1.") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Helm release metadata Secrets must be managed via Helm uninstall, not raw resource delete",
+        ));
+    }
 
     let (ns_opt, effective_ns, elevated) = if kind.is_cluster_scoped() {
         if raw_ns.trim() != "_" {
@@ -1058,7 +1080,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_thirteen_explorer_kinds_and_builds_paths() {
+    fn parses_all_fourteen_explorer_kinds_and_builds_paths() {
         let cases = [
             ("deployment", K8sExplorerKind::Deployment, false),
             ("pod", K8sExplorerKind::Pod, false),
@@ -1070,6 +1092,7 @@ mod tests {
             ("ingress", K8sExplorerKind::Ingress, false),
             ("pvc", K8sExplorerKind::Pvc, false),
             ("configmap", K8sExplorerKind::ConfigMap, false),
+            ("secret", K8sExplorerKind::Secret, false),
             ("namespace", K8sExplorerKind::Namespace, true),
             ("node", K8sExplorerKind::Node, true),
             ("event", K8sExplorerKind::Event, false),
@@ -1082,9 +1105,18 @@ mod tests {
             assert!(path.contains("limit=50"));
         }
         assert_eq!(
-            K8sExplorerKind::parse("secret").unwrap_err().code(),
+            K8sExplorerKind::parse("unknown_kind").unwrap_err().code(),
             ErrorCode::InvalidInput
         );
+        let secret_item = json!({
+            "metadata": { "name": "app-creds", "namespace": "prod" },
+            "type": "Opaque",
+            "data": { "a": "c2VjcmV0MQ==", "b": "c2VjcmV0Mg==", "c": "c2VjcmV0Mw==" }
+        });
+        let dto =
+            normalize_k8s_explorer_item(ClusterId::new_v4(), K8sExplorerKind::Secret, &secret_item);
+        assert_eq!(dto.summary, "type=Opaque, 3 key(s)");
+        assert!(!dto.summary.contains("c2VjcmV0"));
     }
 
     #[test]

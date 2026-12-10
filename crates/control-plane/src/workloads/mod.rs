@@ -11,16 +11,23 @@ pub mod docker_exec;
 pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
+pub mod k8s_drain;
 mod k8s_exec_relay;
 pub mod k8s_explorer;
 pub mod k8s_helm;
+pub mod k8s_helm_archive;
+pub mod k8s_helm_install;
+pub mod k8s_helm_repos;
+pub mod k8s_lifecycle;
 pub mod k8s_ops;
 pub mod k8s_pod_logs;
 pub mod k8s_pool;
 pub(crate) mod k8s_pss;
 pub mod k8s_rbac;
+pub mod k8s_secrets;
 pub mod k8s_streams;
 pub mod k8s_topology;
+pub mod k8s_yaml_editor;
 pub mod rbac_scope;
 pub mod registries;
 pub mod stacks;
@@ -277,6 +284,48 @@ pub fn rest_router() -> Router<AppState> {
             axum::routing::delete(k8s_explorer::delete_k8s_explorer_resource),
         )
         .route(
+            "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}/yaml",
+            get(k8s_yaml_editor::get_k8s_resource_yaml),
+        )
+        .route(
+            "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}/dry-run-diff",
+            post(k8s_yaml_editor::dry_run_diff_k8s_resource_yaml)
+                .layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/k8s/secrets",
+            get(k8s_secrets::list_k8s_secrets),
+        )
+        .route(
+            "/api/v1/workloads/k8s/secrets/{namespace}/{name}/reveal",
+            post(k8s_secrets::reveal_k8s_secret),
+        )
+        .route(
+            "/api/v1/workloads/k8s/secrets/{namespace}/{name}",
+            axum::routing::put(k8s_secrets::update_k8s_secret)
+                .layer(DefaultBodyLimit::max(1536 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/k8s/workloads/{kind}/{namespace}/{name}/scale",
+            post(k8s_lifecycle::scale_k8s_workload_handler),
+        )
+        .route(
+            "/api/v1/workloads/k8s/workloads/{kind}/{namespace}/{name}/restart",
+            post(k8s_lifecycle::restart_k8s_workload_handler),
+        )
+        .route(
+            "/api/v1/workloads/k8s/workloads/{kind}/{namespace}/{name}/revisions",
+            get(k8s_lifecycle::list_k8s_workload_revisions_handler),
+        )
+        .route(
+            "/api/v1/workloads/k8s/workloads/{kind}/{namespace}/{name}/rollback",
+            post(k8s_lifecycle::rollback_k8s_workload_handler),
+        )
+        .route(
+            "/api/v1/workloads/k8s/cronjobs/{namespace}/{name}/trigger",
+            post(k8s_lifecycle::trigger_k8s_cronjob_handler),
+        )
+        .route(
             "/api/v1/workloads/k8s/events",
             get(k8s_explorer::list_k8s_explorer_events),
         )
@@ -298,6 +347,23 @@ pub fn rest_router() -> Router<AppState> {
             post(k8s_rbac::check_k8s_rbac_sar),
         )
         .route(
+            "/api/v1/workloads/helm/repos",
+            get(k8s_helm_repos::list_helm_repos).post(k8s_helm_repos::create_helm_repo),
+        )
+        .route(
+            "/api/v1/workloads/helm/repos/{id}",
+            axum::routing::put(k8s_helm_repos::update_helm_repo)
+                .delete(k8s_helm_repos::delete_helm_repo),
+        )
+        .route(
+            "/api/v1/workloads/helm/repos/{id}/charts",
+            get(k8s_helm_repos::list_helm_repo_charts),
+        )
+        .route(
+            "/api/v1/workloads/helm/repos/{id}/charts/{chart}/{version}",
+            get(k8s_helm_repos::inspect_helm_repo_chart),
+        )
+        .route(
             "/api/v1/workloads/helm/releases",
             get(k8s_helm::list_helm_releases),
         )
@@ -309,7 +375,6 @@ pub fn rest_router() -> Router<AppState> {
             "/api/v1/workloads/helm/releases/{namespace}/{name}/diff",
             post(k8s_helm::diff_helm_release),
         )
-        .route("/api/v1/hosts/{id}/drain", post(drain_host))
         .route(
             "/api/v1/workloads/docker/containers",
             get(list_docker_containers),
@@ -405,6 +470,27 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/k8s/apply",
             post(apply_k8s_workload).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/k8s/resources/{kind}/{namespace}/{name}/apply",
+            post(k8s_yaml_editor::apply_k8s_resource_yaml).layer(DefaultBodyLimit::max(384 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/k8s/nodes/{name}/drain",
+            post(k8s_drain::drain_k8s_node_handler),
+        )
+        .route("/api/v1/hosts/{id}/drain", post(drain_host))
+        .route(
+            "/api/v1/workloads/helm/repos/{id}/sync",
+            post(k8s_helm_repos::sync_helm_repo),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/install",
+            post(k8s_helm_install::install_helm_release).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/v1/workloads/helm/releases/{namespace}/{name}/upgrade",
+            post(k8s_helm_install::upgrade_helm_release).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route(
             "/api/v1/workloads/helm/releases/{namespace}/{name}/rollback",

@@ -383,6 +383,7 @@ mod tests {
                 (15, "stage5 m1 governance and script runner"),
                 (16, "stage5 m2 linux sysops nginx revisions"),
                 (17, "stage5 m3 docker compose studio"),
+                (18, "stage5 m4 k8s helm repos"),
             ]
         );
     }

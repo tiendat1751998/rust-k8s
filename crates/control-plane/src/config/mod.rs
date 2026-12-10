@@ -10,6 +10,7 @@ use core::fmt;
 use core::fmt::Display;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -141,6 +142,8 @@ pub struct AppConfig {
     pub workspace_defaults: WorkspaceDefaultsConfig,
     pub cert_radar: CertRadarConfig,
     pub allow_private_webhook_cidrs: Vec<IpCidr>,
+    pub allow_private_helm_repo_cidrs: Vec<IpCidr>,
+    pub helm_bin_path: Option<PathBuf>,
     pub s3_auditor_access_key_id: Option<SecretString>,
     pub s3_auditor_secret_access_key: Option<SecretString>,
     pub s3_auditor_endpoint_url: Option<String>,
@@ -165,6 +168,8 @@ pub struct AppConfig {
     pub allow_insecure_s3_for_tests: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_loopback_k8s_http_for_tests: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_loopback_helm_repo_for_tests: bool,
 }
 
 impl AppConfig {
@@ -334,6 +339,11 @@ impl fmt::Debug for AppConfig {
                 &self.allow_private_webhook_cidrs,
             )
             .field(
+                "allow_private_helm_repo_cidrs",
+                &self.allow_private_helm_repo_cidrs,
+            )
+            .field("helm_bin_path", &self.helm_bin_path)
+            .field(
                 "s3_auditor_access_key_id",
                 &self.s3_auditor_access_key_id.as_ref().map(|_| "[REDACTED]"),
             )
@@ -425,6 +435,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let observability = ops::parse_observability(map)?;
     let allow_private_webhook_cidrs =
         parse_private_webhook_cidrs(map.remove("ALLOW_PRIVATE_WEBHOOK_CIDRS"))?;
+    let allow_private_helm_repo_cidrs = ops::parse_private_helm_repo_cidrs(map)?;
+    let helm_bin_path = ops::parse_helm_bin_path(map)?;
     let llm_rca = ops::parse_llm_rca(map, &allow_private_webhook_cidrs)?;
     let script_runner = ops::parse_script_runner(map)?;
     let telegram_webhook_secret_token = map
@@ -468,6 +480,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         workspace_defaults: ops::parse_workspace_defaults(map)?,
         cert_radar: ops::parse_cert_radar(map)?,
         allow_private_webhook_cidrs,
+        allow_private_helm_repo_cidrs,
+        helm_bin_path,
         s3_auditor_access_key_id: id,
         s3_auditor_secret_access_key: secret,
         s3_auditor_endpoint_url: endpoint,
@@ -492,6 +506,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         allow_insecure_s3_for_tests: false,
         #[cfg(any(test, feature = "test-support"))]
         allow_loopback_k8s_http_for_tests: false,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_loopback_helm_repo_for_tests: false,
     })
 }
 

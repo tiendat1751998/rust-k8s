@@ -5,38 +5,55 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "test-support")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+#[cfg(feature = "test-support")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use common::{
-    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, ComposeActionKind,
-    ComposeStackActionRequest, ContainerMountSpec, CreateContainerRequest, DeployBuildKind,
-    DockerMountKind, DockerMountSpec, DockerPullPolicy, DockerRestartPolicy,
-    DockerStackServiceSpec, DockerStackSpec, DockerStackVolumeSpec, ErrorCode,
-    GitDeployBuildRequest, NginxCertHealthStatus, NginxVhostLayout, ReadHostFileChunkRequest,
-    SystemdAction, ValidatedUnitName, generate_ca_cert, sha256_hex,
+    AgentCommand, AgentResponse, ApplyHostNginxVhostRequest, ErrorCode, NginxCertHealthStatus,
+    NginxVhostLayout, ReadHostFileChunkRequest, SystemdAction, ValidatedUnitName, generate_ca_cert,
+};
+#[cfg(feature = "test-support")]
+use common::{
+    ComposeActionKind, ComposeStackActionRequest, ContainerMountSpec, CreateContainerRequest,
+    DeployBuildKind, DockerMountKind, DockerMountSpec, DockerPullPolicy, DockerRestartPolicy,
+    DockerStackServiceSpec, DockerStackSpec, DockerStackVolumeSpec, GitDeployBuildRequest,
+    RecreateContainerRequest, sha256_hex,
 };
 use k8s_agent::backup::BackupExecError;
 use k8s_agent::backup::exec_transport::{ExecLocation, ExecSpec, run_captured_exec};
 use k8s_agent::config::{AgentConfig, DeployBuildNetwork};
 use k8s_agent::dispatcher::{AgentDispatcher, CommandHandler, StreamRegistry};
+#[cfg(feature = "test-support")]
 use k8s_agent::docker_ops::DockerOps;
-use k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images;
+use k8s_agent::git_deploy::docker_build::{
+    extract_dockerfile_from_images, extract_dockerfile_from_images_for_network,
+};
 use k8s_agent::git_deploy::git_clone::{build_git_config_env_entries, format_git_curlopt_resolve};
 use k8s_agent::host_ops::{validate_systemd_unit_denylist_only, validate_systemd_unit_policy};
-use k8s_agent::pty_session::{PtyCommandSpec, PtyOpenOpts, open_host_pty};
+use k8s_agent::pty_session::{
+    PtyCommandSpec, PtyOpenOpts, discover_descendant_pgids_in_proc_root, open_host_pty,
+    parse_proc_stat_ppid_and_pgid,
+};
 #[cfg(feature = "test-support")]
 use k8s_agent::sysops::nginx::inspect_ssl_cert_pem_path_in_roots;
-use k8s_agent::sysops::nginx::{filter_nginx_test_stderr, inspect_ssl_cert_pem_path};
+use k8s_agent::sysops::nginx::{
+    filter_nginx_test_stderr, inspect_ssl_cert_pem_path, parse_nginx_vhost_directives,
+};
 use secrecy::SecretString;
+#[cfg(feature = "test-support")]
 use serde_json::{Value, json};
+#[cfg(feature = "test-support")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "test-support")]
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -218,6 +235,21 @@ nginx: configuration file /etc/nginx/nginx.conf test failed
     let redacted = filter_nginx_test_stderr(only_leaks, staged, None);
     assert!(!redacted.contains("/etc/shadow"));
     assert!(redacted.contains("redacted"));
+
+    // Mid-word `#` must NOT be treated as a comment boundary by nginx_parse metadata extraction.
+    let mid_hash_vhost = "\
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    add_header X-Tag v1# ; ssl_certificate /etc/nginx/ssl/app.pem;
+}
+";
+    let meta = parse_nginx_vhost_directives(mid_hash_vhost);
+    assert_eq!(
+        meta.ssl_cert_paths,
+        vec!["/etc/nginx/ssl/app.pem".to_owned()],
+        "mid-word '#' must not swallow subsequent ssl_certificate directive"
+    );
 }
 
 #[tokio::test]
@@ -286,24 +318,52 @@ fn sec_p0_3_deploy_build_network_config_and_dockerfile_guard_fail_closed() {
     vars_host.push(("AGENT_DEPLOY_BUILD_NETWORK", "host".to_owned()));
     assert!(AgentConfig::from_vars(vars_host).is_err());
 
-    // Valid hardened Dockerfile passes
-    let ok_df = "\
+    // Valid hardened Dockerfile passes under default BuildNetwork::None
+    let ok_df_none = "\
 # escape=\\
 FROM alpine:3.20 AS builder
 RUN --network=none --security=sandbox --mount=type=cache,target=/root/.cache echo build
-RUN --network=default --mount=type=tmpfs,target=/tmp/work echo ok
+RUN --mount=type=tmpfs,target=/tmp/work echo ok
 ARG APP_ENV=prod
 ENV LOG_LEVEL=info
 ";
     assert_eq!(
-        extract_dockerfile_from_images(ok_df).unwrap(),
+        extract_dockerfile_from_images(ok_df_none).unwrap(),
         vec!["alpine:3.20"]
     );
 
-    // All adversarial BuildKit / proxy-env Dockerfiles rejected fail-closed
+    // P1: RUN --network=default MUST be rejected under DeployBuildNetwork::None (cannot override --network=none),
+    //     and allowed ONLY when agent is explicitly configured with DeployBuildNetwork::Default!
+    let df_net_default = "FROM alpine:3.20\nRUN --network=default echo fetch\n";
+    assert!(
+        extract_dockerfile_from_images(df_net_default).is_err(),
+        "RUN --network=default must be rejected when build_network=none"
+    );
+    assert!(
+        extract_dockerfile_from_images_for_network(df_net_default, DeployBuildNetwork::None)
+            .is_err()
+    );
+    assert_eq!(
+        extract_dockerfile_from_images_for_network(df_net_default, DeployBuildNetwork::Default)
+            .unwrap(),
+        vec!["alpine:3.20"]
+    );
+    assert!(
+        extract_dockerfile_from_images_for_network(
+            "FROM alpine:3.20\nRUN --network=host id\n",
+            DeployBuildNetwork::Default,
+        )
+        .is_err(),
+        "RUN --network=host must remain rejected even under build_network=default"
+    );
+
+    // All adversarial BuildKit / ONBUILD / proxy-env Dockerfiles rejected fail-closed
     for bad in [
         "# syntax=docker/dockerfile:1\nFROM alpine:3.20\n",
         "# check=error=true\nFROM alpine:3.20\n",
+        "FROM alpine:3.20\nONBUILD RUN --network=host id\n",
+        "FROM alpine:3.20\nONBUILD ADD http://169.254.169.254/latest/meta-data/ /tmp/m\n",
+        "FROM alpine:3.20\nONBUILD ENV HTTP_PROXY=http://127.0.0.1:9999\n",
         "FROM alpine:3.20\nRUN --network=host id\n",
         "FROM alpine:3.20\nRUN --network=$NET id\n",
         "FROM alpine:3.20\nRUN --security=insecure id\n",
@@ -336,7 +396,11 @@ fn sec_p0_3_git_dns_pinning_and_config_index_zero_contract() {
     let pin = format_git_curlopt_resolve("github.com", 443, &addrs);
     assert_eq!(
         pin,
-        "+github.com:443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]"
+        "github.com:443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]"
+    );
+    assert!(
+        !pin.starts_with('+'),
+        "curloptResolve must omit '+' so libcurl pins DNS permanently for the process lifetime"
     );
 
     // With deploy_token: GIT_CONFIG_KEY_0 / GIT_CONFIG_VALUE_0 MUST remain extraHeader!
@@ -541,12 +605,16 @@ fn main() {{
 // SEC-P1-2: Unified Named Volume Policy Across Create, Stack Deploy, Compose CLI
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "test-support")]
 #[derive(Default)]
 struct FakeDockerVolState {
     volumes: HashMap<String, Value>,
+    containers: HashMap<String, Value>,
     created_containers: usize,
+    renamed_containers: usize,
 }
 
+#[cfg(feature = "test-support")]
 async fn spawn_volume_policy_docker() -> (std::net::SocketAddr, Arc<Mutex<FakeDockerVolState>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -604,13 +672,34 @@ async fn spawn_volume_policy_docker() -> (std::net::SocketAddr, Arc<Mutex<FakeDo
                             st.lock().unwrap().created_containers += 1;
                             ("201 Created", json!({"Id": "cid1234567890", "Warnings": []}).to_string())
                         }
+                        ("POST", p) if p.starts_with("containers/") && p.ends_with("/rename") => {
+                            st.lock().unwrap().renamed_containers += 1;
+                            ("204 No Content", String::new())
+                        }
+                        ("POST", p) if p.starts_with("containers/") && p.ends_with("/stop") => {
+                            ("204 No Content", String::new())
+                        }
+                        ("DELETE", p) if p.starts_with("containers/") => {
+                            ("204 No Content", String::new())
+                        }
                         ("POST", p) if p.starts_with("containers/") && p.ends_with("/start") => {
                             ("204 No Content", String::new())
                         }
-                        ("GET", p) if p.starts_with("containers/") && p.ends_with("/json") => (
-                            "200 OK",
-                            json!({"Id": "cid1234567890", "Name": "/c1", "State": {"Status": "running", "Running": true}}).to_string(),
-                        ),
+                        ("GET", p) if p.starts_with("containers/") && p.ends_with("/json") => {
+                            let cname = p
+                                .strip_prefix("containers/")
+                                .and_then(|s| s.strip_suffix("/json"))
+                                .unwrap_or("");
+                            let guard = st.lock().unwrap();
+                            if let Some(c) = guard.containers.get(cname) {
+                                ("200 OK", c.to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    json!({"Id": "cid1234567890", "Name": "/c1", "State": {"Status": "running", "Running": true}}).to_string(),
+                                )
+                            }
+                        }
                         ("GET", "networks") => ("200 OK", "[]".to_owned()),
                         _ => ("404 Not Found", json!({"message": "not found"}).to_string()),
                     };
@@ -1082,6 +1171,35 @@ async fn sec_p1_5_empty_systemd_allowlist_fails_closed_while_readonly_survives()
             ..
         }
     ));
+
+    // P2: Exact unit-type suffix preservation (`nginx.service` does NOT allow `nginx.socket`/`nginx.timer`,
+    //     bare `nginx` normalizes to `nginx.service`, and `worker@.service` rejects `worker@2.socket`).
+    let nginx_svc = ValidatedUnitName::parse("nginx.service").unwrap();
+    let nginx_sock = ValidatedUnitName::parse("nginx.socket").unwrap();
+    let nginx_timer = ValidatedUnitName::parse("nginx.timer").unwrap();
+    assert!(validate_systemd_unit_policy(&nginx_svc, &["nginx.service".to_owned()]).is_ok());
+    assert!(validate_systemd_unit_policy(&nginx_svc, &["nginx".to_owned()]).is_ok());
+    assert_eq!(
+        validate_systemd_unit_policy(&nginx_sock, &["nginx.service".to_owned()])
+            .unwrap_err()
+            .0,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        validate_systemd_unit_policy(&nginx_timer, &["nginx".to_owned()])
+            .unwrap_err()
+            .0,
+        ErrorCode::Forbidden
+    );
+    let worker_svc = ValidatedUnitName::parse("worker@2.service").unwrap();
+    let worker_sock = ValidatedUnitName::parse("worker@2.socket").unwrap();
+    assert!(validate_systemd_unit_policy(&worker_svc, &["worker@.service".to_owned()]).is_ok());
+    assert_eq!(
+        validate_systemd_unit_policy(&worker_sock, &["worker@.service".to_owned()])
+            .unwrap_err()
+            .0,
+        ErrorCode::Forbidden
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1254,14 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
         ".env.production",
         ".env.local.bak.old~",
         "secrets.env.rpmsave",
+        ".secrets.env.swp",
+        "..env.swp",
+        ".admin.conf.swo",
+        ".tls.key.swp",
+        ".pgpass",
+        ".pgpass.backup",
+        ".netrc",
+        ".netrc.dpkg-old",
         "cert.pem",
         "cert.pem.bak.tmp",
         "tls.key.swp",
@@ -1147,6 +1273,8 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
         "authorized_keys~",
         "id_rsa.bak",
         "id_ed25519.old",
+        "id_ecdsa.1",
+        "id_dsa.old",
         "ssh_host_ed25519_key.rpmsave",
     ] {
         let p = allowed.join(denied_name);
@@ -1174,6 +1302,23 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
         );
     }
 
+    // Benign Vim swap for non-secret file remains readable.
+    let benign_swp = allowed.join(".nginx.conf.swp");
+    fs::write(&benign_swp, b"benign").unwrap();
+    assert!(matches!(
+        disp.handle_command(
+            3,
+            AgentCommand::ReadHostFileChunk(ReadHostFileChunkRequest {
+                path: benign_swp.to_string_lossy().into_owned(),
+                offset: 0,
+                length: 64,
+            }),
+            tx,
+        )
+        .await,
+        AgentResponse::HostFileChunk(_)
+    ));
+
     // 3. Expanded system persistence & secret directory denylist blocks all newly added paths.
     let jail = k8s_agent::host_files::HostFileJail::from_agent_config(&cfg);
     for denied_sys_path in [
@@ -1197,6 +1342,9 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
         "/etc/ssh/sshd_config.d/99-pwn.conf",
         "/etc/kubernetes/manifests/pod.yaml",
         "/etc/ssl/private/cert.crt",
+        "/var/spool/cron/crontabs/root",
+        "/etc/init.d/evil",
+        "/lib/systemd/system/evil.service",
     ] {
         assert!(
             matches!(
@@ -1205,5 +1353,347 @@ async fn sec_p2_3_host_file_jail_blocks_persistence_paths_and_chained_backup_suf
             ),
             "system path '{denied_sys_path}' must be permanently denied"
         );
+    }
+}
+
+#[test]
+fn sec_p1_3_linux_proc_stat_and_setsid_descendant_pgid_discovery() {
+    // Spaces and nested parentheses inside comm must parse accurately.
+    assert_eq!(
+        parse_proc_stat_ppid_and_pgid("501 (my (bash) -i) S 500 501 501 0 -1"),
+        Some((500, 501))
+    );
+    assert_eq!(parse_proc_stat_ppid_and_pgid("malformed line"), None);
+    assert_eq!(
+        parse_proc_stat_ppid_and_pgid("1 (init) S 0 0 0"),
+        None,
+        "pgrp <= 0 must be rejected"
+    );
+
+    // Build a synthetic `/proc` tree modeling `/usr/bin/script (500)` -> `bash -i (501, setsid pgrp=501)` -> `sleep (502, pgrp=502)`.
+    let tmp = TempDirGuard::new("s6_p1_3_proc");
+    let proc_root = tmp.path();
+    fs::create_dir_all(proc_root.join("500/task/500")).unwrap();
+    fs::create_dir_all(proc_root.join("501/task/501")).unwrap();
+    fs::create_dir_all(proc_root.join("502")).unwrap();
+    fs::create_dir_all(proc_root.join("999")).unwrap();
+    fs::write(proc_root.join("500/stat"), "500 (script) S 10 500 500 0 0").unwrap();
+    fs::write(proc_root.join("500/task/500/children"), "501").unwrap();
+    fs::write(proc_root.join("501/stat"), "501 (bash) S 500 501 501 0 0").unwrap();
+    // Leave 501/task/501/children absent to exercise fallback `/proc/*/stat` scan for child 502!
+    fs::write(
+        proc_root.join("502/stat"),
+        "502 (sleep (bg)) S 501 502 501 0 0",
+    )
+    .unwrap();
+    // Unrelated agent self process in self_pgid=999 must never be returned.
+    fs::write(
+        proc_root.join("999/stat"),
+        "999 (k8s-agent) S 501 999 999 0 0",
+    )
+    .unwrap();
+
+    let mut discovered = discover_descendant_pgids_in_proc_root(proc_root, 500, Some(999));
+    discovered.sort_unstable();
+    assert_eq!(discovered, vec![501, 502]);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn sec_p0_3_and_p1_2_git_compose_volumes_preserved_ports_and_64hex_label_spoofing() {
+    let tmp = TempDirGuard::new("s6_audit_docker_paths");
+    let (addr, state) = spawn_volume_policy_docker().await;
+    let hex_spoof_custom = "a".repeat(64);
+    let hex_spoof_compose = "b".repeat(64);
+    let hex_anon_empty = "c".repeat(64);
+    let hex_anon_marked = "d".repeat(64);
+    {
+        let mut g = state.lock().unwrap();
+        g.volumes.insert(
+            "existing_foreign".to_owned(),
+            json!({"Name": "existing_foreign", "Driver": "local", "Mountpoint": "/v", "Labels": {}, "Scope": "local", "Options": {}}),
+        );
+        g.volumes.insert(
+            "k8sagents-app-gitcomp_data".to_owned(),
+            json!({
+                "Name": "k8sagents-app-gitcomp_data",
+                "Driver": "local",
+                "Mountpoint": "/v",
+                "Labels": {"com.docker.compose.project": "k8sagents-app-gitcomp"},
+                "Scope": "local",
+                "Options": {}
+            }),
+        );
+        g.volumes.insert(
+            hex_spoof_custom.clone(),
+            json!({"Name": hex_spoof_custom, "Driver": "local", "Mountpoint": "/v", "Labels": {"app": "victim"}, "Scope": "local", "Options": {}}),
+        );
+        g.volumes.insert(
+            hex_spoof_compose.clone(),
+            json!({"Name": hex_spoof_compose, "Driver": "local", "Mountpoint": "/v", "Labels": {"com.docker.compose.project": "victim"}, "Scope": "local", "Options": {}}),
+        );
+        g.volumes.insert(
+            hex_anon_empty.clone(),
+            json!({"Name": hex_anon_empty, "Driver": "local", "Mountpoint": "/v", "Labels": {}, "Scope": "local", "Options": {}}),
+        );
+        g.volumes.insert(
+            hex_anon_marked.clone(),
+            json!({"Name": hex_anon_marked, "Driver": "local", "Mountpoint": "/v", "Labels": {"com.docker.volume.anonymous": ""}, "Scope": "local", "Options": {}}),
+        );
+        // Existing container with preserved privileged port 80 for container_swap rollback test.
+        g.containers.insert(
+            "k8sagents-app-privapp".to_owned(),
+            json!({
+                "Id": "old_priv_cid",
+                "Name": "/k8sagents-app-privapp",
+                "Config": {"Image": "k8sagents-app-privapp:old", "Env": []},
+                "HostConfig": {
+                    "PortBindings": {
+                        "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "80"}]
+                    }
+                },
+                "State": {"Status": "running", "Running": true}
+            }),
+        );
+        // Containers for 64-hex volume recreate tests.
+        for (cid, vol) in [
+            ("c_spoof_custom", &hex_spoof_custom),
+            ("c_spoof_compose", &hex_spoof_compose),
+            ("c_anon_empty", &hex_anon_empty),
+            ("c_anon_marked", &hex_anon_marked),
+        ] {
+            g.containers.insert(
+                cid.to_owned(),
+                json!({
+                    "Id": cid,
+                    "Name": format!("/{cid}"),
+                    "Config": {"Image": "nginx:1.27", "Env": [], "Labels": {}},
+                    "HostConfig": {"Binds": []},
+                    "Mounts": [{"Type": "volume", "Name": vol, "Destination": "/data", "RW": true}],
+                    "State": {"Status": "running", "Running": true}
+                }),
+            );
+        }
+    }
+
+    let docker =
+        DockerOps::connect_http_for_tests(&format!("http://{addr}"), Duration::from_secs(2))
+            .unwrap();
+    let compose_fixture = tmp.path().join("docker-compose.yml");
+    let git_shim_src = format!(
+        r#"
+use std::fs;
+use std::path::Path;
+fn main() {{
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "rev-parse") {{
+        println!("{}");
+        return;
+    }}
+    if let Some(dest) = args.last() {{
+        let d = Path::new(dest);
+        fs::create_dir_all(d).unwrap();
+        fs::copy(r"{src}", d.join("docker-compose.yml")).unwrap();
+    }}
+}}
+"#,
+        "b".repeat(40),
+        src = compose_fixture.display()
+    );
+    let fake_git = compile_rust_shim(tmp.path(), "fake_git_comp_s6", &git_shim_src);
+    let fake_docker = compile_rust_shim(
+        tmp.path(),
+        "fake_docker_comp_s6",
+        "fn main() { println!(\"compose ok\"); }",
+    );
+
+    let mut vars = base_agent_vars(tmp.path());
+    vars.push(("AGENT_ENABLE_GIT_DEPLOY", "true".to_owned()));
+    vars.push((
+        "AGENT_DEPLOY_GIT_BIN",
+        fake_git.to_string_lossy().into_owned(),
+    ));
+    vars.push((
+        "AGENT_DEPLOY_DOCKER_BIN",
+        fake_docker.to_string_lossy().into_owned(),
+    ));
+    let cfg = AgentConfig::from_vars(vars).unwrap();
+    let disp = AgentDispatcher::from_config_with_docker(&cfg, docker);
+    let (tx, _rx) = mpsc::channel(8);
+
+    // 1. P0 SEC-P1-2 (5th path: git_deploy deploy_compose_from_clone):
+    //    (a) Pre-existing foreign external volume MUST be rejected Forbidden BEFORE compose up!
+    fs::write(
+        &compose_fixture,
+        "services:\n  web:\n    image: nginx:1.27\n    volumes:\n      - existing_foreign:/data\nvolumes:\n  existing_foreign:\n    external: true\n",
+    )
+    .unwrap();
+    let mk_git_comp = || {
+        AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+            release_id: Uuid::new_v4(),
+            slug: "gitcomp".to_owned(),
+            repo_url: "https://github.com/org/repo.git".to_owned(),
+            branch: "main".to_owned(),
+            pinned_commit_sha: None,
+            build_kind: DeployBuildKind::Compose,
+            dockerfile_path: None,
+            build_context_dir: None,
+            compose_path: Some("docker-compose.yml".to_owned()),
+            build_args: BTreeMap::new(),
+            env_vars: Vec::new(),
+            target_port: None,
+            host_port: None,
+            allow_bind_mounts: false,
+            allow_privileged_ports: false,
+            deploy_username: None,
+            deploy_token: None,
+            registries: Vec::new(),
+            timeout_secs: Some(60),
+        }))
+    };
+    assert!(matches!(
+        disp.handle_command(1, mk_git_comp(), tx.clone()).await,
+        AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    //    (b) Stack-owned volume (`k8sagents-app-gitcomp_data` with `com.docker.compose.project`) succeeds!
+    fs::write(
+        &compose_fixture,
+        "services:\n  web:\n    image: nginx:1.27\n    volumes:\n      - data:/data\nvolumes:\n  data:\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        disp.handle_command(2, mk_git_comp(), tx.clone()).await,
+        AgentResponse::GitDeployResult(ref o) if o.status == common::DeployReleaseStatus::Succeeded
+    ));
+
+    // 2. P1 SEC-P0-3 (container_swap preserved privileged port guard on rollback):
+    //    Preserved host_port=80 MUST be rejected BEFORE renaming/stopping the container!
+    let rb_priv = disp
+        .handle_command(
+            3,
+            AgentCommand::GitDeployRollback(Box::new(common::GitDeployRollbackRequest {
+                release_id: Uuid::new_v4(),
+                slug: "privapp".to_owned(),
+                image_tag: "k8sagents-app-privapp:aaaaaaaaaaaa".to_owned(),
+                env_vars: Vec::new(),
+                replace_env: false,
+                target_port: None,
+                host_port: None,
+            })),
+            tx.clone(),
+        )
+        .await;
+    match rb_priv {
+        AgentResponse::GitDeployResult(out) => {
+            assert_eq!(out.status, common::DeployReleaseStatus::Failed);
+            assert!(
+                out.error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("allow_privileged_ports"),
+                "expected preserved privileged port rejection, got {out:?}"
+            );
+        }
+        other => panic!("expected Failed GitDeployResult for preserved port 80, got {other:?}"),
+    }
+    assert_eq!(
+        state.lock().unwrap().renamed_containers,
+        0,
+        "container must NOT be renamed/stopped when preserved privileged port fails policy"
+    );
+
+    // 3. P1 SEC-P1-2 (64-hex volume spoofing on RecreateContainer + reserved label rejection):
+    let mk_recreate = |cid: &str| {
+        AgentCommand::RecreateContainer(RecreateContainerRequest {
+            container_id: cid.to_owned(),
+            new_image: None,
+            pull_image: false,
+            stop_timeout_secs: 5,
+            allow_bind_mounts: false,
+            allow_existing_volumes: false,
+            registry: None,
+        })
+    };
+    for spoof_cid in ["c_spoof_custom", "c_spoof_compose"] {
+        assert!(
+            matches!(
+                disp.handle_command(4, mk_recreate(spoof_cid), tx.clone())
+                    .await,
+                AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "64-hex volume with foreign/custom labels ({spoof_cid}) must be Forbidden on recreate"
+        );
+    }
+    for ok_anon_cid in ["c_anon_empty", "c_anon_marked"] {
+        assert!(
+            matches!(
+                disp.handle_command(5, mk_recreate(ok_anon_cid), tx.clone())
+                    .await,
+                AgentResponse::ContainerRecreated(_)
+            ),
+            "genuine anonymous 64-hex volume ({ok_anon_cid}) must succeed on recreate"
+        );
+    }
+
+    // Reserved `com.docker.compose.*` and `com.docker.volume.anonymous` labels rejected in CreateContainer & CreateDockerVolume!
+    for reserved_key in ["com.docker.compose.project", "com.docker.volume.anonymous"] {
+        let mut labels = BTreeMap::new();
+        labels.insert(reserved_key.to_owned(), "victim".to_owned());
+        assert!(matches!(
+            disp.handle_command(
+                6,
+                AgentCommand::CreateContainer(Box::new(CreateContainerRequest {
+                    name: "forge-c".to_owned(),
+                    image: "nginx:1.27".to_owned(),
+                    pull_policy: DockerPullPolicy::Never,
+                    restart_policy: DockerRestartPolicy::No,
+                    restart_max_retries: None,
+                    env: Vec::new(),
+                    ports: Vec::new(),
+                    mounts: Vec::new(),
+                    allow_bind_mounts: false,
+                    allow_existing_volumes: false,
+                    network: None,
+                    extra_networks: Vec::new(),
+                    cmd: Vec::new(),
+                    entrypoint: Vec::new(),
+                    working_dir: None,
+                    hostname: None,
+                    labels: labels.clone(),
+                    memory_limit_bytes: None,
+                    nano_cpus: None,
+                    start: false,
+                    registry: None,
+                })),
+                tx.clone(),
+            )
+            .await,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                ..
+            }
+        ));
+        assert!(matches!(
+            disp.handle_command(
+                7,
+                AgentCommand::CreateDockerVolume {
+                    name: "forge-v".to_owned(),
+                    driver: None,
+                    labels,
+                },
+                tx.clone(),
+            )
+            .await,
+            AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                ..
+            }
+        ));
     }
 }

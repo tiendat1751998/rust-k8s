@@ -114,12 +114,38 @@ pub fn parse_nginx_vhost_directives(content: &str) -> ParsedNginxDirectives {
 fn strip_nginx_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut prev_delim = true;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_delim = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            prev_delim = false;
+            continue;
+        }
         match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_delim = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_delim = false;
+            }
+            '#' if !in_single && !in_double && prev_delim => return &line[..idx],
+            c if !in_single
+                && !in_double
+                && (c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}')) =>
+            {
+                prev_delim = true;
+            }
+            _ => {
+                prev_delim = false;
+            }
         }
     }
     line
@@ -187,11 +213,7 @@ pub fn inspect_ssl_cert_pem_path(cert_path: &str, now: DateTime<Utc>) -> NginxCe
     if !is_confined_nginx_posix_path(cert_path, ALLOWED_NGINX_CERT_INSPECT_ROOTS) {
         return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);
     }
-    let canonical_roots: Vec<&Path> = ALLOWED_NGINX_CERT_CANONICAL_ROOTS
-        .iter()
-        .map(Path::new)
-        .collect();
-    inspect_ssl_cert_canonical_jailed(cert_path, clean_path, now, &canonical_roots, true)
+    inspect_ssl_cert_canonical_jailed(cert_path, clean_path, now, &[], true)
 }
 
 /// Test-only helper permitting injectable lexical and canonical certificate root directories
@@ -256,7 +278,7 @@ fn inspect_ssl_cert_canonical_jailed(
         use rustix::fs::{Mode, OFlags};
         let Ok(fd) = rustix::fs::open(
             &canonical,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         ) else {
             return invalid_cert_dto(clean_path, NginxCertHealthStatus::Invalid);

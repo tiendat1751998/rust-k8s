@@ -17,12 +17,24 @@ pub const CHILD_PGID_REAP_GRACE: Duration = Duration::from_millis(500);
 /// Non-blocking poll interval while checking whether a child process group has exited after `SIGTERM`.
 pub const CHILD_PGID_REAP_POLL: Duration = Duration::from_millis(25);
 
+/// Minimal environment keys copied for `systemctl`/`journalctl` subprocesses after `Command::env_clear()`.
+pub const MINIMAL_SYSTEMD_ENV_KEYS: &[&str] = &["PATH", "LANG", "LC_ALL"];
+
 /// Collects ONLY allowlisted safe environment variables from the current process, guaranteeing
 /// a safe `PATH` fallback (and preserving minimal Windows system paths so child binaries load).
 pub fn collect_safe_child_env() -> Vec<(String, OsString)> {
-    let mut out = Vec::with_capacity(SAFE_CHILD_ENV_KEYS.len() + 3);
+    collect_env_allowlist(SAFE_CHILD_ENV_KEYS)
+}
+
+/// Collects minimal safe environment variables (`PATH` with fallback, `LANG`, `LC_ALL`) for systemd/journal CLI calls.
+pub fn collect_minimal_systemd_env() -> Vec<(String, OsString)> {
+    collect_env_allowlist(MINIMAL_SYSTEMD_ENV_KEYS)
+}
+
+fn collect_env_allowlist(keys: &[&str]) -> Vec<(String, OsString)> {
+    let mut out = Vec::with_capacity(keys.len() + 3);
     let mut has_path = false;
-    for &key in SAFE_CHILD_ENV_KEYS {
+    for &key in keys {
         if let Some(val) = std::env::var_os(key)
             && !val.is_empty()
         {

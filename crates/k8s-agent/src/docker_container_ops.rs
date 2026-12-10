@@ -61,7 +61,9 @@ pub(crate) async fn create_container(
         };
     }
     if req.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
-        return invalid_in("container labels starting with 'com.k8sagents.' are reserved");
+        return invalid_in(
+            "container labels starting with 'com.k8sagents.', 'com.docker.compose.', or 'com.docker.volume.anonymous' are reserved",
+        );
     }
 
     let image_host = match extract_image_registry_host(&req.image) {

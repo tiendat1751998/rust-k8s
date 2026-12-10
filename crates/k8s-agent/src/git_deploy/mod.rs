@@ -315,6 +315,7 @@ impl GitDeployService {
         let (ok, exit_code, compose_log, comp_trunc) = match deploy_compose_from_clone(
             &self.cfg,
             ComposeDeployOpts {
+                docker: &self.docker,
                 docker_sock_path: &self.docker_sock_path,
                 allowed_volume_roots: &self.allowed_volume_roots,
                 slug: &req.slug,

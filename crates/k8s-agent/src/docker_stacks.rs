@@ -693,21 +693,21 @@ pub(crate) fn validate_deploy_inputs(
     for (svc_name, svc) in &spec.services {
         if svc.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
             return Err(invalid_in(format!(
-                "service '{svc_name}' labels starting with 'com.k8sagents.' are reserved"
+                "service '{svc_name}' labels starting with 'com.k8sagents.' or 'com.docker.compose.' are reserved"
             )));
         }
     }
     for (net_name, net) in &spec.networks {
         if net.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
             return Err(invalid_in(format!(
-                "network '{net_name}' labels starting with 'com.k8sagents.' are reserved"
+                "network '{net_name}' labels starting with 'com.k8sagents.' or 'com.docker.compose.' are reserved"
             )));
         }
     }
     for (vol_name, vol) in &spec.volumes {
         if vol.labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
             return Err(invalid_in(format!(
-                "volume '{vol_name}' labels starting with 'com.k8sagents.' are reserved"
+                "volume '{vol_name}' labels starting with 'com.k8sagents.' or 'com.docker.compose.' are reserved"
             )));
         }
     }

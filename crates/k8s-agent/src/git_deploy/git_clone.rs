@@ -445,8 +445,8 @@ fn hardened_git_base_args(allow_local_file: bool) -> Vec<String> {
     ]
 }
 
-/// Formats a curl `CURLOPT_RESOLVE` DNS-pinning string (`+<host>:<port>:<ip1>,<ip2>`),
-/// wrapping IPv6 literals in `[...]` to prevent DNS rebinding during `git clone`.
+/// Formats a curl `CURLOPT_RESOLVE` permanent DNS-pinning string (`<host>:<port>:<ip1>,<ip2>`),
+/// omitting `+` so libcurl pins DNS for the entire process lifetime and wrapping IPv6 literals in `[...]`.
 pub fn format_git_curlopt_resolve(host: &str, port: u16, addrs: &[std::net::IpAddr]) -> String {
     let joined = addrs
         .iter()
@@ -457,12 +457,12 @@ pub fn format_git_curlopt_resolve(host: &str, port: u16, addrs: &[std::net::IpAd
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("+{host}:{port}:{joined}")
+    format!("{host}:{port}:{joined}")
 }
 
 /// Builds deterministic `GIT_CONFIG_*` entries in strict order:
 /// 0 (only when `deploy_token` present): `http.<origin>.extraHeader` = `Authorization: Basic ...`
-/// next (when non-IP host & validated IPs present): `http.curloptResolve` = `+<host>:<port>:<ips>`
+/// next (when non-IP host & validated IPs present): `http.curloptResolve` = `<host>:<port>:<ips>`
 /// next: `http.followRedirects` = `false`
 pub fn build_git_config_env_entries(
     origin_prefix: Option<&str>,

@@ -279,6 +279,11 @@ fn validate_top_level_volumes(
                 }
                 explicit_name = Some(name_str.to_owned());
             }
+            if let Some(labels_val) = obj.get("labels")
+                && !labels_val.is_null()
+            {
+                validate_compose_labels(&format!("compose volume '{vol_name}'"), labels_val)?;
+            }
             if let Some(ext_val) = obj.get("external")
                 && !ext_val.is_null()
             {
@@ -524,6 +529,13 @@ fn validate_service_security(
         }
     }
 
+    // Service labels: block user-forged ownership labels (`com.k8sagents.*`, `com.docker.compose.*`).
+    if let Some(labels_val) = svc.get("labels")
+        && !labels_val.is_null()
+    {
+        validate_compose_labels(&format!("compose service '{svc_name}'"), labels_val)?;
+    }
+
     // Volumes: short syntax and long syntax, blocking relative binds, forbidden prefixes/sockets, and interpolation.
     if let Some(vols_val) = svc.get("volumes")
         && !vols_val.is_null()
@@ -544,6 +556,48 @@ fn validate_service_security(
     }
 
     Ok(())
+}
+
+fn is_reserved_compose_or_agent_label(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("com.k8sagents.")
+        || lower.starts_with("com.docker.compose.")
+        || lower == "com.docker.volume.anonymous"
+}
+
+fn validate_compose_labels(context: &str, labels_val: &Value) -> Result<(), DomainError> {
+    match labels_val {
+        Value::Null => Ok(()),
+        Value::Object(map) => {
+            for key in map.keys() {
+                if contains_forbidden_dollar(key) || is_reserved_compose_or_agent_label(key) {
+                    return Err(bad_compose(format!(
+                        "{context} forbids reserved or interpolated label key '{key}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                let Some(entry) = item.as_str() else {
+                    return Err(bad_compose(format!(
+                        "{context} labels list entries must be strings"
+                    )));
+                };
+                let key = entry.split_once('=').map_or(entry, |(k, _)| k);
+                if contains_forbidden_dollar(key) || is_reserved_compose_or_agent_label(key) {
+                    return Err(bad_compose(format!(
+                        "{context} forbids reserved or interpolated label key '{key}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(bad_compose(format!(
+            "{context} labels must be a YAML mapping or sequence of strings"
+        ))),
+    }
 }
 
 fn validate_deploy_device_reservations(

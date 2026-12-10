@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use url::{Host, Url};
 
@@ -156,7 +156,7 @@ fn tokenize_nginx_config(content: &str) -> Result<Vec<Token>, DomainError> {
                 let mut val = String::new();
                 let mut closed = false;
                 while let Some(c) = chars.next() {
-                    if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+                    if c.is_control() {
                         return Err(bad_nginx(
                             "nginx quoted string contains forbidden control character",
                         ));
@@ -167,17 +167,12 @@ fn tokenize_nginx_config(content: &str) -> Result<Vec<Token>, DomainError> {
                                 "unterminated escape sequence in nginx quoted string",
                             ));
                         };
-                        if escaped.is_control() && !matches!(escaped, '\n' | '\r' | '\t') {
+                        if escaped.is_control() || matches!(escaped, 'r' | 'n' | 't') {
                             return Err(bad_nginx(
                                 "nginx quoted string contains forbidden escaped control character",
                             ));
                         }
-                        match escaped {
-                            'n' => val.push('\n'),
-                            'r' => val.push('\r'),
-                            't' => val.push('\t'),
-                            other => val.push(other),
-                        }
+                        val.push(escaped);
                     } else if c == quote {
                         closed = true;
                         break;
@@ -190,7 +185,7 @@ fn tokenize_nginx_config(content: &str) -> Result<Vec<Token>, DomainError> {
                 }
                 if let Some(&next) = chars.peek()
                     && !next.is_ascii_whitespace()
-                    && !matches!(next, '{' | '}' | ';' | '#')
+                    && !matches!(next, '{' | '}' | ';')
                 {
                     return Err(bad_nginx(
                         "unexpected character immediately following quoted string in nginx config",
@@ -209,8 +204,13 @@ fn tokenize_nginx_config(content: &str) -> Result<Vec<Token>, DomainError> {
                             "nginx token contains forbidden control character",
                         ));
                     }
-                    if c.is_ascii_whitespace() || matches!(c, '{' | '}' | ';' | '#') {
+                    if c.is_ascii_whitespace() || matches!(c, '{' | '}' | ';') {
                         break;
+                    }
+                    if c == '#' {
+                        return Err(bad_nginx(
+                            "unquoted nginx token must not contain '#' (separate comments with whitespace)",
+                        ));
                     }
                     if matches!(c, '"' | '\'') {
                         return Err(bad_nginx(
@@ -222,9 +222,9 @@ fn tokenize_nginx_config(content: &str) -> Result<Vec<Token>, DomainError> {
                         let Some(escaped) = chars.next() else {
                             return Err(bad_nginx("trailing backslash escape in nginx config"));
                         };
-                        if escaped.is_control() && !matches!(escaped, '\n' | '\r' | '\t') {
+                        if escaped.is_control() || escaped == '#' {
                             return Err(bad_nginx(
-                                "nginx escape contains forbidden control character",
+                                "nginx escape contains forbidden control character or '#'",
                             ));
                         }
                         val.push('\\');
@@ -329,6 +329,11 @@ fn validate_block_directive(
     directive: &str,
     args: &[&str],
 ) -> Result<BlockCtx, DomainError> {
+    if args.iter().any(|a| a.chars().any(char::is_control)) {
+        return Err(bad_nginx(format!(
+            "nginx block '{directive}' forbids control characters or CRLF in arguments"
+        )));
+    }
     if args
         .iter()
         .any(|a| a.to_ascii_lowercase().contains("unix:"))
@@ -398,6 +403,11 @@ fn validate_simple_directive(
     if args.is_empty() {
         return Err(bad_nginx(format!(
             "nginx directive '{directive}' requires at least one argument"
+        )));
+    }
+    if args.iter().any(|a| a.chars().any(char::is_control)) {
+        return Err(bad_nginx(format!(
+            "nginx directive '{directive}' forbids control characters or CRLF in arguments"
         )));
     }
     if args
@@ -483,6 +493,11 @@ fn validate_simple_directive(
                         "nginx 'proxy_set_header' requires header name and value",
                     ));
                 }
+                if args.iter().any(|a| a.contains("\\r") || a.contains("\\n")) {
+                    return Err(bad_nginx(
+                        "nginx 'proxy_set_header' forbids escaped CRLF sequences",
+                    ));
+                }
                 Ok(())
             }
             "proxy_http_version" => {
@@ -523,13 +538,18 @@ fn validate_simple_directive(
                 }
                 Ok(())
             }
-            "proxy_redirect"
-            | "proxy_next_upstream"
+            "proxy_redirect" | "add_header" | "return" => {
+                if args.iter().any(|a| a.contains("\\r") || a.contains("\\n")) {
+                    return Err(bad_nginx(format!(
+                        "nginx '{directive}' forbids escaped CRLF sequences"
+                    )));
+                }
+                Ok(())
+            }
+            "proxy_next_upstream"
             | "ssl_protocols"
             | "ssl_ciphers"
             | "ssl_session_cache"
-            | "add_header"
-            | "return"
             | "gzip_types"
             | "limit_req" => Ok(()),
             _ => Err(bad_nginx(format!(
@@ -651,6 +671,14 @@ fn validate_proxy_pass_target(target: &str) -> Result<(), DomainError> {
             "nginx 'proxy_pass' target must use http:// or https://",
         ));
     }
+    if let Some((_, rest)) = target.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(bad_nginx(
+                "nginx 'proxy_pass' URL must not contain credentials/userinfo",
+            ));
+        }
+    }
     let parsed = Url::parse(target)
         .map_err(|_| bad_nginx(format!("invalid nginx 'proxy_pass' URL '{target}'")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -668,48 +696,52 @@ fn validate_proxy_pass_target(target: &str) -> Result<(), DomainError> {
     validate_proxy_host_and_port(host, port)
 }
 
+fn validate_proxy_ipv4(v4: Ipv4Addr, port: u16) -> Result<(), DomainError> {
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+    if v4.is_link_local() || is_cgnat {
+        return Err(bad_nginx(
+            "nginx proxy target forbids link-local / IMDS (169.254.0.0/16) and CGNAT / Alibaba IMDS (100.64.0.0/10)",
+        ));
+    }
+    if (v4.is_loopback() || oct[0] == 0) && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port) {
+        return Err(bad_nginx(format!(
+            "nginx proxy target forbids sensitive local port {port}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_proxy_host_and_port(host: Host<&str>, port: u16) -> Result<(), DomainError> {
     match host {
-        Host::Ipv4(v4) => {
-            if v4.is_link_local() {
-                return Err(bad_nginx(
-                    "nginx proxy target forbids link-local / IMDS IPv4 range 169.254.0.0/16",
-                ));
-            }
-            if (v4.is_loopback() || v4.is_unspecified())
-                && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port)
-            {
-                return Err(bad_nginx(format!(
-                    "nginx proxy target forbids sensitive local port {port}"
-                )));
-            }
-        }
+        Host::Ipv4(v4) => validate_proxy_ipv4(v4, port)?,
         Host::Ipv6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                if mapped.is_link_local() {
-                    return Err(bad_nginx(
-                        "nginx proxy target forbids IPv4-mapped link-local / IMDS address",
-                    ));
-                }
-                if (mapped.is_loopback() || mapped.is_unspecified())
-                    && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port)
-                {
+            if v6.is_loopback() || v6.is_unspecified() {
+                if SENSITIVE_LOCAL_PROXY_PORTS.contains(&port) {
                     return Err(bad_nginx(format!(
-                        "nginx proxy target forbids sensitive IPv4-mapped local port {port}"
+                        "nginx proxy target forbids sensitive local IPv6 port {port}"
                     )));
                 }
+                return Ok(());
             }
-            if (v6.segments()[0] & 0xffc0) == 0xfe80 || v6 == AWS_IPV6_IMDS {
-                return Err(bad_nginx(
-                    "nginx proxy target forbids IPv6 link-local or AWS IMDS address",
-                ));
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_proxy_ipv4(mapped, port);
             }
-            if (v6.is_loopback() || v6.is_unspecified())
-                && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port)
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::/96) and IPv4-translated SIIT (::ffff:0:0:0/96).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0]
+                || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0)
             {
-                return Err(bad_nginx(format!(
-                    "nginx proxy target forbids sensitive local IPv6 port {port}"
-                )));
+                let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+                return validate_proxy_ipv4(embedded, port);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_nat64_wkp = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            if is_link_local || v6 == AWS_IPV6_IMDS || is_nat64_wkp || is_nat64_local {
+                return Err(bad_nginx(
+                    "nginx proxy target forbids IPv6 link-local, NAT64, or AWS IMDS address",
+                ));
             }
         }
         Host::Domain(domain) => {
@@ -726,9 +758,16 @@ fn validate_proxy_host_and_port(host: Host<&str>, port: u16) -> Result<(), Domai
                     "nginx proxy target forbids cloud metadata hostnames",
                 ));
             }
-            if (norm == "localhost" || norm.ends_with(".localhost"))
-                && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port)
-            {
+            let is_loopback_alias = matches!(
+                norm.as_str(),
+                "localhost"
+                    | "localhost.localdomain"
+                    | "localhost6"
+                    | "localhost6.localdomain6"
+                    | "ip6-localhost"
+                    | "ip6-loopback"
+            ) || norm.ends_with(".localhost");
+            if is_loopback_alias && SENSITIVE_LOCAL_PROXY_PORTS.contains(&port) {
                 return Err(bad_nginx(format!(
                     "nginx proxy target forbids sensitive localhost port {port}"
                 )));

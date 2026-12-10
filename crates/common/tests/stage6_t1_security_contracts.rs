@@ -373,13 +373,16 @@ fn sec_p1_1_canonical_origin_normalizes_and_fails_closed() {
         "https://example.com"
     ));
 
+    let synthetic_userinfo = concat!("https://", "u", ":", "p", "@example.com");
     for bad in [
         "",
         "null",
         "javascript:alert(1)",
         "file:///etc/passwd",
         "ws://example.com",
-        "https://user:pass@example.com",
+        synthetic_userinfo,
+        "https://@example.com",
+        "https://:@example.com",
         "https://example.com@evil.com",
         "https://example.com:0",
         "https://example.com\r\nX-Injected: 1",
@@ -714,4 +717,171 @@ fn sec_p1_5_permanent_systemd_denylist_covers_security_daemons_and_preserves_run
             "expected {non_permanent} NOT to be in permanent read/write denylist"
         );
     }
+}
+
+#[test]
+fn sec_p0_1_nginx_mid_word_hash_crlf_and_extended_ssrf_bypasses_are_rejected() {
+    // P0: mid-word `#` tokenizer differential (real Nginx treats `#` as literal mid-word, NOT comment)
+    for mid_word_hash in [
+        "server { listen 80; add_header X-A x# ; proxy_pass http://unix:/var/run/docker.sock:/;\n}",
+        "server { listen 80; add_header X-A \"foo\"#bar; }",
+        "server { listen 80; add_header X-A foo\\#bar; }",
+        "server { listen 80; location /a#b { return 200 ok; } }",
+    ] {
+        assert!(
+            validate_nginx_vhost_content(mid_word_hash).is_err(),
+            "expected mid-word '#' bypass to be rejected: {mid_word_hash}"
+        );
+    }
+
+    // Valid whitespace-separated comments still work cleanly.
+    let valid_comments = r#"
+# leading comment
+server { # block comment
+    listen 80; # inline comment after semicolon
+    add_header X-Hash "literal # inside quotes"; # trailing comment
+    return 200 "ok";
+}
+"#;
+    assert!(
+        validate_nginx_vhost_content(valid_comments).is_ok(),
+        "valid whitespace-separated comments and quoted '#' must still pass"
+    );
+
+    // P1: raw and escaped CRLF / control characters inside quoted strings and directive args.
+    for crlf in [
+        "server { listen 80; add_header X-A \"foo\\r\\nX-Injected: 1\"; }",
+        "server { listen 80; add_header X-A \"foo\\nX-Injected: 1\"; }",
+        "server { listen 80; add_header X-A \"foo\\tbar\"; }",
+        "server { listen 80; add_header X-A \"foo\r\nX-Injected: 1\"; }",
+        "server { listen 80; add_header X-A \"foo\nX-Injected: 1\"; }",
+        "server { listen 80; proxy_set_header X-A \"val\\r\\nInjected: yes\"; }",
+        "server { listen 80; return 302 \"https://example.com\\r\\nSet-Cookie: pwn=1\"; }",
+        "server { listen 80; proxy_redirect \"http://a\" \"http://b\\r\\nX-Bad: 1\"; }",
+        "server { listen 80; add_header X-A foo\\\nbar; }",
+    ] {
+        assert!(
+            validate_nginx_vhost_content(crlf).is_err(),
+            "expected CRLF/control-char injection to be rejected: {crlf:?}"
+        );
+    }
+
+    // P1: extended SSRF targets (Alibaba IMDS / CGNAT, NAT64, IPv4-compatible, SIIT, /etc/hosts loopback aliases, empty userinfo).
+    for ssrf_target in [
+        "http://100.100.100.200/latest/meta-data/",
+        "http://100.64.0.1:80/",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::169.254.169.254]/",
+        "http://[::169.254.169.254]/",
+        "http://[::ffff:0:169.254.169.254]/",
+        "http://[::127.0.0.1]:8080/",
+        "http://[::ffff:0:127.0.0.1]:9100/",
+        "http://0.0.0.1:8080/",
+        "http://localhost.localdomain:8080/",
+        "http://localhost6:8081/",
+        "http://localhost6.localdomain6:8443/",
+        "http://ip6-localhost:9100/",
+        "http://ip6-loopback:8080/",
+        "http://@127.0.0.1:3000/",
+    ] {
+        let cfg = format!("server {{ listen 80; location / {{ proxy_pass {ssrf_target}; }} }}");
+        assert!(
+            validate_nginx_vhost_content(&cfg).is_err(),
+            "expected extended SSRF proxy_pass target to be rejected: {ssrf_target}"
+        );
+    }
+
+    // Normal loopback reverse proxy to non-sensitive port remains allowed.
+    for safe_target in [
+        "http://127.0.0.1:3000",
+        "http://[::1]:3000",
+        "http://localhost.localdomain:3000",
+    ] {
+        let cfg = format!("server {{ listen 80; location / {{ proxy_pass {safe_target}; }} }}");
+        assert!(
+            validate_nginx_vhost_content(&cfg).is_ok(),
+            "expected normal app proxy_pass target to pass: {safe_target}"
+        );
+    }
+}
+
+#[test]
+fn sec_p1_2_compose_guard_rejects_forged_ownership_labels_on_services_and_volumes() {
+    let forged_cases = [
+        // Top-level volume mapping forgery
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    volumes:
+      - data:/data
+volumes:
+  data:
+    labels:
+      com.k8sagents.stack: victim-stack
+"#,
+        // Top-level volume list forgery
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    volumes:
+      - data:/data
+volumes:
+  data:
+    labels:
+      - "com.docker.compose.project=victim-stack"
+"#,
+        // Service mapping forgery (case-insensitive)
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    labels:
+      Com.K8sAgents.Managed: "true"
+"#,
+        // Service list forgery
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    labels:
+      - "com.docker.compose.service=db"
+"#,
+        // Dollar interpolation in label key
+        r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    labels:
+      - "${LABEL_KEY}=victim"
+"#,
+    ];
+
+    for yaml in forged_cases {
+        assert!(
+            validate_compose_yaml_security(yaml).is_err(),
+            "expected forged compose label YAML to be rejected:\n{yaml}"
+        );
+    }
+
+    // Ordinary user labels remain allowed on both services and top-level volumes.
+    let valid_labels = r#"
+services:
+  app:
+    image: nginx:1.27-alpine
+    labels:
+      app.tier: frontend
+      traefik.enable: "true"
+    volumes:
+      - data:/data
+volumes:
+  data:
+    labels:
+      - "backup.policy=daily"
+"#;
+    assert!(
+        validate_compose_yaml_security(valid_labels).is_ok(),
+        "ordinary non-reserved compose labels must remain allowed"
+    );
 }

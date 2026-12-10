@@ -83,15 +83,46 @@ pub fn validate_systemd_unit_denylist_only(
     Ok(())
 }
 
+fn normalize_unit_with_type(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains('/') || lower.contains('\\') || lower.contains("..") {
+        return None;
+    }
+    let (base, suffix) = SYSTEMD_UNIT_SUFFIXES
+        .iter()
+        .find_map(|&sfx| lower.strip_suffix(sfx).map(|b| (b.trim(), sfx)))
+        .unwrap_or((lower.as_str(), ".service"));
+    let stem = base.split('@').next().unwrap_or(base).trim();
+    if base.is_empty() || stem.is_empty() {
+        return None;
+    }
+    Some(format!("{base}{suffix}"))
+}
+
+fn allowed_entry_matches_unit(allowed_norm: &str, unit_norm: &str) -> bool {
+    if allowed_norm == unit_norm {
+        return true;
+    }
+    if let Some((prefix, suffix)) = allowed_norm.split_once("@.") {
+        let required_prefix = format!("{prefix}@");
+        let required_suffix = format!(".{suffix}");
+        return unit_norm.starts_with(&required_prefix)
+            && unit_norm.ends_with(&required_suffix)
+            && unit_norm.len() > required_prefix.len() + required_suffix.len();
+    }
+    false
+}
+
 /// Enforces the shared permanent denylist AND fail-closed `AGENT_ALLOWED_SYSTEMD_UNITS` allowlist
 /// for all mutating systemd operations (`Start`, `Stop`, `Restart`). When `allowed_units` is empty,
-/// ALL mutations are rejected with `Forbidden`.
+/// ALL mutations are rejected with `Forbidden`. Exact unit type suffixes are preserved (bare `"nginx"`
+/// normalizes to `"nginx.service"` and does NOT match `"nginx.socket"` or `"nginx.timer"`).
 pub fn validate_systemd_unit_policy(
     unit: &ValidatedUnitName,
     allowed_units: &[String],
 ) -> Result<(), (ErrorCode, String)> {
     validate_systemd_unit_denylist_only(unit)?;
-    let Some(unit_without_type) = strip_systemd_type(unit.as_str()) else {
+    let Some(unit_norm) = normalize_unit_with_type(unit.as_str()) else {
         return Err((
             ErrorCode::InvalidInput,
             format!("invalid systemd unit name `{}`", unit.as_str()),
@@ -105,11 +136,10 @@ pub fn validate_systemd_unit_policy(
         ));
     }
     if !allowed_units.iter().any(|allowed| {
-        let Some(allowed_norm) = strip_systemd_type(allowed) else {
+        let Some(allowed_norm) = normalize_unit_with_type(allowed) else {
             return false;
         };
-        allowed_norm == unit_without_type
-            || (allowed_norm.ends_with('@') && unit_without_type.starts_with(&allowed_norm))
+        allowed_entry_matches_unit(&allowed_norm, &unit_norm)
     }) {
         return Err((
             ErrorCode::Forbidden,
@@ -458,8 +488,11 @@ async fn run_allowlisted_cmd(
     args: &[String],
 ) -> Result<String, (ErrorCode, String)> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args).env_clear();
+    for (k, v) in crate::config::collect_minimal_systemd_env() {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

@@ -280,9 +280,15 @@ pub fn is_in_cluster_k8s_host(host: &str) -> bool {
 }
 
 fn is_loopback_domain(lower_no_trailing_dot: &str) -> bool {
-    lower_no_trailing_dot == "localhost"
-        || lower_no_trailing_dot == "localhost.localdomain"
-        || lower_no_trailing_dot.ends_with(".localhost")
+    matches!(
+        lower_no_trailing_dot,
+        "localhost"
+            | "localhost.localdomain"
+            | "localhost6"
+            | "localhost6.localdomain6"
+            | "ip6-localhost"
+            | "ip6-loopback"
+    ) || lower_no_trailing_dot.ends_with(".localhost")
 }
 
 /// Validates an outbound HTTPS URL, optional port allowlist, userinfo rejection, and literal IP/domain SSRF rules.
@@ -634,6 +640,14 @@ pub fn parse_canonical_origin(raw: &str) -> Result<CanonicalOrigin, DomainError>
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.chars().any(char::is_control)
     {
         return Err(DomainError::InvalidInput("invalid origin URL".to_owned()));
+    }
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(DomainError::InvalidInput(
+                "origin URL must not contain userinfo".to_owned(),
+            ));
+        }
     }
     let parsed = Url::parse(trimmed)
         .map_err(|_| DomainError::InvalidInput("invalid origin URL".to_owned()))?;

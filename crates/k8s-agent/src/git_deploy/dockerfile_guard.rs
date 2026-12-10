@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use common::{AgentResponse, ErrorCode, is_blocked_proxy_env_key};
 
+use crate::config::git_deploy::DeployBuildNetwork;
+
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.as_bytes().get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix.as_bytes())
@@ -143,8 +145,18 @@ fn split_instruction_flags_and_rest(line: &str) -> Option<(&str, Vec<String>, &s
 }
 
 /// Extracts external image refs from `Dockerfile` `FROM`, `COPY/ADD --from=`, and `RUN --mount=...from=...`
-/// while rejecting `# syntax=` / non-`\` `# escape=` directives, remote `ADD` URLs, and `$` registry host interpolation.
+/// while enforcing strict `DeployBuildNetwork::None` network isolation and rejecting `ONBUILD`,
+/// `# syntax=` / non-`\` `# escape=` directives, remote `ADD` URLs, and `$` registry host interpolation.
 pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, Box<AgentResponse>> {
+    extract_dockerfile_from_images_for_network(dockerfile, DeployBuildNetwork::None)
+}
+
+/// Extracts external image refs from `Dockerfile` while enforcing `RUN --network=` parity against `build_network`
+/// (`None` allows ONLY `--network=none`; `Default` allows `--network=none|default`, always rejecting `host`).
+pub fn extract_dockerfile_from_images_for_network(
+    dockerfile: &str,
+    build_network: DeployBuildNetwork,
+) -> Result<Vec<String>, Box<AgentResponse>> {
     let cleaned = dockerfile.strip_prefix('\u{feff}').unwrap_or(dockerfile);
     let mut logical_lines = Vec::new();
     let mut current = String::new();
@@ -218,6 +230,13 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
         let Some((first, flags, rest)) = split_instruction_flags_and_rest(&line) else {
             continue;
         };
+        if first.eq_ignore_ascii_case("ONBUILD") {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "Dockerfile ONBUILD instruction is forbidden by security policy"
+                    .to_owned(),
+            }));
+        }
         if first.eq_ignore_ascii_case("FROM") {
             let mut tokens = split_dockerfile_tokens(rest).into_iter();
             let image_tok = tokens.next();
@@ -259,7 +278,7 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
                 validate_add_sources_local_only(rest)?;
             }
         } else if first.eq_ignore_ascii_case("RUN") {
-            validate_run_flags_fail_closed(&flags, &stages)?;
+            validate_run_flags_fail_closed(&flags, &stages, build_network)?;
         } else if first.eq_ignore_ascii_case("ARG") {
             validate_arg_not_proxy_env(rest)?;
         } else if first.eq_ignore_ascii_case("ENV") {
@@ -272,6 +291,7 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
 fn validate_run_flags_fail_closed(
     flags: &[String],
     stages: &HashSet<String>,
+    build_network: DeployBuildNetwork,
 ) -> Result<(), Box<AgentResponse>> {
     for tok in flags {
         if tok.contains('$') {
@@ -282,11 +302,16 @@ fn validate_run_flags_fail_closed(
         }
         if let Some(raw_net) = strip_ascii_prefix_ignore_case(tok, "--network=") {
             let net = unquote_matching(raw_net).to_ascii_lowercase();
-            if !matches!(net.as_str(), "default" | "none") {
+            let allowed = match build_network {
+                DeployBuildNetwork::None => net == "none",
+                DeployBuildNetwork::Default => matches!(net.as_str(), "default" | "none"),
+            };
+            if !allowed {
                 return Err(Box::new(AgentResponse::Error {
                     code: ErrorCode::InvalidInput,
                     message: format!(
-                        "Dockerfile RUN --network='{net}' is forbidden; only 'default' or 'none' allowed"
+                        "Dockerfile RUN --network='{net}' is forbidden under build network mode '{}'",
+                        build_network.as_docker_flag_value()
                     ),
                 }));
             }

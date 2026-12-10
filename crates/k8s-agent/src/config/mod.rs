@@ -46,8 +46,8 @@ use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
 pub use child_env::{
-    CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, DEFAULT_SAFE_PATH, SAFE_CHILD_ENV_KEYS,
-    collect_safe_child_env,
+    CHILD_PGID_REAP_GRACE, CHILD_PGID_REAP_POLL, DEFAULT_SAFE_PATH, MINIMAL_SYSTEMD_ENV_KEYS,
+    SAFE_CHILD_ENV_KEYS, collect_minimal_systemd_env, collect_safe_child_env,
 };
 pub use db_ops::{
     DEFAULT_DB_OPS_DUMP_DIR, DEFAULT_DB_OPS_DUMP_TIMEOUT_SECS, DEFAULT_DB_OPS_MAX_CONCURRENCY,

@@ -157,6 +157,33 @@ pub(crate) async fn swap_app_container_zero_downtime(
         port_bindings = old_pb;
     }
 
+    if !params.allow_privileged_ports {
+        for bindings in port_bindings.values().flatten() {
+            for pb in bindings {
+                if let Some(raw_hp) = pb.host_port.as_deref() {
+                    let trimmed = raw_hp.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed_hp = trimmed.parse::<u16>().map_err(|_| AppSwapFailure {
+                        reason: format!(
+                            "host_port '{trimmed}' is invalid and requires explicit port override"
+                        ),
+                        rolled_back: false,
+                    })?;
+                    if parsed_hp < 1024 {
+                        return Err(AppSwapFailure {
+                            reason: format!(
+                                "preserved host_port {parsed_hp} (< 1024) requires explicit allow_privileged_ports=true"
+                            ),
+                            rolled_back: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let host_config = HostConfig {
         privileged: Some(false),
         cap_add: None,

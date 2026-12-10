@@ -18,6 +18,8 @@ const LABEL_MANAGED: &str = "com.k8sagents.managed";
 const LABEL_STACK: &str = "com.k8sagents.stack";
 #[cfg(any(unix, test, feature = "test-support"))]
 const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
+#[cfg(any(unix, test, feature = "test-support"))]
+const LABEL_DOCKER_ANONYMOUS: &str = "com.docker.volume.anonymous";
 
 /// Verification mode differentiating fresh volume creation (`404 -> OK`) from live container recreate (`404 -> Forbidden`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,19 @@ pub(crate) fn is_anonymous_hex_volume(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn is_reserved_ownership_label(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("com.k8sagents.") || lower.starts_with("com.docker.compose.")
+}
+
+#[cfg(any(unix, test, feature = "test-support"))]
+fn is_verified_anonymous_volume(vol_name: &str, labels: &HashMap<String, String>) -> bool {
+    is_anonymous_hex_volume(vol_name)
+        && labels.keys().all(|k| !is_reserved_ownership_label(k))
+        && (labels.is_empty() || (labels.len() == 1 && labels.contains_key(LABEL_DOCKER_ANONYMOUS)))
 }
 
 #[cfg(any(unix, test, feature = "test-support"))]
@@ -147,8 +162,8 @@ pub(crate) async fn verify_named_volumes_policy(
         if !allow_existing_volumes {
             let owned_by_stack =
                 owned_stack_name.is_some_and(|s| volume_owned_by_stack(&vol.labels, s));
-            let anon_allowed =
-                mode == NamedVolumeVerifyMode::Recreate && is_anonymous_hex_volume(vol_name);
+            let anon_allowed = mode == NamedVolumeVerifyMode::Recreate
+                && is_verified_anonymous_volume(vol_name, &vol.labels);
             if !owned_by_stack && !anon_allowed {
                 return Err((
                     ErrorCode::Forbidden,

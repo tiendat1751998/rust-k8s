@@ -57,7 +57,9 @@ pub(crate) async fn create_docker_volume(
         return invalid_in("too many volume labels");
     }
     if labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
-        return invalid_in("volume labels starting with 'com.k8sagents.' are reserved");
+        return invalid_in(
+            "volume labels starting with 'com.k8sagents.', 'com.docker.compose.', or 'com.docker.volume.anonymous' are reserved",
+        );
     }
 
     let opts = CreateVolumeOptions {
@@ -151,7 +153,9 @@ pub(crate) async fn create_docker_network(
         return invalid_in("too many network labels");
     }
     if labels.keys().any(|k| is_reserved_k8sagents_label(k)) {
-        return invalid_in("network labels starting with 'com.k8sagents.' are reserved");
+        return invalid_in(
+            "network labels starting with 'com.k8sagents.', 'com.docker.compose.', or 'com.docker.volume.anonymous' are reserved",
+        );
     }
 
     let driver_val = clean_driver.unwrap_or_else(|| "bridge".to_owned());
@@ -266,9 +270,10 @@ fn map_network_dto(net: bollard::models::Network) -> DockerNetworkDto {
 }
 
 pub(crate) fn is_reserved_k8sagents_label(key: &str) -> bool {
-    key.trim()
-        .to_ascii_lowercase()
-        .starts_with("com.k8sagents.")
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("com.k8sagents.")
+        || lower.starts_with("com.docker.compose.")
+        || lower == "com.docker.volume.anonymous"
 }
 
 fn invalid_in(msg: &str) -> AgentResponse {
@@ -302,6 +307,9 @@ mod tests {
         assert!(is_reserved_k8sagents_label("com.k8sagents.stack"));
         assert!(is_reserved_k8sagents_label("COM.K8SAGENTS.MANAGED"));
         assert!(is_reserved_k8sagents_label(" com.k8sagents.custom"));
+        assert!(is_reserved_k8sagents_label("com.docker.compose.project"));
+        assert!(is_reserved_k8sagents_label("COM.DOCKER.COMPOSE.SERVICE"));
+        assert!(is_reserved_k8sagents_label("com.docker.volume.anonymous"));
         assert!(!is_reserved_k8sagents_label("com.example.stack"));
     }
 }

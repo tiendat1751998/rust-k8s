@@ -264,7 +264,14 @@ fn validate_repo_auth_inputs(
     allow_preserve_secret: bool,
 ) -> Result<(Option<String>, Option<Zeroizing<String>>), AppError> {
     let clean_user = username.map(str::trim).filter(|s| !s.is_empty());
-    let clean_sec = secret.filter(|s| !s.trim().is_empty());
+    if let Some(raw_sec) = secret
+        && raw_sec.trim().is_empty()
+    {
+        return Err(bad_input(
+            "Helm repository auth secret must not be empty or whitespace-only",
+        ));
+    }
+    let clean_sec = secret;
     if let Some(s) = clean_sec
         && (s.len() > MAX_REPO_SECRET_BYTES || s.chars().any(char::is_control))
     {
@@ -577,16 +584,6 @@ pub async fn update_helm_repo(
         None => cur_url.clone(),
     };
     let next_kind = req.auth_kind.unwrap_or(cur_kind);
-    if !common::origins_match(&cur_url, &next_url)
-        && cur_enc.is_some()
-        && req.secret.is_none()
-        && next_kind != HelmRepoAuthKind::None
-    {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "changing Helm repository origin while preserving existing credentials is forbidden; supply a new secret or set auth_kind='none'",
-        ));
-    }
     let eff_user = match next_kind {
         HelmRepoAuthKind::Basic => req.username.as_deref().or(cur_user.as_deref()),
         HelmRepoAuthKind::None | HelmRepoAuthKind::Bearer => req.username.as_deref(),
@@ -597,6 +594,17 @@ pub async fn update_helm_repo(
         req.secret.as_deref(),
         cur_enc.is_some() && next_kind == cur_kind,
     )?;
+    let secret_changed = new_secret.is_some();
+    if !common::origins_match(&cur_url, &next_url)
+        && cur_enc.is_some()
+        && !secret_changed
+        && next_kind != HelmRepoAuthKind::None
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing Helm repository origin while preserving existing credentials is forbidden; supply a new secret or set auth_kind='none'",
+        ));
+    }
     let next_ca = if req.clear_ca_cert {
         None
     } else if req.ca_cert_pem.is_some() {
@@ -621,7 +629,7 @@ pub async fn update_helm_repo(
     let approval_sha = canonical_payload_sha256(&json!({
         "repo_id": repo_id, "name": next_name, "url": next_url,
         "auth_kind": next_kind.as_str(), "username": next_user,
-        "secret_changed": req.secret.is_some(),
+        "secret_changed": secret_changed,
         "secret_sha256": new_secret_sha256,
         "has_ca_cert": next_ca.is_some(),
         "ca_cert_sha256": next_ca.as_deref().map(|p| sha256_hex(p.as_bytes())),
@@ -645,7 +653,7 @@ pub async fn update_helm_repo(
     let locked_has_auth: bool = locked_row.try_get("has_auth")?;
     if !common::origins_match(&locked_url, &next_url)
         && locked_has_auth
-        && req.secret.is_none()
+        && !secret_changed
         && next_kind != HelmRepoAuthKind::None
     {
         if let Err(rb_err) = tx.rollback().await {
@@ -711,7 +719,7 @@ pub async fn update_helm_repo(
         used_totp,
         "helm.repo.updated",
         &target_id,
-        json!({ "name": next_name, "url": next_url, "auth_kind": next_kind.as_str(), "secret_changed": req.secret.is_some() }),
+        json!({ "name": next_name, "url": next_url, "auth_kind": next_kind.as_str(), "secret_changed": secret_changed }),
     )
     .await?;
     tx.commit().await?;

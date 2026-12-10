@@ -164,9 +164,12 @@ pub(crate) fn validate_optional_deploy_token(
 ) -> Result<Option<&str>, AppError> {
     let Some(secret) = tok else { return Ok(None) };
     let raw = secret.expose_secret();
-    if raw.is_empty() || raw.len() > MAX_DEPLOY_TOKEN_BYTES || raw.chars().any(char::is_control) {
+    if raw.trim().is_empty()
+        || raw.len() > MAX_DEPLOY_TOKEN_BYTES
+        || raw.chars().any(char::is_control)
+    {
         return Err(bad_in(
-            "deploy_token must be 1..=16384 printable characters",
+            "deploy_token must be 1..=16384 non-blank printable characters",
         ));
     }
     Ok(Some(raw))
@@ -285,10 +288,12 @@ pub(crate) fn normalize_app_spec(
                 )?;
                 if raw.dockerfile_path.is_some()
                     || raw.compose_path.is_some()
+                    || raw.target_port.is_some()
+                    || raw.host_port.is_some()
                     || raw.allow_bind_mounts
                 {
                     return Err(bad_in(
-                        "k8s_manifest app forbids dockerfile_path, compose_path, and allow_bind_mounts",
+                        "k8s_manifest app forbids dockerfile_path, compose_path, target_port, host_port, and allow_bind_mounts",
                     ));
                 }
                 (raw.node_id, Some(cid), Some(ns), None, None, Some(man))

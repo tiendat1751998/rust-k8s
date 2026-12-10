@@ -19,17 +19,26 @@ pub const WS_TICKET_PROTO_PREFIX: &str = "k8sagents-ticket.";
 /// Validates the browser `Origin` header on WebSocket upgrade requests BEFORE consuming single-use tickets.
 ///
 /// - Missing `Origin`: allowed (non-browser CLI / `tokio-tungstenite`; auth still requires a 30s single-use ticket).
+/// - Duplicate `Origin` headers: rejected (`403`).
 /// - Present `Origin`: rejects `"null"` / malformed / non-http(s) (`403`), and allows ONLY if matching:
 ///   (a) any configured origin in `config.cors_origins()`,
 ///   (b) canonical origin of `config.public_control_plane_url`, or
-///   (c) same-origin with request `Host` header (requiring `https` when `config.security.cookie_secure == true`).
+///   (c) ONLY when BOTH `config.cors_origins()` is empty AND `config.public_control_plane_url` is unset:
+///   same-origin with request `Host` header (requiring `https` when `config.security.cookie_secure == true`).
 pub fn validate_ws_origin(
     headers: &HeaderMap,
     config: &crate::config::AppConfig,
 ) -> Result<(), AppError> {
-    let Some(raw_val) = headers.get(header::ORIGIN) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(raw_val) = origins.next() else {
         return Ok(());
     };
+    if origins.next().is_some() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "duplicate WebSocket Origin header is forbidden",
+        ));
+    }
     let raw = raw_val
         .to_str()
         .ok()
@@ -71,11 +80,14 @@ pub fn validate_ws_origin(
         }
     }
 
-    if let Some(host_hdr) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let has_explicit_allowlist =
+        !config.cors_origins().is_empty() || config.public_control_plane_url.is_some();
+    if !has_explicit_allowlist
+        && let Some(host_hdr) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         && (!config.security.cookie_secure || origin.scheme == "https")
     {
         let candidate = format!("{}://{host_hdr}", origin.scheme);
@@ -672,7 +684,20 @@ mod tests {
         );
         assert!(validate_ws_origin(&h_pub, &cfg).is_ok());
 
-        // Same-origin with Host header over https allowed even when not in CORS list.
+        // Duplicate Origin headers -> always 403 Forbidden (even if one is allowlisted).
+        let mut h_dup = HeaderMap::new();
+        h_dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://console.example.com"),
+        );
+        h_dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(validate_ws_origin(&h_dup, &cfg).is_err());
+
+        // When explicit APP_CORS_ORIGINS or PUBLIC_CONTROL_PLANE_URL is configured, unlisted
+        // same-origin Host headers MUST be rejected (strict explicit allowlist enforcement).
         let mut h_same_https = HeaderMap::new();
         h_same_https.insert(
             header::ORIGIN,
@@ -682,16 +707,20 @@ mod tests {
             header::HOST,
             HeaderValue::from_static("internal.ops.local:8080"),
         );
-        assert!(validate_ws_origin(&h_same_https, &cfg).is_ok());
+        assert!(validate_ws_origin(&h_same_https, &cfg).is_err());
 
-        // Same-origin http rejected when cookie_secure=true, allowed when cookie_secure=false.
+        // When BOTH APP_CORS_ORIGINS and PUBLIC_CONTROL_PLANE_URL are unset, same-origin Host
+        // fallback applies (still enforcing HTTPS when cookie_secure=true).
+        let cfg_fallback_secure = test_cfg(&[("APP_COOKIE_SECURE", "true")]);
+        assert!(validate_ws_origin(&h_same_https, &cfg_fallback_secure).is_ok());
+
         let mut h_same_http = HeaderMap::new();
         h_same_http.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:8080"),
         );
         h_same_http.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
-        assert!(validate_ws_origin(&h_same_http, &cfg).is_err());
+        assert!(validate_ws_origin(&h_same_http, &cfg_fallback_secure).is_err());
 
         let cfg_insecure = test_cfg(&[("APP_COOKIE_SECURE", "false")]);
         assert!(validate_ws_origin(&h_same_http, &cfg_insecure).is_ok());

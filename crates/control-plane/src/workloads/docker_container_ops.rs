@@ -423,11 +423,10 @@ pub async fn create_docker_container(
     let target = format!("{node_id}:{cname}");
     let lease_key = create_lease_key(ctx.ws.workspace_id, node_id, &cname);
     // Bind ALL security-relevant container spec fields (env_keys ONLY, NEVER env values!) into 4-Eyes SHA.
-    let approval = json!({
+    let mut approval = json!({
         "node_id": node_id, "name": &cname, "image": &image_ref,
         "pull_policy": wire_req.pull_policy, "restart_policy": wire_req.restart_policy,
         "restart_max_retries": wire_req.restart_max_retries, "mounts": &wire_req.mounts,
-        "allow_existing_volumes": req.allow_existing_volumes,
         "ports": &wire_req.ports, "network": &wire_req.network,
         "extra_networks": &wire_req.extra_networks, "cmd": &wire_req.cmd,
         "entrypoint": &wire_req.entrypoint, "working_dir": &wire_req.working_dir,
@@ -435,6 +434,11 @@ pub async fn create_docker_container(
         "memory_limit_bytes": wire_req.memory_limit_bytes, "nano_cpus": wire_req.nano_cpus,
         "start": wire_req.start, "env_keys": &env_keys, "registry_id": req.registry_id,
     });
+    if req.allow_existing_volumes
+        && let Some(obj) = approval.as_object_mut()
+    {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
         &ctx,
@@ -588,12 +592,16 @@ pub async fn recreate_docker_container(
 
     let target = format!("{node_id}:{cid}");
     let lease_key = recreate_lease_key(ctx.ws.workspace_id, node_id, &cid);
-    let approval = json!({
+    let mut approval = json!({
         "node_id": node_id, "container_id": &cid, "new_image": &req.new_image,
         "pull_image": req.pull_image, "stop_timeout_secs": req.stop_timeout_secs,
         "registry_id": req.registry_id, "allow_bind_mounts": req.allow_bind_mounts,
-        "allow_existing_volumes": req.allow_existing_volumes,
     });
+    if req.allow_existing_volumes
+        && let Some(obj) = approval.as_object_mut()
+    {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
         &ctx,

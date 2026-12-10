@@ -552,12 +552,16 @@ pub async fn deploy_stack(
     };
 
     let (step_up_used, approval_audit) = if requires_privileged_gov {
-        let approval_sha = canonical_payload_sha256(&json!({
+        let mut approval_payload = json!({
             "node_id": req.node_id,
             "name": stack_name,
             "spec_sha256": parsed.spec_sha256,
             "registry_ids": reg_ids,
-        }));
+        });
+        if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
@@ -872,11 +876,15 @@ pub async fn reconcile_stack(
     }
 
     let (step_up_used, approval_audit) = if requires_privileged_gov {
-        let approval_sha = canonical_payload_sha256(&json!({
+        let mut approval_payload = json!({
             "stack_id": id,
             "spec_sha256": existing.spec_sha256,
             "registry_ids": reg_ids,
-        }));
+        });
+        if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,

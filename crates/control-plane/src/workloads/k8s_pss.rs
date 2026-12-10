@@ -115,6 +115,14 @@ pub(crate) fn inspect_pod_spec_privilege(
                 )?;
                 requires_privileged_scope = true;
             }
+            if let Some(csi) = vol.get("csi").filter(|v| !v.is_null()) {
+                reject_helm_release_secret_name(
+                    csi.pointer("/nodePublishSecretRef/name")
+                        .and_then(Value::as_str),
+                    "volumes[].csi.nodePublishSecretRef",
+                )?;
+                requires_privileged_scope = true;
+            }
             if let Some(sources) = vol.pointer("/projected/sources").and_then(Value::as_array) {
                 for src in sources {
                     if src.get("serviceAccountToken").is_some_and(|v| !v.is_null()) {
@@ -170,6 +178,40 @@ pub(crate) fn inspect_pod_spec_privilege(
     Ok(PodSpecPrivilegeReport {
         requires_privileged_scope,
     })
+}
+
+/// Inspects a live cluster PodSpec to detect whether an existing workload already carries
+/// privileged PodSpec attributes (non-default SA, SA token automount/projection, Secret/CSI mounts,
+/// host namespaces, `hostPath` volumes, or privileged containers) so partial SSA patches cannot hijack it.
+pub(crate) fn live_pod_spec_has_privileged_settings(pod_spec: &Value) -> Result<bool, AppError> {
+    if inspect_pod_spec_privilege(pod_spec)?.requires_privileged_scope {
+        return Ok(true);
+    }
+    for flag in ["hostNetwork", "hostPID", "hostIPC"] {
+        if pod_spec.get(flag).and_then(Value::as_bool) == Some(true) {
+            return Ok(true);
+        }
+    }
+    if let Some(vols) = pod_spec.get("volumes").and_then(Value::as_array)
+        && vols
+            .iter()
+            .any(|v| v.get("hostPath").is_some_and(|hp| !hp.is_null()))
+    {
+        return Ok(true);
+    }
+    for list_key in ["containers", "initContainers", "ephemeralContainers"] {
+        let Some(containers) = pod_spec.get(list_key).and_then(Value::as_array) else {
+            continue;
+        };
+        if containers.iter().any(|c| {
+            c.pointer("/securityContext/privileged")
+                .and_then(Value::as_bool)
+                == Some(true)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Auto-hardens a PodSpec for non-privileged callers by injecting `automountServiceAccountToken: false`
@@ -425,7 +467,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        harden_pod_spec_automount_false, inspect_pod_spec_privilege, reject_privileged_pod_spec,
+        harden_pod_spec_automount_false, inspect_pod_spec_privilege,
+        live_pod_spec_has_privileged_settings, reject_privileged_pod_spec,
     };
 
     #[test]
@@ -501,6 +544,7 @@ mod tests {
             json!({ "automountServiceAccountToken": true, "containers": [] }),
             json!({ "volumes": [{ "name": "t", "projected": { "sources": [{ "serviceAccountToken": { "path": "tok" } }] } }] }),
             json!({ "volumes": [{ "name": "s", "secret": { "secretName": "app-db" } }] }),
+            json!({ "volumes": [{ "name": "c", "csi": { "driver": "secrets-store.csi.k8s.io", "readOnly": true } }] }),
             json!({ "volumes": [{ "name": "s", "projected": { "sources": [{ "secret": { "name": "app-db" } }] } }] }),
             json!({ "containers": [{ "name": "c", "env": [{ "name": "PW", "valueFrom": { "secretKeyRef": { "name": "db", "key": "pw" } } }] }] }),
             json!({ "initContainers": [{ "name": "i", "envFrom": [{ "secretRef": { "name": "db" } }] }] }),
@@ -515,6 +559,7 @@ mod tests {
         // Helm release secrets are hard-rejected for ALL roles across all 5 ref surfaces.
         for helm_secret_ref in [
             json!({ "volumes": [{ "name": "h", "secret": { "secretName": "sh.helm.release.v1.prod.v1" } }] }),
+            json!({ "volumes": [{ "name": "h", "csi": { "driver": "secrets-store.csi.k8s.io", "nodePublishSecretRef": { "name": "sh.helm.release.v1.prod.v3" } } }] }),
             json!({ "volumes": [{ "name": "h", "projected": { "sources": [{ "secret": { "name": "SH.HELM.RELEASE.V1.prod.v2" } }] } }] }),
             json!({ "containers": [{ "name": "c", "env": [{ "name": "H", "valueFrom": { "secretKeyRef": { "name": "sh.helm.release.v1.prod.v1", "key": "release" } } }] }] }),
             json!({ "initContainers": [{ "name": "i", "envFrom": [{ "secretRef": { "name": "sh.helm.release.v1.prod.v1" } }] }] }),
@@ -525,6 +570,17 @@ mod tests {
                 "expected hard 400 reject for Helm release secret {helm_secret_ref}"
             );
         }
+        assert!(live_pod_spec_has_privileged_settings(&json!({
+            "serviceAccountName": "cluster-admin-sa",
+            "containers": [{ "name": "app", "image": "nginx:1.27" }]
+        }))?);
+        assert!(live_pod_spec_has_privileged_settings(&json!({
+            "hostNetwork": true,
+            "containers": [{ "name": "app", "image": "nginx:1.27" }]
+        }))?);
+        assert!(!live_pod_spec_has_privileged_settings(&json!({
+            "containers": [{ "name": "app", "image": "nginx:1.27" }]
+        }))?);
         Ok(())
     }
 }

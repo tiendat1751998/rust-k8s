@@ -1,6 +1,6 @@
 //! HMAC-SHA256 authenticated GitOps webhooks with optional 4-Eyes gate & playbook dispatch (`M6-A`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -49,6 +49,8 @@ const ACTION_GITOPS_CREATE_WEBHOOK: &str = "gitops.create_webhook";
 const ENVELOPE_DOMAIN_GITOPS_SECRET: &str = "gitops.webhook_secret";
 const MAX_GITOPS_INGEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_GITOPS_RL_ENTRIES: usize = 4_096;
+const MAX_GITOPS_RL_IPS: usize = 4_096;
+const MAX_WEBHOOK_KEYS_PER_IP: usize = 16;
 const MAX_GITOPS_DELIVERY_ID_LEN: usize = 128;
 const GITOPS_TIMESTAMP_MAX_SKEW_SECS: u64 = 300;
 const HEADER_X_HUB_SIGNATURE_256: &str = "x-hub-signature-256";
@@ -59,10 +61,18 @@ const HEADER_X_GITHUB_DELIVERY: &str = "x-github-delivery";
 const HEADER_X_GITLAB_EVENT_UUID: &str = "x-gitlab-event-uuid";
 const HEADER_X_K8SAGENTS_DELIVERY: &str = "x-k8sagents-delivery";
 
+#[derive(Debug, Default)]
+struct GitopsRlState {
+    per_ip: HashMap<IpAddr, (Instant, u32, HashSet<Uuid>)>,
+    per_pair: HashMap<(IpAddr, Uuid), (Instant, u32)>,
+}
+
 /// Bounded per-replica pre-DB in-memory shield against unauthenticated GitOps webhook floods.
+/// Enforces per-IP aggregate and distinct-webhook-ID caps BEFORE touching the `(ip, webhook_id)` map
+/// so a single IP blasting random webhook UUIDs cannot starve legitimate IPs.
 #[derive(Debug)]
 pub struct GitopsWebhookRateLimiter {
-    entries: Mutex<HashMap<(IpAddr, Uuid), (Instant, u32)>>,
+    state: Mutex<GitopsRlState>,
     limit_per_min: u32,
     window: Duration,
 }
@@ -70,7 +80,7 @@ pub struct GitopsWebhookRateLimiter {
 impl GitopsWebhookRateLimiter {
     pub fn new(limit_per_min: u32, window: Duration) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(GitopsRlState::default()),
             limit_per_min: limit_per_min.max(1),
             window,
         }
@@ -78,30 +88,77 @@ impl GitopsWebhookRateLimiter {
 
     pub fn check(&self, ip: IpAddr, webhook_id: Uuid) -> Result<(), AppError> {
         let retry_secs = self.window.as_secs().max(1);
-        let Ok(mut map) = self.entries.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return Err(AppError::rate_limited(retry_secs));
         };
         let now = Instant::now();
+        let per_ip_limit = self.limit_per_min.saturating_mul(4).max(60);
+
+        // 1. Check per-IP aggregate cap & distinct webhook-ID cap BEFORE inserting into `per_pair`.
+        let ip_active = if let Some((ip_start, ip_count, seen_ids)) = st.per_ip.get(&ip) {
+            if now.duration_since(*ip_start) < self.window {
+                if *ip_count >= per_ip_limit {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+                if !seen_ids.contains(&webhook_id) && seen_ids.len() >= MAX_WEBHOOK_KEYS_PER_IP {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            if st.per_ip.len() >= MAX_GITOPS_RL_IPS {
+                st.per_ip
+                    .retain(|_, (ts, _, _)| now.duration_since(*ts) < self.window);
+                if st.per_ip.len() >= MAX_GITOPS_RL_IPS {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+            }
+            false
+        };
+
+        // 2. Check per-(ip, webhook_id) bucket against `limit_per_min`.
         let key = (ip, webhook_id);
-        if let Some((win_start, count)) = map.get_mut(&key) {
+        let pair_active = if let Some((win_start, count)) = st.per_pair.get(&key) {
             if now.duration_since(*win_start) < self.window {
                 if *count >= self.limit_per_min {
                     return Err(AppError::rate_limited(retry_secs));
                 }
-                *count += 1;
-                return Ok(());
+                true
+            } else {
+                false
             }
-            *win_start = now;
-            *count = 1;
-            return Ok(());
-        }
-        if map.len() >= MAX_GITOPS_RL_ENTRIES {
-            map.retain(|_, (ts, _)| now.duration_since(*ts) < self.window);
-            if map.len() >= MAX_GITOPS_RL_ENTRIES {
-                return Err(AppError::rate_limited(retry_secs));
+        } else {
+            if st.per_pair.len() >= MAX_GITOPS_RL_ENTRIES {
+                st.per_pair
+                    .retain(|_, (ts, _)| now.duration_since(*ts) < self.window);
+                if st.per_pair.len() >= MAX_GITOPS_RL_ENTRIES {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
             }
+            false
+        };
+
+        // 3. Commit both counters atomically only after both checks pass.
+        if pair_active {
+            if let Some((_, count)) = st.per_pair.get_mut(&key) {
+                *count = count.saturating_add(1);
+            }
+        } else {
+            st.per_pair.insert(key, (now, 1));
         }
-        map.insert(key, (now, 1));
+
+        if ip_active {
+            if let Some((_, ip_count, seen_ids)) = st.per_ip.get_mut(&ip) {
+                *ip_count = ip_count.saturating_add(1);
+                seen_ids.insert(webhook_id);
+            }
+        } else {
+            let mut seen_ids = HashSet::with_capacity(4);
+            seen_ids.insert(webhook_id);
+            st.per_ip.insert(ip, (now, 1, seen_ids));
+        }
         Ok(())
     }
 }
@@ -1287,6 +1344,25 @@ mod tests {
             return Err("3rd call within 60s must 429".into());
         };
         assert_eq!(err.code(), ErrorCode::RateLimited);
+
+        // Single attacker IP spraying 5,000 random webhook UUIDs MUST be capped at MAX_WEBHOOK_KEYS_PER_IP
+        // and MUST NOT exhaust the global map or starve a legitimate second IP.
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut allowed_attacker = 0usize;
+        for _ in 0..5_000 {
+            if rl.check(attacker_ip, Uuid::new_v4()).is_ok() {
+                allowed_attacker += 1;
+            }
+        }
+        assert_eq!(
+            allowed_attacker, MAX_WEBHOOK_KEYS_PER_IP,
+            "single attacker IP must be capped at {MAX_WEBHOOK_KEYS_PER_IP} distinct webhook UUIDs"
+        );
+        assert!(
+            rl.check(legit_ip, Uuid::new_v4()).is_ok(),
+            "legitimate IP must remain completely unaffected after attacker UUID spray"
+        );
 
         let now = Utc::now().timestamp();
         let empty = HeaderMap::new();

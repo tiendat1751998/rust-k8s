@@ -1349,7 +1349,12 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
                     Some(json!({
                         "action_kind": ACTION_APIKEY_CREATE,
                         "target_id": "ci-deploy",
-                        "payload": { "label": "ci-deploy", "expires_at": Value::Null },
+                        "payload": {
+                            "label": "ci-deploy",
+                            "expires_at": Value::Null,
+                            "max_role": "operator",
+                            "allowed_cidrs": Value::Null,
+                        },
                         "reason": "mint ci-deploy key",
                     })),
                 )
@@ -1396,7 +1401,12 @@ async fn dual_hash_grace_rotation_for_agent_token_and_api_key_with_concurrency_a
                     Some(json!({
                         "action_kind": ACTION_APIKEY_CREATE,
                         "target_id": "bob-automation",
-                        "payload": { "label": "bob-automation", "expires_at": Value::Null },
+                        "payload": {
+                            "label": "bob-automation",
+                            "expires_at": Value::Null,
+                            "max_role": "admin",
+                            "allowed_cidrs": Value::Null,
+                        },
                         "reason": "mint bob-automation key",
                     })),
                 )

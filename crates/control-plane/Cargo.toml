@@ -284,3 +284,7 @@ required-features = ["test-support"]
 [[test]]
 name = "stage6_t1_control_plane_hardening_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t1_redteam_remediation_pg16"
+required-features = ["test-support"]

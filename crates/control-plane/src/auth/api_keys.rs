@@ -191,6 +191,8 @@ pub async fn create_api_key(
                     strs.push(net.to_string());
                     nets.push(net);
                 }
+                strs.sort();
+                strs.dedup();
                 (Some(nets), Some(strs))
             }
         };
@@ -220,15 +222,17 @@ pub async fn create_api_key(
     )
     .await?;
 
+    let max_role_str = payload.max_role.map(WorkspaceRole::as_str);
     let approval_sha = canonical_payload_sha256(&serde_json::json!({
         "label": label,
         "expires_at": payload.expires_at.map(|ts| ts.to_rfc3339()),
+        "max_role": max_role_str,
+        "allowed_cidrs": allowed_strs,
     }));
 
     let raw_key = generate_opaque_token("k8s_");
     let token_hash = sha256_hex(&raw_key);
     let key_id = Uuid::new_v4();
-    let max_role_str = payload.max_role.map(WorkspaceRole::as_str);
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(

@@ -200,7 +200,7 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
         }
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -251,11 +251,14 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
         } else if b == b')' {
             tokens.push(SqlTok::RParen);
             i += 1;
-        } else if b.is_ascii_alphabetic() || b == b'_' {
+        } else if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
             let start = i;
             i += 1;
             while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || bytes[i] >= 0x80)
             {
                 i += 1;
             }
@@ -344,7 +347,10 @@ fn parse_dollar_tag(bytes: &[u8], start: usize) -> Result<Option<(usize, &[u8])>
         return Ok(None);
     }
     let mut j = start + 2;
-    while j < bytes.len() && j - start <= 64 {
+    while j < bytes.len() {
+        if j - start > 64 {
+            return Err(bad_in("dollar-quote tag exceeds 64 bytes"));
+        }
         let ch = bytes[j];
         if ch == b'$' {
             return Ok(Some((j + 1, &bytes[start..=j])));
@@ -604,6 +610,8 @@ mod tests {
             "EXPLAIN (ANALYZE) SELECT 1",
             "EXPLAIN (\"analyze\") SELECT 1",
             "EXPLAIN (\"analyse\" true) SELECT 1",
+            "SELECT 1 -- comment\rDROP TABLE users",
+            "EXPLAIN SELECT 1 AS é$a$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- $a$",
             "EXPLAIN SELECT $é$'$é$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
             "SELECT $aé$test$aé$",
             "SELECT U&\"pg_read_\\0066ile\"('/etc/passwd')",
@@ -639,6 +647,12 @@ mod tests {
                 "must reject: {bad_sql}"
             );
         }
+        // 65-char ASCII dollar-quote tag overflow must fail closed (never fall back to Ok(None))!
+        let long_tag = "a".repeat(65);
+        let overflow_sql = format!(
+            "EXPLAIN SELECT ${long_tag}$'${long_tag}$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '"
+        );
+        assert!(validate_pg_readonly_sql(&overflow_sql).is_err());
     }
 
     #[test]

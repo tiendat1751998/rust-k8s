@@ -1690,12 +1690,91 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
         "docker build must NOT run after Dockerfile FROM SSRF/interpolation rejection"
     );
 
-    // 2. Multi-stage Dockerfile parser allows `FROM alpine:3.20 AS build` + `FROM build` + `FROM scratch`.
+    // 2. Multi-stage Dockerfile parser allows `FROM alpine:3.20 AS build` + `FROM build` + `FROM scratch`,
+    //    rejects `# syntax=` / non-`\` `# escape=` directives, and extracts `COPY --from` & `RUN --mount=...from=...`!
     let parsed = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nRUN echo ok\nFROM builder\nFROM scratch\n",
+        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nCOPY --from=0 /a /b\nRUN echo ok\nFROM builder\nFROM scratch\n",
     )
     .unwrap();
     assert_eq!(parsed, vec!["alpine:3.20"]);
+
+    for bad_directive in [
+        "# syntax=169.254.169.254:5000/evil\nFROM alpine:3.20\n",
+        "# escape=`\nFROM alpine:3.20\n",
+    ] {
+        assert!(
+            k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(bad_directive)
+                .is_err(),
+            "must reject directive: {bad_directive}"
+        );
+    }
+
+    let copy_mount_imgs = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
+        "FROM alpine:3.20 AS b\nCOPY --from=169.254.169.254:5000/evil /a /b\nRUN --mount=type=bind,from=169.254.169.254:5000/mnt,source=/,target=/mnt ls\n",
+    )
+    .unwrap();
+    assert!(copy_mount_imgs.contains(&"169.254.169.254:5000/evil".to_owned()));
+    assert!(copy_mount_imgs.contains(&"169.254.169.254:5000/mnt".to_owned()));
+
+    // End-to-end SSRF rejection for COPY --from & # syntax= BEFORE docker build runs!
+    let (bare_copy_ssrf, _w3, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-copy-ssrf",
+        &[(
+            "Dockerfile",
+            "FROM alpine:3.20\nCOPY --from=169.254.169.254:5000/evil /a /b\n",
+        )],
+    );
+    let (bare_syntax, _w4, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-syntax",
+        &[(
+            "Dockerfile",
+            "# syntax=169.254.169.254:5000/evil\nFROM alpine:3.20\n",
+        )],
+    );
+    for (slug, repo) in [
+        ("df-copy-ssrf", &bare_copy_ssrf),
+        ("df-syntax", &bare_syntax),
+    ] {
+        let resp = disp
+            .handle_command(
+                32,
+                AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+                    release_id: Uuid::new_v4(),
+                    slug: slug.to_owned(),
+                    repo_url: repo.to_string_lossy().into_owned(),
+                    branch: "main".to_owned(),
+                    pinned_commit_sha: None,
+                    build_kind: DeployBuildKind::Dockerfile,
+                    dockerfile_path: Some("Dockerfile".to_owned()),
+                    build_context_dir: Some(".".to_owned()),
+                    compose_path: None,
+                    allow_bind_mounts: false,
+                    target_port: None,
+                    host_port: None,
+                    build_args: BTreeMap::new(),
+                    env_vars: Vec::new(),
+                    deploy_username: None,
+                    deploy_token: None,
+                    registries: Vec::new(),
+                    timeout_secs: Some(30),
+                })),
+                tx.clone(),
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput | ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "expected Dockerfile directive/COPY --from rejection for {slug}, got {resp:?}"
+        );
+    }
+    assert!(!invoked.exists());
 
     // 3. GitDeployRollback with replace_env=true & target_port=None preserves existing port bindings!
     let prev_tag = format!("{DEPLOY_IMAGE_PREFIX}port-app:111122223333");

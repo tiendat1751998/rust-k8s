@@ -455,11 +455,13 @@ fn is_never_allowed_db_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn enforce_query_output_frame_cap(out: &mut DbQueryOutput) {
-    while serde_json::to_vec(out)
-        .map(|b| b.len())
-        .unwrap_or(usize::MAX)
-        > MAX_DB_OPS_RESPONSE_FRAME_BYTES
-    {
+    for _ in 0..64 {
+        let Ok(encoded) = serde_json::to_vec(out) else {
+            break;
+        };
+        if encoded.len() <= MAX_DB_OPS_RESPONSE_FRAME_BYTES {
+            break;
+        }
         out.truncated = true;
         if let Some(ref mut raw) = out.raw_output
             && raw.len() > 256
@@ -474,8 +476,7 @@ pub(crate) fn enforce_query_output_frame_cap(out: &mut DbQueryOutput) {
             out.row_count = out.rows.len();
             continue;
         }
-        if let Some(ref mut raw) = out.raw_output {
-            raw.clear();
+        if out.raw_output.take().is_some() {
             continue;
         }
         break;

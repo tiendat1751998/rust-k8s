@@ -83,6 +83,8 @@ fn build_redis_env(ctx: &DbExecCtx<'_>) -> Vec<(String, Zeroizing<String>)> {
             "REDISCLI_AUTH".to_owned(),
             Zeroizing::new(pw.expose_secret().to_owned()),
         ));
+    } else if ctx.target.access_mode == DbAccessMode::DockerContainer {
+        env.push(("REDISCLI_AUTH".to_owned(), Zeroizing::new(String::new())));
     }
     env
 }

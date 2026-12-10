@@ -420,7 +420,7 @@ fn is_sensitive_build_arg_value(val: &str) -> bool {
         "Bearer ",
         "Basic ",
     ];
-    PREFIXES.iter().any(|p| t.starts_with(p))
+    PREFIXES.iter().any(|p| t.starts_with(p)) || crate::InStreamRedactor::redact_str(val) != val
 }
 
 impl GitDeployBuildRequest {
@@ -690,14 +690,23 @@ mod tests {
             .is_err()
         );
         let fake_bearer = format!("{}{}", concat!("Bea", "rer "), "synthetic_val_99");
-        assert!(
-            mk_req(
-                BTreeMap::from([("BUILD_MODE".to_owned(), fake_bearer)]),
-                Vec::new()
-            )
-            .validate()
-            .is_err()
+        let fake_dsn = format!(
+            "{}://{}:{}@db.internal:5432/app",
+            "postgres",
+            "appuser",
+            concat!("synth_dsn_", "pw_4455")
         );
+        let fake_lower_bearer = format!("{}{}", concat!("bea", "rer "), "synthetic_tok_77");
+        for bad_val in [fake_bearer, fake_dsn, fake_lower_bearer] {
+            assert!(
+                mk_req(
+                    BTreeMap::from([("BUILD_MODE".to_owned(), bad_val)]),
+                    Vec::new()
+                )
+                .validate()
+                .is_err()
+            );
+        }
         assert!(
             mk_req(
                 BTreeMap::from([("APP_ENV".to_owned(), "prod".to_owned())]),

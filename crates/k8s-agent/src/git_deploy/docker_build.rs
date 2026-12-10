@@ -1,4 +1,4 @@
-//! Shell-free `docker build` and hardened Compose v2 deploy with RAII `0600` `.env` & `DOCKER_CONFIG`.
+//! Shell-free `docker build` and hardened Compose v2 deploy with RAII `0600` `.env` & `0700` `DOCKER_CONFIG`/`HOME`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -117,81 +117,171 @@ impl Drop for TempEnvFileGuard {
     }
 }
 
-struct TempDockerConfigDir(PathBuf);
+fn create_dir_0700(path: &Path, ctx: &str) -> Result<(), Box<AgentResponse>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(DEPLOY_DIR_MODE)
+            .create(path)
+            .map_err(|e| io_err(ctx, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = DEPLOY_DIR_MODE;
+        fs::create_dir(path).map_err(|e| io_err(ctx, e))?;
+    }
+    Ok(())
+}
+
+fn write_docker_config_json_0600(
+    docker_dir: &Path,
+    registries: &[EphemeralRegistryAuth],
+) -> Result<(), Box<AgentResponse>> {
+    let mut auths = Map::new();
+    for reg in registries {
+        let user = reg.username.as_deref().unwrap_or("");
+        let pair = Zeroizing::new(format!("{user}:{}", reg.secret.as_str()));
+        let enc = Zeroizing::new(B64.encode(pair.as_bytes()));
+        let mut entry = Map::new();
+        entry.insert("auth".to_owned(), Value::String(enc.as_str().to_owned()));
+        auths.insert(reg.server_address.clone(), Value::Object(entry));
+    }
+    let mut root = Map::new();
+    root.insert("auths".to_owned(), Value::Object(auths));
+    let payload = Zeroizing::new(serde_json::to_vec(&Value::Object(root)).map_err(|e| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("serializing docker config failed: {e}"),
+        })
+    })?);
+
+    let cfg_path = docker_dir.join("config.json");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(DEPLOY_SECRET_FILE_MODE);
+    }
+    let mut file = opts
+        .open(&cfg_path)
+        .map_err(|e| io_err("creating ephemeral docker config.json", e))?;
+    file.write_all(&payload)
+        .map_err(|e| io_err("writing ephemeral docker config.json", e))?;
+    file.flush()
+        .map_err(|e| io_err("flushing ephemeral docker config.json", e))?;
+    file.sync_all()
+        .map_err(|e| io_err("syncing ephemeral docker config.json", e))?;
+    Ok(())
+}
+
+fn cleanup_temp_docker_dir(root: &Path) {
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(err) = fs::remove_file(root.join("docker").join("config.json"))
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(error = %err, "cleanup temp docker config.json failed");
+    }
+    if let Err(err) = fs::remove_dir_all(root)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(error = %err, "cleanup temp DOCKER_CONFIG dir failed");
+    }
+}
+
+/// Ephemeral `0700` per-invocation Docker home/config/cache directory inside `apps_dir`, wiped on cleanup/Drop.
+struct TempDockerConfigDir {
+    root: PathBuf,
+    cleaned: bool,
+}
 
 impl TempDockerConfigDir {
     fn create(
         parent_dir: &Path,
         registries: &[EphemeralRegistryAuth],
     ) -> Result<Self, Box<AgentResponse>> {
-        let dir_path = parent_dir.join(format!(".deploy-docker-cfg-{}", Uuid::new_v4()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .mode(DEPLOY_DIR_MODE)
-                .create(&dir_path)
-                .map_err(|e| io_err("creating ephemeral DOCKER_CONFIG dir", e))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = DEPLOY_DIR_MODE;
-            fs::create_dir(&dir_path).map_err(|e| io_err("creating ephemeral DOCKER_CONFIG", e))?;
-        }
-        let guard = Self(dir_path.clone());
+        ensure_dir_0700_no_symlink(parent_dir, "AGENT_DEPLOY_APPS_DIR")?;
+        let root = parent_dir.join(format!(".deploy-docker-cfg-{}", Uuid::new_v4()));
+        create_dir_0700(&root, "creating ephemeral docker work root")?;
+        let guard = Self {
+            root,
+            cleaned: false,
+        };
+        create_dir_0700(&guard.home_dir(), "creating ephemeral docker HOME dir")?;
+        create_dir_0700(
+            &guard.xdg_config_dir(),
+            "creating ephemeral docker XDG_CONFIG_HOME dir",
+        )?;
+        create_dir_0700(
+            &guard.xdg_cache_dir(),
+            "creating ephemeral docker XDG_CACHE_HOME dir",
+        )?;
+        let docker_dir = guard.docker_config_dir();
+        create_dir_0700(&docker_dir, "creating ephemeral DOCKER_CONFIG dir")?;
 
-        let mut auths = Map::new();
-        for reg in registries {
-            let user = reg.username.as_deref().unwrap_or("");
-            let pair = Zeroizing::new(format!("{user}:{}", reg.secret.as_str()));
-            let enc = Zeroizing::new(B64.encode(pair.as_bytes()));
-            let mut entry = Map::new();
-            entry.insert("auth".to_owned(), Value::String(enc.as_str().to_owned()));
-            auths.insert(reg.server_address.clone(), Value::Object(entry));
+        if !registries.is_empty() {
+            write_docker_config_json_0600(&docker_dir, registries)?;
         }
-        let mut root = Map::new();
-        root.insert("auths".to_owned(), Value::Object(auths));
-        let payload = Zeroizing::new(serde_json::to_vec(&Value::Object(root)).map_err(|e| {
-            Box::new(AgentResponse::Error {
-                code: ErrorCode::InternalError,
-                message: format!("serializing docker config failed: {e}"),
-            })
-        })?);
-
-        let cfg_path = dir_path.join("config.json");
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(DEPLOY_SECRET_FILE_MODE);
-        }
-        let mut file = opts
-            .open(&cfg_path)
-            .map_err(|e| io_err("creating ephemeral docker config.json", e))?;
-        file.write_all(&payload)
-            .map_err(|e| io_err("writing ephemeral docker config.json", e))?;
-        file.sync_all()
-            .map_err(|e| io_err("syncing ephemeral docker config.json", e))?;
         Ok(guard)
     }
 
-    fn path(&self) -> &Path {
-        &self.0
+    fn home_dir(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn xdg_config_dir(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    fn xdg_cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    fn docker_config_dir(&self) -> PathBuf {
+        self.root.join("docker")
+    }
+
+    fn env_vars(&self) -> Vec<(String, Zeroizing<String>)> {
+        vec![
+            (
+                "DOCKER_CONFIG".to_owned(),
+                Zeroizing::new(self.docker_config_dir().to_string_lossy().into_owned()),
+            ),
+            (
+                "HOME".to_owned(),
+                Zeroizing::new(self.home_dir().to_string_lossy().into_owned()),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                Zeroizing::new(self.xdg_config_dir().to_string_lossy().into_owned()),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                Zeroizing::new(self.xdg_cache_dir().to_string_lossy().into_owned()),
+            ),
+        ]
+    }
+
+    /// Removes the ephemeral `0700` docker work/home/config directory off the Tokio runtime.
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        let root = std::mem::take(&mut self.root);
+        if let Err(join_err) =
+            tokio::task::spawn_blocking(move || cleanup_temp_docker_dir(&root)).await
+        {
+            tracing::debug!(error = %join_err, "async temp docker work dir cleanup join failed");
+        }
     }
 }
 
 impl Drop for TempDockerConfigDir {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_file(self.0.join("config.json"))
-            && err.kind() != ErrorKind::NotFound
-        {
-            tracing::debug!(error = %err, "cleanup temp docker config.json failed");
-        }
-        if let Err(err) = fs::remove_dir_all(&self.0)
-            && err.kind() != ErrorKind::NotFound
-        {
-            tracing::debug!(error = %err, "cleanup temp DOCKER_CONFIG dir failed");
+        if !self.cleaned {
+            self.cleaned = true;
+            cleanup_temp_docker_dir(&self.root);
         }
     }
 }
@@ -261,22 +351,15 @@ pub(crate) async fn build_dockerfile_image(
 
     let apps_dir = cfg.apps_dir.clone();
     let regs_owned = registries.to_vec();
-    let docker_cfg = if !regs_owned.is_empty() {
-        Some(
-            tokio::task::spawn_blocking(move || {
-                TempDockerConfigDir::create(&apps_dir, &regs_owned)
-            })
+    let docker_cfg =
+        tokio::task::spawn_blocking(move || TempDockerConfigDir::create(&apps_dir, &regs_owned))
             .await
             .map_err(|e| {
                 Box::new(AgentResponse::Error {
                     code: ErrorCode::InternalError,
                     message: format!("docker config join failed: {e}"),
                 })
-            })??,
-        )
-    } else {
-        None
-    };
+            })??;
 
     let mut args = vec![
         "build".to_owned(),
@@ -291,13 +374,7 @@ pub(crate) async fn build_dockerfile_image(
     }
     args.push(context_abs.to_string_lossy().into_owned());
 
-    let mut extra_env = Vec::new();
-    if let Some(ref dc) = docker_cfg {
-        extra_env.push((
-            "DOCKER_CONFIG".to_owned(),
-            Zeroizing::new(dc.path().to_string_lossy().into_owned()),
-        ));
-    }
+    let extra_env = docker_cfg.env_vars();
     let build_budget = remaining_before_deadline(deadline, "docker build")?;
     let out = run_command_bounded(
         docker_program(cfg),
@@ -309,7 +386,7 @@ pub(crate) async fn build_dockerfile_image(
         Some(docker_sock_path),
     )
     .await;
-    drop(docker_cfg);
+    docker_cfg.cleanup().await;
 
     let out = out?;
     let scrubbed = scrub_deploy_text(&combine_logs(&out.stdout, &out.stderr), secrets);
@@ -429,11 +506,7 @@ pub(crate) async fn deploy_compose_from_clone(
         clean_dir_contents_no_symlinks(&app_dir)?;
         copy_tree_no_symlinks(&src_dir, &app_dir)?;
         let env_guard = TempEnvFileGuard::write_0600(&app_dir, &env_owned)?;
-        let docker_cfg = if !regs_owned.is_empty() {
-            Some(TempDockerConfigDir::create(&apps_dir, &regs_owned)?)
-        } else {
-            None
-        };
+        let docker_cfg = TempDockerConfigDir::create(&apps_dir, &regs_owned)?;
         Ok::<_, Box<AgentResponse>>((app_dir, env_guard, docker_cfg))
     })
     .await
@@ -458,13 +531,7 @@ pub(crate) async fn deploy_compose_from_clone(
         "-d".to_owned(),
         "--build".to_owned(),
     ];
-    let mut extra_env = Vec::new();
-    if let Some(ref dc) = docker_cfg {
-        extra_env.push((
-            "DOCKER_CONFIG".to_owned(),
-            Zeroizing::new(dc.path().to_string_lossy().into_owned()),
-        ));
-    }
+    let extra_env = docker_cfg.env_vars();
 
     let compose_budget = remaining_before_deadline(deadline, "docker compose")?;
     let out = run_command_bounded(
@@ -478,9 +545,9 @@ pub(crate) async fn deploy_compose_from_clone(
     )
     .await;
 
-    // Unlink `.env` and ephemeral `DOCKER_CONFIG` immediately on completion or error.
+    // Unlink `.env` and ephemeral `DOCKER_CONFIG`/home dirs immediately on completion or error.
     drop(env_guard);
-    drop(docker_cfg);
+    docker_cfg.cleanup().await;
 
     let out = out?;
     let scrubbed = scrub_deploy_text(&combine_logs(&out.stdout, &out.stderr), secrets);

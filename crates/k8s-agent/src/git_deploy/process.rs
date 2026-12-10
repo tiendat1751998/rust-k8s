@@ -182,7 +182,7 @@ pub(crate) async fn run_command_bounded(
         cmd.env("TEMP", &td);
         cmd.env("TMP", &td);
     }
-    #[cfg(not(unix))]
+    #[cfg(not(windows))]
     let _ = cfg;
 
     for (k, v) in extra_env {

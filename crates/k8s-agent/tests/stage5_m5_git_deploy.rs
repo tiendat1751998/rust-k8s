@@ -1592,11 +1592,14 @@ fn main() {
     let leftovers: Vec<_> = fs::read_dir(&apps_dir)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".clone-"))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".clone-") || n.starts_with(".deploy-docker-cfg-")
+        })
         .collect();
     assert!(
         leftovers.is_empty(),
-        "ephemeral clone dir must be removed after timeout: {leftovers:?}"
+        "ephemeral clone/docker work dirs must be removed after timeout: {leftovers:?}"
     );
 }
 
@@ -1854,4 +1857,268 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
         "rollback with replace_env=true and target_port=None must preserve PortBindings: {:?}",
         active.host_config
     );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn class1_docker_build_and_compose_receive_writable_ephemeral_home_and_docker_config_even_without_registries()
+ {
+    let tmp = TempDirGuard::new("m5_git_docker_home");
+    let apps_dir = tmp.path().join("apps");
+    let repos_dir = tmp.path().join("repos");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let (bare_df, _w1, sha_df) = init_bare_git_repo(
+        &repos_dir,
+        "df-no-reg",
+        &[("Dockerfile", "FROM alpine:3.20\nEXPOSE 8080\n")],
+    );
+    let (bare_comp, _w2, _sha_comp) = init_bare_git_repo(
+        &repos_dir,
+        "comp-no-reg",
+        &[(
+            "docker-compose.yml",
+            "services:\n  web:\n    image: nginx:1.27\n",
+        )],
+    );
+
+    let expected_tag = format!("{DEPLOY_IMAGE_PREFIX}df-no-reg:{}", &sha_df[..12]);
+    let (docker_addr, docker_state) = spawn_loopback_docker().await;
+    docker_state
+        .lock()
+        .unwrap()
+        .images
+        .push(expected_tag.clone());
+
+    let capture_file = tmp.path().join("docker_env_capture.txt");
+    let shim_src = format!(
+        r#"
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+fn main() {{
+    let mut lines = Vec::new();
+    for key in ["DOCKER_CONFIG", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {{
+        let val = env::var(key).unwrap_or_default();
+        let writable = if val.is_empty() {{
+            false
+        }} else {{
+            let probe = PathBuf::from(&val).join("probe.tmp");
+            fs::write(&probe, "ok").is_ok()
+        }};
+        lines.push(format!("{{key}}={{val}}"));
+        lines.push(format!("{{key}}_WRITABLE={{writable}}"));
+    }}
+    let dc = env::var("DOCKER_CONFIG").unwrap_or_default();
+    let cfg_path = PathBuf::from(&dc).join("config.json");
+    let has_cfg = !dc.is_empty() && cfg_path.is_file();
+    lines.push(format!("HAS_CONFIG_JSON={{has_cfg}}"));
+    if has_cfg {{
+        let body = fs::read_to_string(&cfg_path).unwrap_or_default();
+        lines.push(format!("CONFIG_JSON={{body}}"));
+    }}
+    fs::write(r"{}", lines.join("\n")).unwrap();
+    println!("docker shim ok");
+}}
+"#,
+        capture_file.display()
+    );
+    let docker_shim = compile_rust_shim(&bin_dir, "fake_docker_env_check", &shim_src);
+
+    let docker_ops = DockerOps::connect_http_for_tests(
+        &format!("http://{docker_addr}"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let cfg = agent_cfg_git_deploy(&apps_dir, true, "", &[]);
+    let dispatcher = AgentDispatcher::from_config_with_docker(&cfg, docker_ops)
+        .with_git_deploy_overrides(
+            None,
+            Some(docker_shim.to_string_lossy().into_owned()),
+            Some(repos_dir.clone()),
+            None,
+        );
+    let (tx, _rx) = mpsc::channel(4);
+
+    let apps_dir_canon = fs::canonicalize(&apps_dir).unwrap();
+    let assert_ephemeral_env = |label: &str,
+                                expect_config_json: bool,
+                                expected_auth: Option<&str>| {
+        let raw = fs::read_to_string(&capture_file).unwrap();
+        let kv: HashMap<&str, &str> = raw.lines().filter_map(|l| l.split_once('=')).collect();
+        let mut seen_paths = Vec::new();
+        for key in ["DOCKER_CONFIG", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+            let val = kv.get(key).copied().unwrap_or("");
+            assert!(
+                !val.is_empty(),
+                "{label}: {key} must be set inside apps_dir (got empty); dump:\n{raw}"
+            );
+            let writable_key = format!("{key}_WRITABLE");
+            assert_eq!(
+                kv.get(writable_key.as_str()).copied(),
+                Some("true"),
+                "{label}: {key}='{val}' must exist and be writable; dump:\n{raw}"
+            );
+            let p = PathBuf::from(val);
+            assert!(
+                p.starts_with(&apps_dir) || p.starts_with(&apps_dir_canon),
+                "{label}: {key}='{val}' must be inside apps_dir '{}'",
+                apps_dir.display()
+            );
+            assert!(
+                !p.exists(),
+                "{label}: ephemeral {key}='{val}' must be wiped on Drop after command exits"
+            );
+            seen_paths.push(p);
+        }
+        // All 4 subdirs must be distinct paths under the same ephemeral work root.
+        let unique: std::collections::BTreeSet<_> = seen_paths.iter().collect();
+        assert_eq!(
+            unique.len(),
+            4,
+            "{label}: DOCKER_CONFIG/HOME/XDG_CONFIG_HOME/XDG_CACHE_HOME must be distinct subdirs: {seen_paths:?}"
+        );
+        assert_eq!(
+            kv.get("HAS_CONFIG_JSON").copied(),
+            Some(if expect_config_json { "true" } else { "false" }),
+            "{label}: unexpected HAS_CONFIG_JSON; dump:\n{raw}"
+        );
+        if let Some(auth_sub) = expected_auth {
+            let cfg_body = kv.get("CONFIG_JSON").copied().unwrap_or("");
+            assert!(
+                cfg_body.contains(auth_sub),
+                "{label}: config.json must carry registry auth '{auth_sub}', got: {cfg_body}"
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&apps_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(".deploy-docker-cfg-") || n.starts_with(".clone-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{label}: ephemeral dirs must be wiped on Drop, found: {leftovers:?}"
+        );
+    };
+
+    // 1. Dockerfile build with empty registries -> writable DOCKER_CONFIG/HOME/XDG_* inside apps_dir.
+    let resp_df = dispatcher
+        .handle_command(
+            40,
+            AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+                release_id: Uuid::new_v4(),
+                slug: "df-no-reg".to_owned(),
+                repo_url: bare_df.to_string_lossy().into_owned(),
+                branch: "main".to_owned(),
+                pinned_commit_sha: None,
+                build_kind: DeployBuildKind::Dockerfile,
+                dockerfile_path: Some("Dockerfile".to_owned()),
+                build_context_dir: Some(".".to_owned()),
+                compose_path: None,
+                allow_bind_mounts: false,
+                target_port: Some(8080),
+                host_port: None,
+                build_args: BTreeMap::new(),
+                env_vars: Vec::new(),
+                deploy_username: None,
+                deploy_token: None,
+                registries: Vec::new(),
+                timeout_secs: Some(60),
+            })),
+            tx.clone(),
+        )
+        .await;
+    assert!(
+        matches!(
+            resp_df,
+            AgentResponse::GitDeployResult(ref o) if o.status == DeployReleaseStatus::Succeeded
+        ),
+        "expected Dockerfile build Succeeded, got {resp_df:?}"
+    );
+    assert_ephemeral_env("dockerfile-empty-registries", false, None);
+
+    // 2. Compose deploy with empty registries -> writable DOCKER_CONFIG/HOME/XDG_* inside apps_dir.
+    let resp_comp = dispatcher
+        .handle_command(
+            41,
+            AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+                release_id: Uuid::new_v4(),
+                slug: "comp-no-reg".to_owned(),
+                repo_url: bare_comp.to_string_lossy().into_owned(),
+                branch: "main".to_owned(),
+                pinned_commit_sha: None,
+                build_kind: DeployBuildKind::Compose,
+                dockerfile_path: None,
+                build_context_dir: None,
+                compose_path: Some("docker-compose.yml".to_owned()),
+                allow_bind_mounts: false,
+                target_port: None,
+                host_port: None,
+                build_args: BTreeMap::new(),
+                env_vars: Vec::new(),
+                deploy_username: None,
+                deploy_token: None,
+                registries: Vec::new(),
+                timeout_secs: Some(60),
+            })),
+            tx.clone(),
+        )
+        .await;
+    assert!(
+        matches!(
+            resp_comp,
+            AgentResponse::GitDeployResult(ref o) if o.status == DeployReleaseStatus::Succeeded
+        ),
+        "expected Compose deploy Succeeded, got {resp_comp:?}"
+    );
+    assert_ephemeral_env("compose-empty-registries", false, None);
+
+    // 3. Compose deploy WITH registry auth -> config.json written inside same DOCKER_CONFIG + wiped on Drop.
+    let reg_secret = synthetic_reg_secret_value();
+    let expected_b64 = B64.encode(format!("bot:{reg_secret}").as_bytes());
+    let resp_reg = dispatcher
+        .handle_command(
+            42,
+            AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+                release_id: Uuid::new_v4(),
+                slug: "comp-no-reg".to_owned(),
+                repo_url: bare_comp.to_string_lossy().into_owned(),
+                branch: "main".to_owned(),
+                pinned_commit_sha: None,
+                build_kind: DeployBuildKind::Compose,
+                dockerfile_path: None,
+                build_context_dir: None,
+                compose_path: Some("docker-compose.yml".to_owned()),
+                allow_bind_mounts: false,
+                target_port: None,
+                host_port: None,
+                build_args: BTreeMap::new(),
+                env_vars: Vec::new(),
+                deploy_username: None,
+                deploy_token: None,
+                registries: vec![EphemeralRegistryAuth {
+                    server_address: "ghcr.io".to_owned(),
+                    username: Some("bot".to_owned()),
+                    secret: zeroize::Zeroizing::new(reg_secret),
+                    tls_verify: true,
+                }],
+                timeout_secs: Some(60),
+            })),
+            tx,
+        )
+        .await;
+    assert!(
+        matches!(
+            resp_reg,
+            AgentResponse::GitDeployResult(ref o) if o.status == DeployReleaseStatus::Succeeded
+        ),
+        "expected Compose with registry auth Succeeded, got {resp_reg:?}"
+    );
+    assert_ephemeral_env("compose-with-registry", true, Some(&expected_b64));
 }

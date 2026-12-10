@@ -627,6 +627,17 @@ pub async fn update_registry(
         None => cur_user.clone(),
     };
 
+    if !cur_addr.eq_ignore_ascii_case(&final_addr)
+        && cur_enc.is_some()
+        && req.secret.is_none()
+        && !req.clear_credentials
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing container registry server_address while preserving existing credentials is forbidden; supply a new secret or set clear_credentials=true",
+        ));
+    }
+
     let requires_privileged_gate = !final_tls
         || final_addr != cur_addr
         || final_user != cur_user
@@ -665,6 +676,38 @@ pub async fn update_registry(
     };
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = sqlx::query(
+        "SELECT server_address, (credentials_enc IS NOT NULL) AS has_creds \
+         FROM container_registries WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked_row) = locked else {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "registry update not-found rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            "container registry not found",
+        ));
+    };
+    let locked_addr: String = locked_row.try_get("server_address")?;
+    let locked_has_creds: bool = locked_row.try_get("has_creds")?;
+    if !locked_addr.eq_ignore_ascii_case(&final_addr)
+        && locked_has_creds
+        && req.secret.is_none()
+        && !req.clear_credentials
+    {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "registry update origin-guard rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing container registry server_address while preserving existing credentials is forbidden; supply a new secret or set clear_credentials=true",
+        ));
+    }
     let update_sql = format!(
         "UPDATE container_registries \
          SET name = $3, server_address = $4, username = $5, credentials_enc = $6, \

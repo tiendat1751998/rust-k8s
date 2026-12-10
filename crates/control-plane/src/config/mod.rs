@@ -39,6 +39,7 @@ use crate::inventory::HeartbeatTiming;
 
 pub const DEFAULT_LOG_FILTER: &str = "info,control_plane=info";
 pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+pub const GITOPS_WEBHOOK_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MASTER_KEY_BYTES: usize = 32;
 const MASTER_KEY_HEX_LEN: usize = MASTER_KEY_BYTES * 2;
 
@@ -166,6 +167,8 @@ pub struct AppConfig {
     pub script_runner: ScriptRunnerConfig,
     pub deploy: DeployConfig,
     pub telegram_webhook_secret_token: Option<SecretString>,
+    pub gitops_webhook_rate_limit_per_min: u32,
+    pub gitops_webhook_replay_ttl: Duration,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -371,6 +374,11 @@ impl fmt::Debug for AppConfig {
             .field("audit_siem_endpoint_url", &self.audit_siem_endpoint_url)
             .field("audit_siem_flush_interval", &self.audit_siem_flush_interval)
             .field(
+                "gitops_webhook_rate_limit_per_min",
+                &self.gitops_webhook_rate_limit_per_min,
+            )
+            .field("gitops_webhook_replay_ttl", &self.gitops_webhook_replay_ttl)
+            .field(
                 "audit_chain_hmac_key",
                 &self.audit_chain_hmac_key.as_ref().map(|_| "[REDACTED]"),
             )
@@ -455,6 +463,15 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
             "TELEGRAM_WEBHOOK_SECRET_TOKEN must be 1..=256 printable characters"
         );
     }
+    let gitops_webhook_rate_limit_per_min =
+        parse_range(map, "GITOPS_WEBHOOK_RATE_LIMIT_PER_MIN", 30_u32, 1, 600)?;
+    let gitops_webhook_replay_ttl = Duration::from_secs(parse_range(
+        map,
+        "GITOPS_WEBHOOK_REPLAY_TTL_SECS",
+        600_u64,
+        60,
+        86_400,
+    )?);
 
     Ok(AppConfig {
         log_filter: parse_non_empty_default(map, "RUST_LOG", DEFAULT_LOG_FILTER),
@@ -509,6 +526,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         script_runner,
         deploy,
         telegram_webhook_secret_token,
+        gitops_webhook_rate_limit_per_min,
+        gitops_webhook_replay_ttl,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
         #[cfg(any(test, feature = "test-support"))]
@@ -828,6 +847,30 @@ mod tests {
         assert_eq!(defaults.auth.oidc_http_timeout, Duration::from_secs(8));
         assert_eq!(defaults.auth.api_key_max_ttl_days, 365);
         assert_eq!(defaults.auth.step_up_ttl_secs, 30);
+        assert_eq!(defaults.gitops_webhook_rate_limit_per_min, 30);
+        assert_eq!(defaults.gitops_webhook_replay_ttl, Duration::from_secs(600));
+        assert!(
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_RATE_LIMIT_PER_MIN", "0")).is_err()
+        );
+        assert!(
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_RATE_LIMIT_PER_MIN", "601"))
+                .is_err()
+        );
+        assert!(
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_REPLAY_TTL_SECS", "59")).is_err()
+        );
+        assert!(
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_REPLAY_TTL_SECS", "86401")).is_err()
+        );
+        let custom_rl =
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_RATE_LIMIT_PER_MIN", "12")).unwrap();
+        assert_eq!(custom_rl.gitops_webhook_rate_limit_per_min, 12);
+        let custom_ttl =
+            AppConfig::from_vars(with_override("GITOPS_WEBHOOK_REPLAY_TTL_SECS", "900")).unwrap();
+        assert_eq!(
+            custom_ttl.gitops_webhook_replay_ttl,
+            Duration::from_secs(900)
+        );
         assert_eq!(defaults.auth.ws_ticket_ttl_secs, 30);
         assert_eq!(defaults.auth.mfa_challenge_ttl_secs, 300);
         assert_eq!(defaults.auth.mfa_enroll_ttl_secs, 600);

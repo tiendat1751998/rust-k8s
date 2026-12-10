@@ -195,6 +195,7 @@ pub struct AppState {
     pub script_run_sem: Arc<Semaphore>,
     pub helm_repo_fetch_sem: Arc<Semaphore>,
     pub deploy_sem: Arc<Semaphore>,
+    pub gitops_rl: Arc<automation::gitops::GitopsWebhookRateLimiter>,
 }
 
 impl AppState {
@@ -280,6 +281,10 @@ impl AppState {
         ));
         let helm_repo_fetch_sem = Arc::new(Semaphore::new(HELM_REPO_FETCH_MAX_CONCURRENCY));
         let deploy_sem = Arc::new(Semaphore::new(config.deploy.max_concurrent_builds.max(1)));
+        let gitops_rl = Arc::new(automation::gitops::GitopsWebhookRateLimiter::new(
+            config.gitops_webhook_rate_limit_per_min,
+            config::GITOPS_WEBHOOK_RATE_LIMIT_WINDOW,
+        ));
         Ok(Self {
             pool,
             config,
@@ -307,6 +312,7 @@ impl AppState {
             script_run_sem,
             helm_repo_fetch_sem,
             deploy_sem,
+            gitops_rl,
         })
     }
 }

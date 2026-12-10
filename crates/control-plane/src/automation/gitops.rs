@@ -1,5 +1,10 @@
 //! HMAC-SHA256 authenticated GitOps webhooks with optional 4-Eyes gate & playbook dispatch (`M6-A`).
 
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
@@ -31,9 +36,11 @@ use crate::automation::playbooks::{PLAYBOOK_COLUMNS, PlaybookDto, row_to_playboo
 use crate::automation::settings::EffectiveWorkspacePolicy;
 use crate::backups::BackupTriggerKind;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::http::probes::GitopsRejectReason;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -41,8 +48,120 @@ type HmacSha256 = Hmac<Sha256>;
 const ACTION_GITOPS_CREATE_WEBHOOK: &str = "gitops.create_webhook";
 const ENVELOPE_DOMAIN_GITOPS_SECRET: &str = "gitops.webhook_secret";
 const MAX_GITOPS_INGEST_BODY_BYTES: usize = 64 * 1024;
+const MAX_GITOPS_RL_ENTRIES: usize = 4_096;
+const MAX_GITOPS_RL_IPS: usize = 4_096;
+const MAX_WEBHOOK_KEYS_PER_IP: usize = 16;
+const MAX_GITOPS_DELIVERY_ID_LEN: usize = 128;
+const GITOPS_TIMESTAMP_MAX_SKEW_SECS: u64 = 300;
 const HEADER_X_HUB_SIGNATURE_256: &str = "x-hub-signature-256";
 const HEADER_X_K8SAGENTS_SIGNATURE_256: &str = "x-k8sagents-signature-256";
+const HEADER_X_K8SAGENTS_TIMESTAMP: &str = "x-k8sagents-timestamp";
+const HEADER_X_WEBHOOK_TIMESTAMP: &str = "x-webhook-timestamp";
+const HEADER_X_GITHUB_DELIVERY: &str = "x-github-delivery";
+const HEADER_X_GITLAB_EVENT_UUID: &str = "x-gitlab-event-uuid";
+const HEADER_X_K8SAGENTS_DELIVERY: &str = "x-k8sagents-delivery";
+
+#[derive(Debug, Default)]
+struct GitopsRlState {
+    per_ip: HashMap<IpAddr, (Instant, u32, HashSet<Uuid>)>,
+    per_pair: HashMap<(IpAddr, Uuid), (Instant, u32)>,
+}
+
+/// Bounded per-replica pre-DB in-memory shield against unauthenticated GitOps webhook floods.
+/// Enforces per-IP aggregate and distinct-webhook-ID caps BEFORE touching the `(ip, webhook_id)` map
+/// so a single IP blasting random webhook UUIDs cannot starve legitimate IPs.
+#[derive(Debug)]
+pub struct GitopsWebhookRateLimiter {
+    state: Mutex<GitopsRlState>,
+    limit_per_min: u32,
+    window: Duration,
+}
+
+impl GitopsWebhookRateLimiter {
+    pub fn new(limit_per_min: u32, window: Duration) -> Self {
+        Self {
+            state: Mutex::new(GitopsRlState::default()),
+            limit_per_min: limit_per_min.max(1),
+            window,
+        }
+    }
+
+    pub fn check(&self, ip: IpAddr, webhook_id: Uuid) -> Result<(), AppError> {
+        let retry_secs = self.window.as_secs().max(1);
+        let Ok(mut st) = self.state.lock() else {
+            return Err(AppError::rate_limited(retry_secs));
+        };
+        let now = Instant::now();
+        let per_ip_limit = self.limit_per_min.saturating_mul(4).max(60);
+
+        // 1. Check per-IP aggregate cap & distinct webhook-ID cap BEFORE inserting into `per_pair`.
+        let ip_active = if let Some((ip_start, ip_count, seen_ids)) = st.per_ip.get(&ip) {
+            if now.duration_since(*ip_start) < self.window {
+                if *ip_count >= per_ip_limit {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+                if !seen_ids.contains(&webhook_id) && seen_ids.len() >= MAX_WEBHOOK_KEYS_PER_IP {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            if st.per_ip.len() >= MAX_GITOPS_RL_IPS {
+                st.per_ip
+                    .retain(|_, (ts, _, _)| now.duration_since(*ts) < self.window);
+                if st.per_ip.len() >= MAX_GITOPS_RL_IPS {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+            }
+            false
+        };
+
+        // 2. Check per-(ip, webhook_id) bucket against `limit_per_min`.
+        let key = (ip, webhook_id);
+        let pair_active = if let Some((win_start, count)) = st.per_pair.get(&key) {
+            if now.duration_since(*win_start) < self.window {
+                if *count >= self.limit_per_min {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            if st.per_pair.len() >= MAX_GITOPS_RL_ENTRIES {
+                st.per_pair
+                    .retain(|_, (ts, _)| now.duration_since(*ts) < self.window);
+                if st.per_pair.len() >= MAX_GITOPS_RL_ENTRIES {
+                    return Err(AppError::rate_limited(retry_secs));
+                }
+            }
+            false
+        };
+
+        // 3. Commit both counters atomically only after both checks pass.
+        if pair_active {
+            if let Some((_, count)) = st.per_pair.get_mut(&key) {
+                *count = count.saturating_add(1);
+            }
+        } else {
+            st.per_pair.insert(key, (now, 1));
+        }
+
+        if ip_active {
+            if let Some((_, ip_count, seen_ids)) = st.per_ip.get_mut(&ip) {
+                *ip_count = ip_count.saturating_add(1);
+                seen_ids.insert(webhook_id);
+            }
+        } else {
+            let mut seen_ids = HashSet::with_capacity(4);
+            seen_ids.insert(webhook_id);
+            st.per_ip.insert(ip, (now, 1, seen_ids));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GitopsWebhookDto {
@@ -207,22 +326,30 @@ fn generate_webhook_secret_hex() -> String {
     hex::encode(raw)
 }
 
-fn verify_hmac_sha256_signature(secret: &[u8], body: &[u8], sig_header: &str) -> bool {
-    let Some(hex_sig) = sig_header.trim().strip_prefix("sha256=") else {
-        return false;
-    };
+fn verify_hmac_sha256_signature_bytes(
+    secret: &[u8],
+    body: &[u8],
+    sig_header: &str,
+) -> Option<[u8; 32]> {
+    let hex_sig = sig_header.trim().strip_prefix("sha256=")?;
     if hex_sig.len() != 64 {
-        return false;
+        return None;
     }
-    let Ok(provided) = hex::decode(hex_sig) else {
-        return false;
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return false;
-    };
+    let mut provided = [0_u8; 32];
+    hex::decode_to_slice(hex_sig, &mut provided).ok()?;
+    let mut mac = HmacSha256::new_from_slice(secret).ok()?;
     mac.update(body);
     let expected = mac.finalize().into_bytes();
-    expected.as_slice().ct_eq(provided.as_slice()).into()
+    if bool::from(expected.as_slice().ct_eq(&provided)) {
+        Some(provided)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn verify_hmac_sha256_signature(secret: &[u8], body: &[u8], sig_header: &str) -> bool {
+    verify_hmac_sha256_signature_bytes(secret, body, sig_header).is_some()
 }
 
 fn extract_signature_header(headers: &HeaderMap) -> Option<&str> {
@@ -230,6 +357,93 @@ fn extract_signature_header(headers: &HeaderMap) -> Option<&str> {
         .get(HEADER_X_HUB_SIGNATURE_256)
         .or_else(|| headers.get(HEADER_X_K8SAGENTS_SIGNATURE_256))
         .and_then(|v| v.to_str().ok())
+}
+
+fn validate_optional_webhook_timestamp(
+    headers: &HeaderMap,
+    now_secs: i64,
+) -> Result<(), (GitopsRejectReason, AppError)> {
+    let raw_hdr = headers
+        .get(HEADER_X_K8SAGENTS_TIMESTAMP)
+        .or_else(|| headers.get(HEADER_X_WEBHOOK_TIMESTAMP));
+    let Some(hdr_val) = raw_hdr else {
+        return Ok(());
+    };
+    let raw = hdr_val
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                GitopsRejectReason::TimestampInvalid,
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "malformed GitOps webhook timestamp header",
+                ),
+            )
+        })?;
+    let parsed_secs = raw
+        .parse::<i64>()
+        .ok()
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(raw)
+                .ok()
+                .map(|dt| dt.timestamp())
+        })
+        .ok_or_else(|| {
+            (
+                GitopsRejectReason::TimestampInvalid,
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "GitOps webhook timestamp must be Unix epoch seconds or RFC3339",
+                ),
+            )
+        })?;
+    if now_secs.abs_diff(parsed_secs) > GITOPS_TIMESTAMP_MAX_SKEW_SECS {
+        return Err((
+            GitopsRejectReason::TimestampSkew,
+            AppError::new(
+                ErrorCode::Unauthorized,
+                "GitOps webhook timestamp outside allowed 300s skew window",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_optional_delivery_id(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+    let raw_hdr = headers
+        .get(HEADER_X_GITHUB_DELIVERY)
+        .or_else(|| headers.get(HEADER_X_GITLAB_EVENT_UUID))
+        .or_else(|| headers.get(HEADER_X_K8SAGENTS_DELIVERY));
+    let Some(hdr_val) = raw_hdr else {
+        return Ok(None);
+    };
+    let trimmed = hdr_val.to_str().map(str::trim).map_err(|_| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid webhook delivery ID header",
+        )
+    })?;
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GITOPS_DELIVERY_ID_LEN
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "webhook delivery ID must be 1..=128 printable non-whitespace characters",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+async fn release_gitops_dedup_leases(pool: &sqlx::PgPool, leases: &[(String, Uuid)]) {
+    for (key, owner) in leases {
+        if let Err(err) = release_lease_async(pool, key, *owner).await {
+            tracing::warn!(error = ?err, lease_key = %key, "failed to release GitOps webhook dedup lease");
+        }
+    }
 }
 
 fn map_webhook_row(
@@ -481,12 +695,34 @@ pub async fn ingest_webhook(
         ));
     }
 
-    let sig_header = extract_signature_header(&headers).ok_or_else(|| {
-        AppError::new(
+    let ip_key = ip_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if let Err(err) = state.gitops_rl.check(ip_key, id) {
+        state
+            .http_metrics
+            .record_gitops_webhook_rejected(GitopsRejectReason::RateLimited);
+        tracing::warn!(workspace_id = %workspace_id, webhook_id = %id, ip = %ip_key, "GitOps webhook rate limit exceeded");
+        return Err(err);
+    }
+
+    if let Err((reason, err)) =
+        validate_optional_webhook_timestamp(&headers, Utc::now().timestamp())
+    {
+        state.http_metrics.record_gitops_webhook_rejected(reason);
+        tracing::warn!(workspace_id = %workspace_id, webhook_id = %id, ip = %ip_key, reason = reason.as_label(), "rejected GitOps webhook timestamp");
+        return Err(err);
+    }
+
+    let delivery_id = extract_optional_delivery_id(&headers)?;
+
+    let Some(sig_header) = extract_signature_header(&headers) else {
+        state
+            .http_metrics
+            .record_gitops_webhook_rejected(GitopsRejectReason::MissingSignature);
+        return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid GitOps webhook credentials",
-        )
-    })?;
+        ));
+    };
 
     let ws_id = WorkspaceId::from_uuid(workspace_id);
 
@@ -505,6 +741,9 @@ pub async fn ingest_webhook(
         tx_read.commit().await?;
 
         let Some(row) = row else {
+            state
+                .http_metrics
+                .record_gitops_webhook_rejected(GitopsRejectReason::DisabledOrMissing);
             return Err(AppError::new(
                 ErrorCode::Unauthorized,
                 "invalid GitOps webhook credentials",
@@ -516,6 +755,9 @@ pub async fn ingest_webhook(
     };
 
     if !initially_enabled {
+        state
+            .http_metrics
+            .record_gitops_webhook_rejected(GitopsRejectReason::DisabledOrMissing);
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid GitOps webhook credentials",
@@ -534,24 +776,24 @@ pub async fn ingest_webhook(
             )
         })?;
 
-    if !verify_hmac_sha256_signature(&secret_plaintext, &body, sig_header) {
-        let mut tx_sig = begin_workspace_tx(&state.pool, ws_id).await?;
-        sqlx::query(
-            "UPDATE gitops_webhook_endpoints \
-             SET last_delivery_at = now(), last_status = 'rejected_signature', \
-                 last_error = 'HMAC signature mismatch', updated_at = now() \
-             WHERE id = $1 AND workspace_id = $2",
-        )
-        .bind(id)
-        .bind(workspace_id)
-        .execute(&mut *tx_sig)
-        .await?;
-        tx_sig.commit().await?;
+    let Some(verified_mac) =
+        verify_hmac_sha256_signature_bytes(&secret_plaintext, &body, sig_header)
+    else {
+        // SEC-P1-6: Zero unauthenticated DB writes on invalid HMAC; emit warn log + Prometheus counter only.
+        state
+            .http_metrics
+            .record_gitops_webhook_rejected(GitopsRejectReason::InvalidSignature);
+        tracing::warn!(
+            workspace_id = %ws_id,
+            webhook_id = %id,
+            ip = %ip_key,
+            "rejected GitOps webhook with invalid HMAC signature"
+        );
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "invalid GitOps webhook credentials",
         ));
-    }
+    };
 
     let _parsed_json: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
         AppError::new(
@@ -560,85 +802,194 @@ pub async fn ingest_webhook(
         )
     })?;
 
+    // Phase 2b: Dual atomic PG16 replay dedup post-HMAC via `ephemeral_tokens`.
+    let replay_ttl = state.config.gitops_webhook_replay_ttl;
+    let sig_digest = hex::encode(Sha256::digest(verified_mac));
+    let sig_lease_key = format!("gitops_wh_sig:{ws_id}:{id}:{sig_digest}");
+    let sig_lease_owner = Uuid::new_v4();
+    let mut acquired_dedups: Vec<(String, Uuid)> = Vec::with_capacity(2);
+    if !try_acquire_lease_async(&state.pool, &sig_lease_key, sig_lease_owner, replay_ttl).await? {
+        state
+            .http_metrics
+            .record_gitops_webhook_rejected(GitopsRejectReason::Replay);
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            "duplicate GitOps webhook delivery rejected",
+        ));
+    }
+    acquired_dedups.push((sig_lease_key, sig_lease_owner));
+
+    if let Some(ref did) = delivery_id {
+        let did_key = format!("gitops_wh_delivery:{ws_id}:{id}:{did}");
+        let did_owner = Uuid::new_v4();
+        if !try_acquire_lease_async(&state.pool, &did_key, did_owner, replay_ttl).await? {
+            release_gitops_dedup_leases(&state.pool, &acquired_dedups).await;
+            state
+                .http_metrics
+                .record_gitops_webhook_rejected(GitopsRejectReason::Replay);
+            return Err(AppError::new(
+                ErrorCode::Conflict,
+                "duplicate GitOps webhook delivery rejected",
+            ));
+        }
+        acquired_dedups.push((did_key, did_owner));
+    }
+
     // Phase 3: Write TX under FOR UPDATE re-verifies enabled, active admin creator, and playbook pre-approval.
-    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-    let endpoint_row = sqlx::query(
-        "SELECT name, target_kind, target_id, require_approval, is_enabled, created_by \
-         FROM gitops_webhook_endpoints \
-         WHERE id = $1 AND workspace_id = $2 \
-         FOR UPDATE",
-    )
-    .bind(id)
-    .bind(workspace_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| {
-        AppError::new(
-            ErrorCode::Unauthorized,
-            "invalid GitOps webhook credentials",
-        )
-    })?;
-
-    let name: String = endpoint_row.try_get("name")?;
-    let target_kind: String = endpoint_row.try_get("target_kind")?;
-    let target_id: Uuid = endpoint_row.try_get("target_id")?;
-    let require_approval: bool = endpoint_row.try_get("require_approval")?;
-    let is_enabled: bool = endpoint_row.try_get("is_enabled")?;
-    let created_by = UserId::from_uuid(endpoint_row.try_get("created_by")?);
-
-    if !is_enabled {
-        return Err(AppError::new(
-            ErrorCode::Unauthorized,
-            "invalid GitOps webhook credentials",
-        ));
+    enum IngestTxOutcome {
+        ApprovalPending {
+            target_kind: String,
+            target_id: Uuid,
+            approval_id: Uuid,
+            reason: String,
+        },
+        Accepted {
+            target_kind: String,
+            target_id: Uuid,
+            created_by: UserId,
+            playbook_opt: Option<PlaybookDto>,
+        },
     }
 
-    if !verify_active_admin_creator_in_tx(&mut tx, ws_id, created_by).await? {
-        record_rejected_unapproved_in_tx(
-            &mut tx,
-            ws_id,
-            id,
-            "webhook creator is no longer an active workspace admin",
+    let phase3_res: Result<IngestTxOutcome, AppError> = async {
+        let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+        let endpoint_row = sqlx::query(
+            "SELECT name, target_kind, target_id, require_approval, is_enabled, created_by \
+             FROM gitops_webhook_endpoints \
+             WHERE id = $1 AND workspace_id = $2 \
+             FOR UPDATE",
         )
-        .await?;
-        tx.commit().await?;
-        return Err(AppError::new(
-            ErrorCode::Forbidden,
-            "webhook creator is no longer an active workspace admin",
-        ));
-    }
-
-    if require_approval {
-        let ws_settings: Option<sqlx::types::Json<serde_json::Value>> =
-            sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let settings_val = ws_settings.map_or_else(|| json!({}), |j| j.0);
-        let policy = EffectiveWorkspacePolicy::resolve(&settings_val, &state.config);
-        let expires_at = Utc::now() + chrono::Duration::seconds(policy.approval_ttl_secs);
-        let payload_sha256 = Sha256::digest(&body);
-        let reason = format!("GitOps webhook delivery for {name}");
-
-        let approval_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO change_requests \
-             (workspace_id, action_kind, target_id, payload_sha256, requested_by, status, reason, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7) \
-             RETURNING id",
-        )
+        .bind(id)
         .bind(workspace_id)
-        .bind(ACTION_GITOPS_SYNC)
-        .bind(id.to_string())
-        .bind(payload_sha256.as_slice())
-        .bind(created_by.as_uuid())
-        .bind(&reason)
-        .bind(expires_at)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid GitOps webhook credentials",
+            )
+        })?;
+
+        let name: String = endpoint_row.try_get("name")?;
+        let target_kind: String = endpoint_row.try_get("target_kind")?;
+        let target_id: Uuid = endpoint_row.try_get("target_id")?;
+        let require_approval: bool = endpoint_row.try_get("require_approval")?;
+        let is_enabled: bool = endpoint_row.try_get("is_enabled")?;
+        let created_by = UserId::from_uuid(endpoint_row.try_get("created_by")?);
+
+        if !is_enabled {
+            return Err(AppError::new(
+                ErrorCode::Unauthorized,
+                "invalid GitOps webhook credentials",
+            ));
+        }
+
+        if !verify_active_admin_creator_in_tx(&mut tx, ws_id, created_by).await? {
+            record_rejected_unapproved_in_tx(
+                &mut tx,
+                ws_id,
+                id,
+                "webhook creator is no longer an active workspace admin",
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                "webhook creator is no longer an active workspace admin",
+            ));
+        }
+
+        if require_approval {
+            let ws_settings: Option<sqlx::types::Json<serde_json::Value>> =
+                sqlx::query_scalar("SELECT settings FROM workspaces WHERE id = $1")
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let settings_val = ws_settings.map_or_else(|| json!({}), |j| j.0);
+            let policy = EffectiveWorkspacePolicy::resolve(&settings_val, &state.config);
+            let expires_at = Utc::now() + chrono::Duration::seconds(policy.approval_ttl_secs);
+            let payload_sha256 = Sha256::digest(&body);
+            let reason = format!("GitOps webhook delivery for {name}");
+
+            let approval_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO change_requests \
+                 (workspace_id, action_kind, target_id, payload_sha256, requested_by, status, reason, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7) \
+                 RETURNING id",
+            )
+            .bind(workspace_id)
+            .bind(ACTION_GITOPS_SYNC)
+            .bind(id.to_string())
+            .bind(payload_sha256.as_slice())
+            .bind(created_by.as_uuid())
+            .bind(&reason)
+            .bind(expires_at)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE gitops_webhook_endpoints \
+                 SET last_delivery_at = now(), last_status = 'approval_pending', last_error = NULL, updated_at = now() \
+                 WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await?;
+
+            record_audit_event(
+                &mut tx,
+                state.audit_chain_key.as_bytes(),
+                AuditEventInsert {
+                    workspace_id: ws_id,
+                    actor_user_id: Some(created_by),
+                    request_id: req_id.as_uuid(),
+                    step_up: false,
+                    action: "gitops.webhook.approval_requested",
+                    target_type: "change_request",
+                    target_id: &approval_id.to_string(),
+                    metadata: json!({
+                        "webhook_id": id,
+                        "webhook_name": name,
+                        "target_kind": target_kind,
+                        "target_id": target_id,
+                    }),
+                    ip_addr,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(IngestTxOutcome::ApprovalPending {
+                target_kind,
+                target_id,
+                approval_id,
+                reason,
+            });
+        }
+
+        let playbook_opt = if target_kind == "playbook" {
+            let Some(pb) = load_preapproved_playbook_in_tx(&mut tx, ws_id, target_id).await? else {
+                record_rejected_unapproved_in_tx(
+                    &mut tx,
+                    ws_id,
+                    id,
+                    "target playbook is missing, disabled, or not pre_approved",
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "target playbook must be enabled and pre_approved for unapproved GitOps webhook execution",
+                ));
+            };
+            Some(pb)
+        } else {
+            None
+        };
 
         sqlx::query(
             "UPDATE gitops_webhook_endpoints \
-             SET last_delivery_at = now(), last_status = 'approval_pending', last_error = NULL, updated_at = now() \
+             SET last_delivery_at = now(), last_status = 'accepted', last_error = NULL, updated_at = now() \
              WHERE id = $1 AND workspace_id = $2",
         )
         .bind(id)
@@ -654,11 +1005,10 @@ pub async fn ingest_webhook(
                 actor_user_id: Some(created_by),
                 request_id: req_id.as_uuid(),
                 step_up: false,
-                action: "gitops.webhook.approval_requested",
-                target_type: "change_request",
-                target_id: &approval_id.to_string(),
+                action: "gitops.webhook.accepted",
+                target_type: "gitops_webhook",
+                target_id: &id.to_string(),
                 metadata: json!({
-                    "webhook_id": id,
                     "webhook_name": name,
                     "target_kind": target_kind,
                     "target_id": target_id,
@@ -668,131 +1018,109 @@ pub async fn ingest_webhook(
         )
         .await?;
         tx.commit().await?;
-
-        dispatch_telegram_approval_prompt(
-            &state,
-            ws_id,
-            approval_id,
-            ACTION_GITOPS_SYNC,
-            &id.to_string(),
-            Some(&reason),
-        )
-        .await;
-
-        return Ok((
-            StatusCode::ACCEPTED,
-            ok_json(
-                &req_id,
-                GitopsIngestResponse {
-                    webhook_id: id,
-                    workspace_id: ws_id,
-                    status: "approval_pending".to_owned(),
-                    target_kind,
-                    target_id,
-                    approval_request_id: Some(approval_id),
-                },
-            ),
-        ));
+        Ok(IngestTxOutcome::Accepted {
+            target_kind,
+            target_id,
+            created_by,
+            playbook_opt,
+        })
     }
+    .await;
 
-    let playbook_opt = if target_kind == "playbook" {
-        let Some(pb) = load_preapproved_playbook_in_tx(&mut tx, ws_id, target_id).await? else {
-            record_rejected_unapproved_in_tx(
-                &mut tx,
-                ws_id,
-                id,
-                "target playbook is missing, disabled, or not pre_approved",
-            )
-            .await?;
-            tx.commit().await?;
-            return Err(AppError::new(
-                ErrorCode::Forbidden,
-                "target playbook must be enabled and pre_approved for unapproved GitOps webhook execution",
-            ));
-        };
-        Some(pb)
-    } else {
-        None
+    let outcome = match phase3_res {
+        Ok(out) => out,
+        Err(err) => {
+            release_gitops_dedup_leases(&state.pool, &acquired_dedups).await;
+            return Err(err);
+        }
     };
 
-    sqlx::query(
-        "UPDATE gitops_webhook_endpoints \
-         SET last_delivery_at = now(), last_status = 'accepted', last_error = NULL, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(id)
-    .bind(workspace_id)
-    .execute(&mut *tx)
-    .await?;
+    match outcome {
+        IngestTxOutcome::ApprovalPending {
+            target_kind,
+            target_id,
+            approval_id,
+            reason,
+        } => {
+            dispatch_telegram_approval_prompt(
+                &state,
+                ws_id,
+                approval_id,
+                ACTION_GITOPS_SYNC,
+                &id.to_string(),
+                Some(&reason),
+            )
+            .await;
 
-    record_audit_event(
-        &mut tx,
-        state.audit_chain_key.as_bytes(),
-        AuditEventInsert {
-            workspace_id: ws_id,
-            actor_user_id: Some(created_by),
-            request_id: req_id.as_uuid(),
-            step_up: false,
-            action: "gitops.webhook.accepted",
-            target_type: "gitops_webhook",
-            target_id: &id.to_string(),
-            metadata: json!({
-                "webhook_name": name,
-                "target_kind": target_kind,
-                "target_id": target_id,
-            }),
-            ip_addr,
-        },
-    )
-    .await?;
-    tx.commit().await?;
+            Ok((
+                StatusCode::ACCEPTED,
+                ok_json(
+                    &req_id,
+                    GitopsIngestResponse {
+                        webhook_id: id,
+                        workspace_id: ws_id,
+                        status: "approval_pending".to_owned(),
+                        target_kind,
+                        target_id,
+                        approval_request_id: Some(approval_id),
+                    },
+                ),
+            ))
+        }
+        IngestTxOutcome::Accepted {
+            target_kind,
+            target_id,
+            created_by,
+            playbook_opt,
+        } => {
+            let mut status_out = "accepted".to_owned();
+            if let Some(pb) = playbook_opt {
+                let pb_id: PlaybookId = pb.id;
+                match execute_playbook_command(
+                    &state,
+                    ws_id,
+                    Some(created_by),
+                    Some(&req_id),
+                    ip_addr,
+                    pb_id,
+                    &pb.name,
+                    "gitops_webhook",
+                    BackupTriggerKind::Manual,
+                    &pb.compiled_command,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        status_out = "dispatched".to_owned();
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            webhook_id = %id,
+                            playbook_id = %pb_id,
+                            error = %err.message(),
+                            "GitOps direct playbook execution failed"
+                        );
+                    }
+                }
+            }
 
-    let mut status_out = "accepted".to_owned();
-    if let Some(pb) = playbook_opt {
-        let pb_id: PlaybookId = pb.id;
-        match execute_playbook_command(
-            &state,
-            ws_id,
-            Some(created_by),
-            Some(&req_id),
-            ip_addr,
-            pb_id,
-            &pb.name,
-            "gitops_webhook",
-            BackupTriggerKind::Manual,
-            &pb.compiled_command,
-        )
-        .await
-        {
-            Ok(_) => {
-                status_out = "dispatched".to_owned();
-            }
-            Err(err) => {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    webhook_id = %id,
-                    playbook_id = %pb_id,
-                    error = %err.message(),
-                    "GitOps direct playbook execution failed"
-                );
-            }
+            Ok((
+                StatusCode::ACCEPTED,
+                ok_json(
+                    &req_id,
+                    GitopsIngestResponse {
+                        webhook_id: id,
+                        workspace_id: ws_id,
+                        status: status_out,
+                        target_kind,
+                        target_id,
+                        approval_request_id: None,
+                    },
+                ),
+            ))
         }
     }
-
-    Ok((
-        StatusCode::ACCEPTED,
-        ok_json(
-            &req_id,
-            GitopsIngestResponse {
-                webhook_id: id,
-                workspace_id: ws_id,
-                status: status_out,
-                target_kind,
-                target_id,
-                approval_request_id: None,
-            },
-        ),
-    ))
 }
 
 /// Authenticated `POST /api/v1/automation/gitops/webhooks/{id}/execute` (`operator+` + mandatory `ACTION_GITOPS_SYNC` 4-Eyes).
@@ -1001,6 +1329,80 @@ mod tests {
             body,
             &good.replace("sha256=", "md5=")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn gitops_rate_limiter_and_timestamp_validation_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rl = GitopsWebhookRateLimiter::new(2, Duration::from_secs(60));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let wh = Uuid::new_v4();
+        assert!(rl.check(ip, wh).is_ok());
+        assert!(rl.check(ip, wh).is_ok());
+        let Err(err) = rl.check(ip, wh) else {
+            return Err("3rd call within 60s must 429".into());
+        };
+        assert_eq!(err.code(), ErrorCode::RateLimited);
+
+        // Single attacker IP spraying 5,000 random webhook UUIDs MUST be capped at MAX_WEBHOOK_KEYS_PER_IP
+        // and MUST NOT exhaust the global map or starve a legitimate second IP.
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut allowed_attacker = 0usize;
+        for _ in 0..5_000 {
+            if rl.check(attacker_ip, Uuid::new_v4()).is_ok() {
+                allowed_attacker += 1;
+            }
+        }
+        assert_eq!(
+            allowed_attacker, MAX_WEBHOOK_KEYS_PER_IP,
+            "single attacker IP must be capped at {MAX_WEBHOOK_KEYS_PER_IP} distinct webhook UUIDs"
+        );
+        assert!(
+            rl.check(legit_ip, Uuid::new_v4()).is_ok(),
+            "legitimate IP must remain completely unaffected after attacker UUID spray"
+        );
+
+        let now = Utc::now().timestamp();
+        let empty = HeaderMap::new();
+        assert!(validate_optional_webhook_timestamp(&empty, now).is_ok());
+
+        let mut ok_epoch = HeaderMap::new();
+        ok_epoch.insert(
+            HEADER_X_K8SAGENTS_TIMESTAMP,
+            axum::http::HeaderValue::from_str(&(now - 10).to_string())?,
+        );
+        assert!(validate_optional_webhook_timestamp(&ok_epoch, now).is_ok());
+
+        let mut ok_rfc = HeaderMap::new();
+        ok_rfc.insert(
+            HEADER_X_WEBHOOK_TIMESTAMP,
+            axum::http::HeaderValue::from_str(&Utc::now().to_rfc3339())?,
+        );
+        assert!(validate_optional_webhook_timestamp(&ok_rfc, now).is_ok());
+
+        let mut bad_fmt = HeaderMap::new();
+        bad_fmt.insert(
+            HEADER_X_K8SAGENTS_TIMESTAMP,
+            axum::http::HeaderValue::from_static("not-a-timestamp"),
+        );
+        let Err((reason_bad, err_bad)) = validate_optional_webhook_timestamp(&bad_fmt, now) else {
+            return Err("malformed timestamp must fail 400".into());
+        };
+        assert_eq!(reason_bad, GitopsRejectReason::TimestampInvalid);
+        assert_eq!(err_bad.code(), ErrorCode::InvalidInput);
+
+        let mut stale = HeaderMap::new();
+        stale.insert(
+            HEADER_X_K8SAGENTS_TIMESTAMP,
+            axum::http::HeaderValue::from_str(&(now - 301).to_string())?,
+        );
+        let Err((reason_skew, err_skew)) = validate_optional_webhook_timestamp(&stale, now) else {
+            return Err("stale >300s timestamp must fail 401".into());
+        };
+        assert_eq!(reason_skew, GitopsRejectReason::TimestampSkew);
+        assert_eq!(err_skew.code(), ErrorCode::Unauthorized);
         Ok(())
     }
 }

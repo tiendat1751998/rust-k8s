@@ -390,7 +390,26 @@ async fn pg16_auth_login_refresh_reuse_totp_stepup_apikey_and_rbac() {
         let (st, _, _) = req_json(&app, Method::POST, "/api/v1/auth/login/mfa", vec![("x-workspace-id", &ws_a_s)], Some(json!({ "mfa_challenge_token": chal2, "code": recovery }))).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        let (st, ak) = authed_json(&app, Method::POST, "/api/v1/auth/api-keys", &jwt, &ws_a_s, Some(json!({ "label": "ci-key" }))).await;
+        let su_ak = pg_test_helpers::mint_bound_step_up_token(
+            &state,
+            user_a,
+            ws_a,
+            control_plane::approvals::ACTION_APIKEY_CREATE,
+            "ci-key",
+        )
+        .await;
+        let (st, _, ak) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/api-keys",
+            vec![
+                ("authorization", &format!("Bearer {jwt}")),
+                ("x-workspace-id", &ws_a_s),
+                ("x-step-up-token", &su_ak),
+            ],
+            Some(json!({ "label": "ci-key" })),
+        )
+        .await;
         assert_eq!(st, StatusCode::CREATED);
         let (raw_key, key_id) = (ak["data"]["api_key"].as_str().unwrap().to_owned(), ak["data"]["id"].as_str().unwrap().to_owned());
         sqlx::query("INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'viewer') ON CONFLICT DO NOTHING")

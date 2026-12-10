@@ -161,6 +161,46 @@ async fn decrypt_dedup_registries(
     Ok((uniq, creds))
 }
 
+async fn lock_and_check_existing_compose_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ws_id: WorkspaceId,
+    node_id: NodeId,
+    stack_name: &str,
+    env_mode: ComposeEnvUpdateMode,
+    new_spec_sha256: &str,
+) -> Result<(bool, bool), AppError> {
+    let row = sqlx::query(
+        "SELECT stack_kind, compose_yaml, spec_sha256, (env_enc IS NOT NULL) AS has_env \
+         FROM docker_stacks \
+         WHERE workspace_id = $1 AND node_id = $2 AND name = $3 \
+         FOR UPDATE",
+    )
+    .bind(ws_id.as_uuid())
+    .bind(node_id.as_uuid())
+    .bind(stack_name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(r) = row else {
+        return Ok((false, false));
+    };
+    let kind = parse_stack_kind(&r.try_get::<String, _>("stack_kind")?)?;
+    if kind != DockerStackKind::ComposeYaml {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!("stack '{stack_name}' already exists as a structured stack"),
+        ));
+    }
+    let existing_yaml: String = r.try_get("compose_yaml")?;
+    let existing_sha: String = r.try_get("spec_sha256")?;
+    let has_env: bool = r.try_get("has_env")?;
+    let existing_has_privileged_mounts = validate_compose_yaml_security(&existing_yaml)
+        .map(|rep| !rep.bind_sources.is_empty() || rep.has_external_or_explicit_volumes())
+        .unwrap_or(true);
+    let env_redirect =
+        has_env && env_mode != ComposeEnvUpdateMode::Clear && new_spec_sha256 != existing_sha;
+    Ok((existing_has_privileged_mounts, env_redirect))
+}
+
 /// `POST /api/v1/workloads/docker/stacks/compose` (`long_ops_router`, `512 KiB` body cap).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn upsert_compose_stack(
@@ -178,7 +218,9 @@ pub async fn upsert_compose_stack(
     }
     let report = validate_compose_yaml_security(&req.compose_yaml)?;
     let has_binds = !report.bind_sources.is_empty();
-    ctx.ws.require(if has_binds {
+    let has_ext_vols = report.has_external_or_explicit_volumes();
+    let spec_sha256 = sha256_hex(req.compose_yaml.as_bytes());
+    ctx.ws.require(if has_binds || has_ext_vols {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
@@ -188,18 +230,11 @@ pub async fn upsert_compose_stack(
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
 
-    let bind_target = format!("{node_id}:{stack_name}");
-    let peek_totp = peek_optional_gov(
-        &state,
-        &ctx,
-        has_binds.then_some((ACTION_DOCKER_STACK_BIND_MOUNT, bind_target.as_str())),
-    )
-    .await?;
-
-    let existing_env = {
+    let (existing_env, pre_existing_priv, pre_env_redirect) = {
         let mut rtx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
         let row = sqlx::query(
-            "SELECT stack_kind, env_enc, env_key_version, env_keys FROM docker_stacks \
+            "SELECT stack_kind, compose_yaml, spec_sha256, env_enc, env_key_version, env_keys \
+             FROM docker_stacks \
              WHERE workspace_id = $1 AND node_id = $2 AND name = $3",
         )
         .bind(ctx.ws.workspace_id.as_uuid())
@@ -217,15 +252,42 @@ pub async fn upsert_compose_stack(
                         format!("stack '{stack_name}' already exists as a structured stack"),
                     ));
                 }
-                Some((
-                    r.try_get("env_enc")?,
-                    r.try_get("env_key_version")?,
-                    r.try_get("env_keys")?,
-                ))
+                let existing_yaml: String = r.try_get("compose_yaml")?;
+                let existing_sha: String = r.try_get("spec_sha256")?;
+                let env_enc: Option<Vec<u8>> = r.try_get("env_enc")?;
+                let env_key_version: i16 = r.try_get("env_key_version")?;
+                let env_keys: Vec<String> = r.try_get("env_keys")?;
+                let existing_priv = validate_compose_yaml_security(&existing_yaml)
+                    .map(|rep| {
+                        !rep.bind_sources.is_empty() || rep.has_external_or_explicit_volumes()
+                    })
+                    .unwrap_or(true);
+                let env_redirect = env_enc.is_some()
+                    && req.env_mode != ComposeEnvUpdateMode::Clear
+                    && spec_sha256 != existing_sha;
+                (
+                    Some((env_enc, env_key_version, env_keys)),
+                    existing_priv,
+                    env_redirect,
+                )
             }
-            None => None,
+            None => (None, false, false),
         }
     };
+
+    let pre_requires_gov = has_binds || has_ext_vols || pre_existing_priv || pre_env_redirect;
+    if pre_requires_gov {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
+
+    let bind_target = format!("{node_id}:{stack_name}");
+    let peek_totp = peek_optional_gov(
+        &state,
+        &ctx,
+        pre_requires_gov.then_some((ACTION_DOCKER_STACK_BIND_MOUNT, bind_target.as_str())),
+    )
+    .await?;
+
     let mut resolved = resolve_compose_env_outside_tx(
         &state,
         ResolveComposeEnvArgs {
@@ -243,7 +305,6 @@ pub async fn upsert_compose_stack(
         decrypt_dedup_registries(&state, ctx.ws.workspace_id, req.registry_ids, req.deploy).await?;
     append_registry_scrub_literals(&mut resolved.scrub_literals, &registries);
 
-    let spec_sha256 = sha256_hex(req.compose_yaml.as_bytes());
     let normalized_spec = json!({ "compose_studio": true, "services": &report.service_names });
     let services_count = i32::try_from(report.service_names.len()).unwrap_or(64);
     let validation = ComposeValidationDto {
@@ -255,15 +316,36 @@ pub async fn upsert_compose_stack(
         "node_id": node_id, "name": &stack_name, "spec_sha256": &spec_sha256,
         "bind_sources": &validation.bind_sources, "deploy": req.deploy, "registry_ids": &reg_ids,
     });
-    let gov = has_binds.then_some(ComposeGovReq {
-        action_const: ACTION_DOCKER_STACK_BIND_MOUNT,
-        target_binding: &bind_target,
-        approval_payload: &approval,
-        peek_totp,
-    });
 
     if !req.deploy {
         let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let (locked_priv, locked_env_redirect) = match lock_and_check_existing_compose_in_tx(
+            &mut tx,
+            ctx.ws.workspace_id,
+            node_id,
+            &stack_name,
+            req.env_mode,
+            &spec_sha256,
+        )
+        .await
+        {
+            Ok(flags) => flags,
+            Err(err) => {
+                rollback_with_warn(tx, "compose save lock").await;
+                return Err(err);
+            }
+        };
+        let locked_requires_gov = has_binds || has_ext_vols || locked_priv || locked_env_redirect;
+        if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
+            rollback_with_warn(tx, "compose save rbac").await;
+            return Err(err);
+        }
+        let gov = locked_requires_gov.then_some(ComposeGovReq {
+            action_const: ACTION_DOCKER_STACK_BIND_MOUNT,
+            target_binding: &bind_target,
+            approval_payload: &approval,
+            peek_totp,
+        });
         let row_args = UpsertComposeRowArgs {
             ws_id: ctx.ws.workspace_id,
             node_id,
@@ -287,6 +369,7 @@ pub async fn upsert_compose_stack(
         let meta = json!({
             "node_id": node_id, "name": &stack_name, "spec_sha256": &spec_sha256,
             "services_count": services_count, "has_bind_mounts": has_binds,
+            "has_external_volumes": has_ext_vols,
             "env_keys": &resolved.env_keys, "env_count": resolved.env_keys.len(),
         });
         let _used_totp =
@@ -320,6 +403,35 @@ pub async fn upsert_compose_stack(
             return Err(err.into());
         }
     };
+    let (locked_priv, locked_env_redirect) = match lock_and_check_existing_compose_in_tx(
+        &mut tx1,
+        ctx.ws.workspace_id,
+        node_id,
+        &stack_name,
+        req.env_mode,
+        &spec_sha256,
+    )
+    .await
+    {
+        Ok(flags) => flags,
+        Err(err) => {
+            rollback_with_warn(tx1, "compose deploy lock").await;
+            release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+            return Err(err);
+        }
+    };
+    let locked_requires_gov = has_binds || has_ext_vols || locked_priv || locked_env_redirect;
+    if locked_requires_gov && let Err(err) = ctx.ws.require(WorkspaceRole::Admin) {
+        rollback_with_warn(tx1, "compose deploy rbac").await;
+        release_docker_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
+        return Err(err);
+    }
+    let gov = locked_requires_gov.then_some(ComposeGovReq {
+        action_const: ACTION_DOCKER_STACK_BIND_MOUNT,
+        target_binding: &bind_target,
+        approval_payload: &approval,
+        peek_totp,
+    });
     let row_args = UpsertComposeRowArgs {
         ws_id: ctx.ws.workspace_id,
         node_id,
@@ -365,7 +477,7 @@ pub async fn upsert_compose_stack(
         clear_env: resolved.clear_env,
         remove_volumes: false,
         remove_files: false,
-        allow_existing_volumes: false,
+        allow_existing_volumes: has_ext_vols,
         service: None,
         tail_lines: None,
         registries,
@@ -463,18 +575,21 @@ pub async fn run_compose_stack_action(
     }
     check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, node_id).await?;
 
-    let up_bind_sources = if action == ComposeActionKind::Up {
-        validate_compose_yaml_security(&compose_yaml)?.bind_sources
+    let (up_bind_sources, up_has_ext_vols) = if action == ComposeActionKind::Up {
+        let up_rep = validate_compose_yaml_security(&compose_yaml)?;
+        let ext = up_rep.has_external_or_explicit_volumes();
+        (up_rep.bind_sources, ext)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     let up_has_binds = !up_bind_sources.is_empty();
-    if up_has_binds {
+    let up_requires_admin = up_has_binds || up_has_ext_vols;
+    if up_requires_admin {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
     let gov_action = if action == ComposeActionKind::Down && req.remove_volumes {
         Some(ACTION_DOCKER_STACK_REMOVE_VOLUMES)
-    } else if up_has_binds {
+    } else if up_requires_admin {
         Some(ACTION_DOCKER_STACK_BIND_MOUNT)
     } else {
         None
@@ -523,7 +638,7 @@ pub async fn run_compose_stack_action(
             env_dotenv: decrypted_dotenv,
             remove_volumes: false,
             remove_files: false,
-            allow_existing_volumes: false,
+            allow_existing_volumes: action == ComposeActionKind::Up && up_has_ext_vols,
             service: req.service,
             tail_lines: None,
             registries,

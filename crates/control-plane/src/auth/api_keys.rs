@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{
-    ACTION_APIKEY_ROTATE, canonical_payload_sha256,
+    ACTION_APIKEY_CREATE, ACTION_APIKEY_ROTATE, canonical_payload_sha256,
     consume_four_eyes_defer_audit_in_tx_with_governance,
 };
 use crate::auth::profile::ClientIp;
@@ -145,17 +145,21 @@ pub async fn list_api_keys(
     Ok(ok_json(&req_id, items))
 }
 
-/// `POST /api/v1/auth/api-keys` (`admin`) — Issues a workspace-scoped API key, returning raw secret once.
-#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+/// `POST /api/v1/auth/api-keys` (`admin` + interactive session + Step-Up + 4-Eyes) — Issues a workspace-scoped API key, returning raw secret once.
+#[tracing::instrument(skip(state, ctx, payload_res), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_api_key(
     State(state): State<AppState>,
-    req_id: RequestId,
-    ClientIp(ip_addr): ClientIp,
-    auth: AuthUser,
-    ws: WorkspaceContext,
-    Json(payload): Json<CreateApiKeyRequest>,
+    ctx: RequestAuditCtx,
+    payload_res: Result<Json<CreateApiKeyRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, AppError> {
-    ws.require(WorkspaceRole::Admin)?;
+    ctx.ws.require(WorkspaceRole::Admin)?;
+    if ctx.auth.session_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "interactive user session required to create API keys",
+        ));
+    }
+    let payload = map_json_rejection(payload_res)?;
 
     let label = payload.label.trim();
     if label.is_empty() || label.len() > MAX_LABEL_LEN {
@@ -187,12 +191,14 @@ pub async fn create_api_key(
                     strs.push(net.to_string());
                     nets.push(net);
                 }
+                strs.sort();
+                strs.dedup();
                 (Some(nets), Some(strs))
             }
         };
 
     let policy =
-        load_effective_workspace_policy(&state.pool, &state.config, ws.workspace_id).await?;
+        load_effective_workspace_policy(&state.pool, &state.config, ctx.ws.workspace_id).await?;
     let max_days = state.config.auth.api_key_max_ttl_days.max(1);
     let default_days = policy.api_key_default_ttl_days.clamp(1, max_days);
     let now = Utc::now();
@@ -207,12 +213,72 @@ pub async fn create_api_key(
         ));
     }
 
+    let peeked = StepUpVerified::peek_with_governance(
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_APIKEY_CREATE, label)),
+    )
+    .await?;
+
+    let max_role_str = payload.max_role.map(WorkspaceRole::as_str);
+    let approval_sha = canonical_payload_sha256(&serde_json::json!({
+        "label": label,
+        "expires_at": payload.expires_at.map(|ts| ts.to_rfc3339()),
+        "max_role": max_role_str,
+        "allowed_cidrs": allowed_strs,
+    }));
+
     let raw_key = generate_opaque_token("k8s_");
     let token_hash = sha256_hex(&raw_key);
     let key_id = Uuid::new_v4();
-    let max_role_str = payload.max_role.map(WorkspaceRole::as_str);
 
-    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let approval_audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
+        &mut tx,
+        &state,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.ws.role,
+        ctx.auth.session_id.is_some(),
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        ACTION_APIKEY_CREATE,
+        label,
+        &approval_sha,
+        peeked.used_totp,
+    )
+    .await
+    {
+        Ok(audit) => audit,
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "create_api_key 4-eyes rollback failed");
+            }
+            return Err(err);
+        }
+    };
+    let step_up = match StepUpVerified::consume_with_governance_in_tx(
+        &mut tx,
+        &state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((ACTION_APIKEY_CREATE, label)),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "create_api_key step-up rollback failed");
+            }
+            return Err(err);
+        }
+    };
+
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO auth_sessions \
          (id, user_id, workspace_id, token_kind, token_hash, label, max_role, allowed_cidrs, expires_at) \
@@ -220,8 +286,8 @@ pub async fn create_api_key(
          RETURNING created_at",
     )
     .bind(key_id)
-    .bind(auth.user_id.as_uuid())
-    .bind(ws.workspace_id.as_uuid())
+    .bind(ctx.auth.user_id.as_uuid())
+    .bind(ctx.ws.workspace_id.as_uuid())
     .bind(&token_hash)
     .bind(label)
     .bind(max_role_str)
@@ -230,14 +296,19 @@ pub async fn create_api_key(
     .fetch_one(&mut *tx)
     .await?;
 
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     record_audit_event(
         &mut tx,
         state.audit_chain_key.as_bytes(),
         AuditEventInsert {
-            workspace_id: ws.workspace_id,
-            actor_user_id: Some(auth.user_id),
-            request_id: req_id.as_uuid(),
-            step_up: false,
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up: step_up.used_totp,
             action: "auth.api_key.created",
             target_type: "api_key",
             target_id: &key_id.to_string(),
@@ -247,7 +318,7 @@ pub async fn create_api_key(
                 "allowed_cidrs": allowed_strs,
                 "expires_at": expires_at,
             }),
-            ip_addr,
+            ip_addr: ctx.ip_addr,
         },
     )
     .await?;
@@ -256,12 +327,12 @@ pub async fn create_api_key(
     Ok((
         StatusCode::CREATED,
         ok_json(
-            &req_id,
+            &ctx.req_id,
             CreatedApiKeyResponse {
                 id: key_id,
                 label: label.to_owned(),
                 api_key: raw_key,
-                workspace_id: ws.workspace_id,
+                workspace_id: ctx.ws.workspace_id,
                 max_role: payload.max_role,
                 allowed_cidrs: allowed_strs,
                 expires_at,

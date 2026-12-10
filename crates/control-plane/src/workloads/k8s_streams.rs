@@ -29,7 +29,7 @@ use crate::inventory::pty_recording::{
 use crate::terminal_relay::{
     AuthenticatedWsTicket, WS_SUBPROTOCOL_V1, authenticate_ws_ticket_detailed_pg,
     extract_ws_protocol_ticket, require_ws_step_up_or_solo_admin, resolve_ws_workspace_id_strict,
-    verify_ws_ticket_target,
+    validate_ws_origin, verify_ws_ticket_target,
 };
 use crate::workloads::k8s::{
     K8sResourceKind, parse_k8s_target, resolve_workspace_k8s_client_pg, validate_k8s_dns_label,
@@ -101,6 +101,7 @@ async fn exec_k8s_ws_with_timeout(
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     idle_override: Option<Duration>,
 ) -> Result<Response, AppError> {
+    validate_ws_origin(&headers, &state.config)?;
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
     let AuthenticatedWsTicket {

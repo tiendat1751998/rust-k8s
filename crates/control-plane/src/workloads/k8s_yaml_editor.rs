@@ -20,7 +20,8 @@ use crate::workloads::k8s::{
 };
 use crate::workloads::k8s_explorer::{K8sClusterScopeQuery, K8sExplorerKind};
 use crate::workloads::k8s_ops::{
-    ValidatedMultiManifestDoc, map_k8s_http_status, resolve_k8s_manifest_doc, ssa_apply_or_fallback,
+    ValidatedMultiManifestDoc, escalate_doc_from_live_k8s_obj, map_k8s_http_status,
+    resolve_k8s_manifest_doc, ssa_apply_or_fallback,
 };
 use crate::workloads::rbac_scope::{
     MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, consume_governance_gates_in_tx,
@@ -495,6 +496,12 @@ pub async fn apply_k8s_resource_yaml(
     if !get_st.is_success() {
         return Err(map_k8s_http_status(get_st, &live_obj, "apply cas get"));
     }
+    let was_privileged = doc.is_privileged_scope;
+    escalate_doc_from_live_k8s_obj(&mut doc, &live_obj)?;
+    if doc.is_privileged_scope && !was_privileged {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
+
     let live_rv = live_obj
         .pointer("/metadata/resourceVersion")
         .and_then(Value::as_str)
@@ -506,6 +513,18 @@ pub async fn apply_k8s_resource_yaml(
                 "resourceVersion conflict: expected '{expected_rv}', live is '{live_rv}'; reload YAML and retry"
             ),
         ));
+    }
+
+    if doc.is_privileged_scope && !was_privileged {
+        let peeked = StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((STEP_UP_K8S_RESOURCE_APPLY, &target_binding)),
+        )
+        .await?;
+        used_totp = peeked.used_totp;
     }
 
     if doc.is_privileged_scope {
@@ -535,6 +554,10 @@ pub async fn apply_k8s_resource_yaml(
             "resourceVersion".to_owned(),
             Value::String(expected_rv.clone()),
         );
+    }
+
+    if ctx.ws.role != WorkspaceRole::Admin {
+        doc.disable_unspecified_automount_sa_token();
     }
 
     let (action, applied_obj) = ssa_apply_or_fallback(&client, &doc, false).await?;

@@ -19,7 +19,7 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use super::compose_spec::{parse_and_validate_compose, validate_compose_identifier};
-use super::docker::DockerWorkloadsAdapter;
+use super::docker::{DeployDockerStackArgs, DockerWorkloadsAdapter};
 use super::rbac_scope::{
     RequestAuditCtx, check_docker_node_scope, resolve_allowed_docker_read_nodes,
 };
@@ -147,6 +147,8 @@ pub struct DeployStackRequest {
     pub compose_yaml: String,
     #[serde(default)]
     pub registry_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -154,6 +156,8 @@ pub struct DeployStackRequest {
 pub struct ReconcileStackRequest {
     #[serde(default)]
     pub registry_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -477,9 +481,12 @@ pub async fn deploy_stack(
     let stack_name = validate_compose_identifier("stack name", &req.name)?;
     let parsed = parse_and_validate_compose(&stack_name, &req.compose_yaml)?;
     let has_bind_mounts = parsed.spec.has_bind_mounts();
+    let has_external_volumes = parsed.spec.volumes.values().any(|v| v.external);
+    let allow_existing_volumes = has_external_volumes || req.allow_existing_volumes;
+    let requires_privileged_gov = has_bind_mounts || allow_existing_volumes;
     let bind_target = format!("{}:{stack_name}", req.node_id);
 
-    let peek_totp = if has_bind_mounts {
+    let peek_totp = if requires_privileged_gov {
         ctx.ws.require(WorkspaceRole::Admin)?;
         StepUpVerified::peek_with_governance(
             &state,
@@ -544,13 +551,17 @@ pub async fn deploy_stack(
         ));
     };
 
-    let (step_up_used, approval_audit) = if has_bind_mounts {
-        let approval_sha = canonical_payload_sha256(&json!({
+    let (step_up_used, approval_audit) = if requires_privileged_gov {
+        let mut approval_payload = json!({
             "node_id": req.node_id,
             "name": stack_name,
             "spec_sha256": parsed.spec_sha256,
             "registry_ids": reg_ids,
-        }));
+        });
+        if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
@@ -621,14 +632,15 @@ pub async fn deploy_stack(
 
     let handle = tokio::spawn(async move {
         let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
-            .deploy_docker_stack(
-                ws_id,
+            .deploy_docker_stack(DeployDockerStackArgs {
+                workspace_id: ws_id,
                 node_id,
-                spawn_stack_name,
-                spawn_sha,
-                spawn_spec,
+                stack_name: spawn_stack_name,
+                spec_sha256: spawn_sha,
+                spec: spawn_spec,
                 registries,
-            )
+                allow_existing_volumes,
+            })
             .await;
         finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await
     });
@@ -815,8 +827,11 @@ pub async fn reconcile_stack(
     })?;
 
     let has_bind_mounts = existing_spec.has_bind_mounts();
+    let has_external_volumes = existing_spec.volumes.values().any(|v| v.external);
+    let allow_existing_volumes = has_external_volumes || req.allow_existing_volumes;
+    let requires_privileged_gov = has_bind_mounts || allow_existing_volumes;
     let target_binding = id.to_string();
-    let peek_totp = if has_bind_mounts {
+    let peek_totp = if requires_privileged_gov {
         ctx.ws.require(WorkspaceRole::Admin)?;
         StepUpVerified::peek_with_governance(
             &state,
@@ -860,12 +875,16 @@ pub async fn reconcile_stack(
         ));
     }
 
-    let (step_up_used, approval_audit) = if has_bind_mounts {
-        let approval_sha = canonical_payload_sha256(&json!({
+    let (step_up_used, approval_audit) = if requires_privileged_gov {
+        let mut approval_payload = json!({
             "stack_id": id,
             "spec_sha256": existing.spec_sha256,
             "registry_ids": reg_ids,
-        }));
+        });
+        if allow_existing_volumes && let Some(obj) = approval_payload.as_object_mut() {
+            obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        let approval_sha = canonical_payload_sha256(&approval_payload);
         let audit = match consume_four_eyes_defer_audit_in_tx_with_governance(
             &mut tx1,
             &state,
@@ -936,7 +955,15 @@ pub async fn reconcile_stack(
 
     let handle = tokio::spawn(async move {
         let rpc_res = DockerWorkloadsAdapter::new(spawn_state.clone())
-            .deploy_docker_stack(ws_id, node_id, stack_name, spec_sha, spec, registries)
+            .deploy_docker_stack(DeployDockerStackArgs {
+                workspace_id: ws_id,
+                node_id,
+                stack_name,
+                spec_sha256: spec_sha,
+                spec,
+                registries,
+                allow_existing_volumes,
+            })
             .await;
         finalize_stack_reconcile(&spawn_state, fin_args, rpc_res).await
     });

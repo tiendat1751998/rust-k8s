@@ -264,7 +264,14 @@ fn validate_repo_auth_inputs(
     allow_preserve_secret: bool,
 ) -> Result<(Option<String>, Option<Zeroizing<String>>), AppError> {
     let clean_user = username.map(str::trim).filter(|s| !s.is_empty());
-    let clean_sec = secret.filter(|s| !s.trim().is_empty());
+    if let Some(raw_sec) = secret
+        && raw_sec.trim().is_empty()
+    {
+        return Err(bad_input(
+            "Helm repository auth secret must not be empty or whitespace-only",
+        ));
+    }
+    let clean_sec = secret;
     if let Some(s) = clean_sec
         && (s.len() > MAX_REPO_SECRET_BYTES || s.chars().any(char::is_control))
     {
@@ -559,6 +566,7 @@ pub async fn update_helm_repo(
     tx_load.commit().await?;
     let cur = cur.ok_or_else(not_found)?;
 
+    let cur_url: String = cur.try_get("url")?;
     let cur_kind = HelmRepoAuthKind::parse_db(&cur.try_get::<String, _>("auth_kind")?)?;
     let cur_user: Option<String> = cur.try_get("username")?;
     let cur_enc: Option<Vec<u8>> = cur.try_get("auth_enc")?;
@@ -573,7 +581,7 @@ pub async fn update_helm_repo(
             .as_str()
             .trim_end_matches('/')
             .to_owned(),
-        None => cur.try_get("url")?,
+        None => cur_url.clone(),
     };
     let next_kind = req.auth_kind.unwrap_or(cur_kind);
     let eff_user = match next_kind {
@@ -586,6 +594,17 @@ pub async fn update_helm_repo(
         req.secret.as_deref(),
         cur_enc.is_some() && next_kind == cur_kind,
     )?;
+    let secret_changed = new_secret.is_some();
+    if !common::origins_match(&cur_url, &next_url)
+        && cur_enc.is_some()
+        && !secret_changed
+        && next_kind != HelmRepoAuthKind::None
+    {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing Helm repository origin while preserving existing credentials is forbidden; supply a new secret or set auth_kind='none'",
+        ));
+    }
     let next_ca = if req.clear_ca_cert {
         None
     } else if req.ca_cert_pem.is_some() {
@@ -610,12 +629,41 @@ pub async fn update_helm_repo(
     let approval_sha = canonical_payload_sha256(&json!({
         "repo_id": repo_id, "name": next_name, "url": next_url,
         "auth_kind": next_kind.as_str(), "username": next_user,
-        "secret_changed": req.secret.is_some(),
+        "secret_changed": secret_changed,
         "secret_sha256": new_secret_sha256,
         "has_ca_cert": next_ca.is_some(),
         "ca_cert_sha256": next_ca.as_deref().map(|p| sha256_hex(p.as_bytes())),
     }));
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = sqlx::query(
+        "SELECT url, (auth_enc IS NOT NULL) AS has_auth \
+         FROM helm_repositories WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .bind(repo_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked_row) = locked else {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "helm repo update not-found rollback failed");
+        }
+        return Err(not_found());
+    };
+    let locked_url: String = locked_row.try_get("url")?;
+    let locked_has_auth: bool = locked_row.try_get("has_auth")?;
+    if !common::origins_match(&locked_url, &next_url)
+        && locked_has_auth
+        && !secret_changed
+        && next_kind != HelmRepoAuthKind::None
+    {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "helm repo update origin-guard rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "changing Helm repository origin while preserving existing credentials is forbidden; supply a new secret or set auth_kind='none'",
+        ));
+    }
     let (used_totp, approval_audit) = match consume_governance_gates_on_tx(
         &mut tx,
         &state,
@@ -671,7 +719,7 @@ pub async fn update_helm_repo(
         used_totp,
         "helm.repo.updated",
         &target_id,
-        json!({ "name": next_name, "url": next_url, "auth_kind": next_kind.as_str(), "secret_changed": req.secret.is_some() }),
+        json!({ "name": next_name, "url": next_url, "auth_kind": next_kind.as_str(), "secret_changed": secret_changed }),
     )
     .await?;
     tx.commit().await?;

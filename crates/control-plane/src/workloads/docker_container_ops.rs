@@ -72,6 +72,8 @@ pub struct CreateContainerHttpRequest {
     #[serde(default)]
     pub allow_bind_mounts: bool,
     #[serde(default)]
+    pub allow_existing_volumes: bool,
+    #[serde(default)]
     pub network: Option<String>,
     #[serde(default)]
     pub extra_networks: Vec<String>,
@@ -110,6 +112,8 @@ pub struct RecreateContainerHttpRequest {
     pub registry_id: Option<Uuid>,
     #[serde(default)]
     pub allow_bind_mounts: bool,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
 }
 
 /// RAII panic guard that releases the PG lease asynchronously if the spawned task unwinds.
@@ -377,7 +381,9 @@ pub async fn create_docker_container(
 ) -> Result<impl IntoResponse, AppError> {
     let req = map_json_rejection(payload)?;
     let has_binds = req.mounts.iter().any(|m| m.kind == DockerMountKind::Bind);
-    ctx.ws.require(if has_binds || req.allow_bind_mounts {
+    let require_privileged_mounts =
+        has_binds || req.allow_bind_mounts || req.allow_existing_volumes;
+    ctx.ws.require(if require_privileged_mounts {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
@@ -396,7 +402,7 @@ pub async fn create_docker_container(
         ports: req.ports,
         mounts: req.mounts,
         allow_bind_mounts: has_binds,
-        allow_existing_volumes: false,
+        allow_existing_volumes: req.allow_existing_volumes,
         network: req.network,
         extra_networks: req.extra_networks,
         cmd: req.cmd,
@@ -417,7 +423,7 @@ pub async fn create_docker_container(
     let target = format!("{node_id}:{cname}");
     let lease_key = create_lease_key(ctx.ws.workspace_id, node_id, &cname);
     // Bind ALL security-relevant container spec fields (env_keys ONLY, NEVER env values!) into 4-Eyes SHA.
-    let approval = json!({
+    let mut approval = json!({
         "node_id": node_id, "name": &cname, "image": &image_ref,
         "pull_policy": wire_req.pull_policy, "restart_policy": wire_req.restart_policy,
         "restart_max_retries": wire_req.restart_max_retries, "mounts": &wire_req.mounts,
@@ -428,12 +434,17 @@ pub async fn create_docker_container(
         "memory_limit_bytes": wire_req.memory_limit_bytes, "nano_cpus": wire_req.nano_cpus,
         "start": wire_req.start, "env_keys": &env_keys, "registry_id": req.registry_id,
     });
+    if req.allow_existing_volumes
+        && let Some(obj) = approval.as_object_mut()
+    {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
         &ctx,
         &lease_key,
         "container creation is already in progress for this name",
-        has_binds,
+        require_privileged_mounts,
         &target,
         &approval,
     )
@@ -539,7 +550,8 @@ pub async fn recreate_docker_container(
             format!("invalid recreate payload: {e}"),
         )
     })?;
-    ctx.ws.require(if req.allow_bind_mounts {
+    let require_privileged_recreate = req.allow_bind_mounts || req.allow_existing_volumes;
+    ctx.ws.require(if require_privileged_recreate {
         WorkspaceRole::Admin
     } else {
         WorkspaceRole::Operator
@@ -573,24 +585,29 @@ pub async fn recreate_docker_container(
         pull_image: req.pull_image,
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
-        allow_existing_volumes: false,
+        allow_existing_volumes: req.allow_existing_volumes,
         registry,
     };
     wire_req.validate()?;
 
     let target = format!("{node_id}:{cid}");
     let lease_key = recreate_lease_key(ctx.ws.workspace_id, node_id, &cid);
-    let approval = json!({
+    let mut approval = json!({
         "node_id": node_id, "container_id": &cid, "new_image": &req.new_image,
         "pull_image": req.pull_image, "stop_timeout_secs": req.stop_timeout_secs,
         "registry_id": req.registry_id, "allow_bind_mounts": req.allow_bind_mounts,
     });
+    if req.allow_existing_volumes
+        && let Some(obj) = approval.as_object_mut()
+    {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,
         &ctx,
         &lease_key,
         "container recreate is already in progress for this container",
-        req.allow_bind_mounts,
+        require_privileged_recreate,
         &target,
         &approval,
     )

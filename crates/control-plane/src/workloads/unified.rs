@@ -41,7 +41,8 @@ use crate::workloads::k8s_lifecycle::{
     K8sWorkloadKind, restart_k8s_workload_exec, rollback_k8s_workload_exec, scale_k8s_workload_exec,
 };
 use crate::workloads::k8s_ops::{
-    K8sDiffResponse, apply_k8s_manifests, diff_k8s_manifests, validate_k8s_multi_manifests,
+    K8sDiffResponse, apply_k8s_manifests, diff_k8s_manifests, escalate_if_live_pod_spec_privileged,
+    validate_k8s_multi_manifests,
 };
 use crate::workloads::k8s_streams::{K8sExecWsQuery, exec_k8s_ws};
 use crate::workloads::rbac_scope::{
@@ -825,7 +826,7 @@ pub async fn apply_k8s_workload(
         .map(|s| validate_k8s_ident(s, "namespace"))
         .transpose()?;
     let default_ns = explicit_ns.as_deref().unwrap_or("default");
-    let docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
+    let mut docs = validate_k8s_multi_manifests(&body.manifest, default_ns, false)?;
 
     let scope = load_member_rbac_scope(&state, ctx.ws.workspace_id, &ctx.auth).await?;
     for doc in &docs {
@@ -843,13 +844,13 @@ pub async fn apply_k8s_workload(
     }
     let resolved_cluster_id =
         check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, body.cluster_id).await?;
-    let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
+    let static_privileged = docs.iter().any(|d| d.is_privileged_scope);
     let target_cid = resolved_cluster_id
         .unwrap_or_else(|| ClusterId::from_uuid(Uuid::nil()))
         .to_string();
 
     let mut used_totp_step_up = false;
-    if has_privileged {
+    if static_privileged {
         ctx.ws.require(WorkspaceRole::Admin)?;
         let peek = StepUpVerified::peek_with_governance(
             &state,
@@ -865,6 +866,23 @@ pub async fn apply_k8s_workload(
     let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id)
         .await?
         .with_mutation_timeout();
+
+    for doc in &mut docs {
+        escalate_if_live_pod_spec_privileged(&client, doc).await?;
+    }
+    let has_privileged = docs.iter().any(|d| d.is_privileged_scope);
+    if has_privileged && !static_privileged {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+        let peek = StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some(("k8s.kube_system_mutate", &target_cid)),
+        )
+        .await?;
+        used_totp_step_up = peek.used_totp;
+    }
 
     if has_privileged {
         let mut approval_obj = serde_json::Map::new();
@@ -922,6 +940,12 @@ pub async fn apply_k8s_workload(
                 .await?;
         }
         tx1.commit().await?;
+    }
+
+    if ctx.ws.role != WorkspaceRole::Admin {
+        for doc in &mut docs {
+            doc.disable_unspecified_automount_sa_token();
+        }
     }
 
     let results = apply_k8s_manifests(&client, &docs).await?;

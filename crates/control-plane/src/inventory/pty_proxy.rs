@@ -36,7 +36,7 @@ use crate::terminal_relay::{
     AuthenticatedWsTicket, RelayOutcome, RelayTimeoutMode, WS_SUBPROTOCOL_V1,
     authenticate_ws_ticket_detailed_pg, extract_ws_protocol_ticket,
     relay_ws_to_agent_stream_recorded_fenced, require_ws_step_up_or_solo_admin,
-    resolve_ws_workspace_id_strict, verify_ws_ticket_target,
+    resolve_ws_workspace_id_strict, validate_ws_origin, verify_ws_ticket_target,
 };
 
 pub const DEFAULT_PTY_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
@@ -154,6 +154,7 @@ async fn host_pty_ws_with_timeout(
         headers,
         max_duration_override,
     } = target;
+    validate_ws_origin(&headers, &state.config)?;
     let ticket = extract_ws_protocol_ticket(&headers, query.ticket.as_deref())?;
     let workspace_id = resolve_ws_workspace_id_strict(query.workspace_id, &headers)?;
     let AuthenticatedWsTicket {

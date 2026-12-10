@@ -268,8 +268,8 @@ fn main() {{
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if name.starts_with('.') {{ continue; }}
                     if let Ok(body) = fs::read_to_string(entry.path()) {{
-                        if body.contains("INVALID_DIRECTIVE_FAIL_TEST") {{
-                            eprintln!("nginx: [emerg] unknown directive \"INVALID_DIRECTIVE_FAIL_TEST\" in {{}}:2 secret={{}}", entry.path().display(), {secret_lit});
+                        if body.contains("listen 999999;") {{
+                            eprintln!("nginx: [emerg] invalid port in \"999999\" of the \"listen\" directive in {{}}:2 secret={{}}", entry.path().display(), {secret_lit});
                             eprintln!("nginx: configuration file /etc/nginx/nginx.conf test failed");
                             std::process::exit(1);
                         }}
@@ -760,8 +760,34 @@ async fn class1_migration_0016_nginx_422_rollback_tombstone_cron_firewall_and_so
             assert_eq!(a2_body["data"]["revision_num"], 2);
             assert_eq!(a2_body["data"]["revision_change_kind"], "apply");
 
-            // Broken config -> 422 Unprocessable Entity + verbatim scrubbed stderr + rolled_back=true + 0 new DB rows!
-            let broken_cfg = "server {\n  INVALID_DIRECTIVE_FAIL_TEST;\n}\n";
+            // SEC-P0-1: Dangerous / unknown directives MUST be rejected 400 BEFORE hitting the agent!
+            for forbidden_cfg in [
+                "server {\n  include /etc/shadow;\n}\n",
+                "server {\n  INVALID_DIRECTIVE_FAIL_TEST;\n}\n",
+            ] {
+                let (st_forbid, forbid_body) = http
+                    .call(
+                        reqwest::Method::PUT,
+                        &format!("/api/v1/hosts/{node_id}/nginx/vhosts"),
+                        &admin_jwt,
+                        vec![],
+                        Some(json!({
+                            "name": "app.conf",
+                            "layout": "sites_available",
+                            "content": forbidden_cfg,
+                            "enabled": true,
+                        })),
+                    )
+                    .await;
+                assert_eq!(
+                    st_forbid,
+                    StatusCode::BAD_REQUEST,
+                    "forbidden nginx directive must be rejected 400 pre-agent: {forbid_body}"
+                );
+            }
+
+            // Broken allowlisted config -> 422 Unprocessable Entity + verbatim scrubbed stderr + rolled_back=true + 0 new DB rows!
+            let broken_cfg = "server {\n  listen 999999;\n}\n";
             let (st_bad, bad_body) = http
                 .call(
                     reqwest::Method::PUT,
@@ -787,7 +813,7 @@ async fn class1_migration_0016_nginx_422_rollback_tombstone_cron_firewall_and_so
                 .as_str()
                 .expect("nginx_test_stderr present in 422 details");
             assert!(
-                stderr_text.contains("INVALID_DIRECTIVE_FAIL_TEST"),
+                stderr_text.contains("999999"),
                 "expected verbatim directive error in stderr: {stderr_text}"
             );
             assert!(

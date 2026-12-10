@@ -11,7 +11,10 @@ use crate::error::AppError;
 use crate::inventory::RuntimeKind;
 use crate::workloads::k8s::{K8sResourceKind, mask_k8s_resource_secrets, validate_k8s_ident};
 use crate::workloads::k8s_client::K8sClient;
-use crate::workloads::k8s_pss::reject_privileged_pod_spec;
+use crate::workloads::k8s_pss::{
+    harden_pod_spec_automount_false, inspect_pod_spec_privilege,
+    live_pod_spec_has_privileged_settings, reject_privileged_pod_spec,
+};
 use crate::workloads::yaml_subset::{
     MAX_MANIFEST_BYTES, MAX_YAML_MULTI_DOCS, parse_yaml_documents_bounded, parse_yaml_or_json,
 };
@@ -243,10 +246,12 @@ pub fn validate_k8s_apply_manifest(
         && let Some(pod_spec) = doc.pointer("/spec/template/spec")
     {
         reject_privileged_pod_spec(pod_spec)?;
+        inspect_pod_spec_privilege(pod_spec)?;
     } else if kind == K8sResourceKind::Pod
         && let Some(pod_spec) = doc.get("spec")
     {
         reject_privileged_pod_spec(pod_spec)?;
+        inspect_pod_spec_privilege(pod_spec)?;
     }
     Ok(ValidatedApplyManifest {
         kind,
@@ -311,9 +316,78 @@ pub struct ValidatedMultiManifestDoc {
     pub name: String,
     pub is_cluster_scoped: bool,
     pub is_privileged_scope: bool,
+    pub pod_spec_pointer: Option<&'static str>,
     pub resource_path: String,
     pub collection_path: String,
     pub body: Value,
+}
+
+impl ValidatedMultiManifestDoc {
+    /// Auto-hardens workload PodSpec JSON by injecting `automountServiceAccountToken: false`
+    /// when omitted or null (for non-Admin / non-privileged callers).
+    pub fn disable_unspecified_automount_sa_token(&mut self) {
+        if let Some(ptr) = self.pod_spec_pointer
+            && let Some(pod_spec) = self.body.pointer_mut(ptr)
+        {
+            harden_pod_spec_automount_false(pod_spec);
+        }
+    }
+}
+
+/// Inspects an already-fetched live Kubernetes object and escalates `doc.is_privileged_scope = true`
+/// whenever the live workload carries privileged PodSpec attributes (preventing partial SSA hijacks).
+pub fn escalate_doc_from_live_k8s_obj(
+    doc: &mut ValidatedMultiManifestDoc,
+    live_obj: &Value,
+) -> Result<(), AppError> {
+    let Some(ptr) = doc.pod_spec_pointer else {
+        return Ok(());
+    };
+    let Some(live_pod_spec) = live_obj.pointer(ptr) else {
+        return Ok(());
+    };
+    match live_pod_spec_has_privileged_settings(live_pod_spec) {
+        Ok(true) => {
+            doc.is_privileged_scope = true;
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(err) => {
+            if err.code() == ErrorCode::InvalidInput
+                && err.message().contains("sh.helm.release.v1.")
+            {
+                return Err(err);
+            }
+            doc.is_privileged_scope = true;
+            Ok(())
+        }
+    }
+}
+
+/// Fetches the live cluster workload for a manifest with a `pod_spec_pointer` and escalates
+/// `doc.is_privileged_scope = true` if the existing workload is privileged.
+/// Treats `404 NotFound` as a brand-new resource and fails closed on other K8s API errors.
+pub async fn escalate_if_live_pod_spec_privileged(
+    client: &K8sClient,
+    doc: &mut ValidatedMultiManifestDoc,
+) -> Result<(), AppError> {
+    if doc.is_privileged_scope || doc.pod_spec_pointer.is_none() {
+        return Ok(());
+    }
+    let (st, live_obj) = client
+        .request_json(Method::GET, &doc.resource_path, None, None)
+        .await?;
+    if st == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !st.is_success() {
+        return Err(map_k8s_http_status(
+            st,
+            &live_obj,
+            "inspect live workload privilege",
+        ));
+    }
+    escalate_doc_from_live_k8s_obj(doc, &live_obj)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -442,10 +516,13 @@ pub fn resolve_k8s_manifest_doc(
         }
     };
 
+    let mut pod_requires_privileged = false;
     if let Some(ptr) = pod_spec_ptr
         && let Some(pod_spec) = doc.pointer(ptr)
     {
         reject_privileged_pod_spec(pod_spec)?;
+        let priv_report = inspect_pod_spec_privilege(pod_spec)?;
+        pod_requires_privileged = priv_report.requires_privileged_scope;
     }
 
     let (namespace, collection_path, resource_path) = if is_cluster_scoped {
@@ -468,7 +545,13 @@ pub fn resolve_k8s_manifest_doc(
         (Some(ns), coll, res)
     };
 
+    let is_privileged_kind = matches!(
+        kind_raw.as_str(),
+        "Role" | "RoleBinding" | "ServiceAccount" | "Secret"
+    );
     let is_privileged_scope = is_cluster_scoped
+        || is_privileged_kind
+        || pod_requires_privileged
         || namespace
             .as_deref()
             .is_some_and(|n| n.eq_ignore_ascii_case("kube-system"));
@@ -480,6 +563,7 @@ pub fn resolve_k8s_manifest_doc(
         name,
         is_cluster_scoped,
         is_privileged_scope,
+        pod_spec_pointer: pod_spec_ptr,
         resource_path,
         collection_path,
         body: doc,

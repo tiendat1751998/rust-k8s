@@ -191,12 +191,28 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
             let (st, _) = authed(&app, Method::POST, "/api/v1/auth/totp/verify", &jwt_a, &ws_a_s, vec![], Some(json!({ "code": totp.generate(((now_step - 1) * 30) as u64) }))).await;
             assert_eq!(st, StatusCode::OK);
 
-            // Cross-workspace cluster_id must reject 404 NOT_FOUND
-            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "bad-cluster-host", "runtime_kind": "kubernetes", "cluster_id": cluster_b }))).await;
+            // Cross-workspace cluster_id must reject 404 NOT_FOUND (with bound Step-Up)
+            let su_bad_cl = pg_test_helpers::mint_bound_step_up_token(
+                &state,
+                user_admin,
+                ws_a,
+                control_plane::approvals::ACTION_AGENT_TOKEN_ISSUE,
+                "bad-cluster-host",
+            )
+            .await;
+            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![("x-step-up-token", su_bad_cl.as_str())], Some(json!({ "hostname": "bad-cluster-host", "runtime_kind": "kubernetes", "cluster_id": cluster_b }))).await;
             assert_eq!(st, StatusCode::NOT_FOUND);
 
             // Issue token for two nodes (alpha-01 + beta_100) and verify `%` fails hostname allowlist
-            let (st, tok_resp) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "alpha-01", "runtime_kind": "docker" }))).await;
+            let su_alpha = pg_test_helpers::mint_bound_step_up_token(
+                &state,
+                user_admin,
+                ws_a,
+                control_plane::approvals::ACTION_AGENT_TOKEN_ISSUE,
+                "alpha-01",
+            )
+            .await;
+            let (st, tok_resp) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![("x-step-up-token", su_alpha.as_str())], Some(json!({ "hostname": "alpha-01", "runtime_kind": "docker" }))).await;
             assert_eq!(st, StatusCode::CREATED);
             let node_id: NodeId = tok_resp["data"]["node_id"].as_str().unwrap().parse().unwrap();
             let raw_token = tok_resp["data"]["token"].as_str().unwrap().to_owned();
@@ -207,7 +223,15 @@ async fn pg16_enrollment_live_tunnel_host_pagination_disconnect_and_stepup_delet
                 authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "beta_100%", "runtime_kind": "bare_metal" }))).await.0,
                 StatusCode::BAD_REQUEST
             );
-            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![], Some(json!({ "hostname": "beta_100", "runtime_kind": "bare_metal" }))).await;
+            let su_beta = pg_test_helpers::mint_bound_step_up_token(
+                &state,
+                user_admin,
+                ws_a,
+                control_plane::approvals::ACTION_AGENT_TOKEN_ISSUE,
+                "beta_100",
+            )
+            .await;
+            let (st, _) = authed(&app, Method::POST, "/api/v1/agents/tokens", &jwt_a, &ws_a_s, vec![("x-step-up-token", su_beta.as_str())], Some(json!({ "hostname": "beta_100", "runtime_kind": "bare_metal" }))).await;
             assert_eq!(st, StatusCode::CREATED);
 
             // Verify SHA-256 hash stored, status offline, host_shell_enabled false

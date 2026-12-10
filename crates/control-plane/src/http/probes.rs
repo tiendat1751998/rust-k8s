@@ -60,11 +60,49 @@ impl ReadinessSnapshot {
     }
 }
 
+/// Fixed bounded rejection reason labels for `control_plane_gitops_webhook_rejected_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GitopsRejectReason {
+    RateLimited = 0,
+    TimestampInvalid = 1,
+    TimestampSkew = 2,
+    MissingSignature = 3,
+    InvalidSignature = 4,
+    Replay = 5,
+    DisabledOrMissing = 6,
+}
+
+impl GitopsRejectReason {
+    const ALL: [Self; 7] = [
+        Self::RateLimited,
+        Self::TimestampInvalid,
+        Self::TimestampSkew,
+        Self::MissingSignature,
+        Self::InvalidSignature,
+        Self::Replay,
+        Self::DisabledOrMissing,
+    ];
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::TimestampInvalid => "timestamp_invalid",
+            Self::TimestampSkew => "timestamp_skew",
+            Self::MissingSignature => "missing_signature",
+            Self::InvalidSignature => "invalid_signature",
+            Self::Replay => "replay",
+            Self::DisabledOrMissing => "disabled_or_missing",
+        }
+    }
+}
+
 /// Lock-free atomic HTTP request and error counters exposed on `GET /metrics`.
 #[derive(Debug)]
 pub struct HttpMetrics {
     requests_total: AtomicU64,
     errors_5xx_total: AtomicU64,
+    gitops_rejected_total: [AtomicU64; 7],
     latency: LatencyHistogram,
     started_at: Instant,
 }
@@ -74,9 +112,18 @@ impl HttpMetrics {
         Self {
             requests_total: AtomicU64::new(0),
             errors_5xx_total: AtomicU64::new(0),
+            gitops_rejected_total: std::array::from_fn(|_| AtomicU64::new(0)),
             latency: LatencyHistogram::new(),
             started_at: Instant::now(),
         }
+    }
+
+    pub fn record_gitops_webhook_rejected(&self, reason: GitopsRejectReason) {
+        self.gitops_rejected_total[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn gitops_webhook_rejected_total(&self, reason: GitopsRejectReason) -> u64 {
+        self.gitops_rejected_total[reason as usize].load(Ordering::Relaxed)
     }
 
     pub fn record_response(&self, status: StatusCode) {
@@ -265,6 +312,17 @@ pub async fn metrics(
          # TYPE control_plane_uptime_seconds gauge\n\
          control_plane_uptime_seconds {uptime_secs}\n"
     );
+    body.push_str(
+        "# HELP control_plane_gitops_webhook_rejected_total Total rejected GitOps webhook ingestion requests by reason.\n\
+         # TYPE control_plane_gitops_webhook_rejected_total counter\n",
+    );
+    for reason in GitopsRejectReason::ALL {
+        let count = state.http_metrics.gitops_webhook_rejected_total(reason);
+        body.push_str(&format!(
+            "control_plane_gitops_webhook_rejected_total{{reason=\"{}\"}} {count}\n",
+            reason.as_label()
+        ));
+    }
     metrics.latency().write_prometheus(
         &mut body,
         "control_plane_http_request_duration_seconds",

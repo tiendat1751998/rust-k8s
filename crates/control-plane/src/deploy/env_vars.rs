@@ -99,6 +99,11 @@ pub fn validate_deploy_env_entry(
             "secret environment variables cannot be passed as Docker build_args (is_secret && is_build_arg is forbidden)",
         ));
     }
+    if common::is_blocked_proxy_env_key(key) {
+        return Err(bad_in(format!(
+            "proxy environment variable '{key}' is forbidden in deploy configuration"
+        )));
+    }
     let runtime_probe = DeployRuntimeEnvSecret {
         key: key.to_owned(),
         value: SecretString::from(value.to_owned()),
@@ -640,5 +645,22 @@ mod tests {
         let synth_bearer = format!("{}{}", concat!("Bea", "rer "), "synthetic_val_88");
         assert!(validate_deploy_env_entry("BUILD_MODE", &synth_bearer, false, true).is_err());
         assert!(validate_deploy_env_entry("1BAD_KEY", "x", false, false).is_err());
+        for proxy_key in [
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "FTP_PROXY",
+        ] {
+            assert!(
+                validate_deploy_env_entry(proxy_key, "http://127.0.0.1:8080", false, true).is_err(),
+                "expected proxy build arg {proxy_key} to be rejected"
+            );
+            assert!(
+                validate_deploy_env_entry(proxy_key, "http://127.0.0.1:8080", false, false)
+                    .is_err(),
+                "expected proxy env var {proxy_key} to be rejected"
+            );
+        }
     }
 }

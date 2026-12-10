@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use common::{ErrorCode, UserId};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 use crate::AppState;
@@ -336,15 +337,33 @@ pub async fn login_mfa(
     let (workspace_id, role) =
         resolve_user_workspace(&state.pool, claims.sub, is_superadmin_pre, explicit_ws).await?;
 
+    let jti_hash: [u8; 32] =
+        Sha256::digest(format!("mfa_challenge_jti:{}", claims.jti).as_bytes()).into();
+    let jti_expires_at = DateTime::<Utc>::from_timestamp(claims.exp, 0)
+        .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(5));
+    let raw_code = payload.code.expose_secret().trim();
+
+    // SEC-P2-1: Single atomic TX locks `users FOR UPDATE`, verifies TOTP/recovery code, and consumes
+    // challenge `jti` strictly AFTER valid verification so concurrent recovery-code / challenge replays fail closed.
+    let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
     let user_row = sqlx::query(
         "SELECT totp_secret_enc, totp_enabled, totp_last_step, recovery_codes_hash, \
                 is_superadmin, is_active \
-         FROM users WHERE id = $1",
+         FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(claims.sub.as_uuid())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::new(ErrorCode::Unauthorized, "user account not found"))?;
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(user_row) = user_row else {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "login_mfa missing user rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "user account not found",
+        ));
+    };
 
     let is_active: bool = user_row.try_get("is_active")?;
     let totp_enabled: bool = user_row.try_get("totp_enabled")?;
@@ -355,18 +374,34 @@ pub async fn login_mfa(
         user_row.try_get("recovery_codes_hash")?;
 
     if !is_active || !totp_enabled {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "login_mfa inactive mfa rollback failed");
+        }
         return Err(AppError::new(
             ErrorCode::Unauthorized,
             "multi-factor authentication is not active",
         ));
     }
 
-    let raw_code = payload.code.expose_secret().trim();
     if raw_code.len() == 6 && raw_code.bytes().all(|b| b.is_ascii_digit()) {
-        let encrypted = secret_enc.ok_or_else(|| {
-            AppError::new(ErrorCode::InternalError, "TOTP secret missing for user")
-        })?;
-        let secret = decrypt_totp_with_cipher(&state.crypto, claims.sub, &encrypted).await?;
+        let Some(encrypted) = secret_enc else {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "login_mfa missing totp secret rollback failed");
+            }
+            return Err(AppError::new(
+                ErrorCode::InternalError,
+                "TOTP secret missing for user",
+            ));
+        };
+        let secret = match decrypt_totp_with_cipher(&state.crypto, claims.sub, &encrypted).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Err(rb_err) = tx.rollback().await {
+                    tracing::warn!(error = ?rb_err, "login_mfa decrypt rollback failed");
+                }
+                return Err(err);
+            }
+        };
         let matched_step = match verify_totp_code_with_step(
             &secret,
             raw_code,
@@ -375,6 +410,9 @@ pub async fn login_mfa(
         ) {
             Ok(step) => step,
             Err(err) => {
+                if let Err(rb_err) = tx.rollback().await {
+                    tracing::warn!(error = ?rb_err, "login_mfa invalid totp rollback failed");
+                }
                 record_failed_auth_audit(
                     &state.pool,
                     state.audit_chain_key.as_bytes(),
@@ -391,9 +429,10 @@ pub async fn login_mfa(
             }
         };
 
-        let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
         if !consume_totp_step_atomic(&mut *tx, claims.sub, matched_step).await? {
-            tx.rollback().await?;
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "login_mfa totp replay rollback failed");
+            }
             record_failed_auth_audit(
                 &state.pool,
                 state.audit_chain_key.as_bytes(),
@@ -411,10 +450,21 @@ pub async fn login_mfa(
                 "TOTP code already used in this time window",
             ));
         }
-        tx.commit().await?;
     } else {
         let mut codes = recovery_json.0;
-        if !consume_recovery_code(&mut codes, raw_code)? {
+        let matched = match consume_recovery_code(&mut codes, raw_code) {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Err(rb_err) = tx.rollback().await {
+                    tracing::warn!(error = ?rb_err, "login_mfa recovery verify error rollback failed");
+                }
+                return Err(err);
+            }
+        };
+        if !matched {
+            if let Err(rb_err) = tx.rollback().await {
+                tracing::warn!(error = ?rb_err, "login_mfa invalid recovery rollback failed");
+            }
             record_failed_auth_audit(
                 &state.pool,
                 state.audit_chain_key.as_bytes(),
@@ -432,7 +482,6 @@ pub async fn login_mfa(
                 "invalid authenticator or recovery code",
             ));
         }
-        let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
         sqlx::query("UPDATE users SET recovery_codes_hash = $1, updated_at = now() WHERE id = $2")
             .bind(sqlx::types::Json(&codes))
             .bind(claims.sub.as_uuid())
@@ -455,8 +504,30 @@ pub async fn login_mfa(
             },
         )
         .await?;
-        tx.commit().await?;
     }
+
+    // Consume MFA challenge `jti` strictly AFTER valid TOTP/recovery verification inside the same TX.
+    let consumed_jti: Option<Vec<u8>> = sqlx::query_scalar(
+        "INSERT INTO ephemeral_tokens (token_hash, kind, payload, expires_at) \
+         VALUES ($1, 'mfa_challenge_jti', '{}'::jsonb, $2) \
+         ON CONFLICT (token_hash) DO NOTHING \
+         RETURNING token_hash",
+    )
+    .bind(jti_hash.as_slice())
+    .bind(jti_expires_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if consumed_jti.is_none() {
+        if let Err(rb_err) = tx.rollback().await {
+            tracing::warn!(error = ?rb_err, "login_mfa jti replay rollback failed");
+        }
+        return Err(AppError::new(
+            ErrorCode::Unauthorized,
+            "MFA challenge already consumed",
+        ));
+    }
+
+    tx.commit().await?;
 
     create_refresh_session(
         &state,

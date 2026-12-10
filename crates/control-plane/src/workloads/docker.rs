@@ -504,26 +504,33 @@ impl DockerWorkloadsAdapter {
             .dispatch_rpc_in_workspace(workspace_id, node_id, cmd, timeout)
             .await
     }
+}
 
+pub struct DeployDockerStackArgs {
+    pub workspace_id: WorkspaceId,
+    pub node_id: NodeId,
+    pub stack_name: String,
+    pub spec_sha256: String,
+    pub spec: DockerStackSpec,
+    pub registries: Vec<EphemeralRegistryAuth>,
+    pub allow_existing_volumes: bool,
+}
+
+impl DockerWorkloadsAdapter {
     pub async fn deploy_docker_stack(
         &self,
-        workspace_id: WorkspaceId,
-        node_id: NodeId,
-        stack_name: String,
-        spec_sha256: String,
-        spec: DockerStackSpec,
-        registries: Vec<EphemeralRegistryAuth>,
+        args: DeployDockerStackArgs,
     ) -> Result<DockerStackInspectReport, AppError> {
         match self
             .dispatch_rpc(
-                workspace_id,
-                node_id,
+                args.workspace_id,
+                args.node_id,
                 AgentCommand::DeployDockerStack {
-                    stack_name,
-                    spec_sha256,
-                    spec,
-                    registries,
-                    allow_existing_volumes: false,
+                    stack_name: args.stack_name,
+                    spec_sha256: args.spec_sha256,
+                    spec: args.spec,
+                    registries: args.registries,
+                    allow_existing_volumes: args.allow_existing_volumes,
                 },
                 LONG_OPS_RPC_TIMEOUT,
             )

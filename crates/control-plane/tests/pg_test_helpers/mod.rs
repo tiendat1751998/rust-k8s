@@ -507,3 +507,31 @@ pub async fn create_test_session_jwt(
     sign_access_token(&state.jwt_keys, user_id, is_superadmin, Some(sid))
         .map_err(|e| format!("sign test jwt: {e:?}"))
 }
+
+pub async fn mint_bound_step_up_token(
+    state: &AppState,
+    user_id: UserId,
+    workspace_id: WorkspaceId,
+    action: &str,
+    target_id: &str,
+) -> String {
+    let raw = control_plane::auth::rbac::generate_opaque_token("stp_");
+    let binding_sha =
+        control_plane::auth::step_up_handlers::step_up_binding_sha256(action, target_id);
+    state
+        .ephemeral_tokens
+        .insert_async(
+            &raw,
+            control_plane::EphemeralTokenPayload {
+                kind: control_plane::EphemeralTokenKind::StepUp,
+                user_id,
+                workspace_id,
+                session_id: Uuid::new_v4(),
+                metadata: json!({ "binding_sha256": binding_sha }),
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("insert bound step-up token");
+    raw
+}

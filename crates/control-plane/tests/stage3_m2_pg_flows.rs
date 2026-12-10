@@ -1001,14 +1001,30 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
             .await;
             assert_eq!(st_rot_ok, StatusCode::OK);
 
-            // Changing server_address when credentials exist requires Step-Up + 4-Eyes (anti-exfil)
-            let (st_addr_no_su, b_addr_no_su) = http_json(
+            // SEC-P1-1: Changing server_address while preserving stored credentials MUST be rejected 400!
+            let (st_addr_redirect, b_addr_redirect) = http_json(
                 &tc,
                 reqwest::Method::PUT,
                 &format!("/api/v1/workloads/registries/{reg_id}"),
                 &jwt_adm1,
                 vec![],
                 Some(json!({ "server_address": "quay.io" })),
+            )
+            .await;
+            assert_eq!(
+                st_addr_redirect,
+                StatusCode::BAD_REQUEST,
+                "changing server_address without rotating/clearing credentials must return 400: {b_addr_redirect}"
+            );
+
+            // Changing server_address WITH a new secret still requires Step-Up + 4-Eyes (anti-exfil)
+            let (st_addr_no_su, b_addr_no_su) = http_json(
+                &tc,
+                reqwest::Method::PUT,
+                &format!("/api/v1/workloads/registries/{reg_id}"),
+                &jwt_adm1,
+                vec![],
+                Some(json!({ "server_address": "quay.io", "secret": "rotated_secret_v2" })),
             )
             .await;
             assert_eq!(st_addr_no_su, StatusCode::FORBIDDEN);
@@ -1023,7 +1039,7 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                 &format!("/api/v1/workloads/registries/{reg_id}"),
                 &jwt_adm1,
                 vec![(X_STEP_UP_TOKEN_HEADER.as_str(), su_addr.clone())],
-                Some(json!({ "server_address": "quay.io" })),
+                Some(json!({ "server_address": "quay.io", "secret": "rotated_secret_v2" })),
             )
             .await;
             assert_eq!(st_addr_no_4e, StatusCode::FORBIDDEN);
@@ -1039,7 +1055,7 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                     "server_address": "quay.io",
                     "username": "ci-pull",
                     "tls_verify": true,
-                    "rotated_secret": false,
+                    "rotated_secret": true,
                     "cleared_credentials": false,
                 }),
             )
@@ -1053,7 +1069,7 @@ async fn pg16_step_up_four_eyes_and_live_wss_tunnel_stack_lifecycle_and_cas() {
                     (X_STEP_UP_TOKEN_HEADER.as_str(), su_addr),
                     (X_APPROVAL_REQUEST_ID_HEADER.as_str(), appr_addr),
                 ],
-                Some(json!({ "server_address": "quay.io" })),
+                Some(json!({ "server_address": "quay.io", "secret": "rotated_secret_v2" })),
             )
             .await;
             assert_eq!(st_addr_ok, StatusCode::OK);

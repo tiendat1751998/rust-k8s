@@ -20,7 +20,9 @@ use crate::AppState;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
-use crate::workloads::k8s_ops::{apply_k8s_manifests, validate_k8s_multi_manifests};
+use crate::workloads::k8s_ops::{
+    apply_k8s_manifests, escalate_if_live_pod_spec_privileged, validate_k8s_multi_manifests,
+};
 use crate::workloads::registries::decrypt_registries_outside_tx;
 
 use super::runner::{DeployExecMode, DeployReleaseJob, update_release_phase};
@@ -260,13 +262,23 @@ pub(crate) async fn execute_k8s_manifest_release(
     )
     .await?;
 
-    let docs = validate_k8s_multi_manifests(&fetched.manifest_yaml, app_ns, false)?;
+    let mut docs = validate_k8s_multi_manifests(&fetched.manifest_yaml, app_ns, false)?;
+    let app_allows_privileged_k8s = job.app.is_kube_system() && job.app.require_approval;
     for doc in &docs {
         if doc.is_cluster_scoped {
             return Err(AppError::new(
                 ErrorCode::Forbidden,
                 format!(
                     "cluster-scoped manifest '{} {}' is forbidden in Git-to-Deploy manifests",
+                    doc.kind, doc.name
+                ),
+            ));
+        }
+        if doc.is_privileged_scope && !app_allows_privileged_k8s {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "privileged-scope manifest '{} {}' (RBAC, ServiceAccount, custom SA, Secret mount, or kube-system) is forbidden for non-privileged Git-to-Deploy apps",
                     doc.kind, doc.name
                 ),
             ));
@@ -294,6 +306,21 @@ pub(crate) async fn execute_k8s_manifest_release(
                 )
             })?
             .with_mutation_timeout();
+    for doc in &mut docs {
+        if !app_allows_privileged_k8s {
+            escalate_if_live_pod_spec_privileged(&client, doc).await?;
+            if doc.is_privileged_scope {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "live workload '{} {}' runs with privileged PodSpec settings and cannot be patched by a non-privileged Git-to-Deploy app",
+                        doc.kind, doc.name
+                    ),
+                ));
+            }
+            doc.disable_unspecified_automount_sa_token();
+        }
+    }
     let applied = apply_k8s_manifests(&client, &docs).await?;
     let mut lines = vec![format!(
         "Fetched {} @ {} (sha256={})",
@@ -373,7 +400,7 @@ pub(crate) async fn execute_agent_deploy_release(
                 target_port: job.app.target_port,
                 host_port: job.app.host_port,
                 allow_bind_mounts: job.app.allow_bind_mounts,
-                allow_privileged_ports: false,
+                allow_privileged_ports: job.app.has_privileged_host_port(),
                 deploy_username: job.app.git_username.clone(),
                 deploy_token: materials.deploy_token.clone(),
                 registries: materials.registries.clone(),

@@ -516,7 +516,7 @@ async function handleSubmit(): Promise<void> {
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .mini-check { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
-.validation-hint { margin: 0; font-size: var(--text-caption); color: var(--color-status-warning-text); }
+.validation-hint { margin: 0; font-size: var(--text-caption); color: var(--color-status-warning); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
 @media (max-width: 767.98px) {
   .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }

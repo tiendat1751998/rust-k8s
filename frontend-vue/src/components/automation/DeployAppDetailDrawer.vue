@@ -821,7 +821,7 @@ async function handleRotateWebhookSecret(): Promise<void> {
 .drawer-stack, .section-stack { display: flex; flex-direction: column; gap: 12px; }
 .subtab-bar { display: flex; gap: 8px; border-bottom: 1px solid var(--color-border-subtle); padding-bottom: 8px; flex-wrap: wrap; }
 .subtab-btn { height: 32px; padding: 0 12px; border-radius: var(--rounded-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: var(--text-caption); font-weight: 500; }
-.subtab-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.subtab-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .subtab-btn[aria-selected="true"] { background-color: var(--bg-card); border-color: var(--color-border-strong); color: var(--text-primary); font-weight: 600; }
 .toolbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .meta-pills, .btn-row, .row-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }

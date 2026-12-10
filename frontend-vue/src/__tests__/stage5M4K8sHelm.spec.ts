@@ -56,8 +56,10 @@ import HelmReposPanel from '@/components/workloads/HelmReposPanel.vue';
 import HelmChartDeployModal from '@/components/workloads/HelmChartDeployModal.vue';
 import K8sResourceExplorerPanel from '@/components/workloads/K8sResourceExplorerPanel.vue';
 import HelmReleasesTab from '@/components/workloads/HelmReleasesTab.vue';
+import WorkloadsView from '@/views/WorkloadsView.vue';
 
 const WS_ID = 'bbbbbbbb-1111-4222-8333-444444444401';
+const WS_ID_B = 'bbbbbbbb-1111-4222-8333-444444444402';
 const CLUSTER_ID = 'cccccccc-1111-4222-8333-444444444401';
 const REPO_ID = 'dddddddd-1111-4222-8333-444444444401';
 const APR_UUID = 'eeeeeeee-1111-4222-8333-444444444401';
@@ -1818,5 +1820,223 @@ describe('Stage 5 M4 Wave 4C — K8s & Helm Operations UI (Real-JSDOM 3-Class Ma
     await nextTick();
     expect(diffSignal?.aborted).toBe(true);
     yamlOp.unmount();
+  });
+
+  it('Live QA Hotfix (Class 1, 2 & 3): WorkloadsView defers Explorer & Helm release fetches until cluster discovery settles, handles /workloads?tab=helm with 0 clusters, isolates workspace switch, and keeps HelmReposPanel status badge non-stretched', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-m4-hotfix',
+      makeProfile({
+        workspaces: [
+          {
+            id: WS_ID,
+            slug: 'prod',
+            name: 'Prod Cluster',
+            role: 'admin',
+            governance_mode: GOVERNANCE_MODE.SOLO_DEVOPS,
+            active_admin_count: 1,
+            require_mfa: false,
+          },
+          {
+            id: WS_ID_B,
+            slug: 'empty-ws',
+            name: 'Empty Workspace',
+            role: 'admin',
+            governance_mode: GOVERNANCE_MODE.SOLO_DEVOPS,
+            active_admin_count: 1,
+            require_mfa: false,
+          },
+        ],
+      }),
+    );
+
+    // 1. F5 reload on /workloads?tab=explorer with CLUSTERS == 0 MUST NOT emit /api/v1/workloads/k8s/resources while loading or after settling
+    const explorerUrls: string[] = [];
+    let resolveWorkloads!: (res: Response) => void;
+    let resolveClusters!: (res: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      explorerUrls.push(url);
+      if (url.startsWith('/api/v1/workloads?') || url === '/api/v1/workloads') {
+        return new Promise<Response>((r) => {
+          resolveWorkloads = r;
+        });
+      }
+      if (url.includes('/api/v1/clusters')) {
+        return new Promise<Response>((r) => {
+          resolveClusters = r;
+        });
+      }
+      if (url.includes('/api/v1/workloads/k8s/resources')) {
+        return Promise.resolve(
+          jsonRes({ error: { code: 'NOT_FOUND', message: 'No Kubernetes cluster configured', request_id: 'r-404' } }, 404),
+        );
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-ok' } }));
+    });
+
+    const router1 = createAppRouter(createMemoryHistory());
+    await router1.push('/workloads?tab=explorer');
+    await router1.isReady();
+
+    const viewZero = mount(WorkloadsView, {
+      global: { plugins: [router1, ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+
+    // While loading === true: skeleton shown, Explorer NOT mounted, ZERO /k8s/resources requests
+    expect(viewZero.find('[data-testid="wl-explorer-loading"]').exists()).toBe(true);
+    expect(viewZero.find('[data-testid="k8s-resource-explorer-panel"]').exists()).toBe(false);
+    expect(explorerUrls.some((u) => u.includes('/api/v1/workloads/k8s/resources'))).toBe(false);
+
+    // Resolve with 0 clusters (k8s_configured: false) -> EmptyState shown, still ZERO /k8s/resources requests
+    resolveWorkloads(jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r-wl0' } }));
+    resolveClusters(jsonRes({ data: [], meta: { request_id: 'r-cl0' } }));
+    await flushPromises();
+
+    expect(viewZero.find('[data-testid="wl-explorer-loading"]').exists()).toBe(false);
+    expect(viewZero.find('[data-testid="k8s-resource-explorer-panel"]').exists()).toBe(false);
+    expect(viewZero.text()).toContain('No Kubernetes Cluster Configured');
+    expect(explorerUrls.some((u) => u.includes('/api/v1/workloads/k8s/resources'))).toBe(false);
+    viewZero.unmount();
+
+    // 2. F5 reload on /workloads?tab=helm with CLUSTERS == 0 MUST emit ZERO /api/v1/workloads/helm/releases requests
+    const helmUrls: string[] = [];
+    let resolveHelmWorkloads!: (res: Response) => void;
+    let resolveHelmClusters!: (res: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      helmUrls.push(url);
+      if (url.startsWith('/api/v1/workloads?') || url === '/api/v1/workloads') {
+        return new Promise<Response>((r) => {
+          resolveHelmWorkloads = r;
+        });
+      }
+      if (url.includes('/api/v1/clusters')) {
+        return new Promise<Response>((r) => {
+          resolveHelmClusters = r;
+        });
+      }
+      if (url.match(/\/api\/v1\/workloads\/helm\/repos(\?|$)/)) {
+        return Promise.resolve(
+          jsonRes({
+            data: [
+              makeHelmRepo({ id: REPO_ID, name: 'ok-repo', last_sync_status: HELM_REPO_SYNC_STATUS.OK }),
+              makeHelmRepo({
+                id: 'dddddddd-1111-4222-8333-444444444499',
+                name: 'broken-repo',
+                last_sync_status: HELM_REPO_SYNC_STATUS.ERROR,
+                last_sync_error: 'HTTP 502 upstream timeout',
+              }),
+            ],
+            meta: { request_id: 'r-repos', has_more: false },
+          }),
+        );
+      }
+      if (url.includes('/api/v1/workloads/helm/releases')) {
+        return Promise.resolve(
+          jsonRes({ error: { code: 'NOT_FOUND', message: 'No Kubernetes cluster configured', request_id: 'r-h404' } }, 404),
+        );
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-ok' } }));
+    });
+
+    const router2 = createAppRouter(createMemoryHistory());
+    await router2.push('/workloads?tab=helm');
+    await router2.isReady();
+
+    const viewHelm = mount(WorkloadsView, {
+      global: { plugins: [router2, ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+
+    // Renders Helm subview loading skeleton without premature /helm/releases request
+    expect(viewHelm.find('[data-testid="helm-subview-releases"]').exists()).toBe(true);
+    expect(viewHelm.find('[data-testid="helm-releases-loading"]').exists()).toBe(true);
+    expect(helmUrls.some((u) => u.includes('/api/v1/workloads/helm/releases'))).toBe(false);
+
+    resolveHelmWorkloads(jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r-hwl0' } }));
+    resolveHelmClusters(jsonRes({ data: [], meta: { request_id: 'r-hcl0' } }));
+    await flushPromises();
+
+    expect(viewHelm.find('[data-testid="helm-releases-loading"]').exists()).toBe(false);
+    expect(viewHelm.text()).toContain('No Kubernetes Cluster Configured');
+    expect(helmUrls.some((u) => u.includes('/api/v1/workloads/helm/releases'))).toBe(false);
+
+    // Repositories & Catalog stays accessible with 0 clusters and status badges carry compact sync-status-badge class
+    await viewHelm.find('[data-testid="helm-subview-repos"]').trigger('click');
+    await flushPromises();
+    const okBadge = viewHelm.find(`[data-testid="helm-repo-sync-status-${REPO_ID}"]`);
+    const errBadge = viewHelm.find('[data-testid="helm-repo-sync-status-dddddddd-1111-4222-8333-444444444499"]');
+    expect(okBadge.exists()).toBe(true);
+    expect(okBadge.classes()).toContain('sync-status-badge');
+    expect(okBadge.classes()).toContain('badge-teal');
+    expect(okBadge.text().trim()).toBe('ok');
+    expect(errBadge.exists()).toBe(true);
+    expect(errBadge.classes()).toContain('sync-status-badge');
+    expect(errBadge.classes()).toContain('badge-rose');
+    expect(errBadge.text().trim()).toBe('error');
+    viewHelm.unmount();
+
+    // 3. Class 3 Concurrency / Workspace Switch: WS A (k8s_configured: true) -> WS B (0 clusters) emits ZERO /k8s/resources for WS B
+    const wsResourceCalls: Array<{ ws: string | null; url: string }> = [];
+    let resolveWsBWorkloads!: (res: Response) => void;
+    let resolveWsBClusters!: (res: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const wsHeader = new Headers(init?.headers).get('X-Workspace-Id');
+      if (url.includes('/api/v1/workloads/k8s/resources')) {
+        wsResourceCalls.push({ ws: wsHeader, url });
+        return Promise.resolve(jsonRes({ data: { cluster_id: CLUSTER_ID, kind: 'pod', items: [] }, meta: { request_id: 'r-res' } }));
+      }
+      if (url.startsWith('/api/v1/workloads?') || url === '/api/v1/workloads') {
+        if (wsHeader === WS_ID_B) {
+          return new Promise<Response>((r) => {
+            resolveWsBWorkloads = r;
+          });
+        }
+        return Promise.resolve(jsonRes({ data: { k8s_configured: true, items: [] }, meta: { request_id: 'r-wla' } }));
+      }
+      if (url.includes('/api/v1/clusters')) {
+        if (wsHeader === WS_ID_B) {
+          return new Promise<Response>((r) => {
+            resolveWsBClusters = r;
+          });
+        }
+        return Promise.resolve(jsonRes({ data: [makeCluster()], meta: { request_id: 'r-cla' } }));
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-ok' } }));
+    });
+
+    const router3 = createAppRouter(createMemoryHistory());
+    await router3.push('/workloads?tab=explorer');
+    await router3.isReady();
+
+    const viewSwitch = mount(WorkloadsView, {
+      global: { plugins: [router3, ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // WS A loaded with k8s_configured: true -> Explorer mounted & fetched for WS A
+    expect(viewSwitch.find('[data-testid="k8s-resource-explorer-panel"]').exists()).toBe(true);
+    expect(wsResourceCalls.some((c) => c.ws === WS_ID)).toBe(true);
+
+    // Switch to WS B (0 clusters, pending) -> Explorer unmounts immediately, ZERO /k8s/resources call for WS B
+    auth.setWorkspaceId(WS_ID_B);
+    await nextTick();
+    expect(viewSwitch.find('[data-testid="wl-explorer-loading"]').exists()).toBe(true);
+    expect(viewSwitch.find('[data-testid="k8s-resource-explorer-panel"]').exists()).toBe(false);
+
+    resolveWsBWorkloads(jsonRes({ data: { k8s_configured: false, items: [] }, meta: { request_id: 'r-wlb' } }));
+    resolveWsBClusters(jsonRes({ data: [], meta: { request_id: 'r-clb' } }));
+    await flushPromises();
+
+    expect(viewSwitch.find('[data-testid="k8s-resource-explorer-panel"]').exists()).toBe(false);
+    expect(viewSwitch.text()).toContain('No Kubernetes Cluster Configured');
+    expect(wsResourceCalls.some((c) => c.ws === WS_ID_B)).toBe(false);
+    viewSwitch.unmount();
   });
 });

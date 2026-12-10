@@ -408,6 +408,30 @@ export interface SysOpsMutationOptions {
   signal?: AbortSignal;
 }
 
+export interface HostListeningPortWithProcessDto {
+  protocol: string;
+  bind_addr: string;
+  port: number;
+  inode: number;
+  pid?: number | null;
+  process_name?: string | null;
+}
+
+export function formatListeningSocketOwner(lp: HostListeningPortWithProcessDto): string {
+  const proc = lp.process_name?.trim();
+  const hasPid = typeof lp.pid === 'number' && Number.isFinite(lp.pid) && lp.pid > 0;
+  if (proc && hasPid) {
+    return `${proc} (PID ${lp.pid})`;
+  }
+  if (proc) {
+    return proc;
+  }
+  if (hasPid) {
+    return `PID ${lp.pid}`;
+  }
+  return `inode ${lp.inode}`;
+}
+
 const PROTECTED_PROCESS_NAMES = new Set([
   'init',
   'systemd',
@@ -418,16 +442,37 @@ const PROTECTED_PROCESS_NAMES = new Set([
   'kthreadd',
 ]);
 
-export function isProtectedProcessClient(proc: { pid: number; name: string }): boolean {
-  if (proc.pid <= 2) return true;
-  const lower = proc.name.trim().toLowerCase();
+function matchesProtectedBinaryName(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
   return (
     PROTECTED_PROCESS_NAMES.has(lower) ||
-    lower.startsWith('systemd-') ||
+    lower.startsWith('k8s-agent') ||
+    lower.startsWith('systemd') ||
     lower.startsWith('openssh') ||
     lower.startsWith('dbus-') ||
     lower.startsWith('sshd')
   );
+}
+
+function extractCmdlineBinaryBasename(cmdline?: string | null): string {
+  const trimmed = cmdline?.trim() ?? '';
+  if (!trimmed) return '';
+  const firstToken = trimmed.split(/\s+/)[0] ?? '';
+  const cleaned = firstToken.replace(/^[-(\[]+/, '').replace(/[:)\]]+$/, '');
+  const slashIdx = cleaned.lastIndexOf('/');
+  return slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned;
+}
+
+export function isProtectedProcessClient(proc: {
+  pid: number;
+  name: string;
+  cmdline?: string | null;
+}): boolean {
+  if (proc.pid <= 2) return true;
+  if (matchesProtectedBinaryName(proc.name)) return true;
+  const basename = extractCmdlineBinaryBasename(proc.cmdline);
+  return basename ? matchesProtectedBinaryName(basename) : false;
 }
 
 export function extractNginxTestFailure(err: unknown): NginxConfigTestFailedDetails | null {

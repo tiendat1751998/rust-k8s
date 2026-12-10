@@ -226,9 +226,41 @@ const trackedPorts = computed(() => {
   return [...base, ...extras];
 });
 
+const FINDING_CODE_LABELS: Record<string, string> = {
+  [K8S_FINDING_CODE.KUBELET_INACTIVE]: 'Kubelet Inactive',
+  [K8S_FINDING_CODE.CONTAINERD_INACTIVE]: 'Containerd Inactive',
+  [K8S_FINDING_CODE.ETCD_INACTIVE]: 'Etcd Inactive',
+  [K8S_FINDING_CODE.SERVICE_MISSING]: 'Service Missing',
+  [K8S_FINDING_CODE.PORT_NOT_LISTENING]: 'Port Not Listening',
+  [K8S_FINDING_CODE.SWAP_ACTIVE]: 'Swap Active',
+  [K8S_FINDING_CODE.DISK_PRESSURE]: 'Disk Pressure',
+  [K8S_FINDING_CODE.CRICTL_UNAVAILABLE]: 'CRI Runtime Unavailable',
+  [K8S_FINDING_CODE.CONTROL_PLANE_POD_UNHEALTHY]: 'Control-Plane Pod Unhealthy',
+  [K8S_FINDING_CODE.PKI_DIR_MISSING]: 'PKI Directory Missing',
+  [K8S_FINDING_CODE.PKI_CERT_EXPIRING_SOON]: 'Certificate Expiring Soon',
+  [K8S_FINDING_CODE.PKI_CERT_CRITICAL]: 'Certificate Critical',
+  [K8S_FINDING_CODE.PKI_CERT_EXPIRED]: 'Certificate Expired',
+  [K8S_FINDING_CODE.PKI_CERT_INVALID]: 'Certificate Invalid',
+  [K8S_FINDING_CODE.JOURNAL_READ_FAILED]: 'Journal Read Failed',
+  [K8S_FINDING_CODE.NODE_HEALTHY]: 'Node Healthy',
+};
+
+function formatFindingCodeLabel(code: string): string {
+  const key = code.trim().toLowerCase();
+  if (key in FINDING_CODE_LABELS) return FINDING_CODE_LABELS[key];
+  return key
+    .split(/[_\-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
 const hasDiskPressure = computed(() => (snapshot.value?.disk_checks ?? []).some((d) => d.pressure));
 const actionableFindings = computed(() =>
   (snapshot.value?.findings ?? []).filter((f) => f.code !== K8S_FINDING_CODE.NODE_HEALTHY),
+);
+const hasCrictlFinding = computed(() =>
+  actionableFindings.value.some((f) => f.code === K8S_FINDING_CODE.CRICTL_UNAVAILABLE),
 );
 
 const journalLines = computed<string[]>(() => {
@@ -369,7 +401,7 @@ function remediationLockTitle(): string | undefined {
 }
 
 watch(
-  () => [props.open, props.host?.id ?? null] as const,
+  [() => props.open, () => props.host?.id ?? null],
   ([isOpen, hostId]) => {
     abortInFlight();
     snapshot.value = null;
@@ -435,11 +467,11 @@ defineExpose({ inspectHealth });
             <li v-for="svc in trackedServices" :key="svc.unit" class="svc-row">
               <div class="svc-info">
                 <StatusDot :status="svc.status?.active_state ?? 'unknown'" :variant="serviceTone(svc.status)" :label="svc.shortName" />
-                <span class="sub-copy font-mono truncate">{{ serviceLabel(svc.status) }}</span>
+                <span class="sub-copy font-mono svc-state-copy" :title="serviceLabel(svc.status)">{{ serviceLabel(svc.status) }}</span>
               </div>
               <div class="svc-actions">
-                <button type="button" class="btn btn-ghost btn-xs" :data-testid="`svc-journal-btn-${svc.shortName}`" :disabled="!tunnelConnected" @click="jumpToJournal(svc.unit)">Journal</button>
-                <button v-if="isOperatorOrHigher" type="button" class="btn btn-ghost btn-xs" :data-testid="`svc-status-btn-${svc.shortName}`" :disabled="!tunnelConnected || systemdCheckingUnit !== null" @click="handleCheckSystemdStatus(svc.unit)">Status</button>
+                <button type="button" class="btn btn-secondary btn-xs" :data-testid="`svc-journal-btn-${svc.shortName}`" :disabled="!tunnelConnected" @click="jumpToJournal(svc.unit)">Journal</button>
+                <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :data-testid="`svc-status-btn-${svc.shortName}`" :disabled="!tunnelConnected || systemdCheckingUnit !== null" @click="handleCheckSystemdStatus(svc.unit)">Status</button>
               </div>
             </li>
           </ul>
@@ -517,7 +549,7 @@ defineExpose({ inspectHealth });
               <div class="finding-head">
                 <StatusDot :status="finding.severity" :variant="findingTone(finding)" :label="finding.severity.toUpperCase()" />
                 <span class="font-semibold text-[13px]">{{ finding.summary }}</span>
-                <span class="badge badge-neutral font-mono">{{ finding.code }}</span>
+                <span class="badge badge-neutral">{{ formatFindingCodeLabel(finding.code) }}</span>
               </div>
               <p v-if="finding.detail" class="sub-copy font-mono">{{ finding.detail }}</p>
             </div>
@@ -536,13 +568,13 @@ defineExpose({ inspectHealth });
         </div>
 
         <div v-if="activeTab === EVIDENCE_TAB.PODS" class="evidence-body">
-          <UAlert v-if="snapshot && (!snapshot.crictl_available || snapshot.crictl_error)" color="warning" variant="soft" icon="lucide:alert-triangle" title="crictl runtime inspection warning" :description="snapshot.crictl_error ?? 'crictl is unavailable on this node.'" />
+          <UAlert v-if="snapshot && (!snapshot.crictl_available || snapshot.crictl_error) && !hasCrictlFinding" color="warning" variant="soft" icon="lucide:alert-triangle" title="CRI runtime inspection unavailable" :description="snapshot.crictl_error ?? 'crictl is unavailable on this node.'" />
           <EmptyState
             v-if="!snapshot?.static_pods?.length"
             compact
             icon="layers"
             title="No CRI containers reported"
-            description="No CRI containers reported by crictl."
+            :description="hasCrictlFinding ? 'crictl is unavailable on this node — see Diagnostic Findings above for details.' : 'No CRI containers reported by crictl.'"
           />
           <template v-else>
             <div class="table-scroll-wrapper">
@@ -715,10 +747,14 @@ defineExpose({ inspectHealth });
 
 <style scoped>
 .rescue-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.rescue-meta-bar, .section-head, .cell-head, .svc-row, .probe-head, .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.rescue-meta-bar, .section-head, .cell-head, .probe-head, .m-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.svc-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; min-height: 28px; }
 .disk-row { display: flex; flex-direction: column; gap: 4px; }
 .disk-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.meta-pills, .svc-info, .svc-actions, .pod-name-cell { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.meta-pills, .pod-name-cell { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.svc-info { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; flex-wrap: nowrap; }
+.svc-state-copy { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.svc-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: nowrap; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .health-matrix {
   display: grid;

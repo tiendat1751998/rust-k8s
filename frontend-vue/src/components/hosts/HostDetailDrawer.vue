@@ -195,6 +195,100 @@ function handleOpenPtyClick(): void {
   emit('open-pty', props.host, ptyApprovalId.value.trim() || undefined);
 }
 
+const RUNTIME_KIND = {
+  KUBERNETES: 'kubernetes',
+  DOCKER_SWARM: 'docker_swarm',
+  DOCKER: 'docker',
+} as const;
+
+const METADATA_IP_KEYS = ['lan_ip', 'ip', 'ip_address', 'host_ip', 'private_ip'] as const;
+const CAPABILITY_META_KEYS = new Set([
+  'docker_available',
+  'swarm_active',
+  'k8s_available',
+  'kubernetes',
+  'kubelet_available',
+]);
+
+function formatMetadataKey(raw: string): string {
+  return raw
+    .split(/[_\-.]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (lower === 'ip' || lower === 'lan' || lower === 'os' || lower === 'cpu' || lower === 'id') {
+        return lower.toUpperCase();
+      }
+      if (lower === 'k8s') return 'K8s';
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+}
+
+function formatMetadataValue(value: unknown): string {
+  if (value === null || value === undefined) return '--';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map((v) => String(v)).join(', ');
+  return Object.entries(value as Record<string, unknown>)
+    .map(([k, v]) => `${k}=${String(v)}`)
+    .join(', ');
+}
+
+const hostEndpointBadge = computed<{ label: string; cls: string }>(() => {
+  const h = props.host;
+  if (!h) return { label: '--', cls: 'badge-neutral' };
+  const meta = h.metadata ?? {};
+  for (const key of METADATA_IP_KEYS) {
+    const val = meta[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return { label: val.trim(), cls: 'badge-neutral' };
+    }
+  }
+  return h.tunnel_connected
+    ? { label: 'Outbound WSS Tunnel', cls: 'badge-agent' }
+    : { label: 'Tunnel Disconnected', cls: 'badge-neutral' };
+});
+
+const capabilityBadges = computed<Array<{ key: string; label: string; cls: string }>>(() => {
+  const h = props.host;
+  if (!h) return [];
+  const meta = h.metadata ?? {};
+  const rk = h.runtime_kind;
+  const dockerOn =
+    typeof meta.docker_available === 'boolean'
+      ? meta.docker_available
+      : rk === RUNTIME_KIND.DOCKER_SWARM || rk === RUNTIME_KIND.DOCKER;
+  const swarmOn =
+    typeof meta.swarm_active === 'boolean'
+      ? meta.swarm_active
+      : rk === RUNTIME_KIND.DOCKER_SWARM;
+  const k8sOn =
+    typeof meta.k8s_available === 'boolean'
+      ? meta.k8s_available
+      : typeof meta.kubernetes === 'boolean'
+        ? meta.kubernetes
+        : rk === RUNTIME_KIND.KUBERNETES || Boolean(h.cluster_id);
+  return [
+    { key: 'docker', label: dockerOn ? 'Docker: Available' : 'Docker: Unavailable', cls: dockerOn ? 'badge-docker' : 'badge-neutral' },
+    { key: 'swarm', label: swarmOn ? 'Swarm: Active' : 'Swarm: Inactive', cls: swarmOn ? 'badge-sky' : 'badge-neutral' },
+    { key: 'k8s', label: k8sOn ? 'K8s: Active' : 'K8s: None', cls: k8sOn ? 'badge-k8s' : 'badge-neutral' },
+  ];
+});
+
+const structuredMetadataEntries = computed<Array<{ key: string; label: string; value: string }>>(() => {
+  const h = props.host;
+  if (!h || !h.metadata || typeof h.metadata !== 'object') return [];
+  const out: Array<{ key: string; label: string; value: string }> = [];
+  for (const [k, v] of Object.entries(h.metadata)) {
+    if (CAPABILITY_META_KEYS.has(k)) continue;
+    if (k === 'hostname' && v === h.hostname) continue;
+    if (v === null || v === undefined || v === '') continue;
+    out.push({ key: k, label: formatMetadataKey(k), value: formatMetadataValue(v) });
+  }
+  return out;
+});
+
 const ptyDisabledReason = computed(() => {
   if (!agentShellEnabled.value) {
     return 'Host PTY is disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
@@ -214,6 +308,7 @@ const ptyDisabledReason = computed(() => {
     :open="open"
     :title="host ? host.hostname : 'Host Details'"
     :subtitle="host ? `${runtimeLabel(host.runtime_kind)} · ${host.id.slice(0, 8)}` : undefined"
+    width="min(580px, 100vw)"
     @close="emit('close')"
   >
     <div v-if="host" class="host-detail-stack">
@@ -223,7 +318,9 @@ const ptyDisabledReason = computed(() => {
           <span class="badge font-mono" :class="runtimeBadgeClass(host.runtime_kind)">
             {{ runtimeLabel(host.runtime_kind) }}
           </span>
-          <span class="badge badge-neutral font-mono">127.0.0.1:9100</span>
+          <span class="badge font-mono" :class="hostEndpointBadge.cls" data-testid="detail-endpoint-badge">
+            {{ hostEndpointBadge.label }}
+          </span>
         </div>
 
         <dl class="kv-grid">
@@ -267,14 +364,14 @@ const ptyDisabledReason = computed(() => {
         <div class="kv-row">
           <dt>Admin Approval</dt>
           <dd class="shell-approval-dd font-mono">
-            <span v-if="auth.canBypassFourEyes && agentShellEnabled && !hostShellApproved" class="badge badge-sky">
+            <span v-if="auth.canBypassFourEyes" class="badge badge-sky" data-testid="detail-shell-solo-badge">
               Solo DevOps (Direct)
             </span>
             <span v-else class="badge" :class="hostShellApproved ? 'badge-agent' : 'badge-amber'">
               {{ hostShellApproved ? 'Approved' : 'Not Approved' }}
             </span>
             <button
-              v-if="isAdmin"
+              v-if="isAdmin && !auth.canBypassFourEyes"
               type="button"
               class="btn btn-xs"
               :class="hostShellApproved ? 'btn-danger' : 'btn-primary'"
@@ -439,50 +536,60 @@ const ptyDisabledReason = computed(() => {
       </div>
 
       <div class="card detail-section-card meta-block">
-        <h3 class="meta-label font-mono">NODE METADATA</h3>
-        <pre class="meta-pre font-mono">{{ JSON.stringify(host.metadata ?? {}, null, 2) }}</pre>
+        <h3 class="meta-label font-mono">NODE CAPABILITIES &amp; METADATA</h3>
+        <div class="cap-badges" data-testid="detail-capability-badges">
+          <span
+            v-for="cap in capabilityBadges"
+            :key="cap.key"
+            class="badge font-mono"
+            :class="cap.cls"
+          >
+            {{ cap.label }}
+          </span>
+        </div>
+        <dl v-if="structuredMetadataEntries.length > 0" class="kv-grid meta-kv-grid">
+          <div v-for="item in structuredMetadataEntries" :key="item.key" class="kv-row">
+            <dt>{{ item.label }}</dt>
+            <dd class="font-mono">{{ item.value }}</dd>
+          </div>
+        </dl>
+        <p v-else class="meta-empty">No additional host attributes reported.</p>
       </div>
     </div>
 
     <template v-if="host" #footer>
-      <router-link :to="{ path: '/logs', query: { node: host.id } }" class="btn btn-ghost btn-sm">
-        Tail Logs
-      </router-link>
-      <button
-        type="button"
-        class="btn btn-secondary btn-sm"
-        data-testid="drawer-rescue-btn"
-        @click="triggerRescue()"
-      >
-        Rescue &amp; Diagnostics
-      </button>
-      <button
-        v-if="isAdmin"
-        type="button"
-        class="btn btn-secondary btn-sm"
-        data-testid="drawer-rotate-token-btn"
-        @click="emit('rotate-token', host)"
-      >
-        Rotate Token
-      </button>
-      <button
-        v-if="isOperatorOrHigher"
-        type="button"
-        class="btn btn-secondary btn-sm"
-        @click="emit('drain', host)"
-      >
-        Drain Node
-      </button>
-      <button
-        type="button"
-        class="btn btn-primary btn-sm"
-        data-testid="drawer-open-pty-btn"
-        :disabled="Boolean(ptyDisabledReason)"
-        :title="ptyDisabledReason"
-        @click="handleOpenPtyClick"
-      >
-        Open Host PTY
-      </button>
+      <div class="drawer-footer-row">
+        <router-link :to="{ path: '/logs', query: { node: host.id } }" class="btn btn-ghost btn-sm">
+          Tail Logs
+        </router-link>
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-testid="drawer-rotate-token-btn"
+          @click="emit('rotate-token', host)"
+        >
+          Rotate Token
+        </button>
+        <button
+          v-if="isOperatorOrHigher"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          @click="emit('drain', host)"
+        >
+          Drain Node
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="drawer-open-pty-btn"
+          :disabled="Boolean(ptyDisabledReason)"
+          :title="ptyDisabledReason"
+          @click="handleOpenPtyClick"
+        >
+          Open Host PTY
+        </button>
+      </div>
     </template>
   </SlideOverDrawer>
 </template>
@@ -511,13 +618,11 @@ const ptyDisabledReason = computed(() => {
 .diag-heading { text-transform: uppercase; }
 .diag-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .meta-label { font-size: 11px; font-weight: 600; color: var(--text-muted); }
-.meta-pre {
-  margin: 0;
-  padding: 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--bg-terminal);
-  border: 1px solid var(--color-border-subtle);
-  font-size: 12px;
-  overflow-x: auto;
+.cap-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.meta-kv-grid { padding-top: 4px; border-top: 1px solid var(--color-border-row); }
+.meta-empty { margin: 0; font-size: var(--text-caption); color: var(--text-muted); }
+.drawer-footer-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; width: 100%; flex-wrap: nowrap; }
+@media (max-width: 639.98px) {
+  .drawer-footer-row { flex-wrap: wrap; }
 }
 </style>

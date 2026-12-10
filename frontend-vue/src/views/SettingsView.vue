@@ -225,18 +225,18 @@ onUnmounted(() => {
       <template v-if="auth.isAdmin" #actions>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="loadAdminData">
           <span v-if="loading" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
-          <span>Sync</span>
+          <span>Refresh</span>
         </button>
       </template>
     </PageHeader>
 
-    <div v-if="errorMessage" class="alert-banner" role="alert">
-      <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
-      <button type="button" class="btn btn-secondary btn-xs" @click="loadAdminData">Retry</button>
-    </div>
-
     <div v-if="auth.isAdmin" class="settings-content" data-testid="settings-unified-layout">
       <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+
+      <div v-if="errorMessage" class="alert-banner" role="alert">
+        <BaseIcon name="alert-circle" :size="16" /><span class="err-copy">{{ errorMessage }}</span>
+        <button type="button" class="btn btn-secondary btn-xs" @click="loadAdminData">Retry</button>
+      </div>
 
       <GeneralSecurityTab
         v-if="activeTab === SETTINGS_TAB.GENERAL"

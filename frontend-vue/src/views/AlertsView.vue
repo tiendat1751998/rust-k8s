@@ -432,10 +432,12 @@ onUnmounted(() => {
         >
           <span v-if="loading && activeTab !== ALERT_TAB.CERTS" class="spinner" aria-hidden="true" />
           <BaseIcon v-else name="refresh" :size="14" />
-          <span>Sync</span>
+          <span>Refresh</span>
         </button>
       </template>
     </PageHeader>
+
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
     <div v-if="actionNotice" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
@@ -449,7 +451,6 @@ onUnmounted(() => {
     </div>
 
     <CompactSummaryStrip v-if="activeTab !== ALERT_TAB.CERTS" :items="summaryItems" />
-    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
     <IncidentsTab
       v-if="activeTab === ALERT_TAB.INCIDENTS"
@@ -464,6 +465,7 @@ onUnmounted(() => {
       :status-filter="statusFilter"
       :severity-filter="severityFilter"
       :selected-id="selectedIncidentId"
+      :rules-count="rules.length"
       @update:search="search = $event"
       @update:status-filter="statusFilter = $event"
       @update:severity-filter="severityFilter = $event"
@@ -471,6 +473,7 @@ onUnmounted(() => {
       @ack="handleAck"
       @resolve="handleResolve"
       @inspect="handleInspectIncident"
+      @create-rule="openCreateRule"
       @retry="loadAll"
       @load-more="loadMoreIncidents"
     />

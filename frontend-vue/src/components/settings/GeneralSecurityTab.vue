@@ -47,7 +47,6 @@ const sloWindowId = `set-slowin-${uid}`;
 const sloTargetErrId = `set-slotgt-err-${uid}`;
 const sloWindowErrId = `set-slowin-err-${uid}`;
 const requireMfaId = `set-reqmfa-${uid}`;
-const requireFourEyesId = `set-req4eyes-${uid}`;
 const govModeName = `set-govmode-${uid}`;
 const disPwId = `set-dispw-${uid}`;
 const disCodeId = `set-discode-${uid}`;
@@ -90,8 +89,10 @@ const x25519PublicKey = ref('');
 const sloTargetPct = ref('99.9');
 const sloWindowDays = ref('30');
 const requireMfa = ref(false);
-const requireFourEyes = ref(false);
 const governanceMode = ref<GovernanceMode>(GOVERNANCE_MODE.TEAM_FOUR_EYES);
+const requireFourEyes = computed<boolean>(
+  () => governanceMode.value === GOVERNANCE_MODE.TEAM_FOUR_EYES,
+);
 const approvalRequestId = ref('');
 
 const tier3Values = reactive<Record<Tier3NumericKey, string>>(
@@ -124,7 +125,6 @@ watch(
     sloTargetPct.value = String(s.slo_target_pct ?? 99.9);
     sloWindowDays.value = String(s.slo_window_days ?? 30);
     requireMfa.value = Boolean(s.require_mfa);
-    requireFourEyes.value = Boolean(s.require_four_eyes);
     governanceMode.value = normalizeGovernanceMode(s.governance_mode);
     if (!s.require_four_eyes && governanceMode.value !== GOVERNANCE_MODE.SOLO_DEVOPS) {
       approvalRequestId.value = '';
@@ -633,17 +633,6 @@ onUnmounted(() => {
                   data-testid="require-mfa-checkbox"
                 />
               </div>
-              <div class="switch-card">
-                <label :for="requireFourEyesId" class="switch-card-label">Require 4-Eyes Dual-Admin Approval</label>
-                <input
-                  :id="requireFourEyesId"
-                  v-model="requireFourEyes"
-                  :name="requireFourEyesId"
-                  type="checkbox"
-                  class="ui-switch"
-                  data-testid="require-four-eyes-checkbox"
-                />
-              </div>
             </div>
 
             <div v-if="showFourEyesPanel" class="fe-panel-row">
@@ -818,7 +807,8 @@ onUnmounted(() => {
 .split-panel > .setting-section:last-child, .split-panel > .setting-fieldset:last-child { margin-bottom: -1px; }
 .setting-section { display: flex; flex-direction: column; min-width: 0; }
 .setting-fieldset { min-width: 0; width: 100%; margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 0; }
-.slo-grid, .policy-rows, .guard-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; min-width: 0; }
+.slo-grid, .policy-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; min-width: 0; }
+.guard-checks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; min-width: 0; }
 .setting-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .setting-row-h { display: grid; grid-template-columns: minmax(0, 1fr) 128px; align-items: center; gap: 12px; padding: 12px 16px; background-color: transparent; border: 0; border-bottom: 1px solid var(--color-border-row); border-radius: 0; min-width: 0; }
 .setting-row-h.is-wide { grid-template-columns: minmax(0, 1fr) clamp(220px, 50%, 440px); gap: 16px; padding: 12px 16px; background-color: transparent; border: 0; border-bottom: 1px solid var(--color-border-row); border-radius: 0; }
@@ -827,9 +817,6 @@ onUnmounted(() => {
 .split-panel .switch-card:hover:not(:has(.ui-switch:disabled)) { background-color: var(--bg-tonal-subtle); border-color: var(--color-border-row); }
 @media (min-width: 768px) {
   .slo-grid > .setting-row-h:nth-child(odd), .policy-rows > .setting-row-h:nth-child(odd) { border-right: 1px solid var(--color-border-row); }
-}
-@media (min-width: 1024px) {
-  .guard-checks > .switch-card:nth-child(odd) { border-right: 1px solid var(--color-border-row); }
 }
 .setting-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .gov-mode-block { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--color-border-row); }
@@ -871,5 +858,15 @@ onUnmounted(() => {
 }
 @media (max-width: 767.98px) {
   .slo-grid, .policy-rows, .totp-disable-grid, .gov-mode-grid { grid-template-columns: 1fr; }
+  .copy-row { flex-wrap: wrap; align-items: stretch; }
+  .readonly-box {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow-x: visible;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 12px;
+    line-height: 1.4;
+  }
 }
 </style>

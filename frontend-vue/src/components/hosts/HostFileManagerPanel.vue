@@ -447,7 +447,7 @@ watch(
 );
 
 watch(
-  () => [route.query.node, props.initialNodeId] as const,
+  [() => route.query.node, () => props.initialNodeId],
   ([qNode, initNode]) => {
     const requested =
       (typeof qNode === 'string' ? qNode.trim() : '') || (initNode?.trim() ?? '');
@@ -535,7 +535,7 @@ defineExpose({ refreshDir });
       <div class="card fm-toolbar">
         <div class="fm-host-row">
           <div class="fm-host-picker">
-            <label :for="hostSelectId" class="field-label">Target Host</label>
+            <label :for="hostSelectId" class="field-label fm-host-label">Target Host</label>
             <select
               :id="hostSelectId"
               v-model="selectedNodeId"
@@ -632,7 +632,7 @@ defineExpose({ refreshDir });
         <div class="fm-crumb-search-row">
           <nav class="fm-breadcrumbs font-mono" aria-label="Directory breadcrumbs">
             <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
-              <span v-if="idx > 0" class="crumb-sep" aria-hidden="true">/</span>
+              <span v-if="idx > 1" class="crumb-sep" aria-hidden="true">/</span>
               <button
                 type="button"
                 class="crumb-btn"
@@ -749,7 +749,7 @@ defineExpose({ refreshDir });
                 </span>
               </td>
               <td class="font-mono text-xs">{{ formatRelativeTime(entry.modified_at) }}</td>
-              <td>
+              <td class="text-right">
                 <div class="row-actions">
                   <button
                     v-if="entry.kind === HOST_FILE_ENTRY_KIND.DIR"
@@ -923,6 +923,7 @@ defineExpose({ refreshDir });
 .fm-host-row, .fm-nav-row, .fm-crumb-search-row, .fm-action-btns, .fm-shortcuts, .fm-path-form, .fm-breadcrumbs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .fm-host-row, .fm-nav-row, .fm-crumb-search-row { justify-content: space-between; }
 .fm-host-picker { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px; max-width: 440px; }
+.fm-host-label { white-space: nowrap; flex-shrink: 0; }
 .fm-posture-badges { display: flex; align-items: center; gap: 6px; }
 .fm-path-form { flex: 1; min-width: 200px; max-width: 420px; flex-wrap: nowrap; }
 .fm-search { width: min(260px, 100%); }

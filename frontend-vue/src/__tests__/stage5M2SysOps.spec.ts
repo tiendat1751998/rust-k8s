@@ -466,16 +466,17 @@ describe('Stage 5 M2 Wave 2C — Linux System Ops Frontend', () => {
     procTab?.click();
     await nextTick();
 
-    // Protected PIDs (systemd=1, sshd=412, k8s-agent=889) have disabled signal controls with tooltip
-    const systemdBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="proc-signal-btn-1-SIGTERM"]');
-    expect(systemdBtn?.disabled).toBe(true);
-    expect(systemdBtn?.title.toLowerCase()).toContain('protected');
+    // Protected PIDs (systemd=1, sshd=412, k8s-agent=889) render calm Protected badge with tooltip and zero KILL button
+    const systemdBadge = document.body.querySelector<HTMLElement>('[data-testid="proc-protected-badge-1"]');
+    expect(systemdBadge?.textContent).toContain('Protected');
+    expect(systemdBadge?.getAttribute('title')?.toLowerCase()).toContain('protected');
     expect(
-      document.body.querySelector<HTMLButtonElement>('[data-testid="proc-signal-btn-412-SIGTERM"]')?.disabled,
-    ).toBe(true);
+      document.body.querySelector<HTMLElement>('[data-testid="proc-protected-badge-412"]')?.textContent,
+    ).toContain('Protected');
     expect(
-      document.body.querySelector<HTMLButtonElement>('[data-testid="proc-signal-btn-889-SIGKILL"]')?.disabled,
-    ).toBe(true);
+      document.body.querySelector<HTMLElement>('[data-testid="proc-protected-badge-889"]')?.textContent,
+    ).toContain('Protected');
+    expect(document.body.querySelector('[data-testid="proc-signal-btn-889-SIGKILL"]')).toBeNull();
 
     // Worker PID 4321 is enabled -> open inline confirm sub-modal
     const workerTermBtn = document.body.querySelector<HTMLButtonElement>(

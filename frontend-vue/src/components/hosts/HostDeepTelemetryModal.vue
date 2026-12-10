@@ -14,6 +14,7 @@ import {
   ACTION_HOST_PROCESS_SIGNAL,
   HOST_PROCESS_SIGNAL,
   buildProcessSignalApprovalPayload,
+  formatListeningSocketOwner,
   isProtectedProcessClient,
   signalHostProcess,
   type HostProcessSignal,
@@ -662,7 +663,7 @@ onUnmounted(() => {
             </section>
 
             <div class="proc-toolbar">
-              <input v-model="procSearch" type="search" class="input input-sm proc-search" placeholder="Filter processes by PID, name, or command..." aria-label="Filter processes" />
+              <input v-model="procSearch" type="search" class="input input-sm proc-search" placeholder="Filter by PID, name, or command..." aria-label="Filter processes" />
               <div class="segmented-control" role="group" aria-label="Sort processes">
                 <button
                   type="button"
@@ -711,27 +712,40 @@ onUnmounted(() => {
                       </div>
                     </td>
                     <td class="font-mono tabular-nums">{{ formatBytes(p.rss_bytes) }}</td>
-                    <td class="font-mono cmd-td">
-                      <template v-for="(seg, idx) in splitRedactedSegments(p.cmdline || p.name)" :key="idx">
-                        <span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span>
-                        <template v-else>{{ seg.text }}</template>
-                      </template>
+                    <td class="cmd-td">
+                      <div class="cmd-truncate font-mono" :title="p.cmdline || p.name">
+                        <template v-for="(seg, idx) in splitRedactedSegments(p.cmdline || p.name)" :key="idx">
+                          <span v-if="seg.redacted" class="redacted-chip">[REDACTED]</span>
+                          <template v-else>{{ seg.text }}</template>
+                        </template>
+                      </div>
                     </td>
-                    <td v-if="auth.isAdmin" class="num-td">
+                    <td v-if="auth.isAdmin" class="text-right num-td">
                       <div class="proc-actions">
-                        <button
-                          v-for="sig in QUICK_PROCESS_SIGNALS"
-                          :key="sig"
-                          type="button"
-                          class="btn btn-xs font-mono"
-                          :class="sig === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-secondary'"
-                          :data-testid="`proc-signal-btn-${p.pid}-${sig}`"
-                          :disabled="Boolean(processSignalDisabledReason(p)) || signalSubmitting"
-                          :title="processSignalDisabledReason(p) ?? `Send ${sig} to PID ${p.pid}`"
-                          @click="openSignalConfirm(p, sig)"
+                        <span
+                          v-if="isProtectedProcessClient(p)"
+                          class="badge badge-neutral font-mono proc-protected-badge"
+                          :data-testid="`proc-protected-badge-${p.pid}`"
+                          :title="processSignalDisabledReason(p)"
                         >
-                          {{ sig.replace('SIG', '') }}
-                        </button>
+                          <BaseIcon name="lock" :size="11" />
+                          <span>Protected</span>
+                        </span>
+                        <template v-else>
+                          <button
+                            v-for="sig in QUICK_PROCESS_SIGNALS"
+                            :key="sig"
+                            type="button"
+                            class="btn btn-xs font-mono"
+                            :class="sig === HOST_PROCESS_SIGNAL.SIGKILL ? 'btn-danger' : 'btn-secondary'"
+                            :data-testid="`proc-signal-btn-${p.pid}-${sig}`"
+                            :disabled="Boolean(processSignalDisabledReason(p)) || signalSubmitting"
+                            :title="processSignalDisabledReason(p) ?? `Send ${sig} to PID ${p.pid}`"
+                            @click="openSignalConfirm(p, sig)"
+                          >
+                            {{ sig.replace('SIG', '') }}
+                          </button>
+                        </template>
                       </div>
                     </td>
                   </tr>
@@ -835,7 +849,7 @@ onUnmounted(() => {
                       <th scope="col">Proto</th>
                       <th scope="col">Bind Address</th>
                       <th scope="col">Port</th>
-                      <th scope="col">Inode</th>
+                      <th scope="col">Process / Socket</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -843,7 +857,7 @@ onUnmounted(() => {
                       <td><span class="badge badge-sky font-mono">{{ lp.protocol.toUpperCase() }}</span></td>
                       <td class="font-mono">{{ lp.bind_addr }}</td>
                       <td class="font-mono tabular-nums font-semibold">{{ lp.port }}</td>
-                      <td class="font-mono tabular-nums">{{ lp.inode }}</td>
+                      <td class="font-mono tabular-nums">{{ formatListeningSocketOwner(lp) }}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -942,7 +956,7 @@ onUnmounted(() => {
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .deep-tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
-.deep-body { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 220px; padding-right: 2px; }
+.deep-body { display: flex; flex-direction: column; gap: 12px; height: min(60vh, 560px); min-height: 420px; overflow-y: auto; padding-right: 2px; }
 .skeleton-stack { display: flex; flex-direction: column; gap: 10px; }
 .spec-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
 .spec-tile, .panel-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: var(--rounded-lg); background-color: var(--surface-2); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); }
@@ -956,8 +970,9 @@ onUnmounted(() => {
 .mem-bar-row { display: grid; grid-template-columns: 80px minmax(120px, 1fr) auto; align-items: center; gap: 10px; }
 .mem-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-row); }
 .mem-kv-grid > div { display: flex; flex-direction: column; gap: 2px; font-size: var(--text-caption); }
-.proc-search { width: min(340px, 100%); }
+.proc-search { width: min(380px, 100%); flex: 1 1 260px; max-width: 420px; }
 .proc-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.proc-protected-badge { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); }
 .proc-confirm-card { border-color: var(--color-status-warning-border); gap: 10px; }
 .proc-confirm-head, .proc-confirm-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .proc-confirm-actions { justify-content: flex-end; }
@@ -967,7 +982,17 @@ onUnmounted(() => {
 .meter-cell :deep(.metric-bar-root) { width: auto; flex: 1 1 56px; min-width: 48px; max-width: 96px; }
 .meter-val { flex-shrink: 0; white-space: nowrap; }
 .num-td { white-space: nowrap; }
-.cmd-td { max-width: 280px; overflow-wrap: anywhere; font-size: 11px; }
+.cmd-td { max-width: 300px; font-size: 11px; }
+.cmd-truncate {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-word;
+  max-width: 100%;
+  line-height: 1.4;
+}
 .ctr-cell { display: flex; flex-direction: column; gap: 2px; max-width: 240px; }
 .ctr-name-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .ctr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

@@ -5,6 +5,9 @@ import {
   validateOptionalApprovalUuid,
 } from '@/api/approvals';
 import {
+  detectMaskedHelmValuesYaml,
+  formatHelmValuesAsYaml,
+  inspectHelmRelease,
   normalizeClusterTargetId,
   type HelmReleaseSummaryDto,
 } from '@/api/k8sExtended';
@@ -99,6 +102,9 @@ const description = ref('');
 const inspecting = ref(false);
 const chartInfo = ref<HelmChartInspectResponse | null>(null);
 const inspectError = ref<string | null>(null);
+const loadingReleaseValues = ref(false);
+const releaseValuesError = ref<string | null>(null);
+const userEditedValues = ref(false);
 
 const dryRunning = ref(false);
 const submitting = ref(false);
@@ -110,8 +116,10 @@ const serverRequiresFourEyes = ref(false);
 const approvalPayload = ref<Record<string, unknown> | null>(null);
 
 let inspectController: AbortController | null = null;
+let releaseController: AbortController | null = null;
 let dryRunController: AbortController | null = null;
 let inspectEpoch = 0;
+let releaseEpoch = 0;
 let dryRunEpoch = 0;
 let submitEpoch = 0;
 let payloadEpoch = 0;
@@ -148,6 +156,8 @@ const teamChartValuesNeedsRenderedYaml = computed(
     !dryRunResult.value?.manifest_sha256?.trim(),
 );
 
+const hasMaskedValues = computed(() => detectMaskedHelmValuesYaml(valuesYaml.value));
+
 const activeMetaText = computed(() => {
   if (!chartInfo.value) return '';
   if (metaTab.value === META_TAB.CHART_YAML) return chartInfo.value.chart_yaml || 'Chart.yaml not available.';
@@ -169,6 +179,13 @@ function abortInspect(): void {
   inspecting.value = false;
 }
 
+function abortReleaseInspect(): void {
+  releaseEpoch += 1;
+  releaseController?.abort();
+  releaseController = null;
+  loadingReleaseValues.value = false;
+}
+
 function abortDryRun(): void {
   dryRunEpoch += 1;
   dryRunController?.abort();
@@ -178,12 +195,15 @@ function abortDryRun(): void {
 
 function resetState(): void {
   abortInspect();
+  abortReleaseInspect();
   abortDryRun();
   submitEpoch += 1;
   payloadEpoch += 1;
   cancelPendingStepUp();
   chartInfo.value = null;
   inspectError.value = null;
+  releaseValuesError.value = null;
+  userEditedValues.value = false;
   dryRunResult.value = null;
   rendererUnavailable.value = false;
   errorMessage.value = null;
@@ -242,7 +262,7 @@ async function loadChartArchiveMetadata(): Promise<void> {
     );
     if (myEpoch !== inspectEpoch || ctrl.signal.aborted || !props.open || auth.workspaceId !== wsAtStart) return;
     chartInfo.value = res.data;
-    if (!valuesYaml.value && res.data?.values_yaml) {
+    if (!isUpgrade.value && !userEditedValues.value && !valuesYaml.value && res.data?.values_yaml) {
       valuesYaml.value = res.data.values_yaml;
     }
   } catch (err) {
@@ -252,6 +272,49 @@ async function loadChartArchiveMetadata(): Promise<void> {
     if (myEpoch === inspectEpoch) {
       inspecting.value = false;
       if (inspectController === ctrl) inspectController = null;
+    }
+  }
+}
+
+async function loadExistingReleaseValues(): Promise<void> {
+  if (!props.open || !props.existingRelease || !isUpgrade.value) return;
+  const targetNs = props.existingRelease.namespace;
+  const targetName = props.existingRelease.name;
+  releaseController?.abort();
+  const ctrl = new AbortController();
+  releaseController = ctrl;
+  const myEpoch = ++releaseEpoch;
+  const wsAtStart = auth.workspaceId;
+  loadingReleaseValues.value = true;
+  releaseValuesError.value = null;
+
+  try {
+    const res = await inspectHelmRelease(targetNs, targetName, cleanClusterId.value, ctrl.signal);
+    if (
+      myEpoch !== releaseEpoch ||
+      ctrl.signal.aborted ||
+      !props.open ||
+      auth.workspaceId !== wsAtStart ||
+      props.existingRelease?.name !== targetName ||
+      props.existingRelease?.namespace !== targetNs
+    ) {
+      return;
+    }
+    const rawYaml = typeof res.data?.values_yaml === 'string' ? res.data.values_yaml.trim() : '';
+    const populated = rawYaml || formatHelmValuesAsYaml(res.data?.values);
+    if (!userEditedValues.value && populated) {
+      valuesYaml.value = populated;
+    }
+  } catch (err) {
+    if (isAbortError(err) || myEpoch !== releaseEpoch || !props.open || auth.workspaceId !== wsAtStart) {
+      return;
+    }
+    releaseValuesError.value =
+      err instanceof Error ? err.message : 'Unable to fetch current release values.';
+  } finally {
+    if (myEpoch === releaseEpoch) {
+      loadingReleaseValues.value = false;
+      if (releaseController === ctrl) releaseController = null;
     }
   }
 }
@@ -289,6 +352,7 @@ async function handleDryRun(): Promise<void> {
     return;
   }
   abortInspect();
+  abortReleaseInspect();
   dryRunController?.abort();
   const ctrl = new AbortController();
   dryRunController = ctrl;
@@ -341,6 +405,7 @@ async function handleSubmitDeploy(): Promise<void> {
     return;
   }
   abortInspect();
+  abortReleaseInspect();
   abortDryRun();
   const mySubmitEpoch = ++submitEpoch;
   const wsAtStart = auth.workspaceId;
@@ -404,7 +469,14 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  [() => props.open, () => props.mode, () => props.repo?.id, () => props.chart?.name, () => props.existingRelease?.name],
+  [
+    () => props.open,
+    () => props.mode,
+    () => props.repo?.id,
+    () => props.chart?.name,
+    () => props.existingRelease?.name,
+    () => props.existingRelease?.namespace,
+  ],
   ([isOpen]) => {
     resetState();
     if (isOpen) {
@@ -428,6 +500,9 @@ watch(
       description.value = '';
       if (props.repo && props.chart && selectedVersion.value) {
         void loadChartArchiveMetadata();
+      }
+      if (props.existingRelease && isUpgrade.value) {
+        void loadExistingReleaseValues();
       }
     } else {
       window.removeEventListener('keydown', onKeydown);
@@ -574,7 +649,7 @@ onUnmounted(() => {
                 v-if="chartInfo?.values_yaml && inputMode === INPUT_MODE.CHART_VALUES"
                 type="button"
                 class="btn btn-ghost btn-xs"
-                @click="valuesYaml = chartInfo.values_yaml ?? ''"
+                @click="userEditedValues = true; valuesYaml = chartInfo.values_yaml ?? ''"
               >
                 Use Default Values
               </button>
@@ -613,7 +688,17 @@ onUnmounted(() => {
         </div>
 
         <div v-if="inputMode === INPUT_MODE.CHART_VALUES" class="field-group">
-          <label class="field-label">Override values.yaml</label>
+          <div class="meta-head">
+            <label class="field-label">Override values.yaml</label>
+            <span v-if="loadingReleaseValues" class="sub-copy font-mono">Loading current release values...</span>
+            <span v-else-if="releaseValuesError" class="sub-copy text-danger">{{ releaseValuesError }}</span>
+          </div>
+          <div v-if="hasMaskedValues" class="conflict-banner" role="alert" data-testid="helm-masked-values-warning">
+            <BaseIcon name="alert-triangle" :size="15" />
+            <span class="banner-copy">
+              Redacted secret values (<code>***</code>) detected in values YAML. Replace or remove masked keys before upgrading so live Kubernetes secrets are not overwritten with <code>***</code>.
+            </span>
+          </div>
           <textarea
             v-model="valuesYaml"
             rows="6"
@@ -622,6 +707,7 @@ onUnmounted(() => {
             data-testid="helm-deploy-values-input"
             spellcheck="false"
             :disabled="isBusy"
+            @input="userEditedValues = true"
           />
         </div>
 

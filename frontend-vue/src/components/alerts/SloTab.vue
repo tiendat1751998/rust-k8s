@@ -93,7 +93,7 @@ function sloStatusProps(slo: SloSummaryDto): { status: string; label: string } {
     <template #cell-target_id="{ row }">
       <div class="target-cell">
         <span class="font-semibold">{{ asSlo(row).target_id === 'workspace' ? 'Workspace Fleet' : asSlo(row).target_id }}</span>
-        <span class="sub-copy">{{ asSlo(row).measured_samples }} samples · {{ effectiveWindowDays !== null ? `${effectiveWindowDays}-day` : 'rolling' }}</span>
+        <span class="sub-copy tabular-nums">{{ asSlo(row).measured_samples.toLocaleString('en-US') }} samples · {{ effectiveWindowDays !== null ? `${effectiveWindowDays}-day` : 'rolling' }}</span>
       </div>
     </template>
 

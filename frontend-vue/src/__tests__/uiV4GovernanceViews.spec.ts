@@ -821,9 +821,10 @@ describe('UI v4 Wave B2 Governance Views', () => {
     expect(genTab.find('.gen-stack').classes()).toContain('config-container');
     expect(genTab.find('.slo-grid').exists()).toBe(true);
     expect(genTab.findAll('.slo-grid .input-unit-group')).toHaveLength(2);
-    expect(genTab.findAll('.guard-checks .switch-card')).toHaveLength(2);
+    expect(genTab.findAll('.guard-checks .switch-card')).toHaveLength(1);
     expect(genTab.find('[data-testid="require-mfa-checkbox"]').classes()).toContain('ui-switch');
-    expect(genTab.find('[data-testid="require-four-eyes-checkbox"]').classes()).toContain('ui-switch');
+    expect(genTab.find('[data-testid="governance-mode-team_four_eyes"]').exists()).toBe(true);
+    expect(genTab.find('[data-testid="governance-mode-solo_devops"]').exists()).toBe(true);
     expect(genTab.findAll('.policy-rows .input-unit-group')).toHaveLength(12);
     expect(genTab.findAll('.helper-copy')).toHaveLength(0);
     expect(genTab.findAll('.settings-card-icon svg').length).toBeGreaterThanOrEqual(1);

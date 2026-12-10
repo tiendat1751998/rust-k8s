@@ -509,10 +509,12 @@ onUnmounted(() => {
         </button>
         <button type="button" class="btn btn-secondary btn-sm" :disabled="loading && !isDbOpsTab" @click="handleSyncOrRefresh">
           <span v-if="loading && !isDbOpsTab" class="spinner" aria-hidden="true" /><BaseIcon v-else name="refresh" :size="14" />
-          <span>{{ isDbOpsTab ? 'Refresh' : 'Sync Vault' }}</span>
+          <span>Refresh</span>
         </button>
       </template>
     </PageHeader>
+
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
     <div v-if="actionNotice && !isDbOpsTab" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
@@ -524,8 +526,10 @@ onUnmounted(() => {
       <button type="button" class="btn btn-secondary btn-xs" @click="loadAll">Retry</button>
     </div>
 
-    <CompactSummaryStrip v-if="!isDbOpsTab" :items="summaryItems" />
-    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+    <CompactSummaryStrip
+      v-if="activeTab === BACKUPS_TAB.SNAPSHOTS || activeTab === BACKUPS_TAB.POLICIES"
+      :items="summaryItems"
+    />
 
     <SnapshotsTab
       v-if="activeTab === 'snapshots'"

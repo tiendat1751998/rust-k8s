@@ -191,7 +191,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  () => [props.open, props.rule] as const,
+  [() => props.open, () => props.rule],
   ([isOpen, r]) => {
     if (isOpen) {
       populateFromRule(r);
@@ -371,10 +371,16 @@ async function submitRule(): Promise<void> {
               <span>Webhook (HMAC-SHA256)</span>
               <input v-model="webhookEnabled" type="checkbox" class="ui-switch" />
             </label>
-            <div v-if="webhookEnabled && (webhookUrl || webhookSecret)" class="sub-fields">
-              <label :for="webhookUrlId" class="field-label">Inline Webhook URL Override</label>
-              <input :id="webhookUrlId" v-model="webhookUrl" type="url" class="input font-mono" />
-              <label :for="webhookSecId" class="field-label">Webhook Secret</label>
+            <div v-if="webhookEnabled" class="sub-fields" data-testid="rule-webhook-override-fields">
+              <label :for="webhookUrlId" class="field-label">Inline Webhook URL Override (Optional)</label>
+              <input
+                :id="webhookUrlId"
+                v-model="webhookUrl"
+                type="url"
+                class="input font-mono"
+                placeholder="https://hooks.example.com/alerts (blank uses workspace default)"
+              />
+              <label :for="webhookSecId" class="field-label">Webhook Secret (Optional)</label>
               <div class="input-secret-group">
                 <input
                   :id="webhookSecId"
@@ -382,7 +388,7 @@ async function submitRule(): Promise<void> {
                   :type="revealWebhookSecret ? 'text' : 'password'"
                   class="input font-mono"
                   autocomplete="off"
-                  placeholder="Keep masked placeholder unchanged"
+                  :placeholder="rule ? 'Keep masked placeholder unchanged' : 'Optional HMAC signing secret'"
                 />
                 <button
                   type="button"
@@ -401,10 +407,16 @@ async function submitRule(): Promise<void> {
               <span>Telegram</span>
               <input v-model="telegramEnabled" type="checkbox" class="ui-switch" />
             </label>
-            <div v-if="telegramEnabled && (telegramChat || telegramToken)" class="sub-fields">
-              <label :for="tgChatId" class="field-label">Telegram Chat ID</label>
-              <input :id="tgChatId" v-model="telegramChat" type="text" class="input font-mono" />
-              <label :for="tgTokId" class="field-label">Bot Token</label>
+            <div v-if="telegramEnabled" class="sub-fields" data-testid="rule-telegram-override-fields">
+              <label :for="tgChatId" class="field-label">Telegram Chat ID Override (Optional)</label>
+              <input
+                :id="tgChatId"
+                v-model="telegramChat"
+                type="text"
+                class="input font-mono"
+                placeholder="-1001234567890 (blank uses workspace default)"
+              />
+              <label :for="tgTokId" class="field-label">Bot Token (Optional)</label>
               <div class="input-secret-group">
                 <input
                   :id="tgTokId"
@@ -412,7 +424,7 @@ async function submitRule(): Promise<void> {
                   :type="revealBotToken ? 'text' : 'password'"
                   class="input font-mono"
                   autocomplete="off"
-                  placeholder="Keep masked placeholder unchanged"
+                  :placeholder="rule ? 'Keep masked placeholder unchanged' : 'Optional Telegram bot token'"
                 />
                 <button
                   type="button"

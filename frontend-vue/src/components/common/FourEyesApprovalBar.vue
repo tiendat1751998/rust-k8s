@@ -278,8 +278,8 @@ defineExpose({ refreshStatus });
     <div class="fe-head">
       <div class="fe-head-title">
         <BaseIcon name="shield" :size="14" />
-        <span class="fe-label">
-          4-Eyes Peer Governance{{ mandatory ? ' (Required)' : '' }}
+        <span class="fe-label" data-testid="four-eyes-header-label">
+          {{ soloBypassActive ? 'Solo DevOps (Single-Admin Direct)' : `4-Eyes Peer Governance${mandatory ? ' (Required)' : ''}` }}
         </span>
       </div>
       <div class="fe-head-actions">

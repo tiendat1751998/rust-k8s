@@ -40,9 +40,11 @@ const props = withDefaults(
     statusFilter: 'all' | IncidentStatus;
     severityFilter: 'all' | AlertSeverity;
     selectedId?: string | null;
+    rulesCount?: number;
   }>(),
   {
     selectedId: null,
+    rulesCount: undefined,
   },
 );
 
@@ -54,6 +56,7 @@ const emit = defineEmits<{
   ack: [incident: IncidentDto];
   resolve: [incident: IncidentDto];
   inspect: [incident: IncidentDto];
+  'create-rule': [];
   retry: [];
   'load-more': [];
 }>();
@@ -87,6 +90,10 @@ const hasActiveFilters = computed(
     props.search.trim() !== '' ||
     props.statusFilter !== 'all' ||
     props.severityFilter !== 'all',
+);
+
+const noRulesConfigured = computed(
+  () => !hasActiveFilters.value && props.rulesCount === 0,
 );
 
 function clearFilters(): void {
@@ -167,12 +174,14 @@ function ackActor(actorId: string | null) {
 
     <EmptyState
       v-else-if="filteredIncidents.length === 0"
-      icon="shield"
-      title="All systems nominal — 0 active incidents"
+      :icon="noRulesConfigured ? 'bell' : 'shield'"
+      :title="noRulesConfigured ? 'No alert rules configured yet' : 'All systems nominal — 0 active incidents'"
       :description="
         hasActiveFilters
           ? 'No incidents match active filters.'
-          : 'No threshold rules triggered.'
+          : noRulesConfigured
+            ? 'Create a threshold alert rule to monitor CPU, memory, disk, or offline hosts.'
+            : 'No threshold rules triggered.'
       "
     >
       <template #actions>
@@ -184,6 +193,17 @@ function ackActor(actorId: string | null) {
         >
           Reset Filters
         </button>
+        <button
+          v-else-if="noRulesConfigured && isOperatorOrHigher"
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="incidents-create-first-rule-btn"
+          @click="emit('create-rule')"
+        >
+          <BaseIcon name="plus" :size="14" />
+          <span>Create First Rule</span>
+        </button>
+        <StatusDot v-else-if="noRulesConfigured" status="neutral" label="No alert rules configured" />
         <StatusDot v-else status="online" label="Threshold monitoring active" />
       </template>
     </EmptyState>

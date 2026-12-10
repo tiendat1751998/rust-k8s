@@ -350,7 +350,7 @@ describe('Stage 3 M7-C K8s Node Rescue Workbench & Playbook SystemdOp', () => {
       expect(document.body.querySelectorAll('.drawer-backdrop')).toHaveLength(1);
       expect(document.body.textContent).toContain('Quick Diagnostics & Systemd');
 
-      document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-rescue-btn"]')?.click();
+      document.body.querySelector<HTMLButtonElement>('[data-testid="detail-open-rescue-btn"]')?.click();
       await flushPromises();
       await nextTick();
 

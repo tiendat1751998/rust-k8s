@@ -568,8 +568,8 @@ describe('ADR-010 Tier-3 Workspace Settings (GeneralSecurityTab)', () => {
     expect(putHeaders[0]).toEqual({ stepUp: 'sup-bool-1', approvalId: APPROVAL_UUID });
     expect(putBodies[0]).toMatchObject({ require_mfa: false });
 
-    // 2. Toggle require_four_eyes: true -> false (with X-Approval-Request-Id)
-    await wrapper.find('[data-testid="require-four-eyes-checkbox"]').setValue(false);
+    // 2. Switch Governance Mode team_four_eyes -> solo_devops (drives require_four_eyes: false with X-Approval-Request-Id)
+    await wrapper.find('[data-testid="governance-mode-solo_devops"]').setValue(true);
     await wrapper.find('[data-testid="approval-request-id-input"]').setValue(APPROVAL_UUID);
     await wrapper.find('form.setting-form').trigger('submit');
     await submitStepUpOtp('246801');

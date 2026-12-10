@@ -186,10 +186,10 @@ describe('Wave 1.3B Step-Up Binding Governance Callers', () => {
     await submitStepUpOtp('333333');
     expect(seenHeaders.invite).toBe('sup-member.invite_admin');
 
-    // 4. Settings security downgrade (disable require_four_eyes)
+    // 4. Settings security downgrade (switch governance_mode team_four_eyes -> solo_devops)
     await wrapper.findAll('[role="tab"]')[0].trigger('click');
     await flushPromises();
-    await wrapper.find('[data-testid="require-four-eyes-checkbox"]').setValue(false);
+    await wrapper.find('[data-testid="governance-mode-solo_devops"]').setValue(true);
     await wrapper.find('form.setting-form').trigger('submit');
     await submitStepUpOtp('444444');
     expect(seenHeaders.settings).toBe('sup-settings.security_downgrade');

@@ -350,6 +350,8 @@ onUnmounted(() => controller?.abort());
       </template>
     </PageHeader>
 
+    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
+
     <div v-if="actionNotice && !isStandaloneTab" class="notice-banner" role="status">
       <span>{{ actionNotice }}</span>
       <button type="button" class="btn btn-ghost btn-xs" @click="actionNotice = null">Dismiss</button>
@@ -361,7 +363,6 @@ onUnmounted(() => controller?.abort());
     </div>
 
     <CompactSummaryStrip v-if="!isStandaloneTab" :items="summaryItems" />
-    <UnderlineTabs v-model="activeTab" :tabs="tabs" query-param="tab" sync-url />
 
     <FilterToolbar v-if="!isStandaloneTab" v-model:search="search" :search-placeholder="activeTab === AUTOMATION_TAB.PLAYBOOKS ? 'Search playbooks or commands...' : 'Search execution history...'">
       <template v-if="activeTab === AUTOMATION_TAB.PLAYBOOKS" #filters>

@@ -225,7 +225,7 @@ onUnmounted(() => {
     :open="open"
     :title="host ? `Systemd Services · ${host.hostname}` : 'Systemd Services'"
     :subtitle="host ? `${runtimeLabel(host.runtime_kind)} · Live service manager` : undefined"
-    width="min(780px, 100vw)"
+    width="min(860px, 100vw)"
     @close="emit('close')"
   >
     <template #header-extra>
@@ -316,34 +316,34 @@ onUnmounted(() => {
       />
 
       <div v-else class="table-scroll-wrapper">
-        <table class="operational-table">
+        <table class="operational-table systemd-table">
           <thead>
             <tr>
-              <th scope="col">Service Unit</th>
-              <th scope="col">State</th>
-              <th scope="col">Load</th>
-              <th scope="col" class="text-right">Actions</th>
+              <th scope="col" class="col-unit">Service Unit</th>
+              <th scope="col" class="col-state">State</th>
+              <th scope="col" class="col-load">Load</th>
+              <th scope="col" class="col-actions text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="u in filteredUnits" :key="u.unit">
-              <td>
+              <td class="col-unit">
                 <div class="unit-cell">
                   <div class="unit-title-row">
-                    <span class="font-mono font-semibold">{{ u.unit }}</span>
+                    <span class="font-mono font-semibold unit-name" :title="u.unit">{{ u.unit }}</span>
                     <span v-if="u.denied" class="badge badge-rose" title="Permanently protected unit">
                       <BaseIcon name="lock" :size="11" />
                       <span>Protected</span>
                     </span>
                   </div>
-                  <span v-if="u.description" class="sub-copy">{{ u.description }}</span>
+                  <span v-if="u.description" class="sub-copy unit-desc" :title="u.description">{{ u.description }}</span>
                 </div>
               </td>
-              <td>
+              <td class="col-state">
                 <StatusDot :status="u.active_state" :variant="unitTone(u.active_state)" :label="`${u.active_state} (${u.sub_state})`" />
               </td>
-              <td class="font-mono text-xs">{{ u.load_state }}</td>
-              <td>
+              <td class="col-load font-mono text-xs">{{ u.load_state }}</td>
+              <td class="col-actions text-right">
                 <div class="row-actions">
                   <button
                     type="button"
@@ -401,12 +401,21 @@ onUnmounted(() => {
 
 <style scoped>
 .sys-stack { display: flex; flex-direction: column; gap: 12px; }
-.sys-toolbar, .journal-head, .journal-actions, .unit-title-row, .row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sys-toolbar, .journal-head, .journal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sys-toolbar, .journal-head { justify-content: space-between; }
 .sys-search { width: min(280px, 100%); }
 .sys-skeleton { display: flex; flex-direction: column; gap: 8px; }
-.unit-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.row-actions { justify-content: flex-end; }
+.systemd-table { table-layout: fixed; width: 100%; min-width: 680px; }
+.systemd-table th, .systemd-table td { padding: 8px 10px; vertical-align: middle; }
+.systemd-table .col-unit { width: auto; }
+.systemd-table .col-state { width: 132px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.systemd-table .col-load { width: 78px; white-space: nowrap; }
+.systemd-table .col-actions { width: 236px; white-space: nowrap; }
+.unit-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; }
+.unit-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
+.unit-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.unit-desc { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: nowrap; }
 .journal-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--surface-2); border: 1px solid var(--color-border-subtle); }
 .journal-pre { margin: 0; padding: 8px 10px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .redacted-chip { display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }

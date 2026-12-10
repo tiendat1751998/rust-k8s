@@ -79,6 +79,7 @@ export interface HelmReleaseDetailDto {
   release: HelmReleaseSummaryDto;
   notes: string | null;
   values: Record<string, unknown>;
+  values_yaml?: string;
   resources: HelmManifestResourceDto[];
   manifest: string;
   history: HelmRevisionDto[];
@@ -389,6 +390,84 @@ export async function listHelmReleases(
   );
 }
 
+const YAML_SPECIAL_SCALAR_RE =
+  /^(?:true|false|yes|no|on|off|null|~|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|0x[0-9a-fA-F]+|0o[0-7]+)$/i;
+const YAML_UNSAFE_CHARS_RE = /[:#[\]{}&*!|>'"%@`\r\n\t]|^\s|\s$|^[-?]\s/;
+const MASKED_YAML_VALUE_RE = /(?:^|:\s+|-\s+)(?:["']\*{3}["']|\*{3})(?:\s*(?:#.*)?$)/m;
+const MAX_YAML_FORMAT_DEPTH = 16;
+
+function formatYamlScalar(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return Number.isNaN(value) ? 'null' : String(value);
+  }
+  const str = String(value);
+  if (!str || YAML_SPECIAL_SCALAR_RE.test(str) || YAML_UNSAFE_CHARS_RE.test(str)) {
+    return JSON.stringify(str);
+  }
+  return str;
+}
+
+function formatYamlKey(key: string): string {
+  return /^[A-Za-z0-9_.-]+$/.test(key) && !YAML_SPECIAL_SCALAR_RE.test(key)
+    ? key
+    : JSON.stringify(key);
+}
+
+function renderYamlNode(value: unknown, indent: number, depth: number): string {
+  if (depth >= MAX_YAML_FORMAT_DEPTH) return JSON.stringify(value);
+  const pad = ' '.repeat(indent);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]';
+    return value
+      .map((item) => {
+        if (item !== null && typeof item === 'object') {
+          if (Array.isArray(item)) {
+            return item.length === 0
+              ? `${pad}- []`
+              : `${pad}-\n${renderYamlNode(item, indent + 2, depth + 1)}`;
+          }
+          const entries = Object.entries(item as Record<string, unknown>);
+          if (entries.length === 0) return `${pad}- {}`;
+          const rendered = renderYamlNode(item, indent + 2, depth + 1);
+          return `${pad}- ${rendered.slice(indent + 2)}`;
+        }
+        return `${pad}- ${formatYamlScalar(item)}`;
+      })
+      .join('\n');
+  }
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return '{}';
+    return entries
+      .map(([k, v]) => {
+        const keyStr = formatYamlKey(k);
+        if (v !== null && typeof v === 'object') {
+          if (Array.isArray(v) && v.length === 0) return `${pad}${keyStr}: []`;
+          if (!Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0) {
+            return `${pad}${keyStr}: {}`;
+          }
+          return `${pad}${keyStr}:\n${renderYamlNode(v, indent + 2, depth + 1)}`;
+        }
+        return `${pad}${keyStr}: ${formatYamlScalar(v)}`;
+      })
+      .join('\n');
+  }
+  return `${pad}${formatYamlScalar(value)}`;
+}
+
+export function formatHelmValuesAsYaml(values: Record<string, unknown> | null | undefined): string {
+  if (!values || typeof values !== 'object' || Object.keys(values).length === 0) {
+    return '';
+  }
+  return `${renderYamlNode(values, 0, 0)}\n`;
+}
+
+export function detectMaskedHelmValuesYaml(rawYaml: string): boolean {
+  if (!rawYaml.trim()) return false;
+  return MASKED_YAML_VALUE_RE.test(rawYaml);
+}
+
 export async function getHelmRelease(
   namespace: string,
   name: string,
@@ -403,6 +482,8 @@ export async function getHelmRelease(
     { method: 'GET', signal },
   );
 }
+
+export const inspectHelmRelease = getHelmRelease;
 
 export async function diffHelmRelease(
   namespace: string,

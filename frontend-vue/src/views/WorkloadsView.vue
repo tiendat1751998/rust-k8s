@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { apiClient, requireWorkspaceId } from '@/api/client';
+import {
+  isComposeYamlStack,
+  type CreateContainerResult,
+  type RecreateContainerResult,
+} from '@/api/dockerOps';
 import { listClusters, listConnectedAgents, listHosts, type ClusterSummaryDto, type ConnectedAgentDto, type HostSummaryDto } from '@/api/hosts';
 import { listRegistries, type ContainerRegistryDto } from '@/api/registries';
 import { getWorkspaceSettings, type WorkspaceSettingsDto } from '@/api/settings';
@@ -10,9 +14,9 @@ import {
   restartWorkload, rollbackK8sWorkload, startDockerContainer, stopDockerContainer,
   WORKLOAD_KIND, WORKLOAD_RUNTIME, type DeployStackResponse, type DockerStackDto, type WorkloadSummary,
 } from '@/api/workloads';
+import { useContainerExec } from '@/composables/useContainerExec';
 import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
-import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
@@ -29,6 +33,9 @@ import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import WorkloadInspectorDrawer from '@/components/workloads/WorkloadInspectorDrawer.vue';
 import K8sResourceExplorerPanel from '@/components/workloads/K8sResourceExplorerPanel.vue';
 import ContainerLogsModal from '@/components/workloads/ContainerLogsModal.vue';
+import CreateContainerModal from '@/components/workloads/CreateContainerModal.vue';
+import RecreateContainerModal from '@/components/workloads/RecreateContainerModal.vue';
+import ComposeStudioModal from '@/components/workloads/ComposeStudioModal.vue';
 import DockerContainerRemoveModal from '@/components/workloads/DockerContainerRemoveModal.vue';
 import KubeSystemExecApprovalModal from '@/components/workloads/KubeSystemExecApprovalModal.vue';
 import HelmReleasesTab from '@/components/workloads/HelmReleasesTab.vue';
@@ -38,7 +45,7 @@ import StacksTab from '@/components/workloads/StacksTab.vue';
 import StackDeployModal from '@/components/workloads/StackDeployModal.vue';
 import VolumesNetworksTab, { type ResourceSubMode } from '@/components/workloads/VolumesNetworksTab.vue';
 import ImagesRegistriesTab, { type ImagesSubMode } from '@/components/workloads/ImagesRegistriesTab.vue';
-import { buildWsUrl, formatRelativeTime, isAbortError, runtimeBadgeClass, runtimeLabel, workloadKindLabel } from '@/utils/format';
+import { formatRelativeTime, isAbortError, runtimeBadgeClass, runtimeLabel, workloadKindLabel } from '@/utils/format';
 
 type WorkloadsSection = 'workloads' | 'stacks' | 'resources' | 'images';
 type K8sSubView = 'resources' | 'helm' | 'topology' | 'rbac';
@@ -79,7 +86,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const app = useAppStore();
-const terminalStore = useTerminalStore();
+const { openingExecId, execError, openWorkloadExec, resetExecState } = useContainerExec();
 
 const activeSection = ref<WorkloadsSection>(
   resolveInitialSection(route.query.section, route.query.tab),
@@ -118,13 +125,17 @@ const inspectTarget = ref<WorkloadSummary | null>(null);
 const inspectContainer = ref<string | undefined>(undefined);
 const logsTarget = ref<WorkloadSummary | null>(null);
 const removeTarget = ref<WorkloadSummary | null>(null);
+const createContainerOpen = ref(false);
+const recreateTarget = ref<WorkloadSummary | null>(null);
 const kubeSysExecTarget = ref<{ workload: WorkloadSummary; container?: string } | null>(null);
 const dockerBusyId = ref<string | null>(null);
-const openingExecId = ref<string | null>(null);
 const explorerLiveCount = ref<number | null>(null);
 
 const stackDeployOpen = ref(false);
 const editingStack = ref<DockerStackDto | null>(null);
+const composeStudioOpen = ref(false);
+const composeStudioStack = ref<DockerStackDto | null>(null);
+const composeStudioTab = ref<'editor' | 'log'>('editor');
 const explorerPanelRef = ref<InstanceType<typeof K8sResourceExplorerPanel> | null>(null);
 const resourcesTabRef = ref<InstanceType<typeof VolumesNetworksTab> | null>(null);
 const imagesTabRef = ref<InstanceType<typeof ImagesRegistriesTab> | null>(null);
@@ -336,6 +347,7 @@ function workloadMenuItems(w: WorkloadSummary) {
     menu.push(
       { label: 'Start', icon: 'lucide:play', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStart(w) },
       { label: 'Stop', icon: 'lucide:square', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStop(w) },
+      { label: 'Recreate / Pull Latest', icon: 'lucide:refresh-cw', onSelect: () => { recreateTarget.value = w; } },
     );
   }
   if (canScale(w)) {
@@ -507,7 +519,38 @@ function handleRefreshActive(): void {
 }
 
 const openCreateStackModal = (): void => { editingStack.value = null; stackDeployOpen.value = true; };
-const openEditStackModal = (stk: DockerStackDto): void => { editingStack.value = stk; stackDeployOpen.value = true; };
+const openEditStackModal = (stk: DockerStackDto): void => {
+  if (isComposeYamlStack(stk)) {
+    openComposeStudio(stk, 'editor');
+    return;
+  }
+  editingStack.value = stk;
+  stackDeployOpen.value = true;
+};
+function openComposeStudio(stk: DockerStackDto | null = null, tab: 'editor' | 'log' = 'editor'): void {
+  composeStudioStack.value = stk;
+  composeStudioTab.value = tab;
+  composeStudioOpen.value = true;
+}
+function handleContainerCreated(res: CreateContainerResult): void {
+  actionNotice.value = `Created container "${res.name}" (${res.state}).`;
+  void loadAllWorkloads();
+}
+function handleContainerRecreated(res: RecreateContainerResult): void {
+  actionNotice.value = res.recreated
+    ? `Recreated container "${res.name}" on ${res.image}.`
+    : `Recreate rolled back for "${res.name}".`;
+  void loadAllWorkloads();
+}
+function handleComposeStackSaved(stk: DockerStackDto): void {
+  upsertStackInList(stk);
+  void refreshStacksOnly();
+}
+function handleComposeStackDeleted(stackId: string): void {
+  stacks.value = stacks.value.filter((s) => s.id !== stackId);
+  actionNotice.value = 'Removed Compose stack and project files.';
+  void refreshStacksOnly();
+}
 function handleStackDeployed(res: DeployStackResponse): void {
   actionNotice.value = `Deployed Compose stack "${res.stack.name}" (${res.stack.status}).`;
   upsertStackInList(res.stack);
@@ -588,14 +631,6 @@ function resolveConcreteK8sClusterId(workloadClusterId?: string | null): string 
   return sorted[0]?.id ?? null;
 }
 
-function resolveExecTargetId(workload: WorkloadSummary, rawId: string): string {
-  if (workload.runtime !== WORKLOAD_RUNTIME.K8S) return rawId;
-  const parts = rawId.split(':');
-  if (parts.length === 3) return `pod:${parts[1]}:${parts[2]}`;
-  if (parts.length === 2) return `pod:${rawId}`;
-  return `pod:${workload.namespace || 'default'}:${rawId}`;
-}
-
 async function handleOpenExec(workload: WorkloadSummary, container?: string): Promise<void> {
   if (!canExec(workload) || openingExecId.value === workload.id) return;
   if (
@@ -627,85 +662,16 @@ async function startExecSession(
   approvalRequestId?: string,
   explicitClusterId?: string | null,
 ): Promise<void> {
-  if (!canExec(workload) || openingExecId.value === workload.id) return;
-  openingExecId.value = workload.id;
   errorMessage.value = null;
-  try {
-    const rawId = extractRawWorkloadId(workload);
-    const execTargetId = resolveExecTargetId(workload, rawId);
-    const clusterAtOpen =
-      explicitClusterId && explicitClusterId !== 'all'
-        ? explicitClusterId
-        : app.selectedClusterId && app.selectedClusterId !== 'all'
-          ? app.selectedClusterId
-          : null;
-    const isKubeSysFourEyes =
-      workload.runtime === WORKLOAD_RUNTIME.K8S &&
-      workload.namespace?.toLowerCase() === 'kube-system' &&
-      requireFourEyes.value &&
-      !auth.canBypassFourEyes;
-    const wsAtOpen = auth.workspaceId;
-
-    const buildConn = async (singleUseApprovalId?: string, isReconnect = false): Promise<ReconnectSessionResult> => {
-      if (isReconnect && isKubeSysFourEyes) {
-        throw new Error('Single-use kube-system 4-Eyes approval was already consumed — close and re-open Exec to authorize a fresh ticket.');
-      }
-      const workspaceId = requireWorkspaceId(auth.workspaceId);
-      const stepUpToken = await app.requestStepUp({
-        actionSummary: `Open interactive terminal on ${workload.name}`,
-        resourceId: execTargetId,
-        action: 'workload.exec',
-        targetId: execTargetId,
-      });
-      if (!stepUpToken) {
-        const cancelErr = new Error('Step-up authentication cancelled.');
-        cancelErr.name = 'AbortError';
-        throw cancelErr;
-      }
-      if (auth.workspaceId !== wsAtOpen) {
-        const wsErr = new Error('Workspace changed during terminal authentication.');
-        wsErr.name = 'AbortError';
-        throw wsErr;
-      }
-      const ticket = await apiClient.getWsTicket('exec', execTargetId, stepUpToken);
-      const params = new URLSearchParams({
-        workspace_id: workspaceId,
-        cmd: '/bin/sh -i',
-        cols: '120',
-        rows: '36',
-      });
-      if (workload.namespace) params.set('namespace', workload.namespace);
-      if (workload.node_id) params.set('node_id', workload.node_id);
-      if (clusterAtOpen) params.set('cluster_id', clusterAtOpen);
-      if (container?.trim()) params.set('container', container.trim());
-      if (singleUseApprovalId?.trim()) params.set('approval_request_id', singleUseApprovalId.trim());
-      return {
-        wsUrl: buildWsUrl(
-          `/api/v1/workloads/${encodeURIComponent(workload.runtime)}/${encodeURIComponent(rawId)}/exec?${params.toString()}`,
-        ),
-        ticket,
-      };
-    };
-
-    const conn = await buildConn(approvalRequestId, false);
-    terminalStore.openSession({
-      id: `exec:${workload.id}${container ? `:${container}` : ''}`,
-      kind: 'exec',
-      title: container ? `Exec ${workload.name} (${container})` : `Exec ${workload.name}`,
-      subtitle: `${workload.runtime} · 15m idle`,
-      wsUrl: conn.wsUrl,
-      ticket: conn.ticket,
-      shellCmd: '/bin/sh',
-      defaultTimeoutSecs: 15 * 60,
-      idleResetOnActivity: true,
-      onReconnect: () => buildConn(undefined, true),
-    });
-  } catch (err) {
-    if (isAbortError(err)) return;
-    errorMessage.value =
-      err instanceof Error ? err.message : 'Unable to start container exec session.';
-  } finally {
-    openingExecId.value = null;
+  const ok = await openWorkloadExec({
+    workload,
+    container,
+    approvalRequestId,
+    explicitClusterId,
+    requireFourEyes: requireFourEyes.value,
+  });
+  if (!ok && execError.value) {
+    errorMessage.value = execError.value;
   }
 }
 
@@ -734,11 +700,15 @@ watch(
     inspectContainer.value = undefined;
     logsTarget.value = null;
     removeTarget.value = null;
+    createContainerOpen.value = false;
+    recreateTarget.value = null;
     kubeSysExecTarget.value = null;
-    openingExecId.value = null;
+    resetExecState();
     explorerLiveCount.value = null;
     stackDeployOpen.value = false;
     editingStack.value = null;
+    composeStudioOpen.value = false;
+    composeStudioStack.value = null;
     void loadAllWorkloads();
   },
 );
@@ -757,9 +727,17 @@ onUnmounted(() => {
         <button v-if="activeSection === 'workloads' && k8sSubView === 'resources' && auth.isOperatorOrHigher && activeTab !== WORKLOAD_TAB.CONTAINERS && k8sConfigured" type="button" class="btn btn-primary btn-sm" data-testid="open-k8s-apply-btn" @click="applyOpen = true">
           <BaseIcon name="plus" :size="14" /><span>Deploy YAML</span>
         </button>
-        <button v-else-if="activeSection === 'stacks' && auth.isOperatorOrHigher && dockerNodes.length > 0" type="button" class="btn btn-primary btn-sm" data-testid="open-stack-deploy-btn" @click="openCreateStackModal">
-          <BaseIcon name="plus" :size="14" /><span>Deploy Stack</span>
+        <button v-else-if="activeSection === 'workloads' && k8sSubView === 'resources' && auth.isOperatorOrHigher && activeTab === WORKLOAD_TAB.CONTAINERS && dockerNodes.length > 0" type="button" class="btn btn-primary btn-sm" data-testid="open-create-container-btn" @click="createContainerOpen = true">
+          <BaseIcon name="plus" :size="14" /><span>Create Container</span>
         </button>
+        <template v-else-if="activeSection === 'stacks' && auth.isOperatorOrHigher && dockerNodes.length > 0">
+          <button type="button" class="btn btn-primary btn-sm" data-testid="open-compose-studio-btn" @click="openComposeStudio(null, 'editor')">
+            <BaseIcon name="plus" :size="14" /><span>New Compose Stack</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" data-testid="open-stack-deploy-btn" @click="openCreateStackModal">
+            <span>Legacy Stack</span>
+          </button>
+        </template>
         <button v-else-if="activeSection === 'resources' && auth.isOperatorOrHigher && dockerNodes.length > 0" type="button" class="btn btn-primary btn-sm" data-testid="open-resource-create-btn" @click="resourcesTabRef?.openCreateModal()">
           <BaseIcon name="plus" :size="14" /><span>{{ resourceSubMode === 'volumes' ? 'New Volume' : 'New Network' }}</span>
         </button>
@@ -937,7 +915,8 @@ onUnmounted(() => {
               <template v-if="isDockerRow(asWorkload(row)) && auth.isOperatorOrHigher">
                 <button type="button" class="btn btn-ghost btn-xs" :data-testid="`docker-start-btn-${extractRawWorkloadId(asWorkload(row))}`" :disabled="dockerBusyId === asWorkload(row).id" @click="handleDockerStart(asWorkload(row))">Start</button>
                 <button type="button" class="btn btn-ghost btn-xs" :data-testid="`docker-stop-btn-${extractRawWorkloadId(asWorkload(row))}`" :disabled="dockerBusyId === asWorkload(row).id" @click="handleDockerStop(asWorkload(row))">Stop</button>
-                <button type="button" class="btn btn-secondary btn-xs" :data-testid="`docker-exec-btn-${extractRawWorkloadId(asWorkload(row))}`" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
+                <button type="button" class="btn btn-secondary btn-xs" :data-testid="`docker-exec-btn-${extractRawWorkloadId(asWorkload(row))}`" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Shell</button>
+                <button type="button" class="btn btn-secondary btn-xs" :data-testid="`docker-recreate-btn-${extractRawWorkloadId(asWorkload(row))}`" @click="recreateTarget = asWorkload(row)">Recreate</button>
                 <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" :data-testid="`docker-remove-btn-${extractRawWorkloadId(asWorkload(row))}`" @click="removeTarget = asWorkload(row)">Remove</button>
               </template>
               <UDropdownMenu
@@ -965,7 +944,8 @@ onUnmounted(() => {
             <div class="row-actions mobile-card-actions">
               <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asWorkload(row)">Inspect</button>
               <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
-              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">Exec</button>
+              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">{{ isDockerRow(asWorkload(row)) ? 'Shell' : 'Exec' }}</button>
+              <button v-if="isDockerRow(asWorkload(row)) && auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="recreateTarget = asWorkload(row)">Recreate</button>
               <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
             </div>
           </template>
@@ -1020,8 +1000,10 @@ onUnmounted(() => {
       :workspace-id="auth.workspaceId"
       @refresh="refreshStacksOnly"
       @open-deploy="openCreateStackModal"
+      @open-compose-studio="(p) => openComposeStudio(p?.stack ?? null, p?.tab ?? 'editor')"
       @edit-deploy="openEditStackModal"
       @stack-updated="upsertStackInList"
+      @stack-deleted="handleComposeStackDeleted"
       @notice="actionNotice = $event"
       @error="errorMessage = $event"
     />
@@ -1065,6 +1047,9 @@ onUnmounted(() => {
     <DockerContainerRemoveModal :open="Boolean(removeTarget)" :workload="removeTarget" :require-four-eyes="requireFourEyes" @close="removeTarget = null" @removed="(name) => { actionNotice = `Removed container ${name}.`; void loadAllWorkloads(); }" />
     <KubeSystemExecApprovalModal :open="Boolean(kubeSysExecTarget)" :workload="kubeSysExecTarget?.workload ?? null" :container="kubeSysExecTarget?.container" :cluster-id="resolveConcreteK8sClusterId(kubeSysExecTarget?.workload?.cluster_id)" :clusters="clusters" @close="kubeSysExecTarget = null" @confirm="(id, cid) => void confirmKubeSysExec(id, cid)" />
     <StackDeployModal :open="stackDeployOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="editingStack" :require-four-eyes="requireFourEyes" @close="stackDeployOpen = false; editingStack = null" @deployed="handleStackDeployed" />
+    <CreateContainerModal :open="createContainerOpen" :docker-nodes="dockerNodes" :registries="registries" :require-four-eyes="requireFourEyes" @close="createContainerOpen = false" @created="handleContainerCreated" />
+    <RecreateContainerModal :open="Boolean(recreateTarget)" :workload="recreateTarget" :registries="registries" :require-four-eyes="requireFourEyes" @close="recreateTarget = null" @recreated="handleContainerRecreated" />
+    <ComposeStudioModal :open="composeStudioOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="composeStudioStack" :initial-tab="composeStudioTab" :require-four-eyes="requireFourEyes" @close="composeStudioOpen = false; composeStudioStack = null" @saved="handleComposeStackSaved" @deleted="handleComposeStackDeleted" />
   </div>
 </template>
 

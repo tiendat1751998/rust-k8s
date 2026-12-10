@@ -1,0 +1,1114 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { ApiError } from '@/api/client';
+import {
+  isFourEyesApprovalRequiredError,
+  validateOptionalApprovalUuid,
+} from '@/api/approvals';
+import {
+  ACTION_DOCKER_STACK_BIND_MOUNT,
+  ACTION_DOCKER_STACK_REMOVE_VOLUMES,
+  COMPOSE_ACTION,
+  COMPOSE_DEPLOY_STATUS,
+  COMPOSE_ENV_MODE,
+  DEFAULT_COMPOSE_LOG_TAIL_LINES,
+  getComposeDeployLog,
+  parseDotenvLines,
+  runComposeStackAction,
+  upsertComposeStack,
+  type ComposeActionKind,
+  type ComposeDeployLogDto,
+  type ComposeDeployStatus,
+  type ComposeEnvEntryInput,
+  type ComposeEnvUpdateMode,
+  type ComposeServiceStatus,
+} from '@/api/dockerOps';
+import type { HostSummaryDto } from '@/api/hosts';
+import type { ContainerRegistryDto } from '@/api/registries';
+import {
+  MAX_COMPOSE_YAML_BYTES,
+  getDockerStack,
+  normalizeSortedRegistryIds,
+  validateDockerResourceName,
+  type DockerStackDto,
+} from '@/api/workloads';
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import CopyButton from '@/components/common/CopyButton.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import StatusDot from '@/components/common/StatusDot.vue';
+import {
+  formatBytes,
+  formatRelativeTime,
+  formatUtcTimestamp,
+  isAbortError,
+  truncateDigest,
+} from '@/utils/format';
+
+interface EnvEditorRow {
+  id: number;
+  key: string;
+  value: string;
+  preserveExisting: boolean;
+  revealed: boolean;
+}
+
+const STUDIO_TAB = {
+  EDITOR: 'editor',
+  LOG: 'log',
+} as const;
+type StudioTab = (typeof STUDIO_TAB)[keyof typeof STUDIO_TAB];
+
+const NODE_STATE = { ONLINE: 'online' } as const;
+const SERVICE_STATE = { RUNNING: 'running' } as const;
+
+const SAMPLE_COMPOSE_YAML = `services:
+  web:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+`;
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    dockerNodes: HostSummaryDto[];
+    registries: ContainerRegistryDto[];
+    initialStack?: DockerStackDto | null;
+    initialTab?: StudioTab;
+    requireFourEyes?: boolean;
+  }>(),
+  {
+    initialStack: null,
+    initialTab: 'editor',
+    requireFourEyes: false,
+  },
+);
+
+const emit = defineEmits<{
+  close: [];
+  saved: [stack: DockerStackDto];
+  deleted: [stackId: string];
+}>();
+
+const app = useAppStore();
+const auth = useAuthStore();
+const uid = useId();
+const titleId = `compose-studio-title-${uid}`;
+const nameIdAttr = `compose-name-${uid}`;
+const nodeIdAttr = `compose-node-${uid}`;
+const rmVolId = `compose-rm-vol-${uid}`;
+const rmFilesId = `compose-rm-files-${uid}`;
+
+let nextEnvRowId = 1;
+let deployLogEpoch = 0;
+let reloadStackEpoch = 0;
+let logController: AbortController | null = null;
+let reloadController: AbortController | null = null;
+let mutationController: AbortController | null = null;
+let awaitingStepUp = false;
+
+const activeTab = ref<StudioTab>(STUDIO_TAB.EDITOR);
+const currentStack = ref<DockerStackDto | null>(null);
+const targetNodeId = ref('');
+const stackName = ref('');
+const composeYaml = ref(SAMPLE_COMPOSE_YAML);
+const selectedRegistryIds = ref<string[]>([]);
+
+const envMode = ref<ComposeEnvUpdateMode>(COMPOSE_ENV_MODE.KEEP);
+const envRows = ref<EnvEditorRow[]>([]);
+const dotenvPaste = ref('');
+const existingEnvKeys = ref<string[]>([]);
+const hasExistingEnv = ref(false);
+
+const removeVolumesOnDown = ref(false);
+const removeFilesOnDown = ref(false);
+const approvalRequestId = ref('');
+const serverRequiresFourEyes = ref(false);
+const fourEyesActionKind = ref<string>(ACTION_DOCKER_STACK_BIND_MOUNT);
+
+const submitting = ref(false);
+const actionInFlight = ref<ComposeActionKind | null>(null);
+const logLoading = ref(false);
+const reloadLoading = ref(false);
+
+const errorMessage = ref<string | null>(null);
+const conflictMessage = ref<string | null>(null);
+const noticeMessage = ref<string | null>(null);
+
+const deployLogInfo = ref<ComposeDeployLogDto | null>(null);
+const liveOutputText = ref<string | null>(null);
+const liveOutputTruncated = ref(false);
+const liveServices = ref<ComposeServiceStatus[]>([]);
+const gutterRef = ref<HTMLPreElement | null>(null);
+
+function pickDefaultNodeId(nodes: HostSummaryDto[]): string {
+  const online = nodes.find((n) => n.status === NODE_STATE.ONLINE || n.tunnel_connected);
+  return online?.id ?? nodes[0]?.id ?? '';
+}
+
+function syncGutterScroll(event: Event): void {
+  const ta = event.target as HTMLTextAreaElement | null;
+  if (ta && gutterRef.value) {
+    gutterRef.value.scrollTop = ta.scrollTop;
+  }
+}
+
+const isEditingExisting = computed(() => Boolean(currentStack.value?.id));
+const lineCount = computed(() => Math.max(1, composeYaml.value.split('\n').length));
+const lineNumbersText = computed(() =>
+  Array.from({ length: lineCount.value }, (_, i) => String(i + 1)).join('\n'),
+);
+const yamlBytes = computed(() => new TextEncoder().encode(composeYaml.value).byteLength);
+const exceedsYamlCap = computed(() => yamlBytes.value > MAX_COMPOSE_YAML_BYTES);
+const isMutating = computed(() => submitting.value || actionInFlight.value !== null);
+
+const effectiveDeployStatus = computed<ComposeDeployStatus | null>(
+  () => deployLogInfo.value?.last_deploy_status ?? currentStack.value?.last_deploy_status ?? null,
+);
+const effectiveDeployedAt = computed<string | null>(
+  () => deployLogInfo.value?.last_deployed_at ?? currentStack.value?.last_deployed_at ?? null,
+);
+const effectiveLogOutput = computed(
+  () => liveOutputText.value ?? deployLogInfo.value?.last_deploy_log ?? '',
+);
+
+function deployStatusBadgeClass(st: ComposeDeployStatus | null): string {
+  if (st === COMPOSE_DEPLOY_STATUS.SUCCEEDED) return 'badge-teal';
+  if (st === COMPOSE_DEPLOY_STATUS.RUNNING) return 'badge-amber';
+  if (st === COMPOSE_DEPLOY_STATUS.FAILED) return 'badge-rose';
+  return 'badge-neutral';
+}
+
+function toggleRegistry(id: string): void {
+  if (selectedRegistryIds.value.includes(id)) {
+    selectedRegistryIds.value = selectedRegistryIds.value.filter((x) => x !== id);
+  } else {
+    selectedRegistryIds.value = [...selectedRegistryIds.value, id];
+  }
+}
+
+function seedReplaceEnvRowsFromExisting(): void {
+  if (envRows.value.length > 0) return;
+  if (existingEnvKeys.value.length === 0) return;
+  envRows.value = existingEnvKeys.value.map((key) => ({
+    id: nextEnvRowId++,
+    key,
+    value: '',
+    preserveExisting: true,
+    revealed: false,
+  }));
+}
+
+function selectEnvMode(mode: ComposeEnvUpdateMode): void {
+  envMode.value = mode;
+  if (mode === COMPOSE_ENV_MODE.REPLACE) {
+    seedReplaceEnvRowsFromExisting();
+  }
+}
+
+function addEnvRow(): void {
+  envRows.value = [
+    ...envRows.value,
+    { id: nextEnvRowId++, key: '', value: '', preserveExisting: false, revealed: false },
+  ];
+}
+
+function removeEnvRow(id: number): void {
+  envRows.value = envRows.value.filter((r) => r.id !== id);
+}
+
+function handleEnvValueInput(row: EnvEditorRow): void {
+  if (row.value) {
+    row.preserveExisting = false;
+  }
+}
+
+function openDeployLogTab(): void {
+  activeTab.value = STUDIO_TAB.LOG;
+  if (currentStack.value?.id && !deployLogInfo.value && !liveOutputText.value) {
+    void fetchDeployLog(currentStack.value.id);
+  }
+}
+
+function applyDotenvPaste(): void {
+  const parsed = parseDotenvLines(dotenvPaste.value);
+  if (parsed.error) {
+    errorMessage.value = parsed.error;
+    return;
+  }
+  if (parsed.entries.length === 0) return;
+  errorMessage.value = null;
+  const byKey = new Map<string, EnvEditorRow>();
+  for (const row of envRows.value) {
+    if (row.key.trim()) byKey.set(row.key.trim(), row);
+  }
+  for (const entry of parsed.entries) {
+    byKey.set(entry.key, {
+      id: nextEnvRowId++,
+      key: entry.key,
+      value: entry.value ?? '',
+      preserveExisting: false,
+      revealed: false,
+    });
+  }
+  envRows.value = Array.from(byKey.values());
+  dotenvPaste.value = '';
+}
+
+function cancelStepUpIfWaiting(): void {
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    app.cancelStepUp();
+  }
+}
+
+async function fetchDeployLog(stackId: string): Promise<void> {
+  const myEpoch = ++deployLogEpoch;
+  logController?.abort();
+  const ctrl = new AbortController();
+  logController = ctrl;
+  logLoading.value = true;
+  try {
+    const res = await getComposeDeployLog(stackId, { signal: ctrl.signal });
+    if (myEpoch !== deployLogEpoch || ctrl.signal.aborted) return;
+    deployLogInfo.value = res.data;
+    existingEnvKeys.value = Array.isArray(res.data.env_keys) ? res.data.env_keys : [];
+    hasExistingEnv.value = Boolean(res.data.has_env);
+    liveOutputText.value = null;
+  } catch (err) {
+    if (isAbortError(err) || myEpoch !== deployLogEpoch) return;
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to load Compose deploy log.';
+  } finally {
+    if (myEpoch === deployLogEpoch) {
+      logLoading.value = false;
+    }
+  }
+}
+
+async function reloadLatestStack(): Promise<void> {
+  const sid = currentStack.value?.id;
+  if (!sid || reloadLoading.value) return;
+  const myEpoch = ++reloadStackEpoch;
+  reloadController?.abort();
+  const ctrl = new AbortController();
+  reloadController = ctrl;
+  reloadLoading.value = true;
+  errorMessage.value = null;
+  try {
+    const res = await getDockerStack(sid, false, ctrl.signal);
+    if (myEpoch !== reloadStackEpoch || ctrl.signal.aborted) return;
+    currentStack.value = res.data;
+    targetNodeId.value = res.data.node_id;
+    stackName.value = res.data.name;
+    composeYaml.value = res.data.compose_yaml;
+    existingEnvKeys.value = Array.isArray(res.data.env_keys) ? res.data.env_keys : [];
+    hasExistingEnv.value = Boolean(res.data.has_env);
+    conflictMessage.value = null;
+    noticeMessage.value = `Reloaded latest stack "${res.data.name}" (sha:${truncateDigest(res.data.spec_sha256, 10)}).`;
+    emit('saved', res.data);
+    void fetchDeployLog(sid);
+  } catch (err) {
+    if (isAbortError(err) || myEpoch !== reloadStackEpoch) return;
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to reload latest stack.';
+  } finally {
+    if (myEpoch === reloadStackEpoch) {
+      reloadLoading.value = false;
+    }
+  }
+}
+
+function buildEnvEntriesOrError(): { entries: ComposeEnvEntryInput[]; error: string | null } {
+  if (envMode.value !== COMPOSE_ENV_MODE.REPLACE) {
+    return { entries: [], error: null };
+  }
+  const entries: ComposeEnvEntryInput[] = [];
+  const seen = new Set<string>();
+  for (const row of envRows.value) {
+    const key = row.key.trim();
+    if (!key && !row.value) continue;
+    if (!key) return { entries: [], error: '.env variable key cannot be empty.' };
+    if (seen.has(key)) return { entries: [], error: `Duplicate .env variable key "${key}".` };
+    seen.add(key);
+    entries.push({
+      key,
+      value: row.preserveExisting && !row.value ? null : row.value,
+    });
+  }
+  return { entries, error: null };
+}
+
+async function handleUpsert(deploy: boolean): Promise<void> {
+  if (isMutating.value) return;
+  if (!targetNodeId.value) {
+    errorMessage.value = 'Select a target Docker host.';
+    return;
+  }
+  const nameErr = validateDockerResourceName(stackName.value, 'Stack name');
+  if (nameErr) {
+    errorMessage.value = nameErr;
+    return;
+  }
+  if (!composeYaml.value.trim()) {
+    errorMessage.value = 'Compose YAML cannot be empty.';
+    return;
+  }
+  if (exceedsYamlCap.value) {
+    errorMessage.value = `Compose YAML exceeds ${formatBytes(MAX_COMPOSE_YAML_BYTES)} limit.`;
+    return;
+  }
+  const envBuilt = buildEnvEntriesOrError();
+  if (envBuilt.error) {
+    errorMessage.value = envBuilt.error;
+    return;
+  }
+  const approvalErr = validateOptionalApprovalUuid(approvalRequestId.value);
+  if (approvalErr) {
+    errorMessage.value = approvalErr;
+    return;
+  }
+
+  submitting.value = true;
+  errorMessage.value = null;
+  conflictMessage.value = null;
+  noticeMessage.value = null;
+  mutationController?.abort();
+  const ctrl = new AbortController();
+  mutationController = ctrl;
+
+  try {
+    const res = await upsertComposeStack(
+      {
+        node_id: targetNodeId.value,
+        name: stackName.value.trim(),
+        compose_yaml: composeYaml.value,
+        env_mode: envMode.value,
+        env_entries: envBuilt.entries,
+        deploy,
+        registry_ids: normalizeSortedRegistryIds(selectedRegistryIds.value),
+      },
+      undefined,
+      {
+        approvalRequestId: approvalRequestId.value.trim() || undefined,
+        signal: ctrl.signal,
+      },
+    );
+    if (ctrl.signal.aborted) return;
+
+    currentStack.value = res.data.stack;
+    existingEnvKeys.value = Array.isArray(res.data.stack.env_keys) ? res.data.stack.env_keys : [];
+    hasExistingEnv.value = Boolean(res.data.stack.has_env);
+    envMode.value = COMPOSE_ENV_MODE.KEEP;
+    envRows.value = [];
+    approvalRequestId.value = '';
+    serverRequiresFourEyes.value = false;
+
+    if (res.data.result) {
+      liveOutputText.value = res.data.result.output;
+      liveOutputTruncated.value = Boolean(res.data.result.truncated);
+      liveServices.value = res.data.result.services ?? [];
+      activeTab.value = STUDIO_TAB.LOG;
+      noticeMessage.value = `Saved & deployed "${res.data.stack.name}" (${res.data.result.status}, exit ${res.data.result.exit_code}).`;
+    } else {
+      noticeMessage.value = `Saved Compose draft "${res.data.stack.name}" (${res.data.validation.service_names.length} services validated).`;
+    }
+    emit('saved', res.data.stack);
+  } catch (err) {
+    if (isAbortError(err)) return;
+    if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT')) {
+      conflictMessage.value =
+        err.message ||
+        'Stack was modified concurrently or is locked by an active deployment. Reload latest before saving.';
+    } else {
+      if (isFourEyesApprovalRequiredError(err)) {
+        fourEyesActionKind.value = ACTION_DOCKER_STACK_BIND_MOUNT;
+        serverRequiresFourEyes.value = true;
+      }
+      errorMessage.value = err instanceof Error ? err.message : 'Compose stack operation failed.';
+    }
+  } finally {
+    if (mutationController === ctrl) {
+      mutationController = null;
+      submitting.value = false;
+    }
+  }
+}
+
+async function handleStackAction(action: ComposeActionKind): Promise<void> {
+  const sid = currentStack.value?.id;
+  if (!sid || isMutating.value) return;
+  const approvalErr = validateOptionalApprovalUuid(approvalRequestId.value);
+  if (approvalErr) {
+    errorMessage.value = approvalErr;
+    return;
+  }
+
+  actionInFlight.value = action;
+  errorMessage.value = null;
+  conflictMessage.value = null;
+  noticeMessage.value = null;
+  mutationController?.abort();
+  const ctrl = new AbortController();
+  mutationController = ctrl;
+
+  try {
+    let stepUpToken: string | undefined;
+    if (action === COMPOSE_ACTION.DOWN && removeVolumesOnDown.value && !auth.canUseSoloStepUp) {
+      awaitingStepUp = true;
+      try {
+        const tok = await app.requestStepUp({
+          actionSummary: `Compose Down & Remove Volumes (${stackName.value.trim()})`,
+          resourceId: sid,
+          action: ACTION_DOCKER_STACK_REMOVE_VOLUMES,
+          targetId: sid,
+        });
+        if (!tok) return;
+        stepUpToken = tok;
+      } finally {
+        awaitingStepUp = false;
+      }
+    }
+
+    const res = await runComposeStackAction(
+      sid,
+      action,
+      {
+        ...(action === COMPOSE_ACTION.LOGS ? { tail_lines: DEFAULT_COMPOSE_LOG_TAIL_LINES } : {}),
+        ...(action === COMPOSE_ACTION.DOWN
+          ? {
+              remove_volumes: removeVolumesOnDown.value,
+              remove_files: removeFilesOnDown.value,
+            }
+          : {}),
+        ...(action === COMPOSE_ACTION.UP || action === COMPOSE_ACTION.PULL
+          ? { registry_ids: normalizeSortedRegistryIds(selectedRegistryIds.value) }
+          : {}),
+      },
+      stepUpToken,
+      {
+        approvalRequestId: approvalRequestId.value.trim() || undefined,
+        signal: ctrl.signal,
+      },
+    );
+    if (ctrl.signal.aborted) return;
+
+    liveOutputText.value = res.data.output;
+    liveOutputTruncated.value = Boolean(res.data.truncated);
+    if (res.data.services && res.data.services.length > 0) {
+      liveServices.value = res.data.services;
+    }
+    activeTab.value = STUDIO_TAB.LOG;
+    noticeMessage.value = `Compose ${action} finished (${res.data.status}, exit ${res.data.exit_code}, ${res.data.duration_ms}ms).`;
+
+    if (
+      action === COMPOSE_ACTION.DOWN &&
+      removeFilesOnDown.value &&
+      res.data.status === COMPOSE_DEPLOY_STATUS.SUCCEEDED
+    ) {
+      emit('deleted', sid);
+      emit('close');
+      return;
+    }
+    if (action !== COMPOSE_ACTION.PS && action !== COMPOSE_ACTION.LOGS) {
+      void fetchDeployLog(sid);
+    }
+  } catch (err) {
+    if (isAbortError(err)) return;
+    if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT')) {
+      conflictMessage.value =
+        err.message ||
+        'Stack spec changed concurrently or is busy. Reload latest stack before retrying.';
+    } else {
+      if (isFourEyesApprovalRequiredError(err)) {
+        fourEyesActionKind.value =
+          action === COMPOSE_ACTION.DOWN && removeVolumesOnDown.value
+            ? ACTION_DOCKER_STACK_REMOVE_VOLUMES
+            : ACTION_DOCKER_STACK_BIND_MOUNT;
+        serverRequiresFourEyes.value = true;
+      }
+      errorMessage.value = err instanceof Error ? err.message : `Compose ${action} failed.`;
+    }
+  } finally {
+    if (mutationController === ctrl) {
+      mutationController = null;
+      actionInFlight.value = null;
+    }
+  }
+}
+
+function handleClose(): void {
+  if (isMutating.value) return;
+  logController?.abort();
+  reloadController?.abort();
+  mutationController?.abort();
+  cancelStepUpIfWaiting();
+  emit('close');
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && props.open && !isMutating.value && !app.stepUpPrompt) {
+    event.preventDefault();
+    handleClose();
+  }
+}
+
+watch(
+  [() => props.open, () => props.initialStack?.id, () => props.initialTab],
+  ([isOpen]) => {
+    deployLogEpoch += 1;
+    reloadStackEpoch += 1;
+    logController?.abort();
+    reloadController?.abort();
+    mutationController?.abort();
+    if (isOpen) {
+      currentStack.value = props.initialStack ?? null;
+      activeTab.value = props.initialTab ?? STUDIO_TAB.EDITOR;
+      if (props.initialStack) {
+        targetNodeId.value = props.initialStack.node_id;
+        stackName.value = props.initialStack.name;
+        composeYaml.value = props.initialStack.compose_yaml;
+        existingEnvKeys.value = Array.isArray(props.initialStack.env_keys)
+          ? [...props.initialStack.env_keys]
+          : [];
+        hasExistingEnv.value = Boolean(props.initialStack.has_env);
+        void fetchDeployLog(props.initialStack.id);
+      } else {
+        targetNodeId.value = pickDefaultNodeId(props.dockerNodes);
+        stackName.value = '';
+        composeYaml.value = SAMPLE_COMPOSE_YAML;
+        existingEnvKeys.value = [];
+        hasExistingEnv.value = false;
+        deployLogInfo.value = null;
+      }
+      selectedRegistryIds.value = [];
+      envMode.value = COMPOSE_ENV_MODE.KEEP;
+      envRows.value = [];
+      dotenvPaste.value = '';
+      removeVolumesOnDown.value = false;
+      removeFilesOnDown.value = false;
+      approvalRequestId.value = '';
+      serverRequiresFourEyes.value = false;
+      errorMessage.value = null;
+      conflictMessage.value = null;
+      noticeMessage.value = null;
+      liveOutputText.value = null;
+      liveOutputTruncated.value = false;
+      liveServices.value = [];
+      window.addEventListener('keydown', onKeydown);
+    } else {
+      window.removeEventListener('keydown', onKeydown);
+      cancelStepUpIfWaiting();
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    deployLogEpoch += 1;
+    reloadStackEpoch += 1;
+    logController?.abort();
+    reloadController?.abort();
+    mutationController?.abort();
+    cancelStepUpIfWaiting();
+  },
+);
+
+onUnmounted(() => {
+  deployLogEpoch += 1;
+  reloadStackEpoch += 1;
+  window.removeEventListener('keydown', onKeydown);
+  logController?.abort();
+  reloadController?.abort();
+  mutationController?.abort();
+  cancelStepUpIfWaiting();
+});
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      v-if="open"
+      class="modal-backdrop z-100"
+      data-testid="compose-studio-modal"
+      @click.self="handleClose"
+    >
+      <section class="modal-dialog studio-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId">
+        <header class="modal-head">
+          <div class="head-meta">
+            <div class="title-row">
+              <BaseIcon name="layers" :size="16" />
+              <h2 :id="titleId" class="modal-title">
+                {{ isEditingExisting ? `Compose Studio · ${currentStack?.name}` : 'New Compose Stack (Studio)' }}
+              </h2>
+              <span class="badge badge-sky font-mono">compose v2</span>
+              <span
+                v-if="effectiveDeployStatus"
+                class="badge font-mono"
+                :class="deployStatusBadgeClass(effectiveDeployStatus)"
+                data-testid="compose-deploy-status-badge"
+              >
+                {{ effectiveDeployStatus }}
+              </span>
+            </div>
+            <div class="sub-row font-mono">
+              <template v-if="currentStack">
+                <span>sha:{{ truncateDigest(currentStack.spec_sha256, 12) }}</span>
+                <CopyButton :value="currentStack.spec_sha256" size="xs" aria-label="Copy spec SHA-256" />
+                <span v-if="effectiveDeployedAt" :title="formatUtcTimestamp(effectiveDeployedAt)">
+                  · deployed {{ formatRelativeTime(effectiveDeployedAt) }}
+                </span>
+              </template>
+              <span v-else>Shell-free Docker Compose v2 YAML + envelope-encrypted .env vault</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost icon-btn"
+            aria-label="Close Compose Studio"
+            :disabled="isMutating"
+            @click="handleClose"
+          >
+            <BaseIcon name="x" :size="16" />
+          </button>
+        </header>
+
+        <div
+          v-if="conflictMessage"
+          class="conflict-banner"
+          role="alert"
+          data-testid="compose-studio-conflict-banner"
+        >
+          <BaseIcon name="alert-triangle" :size="16" />
+          <div class="conflict-copy">
+            <strong>Conflict Detected (409)</strong>
+            <span>{{ conflictMessage }}</span>
+          </div>
+          <button
+            v-if="isEditingExisting"
+            type="button"
+            class="btn btn-secondary btn-xs"
+            data-testid="compose-studio-reload-btn"
+            :disabled="reloadLoading || isMutating"
+            @click="reloadLatestStack"
+          >
+            <span v-if="reloadLoading" class="spinner" aria-hidden="true" />
+            <BaseIcon v-else name="refresh" :size="12" />
+            <span>Reload Latest</span>
+          </button>
+        </div>
+
+        <div v-if="errorMessage" class="alert-banner" role="alert" data-testid="compose-studio-error">
+          <BaseIcon name="alert-circle" :size="15" />
+          <span>{{ errorMessage }}</span>
+        </div>
+
+        <div v-if="noticeMessage" class="notice-banner" role="status" data-testid="compose-studio-notice">
+          <span>{{ noticeMessage }}</span>
+          <button type="button" class="btn btn-ghost btn-xs" @click="noticeMessage = null">Dismiss</button>
+        </div>
+
+        <div class="studio-toolbar">
+          <div class="segmented-control" role="tablist" aria-label="Compose Studio panels">
+            <button
+              type="button"
+              role="tab"
+              class="segmented-btn"
+              :class="{ 'is-active': activeTab === STUDIO_TAB.EDITOR }"
+              :aria-selected="activeTab === STUDIO_TAB.EDITOR"
+              data-testid="compose-tab-editor"
+              @click="activeTab = STUDIO_TAB.EDITOR"
+            >
+              YAML &amp; .env Vault
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="segmented-btn"
+              :class="{ 'is-active': activeTab === STUDIO_TAB.LOG }"
+              :aria-selected="activeTab === STUDIO_TAB.LOG"
+              data-testid="compose-tab-log"
+              @click="openDeployLogTab"
+            >
+              Deploy Log &amp; Services
+            </button>
+          </div>
+
+          <div class="action-bar">
+            <button
+              v-if="isEditingExisting"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="compose-action-pull-btn"
+              :disabled="isMutating"
+              @click="handleStackAction(COMPOSE_ACTION.PULL)"
+            >
+              Pull Images
+            </button>
+            <button
+              v-if="isEditingExisting"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="compose-action-up-btn"
+              :disabled="isMutating"
+              @click="handleStackAction(COMPOSE_ACTION.UP)"
+            >
+              Up
+            </button>
+            <button
+              v-if="isEditingExisting"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="compose-action-ps-btn"
+              :disabled="isMutating"
+              @click="handleStackAction(COMPOSE_ACTION.PS)"
+            >
+              Live Status (Ps)
+            </button>
+            <button
+              v-if="isEditingExisting"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="compose-action-logs-btn"
+              :disabled="isMutating"
+              @click="handleStackAction(COMPOSE_ACTION.LOGS)"
+            >
+              Live Logs
+            </button>
+            <button
+              v-if="isEditingExisting"
+              type="button"
+              class="btn btn-danger btn-xs"
+              data-testid="compose-action-down-btn"
+              :disabled="isMutating"
+              @click="handleStackAction(COMPOSE_ACTION.DOWN)"
+            >
+              Down
+            </button>
+          </div>
+        </div>
+
+        <!-- Panel 1: Editor + Encrypted .env Vault -->
+        <div v-if="activeTab === STUDIO_TAB.EDITOR" class="studio-body">
+          <div class="grid-two">
+            <div class="field-group">
+              <label :for="nameIdAttr" class="field-label">Stack Name</label>
+              <input
+                :id="nameIdAttr"
+                v-model="stackName"
+                type="text"
+                class="input font-mono"
+                placeholder="e.g. edge-stack"
+                data-testid="compose-stack-name-input"
+                :disabled="isMutating || isEditingExisting"
+              />
+            </div>
+            <div class="field-group">
+              <label :for="nodeIdAttr" class="field-label">Target Docker Host</label>
+              <select
+                :id="nodeIdAttr"
+                v-model="targetNodeId"
+                class="select"
+                data-testid="compose-node-select"
+                :disabled="isMutating || isEditingExisting"
+              >
+                <option v-for="n in dockerNodes" :key="n.id" :value="n.id">
+                  {{ n.hostname }} ({{ n.tunnel_connected ? 'online' : n.status }})
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="registries.length > 0" class="reg-row">
+            <span class="field-label">Private Registries:</span>
+            <label v-for="reg in registries" :key="reg.id" class="reg-pill">
+              <input
+                type="checkbox"
+                :checked="selectedRegistryIds.includes(reg.id)"
+                :disabled="isMutating"
+                @change="toggleRegistry(reg.id)"
+              />
+              <span>{{ reg.name }}</span>
+              <span class="sub-copy font-mono">({{ reg.server_address }})</span>
+            </label>
+          </div>
+
+          <div class="editor-head">
+            <span class="field-label">docker-compose.yml</span>
+            <span class="sub-copy font-mono" :class="{ 'text-danger': exceedsYamlCap }">
+              {{ formatBytes(yamlBytes) }} / {{ formatBytes(MAX_COMPOSE_YAML_BYTES) }} · {{ lineCount }} lines
+            </span>
+          </div>
+
+          <div class="code-editor-shell">
+            <pre
+              ref="gutterRef"
+              class="line-gutter font-mono"
+              aria-hidden="true"
+              data-testid="compose-yaml-gutter"
+            >{{ lineNumbersText }}</pre>
+            <textarea
+              v-model="composeYaml"
+              class="code-textarea font-mono"
+              data-testid="compose-yaml-textarea"
+              spellcheck="false"
+              wrap="off"
+              aria-label="Docker Compose YAML editor"
+              :disabled="isMutating"
+              @scroll="syncGutterScroll"
+            />
+          </div>
+
+          <!-- Encrypted .env Vault Section -->
+          <section class="vault-card" data-testid="compose-env-vault">
+            <div class="vault-head">
+              <div class="title-row">
+                <BaseIcon name="lock" :size="14" />
+                <span class="field-label">Encrypted .env Vault</span>
+                <span class="sub-copy">Values are write-only (envelope encrypted at rest; plaintext never returned)</span>
+              </div>
+              <div class="segmented-control" role="group" aria-label=".env update mode">
+                <button
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.KEEP }"
+                  data-testid="compose-env-mode-keep"
+                  :disabled="isMutating"
+                  @click="selectEnvMode(COMPOSE_ENV_MODE.KEEP)"
+                >
+                  Keep Existing
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.REPLACE }"
+                  data-testid="compose-env-mode-replace"
+                  :disabled="isMutating"
+                  @click="selectEnvMode(COMPOSE_ENV_MODE.REPLACE)"
+                >
+                  Replace / Edit
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn"
+                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.CLEAR }"
+                  data-testid="compose-env-mode-clear"
+                  :disabled="isMutating"
+                  @click="selectEnvMode(COMPOSE_ENV_MODE.CLEAR)"
+                >
+                  Clear .env
+                </button>
+              </div>
+            </div>
+
+            <div class="env-keys-strip">
+              <span class="sub-copy">Stored keys ({{ existingEnvKeys.length }}):</span>
+              <span v-if="!hasExistingEnv && existingEnvKeys.length === 0" class="sub-copy">None stored</span>
+              <span
+                v-for="k in existingEnvKeys"
+                :key="k"
+                class="badge badge-neutral font-mono"
+              >
+                {{ k }}
+              </span>
+            </div>
+
+            <div v-if="envMode === COMPOSE_ENV_MODE.REPLACE" class="env-editor-body">
+              <div v-for="(row, idx) in envRows" :key="row.id" class="env-edit-row">
+                <input
+                  v-model="row.key"
+                  type="text"
+                  class="input input-sm font-mono"
+                  placeholder="VAR_NAME"
+                  :aria-label="`.env key ${idx + 1}`"
+                  :data-testid="`compose-env-key-${idx}`"
+                  :disabled="isMutating"
+                />
+                <div class="secret-wrap">
+                  <input
+                    v-model="row.value"
+                    :type="row.revealed ? 'text' : 'password'"
+                    class="input input-sm font-mono"
+                    :placeholder="row.preserveExisting ? 'Unchanged (type to overwrite)' : 'Secret value'"
+                    autocomplete="off"
+                    :aria-label="`.env value ${idx + 1}`"
+                    :data-testid="`compose-env-val-${idx}`"
+                    :disabled="isMutating"
+                    @input="handleEnvValueInput(row)"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-ghost icon-btn"
+                    :aria-label="row.revealed ? 'Hide value' : 'Show value'"
+                    @click="row.revealed = !row.revealed"
+                  >
+                    <BaseIcon :name="row.revealed ? 'eye-off' : 'eye'" :size="13" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost icon-btn"
+                  aria-label="Remove .env entry"
+                  :disabled="isMutating"
+                  @click="removeEnvRow(row.id)"
+                >
+                  <BaseIcon name="trash" :size="13" />
+                </button>
+              </div>
+
+              <div class="env-actions-row">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  data-testid="compose-env-add-btn"
+                  :disabled="isMutating"
+                  @click="addEnvRow"
+                >
+                  <BaseIcon name="plus" :size="12" />
+                  <span>Add Variable</span>
+                </button>
+                <div class="paste-inline">
+                  <input
+                    v-model="dotenvPaste"
+                    type="text"
+                    class="input input-sm font-mono"
+                    placeholder="Quick import KEY=VALUE..."
+                    aria-label="Quick import dotenv line"
+                    :disabled="isMutating"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :disabled="isMutating || !dotenvPaste.trim()"
+                    @click="applyDotenvPaste"
+                  >
+                    Import
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div v-if="isEditingExisting" class="down-options-row">
+            <label :for="rmVolId" class="check-row">
+              <input :id="rmVolId" v-model="removeVolumesOnDown" type="checkbox" class="ui-switch" :disabled="isMutating" />
+              <span>Down: remove named volumes (Admin)</span>
+            </label>
+            <label :for="rmFilesId" class="check-row">
+              <input :id="rmFilesId" v-model="removeFilesOnDown" type="checkbox" class="ui-switch" :disabled="isMutating" />
+              <span>Down: remove stack &amp; project files</span>
+            </label>
+          </div>
+
+          <FourEyesApprovalBar
+            v-if="serverRequiresFourEyes || requireFourEyes"
+            v-model="approvalRequestId"
+            :action-kind="fourEyesActionKind"
+            :target-id="currentStack?.id ?? `${targetNodeId}:${stackName.trim()}`"
+            :target-label="stackName.trim() || 'compose-stack'"
+            :mandatory="serverRequiresFourEyes"
+            input-test-id="compose-approval-input"
+            :disabled="isMutating"
+          />
+        </div>
+
+        <!-- Panel 2: Deploy Log & Live Services -->
+        <div v-else class="studio-body">
+          <div class="log-head">
+            <span class="field-label">Deploy Log &amp; Runtime Output</span>
+            <button
+              v-if="currentStack?.id"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="compose-refresh-log-btn"
+              :disabled="isMutating"
+              @click="fetchDeployLog(currentStack.id)"
+            >
+              <span v-if="logLoading" class="spinner" aria-hidden="true" />
+              <BaseIcon v-else name="refresh" :size="12" />
+              <span>Refresh Deploy Log</span>
+            </button>
+          </div>
+
+          <div v-if="liveServices.length > 0" class="services-strip" data-testid="compose-services-list">
+            <div v-for="svc in liveServices" :key="svc.service" class="svc-pill">
+              <StatusDot
+                :status="svc.state"
+                :variant="svc.state.toLowerCase() === SERVICE_STATE.RUNNING ? 'online' : 'auto'"
+                :label="svc.service"
+              />
+              <span class="sub-copy font-mono">{{ svc.status || svc.state }}</span>
+              <span v-if="svc.health" class="badge badge-teal font-mono">{{ svc.health }}</span>
+            </div>
+          </div>
+
+          <pre class="deploy-log-pane font-mono" data-testid="compose-deploy-log-output">{{
+            effectiveLogOutput || (logLoading ? 'Loading deploy log...' : 'No deploy log recorded yet.')
+          }}</pre>
+          <span v-if="liveOutputTruncated" class="sub-copy">Output truncated at 256 KiB cap.</span>
+        </div>
+
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-secondary" :disabled="isMutating" @click="handleClose">
+            Close
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="compose-save-draft-btn"
+            :disabled="isMutating"
+            @click="handleUpsert(false)"
+          >
+            Save Draft
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="compose-save-deploy-btn"
+            :disabled="isMutating"
+            @click="handleUpsert(true)"
+          >
+            <span v-if="submitting" class="spinner" aria-hidden="true" />
+            <span>{{ submitting ? 'Deploying...' : 'Save & Deploy (Up)' }}</span>
+          </button>
+        </footer>
+      </section>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.studio-dialog { width: min(980px, 96vw); max-height: 92vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.head-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.title-row, .sub-row, .studio-toolbar, .action-bar, .env-keys-strip, .env-actions-row, .down-options-row, .reg-row, .log-head, .services-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.studio-toolbar, .editor-head, .vault-head, .log-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.modal-title { font-size: var(--text-title-sm); font-weight: 600; }
+.sub-row, .sub-copy { font-size: 11px; color: var(--text-muted); }
+.text-danger { color: var(--color-status-offline); }
+.studio-body { display: flex; flex-direction: column; gap: 12px; }
+.grid-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.reg-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--rounded-sm); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); font-size: 12px; cursor: pointer; }
+.code-editor-shell { display: grid; grid-template-columns: 44px minmax(0, 1fr); border: 1px solid var(--color-border-strong); border-radius: var(--rounded-md); background-color: var(--bg-terminal); overflow: hidden; height: min(320px, 38vh); }
+.line-gutter { margin: 0; padding: 10px 8px; border-right: 1px solid var(--color-border-subtle); background-color: var(--surface-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
+.code-textarea { width: 100%; height: 100%; margin: 0; padding: 10px 12px; border: 0; background-color: transparent; color: var(--text-primary); font-size: 12px; line-height: 1.5; resize: none; overflow: auto; }
+.code-textarea:focus { outline: none; }
+.vault-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); }
+.env-editor-body { display: flex; flex-direction: column; gap: 8px; }
+.env-edit-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: center; }
+.secret-wrap { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.paste-inline { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 200px; }
+.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-secondary); cursor: pointer; }
+.svc-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); }
+.deploy-log-pane { margin: 0; padding: 12px; min-height: 220px; max-height: 46vh; overflow: auto; border-radius: var(--rounded-md); border: 1px solid var(--color-border-strong); background-color: var(--bg-terminal); color: var(--text-primary); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
+.conflict-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
+.conflict-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--color-border-subtle); }
+@media (max-width: 767.98px) {
+  .grid-two, .env-edit-row { grid-template-columns: minmax(0, 1fr); }
+}
+</style>

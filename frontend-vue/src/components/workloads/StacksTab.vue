@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import {
+  COMPOSE_ACTION,
+  isComposeYamlStack,
+  runComposeStackAction,
+  type ComposeActionKind,
+} from '@/api/dockerOps';
+import {
   buildApprovalHelper,
   deleteDockerStack,
   normalizeSortedRegistryIds,
@@ -51,11 +57,15 @@ const props = withDefaults(
 const emit = defineEmits<{
   refresh: [];
   'open-deploy': [];
+  'open-compose-studio': [payload?: { stack: DockerStackDto | null; tab?: 'editor' | 'log' }];
   'edit-deploy': [stack: DockerStackDto];
   'stack-updated': [stack: DockerStackDto];
+  'stack-deleted': [stackId: string];
   notice: [message: string];
   error: [message: string];
 }>();
+
+const STACK_STATE = { RECONCILING: 'reconciling' } as const;
 
 const app = useAppStore();
 const uid = useId();
@@ -203,6 +213,26 @@ function closeBindReconcileModal(): void {
   reconcileTarget.value = null;
   reconcileRegistryIds.value = [];
   reconcileModalError.value = null;
+}
+
+async function handleQuickComposeAction(
+  stk: DockerStackDto,
+  action: ComposeActionKind,
+): Promise<void> {
+  if (!props.isOperatorOrHigher || busyStackId.value === stk.id) return;
+  busyStackId.value = stk.id;
+  try {
+    const res = await runComposeStackAction(stk.id, action, {});
+    emit(
+      'notice',
+      `Compose ${action} for "${stk.name}" finished (${res.data.status}, exit ${res.data.exit_code}).`,
+    );
+    emit('refresh');
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : `Compose ${action} failed for "${stk.name}".`);
+  } finally {
+    busyStackId.value = null;
+  }
 }
 
 async function handleReconcileClick(stk: DockerStackDto): Promise<void> {
@@ -433,14 +463,23 @@ onUnmounted(() => {
           description="Deploy a Compose stack onto a Docker node."
         >
           <template #actions>
-            <button
-              v-if="isOperatorOrHigher && dockerNodes.length > 0"
-              type="button"
-              class="btn btn-secondary btn-sm"
-              @click="emit('open-deploy')"
-            >
-              Deploy First Compose Stack
-            </button>
+            <template v-if="isOperatorOrHigher && dockerNodes.length > 0">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-testid="stacks-empty-compose-btn"
+                @click="emit('open-compose-studio', { stack: null, tab: 'editor' })"
+              >
+                New Compose Stack
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="emit('open-deploy')"
+              >
+                Deploy Legacy Stack
+              </button>
+            </template>
             <router-link v-else to="/hosts" class="btn btn-secondary btn-sm">
               Go to Nodes &amp; Clusters
             </router-link>
@@ -452,6 +491,15 @@ onUnmounted(() => {
         <div class="stk-name-cell">
           <div class="stk-name-top">
             <span class="font-semibold">{{ asStack(row).name }}</span>
+            <span
+              class="badge font-mono"
+              :class="isComposeYamlStack(asStack(row)) ? 'badge-sky' : 'badge-neutral'"
+            >
+              {{ isComposeYamlStack(asStack(row)) ? 'Compose YAML' : 'Structured' }}
+            </span>
+            <span v-if="asStack(row).has_env" class="badge badge-teal font-mono">
+              .env ({{ asStack(row).env_keys?.length ?? 0 }})
+            </span>
             <span v-if="stackHasBindMounts(asStack(row).normalized_spec)" class="badge badge-amber">
               Bind Mounts
             </span>
@@ -503,39 +551,90 @@ onUnmounted(() => {
 
       <template #cell-actions="{ row }">
         <div class="row-actions">
-          <button
-            type="button"
-            class="btn btn-secondary btn-xs"
-            data-testid="stack-inspect-btn"
-            @click="inspectTarget = asStack(row)"
-          >
-            Inspect
-          </button>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-xs"
-            data-testid="stack-edit-btn"
-            @click="emit('edit-deploy', asStack(row))"
-          >
-            Edit
-          </button>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-xs"
-            data-testid="stack-reconcile-btn"
-            :disabled="busyStackId === asStack(row).id || asStack(row).status === 'reconciling'"
-            @click="handleReconcileClick(asStack(row))"
-          >
-            Reconcile
-          </button>
+          <template v-if="isComposeYamlStack(asStack(row))">
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="stack-compose-studio-btn"
+              @click="emit('open-compose-studio', { stack: asStack(row), tab: 'editor' })"
+            >
+              Compose Studio
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="stack-deploy-log-btn"
+              @click="emit('open-compose-studio', { stack: asStack(row), tab: 'log' })"
+            >
+              Deploy Log
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              data-testid="stack-compose-pull-btn"
+              :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
+              @click="handleQuickComposeAction(asStack(row), COMPOSE_ACTION.PULL)"
+            >
+              Pull
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              data-testid="stack-compose-up-btn"
+              :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
+              @click="handleQuickComposeAction(asStack(row), COMPOSE_ACTION.UP)"
+            >
+              Up
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              data-testid="stack-compose-down-btn"
+              :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
+              @click="handleQuickComposeAction(asStack(row), COMPOSE_ACTION.DOWN)"
+            >
+              Down
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="stack-inspect-btn"
+              @click="inspectTarget = asStack(row)"
+            >
+              Inspect
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="stack-edit-btn"
+              @click="emit('edit-deploy', asStack(row))"
+            >
+              Edit
+            </button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-testid="stack-reconcile-btn"
+              :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
+              @click="handleReconcileClick(asStack(row))"
+            >
+              Reconcile
+            </button>
+          </template>
           <button
             v-if="isOperatorOrHigher"
             type="button"
             class="btn btn-danger btn-xs"
             data-testid="stack-delete-btn"
-            :disabled="busyStackId === asStack(row).id || asStack(row).status === 'reconciling'"
+            :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
             @click="openDeleteModal(asStack(row))"
           >
             Delete
@@ -570,22 +669,29 @@ onUnmounted(() => {
           </p>
         </div>
         <div class="row-actions mobile-actions">
-          <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asStack(row)">Inspect</button>
-          <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="emit('edit-deploy', asStack(row))">Edit</button>
-          <button
-            v-if="isOperatorOrHigher"
-            type="button"
-            class="btn btn-secondary btn-xs"
-            :disabled="busyStackId === asStack(row).id || asStack(row).status === 'reconciling'"
-            @click="handleReconcileClick(asStack(row))"
-          >
-            Reconcile
-          </button>
+          <template v-if="isComposeYamlStack(asStack(row))">
+            <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="emit('open-compose-studio', { stack: asStack(row), tab: 'editor' })">Studio</button>
+            <button type="button" class="btn btn-secondary btn-xs" @click="emit('open-compose-studio', { stack: asStack(row), tab: 'log' })">Deploy Log</button>
+            <button v-if="isOperatorOrHigher" type="button" class="btn btn-ghost btn-xs" :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING" @click="handleQuickComposeAction(asStack(row), COMPOSE_ACTION.UP)">Up</button>
+          </template>
+          <template v-else>
+            <button type="button" class="btn btn-secondary btn-xs" @click="inspectTarget = asStack(row)">Inspect</button>
+            <button v-if="isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="emit('edit-deploy', asStack(row))">Edit</button>
+            <button
+              v-if="isOperatorOrHigher"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
+              @click="handleReconcileClick(asStack(row))"
+            >
+              Reconcile
+            </button>
+          </template>
           <button
             v-if="isOperatorOrHigher"
             type="button"
             class="btn btn-danger btn-xs"
-            :disabled="busyStackId === asStack(row).id || asStack(row).status === 'reconciling'"
+            :disabled="busyStackId === asStack(row).id || asStack(row).status === STACK_STATE.RECONCILING"
             @click="openDeleteModal(asStack(row))"
           >
             Delete

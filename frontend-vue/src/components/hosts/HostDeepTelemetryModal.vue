@@ -18,6 +18,7 @@ import {
   signalHostProcess,
   type HostProcessSignal,
 } from '@/api/sysops';
+import { useContainerExec } from '@/composables/useContainerExec';
 import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
@@ -63,10 +64,14 @@ const props = defineProps<{
   host: HostSummaryDto | null;
 }>();
 
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{
+  close: [];
+  'open-shell': [payload: { nodeId: string; containerId: string; containerName: string }];
+}>();
 
 const app = useAppStore();
 const auth = useAuthStore();
+const { openingExecId, execError, openDockerContainerShell, resetExecState } = useContainerExec();
 const titleId = `deep-tel-title-${useId()}`;
 
 const activeTab = ref<TelemetryTab>(TELEMETRY_TAB.CPU_MEM);
@@ -81,6 +86,25 @@ const signalSubmitting = ref(false);
 const signalError = ref<string | null>(null);
 const signalConflict = ref(false);
 const signalNotice = ref<string | null>(null);
+const containerShellError = ref<string | null>(null);
+
+async function handleContainerShellClick(c: ContainerLiveStatsDto): Promise<void> {
+  if (!props.host || !auth.isOperatorOrHigher) return;
+  if (c.state.toLowerCase() !== CONTAINER_STATE.RUNNING) return;
+  containerShellError.value = null;
+  const payload = {
+    nodeId: props.host.id,
+    containerId: c.container_id,
+    containerName: c.name,
+  };
+  emit('open-shell', payload);
+  const ok = await openDockerContainerShell(payload);
+  if (ok) {
+    handleClose();
+  } else if (execError.value) {
+    containerShellError.value = execError.value;
+  }
+}
 
 let controller: AbortController | null = null;
 let signalController: AbortController | null = null;
@@ -337,6 +361,8 @@ watch(
       snapshot.value = null;
       errorMessage.value = null;
       signalNotice.value = null;
+      containerShellError.value = null;
+      resetExecState();
       resetSignalState();
       window.addEventListener('keydown', onKeydown);
       void loadTelemetry(true);
@@ -826,6 +852,10 @@ onUnmounted(() => {
           </template>
 
           <template v-else-if="snapshot && activeTab === TELEMETRY_TAB.CONTAINERS">
+            <div v-if="containerShellError" class="alert-banner" role="alert" data-testid="telemetry-shell-error">
+              <BaseIcon name="alert-circle" :size="15" />
+              <span class="flex-1">{{ containerShellError }}</span>
+            </div>
             <EmptyState
               v-if="!snapshot.docker_available"
               compact
@@ -862,6 +892,19 @@ onUnmounted(() => {
                           <span class="sub-copy font-mono ctr-id">{{ c.container_id.slice(0, 12) }}</span>
                         </div>
                         <span class="sub-copy font-mono ctr-image" :title="c.image">{{ c.image }}</span>
+                        <div v-if="auth.isOperatorOrHigher" class="ctr-actions">
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            :data-testid="`telemetry-container-shell-btn-${c.container_id}`"
+                            :disabled="c.state.toLowerCase() !== CONTAINER_STATE.RUNNING || openingExecId !== null"
+                            :title="c.state.toLowerCase() === CONTAINER_STATE.RUNNING ? `Open 1-click shell in ${c.name}` : 'Container must be running to open shell'"
+                            @click="handleContainerShellClick(c)"
+                          >
+                            <BaseIcon name="terminal" :size="12" />
+                            <span>Shell</span>
+                          </button>
+                        </div>
                       </div>
                     </td>
                     <td class="num-td"><StatusDot :status="c.state" :variant="c.state.toLowerCase() === CONTAINER_STATE.RUNNING ? 'online' : 'neutral'" :label="c.state" /></td>
@@ -930,6 +973,7 @@ onUnmounted(() => {
 .ctr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ctr-id { flex-shrink: 0; white-space: nowrap; }
 .ctr-image { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctr-actions { display: inline-flex; align-items: center; gap: 6px; margin-top: 4px; }
 table.operational-table.containers-table th,
 table.operational-table.containers-table td { padding: 8px 12px; }
 .redacted-chip { display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }

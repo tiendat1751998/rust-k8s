@@ -1,5 +1,9 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
+import {
+  shellPresetDisplayCmd,
+  type ContainerShellPreset,
+} from '@/api/dockerOps';
 import { base64ToUtf8, utf8ToBase64 } from '@/utils/format';
 
 export const MAX_DOCK_TABS = 8;
@@ -23,9 +27,11 @@ export interface OpenTerminalSessionOptions {
   wsUrl: string;
   ticket?: string;
   shellCmd?: string;
+  shellPreset?: ContainerShellPreset;
   defaultTimeoutSecs?: number;
   idleResetOnActivity?: boolean;
   onReconnect?: () => Promise<ReconnectSessionResult>;
+  onShellChange?: (preset: ContainerShellPreset) => Promise<ReconnectSessionResult>;
 }
 
 export interface TerminalTab {
@@ -36,6 +42,7 @@ export interface TerminalTab {
   wsUrl: string;
   ticket?: string;
   shellCmd?: string;
+  shellPreset?: ContainerShellPreset;
   status: TerminalTabStatus;
   error: string | null;
   exitCode: number | null;
@@ -44,6 +51,7 @@ export interface TerminalTab {
   idleResetOnActivity: boolean;
   reconnecting: boolean;
   onReconnect?: () => Promise<ReconnectSessionResult>;
+  onShellChange?: (preset: ContainerShellPreset) => Promise<ReconnectSessionResult>;
 }
 
 interface TerminalFrame {
@@ -233,9 +241,11 @@ export const useTerminalStore = defineStore('terminal', () => {
       existing.title = opts.title;
       existing.subtitle = opts.subtitle ?? existing.subtitle;
       existing.shellCmd = opts.shellCmd ?? existing.shellCmd;
+      existing.shellPreset = opts.shellPreset ?? existing.shellPreset;
       existing.defaultTimeoutSecs = defaultTimeout;
       existing.idleResetOnActivity = idleReset;
       if (opts.onReconnect) existing.onReconnect = opts.onReconnect;
+      if (opts.onShellChange) existing.onShellChange = opts.onShellChange;
       activeTabId.value = existing.id;
       dockMode.value = 'open';
 
@@ -270,6 +280,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       wsUrl: opts.wsUrl,
       ticket: opts.ticket,
       shellCmd: opts.shellCmd,
+      shellPreset: opts.shellPreset,
       status: 'idle',
       error: null,
       exitCode: null,
@@ -278,6 +289,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       idleResetOnActivity: idleReset,
       reconnecting: false,
       onReconnect: opts.onReconnect,
+      onShellChange: opts.onShellChange,
     };
 
     tabs.value.push(newTab);
@@ -335,6 +347,43 @@ export const useTerminalStore = defineStore('terminal', () => {
           err instanceof Error && err.message
             ? err.message
             : 'Unable to reconnect terminal session.';
+      }
+    } finally {
+      const latestTab = findTab(id);
+      if (latestTab) {
+        latestTab.reconnecting = false;
+      }
+    }
+  }
+
+  async function switchTabShell(id: string, preset: ContainerShellPreset): Promise<void> {
+    const tab = findTab(id);
+    const rt = ensureRuntime(id);
+    if (!tab || !tab.onShellChange || tab.reconnecting) return;
+
+    const prevPreset = tab.shellPreset;
+    const prevCmd = tab.shellCmd;
+    const currentEpoch = rt.epoch;
+    tab.reconnecting = true;
+    tab.error = null;
+    tab.shellPreset = preset;
+    tab.shellCmd = shellPresetDisplayCmd(preset);
+    try {
+      const next = await tab.onShellChange(preset);
+      const latestTab = findTab(id);
+      const latestRt = runtimes.get(id);
+      if (!latestTab || !latestRt || latestRt.epoch !== currentEpoch) return;
+      connectTab(id, next.wsUrl, next.ticket);
+    } catch (err) {
+      const latestTab = findTab(id);
+      const latestRt = runtimes.get(id);
+      if (latestTab && latestRt && latestRt.epoch === currentEpoch) {
+        latestTab.shellPreset = prevPreset;
+        latestTab.shellCmd = prevCmd;
+        latestTab.error =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to switch container shell.';
       }
     } finally {
       const latestTab = findTab(id);
@@ -440,6 +489,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     activateTab,
     disconnectTab,
     reconnectTab,
+    switchTabShell,
     closeTab,
     closeAll,
     setDockMode,

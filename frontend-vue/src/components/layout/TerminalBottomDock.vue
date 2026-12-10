@@ -3,6 +3,11 @@ import { computed, nextTick, onUnmounted, watch } from 'vue';
 import { Terminal, type IDisposable, type ITheme } from '@xterm/xterm';
 import { CanvasAddon } from '@xterm/addon-canvas';
 import { FitAddon } from '@xterm/addon-fit';
+import {
+  CONTAINER_SHELL_PRESET,
+  CONTAINER_SHELL_PRESET_OPTIONS,
+  type ContainerShellPreset,
+} from '@/api/dockerOps';
 import { useAppStore } from '@/stores/appStore';
 import {
   useTerminalStore,
@@ -10,6 +15,11 @@ import {
   type TerminalTabStatus,
 } from '@/stores/terminalStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
+
+const TAB_KIND = {
+  PTY: 'pty',
+  EXEC: 'exec',
+} as const;
 
 interface XtermInstanceHandle {
   term: Terminal;
@@ -173,6 +183,13 @@ function sendSoftKey(seq: string): void {
   if (!activeTab.value) return;
   terminalStore.sendStdin(activeTab.value.id, seq);
   instances.get(activeTab.value.id)?.term.focus();
+}
+
+function handleShellPresetChange(event: Event): void {
+  if (!activeTab.value) return;
+  const val = (event.target as HTMLSelectElement | null)?.value as ContainerShellPreset | undefined;
+  if (!val) return;
+  void terminalStore.switchTabShell(activeTab.value.id, val);
 }
 
 watch(
@@ -341,6 +358,29 @@ onUnmounted(() => {
         </div>
 
         <div class="dock-toolbar-controls">
+          <label
+            v-if="activeTab.kind === TAB_KIND.EXEC && activeTab.onShellChange"
+            class="dock-shell-wrap"
+          >
+            <span class="sr-only">Container shell preset</span>
+            <select
+              class="select select-sm dock-shell-select font-mono"
+              aria-label="Container shell preset"
+              data-testid="dock-shell-preset-select"
+              :value="activeTab.shellPreset ?? CONTAINER_SHELL_PRESET.AUTO"
+              :disabled="activeTab.reconnecting"
+              @change="handleShellPresetChange"
+            >
+              <option
+                v-for="opt in CONTAINER_SHELL_PRESET_OPTIONS"
+                :key="opt.value"
+                :value="opt.value"
+              >
+                {{ opt.label }}
+              </option>
+            </select>
+          </label>
+
           <div class="dock-softkeys" role="group" aria-label="Terminal soft keys">
             <button
               type="button"
@@ -601,6 +641,19 @@ onUnmounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.dock-shell-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.dock-shell-select {
+  width: auto;
+  min-width: 170px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .dock-softkeys {

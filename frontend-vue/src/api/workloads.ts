@@ -424,11 +424,16 @@ export interface DockerStackDto {
   workspace_id: string;
   node_id: string;
   name: string;
+  stack_kind?: 'structured' | 'compose_yaml';
   compose_yaml: string;
   normalized_spec: DockerStackSpec;
   spec_sha256: string;
   status: StackStatus;
   services_count: number;
+  env_keys?: string[];
+  has_env?: boolean;
+  last_deploy_status?: 'running' | 'succeeded' | 'failed' | null;
+  last_deployed_at?: string | null;
   last_error: string | null;
   last_reconciled_at: string | null;
   locked_until: string | null;

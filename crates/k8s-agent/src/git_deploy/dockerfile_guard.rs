@@ -183,7 +183,7 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
         if trimmed_start.starts_with('#') {
             continue;
         }
-        if current.is_empty() && trimmed_start.is_empty() {
+        if trimmed_start.is_empty() {
             continue;
         }
         let piece = if current.is_empty() {
@@ -254,8 +254,8 @@ pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, B
                 if let Some(raw_mount) = strip_ascii_prefix_ignore_case(tok, "--mount=") {
                     let mount_val = unquote_matching(raw_mount);
                     for opt in split_unquoted_csv(mount_val) {
-                        if let Some(raw_from) = strip_ascii_prefix_ignore_case(opt.trim(), "from=")
-                        {
+                        let opt_clean = opt.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if let Some(raw_from) = strip_ascii_prefix_ignore_case(opt_clean, "from=") {
                             let src = unquote_matching(raw_from);
                             push_external_dockerfile_image(
                                 src,
@@ -300,7 +300,9 @@ fn validate_add_sources_local_only(rest: &str) -> Result<(), Box<AgentResponse>>
         let s = src.trim();
         if s.contains("://")
             || strip_ascii_prefix_ignore_case(s, "git@").is_some()
-            || s.starts_with('$')
+            || s.split('/')
+                .next()
+                .is_some_and(|seg| seg.contains('$') || seg.ends_with(':'))
         {
             return Err(Box::new(AgentResponse::Error {
                 code: ErrorCode::InvalidInput,

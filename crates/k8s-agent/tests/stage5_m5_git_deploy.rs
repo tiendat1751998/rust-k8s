@@ -1706,6 +1706,8 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
         "FROM alpine:3.20\nADD [\"http://169.254.169.254/latest/meta-data/\", \"/m\"]\n",
         "FROM alpine:3.20\nADD git@github.com:org/repo.git /repo\n",
         "FROM alpine:3.20\nADD $REMOTE_URL /m\n",
+        "FROM alpine:3.20\nADD h$P /tmp/m\n",
+        "FROM alpine:3.20\nADD http:/$S /tmp/m\n",
     ] {
         assert!(
             k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(bad_df).is_err(),
@@ -1714,13 +1716,15 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
     }
 
     let spliced_and_quoted = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
-        "FR\\\nOM 169.254.169.254:5000/spliced AS b\nCOPY --fr\\\nom=169.254.169.254:5000/evil /a /b\nRUN --mount=\"from=169.254.169.254:5000/qmnt,type=bind,source=/,target=/mnt\" ls\nRUN --mount=type=bind,source=\"/a b\",from=169.254.169.254:5000/space,target=/mnt ls\n",
+        "FROM \\\n\n169.254.169.254:5000/blankline\nFR\\\nOM 169.254.169.254:5000/spliced AS b\nCOPY --fr\\\nom=169.254.169.254:5000/evil /a /b\nRUN --mount=\"from=169.254.169.254:5000/qmnt,type=bind,source=/,target=/mnt\" ls\nRUN --mount=type=bind,\"from=169.254.169.254:5000/fieldq\",source=/,target=/mnt ls\nRUN --mount=type=bind,source=\"/a b\",from=169.254.169.254:5000/space,target=/mnt ls\n",
     )
     .unwrap();
     for expected in [
+        "169.254.169.254:5000/blankline",
         "169.254.169.254:5000/spliced",
         "169.254.169.254:5000/evil",
         "169.254.169.254:5000/qmnt",
+        "169.254.169.254:5000/fieldq",
         "169.254.169.254:5000/space",
     ] {
         assert!(

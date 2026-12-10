@@ -303,6 +303,7 @@ pub struct AgentDispatcher {
     git_deploy: GitDeployService,
     db_ops: DbOpsService,
     prev_proc_sample: Arc<Mutex<Option<crate::host_telemetry::PrevProcSample>>>,
+    net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -423,6 +424,7 @@ impl AgentDispatcher {
             git_deploy,
             db_ops,
             prev_proc_sample: Arc::new(Mutex::new(None)),
+            net_mount_limiter: crate::host_telemetry::NetMountProbeLimiter::new(),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1103,6 +1105,7 @@ impl CommandHandler for AgentDispatcher {
                     self.os_page_size,
                     &self.docker,
                     &self.prev_proc_sample,
+                    &self.net_mount_limiter,
                 )
                 .await
             }

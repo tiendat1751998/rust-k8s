@@ -18,5 +18,7 @@ pub const MAX_CACHED_PIDS: usize = 8_192;
 pub const MAX_FD_SCAN_PROCS: usize = 2_048;
 /// Maximum `/proc/<pid>/fd/*` entries inspected per process during socket `inode -> PID` resolution.
 pub const MAX_FDS_PER_PROC: usize = 256;
-/// Maximum concurrent async network-mount `statvfs` probes per snapshot.
+/// Maximum concurrent async network-mount `statvfs` probes across all telemetry calls.
 pub const NETWORK_MOUNT_PROBE_CONCURRENCY: usize = 4;
+/// Maximum distinct inflight network mountpoints tracked by [`crate::host_telemetry::NetMountProbeLimiter`].
+pub const MAX_INFLIGHT_NET_MOUNTS: usize = 64;

@@ -1,6 +1,6 @@
 //! Non-interactive Debian/Ubuntu APT package inspection, index refresh, and bounded upgrades.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -359,10 +359,11 @@ fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 /// Parses `apt list --upgradable` output into `(packages, total_upgradable, security_upgradable, truncated)`,
-/// deduplicating by `(name, arch)` while preserving first-seen order.
+/// deduplicating by `(name, arch)` while preserving first-seen order and upgrading `is_security` to `true`
+/// if any duplicate suite line is a `-security` pocket.
 pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, bool) {
-    let mut pkgs = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut pkgs: Vec<HostPackageUpdateDto> = Vec::new();
+    let mut seen: HashMap<(String, String), (Option<usize>, bool)> = HashMap::new();
     let mut total: u32 = 0;
     let mut security: u32 = 0;
     let mut truncated = false;
@@ -391,28 +392,46 @@ pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, 
         };
         let clean_name = sanitize_single_line(name, 128);
         let clean_arch = sanitize_single_line(arch, 32);
-        if clean_name.is_empty() || !seen.insert((clean_name.clone(), clean_arch.clone())) {
+        if clean_name.is_empty() {
             continue;
         }
-        let current = extract_upgradable_from(trimmed).unwrap_or_else(|| "unknown".to_owned());
+        let clean_suite = sanitize_single_line(suite, 128);
         let is_security = suite.to_ascii_lowercase().contains("-security");
+        let key = (clean_name.clone(), clean_arch.clone());
 
+        if let Some((maybe_idx, was_security)) = seen.get_mut(&key) {
+            if is_security && !*was_security {
+                *was_security = true;
+                security = security.saturating_add(1);
+                if let Some(idx) = *maybe_idx {
+                    pkgs[idx].is_security = true;
+                    pkgs[idx].suite = clean_suite;
+                }
+            }
+            continue;
+        }
+
+        let current = extract_upgradable_from(trimmed).unwrap_or_else(|| "unknown".to_owned());
         total = total.saturating_add(1);
         if is_security {
             security = security.saturating_add(1);
         }
-        if pkgs.len() < MAX_APT_LIST_PACKAGES {
+        let pkg_idx = if pkgs.len() < MAX_APT_LIST_PACKAGES {
+            let idx = pkgs.len();
             pkgs.push(HostPackageUpdateDto {
                 name: clean_name,
                 current_version: sanitize_single_line(&current, 128),
                 candidate_version: sanitize_single_line(candidate, 128),
                 arch: clean_arch,
-                suite: sanitize_single_line(suite, 128),
+                suite: clean_suite,
                 is_security,
             });
+            Some(idx)
         } else {
             truncated = true;
-        }
+            None
+        };
+        seen.insert(key, (pkg_idx, is_security));
     }
 
     (pkgs, total, security, truncated)

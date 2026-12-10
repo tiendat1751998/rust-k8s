@@ -20,15 +20,15 @@ use common::{
 use common::{HostThermalZoneDto, MAX_HOST_TELEMETRY_PROCESS_LIMIT, MAX_TELEMETRY_THERMAL_ZONES};
 #[cfg(unix)]
 use futures_util::stream::{self, StreamExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::host_telemetry::{
     CPU_COLD_SAMPLE_WINDOW, MAX_CACHED_PIDS, MAX_FD_SCAN_PROCS, MAX_FDS_PER_PROC,
-    PREV_SAMPLE_MAX_AGE, PREV_SAMPLE_MIN_AGE,
+    MAX_INFLIGHT_NET_MOUNTS, NETWORK_MOUNT_PROBE_CONCURRENCY, PREV_SAMPLE_MAX_AGE,
+    PREV_SAMPLE_MIN_AGE,
 };
 #[cfg(unix)]
-use crate::config::host_telemetry::{
-    HOST_SNAPSHOT_TIMEOUT, NETWORK_MOUNT_PROBE_CONCURRENCY, NETWORK_MOUNT_STATVFS_TIMEOUT,
-};
+use crate::config::host_telemetry::{HOST_SNAPSHOT_TIMEOUT, NETWORK_MOUNT_STATVFS_TIMEOUT};
 use crate::docker_ops::DockerOps;
 use crate::host_ops::{parse_os_release, parse_proc_uptime};
 use crate::telemetry_proc::{CpuJiffies, compute_cpu_pct, parse_proc_stat_cpu};
@@ -657,28 +657,101 @@ fn enrich_listening_ports_from_proc(
     }
 }
 
-/// Probes a single mountpoint behind a per-mount timeout, falling back to `total_bytes = 0` on
-/// timeout or error so a hung NFS/SMB share never wedges host telemetry.
+/// Bounded concurrency and per-mountpoint inflight deduplication limiter for network-mount
+/// `statvfs()` probes so Linux `TASK_UNINTERRUPTIBLE` (`D`-state) NFS/SMB mounts cannot leak
+/// blocking threads across repeated telemetry polls.
+#[derive(Debug, Clone)]
+pub struct NetMountProbeLimiter {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    slots: Arc<Semaphore>,
+    max_inflight: usize,
+}
+
+impl Default for NetMountProbeLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetMountProbeLimiter {
+    pub fn new() -> Self {
+        Self::with_limits(NETWORK_MOUNT_PROBE_CONCURRENCY, MAX_INFLIGHT_NET_MOUNTS)
+    }
+
+    pub fn with_limits(max_concurrency: usize, max_inflight: usize) -> Self {
+        Self {
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            slots: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            max_inflight: max_inflight.max(1),
+        }
+    }
+
+    fn try_acquire(&self, mount_point: &str) -> Option<NetMountInflightGuard> {
+        let permit = self.slots.clone().try_acquire_owned().ok()?;
+        {
+            let mut guard = self
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= self.max_inflight || guard.contains(mount_point) {
+                return None;
+            }
+            guard.insert(mount_point.to_owned());
+        }
+        Some(NetMountInflightGuard {
+            inflight: Arc::clone(&self.inflight),
+            mount_point: mount_point.to_owned(),
+            _permit: permit,
+        })
+    }
+}
+
+struct NetMountInflightGuard {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    mount_point: String,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for NetMountInflightGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.mount_point);
+    }
+}
+
+/// Probes a single mountpoint behind a per-mount timeout and [`NetMountProbeLimiter`], falling back
+/// to `total_bytes = 0` in `0ms` if the mount is already inflight or all probe slots are saturated.
 pub async fn probe_mount_with_timeout<F>(
     device: String,
     mount_point: String,
     fs_type: String,
     read_only: bool,
     timeout: Duration,
+    limiter: &NetMountProbeLimiter,
     stat_fn: F,
 ) -> HostMountTelemetryDto
 where
     F: FnOnce(String) -> Option<MountStatUsage> + Send + 'static,
 {
-    let mp_probe = mount_point.clone();
-    let usage = match tokio::time::timeout(
-        timeout,
-        tokio::task::spawn_blocking(move || stat_fn(mp_probe)),
-    )
-    .await
-    {
-        Ok(Ok(Some(u))) => u,
-        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => MountStatUsage::default(),
+    let usage = if let Some(inflight_guard) = limiter.try_acquire(&mount_point) {
+        let mp_probe = mount_point.clone();
+        match tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                let _guard = inflight_guard;
+                stat_fn(mp_probe)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(Some(u))) => u,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => MountStatUsage::default(),
+        }
+    } else {
+        MountStatUsage::default()
     };
     HostMountTelemetryDto {
         device,
@@ -701,6 +774,7 @@ pub async fn inspect_host_deep_telemetry(
     page_size_bytes: u64,
     docker: &DockerOps,
     prev_sample: &Arc<Mutex<Option<PrevProcSample>>>,
+    net_mount_limiter: &NetMountProbeLimiter,
 ) -> AgentResponse {
     if let Err(err) = req.validate() {
         return AgentResponse::Error {
@@ -720,6 +794,7 @@ pub async fn inspect_host_deep_telemetry(
                 page_size_bytes,
                 proc_limit,
                 prev_sample,
+                net_mount_limiter,
             ),
         )
         .await
@@ -761,6 +836,7 @@ pub async fn inspect_host_deep_telemetry(
             page_size_bytes,
             docker,
             prev_sample,
+            net_mount_limiter,
         );
         AgentResponse::Error {
             code: ErrorCode::AgentUnreachable,
@@ -863,6 +939,7 @@ pub async fn collect_proc_telemetry_snapshot(
     page_size_bytes: u64,
     process_limit: usize,
     prev_sample: &Arc<Mutex<Option<PrevProcSample>>>,
+    net_mount_limiter: &NetMountProbeLimiter,
 ) -> Result<HostDeepTelemetrySnapshot, String> {
     let warm_prev = load_warm_prev_sample(prev_sample, Instant::now());
     let proc_s1 = proc_root.to_path_buf();
@@ -922,20 +999,22 @@ pub async fn collect_proc_telemetry_snapshot(
         let mut indexed = local_mounts;
         if !pending_net_mounts.is_empty() {
             let probed: Vec<(usize, HostMountTelemetryDto)> = stream::iter(pending_net_mounts)
-                .map(
-                    |(idx, device, mount_point, fs_type, read_only)| async move {
+                .map(|(idx, device, mount_point, fs_type, read_only)| {
+                    let limiter = net_mount_limiter.clone();
+                    async move {
                         let dto = probe_mount_with_timeout(
                             device,
                             mount_point,
                             fs_type,
                             read_only,
                             NETWORK_MOUNT_STATVFS_TIMEOUT,
+                            &limiter,
                             |mp| statvfs_mount(&mp),
                         )
                         .await;
                         (idx, dto)
-                    },
-                )
+                    }
+                })
                 .buffer_unordered(NETWORK_MOUNT_PROBE_CONCURRENCY)
                 .collect()
                 .await;
@@ -946,6 +1025,7 @@ pub async fn collect_proc_telemetry_snapshot(
     }
     #[cfg(not(unix))]
     {
+        let _ = net_mount_limiter;
         let mut indexed = local_mounts;
         for (idx, device, mount_point, fs_type, read_only) in pending_net_mounts {
             indexed.push((

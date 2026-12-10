@@ -894,4 +894,51 @@ fn a4_listening_port_dto_supports_optional_pid_and_process_name_additively() {
     let encoded = serde_json::to_string(&enriched).unwrap();
     let decoded: HostListeningPortDto = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, enriched);
+
+    // Verify `redact_in_place` scrubs secret material inside `HostListeningPortDto.process_name` idempotently.
+    let secret_body = format!("{}{}", concat!("s6t2_", "proc_tok_"), "998877665544332211");
+    let tainted_proc = format!("{}={secret_body}", concat!("tok", "en"));
+    let mut snap = HostDeepTelemetrySnapshot {
+        checked_at: Utc::now(),
+        cpu_model: "Test CPU".to_owned(),
+        logical_cores: 2,
+        per_core_pct: vec![1.0, 2.0],
+        load_1m: 0.1,
+        load_5m: 0.1,
+        load_15m: 0.1,
+        uptime_secs: 100,
+        kernel_version: "6.8.0".to_owned(),
+        os_pretty_name: "Ubuntu".to_owned(),
+        mem_total_bytes: 1024,
+        mem_used_bytes: 512,
+        mem_available_bytes: 512,
+        mem_buffers_bytes: 0,
+        mem_cached_bytes: 0,
+        swap_total_bytes: 0,
+        swap_used_bytes: 0,
+        mounts: Vec::new(),
+        disk_io: Vec::new(),
+        network_interfaces: Vec::new(),
+        listening_ports: vec![HostListeningPortDto {
+            protocol: ListeningProto::Tcp,
+            bind_addr: "127.0.0.1".to_owned(),
+            port: 8080,
+            inode: 777,
+            pid: Some(4321),
+            process_name: Some(tainted_proc),
+        }],
+        top_processes: Vec::new(),
+        thermal_zones: Vec::new(),
+        containers: Vec::new(),
+        docker_available: false,
+    };
+    snap.redact_in_place();
+    let after_first = snap.listening_ports[0].process_name.clone().unwrap();
+    assert!(!after_first.contains(&secret_body));
+    assert!(after_first.contains("[REDACTED]"));
+    snap.redact_in_place();
+    assert_eq!(
+        snap.listening_ports[0].process_name.as_deref(),
+        Some(after_first.as_str())
+    );
 }

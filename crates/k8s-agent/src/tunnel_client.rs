@@ -691,14 +691,14 @@ fn encode_rpc_response_or_fallback(
             (Some(frame), true)
         }
         Err(err) => {
+            let raw_msg = format!("agent failed to encode RPC response: {err}");
+            let scrubbed = InStreamRedactor::redact_str(&raw_msg);
             tracing::error!(
                 req_id = %rpc_id,
                 stream_id,
-                error = %err,
+                error = %scrubbed,
                 "failed to encode RpcResponse; sending bounded fallback Error frame"
             );
-            let raw_msg = format!("agent failed to encode RPC response: {err}");
-            let scrubbed = InStreamRedactor::redact_str(&raw_msg);
             let bounded_msg =
                 crate::docker_ops::truncate_utf8_bytes(&scrubbed, MAX_FALLBACK_RPC_ERROR_BYTES);
             let fallback = RpcResponse {
@@ -714,10 +714,11 @@ fn encode_rpc_response_or_fallback(
                     (Some(frame), false)
                 }
                 Err(fallback_err) => {
+                    let scrubbed_fallback = InStreamRedactor::redact_str(&fallback_err.to_string());
                     tracing::error!(
                         req_id = %rpc_id,
                         stream_id,
-                        error = %fallback_err,
+                        error = %scrubbed_fallback,
                         "failed to encode fallback RpcResponse error frame"
                     );
                     (None, false)

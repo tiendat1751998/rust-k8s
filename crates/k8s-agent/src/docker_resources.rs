@@ -49,6 +49,14 @@ where
     out
 }
 
+/// Deterministically bounds Docker image `repo_tags` (`<= 32` entries, each `<= 256B` UTF-8 safe).
+pub(crate) fn compact_docker_repo_tags(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .take(MAX_DOCKER_REPO_TAGS)
+        .map(|t| truncate_utf8_bytes(&t, MAX_DOCKER_REPO_TAG_BYTES))
+        .collect()
+}
+
 /// Packs Docker list items in `O(N)` so the resulting `AgentResponse` strictly stays within `MAX_DOCKER_LIST_FRAME_BYTES`.
 pub(crate) fn pack_docker_list_within_frame<T, F>(items: Vec<T>, build_resp: F) -> AgentResponse
 where
@@ -402,5 +410,30 @@ mod tests {
         assert!(is_reserved_k8sagents_label("COM.DOCKER.COMPOSE.SERVICE"));
         assert!(is_reserved_k8sagents_label("com.docker.volume.anonymous"));
         assert!(!is_reserved_k8sagents_label("com.example.stack"));
+    }
+
+    #[test]
+    fn compacts_multibyte_utf8_labels_and_repo_tags_safely_at_byte_boundaries() {
+        // 4-byte emoji ('🦀' = 4 bytes) straddling exact byte caps 128, 512, and 256.
+        let key_straddle = format!("{}🦀tail", "k".repeat(MAX_DOCKER_LABEL_KEY_BYTES - 2));
+        let val_straddle = format!("{}🦀tail", "v".repeat(MAX_DOCKER_LABEL_VAL_BYTES - 1));
+        let labels = compact_docker_labels([(key_straddle, val_straddle)]);
+        assert_eq!(labels.len(), 1);
+        let (k, v) = labels.iter().next().unwrap();
+        assert_eq!(k.len(), MAX_DOCKER_LABEL_KEY_BYTES - 2);
+        assert_eq!(v.len(), MAX_DOCKER_LABEL_VAL_BYTES - 1);
+        assert!(k.is_char_boundary(k.len()));
+        assert!(v.is_char_boundary(v.len()));
+        assert!(!k.contains('🦀'));
+        assert!(!v.contains('🦀'));
+
+        let tag_straddle = format!("{}🦀:v1", "t".repeat(MAX_DOCKER_REPO_TAG_BYTES - 3));
+        let tags = compact_docker_repo_tags(vec![tag_straddle; MAX_DOCKER_REPO_TAGS + 5]);
+        assert_eq!(tags.len(), MAX_DOCKER_REPO_TAGS);
+        for t in &tags {
+            assert_eq!(t.len(), MAX_DOCKER_REPO_TAG_BYTES - 3);
+            assert!(t.is_char_boundary(t.len()));
+            assert!(!t.contains('🦀'));
+        }
     }
 }

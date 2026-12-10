@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
@@ -19,9 +20,9 @@ use k8s_agent::dispatcher::StreamRegistry;
 use k8s_agent::dispatcher::{CommandHandler, TunnelClientConfig};
 use k8s_agent::health::AgentTelemetryState;
 use k8s_agent::host_telemetry::{
-    MountStatUsage, PrevProcSample, collect_proc_telemetry_snapshot, compute_process_cpu_pct,
-    is_network_fs_type, parse_proc_mounts, parse_socket_inode_link, probe_mount_with_timeout,
-    resolve_socket_inodes, resolve_socket_inodes_with,
+    MountStatUsage, NetMountProbeLimiter, PrevProcSample, collect_proc_telemetry_snapshot,
+    compute_process_cpu_pct, is_network_fs_type, parse_proc_mounts, parse_socket_inode_link,
+    probe_mount_with_timeout, resolve_socket_inodes, resolve_socket_inodes_with,
 };
 use k8s_agent::sysops::packages::{
     list_host_packages, parse_apt_upgradable, parse_reboot_required_pkgs,
@@ -945,8 +946,8 @@ fn write_fake_proc_tree(
     fs::write(
         proc_root.join("mounts"),
         "/dev/nvme0n1p1 / ext4 rw 0 0\n\
-         10.0.0.5:/export /mnt/nfs nfs4 rw 0 0\n\
-         //nas.local/data /mnt/smb cifs rw 0 0\n\
+         10.0.0.5:/export /nonexistent-s6t2-nfs nfs4 rw 0 0\n\
+         //nas.local/data /nonexistent-s6t2-smb cifs rw 0 0\n\
          tmpfs /run tmpfs rw 0 0\n",
     )
     .unwrap();
@@ -989,6 +990,7 @@ async fn a4_cold_and_warm_irix_cpu_delta_pid_reuse_and_concurrent_snapshots() {
     write_fake_proc_tree(&proc_root, 1000, 200, 50, 600);
 
     let cache: Arc<Mutex<Option<PrevProcSample>>> = Arc::new(Mutex::new(None));
+    let net_limiter = NetMountProbeLimiter::new();
 
     // 1. Cold two-sample delta (250ms window): advance /proc counters mid-window.
     let proc_updater = proc_root.clone();
@@ -998,9 +1000,10 @@ async fn a4_cold_and_warm_irix_cpu_delta_pid_reuse_and_concurrent_snapshots() {
         write_fake_proc_tree(&proc_updater, 1400, 350, 60, 600);
     });
     let cold_start = Instant::now();
-    let cold_snap = collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache)
-        .await
-        .unwrap();
+    let cold_snap =
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter)
+            .await
+            .unwrap();
     let cold_elapsed = cold_start.elapsed();
     updater.await.unwrap();
 
@@ -1035,9 +1038,10 @@ async fn a4_cold_and_warm_irix_cpu_delta_pid_reuse_and_concurrent_snapshots() {
     write_fake_proc_tree(&proc_root, 1700, 360, 500, 9999);
 
     let warm_start = Instant::now();
-    let warm_snap = collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache)
-        .await
-        .unwrap();
+    let warm_snap =
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter)
+            .await
+            .unwrap();
     let warm_elapsed = warm_start.elapsed();
 
     assert!(
@@ -1066,10 +1070,10 @@ async fn a4_cold_and_warm_irix_cpu_delta_pid_reuse_and_concurrent_snapshots() {
 
     // 3. Class 3 concurrency: 4 simultaneous telemetry calls sharing the same PrevProcSample mutex.
     let (c1, c2, c3, c4) = tokio::join!(
-        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache),
-        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache),
-        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache),
-        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache),
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter),
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter),
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter),
+        collect_proc_telemetry_snapshot(&proc_root, &os_release, 4096, 10, &cache, &net_limiter),
     );
     for (i, res) in [c1, c2, c3, c4].into_iter().enumerate() {
         let s = res.unwrap_or_else(|e| panic!("concurrent telemetry call {i} failed: {e}"));
@@ -1173,16 +1177,34 @@ sshfs#u@h:/ /mnt/ssh fuse.sshfs rw 0 0
     assert!(is_network_fs_type("smb3"));
     assert!(!is_network_fs_type("ext4"));
 
-    // Verify per-mount timeout falls back cleanly to total_bytes = 0 without wedging caller!
+    // Class 2/3: Verify per-mount timeout + NetMountProbeLimiter prevents blocking-thread leaks
+    // on hung NFS/SMB shares (`TASK_UNINTERRUPTIBLE` / D-state), enforces slot bounds, and recovers
+    // cleanly once the hung thread unblocks.
+    let limiter = NetMountProbeLimiter::with_limits(2, 64);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (exited_tx, exited_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    let inv_first = Arc::clone(&invocations);
+    let gate_first = Arc::clone(&gate);
     let hung_start = Instant::now();
     let hung = probe_mount_with_timeout(
         "10.0.0.5:/export".to_owned(),
-        "/mnt/nfs".to_owned(),
+        "/nonexistent-s6t2-hung-nfs".to_owned(),
         "nfs4".to_owned(),
         false,
-        Duration::from_millis(120),
-        |_mp| {
-            std::thread::sleep(Duration::from_secs(2));
+        Duration::from_millis(100),
+        &limiter,
+        move |_mp| {
+            inv_first.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let (lock, cvar) = &*gate_first;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            let _ = exited_tx.send(());
             Some(MountStatUsage {
                 total_bytes: 999,
                 used_bytes: 100,
@@ -1194,32 +1216,212 @@ sshfs#u@h:/ /mnt/ssh fuse.sshfs rw 0 0
     )
     .await;
     let hung_elapsed = hung_start.elapsed();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial hung stat_fn must have entered");
     assert!(
         hung_elapsed < Duration::from_millis(600),
         "hung NFS probe must time out promptly, took {hung_elapsed:?}"
     );
-    assert_eq!(hung.mount_point, "/mnt/nfs");
+    assert_eq!(hung.mount_point, "/nonexistent-s6t2-hung-nfs");
     assert_eq!(hung.fs_type, "nfs4");
     assert_eq!(hung.total_bytes, 0);
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
-    // Healthy mount returns real usage.
-    let healthy = probe_mount_with_timeout(
-        "10.0.0.5:/export".to_owned(),
-        "/mnt/nfs".to_owned(),
-        "nfs4".to_owned(),
+    // Repeated sequential + concurrent probes against the same hung mount MUST return in ~0ms
+    // WITHOUT invoking `stat_fn` again (`0` leaked blocking threads).
+    let repeat_start = Instant::now();
+    for _ in 0..4 {
+        let inv_dup = Arc::clone(&invocations);
+        let dup = probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            move |_mp| {
+                inv_dup.fetch_add(1, Ordering::SeqCst);
+                Some(MountStatUsage::default())
+            },
+        )
+        .await;
+        assert_eq!(dup.total_bytes, 0);
+    }
+    let (p1, p2, p3, p4) = tokio::join!(
+        probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            {
+                let inv = Arc::clone(&invocations);
+                move |_mp| {
+                    inv.fetch_add(1, Ordering::SeqCst);
+                    Some(MountStatUsage::default())
+                }
+            },
+        ),
+        probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            {
+                let inv = Arc::clone(&invocations);
+                move |_mp| {
+                    inv.fetch_add(1, Ordering::SeqCst);
+                    Some(MountStatUsage::default())
+                }
+            },
+        ),
+        probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            {
+                let inv = Arc::clone(&invocations);
+                move |_mp| {
+                    inv.fetch_add(1, Ordering::SeqCst);
+                    Some(MountStatUsage::default())
+                }
+            },
+        ),
+        probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            {
+                let inv = Arc::clone(&invocations);
+                move |_mp| {
+                    inv.fetch_add(1, Ordering::SeqCst);
+                    Some(MountStatUsage::default())
+                }
+            },
+        ),
+    );
+    let repeat_elapsed = repeat_start.elapsed();
+    assert!(
+        repeat_elapsed < Duration::from_millis(100),
+        "deduped hung-mount probes must short-circuit immediately, took {repeat_elapsed:?}"
+    );
+    for dto in [p1, p2, p3, p4] {
+        assert_eq!(dto.total_bytes, 0);
+    }
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        1,
+        "hung mount must invoke stat_fn exactly once while inflight"
+    );
+
+    // Slot-cap enforcement (limiter has 2 slots: 1 occupied by hung-nfs, 1 occupied by hung-smb2 ->
+    // a 3rd distinct mount must short-circuit without spawning a blocking thread).
+    let (e2_tx, e2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (x2_tx, x2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let gate_second = Arc::clone(&gate);
+    let _hung2 = probe_mount_with_timeout(
+        "//nas.local/hung2".to_owned(),
+        "/nonexistent-s6t2-hung-smb2".to_owned(),
+        "cifs".to_owned(),
         false,
-        Duration::from_secs(1),
-        |_mp| {
-            Some(MountStatUsage {
-                total_bytes: 10_000,
-                used_bytes: 4_000,
-                available_bytes: 6_000,
-                inodes_total: 100,
-                inodes_used: 25,
-            })
+        Duration::from_millis(80),
+        &limiter,
+        move |_mp| {
+            let _ = e2_tx.send(());
+            let (lock, cvar) = &*gate_second;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            let _ = x2_tx.send(());
+            Some(MountStatUsage::default())
         },
     )
     .await;
+    e2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second hung mount must enter");
+
+    let third_invocations = Arc::new(AtomicUsize::new(0));
+    let third_start = Instant::now();
+    let third = probe_mount_with_timeout(
+        "//nas.local/third".to_owned(),
+        "/nonexistent-s6t2-third-smb".to_owned(),
+        "cifs".to_owned(),
+        false,
+        Duration::from_secs(1),
+        &limiter,
+        {
+            let inv = Arc::clone(&third_invocations);
+            move |_mp| {
+                inv.fetch_add(1, Ordering::SeqCst);
+                Some(MountStatUsage::default())
+            }
+        },
+    )
+    .await;
+    assert!(third_start.elapsed() < Duration::from_millis(100));
+    assert_eq!(third.total_bytes, 0);
+    assert_eq!(
+        third_invocations.load(Ordering::SeqCst),
+        0,
+        "saturated slot limiter must not spawn blocking thread for 3rd mount"
+    );
+
+    // Unblock both hung threads and verify limiter releases slots + inflight entry so probing resumes cleanly.
+    {
+        let (lock, cvar) = &*gate;
+        let mut released = lock.lock().unwrap();
+        *released = true;
+        cvar.notify_all();
+    }
+    exited_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first hung thread must finish");
+    x2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second hung thread must finish");
+    // Yield briefly for RAII Drop guard inside spawn_blocking closure to finish removing inflight entry.
+    let mut recovered = None;
+    for _ in 0..20 {
+        let inv_rec = Arc::clone(&invocations);
+        let dto = probe_mount_with_timeout(
+            "10.0.0.5:/export".to_owned(),
+            "/nonexistent-s6t2-hung-nfs".to_owned(),
+            "nfs4".to_owned(),
+            false,
+            Duration::from_secs(1),
+            &limiter,
+            move |_mp| {
+                inv_rec.fetch_add(1, Ordering::SeqCst);
+                Some(MountStatUsage {
+                    total_bytes: 10_000,
+                    used_bytes: 4_000,
+                    available_bytes: 6_000,
+                    inodes_total: 100,
+                    inodes_used: 25,
+                })
+            },
+        )
+        .await;
+        if dto.total_bytes == 10_000 {
+            recovered = Some(dto);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let healthy = recovered.expect("mount probe must resume and return real usage after unblock");
+    assert_eq!(invocations.load(Ordering::SeqCst), 2);
     assert_eq!(healthy.total_bytes, 10_000);
     assert_eq!(healthy.used_bytes, 4_000);
     assert_eq!(healthy.available_bytes, 6_000);
@@ -1257,7 +1459,13 @@ openssl/noble-security 3.0.13-0ubuntu3.5 amd64 [upgradable from: 3.0.13-0ubuntu3
         total, 4,
         "expected 4 unique (name, arch) entries, got {pkgs:?}"
     );
-    assert_eq!(security, 3);
+    assert_eq!(
+        security, 4,
+        "dbus/noble-security appearing after dbus/noble-updates must upgrade is_security without double-counting"
+    );
+    assert_eq!(pkgs[0].name, "dbus");
+    assert!(pkgs[0].is_security);
+    assert_eq!(pkgs[0].suite, "noble-security");
     let keys: Vec<(&str, &str)> = pkgs
         .iter()
         .map(|p| (p.name.as_str(), p.arch.as_str()))

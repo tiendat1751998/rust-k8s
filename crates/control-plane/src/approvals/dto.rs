@@ -63,6 +63,13 @@ pub const ACTION_HELM_REPO_MUTATE: &str = "helm.repo.mutate";
 pub const ACTION_HELM_REPO_DELETE: &str = "helm.repo.delete";
 pub const ACTION_HELM_INSTALL: &str = "helm.install";
 pub const ACTION_HELM_UPGRADE: &str = "helm.upgrade";
+pub const ACTION_DEPLOY_APP_MUTATE: &str = "deploy.app.mutate";
+pub const ACTION_DEPLOY_APP_DELETE: &str = "deploy.app.delete";
+pub const ACTION_DEPLOY_APP_TRIGGER: &str = "deploy.app.trigger";
+pub const ACTION_DEPLOY_APP_ROLLBACK: &str = "deploy.app.rollback";
+pub const ACTION_DB_CONN_MUTATE: &str = "db_ops.conn.mutate";
+pub const ACTION_DB_CONN_DELETE: &str = "db_ops.conn.delete";
+pub const ACTION_DB_CONN_DUMP: &str = "db_ops.conn.dump";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -392,6 +399,13 @@ mod tests {
             ACTION_HELM_REPO_DELETE,
             ACTION_HELM_INSTALL,
             ACTION_HELM_UPGRADE,
+            ACTION_DEPLOY_APP_MUTATE,
+            ACTION_DEPLOY_APP_DELETE,
+            ACTION_DEPLOY_APP_TRIGGER,
+            ACTION_DEPLOY_APP_ROLLBACK,
+            ACTION_DB_CONN_MUTATE,
+            ACTION_DB_CONN_DELETE,
+            ACTION_DB_CONN_DUMP,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

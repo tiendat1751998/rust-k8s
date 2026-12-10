@@ -28,9 +28,10 @@ pub use aws::{AwsEnvConfig, CryptoBackend, CryptoConfig};
 pub use ha::{HaConfig, HaMode};
 pub use migrator_cli::MigratorCliConfig;
 pub use ops::{
-    AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, CertRadarConfig, K8sSecurityConfig,
-    LlmRcaConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig, RetentionConfig,
-    ScriptRunnerConfig, SloConfig, TerminalConfig, TimingsConfig, WorkspaceDefaultsConfig,
+    AgentMtlsProxyHeaderMode, AgentPkiConfig, BootstrapConfig, CertRadarConfig, DeployConfig,
+    K8sSecurityConfig, LlmRcaConfig, LogFormat, ObservabilityConfig, RdsAuthMode, RdsConfig,
+    RetentionConfig, ScriptRunnerConfig, SloConfig, TerminalConfig, TimingsConfig,
+    WorkspaceDefaultsConfig,
 };
 
 use crate::auth::RateLimitConfig;
@@ -163,6 +164,7 @@ pub struct AppConfig {
     pub observability: ObservabilityConfig,
     pub llm_rca: LlmRcaConfig,
     pub script_runner: ScriptRunnerConfig,
+    pub deploy: DeployConfig,
     pub telegram_webhook_secret_token: Option<SecretString>,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_s3_for_tests: bool,
@@ -170,6 +172,8 @@ pub struct AppConfig {
     pub allow_loopback_k8s_http_for_tests: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub allow_loopback_helm_repo_for_tests: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_loopback_git_http_for_tests: bool,
 }
 
 impl AppConfig {
@@ -377,6 +381,7 @@ impl fmt::Debug for AppConfig {
             .field("observability", &self.observability)
             .field("llm_rca", &self.llm_rca)
             .field("script_runner", &self.script_runner)
+            .field("deploy", &self.deploy)
             .field(
                 "telegram_webhook_secret_token",
                 &self
@@ -439,6 +444,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let helm_bin_path = ops::parse_helm_bin_path(map)?;
     let llm_rca = ops::parse_llm_rca(map, &allow_private_webhook_cidrs)?;
     let script_runner = ops::parse_script_runner(map)?;
+    let deploy = ops::parse_deploy_config(map)?;
     let telegram_webhook_secret_token = map
         .remove("TELEGRAM_WEBHOOK_SECRET_TOKEN")
         .and_then(trim_to_secret);
@@ -501,6 +507,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         observability,
         llm_rca,
         script_runner,
+        deploy,
         telegram_webhook_secret_token,
         #[cfg(any(test, feature = "test-support"))]
         allow_insecure_s3_for_tests: false,
@@ -508,6 +515,8 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         allow_loopback_k8s_http_for_tests: false,
         #[cfg(any(test, feature = "test-support"))]
         allow_loopback_helm_repo_for_tests: false,
+        #[cfg(any(test, feature = "test-support"))]
+        allow_loopback_git_http_for_tests: false,
     })
 }
 

@@ -272,3 +272,11 @@ required-features = ["test-support"]
 [[test]]
 name = "stage5_m4_k8s_helm_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m5_deploy_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage5_m5_db_ops_pg16"
+required-features = ["test-support"]

@@ -11,6 +11,8 @@ pub mod backups;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod db_ops;
+pub mod deploy;
 pub mod ephemeral;
 pub mod error;
 pub mod ha;
@@ -192,6 +194,7 @@ pub struct AppState {
     pub rca_queue: alerts::rca::RcaQueue,
     pub script_run_sem: Arc<Semaphore>,
     pub helm_repo_fetch_sem: Arc<Semaphore>,
+    pub deploy_sem: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -276,6 +279,7 @@ impl AppState {
             config.script_runner.max_concurrent_runs.max(1),
         ));
         let helm_repo_fetch_sem = Arc::new(Semaphore::new(HELM_REPO_FETCH_MAX_CONCURRENCY));
+        let deploy_sem = Arc::new(Semaphore::new(config.deploy.max_concurrent_builds.max(1)));
         Ok(Self {
             pool,
             config,
@@ -302,6 +306,7 @@ impl AppState {
             rca_queue: alerts::rca::RcaQueue::new(),
             script_run_sem,
             helm_repo_fetch_sem,
+            deploy_sem,
         })
     }
 }

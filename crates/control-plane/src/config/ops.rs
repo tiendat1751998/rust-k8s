@@ -120,6 +120,11 @@ pub struct TimingsConfig {
     pub k8s_node_drain_default_timeout: Duration,
     pub k8s_node_drain_lease_ttl: Duration,
     pub helm_repo_http_timeout: Duration,
+    pub db_ops_inspect_timeout: Duration,
+    pub db_ops_query_timeout: Duration,
+    pub db_ops_dump_timeout: Duration,
+    pub db_ops_dump_chunk_timeout: Duration,
+    pub db_ops_dump_lease_grace: Duration,
 }
 
 impl TimingsConfig {
@@ -171,6 +176,17 @@ pub struct ScriptRunnerConfig {
     pub max_concurrent_runs: usize,
     pub stale_reconcile_interval: Duration,
     pub rpc_wire_margin: Duration,
+}
+
+/// Stage 5 M5 Coolify Git-to-Deploy concurrency, SSRF CIDR allowlist, RPC timeout, and reconciler cadence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployConfig {
+    pub allow_private_git_cidrs: Vec<IpCidr>,
+    pub max_concurrent_builds: usize,
+    pub build_rpc_timeout: Duration,
+    pub stale_reconcile_interval: Duration,
+    pub lease_grace: Duration,
+    pub webhook_dedup_ttl: Duration,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -535,6 +551,32 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         3,
         60,
     )?);
+    let db_ops_inspect_timeout = Duration::from_secs(parse_range(
+        map,
+        "DB_OPS_INSPECT_TIMEOUT_SECS",
+        15_u64,
+        3,
+        60,
+    )?)
+    .min(long_ops_rpc_ceiling);
+    let db_ops_query_timeout = Duration::from_secs(parse_range(
+        map,
+        "DB_OPS_QUERY_TIMEOUT_SECS",
+        15_u64,
+        3,
+        30,
+    )?)
+    .min(long_ops_rpc_ceiling);
+    let db_ops_dump_timeout = Duration::from_secs(parse_range(
+        map,
+        "DB_OPS_DUMP_TIMEOUT_SECS",
+        120_u64,
+        15,
+        280,
+    )?)
+    .min(long_ops_rpc_ceiling);
+    let db_ops_dump_chunk_timeout = Duration::from_secs(30).min(long_ops_rpc_ceiling);
+    let db_ops_dump_lease_grace = Duration::from_secs(60);
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
         http_long_ops_timeout,
@@ -571,6 +613,11 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         k8s_node_drain_default_timeout,
         k8s_node_drain_lease_ttl,
         helm_repo_http_timeout,
+        db_ops_inspect_timeout,
+        db_ops_query_timeout,
+        db_ops_dump_timeout,
+        db_ops_dump_chunk_timeout,
+        db_ops_dump_lease_grace,
     })
 }
 
@@ -1026,6 +1073,72 @@ pub(super) fn parse_script_runner(
             3_600,
         )?,
         rpc_wire_margin: Duration::from_secs(15),
+    })
+}
+
+fn is_forbidden_private_git_cidr(cidr: IpCidr) -> bool {
+    let imds_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254));
+    let imds_v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+        0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254,
+    ));
+    let lo_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let lo_v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    let addr_bad = match cidr.addr {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    };
+    addr_bad
+        || cidr.contains(imds_v4)
+        || cidr.contains(imds_v6)
+        || cidr.contains(lo_v4)
+        || cidr.contains(lo_v6)
+}
+
+pub(super) fn parse_deploy_config(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<DeployConfig> {
+    let allow_private_git_cidrs = match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_GIT_CIDRS"))
+    {
+        None => Vec::new(),
+        Some(raw) => raw
+            .split(',')
+            .map(|part| {
+                let cidr = IpCidr::parse(part).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    !is_forbidden_private_git_cidr(cidr),
+                    "ALLOW_PRIVATE_GIT_CIDRS must not include loopback, link-local, IMDS, or ULA CIDR '{cidr}'"
+                );
+                Ok(cidr)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    };
+    let max_concurrent_builds = parse_range(map, "DEPLOY_MAX_CONCURRENT_BUILDS", 4_usize, 1, 16)?;
+    let build_rpc_timeout = Duration::from_secs(parse_range(
+        map,
+        "DEPLOY_BUILD_RPC_TIMEOUT_SECS",
+        270_u64,
+        30,
+        570,
+    )?);
+    let stale_reconcile_interval = Duration::from_secs(parse_range(
+        map,
+        "DEPLOY_STALE_RECONCILE_INTERVAL_SECS",
+        60_u64,
+        15,
+        600,
+    )?);
+    Ok(DeployConfig {
+        allow_private_git_cidrs,
+        max_concurrent_builds,
+        build_rpc_timeout,
+        stale_reconcile_interval,
+        lease_grace: Duration::from_secs(60),
+        webhook_dedup_ttl: Duration::from_secs(300),
     })
 }
 
@@ -1648,5 +1761,73 @@ mod tests {
             parse_helm_bin_path(&mut ok_path).unwrap(),
             Some(PathBuf::from(abs))
         );
+    }
+
+    #[test]
+    fn stage5_m5_deploy_and_db_ops_config_enforces_defaults_bounds_and_ssrf_cidrs() {
+        let def_deploy = parse_deploy_config(&mut HashMap::new()).unwrap();
+        assert!(def_deploy.allow_private_git_cidrs.is_empty());
+        assert_eq!(def_deploy.max_concurrent_builds, 4);
+        assert_eq!(def_deploy.build_rpc_timeout, Duration::from_secs(270));
+        assert_eq!(def_deploy.stale_reconcile_interval, Duration::from_secs(60));
+        assert_eq!(def_deploy.lease_grace, Duration::from_secs(60));
+        assert_eq!(def_deploy.webhook_dedup_ttl, Duration::from_secs(300));
+
+        let mut custom = HashMap::from([
+            (
+                "ALLOW_PRIVATE_GIT_CIDRS".to_owned(),
+                "10.0.0.0/8, 192.168.10.0/24".to_owned(),
+            ),
+            ("DEPLOY_MAX_CONCURRENT_BUILDS".to_owned(), "8".to_owned()),
+            ("DEPLOY_BUILD_RPC_TIMEOUT_SECS".to_owned(), "420".to_owned()),
+            (
+                "DEPLOY_STALE_RECONCILE_INTERVAL_SECS".to_owned(),
+                "30".to_owned(),
+            ),
+        ]);
+        let parsed = parse_deploy_config(&mut custom).unwrap();
+        assert_eq!(parsed.allow_private_git_cidrs.len(), 2);
+        assert_eq!(parsed.max_concurrent_builds, 8);
+        assert_eq!(parsed.build_rpc_timeout, Duration::from_secs(420));
+        assert_eq!(parsed.stale_reconcile_interval, Duration::from_secs(30));
+
+        for (k, v) in [
+            ("ALLOW_PRIVATE_GIT_CIDRS", "127.0.0.0/8"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "169.254.0.0/16"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "169.254.169.254/32"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "0.0.0.0/0"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "::1/128"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "fd00:ec2::254/128"),
+            ("ALLOW_PRIVATE_GIT_CIDRS", "not-a-cidr"),
+            ("DEPLOY_MAX_CONCURRENT_BUILDS", "0"),
+            ("DEPLOY_MAX_CONCURRENT_BUILDS", "17"),
+            ("DEPLOY_BUILD_RPC_TIMEOUT_SECS", "29"),
+            ("DEPLOY_BUILD_RPC_TIMEOUT_SECS", "571"),
+            ("DEPLOY_STALE_RECONCILE_INTERVAL_SECS", "14"),
+            ("DEPLOY_STALE_RECONCILE_INTERVAL_SECS", "601"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(
+                parse_deploy_config(&mut bad).is_err(),
+                "{k}={v} must fail fast"
+            );
+        }
+
+        let def_timings = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(def_timings.db_ops_inspect_timeout, Duration::from_secs(15));
+        assert_eq!(def_timings.db_ops_query_timeout, Duration::from_secs(15));
+        assert_eq!(def_timings.db_ops_dump_timeout, Duration::from_secs(120));
+
+        for (k, v) in [
+            ("DB_OPS_INSPECT_TIMEOUT_SECS", "2"),
+            ("DB_OPS_INSPECT_TIMEOUT_SECS", "61"),
+            ("DB_OPS_QUERY_TIMEOUT_SECS", "2"),
+            ("DB_OPS_QUERY_TIMEOUT_SECS", "31"),
+            ("DB_OPS_DUMP_TIMEOUT_SECS", "14"),
+            ("DB_OPS_DUMP_TIMEOUT_SECS", "281"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
+        }
     }
 }

@@ -769,7 +769,7 @@ defineExpose({ refresh: loadRepos });
             <td>
               <div class="repo-cell">
                 <span
-                  class="badge"
+                  class="badge sync-status-badge"
                   :class="
                     repo.last_sync_status === HELM_REPO_SYNC_STATUS.OK
                       ? 'badge-teal'
@@ -777,6 +777,7 @@ defineExpose({ refresh: loadRepos });
                         ? 'badge-rose'
                         : 'badge-neutral'
                   "
+                  :data-testid="`helm-repo-sync-status-${repo.id}`"
                 >
                   {{ repo.last_sync_status ?? 'never' }}
                 </span>
@@ -961,6 +962,7 @@ defineExpose({ refresh: loadRepos });
 .secret-wrap { display: flex; align-items: center; gap: 6px; }
 .check-row { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-caption); color: var(--text-secondary); cursor: pointer; }
 .repo-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 340px; }
+.sync-status-badge { align-self: flex-start; width: fit-content; }
 .sub-copy { margin: 0; font-size: 11px; color: var(--text-muted); }
 .sync-err { font-size: 11px; color: var(--color-status-offline); white-space: normal; word-break: break-word; }
 .redacted-chip { display: inline-block; padding: 0 4px; border-radius: var(--rounded-sm); background-color: var(--bg-pill-amber); color: var(--fg-pill-amber); }

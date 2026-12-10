@@ -29,6 +29,7 @@ const pageSelectUi = { ...PAGE_SELECT_UI };
 const props = withDefaults(
   defineProps<{
     clusters: ClusterSummaryDto[];
+    clustersLoading?: boolean;
     selectedClusterId: string;
     selectedNamespace: string;
     isAdmin: boolean;
@@ -37,6 +38,7 @@ const props = withDefaults(
     workspaceId: string;
   }>(),
   {
+    clustersLoading: false,
     requireFourEyes: false,
   },
 );
@@ -159,7 +161,7 @@ function syncClusterDefault(): void {
 }
 
 async function loadReleases(): Promise<void> {
-  if (k8sClusters.value.length === 0) {
+  if (props.clustersLoading || k8sClusters.value.length === 0) {
     releases.value = [];
     loading.value = false;
     loadError.value = null;
@@ -202,7 +204,7 @@ function handleMutated(message: string): void {
 }
 
 watch(
-  () => [props.selectedClusterId, props.clusters.length],
+  () => [props.selectedClusterId, props.clusters.length, props.clustersLoading],
   () => {
     syncClusterDefault();
     void loadReleases();
@@ -294,6 +296,21 @@ defineExpose({ refresh: loadReleases });
       @error="emit('error', $event)"
       @deploy-chart="openDeployFromCatalog"
     />
+
+    <div
+      v-else-if="clustersLoading && k8sClusters.length === 0"
+      class="card flex flex-col gap-3 p-4"
+      aria-busy="true"
+      data-testid="helm-releases-loading"
+    >
+      <USkeleton
+        v-for="n in 4"
+        :key="n"
+        role="status"
+        aria-label="Loading Helm releases"
+        class="h-8 w-full rounded-md bg-[var(--bg-tonal-subtle)]"
+      />
+    </div>
 
     <EmptyState
       v-else-if="k8sClusters.length === 0"

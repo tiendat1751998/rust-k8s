@@ -72,12 +72,15 @@ function resolveInitialSection(sectionQuery: unknown, tabQuery: unknown): Worklo
   return 'workloads';
 }
 
-function resolveK8sSubView(k8sViewQuery: unknown, sectionQuery: unknown): K8sSubView {
+function resolveK8sSubView(k8sViewQuery: unknown, sectionQuery: unknown, tabQuery?: unknown): K8sSubView {
   if (k8sViewQuery === 'helm' || k8sViewQuery === 'topology' || k8sViewQuery === 'rbac' || k8sViewQuery === 'resources') {
     return k8sViewQuery;
   }
   if (sectionQuery === 'helm' || sectionQuery === 'topology' || sectionQuery === 'rbac') {
     return sectionQuery;
+  }
+  if (tabQuery === 'helm' || tabQuery === 'topology' || tabQuery === 'rbac') {
+    return tabQuery;
   }
   return 'resources';
 }
@@ -92,7 +95,7 @@ const activeSection = ref<WorkloadsSection>(
   resolveInitialSection(route.query.section, route.query.tab),
 );
 const k8sSubView = ref<K8sSubView>(
-  resolveK8sSubView(route.query.k8s_view, route.query.section),
+  resolveK8sSubView(route.query.k8s_view, route.query.section, route.query.tab),
 );
 const activeTab = ref<WorkloadsTab>(
   route.query.tab === 'containers' || route.query.tab === 'explorer' ? route.query.tab : 'deployments',
@@ -100,7 +103,7 @@ const activeTab = ref<WorkloadsTab>(
 const resourceSubMode = ref<ResourceSubMode>('volumes');
 const imagesSubMode = ref<ImagesSubMode>('registries');
 
-const k8sConfigured = ref(true);
+const k8sConfigured = ref(false);
 const items = ref<WorkloadSummary[]>([]);
 const hosts = ref<HostSummaryDto[]>([]);
 const clusters = ref<ClusterSummaryDto[]>([]);
@@ -171,7 +174,7 @@ watch(
   () => [route.query.section, route.query.tab, route.query.k8s_view] as const,
   ([sec, tab, kv]) => {
     activeSection.value = resolveInitialSection(sec, tab);
-    k8sSubView.value = resolveK8sSubView(kv, sec);
+    k8sSubView.value = resolveK8sSubView(kv, sec, tab);
     if (tab === 'deployments' || tab === 'containers' || tab === 'explorer') {
       activeTab.value = tab;
     }
@@ -373,7 +376,7 @@ function workloadMenuItems(w: WorkloadSummary) {
 }
 
 const showK8sUnconfigured = computed(
-  () => !loading.value && !k8sConfigured.value && activeTab.value !== 'containers',
+  () => !loading.value && !errorMessage.value && !k8sConfigured.value && activeTab.value !== WORKLOAD_TAB.CONTAINERS,
 );
 
 const isRefreshing = computed(() =>
@@ -510,7 +513,7 @@ function handleRefreshActive(): void {
     if (k8sSubView.value === 'helm') return void helmTabRef.value?.refresh();
     if (k8sSubView.value === 'topology') return void topoTabRef.value?.refresh();
     if (k8sSubView.value === 'rbac') return void rbacTabRef.value?.refresh();
-    if (k8sSubView.value === 'resources' && activeTab.value === WORKLOAD_TAB.EXPLORER) return void explorerPanelRef.value?.refresh();
+    if (k8sSubView.value === 'resources' && activeTab.value === WORKLOAD_TAB.EXPLORER && explorerPanelRef.value) return void explorerPanelRef.value.refresh();
   }
   if (activeSection.value === 'resources') return void resourcesTabRef.value?.refresh();
   if (activeSection.value === 'images' && imagesSubMode.value === 'images') return void imagesTabRef.value?.refreshImages();
@@ -683,6 +686,7 @@ watch(
     if (!nextWs || nextWs === prevWs) return;
     loadEpoch += 1;
     controller?.abort();
+    k8sConfigured.value = false;
     items.value = [];
     hosts.value = [];
     clusters.value = [];
@@ -863,8 +867,23 @@ onUnmounted(() => {
           </template>
         </EmptyState>
 
+        <div
+          v-else-if="loading && activeTab === WORKLOAD_TAB.EXPLORER"
+          class="card flex flex-col gap-3 p-4"
+          aria-busy="true"
+          data-testid="wl-explorer-loading"
+        >
+          <USkeleton
+            v-for="n in 4"
+            :key="n"
+            role="status"
+            aria-label="Loading cluster explorer"
+            class="h-8 w-full rounded-md bg-[var(--bg-tonal-subtle)]"
+          />
+        </div>
+
         <K8sResourceExplorerPanel
-          v-else-if="activeTab === WORKLOAD_TAB.EXPLORER"
+          v-else-if="!loading && k8sConfigured && activeTab === WORKLOAD_TAB.EXPLORER"
           ref="explorerPanelRef"
           :cluster-id="app.selectedClusterId"
           :namespace="app.selectedNamespace"
@@ -956,6 +975,7 @@ onUnmounted(() => {
         v-else-if="k8sSubView === 'helm'"
         ref="helmTabRef"
         :clusters="clusters"
+        :clusters-loading="loading"
         :selected-cluster-id="app.selectedClusterId"
         :selected-namespace="app.selectedNamespace"
         :is-admin="auth.isAdmin"

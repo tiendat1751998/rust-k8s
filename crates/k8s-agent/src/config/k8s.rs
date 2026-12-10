@@ -16,7 +16,7 @@ const FORBIDDEN_IPV4_CIDRS: [(Ipv4Addr, u8, &str); 2] = [
     ),
 ];
 
-const FORBIDDEN_IPV6_CIDRS: [(Ipv6Addr, u8, &str); 3] = [
+const FORBIDDEN_IPV6_CIDRS: [(Ipv6Addr, u8, &str); 7] = [
     (Ipv6Addr::LOCALHOST, 128, "loopback ::1/128"),
     (
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
@@ -27,6 +27,26 @@ const FORBIDDEN_IPV6_CIDRS: [(Ipv6Addr, u8, &str); 3] = [
         Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0),
         7,
         "ULA/IMDS fc00::/7",
+    ),
+    (
+        Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0),
+        96,
+        "NAT64 well-known 64:ff9b::/96",
+    ),
+    (
+        Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0),
+        48,
+        "NAT64 local 64:ff9b:1::/48",
+    ),
+    (
+        Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 0),
+        32,
+        "Teredo 2001::/32",
+    ),
+    (
+        Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0),
+        16,
+        "6to4 2002::/16",
     ),
 ];
 
@@ -70,6 +90,14 @@ fn overlapping_forbidden_cidr_reason(cand: IpCidr, allow_loopback: bool) -> Opti
                     return Some(label);
                 }
             }
+            // Deprecated IPv4-compatible / unspecified ::/96 (permit ONLY exact ::1/128 when allow_loopback).
+            let is_exact_v6_loopback =
+                allow_loopback && v6 == Ipv6Addr::LOCALHOST && cand.prefix_len == 128;
+            if !is_exact_v6_loopback
+                && ipv6_cidrs_overlap(v6, cand.prefix_len, Ipv6Addr::UNSPECIFIED, 96)
+            {
+                return Some("unspecified/IPv4-compatible ::/96");
+            }
             let mapped_prefix = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
             if cand.prefix_len <= 96 && ipv6_cidrs_overlap(v6, cand.prefix_len, mapped_prefix, 96) {
                 return Some("IPv4-mapped loopback/IMDS ::ffff:0:0/96");
@@ -80,17 +108,9 @@ fn overlapping_forbidden_cidr_reason(cand: IpCidr, allow_loopback: bool) -> Opti
                     return Some(reason);
                 }
             }
-            let segs = v6.segments();
-            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
-                if cand.prefix_len <= 96 {
-                    return Some("SIIT IPv4-translated loopback/IMDS ::ffff:0:0:0/96");
-                }
-                let siit_v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
-                return check_ipv4_overlap(
-                    siit_v4,
-                    cand.prefix_len.saturating_sub(96),
-                    allow_loopback,
-                );
+            let siit_prefix = Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0);
+            if ipv6_cidrs_overlap(v6, cand.prefix_len, siit_prefix, 96) {
+                return Some("SIIT IPv4-translated ::ffff:0:0:0/96");
             }
             None
         }

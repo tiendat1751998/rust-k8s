@@ -53,25 +53,58 @@ pub(crate) struct DumpSlotGuard {
 }
 
 impl DumpSlotGuard {
-    pub(crate) fn commit_ready(mut self, path: PathBuf, total_bytes: u64) -> DateTime<Utc> {
+    pub(crate) fn commit_ready(
+        mut self,
+        path: PathBuf,
+        total_bytes: u64,
+    ) -> Result<DateTime<Utc>, Box<AgentResponse>> {
         let ttl = self.mgr.ttl;
         let deadline = Instant::now() + ttl;
-        let expires_at = Utc::now() + ChronoDuration::seconds(DB_DUMP_STAGED_TTL_SECS as i64);
-        let mut guard = self
-            .mgr
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(
-            self.dump_id,
-            DumpSlotState::Ready {
-                path,
-                total_bytes,
-                deadline,
-            },
-        );
+        let ttl_chrono = ChronoDuration::from_std(ttl)
+            .unwrap_or_else(|_| ChronoDuration::seconds(DB_DUMP_STAGED_TTL_SECS as i64));
+        let expires_at = Utc::now() + ttl_chrono;
+        let still_preparing = {
+            let mut guard = self
+                .mgr
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(guard.get(&self.dump_id), Some(DumpSlotState::Preparing)) {
+                guard.insert(
+                    self.dump_id,
+                    DumpSlotState::Ready {
+                        path: path.clone(),
+                        total_bytes,
+                        deadline,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
         self.committed = true;
-        expires_at
+        if !still_preparing {
+            unlink_quietly(&path);
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Conflict,
+                message: format!(
+                    "staged dump '{}' was aborted or disconnected before completion",
+                    self.dump_id
+                ),
+            }));
+        }
+        // Spawn lightweight delayed TTL sweep so abandoned dumps unlink actively on expiry.
+        let weak_mgr = Arc::downgrade(&self.mgr);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(ttl).await;
+                if let Some(mgr) = weak_mgr.upgrade() {
+                    mgr.evict_expired();
+                }
+            });
+        }
+        Ok(expires_at)
     }
 }
 
@@ -407,9 +440,8 @@ pub(crate) async fn finalize_dump_file(
         started,
     } = opts;
     match req.destination {
-        DbDumpDestination::Download => {
-            let expires_at = slot.commit_ready(path, compressed_bytes);
-            AgentResponse::DbDumpPrepared(DbDumpPreparedResult {
+        DbDumpDestination::Download => match slot.commit_ready(path, compressed_bytes) {
+            Ok(expires_at) => AgentResponse::DbDumpPrepared(DbDumpPreparedResult {
                 dump_id: req.dump_id,
                 engine: req.target.engine,
                 destination: DbDumpDestination::Download,
@@ -420,8 +452,9 @@ pub(crate) async fn finalize_dump_file(
                 expires_at: Some(expires_at),
                 truncated,
                 duration_ms: elapsed_ms(started),
-            })
-        }
+            }),
+            Err(resp) => *resp,
+        },
         DbDumpDestination::S3 => {
             let res = upload_staged_file_to_s3(service, req, &path, &filename).await;
             unlink_quietly(&path);
@@ -517,9 +550,15 @@ async fn upload_staged_file_to_s3(
         .await
         .map_err(|e| internal_box(format!("S3 dump upload task join failed: {e}")))?
         .map_err(|e| {
+            let mut msg = InStreamRedactor::redact_str(&format!("S3 dump upload failed: {e}"));
+            if let Some(sec) = service.s3_secret_for_scrub()
+                && msg.contains(sec.as_str())
+            {
+                msg = msg.replace(sec.as_str(), "[REDACTED]");
+            }
             Box::new(AgentResponse::Error {
                 code: ErrorCode::AgentUnreachable,
-                message: InStreamRedactor::redact_str(&format!("S3 dump upload failed: {e}")),
+                message: msg,
             })
         })?;
     Ok(final_uri)

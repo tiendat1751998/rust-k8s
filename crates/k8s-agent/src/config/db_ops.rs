@@ -33,6 +33,7 @@ pub const DB_OPS_SAFE_PATH_UNIX: &str =
 pub const DB_OPS_SAFE_LC_ALL: &str = "C";
 
 pub const DB_OPS_INSPECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DB_OPS_INSPECT_MIN_REMAINING: Duration = Duration::from_secs(1);
 pub const DB_OPS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DB_OPS_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DB_OPS_KILL_GRACE: Duration = Duration::from_secs(3);

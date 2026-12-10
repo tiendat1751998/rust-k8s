@@ -1,21 +1,22 @@
 //! Quick Redis/Valkey inspect (`INFO` + bounded `SCAN`), allowlisted read-only query, and streaming `.json.gz` dump.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use common::{
-    AgentResponse, DbConnectionStatus, DbDumpPrepareRequest, DbEngine, DbInspectSnapshot,
-    DbQueryOutput, ErrorCode, MAX_DB_QUERY_OUTPUT_BYTES, MAX_REDIS_COLLECTION_ITEMS,
-    MAX_REDIS_DUMP_KEYS, MAX_REDIS_SCAN_COUNT, MAX_REDIS_SLOWLOG_COUNT, RedisKeyPreviewDto,
-    RedisReadOnlyCommand, validate_redis_readonly_command,
+    AgentResponse, DbAccessMode, DbConnectionStatus, DbDumpPrepareRequest, DbEngine,
+    DbInspectSnapshot, DbQueryOutput, ErrorCode, MAX_DB_QUERY_OUTPUT_BYTES,
+    MAX_REDIS_COLLECTION_ITEMS, MAX_REDIS_DUMP_KEYS, MAX_REDIS_SCAN_COUNT, MAX_REDIS_SLOWLOG_COUNT,
+    RedisKeyPreviewDto, RedisReadOnlyCommand, validate_redis_readonly_command,
 };
 use secrecy::ExposeSecret;
 use zeroize::Zeroizing;
 
 use crate::config::db_ops::{
-    DB_OPS_INSPECT_TIMEOUT, DB_OPS_QUERY_TIMEOUT, DEFAULT_REDIS_CLI_BIN, DEFAULT_REDIS_PORT,
-    FALLBACK_VALKEY_CLI_BIN,
+    DB_OPS_INSPECT_MIN_REMAINING, DB_OPS_INSPECT_TIMEOUT, DB_OPS_QUERY_TIMEOUT,
+    DEFAULT_REDIS_CLI_BIN, DEFAULT_REDIS_PORT, FALLBACK_VALKEY_CLI_BIN,
 };
 use crate::docker_ops::truncate_utf8_bytes;
 
@@ -23,7 +24,7 @@ use super::staging::{
     DumpSlotGuard, FinalizeDumpOpts, finalize_dump_file, spawn_gzip_sink, unlink_quietly,
 };
 use super::transport::run_db_command_captured;
-use super::{DbExecCtx, elapsed_ms, internal_box};
+use super::{DbExecCtx, elapsed_ms, enforce_query_output_frame_cap, internal_box};
 
 const INSPECT_SCAN_COUNT: &str = "50";
 const DUMP_SCAN_COUNT: &str = "100";
@@ -41,10 +42,17 @@ fn redis_program<'a>(ctx: &'a DbExecCtx<'_>) -> (&'a str, bool) {
 fn build_redis_args(ctx: &DbExecCtx<'_>, cmd_tokens: &[String]) -> Vec<String> {
     let port = ctx.target.port.unwrap_or(DEFAULT_REDIS_PORT);
     let db = ctx.target.redis_db.unwrap_or(0);
+    let connect_host = if ctx.target.access_mode == DbAccessMode::HostTcp
+        && let Some(ip) = ctx.resolved_ip
+    {
+        ip.to_string()
+    } else {
+        ctx.effective_host.clone()
+    };
     let mut args = vec![
         "--no-auth-warning".to_owned(),
         "-h".to_owned(),
-        ctx.effective_host.clone(),
+        connect_host,
         "-p".to_owned(),
         port.to_string(),
         "-n".to_owned(),
@@ -52,6 +60,13 @@ fn build_redis_args(ctx: &DbExecCtx<'_>, cmd_tokens: &[String]) -> Vec<String> {
     ];
     if ctx.target.tls_mode.enables_redis_tls() {
         args.push("--tls".to_owned());
+        if ctx.target.access_mode == DbAccessMode::HostTcp
+            && ctx.resolved_ip.is_some()
+            && ctx.effective_host.parse::<IpAddr>().is_err()
+        {
+            args.push("--sni".to_owned());
+            args.push(ctx.effective_host.clone());
+        }
     }
     if let Some(ref user) = ctx.creds.username {
         args.push("--user".to_owned());
@@ -111,10 +126,11 @@ async fn run_redis_cmd(
 /// Inspects Redis/Valkey `INFO` sections plus bounded `SCAN 0 COUNT 50` with `TYPE`/`TTL` preview (never `KEYS *`).
 pub(crate) async fn inspect_redis(ctx: &DbExecCtx<'_>) -> AgentResponse {
     let started = Instant::now();
+    let deadline = started + DB_OPS_INSPECT_TIMEOUT;
     let (info_raw, _) = match run_redis_cmd(
         ctx,
         &["INFO".to_owned()],
-        DB_OPS_INSPECT_TIMEOUT,
+        deadline.saturating_duration_since(Instant::now()),
         MAX_DB_QUERY_OUTPUT_BYTES,
     )
     .await
@@ -125,40 +141,40 @@ pub(crate) async fn inspect_redis(ctx: &DbExecCtx<'_>) -> AgentResponse {
 
     let parsed = parse_redis_info(&info_raw);
     let mut key_preview = Vec::new();
-    if let Ok((scan_out, _)) = run_redis_cmd(
-        ctx,
-        &[
-            "SCAN".to_owned(),
-            "0".to_owned(),
-            "COUNT".to_owned(),
-            INSPECT_SCAN_COUNT.to_owned(),
-        ],
-        DB_OPS_INSPECT_TIMEOUT,
-        MAX_DB_QUERY_OUTPUT_BYTES,
-    )
-    .await
+    let scan_rem = deadline.saturating_duration_since(Instant::now());
+    if scan_rem >= DB_OPS_INSPECT_MIN_REMAINING
+        && let Ok((scan_out, _)) = run_redis_cmd(
+            ctx,
+            &[
+                "SCAN".to_owned(),
+                "0".to_owned(),
+                "COUNT".to_owned(),
+                INSPECT_SCAN_COUNT.to_owned(),
+            ],
+            scan_rem,
+            MAX_DB_QUERY_OUTPUT_BYTES,
+        )
+        .await
     {
         let (_, keys) = parse_scan_output(&scan_out);
         for key in keys.into_iter().take(50) {
-            let key_type = run_redis_cmd(
-                ctx,
-                &["TYPE".to_owned(), key.clone()],
-                DB_OPS_INSPECT_TIMEOUT,
-                1024,
-            )
-            .await
-            .map(|(s, _)| truncate_utf8_bytes(s.trim(), 32))
-            .unwrap_or_else(|_| "unknown".to_owned());
-            let ttl_secs = run_redis_cmd(
-                ctx,
-                &["TTL".to_owned(), key.clone()],
-                DB_OPS_INSPECT_TIMEOUT,
-                256,
-            )
-            .await
-            .ok()
-            .and_then(|(s, _)| s.trim().parse::<i64>().ok())
-            .unwrap_or(-2);
+            let step_rem = deadline.saturating_duration_since(Instant::now());
+            if step_rem < DB_OPS_INSPECT_MIN_REMAINING {
+                break;
+            }
+            let key_type = run_redis_cmd(ctx, &["TYPE".to_owned(), key.clone()], step_rem, 1024)
+                .await
+                .map(|(s, _)| truncate_utf8_bytes(s.trim(), 32))
+                .unwrap_or_else(|_| "unknown".to_owned());
+            let ttl_rem = deadline.saturating_duration_since(Instant::now());
+            if ttl_rem < DB_OPS_INSPECT_MIN_REMAINING {
+                break;
+            }
+            let ttl_secs = run_redis_cmd(ctx, &["TTL".to_owned(), key.clone()], ttl_rem, 256)
+                .await
+                .ok()
+                .and_then(|(s, _)| s.trim().parse::<i64>().ok())
+                .unwrap_or(-2);
             key_preview.push(RedisKeyPreviewDto {
                 key: truncate_utf8_bytes(&key, 256),
                 key_type,
@@ -216,7 +232,7 @@ pub(crate) async fn query_redis(
         tokens.push(MAX_REDIS_SLOWLOG_COUNT.to_string());
     }
 
-    let (raw_out, truncated) = match run_redis_cmd(
+    let (raw_out, mut truncated) = match run_redis_cmd(
         ctx,
         &tokens,
         DB_OPS_QUERY_TIMEOUT,
@@ -228,14 +244,18 @@ pub(crate) async fn query_redis(
         Err(resp) => return *resp,
     };
 
-    let lines: Vec<Vec<Option<String>>> = raw_out
+    let mut lines: Vec<Vec<Option<String>>> = raw_out
         .lines()
-        .take(MAX_REDIS_COLLECTION_ITEMS)
+        .take(MAX_REDIS_COLLECTION_ITEMS + 1)
         .map(|l| vec![Some(l.trim_end_matches('\r').to_owned())])
         .collect();
+    if lines.len() > MAX_REDIS_COLLECTION_ITEMS {
+        lines.truncate(MAX_REDIS_COLLECTION_ITEMS);
+        truncated = true;
+    }
     let row_count = lines.len();
 
-    AgentResponse::DbQueryResult(DbQueryOutput {
+    let mut result = DbQueryOutput {
         engine: DbEngine::Redis,
         columns: vec!["value".to_owned()],
         rows: lines,
@@ -243,7 +263,9 @@ pub(crate) async fn query_redis(
         raw_output: Some(raw_out),
         truncated,
         duration_ms: elapsed_ms(started),
-    })
+    };
+    enforce_query_output_frame_cap(&mut result);
+    AgentResponse::DbQueryResult(result)
 }
 
 /// Performs bounded `SCAN` up to `MAX_REDIS_DUMP_KEYS` (`2_000`) keys and streams JSON lines into `0600` `.json.gz`.

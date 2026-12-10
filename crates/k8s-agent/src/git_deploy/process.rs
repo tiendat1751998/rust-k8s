@@ -82,19 +82,50 @@ pub(crate) fn ensure_dir_0700_no_symlink(
     Ok(())
 }
 
-/// Reads a validated regular file strictly bounded to `max_bytes` UTF-8.
+/// Reads a validated regular file strictly bounded to `max_bytes` UTF-8 (TOCTOU-safe `O_NOFOLLOW` on Unix).
 pub(crate) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<String, Box<AgentResponse>> {
-    let meta = fs::symlink_metadata(path).map_err(|e| io_err("stat repo file", e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Box::new(AgentResponse::Error {
-            code: ErrorCode::Forbidden,
-            message: "target file must be a regular non-symlink file".to_owned(),
-        }));
-    }
-    let file = File::open(path).map_err(|e| io_err("opening repo file", e))?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+        let fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP {
+                Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "target file must not be a symlink".to_owned(),
+                })
+            } else {
+                io_err("opening repo file", io::Error::from(err))
+            }
+        })?;
+        let st = fstat(&fd).map_err(|e| io_err("fstat repo file", io::Error::from(e)))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: "target file must be a regular non-symlink file".to_owned(),
+            }));
+        }
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = fs::symlink_metadata(path).map_err(|e| io_err("stat repo file", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Box::new(AgentResponse::Error {
+                code: ErrorCode::Forbidden,
+                message: "target file must be a regular non-symlink file".to_owned(),
+            }));
+        }
+        File::open(path).map_err(|e| io_err("opening repo file", e))?
+    };
     let mut buf = Vec::new();
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
@@ -317,6 +348,11 @@ pub(crate) fn collect_deploy_secrets(
     for r in registries {
         if r.secret.len() >= MIN_LITERAL_SECRET_LEN {
             set.insert(r.secret.as_str().to_owned());
+            let user = r.username.as_deref().unwrap_or("");
+            let b64 = B64.encode(format!("{user}:{}", r.secret.as_str()).as_bytes());
+            if b64.len() >= MIN_LITERAL_SECRET_LEN {
+                set.insert(b64);
+            }
         }
     }
     let mut list: Vec<String> = set.into_iter().collect();

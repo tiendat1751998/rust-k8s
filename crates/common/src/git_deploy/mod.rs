@@ -149,6 +149,7 @@ pub fn validate_deploy_slug(slug: &str) -> Result<(), DomainError> {
 pub fn validate_git_branch(branch: &str) -> Result<(), DomainError> {
     if branch.is_empty()
         || branch.len() > MAX_BRANCH_LEN
+        || branch == "@"
         || branch.starts_with('-')
         || branch.starts_with('/')
         || branch.ends_with('/')
@@ -157,6 +158,8 @@ pub fn validate_git_branch(branch: &str) -> Result<(), DomainError> {
         || branch.ends_with(".lock")
         || branch.contains("..")
         || branch.contains("//")
+        || branch.contains("/.")
+        || branch.contains(".lock/")
         || branch.contains("@{")
         || branch.contains('\\')
         || branch.chars().any(|c| {
@@ -175,6 +178,7 @@ pub fn validate_relative_repo_path(path: &str) -> Result<(), DomainError> {
         || path.len() > MAX_REPO_PATH_LEN
         || path.contains('\0')
         || path.chars().any(char::is_control)
+        || path.starts_with('-')
         || path.starts_with('/')
         || path.starts_with('~')
         || path.contains('\\')
@@ -387,6 +391,38 @@ pub struct GitDeployBuildRequest {
     pub timeout_secs: Option<u32>,
 }
 
+fn is_sensitive_build_arg_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    const PATTERNS: &[&str] = &[
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "TOKEN",
+        "PRIVATE_KEY",
+        "API_KEY",
+        "CREDENTIAL",
+        "DATABASE_URL",
+        "DSN",
+        "AUTH",
+    ];
+    PATTERNS.iter().any(|p| up.contains(p))
+}
+
+fn is_sensitive_build_arg_value(val: &str) -> bool {
+    let t = val.trim();
+    const PREFIXES: &[&str] = &[
+        "-----BEGIN",
+        "ghp_",
+        "glpat-",
+        "sk-",
+        "k8sa_",
+        "AKIA",
+        "Bearer ",
+        "Basic ",
+    ];
+    PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
 impl GitDeployBuildRequest {
     pub fn validate(&self) -> Result<(), DomainError> {
         validate_deploy_slug(&self.slug)?;
@@ -404,12 +440,23 @@ impl GitDeployBuildRequest {
         if let Some(ref p) = self.compose_path {
             validate_relative_repo_file_path(p)?;
         }
-        if self.build_args.len() > MAX_DEPLOY_BUILD_ARGS
-            || self.build_args.iter().any(|(k, v)| {
-                !is_valid_env_key(k) || v.len() > MAX_BUILD_ARG_VALUE_LEN || v.contains('\0')
-            })
-        {
-            return Err(bad_in("invalid build_args"));
+        if self.build_args.len() > MAX_DEPLOY_BUILD_ARGS {
+            return Err(bad_in("invalid build_args count"));
+        }
+        for (k, v) in &self.build_args {
+            if !is_valid_env_key(k) || v.len() > MAX_BUILD_ARG_VALUE_LEN || v.contains('\0') {
+                return Err(bad_in("invalid build_args"));
+            }
+            if is_sensitive_build_arg_key(k) || is_sensitive_build_arg_value(v) {
+                return Err(bad_in(format!(
+                    "build_arg '{k}' looks like a secret; pass secrets via runtime env_vars instead"
+                )));
+            }
+            if self.env_vars.iter().any(|e| e.key.eq_ignore_ascii_case(k)) {
+                return Err(bad_in(format!(
+                    "build_arg '{k}' collides with runtime env_vars"
+                )));
+            }
         }
         validate_ports_and_env(&self.env_vars, self.target_port, self.host_port)?;
         if self.registries.len() > 32 {
@@ -579,15 +626,88 @@ mod tests {
             assert!(validate_deploy_slug(bad).is_err(), "slug {bad}");
         }
         assert!(validate_git_branch("release/v1.2").is_ok());
-        for bad in ["", "-main", "a..b", "a//b", "bad.lock", "a@{1}", "a b"] {
+        for bad in [
+            "",
+            "@",
+            "-main",
+            "a..b",
+            "a//b",
+            "a/.hidden",
+            "a.lock/b",
+            "bad.lock",
+            "a@{1}",
+            "a b",
+        ] {
             assert!(validate_git_branch(bad).is_err(), "branch {bad}");
         }
         assert!(validate_relative_repo_path(".").is_ok());
         assert!(validate_relative_repo_path("deploy/Dockerfile").is_ok());
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a\\b", "C:foo", "a\0b"] {
+        for bad in [
+            "",
+            "-Dockerfile",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a\\b",
+            "C:foo",
+            "a\0b",
+        ] {
             assert!(validate_relative_repo_path(bad).is_err(), "path {bad}");
         }
         assert!(validate_deploy_image_tag("api", "k8sagents-app-api:abc123").is_ok());
         assert!(validate_deploy_image_tag("api", "other:abc").is_err());
+
+        // Secret-looking build_args & env_vars collision rejection
+        let mk_req = |build_args: BTreeMap<String, String>,
+                      env_vars: Vec<DeployRuntimeEnvSecret>| {
+            GitDeployBuildRequest {
+                release_id: Uuid::new_v4(),
+                slug: "web".to_owned(),
+                repo_url: "https://example.com/org/repo.git".to_owned(),
+                branch: "main".to_owned(),
+                pinned_commit_sha: None,
+                build_kind: DeployBuildKind::Dockerfile,
+                dockerfile_path: Some("Dockerfile".to_owned()),
+                build_context_dir: Some(".".to_owned()),
+                compose_path: None,
+                build_args,
+                env_vars,
+                target_port: None,
+                host_port: None,
+                allow_bind_mounts: false,
+                deploy_username: None,
+                deploy_token: None,
+                registries: Vec::new(),
+                timeout_secs: None,
+            }
+        };
+        assert!(
+            mk_req(
+                BTreeMap::from([("API_TOKEN".to_owned(), "abc".to_owned())]),
+                Vec::new()
+            )
+            .validate()
+            .is_err()
+        );
+        let fake_bearer = format!("{}{}", concat!("Bea", "rer "), "synthetic_val_99");
+        assert!(
+            mk_req(
+                BTreeMap::from([("BUILD_MODE".to_owned(), fake_bearer)]),
+                Vec::new()
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            mk_req(
+                BTreeMap::from([("APP_ENV".to_owned(), "prod".to_owned())]),
+                vec![DeployRuntimeEnvSecret {
+                    key: "APP_ENV".to_owned(),
+                    value: SecretString::from("prod".to_owned()),
+                }]
+            )
+            .validate()
+            .is_err()
+        );
     }
 }

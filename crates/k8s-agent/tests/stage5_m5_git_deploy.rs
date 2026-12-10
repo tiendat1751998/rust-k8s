@@ -1219,6 +1219,7 @@ fn main() {{
     assert!(captured.contains("protocol.allow=never"));
     assert!(captured.contains("protocol.https.allow=always"));
     assert!(captured.contains("http.followRedirects=false"));
+    assert!(captured.contains("http.sslVerify=true"));
     assert!(captured.contains("--no-recurse-submodules"));
     assert!(captured.contains("GIT_TERMINAL_PROMPT=0"));
     assert!(captured.contains("GIT_LFS_SKIP_SMUDGE=1"));
@@ -1596,5 +1597,150 @@ fn main() {
     assert!(
         leftovers.is_empty(),
         "ephemeral clone dir must be removed after timeout: {leftovers:?}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preservation() {
+    let tmp = TempDirGuard::new("m5_git_remed");
+    let apps_dir = tmp.path().join("apps");
+    let repos_dir = tmp.path().join("repos");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // 1. Dockerfile FROM SSRF (169.254.169.254) and variable interpolation ($REG) rejected BEFORE docker build!
+    let (bare_ssrf, _w1, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-ssrf",
+        &[("Dockerfile", "FROM 169.254.169.254:5000/evil:latest\n")],
+    );
+    let (bare_var, _w2, _) = init_bare_git_repo(
+        &repos_dir,
+        "df-var",
+        &[("Dockerfile", "ARG REG\nFROM ${REG}/evil:latest\n")],
+    );
+    let invoked = tmp.path().join("df_should_not_run.flag");
+    let docker_shim = compile_rust_shim(
+        &bin_dir,
+        "fake_docker_df_guard",
+        &format!(
+            "fn main() {{ std::fs::write(r\"{}\", \"INVOKED\").unwrap(); }}",
+            invoked.display()
+        ),
+    );
+    let cfg = agent_cfg_git_deploy(&apps_dir, true, "", &[]);
+    let (docker_addr, docker_state) = spawn_loopback_docker().await;
+    let docker_ops = DockerOps::connect_http_for_tests(
+        &format!("http://{docker_addr}"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let disp = AgentDispatcher::from_config_with_docker(&cfg, docker_ops)
+        .with_git_deploy_overrides(
+            None,
+            Some(docker_shim.to_string_lossy().into_owned()),
+            Some(repos_dir.clone()),
+            None,
+        );
+    let (tx, _rx) = mpsc::channel(4);
+
+    for (slug, repo) in [("df-ssrf", &bare_ssrf), ("df-var", &bare_var)] {
+        let resp = disp
+            .handle_command(
+                30,
+                AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
+                    release_id: Uuid::new_v4(),
+                    slug: slug.to_owned(),
+                    repo_url: repo.to_string_lossy().into_owned(),
+                    branch: "main".to_owned(),
+                    pinned_commit_sha: None,
+                    build_kind: DeployBuildKind::Dockerfile,
+                    dockerfile_path: Some("Dockerfile".to_owned()),
+                    build_context_dir: Some(".".to_owned()),
+                    compose_path: None,
+                    allow_bind_mounts: false,
+                    target_port: None,
+                    host_port: None,
+                    build_args: BTreeMap::new(),
+                    env_vars: Vec::new(),
+                    deploy_username: None,
+                    deploy_token: None,
+                    registries: Vec::new(),
+                    timeout_secs: Some(30),
+                })),
+                tx.clone(),
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                AgentResponse::Error {
+                    code: ErrorCode::InvalidInput | ErrorCode::Forbidden,
+                    ..
+                }
+            ),
+            "expected Dockerfile FROM rejection for {slug}, got {resp:?}"
+        );
+    }
+    assert!(
+        !invoked.exists(),
+        "docker build must NOT run after Dockerfile FROM SSRF/interpolation rejection"
+    );
+
+    // 2. Multi-stage Dockerfile parser allows `FROM alpine:3.20 AS build` + `FROM build` + `FROM scratch`.
+    let parsed = k8s_agent::git_deploy::docker_build::extract_dockerfile_from_images(
+        "FROM --platform=linux/amd64 alpine:3.20 AS builder\nRUN echo ok\nFROM builder\nFROM scratch\n",
+    )
+    .unwrap();
+    assert_eq!(parsed, vec!["alpine:3.20"]);
+
+    // 3. GitDeployRollback with replace_env=true & target_port=None preserves existing port bindings!
+    let prev_tag = format!("{DEPLOY_IMAGE_PREFIX}port-app:111122223333");
+    {
+        let mut st = docker_state.lock().unwrap();
+        st.images.push(prev_tag.clone());
+        st.containers.push(FakeContainer {
+            id: "cid_port".to_owned(),
+            name: format!("{DEPLOY_IMAGE_PREFIX}port-app"),
+            image: format!("{DEPLOY_IMAGE_PREFIX}port-app:999988887777"),
+            running: true,
+            env: vec!["OLD=1".to_owned()],
+            host_config: json!({
+                "PortBindings": { "8080/tcp": [{ "HostPort": "18080" }] }
+            }),
+        });
+    }
+    let rb = disp
+        .handle_command(
+            31,
+            AgentCommand::GitDeployRollback(Box::new(GitDeployRollbackRequest {
+                release_id: Uuid::new_v4(),
+                slug: "port-app".to_owned(),
+                image_tag: prev_tag,
+                env_vars: vec![DeployRuntimeEnvSecret {
+                    key: "NEW_KEY".to_owned(),
+                    value: SecretString::from("new_val".to_owned()),
+                }],
+                replace_env: true,
+                target_port: None,
+                host_port: None,
+            })),
+            tx,
+        )
+        .await;
+    assert!(matches!(
+        rb,
+        AgentResponse::GitDeployResult(ref o) if o.status == DeployReleaseStatus::RolledBack
+    ));
+    let st = docker_state.lock().unwrap();
+    let active = &st.containers[0];
+    assert_eq!(active.env, vec!["NEW_KEY=new_val".to_owned()]);
+    assert!(
+        active.host_config["PortBindings"]["8080/tcp"][0]["HostPort"] == "18080",
+        "rollback with replace_env=true and target_port=None must preserve PortBindings: {:?}",
+        active.host_config
     );
 }

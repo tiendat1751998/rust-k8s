@@ -216,5 +216,57 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // Roundtrip + redaction for GitDeployRollback
+        let rb_cmd = AgentCommand::GitDeployRollback(Box::new(GitDeployRollbackRequest {
+            release_id: Uuid::new_v4(),
+            slug: "billing-api".to_owned(),
+            image_tag: "k8sagents-app-billing-api:abc123456789".to_owned(),
+            env_vars: vec![DeployRuntimeEnvSecret {
+                key: "APP_SECRET".to_owned(),
+                value: SecretString::from(env_val.clone()),
+            }],
+            replace_env: true,
+            target_port: Some(8080),
+            host_port: Some(18080),
+        }));
+        assert!(!serde_json::to_string(&rb_cmd).unwrap().contains(&env_val));
+        assert!(!format!("{rb_cmd:?}").contains(&env_val));
+        let rb_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: Uuid::new_v4(),
+            cmd: rb_cmd,
+        })
+        .unwrap();
+        match rb_frame.decode_rpc_request().unwrap().cmd {
+            AgentCommand::GitDeployRollback(req) => {
+                assert_eq!(req.env_vars[0].value.expose_secret(), env_val);
+            }
+            other => panic!("unexpected rollback command: {other:?}"),
+        }
+
+        // Roundtrip + redaction for GitFetchManifest
+        let fm_cmd = AgentCommand::GitFetchManifest(Box::new(GitFetchManifestRequest {
+            slug: "billing-api".to_owned(),
+            repo_url: "https://example.com/org/repo.git".to_owned(),
+            branch: "main".to_owned(),
+            pinned_commit_sha: None,
+            manifest_path: "deploy/app.yaml".to_owned(),
+            deploy_username: Some("ci-bot".to_owned()),
+            deploy_token: Some(SecretString::from(pat.clone())),
+            timeout_secs: Some(60),
+        }));
+        assert!(!serde_json::to_string(&fm_cmd).unwrap().contains(&pat));
+        assert!(!format!("{fm_cmd:?}").contains(&pat));
+        let fm_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: Uuid::new_v4(),
+            cmd: fm_cmd,
+        })
+        .unwrap();
+        match fm_frame.decode_rpc_request().unwrap().cmd {
+            AgentCommand::GitFetchManifest(req) => {
+                assert_eq!(req.deploy_token.unwrap().expose_secret(), pat);
+            }
+            other => panic!("unexpected fetch manifest command: {other:?}"),
+        }
     }
 }

@@ -1,10 +1,10 @@
 //! Shell-free `docker build` and hardened Compose v2 deploy with RAII `0600` `.env` & `DOCKER_CONFIG`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -25,10 +25,13 @@ use crate::docker_ops::{
     validate_registry_auth, validate_registry_ssrf,
 };
 
+use super::git_clone::remaining_before_deadline;
 use super::process::{
     combine_logs, ensure_dir_0700_no_symlink, io_err, read_regular_file_bounded,
     run_command_bounded, scrub_deploy_text,
 };
+
+const MAX_DOCKERFILE_BYTES: usize = 256 * 1024;
 
 /// RAII guard for ephemeral `0600` `.env` files written during Compose deploys; unlinks immediately on Drop.
 pub(crate) struct TempEnvFileGuard(PathBuf);
@@ -39,32 +42,53 @@ impl TempEnvFileGuard {
         env_vars: &[DeployRuntimeEnvSecret],
     ) -> Result<Self, Box<AgentResponse>> {
         let env_path = app_dir.join(".env");
-        if let Ok(meta) = fs::symlink_metadata(&env_path)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Err(Box::new(AgentResponse::Error {
-                code: ErrorCode::Forbidden,
-                message: "compose .env target must not be a symlink or directory".to_owned(),
-            }));
+        if let Ok(meta) = fs::symlink_metadata(&env_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "compose .env target must not be a symlink or directory".to_owned(),
+                }));
+            }
+            fs::remove_file(&env_path)
+                .map_err(|e| io_err("removing stale compose .env before atomic recreate", e))?;
         }
         let mut content = Zeroizing::new(String::new());
         for entry in env_vars {
             let escaped = format_dotenv_value(entry.value.expose_secret());
             content.push_str(&format!("{}={}\n", entry.key, escaped));
         }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(DEPLOY_SECRET_FILE_MODE);
-        }
-        #[cfg(not(unix))]
-        let _ = DEPLOY_SECRET_FILE_MODE;
 
-        let mut file = opts
-            .open(&env_path)
-            .map_err(|e| io_err("creating ephemeral compose .env", e))?;
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            let _ = DEPLOY_SECRET_FILE_MODE;
+            let fd = openat(
+                CWD,
+                &env_path,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|err| {
+                if err == rustix::io::Errno::LOOP || err == rustix::io::Errno::EXIST {
+                    Box::new(AgentResponse::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "compose .env atomic O_NOFOLLOW creation failed".to_owned(),
+                    })
+                } else {
+                    io_err("creating ephemeral compose .env", std::io::Error::from(err))
+                }
+            })?;
+            std::fs::File::from(fd)
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let _ = DEPLOY_SECRET_FILE_MODE;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&env_path)
+                .map_err(|e| io_err("creating ephemeral compose .env", e))?
+        };
         let guard = Self(env_path.clone());
         #[cfg(unix)]
         {
@@ -191,7 +215,7 @@ pub(crate) struct DockerfileBuildOpts<'a> {
     pub(crate) context_abs: &'a Path,
     pub(crate) build_args: &'a BTreeMap<String, String>,
     pub(crate) registries: &'a [EphemeralRegistryAuth],
-    pub(crate) timeout: Duration,
+    pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
 }
 
@@ -207,11 +231,34 @@ pub(crate) async fn build_dockerfile_image(
         context_abs,
         build_args,
         registries,
-        timeout,
+        deadline,
         secrets,
     } = opts;
     for reg in registries {
         validate_registry_auth(reg).await?;
+    }
+
+    // Parse Dockerfile FROM images and validate every base image registry against SSRF before build!
+    let df_for_read = dockerfile_abs.to_path_buf();
+    let dockerfile_src = tokio::task::spawn_blocking(move || {
+        read_regular_file_bounded(&df_for_read, MAX_DOCKERFILE_BYTES)
+    })
+    .await
+    .map_err(|e| {
+        Box::new(AgentResponse::Error {
+            code: ErrorCode::InternalError,
+            message: format!("dockerfile read join failed: {e}"),
+        })
+    })??;
+    let from_images = extract_dockerfile_from_images(&dockerfile_src)?;
+    for img in &from_images {
+        let host = extract_compose_image_registry_host(img).map_err(|msg| {
+            Box::new(AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: format!("Dockerfile FROM '{img}': {msg}"),
+            })
+        })?;
+        validate_registry_ssrf(host).await?;
     }
 
     let apps_dir = cfg.apps_dir.clone();
@@ -253,12 +300,13 @@ pub(crate) async fn build_dockerfile_image(
             Zeroizing::new(dc.path().to_string_lossy().into_owned()),
         ));
     }
+    let build_budget = remaining_before_deadline(deadline, "docker build")?;
     let out = run_command_bounded(
         docker_program(cfg),
         &args,
         context_abs,
         &extra_env,
-        timeout,
+        build_budget,
         cfg,
         Some(docker_sock_path),
     )
@@ -272,6 +320,74 @@ pub(crate) async fn build_dockerfile_image(
     Ok((out.success, out.exit_code, bounded, truncated))
 }
 
+/// Extracts external base image refs from `Dockerfile` `FROM` lines, skipping `scratch` and prior stage aliases.
+pub fn extract_dockerfile_from_images(dockerfile: &str) -> Result<Vec<String>, Box<AgentResponse>> {
+    let mut logical_lines = Vec::new();
+    let mut current = String::new();
+    for raw_line in dockerfile.lines() {
+        let trimmed = raw_line.trim();
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(cont) = trimmed.strip_suffix('\\') {
+            current.push_str(cont);
+            current.push(' ');
+        } else {
+            current.push_str(trimmed);
+            logical_lines.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.trim().is_empty() {
+        logical_lines.push(current);
+    }
+
+    let mut stages: HashSet<String> = HashSet::new();
+    let mut images = Vec::new();
+    for line in logical_lines {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !first.eq_ignore_ascii_case("FROM") {
+            continue;
+        }
+        let mut image_tok: Option<&str> = None;
+        let mut stage_alias: Option<String> = None;
+        while let Some(tok) = tokens.next() {
+            if tok.starts_with("--") && image_tok.is_none() {
+                continue;
+            }
+            if image_tok.is_none() {
+                image_tok = Some(tok);
+            } else if tok.eq_ignore_ascii_case("AS") {
+                if let Some(name) = tokens.next() {
+                    stage_alias = Some(name.to_ascii_lowercase());
+                }
+                break;
+            }
+        }
+        let Some(img) = image_tok else {
+            continue;
+        };
+        let lower = img.to_ascii_lowercase();
+        if lower != "scratch" && !stages.contains(&lower) {
+            if img.starts_with('$') || img.split('/').next().is_some_and(|seg| seg.contains('$')) {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: format!(
+                        "Dockerfile FROM '{img}' forbids variable interpolation in image registry host"
+                    ),
+                }));
+            }
+            images.push(img.to_owned());
+        }
+        if let Some(alias) = stage_alias {
+            stages.insert(alias);
+        }
+    }
+    Ok(images)
+}
+
 pub(crate) struct ComposeDeployOpts<'a> {
     pub(crate) docker_sock_path: &'a Path,
     pub(crate) allowed_volume_roots: &'a [PathBuf],
@@ -282,7 +398,7 @@ pub(crate) struct ComposeDeployOpts<'a> {
     pub(crate) allow_bind_mounts: bool,
     pub(crate) env_vars: &'a [DeployRuntimeEnvSecret],
     pub(crate) registries: &'a [EphemeralRegistryAuth],
-    pub(crate) timeout: Duration,
+    pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
 }
 
@@ -301,7 +417,7 @@ pub(crate) async fn deploy_compose_from_clone(
         allow_bind_mounts,
         env_vars,
         registries,
-        timeout,
+        deadline,
         secrets,
     } = opts;
     for reg in registries {
@@ -337,12 +453,18 @@ pub(crate) async fn deploy_compose_from_clone(
                     message: "AGENT_ALLOWED_VOLUME_ROOTS is empty".to_owned(),
                 }));
             }
-            let _jailed = validate_contained_path(
+            let jailed = validate_contained_path(
                 Path::new(src),
                 &allowed_roots,
                 "AGENT_ALLOWED_VOLUME_ROOTS",
             )
             .map_err(map_path_jail_err)?;
+            validate_safe_bind_source(&jailed.to_string_lossy()).map_err(|msg| {
+                Box::new(AgentResponse::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!("canonicalized bind source rejected: {msg}"),
+                })
+            })?;
         }
         Ok::<_, Box<AgentResponse>>(report)
     })
@@ -374,6 +496,7 @@ pub(crate) async fn deploy_compose_from_clone(
         ensure_dir_0700_no_symlink(&apps_dir, "AGENT_DEPLOY_APPS_DIR")?;
         let app_dir = apps_dir.join(&slug_owned);
         ensure_dir_0700_no_symlink(&app_dir, "AGENT_DEPLOY_APPS_DIR")?;
+        clean_dir_contents_no_symlinks(&app_dir)?;
         copy_tree_no_symlinks(&src_dir, &app_dir)?;
         let env_guard = TempEnvFileGuard::write_0600(&app_dir, &env_owned)?;
         let docker_cfg = if !regs_owned.is_empty() {
@@ -413,12 +536,13 @@ pub(crate) async fn deploy_compose_from_clone(
         ));
     }
 
+    let compose_budget = remaining_before_deadline(deadline, "docker compose")?;
     let out = run_command_bounded(
         docker_program(cfg),
         &args,
         &app_dir,
         &extra_env,
-        timeout,
+        compose_budget,
         cfg,
         Some(docker_sock_path),
     )
@@ -435,11 +559,25 @@ pub(crate) async fn deploy_compose_from_clone(
     Ok((out.success, out.exit_code, bounded, truncated))
 }
 
+fn clean_dir_contents_no_symlinks(dir: &Path) -> Result<(), Box<AgentResponse>> {
+    for entry in fs::read_dir(dir).map_err(|e| io_err("reading app deploy dir for cleanup", e))? {
+        let entry = entry.map_err(|e| io_err("iterating app deploy dir for cleanup", e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_err("stat stale entry", e))?;
+        if meta.file_type().is_symlink() || meta.is_file() {
+            fs::remove_file(&path).map_err(|e| io_err("removing stale file", e))?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| io_err("removing stale subdir", e))?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_tree_no_symlinks(src: &Path, dst: &Path) -> Result<(), Box<AgentResponse>> {
     for entry in fs::read_dir(src).map_err(|e| io_err("reading cloned repo dir", e))? {
         let entry = entry.map_err(|e| io_err("iterating cloned repo dir", e))?;
         let name = entry.file_name();
-        if name == ".git" {
+        if name == ".git" || name == ".env" {
             continue;
         }
         let s_path = entry.path();

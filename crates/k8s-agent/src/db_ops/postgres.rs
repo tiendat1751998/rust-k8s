@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 
 use crate::backup::exec_transport::{ExecLocation, ExecSpec, spawn_streaming_exec};
 use crate::config::db_ops::{
-    DB_OPS_CONNECT_TIMEOUT_SECS, DB_OPS_INSPECT_TIMEOUT, DB_OPS_QUERY_TIMEOUT, DEFAULT_PG_DUMP_BIN,
-    DEFAULT_PG_PORT, DEFAULT_PSQL_BIN,
+    DB_OPS_CONNECT_TIMEOUT_SECS, DB_OPS_INSPECT_MIN_REMAINING, DB_OPS_INSPECT_TIMEOUT,
+    DB_OPS_QUERY_TIMEOUT, DEFAULT_PG_DUMP_BIN, DEFAULT_PG_PORT, DEFAULT_PSQL_BIN,
 };
 use crate::docker_ops::truncate_utf8_bytes;
 
@@ -32,7 +32,7 @@ use super::staging::{
 use super::transport::{
     build_cleared_host_cmd, run_db_command_captured, terminate_db_child_and_reap,
 };
-use super::{DbExecCtx, elapsed_ms, internal_box, map_exec_err};
+use super::{DbExecCtx, elapsed_ms, enforce_query_output_frame_cap, internal_box, map_exec_err};
 
 /// Inherited libpq environment variables guaranteed never to leak into `psql` / `pg_dump` children.
 pub const INHERITED_PG_ENV_TO_CLEAR: &[&str] = &[
@@ -105,6 +105,24 @@ fn build_pg_env(
             Zeroizing::new("k8sagents-db-ops".to_owned()),
         ),
     ];
+    if ctx.target.access_mode == DbAccessMode::HostTcp
+        && let Some(ip) = ctx.resolved_ip
+    {
+        env.push(("PGHOSTADDR".to_owned(), Zeroizing::new(ip.to_string())));
+    } else if ctx.target.access_mode == DbAccessMode::DockerContainer {
+        // Neutralize every inherited container-side libpq / psql env var.
+        for (k, v) in [
+            ("PGHOSTADDR", ""),
+            ("PGPASSFILE", "/dev/null"),
+            ("PSQLRC", "/dev/null"),
+            ("PSQL_HISTORY", "/dev/null"),
+            ("PGSSLROOTCERT", ""),
+            ("PGSSLCERT", ""),
+            ("PGSSLKEY", ""),
+        ] {
+            env.push((k.to_owned(), Zeroizing::new(v.to_owned())));
+        }
+    }
     if let Some(ref u) = ctx.creds.username {
         env.push(("PGUSER".to_owned(), Zeroizing::new(u.clone())));
     }
@@ -113,14 +131,18 @@ fn build_pg_env(
             "PGPASSWORD".to_owned(),
             Zeroizing::new(p.expose_secret().to_owned()),
         ));
+    } else if ctx.target.access_mode == DbAccessMode::DockerContainer {
+        env.push(("PGPASSWORD".to_owned(), Zeroizing::new(String::new())));
     }
     if include_readonly_pgoptions {
         env.push((
             "PGOPTIONS".to_owned(),
             Zeroizing::new(format!(
-                "-c default_transaction_read_only=on -c statement_timeout={DB_PG_STATEMENT_TIMEOUT_MS} -c lock_timeout={DB_PG_LOCK_TIMEOUT_MS}"
+                "-c default_transaction_read_only=on -c standard_conforming_strings=on -c statement_timeout={DB_PG_STATEMENT_TIMEOUT_MS} -c lock_timeout={DB_PG_LOCK_TIMEOUT_MS}"
             )),
         ));
+    } else if ctx.target.access_mode == DbAccessMode::DockerContainer {
+        env.push(("PGOPTIONS".to_owned(), Zeroizing::new(String::new())));
     }
     env
 }
@@ -146,15 +168,17 @@ fn psql_pipe_args(sql: &str) -> Vec<String> {
 /// Inspects PostgreSQL version, DB size, connections, schemas, top tables, and redacted active queries.
 pub(crate) async fn inspect_postgres(ctx: &DbExecCtx<'_>) -> AgentResponse {
     let started = Instant::now();
+    let deadline = started + DB_OPS_INSPECT_TIMEOUT;
     let env = build_pg_env(ctx, true);
     let bin = psql_bin(ctx);
 
+    let rem = deadline.saturating_duration_since(Instant::now());
     let overview_out = match run_db_command_captured(
         ctx,
         bin,
         &psql_pipe_args(OVERVIEW_SQL),
         &env,
-        DB_OPS_INSPECT_TIMEOUT,
+        rem,
         MAX_DB_QUERY_OUTPUT_BYTES,
     )
     .await
@@ -174,53 +198,68 @@ pub(crate) async fn inspect_postgres(ctx: &DbExecCtx<'_>) -> AgentResponse {
             }
         };
 
-    let pg_schemas = match run_db_command_captured(
-        ctx,
-        bin,
-        &psql_pipe_args(SCHEMAS_SQL),
-        &env,
-        DB_OPS_INSPECT_TIMEOUT,
-        MAX_DB_QUERY_OUTPUT_BYTES,
-    )
-    .await
-    {
-        Ok(o) => o
-            .stdout
-            .lines()
-            .map(|l| l.trim_end_matches('\r').trim())
-            .filter(|l| !l.is_empty())
-            .take(MAX_DB_INSPECT_TABLES)
-            .map(|s| truncate_utf8_bytes(s, 128))
-            .collect(),
-        Err(_) => Vec::new(),
+    let rem_schemas = deadline.saturating_duration_since(Instant::now());
+    let pg_schemas = if rem_schemas >= DB_OPS_INSPECT_MIN_REMAINING {
+        match run_db_command_captured(
+            ctx,
+            bin,
+            &psql_pipe_args(SCHEMAS_SQL),
+            &env,
+            rem_schemas,
+            MAX_DB_QUERY_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(o) => o
+                .stdout
+                .lines()
+                .map(|l| l.trim_end_matches('\r').trim())
+                .filter(|l| !l.is_empty())
+                .take(MAX_DB_INSPECT_TABLES)
+                .map(|s| truncate_utf8_bytes(s, 128))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
-    let pg_tables = match run_db_command_captured(
-        ctx,
-        bin,
-        &psql_pipe_args(TABLES_SQL),
-        &env,
-        DB_OPS_INSPECT_TIMEOUT,
-        MAX_DB_QUERY_OUTPUT_BYTES,
-    )
-    .await
-    {
-        Ok(o) => parse_pg_tables(&o.stdout),
-        Err(_) => Vec::new(),
+    let rem_tables = deadline.saturating_duration_since(Instant::now());
+    let pg_tables = if rem_tables >= DB_OPS_INSPECT_MIN_REMAINING {
+        match run_db_command_captured(
+            ctx,
+            bin,
+            &psql_pipe_args(TABLES_SQL),
+            &env,
+            rem_tables,
+            MAX_DB_QUERY_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(o) => parse_pg_tables(&o.stdout),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
-    let pg_active_queries = match run_db_command_captured(
-        ctx,
-        bin,
-        &psql_pipe_args(QUERIES_SQL),
-        &env,
-        DB_OPS_INSPECT_TIMEOUT,
-        MAX_DB_QUERY_OUTPUT_BYTES,
-    )
-    .await
-    {
-        Ok(o) => parse_pg_active_queries(ctx, &o.stdout),
-        Err(_) => Vec::new(),
+    let rem_queries = deadline.saturating_duration_since(Instant::now());
+    let pg_active_queries = if rem_queries >= DB_OPS_INSPECT_MIN_REMAINING {
+        match run_db_command_captured(
+            ctx,
+            bin,
+            &psql_pipe_args(QUERIES_SQL),
+            &env,
+            rem_queries,
+            MAX_DB_QUERY_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(o) => parse_pg_active_queries(ctx, &o.stdout),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
 
     AgentResponse::DbInspectResult(Box::new(DbInspectSnapshot {
@@ -259,7 +298,7 @@ pub(crate) async fn query_postgres(ctx: &DbExecCtx<'_>, sql: &str) -> AgentRespo
     };
     let effective_sql = if validated.wrappable_in_subquery {
         format!(
-            "SELECT * FROM ({}) AS _k8sa_q LIMIT {}",
+            "SELECT * FROM (\n{}\n) AS _k8sa_q LIMIT {}",
             validated.cleaned_sql,
             MAX_DB_QUERY_ROWS + 1
         )
@@ -306,7 +345,7 @@ pub(crate) async fn query_postgres(ctx: &DbExecCtx<'_>, sql: &str) -> AgentRespo
         None
     };
 
-    AgentResponse::DbQueryResult(DbQueryOutput {
+    let mut result = DbQueryOutput {
         engine: DbEngine::Postgres,
         columns,
         rows,
@@ -314,7 +353,9 @@ pub(crate) async fn query_postgres(ctx: &DbExecCtx<'_>, sql: &str) -> AgentRespo
         raw_output,
         truncated,
         duration_ms: elapsed_ms(started),
-    })
+    };
+    enforce_query_output_frame_cap(&mut result);
+    AgentResponse::DbQueryResult(result)
 }
 
 /// Streams `pg_dump --no-owner --no-privileges --format=plain` into `0600` `.sql.gz` (`<= 16 MiB` compressed).
@@ -426,11 +467,6 @@ async fn stream_pg_dump_source(
         }
         DbAccessMode::HostTcp => {
             let mut cmd = build_cleared_host_cmd(ctx.cfg, bin, args, env);
-            for k in INHERITED_PG_ENV_TO_CLEAR {
-                if !env.iter().any(|(ek, _)| ek == k) {
-                    cmd.env_remove(k);
-                }
-            }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) if e.kind() == ErrorKind::NotFound => {

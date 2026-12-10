@@ -252,6 +252,12 @@ fn db_ops_config_is_fail_closed_clamps_bounds_and_rejects_imds_or_bad_dirs() {
         ("AGENT_DB_OPS_DUMP_TIMEOUT_SECS", "abc"),
         ("AGENT_DB_OPS_ALLOW_CIDRS", "169.254.169.254/32"),
         ("AGENT_DB_OPS_ALLOW_CIDRS", "169.254.0.0/16"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "64:ff9b::/96"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "64:ff9b:1::/48"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "2001::/32"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "2002::/16"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "::/96"),
+        ("AGENT_DB_OPS_ALLOW_CIDRS", "::ffff:0:0:0/96"),
     ] {
         let mut bad = base.clone();
         bad.push((k, v));
@@ -531,8 +537,10 @@ fn main() {{
     let sql = args.last().cloned().unwrap_or_default();
     let pgopt = env::var("PGOPTIONS").unwrap_or_default();
     let pgpass = env::var("PGPASSWORD").unwrap_or_default();
+    let pghost = env::var("PGHOST").unwrap_or_default();
+    let pghostaddr = env::var("PGHOSTADDR").unwrap_or_default();
     let mut f = OpenOptions::new().create(true).append(true).open(r"{}").unwrap();
-    writeln!(f, "ARGS={{}} || PGOPTIONS={{}} || HAS_PASS={{}}", args.join(" "), pgopt, !pgpass.is_empty()).unwrap();
+    writeln!(f, "ARGS={{}} || PGOPTIONS={{}} || PGHOST={{}} || PGHOSTADDR={{}} || HAS_PASS={{}}", args.join(" "), pgopt, pghost, pghostaddr, !pgpass.is_empty()).unwrap();
     if sql.contains("pg_database_size") {{
         println!("PostgreSQL 16.6 (Debian)|1048576|3|7");
     }} else if sql.contains("information_schema.schemata") {{
@@ -602,7 +610,7 @@ fn main() {{
                 redis_command: None,
                 redis_args: Vec::new(),
             })),
-            tx,
+            tx.clone(),
         )
         .await;
     match qry {
@@ -625,10 +633,38 @@ fn main() {{
         "PGPASSWORD must NEVER appear in argv"
     );
     assert!(audit.contains("default_transaction_read_only=on"));
+    assert!(audit.contains("standard_conforming_strings=on"));
     assert!(audit.contains("statement_timeout=5000"));
     assert!(audit.contains("lock_timeout=2000"));
     assert!(audit.contains("LIMIT 201"));
     assert!(audit.contains("HAS_PASS=true"));
+
+    // 3. Trailing `--` comment inside wrappable SELECT must not comment out closing `)` and pins PGHOSTADDR!
+    let comment_qry = dispatcher
+        .handle_command(
+            200,
+            AgentCommand::DbQuery(Box::new(DbQueryRequest {
+                target: pg_host_target("localhost"),
+                credentials: pg_creds(&pass),
+                sql: Some("SELECT id, name FROM users -- trailing comment".to_owned()),
+                redis_command: None,
+                redis_args: Vec::new(),
+            })),
+            tx,
+        )
+        .await;
+    assert!(matches!(comment_qry, AgentResponse::DbQueryResult(_)));
+    let audit_after = fs::read_to_string(&audit_file).unwrap();
+    assert!(
+        audit_after.contains(
+            "SELECT * FROM (\nSELECT id, name FROM users -- trailing comment\n) AS _k8sa_q LIMIT 201"
+        ),
+        "subquery wrap must use newlines around cleaned_sql: {audit_after}"
+    );
+    assert!(
+        audit_after.contains("PGHOST=localhost || PGHOSTADDR=127.0.0.1"),
+        "HostTcp must set PGHOST + pinned PGHOSTADDR: {audit_after}"
+    );
 }
 
 #[cfg(feature = "test-support")]
@@ -1025,6 +1061,20 @@ fn main() {{
             .iter()
             .any(|e| e == &format!("PGPASSWORD={pass}"))
     );
+    assert!(
+        st.records[0]
+            .env
+            .iter()
+            .any(|e| e == "PGPASSFILE=/dev/null")
+    );
+    assert!(st.records[0].env.iter().any(|e| e == "PSQLRC=/dev/null"));
+    assert!(
+        st.records[0]
+            .env
+            .iter()
+            .any(|e| e == "PSQL_HISTORY=/dev/null")
+    );
+    assert!(st.records[0].env.iter().any(|e| e == "PGHOSTADDR="));
     assert!(!st.records[0].cmd.iter().any(|a| a.contains(&pass)));
 }
 
@@ -1103,7 +1153,13 @@ async fn class2_fail_closed_network_isolation_sqli_redis_bounds_and_password_scr
     );
 
     // Non-loopback host_tcp blocked when allow_cidrs is empty; IMDS always blocked!
-    for bad_host in ["10.10.10.5", "169.254.169.254"] {
+    for bad_host in [
+        "10.10.10.5",
+        "169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "::ffff:0:0:169.254.169.254",
+        "2002:a9fe:a9fe::1",
+    ] {
         let resp = disp
             .handle_command(
                 21,
@@ -1164,6 +1220,10 @@ async fn class2_fail_closed_network_isolation_sqli_redis_bounds_and_password_scr
         "INSERT INTO t VALUES (1)",
         "SELECT * FROM t FOR UPDATE",
         "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN (\"analyze\") SELECT 1",
+        "EXPLAIN SELECT $é$'$é$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
+        "SELECT U&\"pg_read_\\0066ile\"('/etc/passwd')",
+        "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')",
     ] {
         let resp = disp
             .handle_command(
@@ -1472,12 +1532,12 @@ async fn class3_dump_abort_tunnel_disconnect_and_ttl_expiry_unlink_staged_files(
         "on_tunnel_disconnected must unlink every staged .gz dump"
     );
 
-    // 3. Staged TTL expiration evicts & unlinks expired file
+    // 3. Active delayed TTL sweep unlinks expired staged dump automatically (no manual evict call needed!)
     let ttl_disp = AgentDispatcher::from_config(&cfg).with_db_ops_overrides(
         None,
         Some(small_shim.to_string_lossy().into_owned()),
         None,
-        Some(Duration::from_millis(60)),
+        Some(Duration::from_millis(70)),
         None,
     );
     let id_ttl = Uuid::new_v4();
@@ -1498,12 +1558,11 @@ async fn class3_dump_abort_tunnel_disconnect_and_ttl_expiry_unlink_staged_files(
     assert!(matches!(p_ttl, AgentResponse::DbDumpPrepared(_)));
     assert_eq!(count_dir_files(&dump_dir), 1);
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    ttl_disp.evict_expired_db_dumps();
+    tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(
         count_dir_files(&dump_dir),
         0,
-        "expired staged dump must be unlinked on TTL sweep"
+        "expired staged dump must be unlinked actively by background TTL task"
     );
     let read_expired = ttl_disp
         .handle_command(
@@ -1523,4 +1582,84 @@ async fn class3_dump_abort_tunnel_disconnect_and_ttl_expiry_unlink_staged_files(
             ..
         }
     ));
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn class1_redis_sni_dns_pin_and_200_line_truncation() {
+    let tmp = TempDirGuard::new("m5_db_redis_remed");
+    let dump_dir = tmp.path().join("dumps");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&dump_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let audit = tmp.path().join("redis_sni.txt");
+    let shim = compile_rust_shim(
+        &bin_dir,
+        "fake_redis_sni",
+        &format!(
+            r#"
+use std::env;
+use std::fs;
+fn main() {{
+    let args: Vec<String> = env::args().skip(1).collect();
+    fs::write(r"{}", args.join(" ")).unwrap();
+    for i in 0..205 {{
+        println!("item_{{i}}");
+    }}
+}}
+"#,
+            audit.display()
+        ),
+    );
+    let cfg = agent_cfg_db_ops(&dump_dir, true, "");
+    let disp = AgentDispatcher::from_config(&cfg).with_db_ops_overrides(
+        None,
+        None,
+        Some(shim.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    let resp = disp
+        .handle_command(
+            40,
+            AgentCommand::DbQuery(Box::new(DbQueryRequest {
+                target: DbTargetSpec {
+                    engine: DbEngine::Redis,
+                    access_mode: DbAccessMode::HostTcp,
+                    container_name: None,
+                    host: Some("localhost".to_owned()),
+                    port: Some(6379),
+                    database: None,
+                    redis_db: Some(0),
+                    tls_mode: DbTlsMode::Tls,
+                },
+                credentials: DbConnectionCredentials::default(),
+                sql: None,
+                redis_command: Some(RedisReadOnlyCommand::SMembers),
+                redis_args: vec!["bigset".to_owned()],
+            })),
+            tx,
+        )
+        .await;
+    match resp {
+        AgentResponse::DbQueryResult(out) => {
+            assert_eq!(out.row_count, 200);
+            assert!(
+                out.truncated,
+                "exceeding 200 Redis lines must set truncated = true"
+            );
+        }
+        other => panic!("expected truncated Redis DbQueryResult, got {other:?}"),
+    }
+    let seen = fs::read_to_string(&audit).unwrap();
+    assert!(
+        seen.contains("-h 127.0.0.1"),
+        "HostTcp must pin resolved IP: {seen}"
+    );
+    assert!(
+        seen.contains("--tls --sni localhost"),
+        "TLS HostTcp must preserve SNI: {seen}"
+    );
 }

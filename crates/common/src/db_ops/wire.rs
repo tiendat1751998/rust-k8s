@@ -148,5 +148,63 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // Roundtrip + redaction for DbInspect
+        let target = DbTargetSpec {
+            engine: DbEngine::Postgres,
+            access_mode: DbAccessMode::DockerContainer,
+            container_name: Some("pg-primary".to_owned()),
+            host: None,
+            port: Some(5432),
+            database: Some("appdb".to_owned()),
+            redis_db: None,
+            tls_mode: DbTlsMode::Prefer,
+        };
+        let insp_cmd = AgentCommand::DbInspect(Box::new(DbInspectRequest {
+            target: target.clone(),
+            credentials: DbConnectionCredentials {
+                username: Some("readonly_user".to_owned()),
+                password: Some(SecretString::from(pw.clone())),
+            },
+        }));
+        assert!(!serde_json::to_string(&insp_cmd).unwrap().contains(&pw));
+        assert!(!format!("{insp_cmd:?}").contains(&pw));
+        let insp_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: Uuid::new_v4(),
+            cmd: insp_cmd,
+        })
+        .unwrap();
+        match insp_frame.decode_rpc_request().unwrap().cmd {
+            AgentCommand::DbInspect(req) => {
+                assert_eq!(req.credentials.password.unwrap().expose_secret(), pw);
+            }
+            other => panic!("unexpected inspect command: {other:?}"),
+        }
+
+        // Roundtrip + redaction for DbDumpPrepare
+        let dump_cmd = AgentCommand::DbDumpPrepare(Box::new(DbDumpPrepareRequest {
+            dump_id: Uuid::new_v4(),
+            target,
+            credentials: DbConnectionCredentials {
+                username: Some("readonly_user".to_owned()),
+                password: Some(SecretString::from(pw.clone())),
+            },
+            destination: crate::db_ops::DbDumpDestination::Download,
+            s3_uri: None,
+            timeout_secs: Some(60),
+        }));
+        assert!(!serde_json::to_string(&dump_cmd).unwrap().contains(&pw));
+        assert!(!format!("{dump_cmd:?}").contains(&pw));
+        let dump_frame = TunnelFrame::encode_rpc_request(&RpcRequest {
+            id: Uuid::new_v4(),
+            cmd: dump_cmd,
+        })
+        .unwrap();
+        match dump_frame.decode_rpc_request().unwrap().cmd {
+            AgentCommand::DbDumpPrepare(req) => {
+                assert_eq!(req.credentials.password.unwrap().expose_secret(), pw);
+            }
+            other => panic!("unexpected dump command: {other:?}"),
+        }
     }
 }

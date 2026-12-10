@@ -107,11 +107,13 @@ pub fn parse_rfc4180_csv(input: &str) -> (Vec<String>, Vec<Vec<Option<String>>>)
     if records.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let columns = records.remove(0).into_iter().take(256).collect();
+    let columns: Vec<String> = records.remove(0).into_iter().take(256).collect();
+    let max_cols = columns.len().max(1);
     let rows = records
         .into_iter()
         .map(|r| {
             r.into_iter()
+                .take(max_cols)
                 .map(|c| (!c.is_empty()).then_some(c))
                 .collect()
         })

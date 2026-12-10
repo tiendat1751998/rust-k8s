@@ -67,49 +67,47 @@ const FORBIDDEN_PG_KEYWORDS: &[&str] = &[
     "DECLARE",
     "CURSOR",
     "INTO",
+    "UESCAPE",
 ];
 
-const FORBIDDEN_PG_FUNCTIONS: &[&str] = &[
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_ls_logdir",
-    "pg_ls_waldir",
-    "pg_ls_archive_statusdir",
-    "pg_ls_tmpdir",
-    "pg_stat_file",
-    "lo_import",
-    "lo_export",
-    "lo_create",
-    "lo_unlink",
-    "lo_open",
-    "lo_put",
-    "lo_get",
-    "lo_from_bytea",
-    "dblink",
-    "dblink_exec",
-    "dblink_connect",
-    "dblink_connect_u",
-    "dblink_open",
-    "dblink_send_query",
-    "pg_terminate_backend",
-    "pg_cancel_backend",
-    "set_config",
-    "pg_reload_conf",
-    "pg_rotate_logfile",
-    "pg_switch_wal",
-    "pg_create_restore_point",
-    "pg_promote",
-    "pg_replication_origin_create",
-    "pg_advisory_lock",
-    "pg_advisory_xact_lock",
-    "pg_sleep",
-    "pg_sleep_for",
-    "pg_sleep_until",
-    "query_to_xml",
-    "table_to_xml",
-    "cursor_to_xml",
-];
+fn is_forbidden_pg_function(name_lower: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "pg_stat_file",
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "set_config",
+        "pg_reload_conf",
+        "pg_rotate_logfile",
+        "pg_switch_wal",
+        "pg_create_restore_point",
+        "pg_promote",
+        "pg_sleep",
+        "pg_sleep_for",
+        "pg_sleep_until",
+        "pg_start_backup",
+        "pg_stop_backup",
+        "pg_drop_replication_slot",
+        "pg_notify",
+        "crosstab",
+    ];
+    const PREFIXES: &[&str] = &[
+        "dblink",
+        "lo_",
+        "pg_read_",
+        "pg_ls_",
+        "pg_file_",
+        "pg_advisory_",
+        "pg_try_advisory_",
+        "pg_replication_",
+        "pg_logical_slot_",
+        "pg_backup_",
+        "pg_wal_replay_",
+    ];
+    EXACT.contains(&name_lower)
+        || PREFIXES.iter().any(|p| name_lower.starts_with(p))
+        || name_lower.contains("_to_xml")
+        || (name_lower.starts_with("pg_create_") && name_lower.ends_with("_replication_slot"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SqlTok {
@@ -165,13 +163,13 @@ pub fn validate_pg_readonly_sql(sql: &str) -> Result<ValidatedPgReadOnlySql, Dom
                     }
                 }
                 let lower = raw.to_ascii_lowercase();
-                if FORBIDDEN_PG_FUNCTIONS.contains(&lower.as_str()) {
+                if is_forbidden_pg_function(&lower) {
                     return Err(bad_in(format!("forbidden PostgreSQL function '{lower}'")));
                 }
             }
             SqlTok::QuotedIdent(raw) => {
                 let lower = raw.to_ascii_lowercase();
-                if FORBIDDEN_PG_FUNCTIONS.contains(&lower.as_str()) {
+                if is_forbidden_pg_function(&lower) {
                     return Err(bad_in(format!("forbidden PostgreSQL function '{lower}'")));
                 }
             }
@@ -222,6 +220,9 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
         if b == b'\\' {
             return Err(bad_in("psql backslash meta-commands are forbidden"));
         }
+        if matches!(b, b'u' | b'U') && bytes.get(i + 1) == Some(&b'&') {
+            return Err(bad_in("PostgreSQL Unicode escape syntax U& is forbidden"));
+        }
         let is_e_str = matches!(b, b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'');
         if b == b'\'' || is_e_str {
             i = skip_single_quoted(bytes, i, is_e_str)?;
@@ -235,7 +236,7 @@ fn lex_pg_sql(sql: &str) -> Result<(Vec<SqlTok>, Option<usize>), DomainError> {
             continue;
         }
         if b == b'$' {
-            if let Some((tag_end, tag)) = parse_dollar_tag(bytes, i) {
+            if let Some((tag_end, tag)) = parse_dollar_tag(bytes, i)? {
                 i = skip_dollar_quoted(bytes, tag_end, tag)?;
                 tokens.push(SqlTok::Other);
                 continue;
@@ -310,6 +311,11 @@ fn read_double_quoted(bytes: &[u8], start: usize) -> Result<(usize, String), Dom
     let mut i = start + 1;
     let mut ident = String::new();
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            return Err(bad_in(
+                "backslash escape inside quoted SQL identifier is forbidden",
+            ));
+        }
         if bytes[i] == b'"' {
             if bytes.get(i + 1) == Some(&b'"') {
                 ident.push('"');
@@ -324,26 +330,34 @@ fn read_double_quoted(bytes: &[u8], start: usize) -> Result<(usize, String), Dom
     Err(bad_in("unterminated double-quoted SQL identifier"))
 }
 
-fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<(usize, &[u8])> {
+fn parse_dollar_tag(bytes: &[u8], start: usize) -> Result<Option<(usize, &[u8])>, DomainError> {
     if bytes.get(start + 1) == Some(&b'$') {
-        return Some((start + 2, &bytes[start..start + 2]));
+        return Ok(Some((start + 2, &bytes[start..start + 2])));
     }
-    let first = *bytes.get(start + 1)?;
+    let Some(&first) = bytes.get(start + 1) else {
+        return Ok(None);
+    };
+    if first >= 0x80 {
+        return Err(bad_in("non-ASCII dollar-quote tag is forbidden"));
+    }
     if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
+        return Ok(None);
     }
     let mut j = start + 2;
     while j < bytes.len() && j - start <= 64 {
         let ch = bytes[j];
         if ch == b'$' {
-            return Some((j + 1, &bytes[start..=j]));
+            return Ok(Some((j + 1, &bytes[start..=j])));
+        }
+        if ch >= 0x80 {
+            return Err(bad_in("non-ASCII dollar-quote tag is forbidden"));
         }
         if !(ch.is_ascii_alphanumeric() || ch == b'_') {
-            return None;
+            return Ok(None);
         }
         j += 1;
     }
-    None
+    Ok(None)
 }
 
 fn skip_dollar_quoted(bytes: &[u8], start: usize, tag: &[u8]) -> Result<usize, DomainError> {
@@ -371,10 +385,13 @@ fn validate_explain_inner(rest: &[SqlTok]) -> Result<(), DomainError> {
                         break;
                     }
                 }
-                SqlTok::Ident(s)
+                SqlTok::Ident(s) | SqlTok::QuotedIdent(s)
                     if s.eq_ignore_ascii_case("ANALYZE") || s.eq_ignore_ascii_case("ANALYSE") =>
                 {
                     return Err(bad_in("EXPLAIN ANALYZE is forbidden"));
+                }
+                SqlTok::QuotedIdent(_) => {
+                    return Err(bad_in("quoted EXPLAIN option identifiers are forbidden"));
                 }
                 _ => {}
             }
@@ -382,7 +399,8 @@ fn validate_explain_inner(rest: &[SqlTok]) -> Result<(), DomainError> {
         }
     } else if matches!(
         rest.first(),
-        Some(SqlTok::Ident(s)) if s.eq_ignore_ascii_case("ANALYZE") || s.eq_ignore_ascii_case("ANALYSE")
+        Some(SqlTok::Ident(s) | SqlTok::QuotedIdent(s))
+            if s.eq_ignore_ascii_case("ANALYZE") || s.eq_ignore_ascii_case("ANALYSE")
     ) {
         return Err(bad_in("EXPLAIN ANALYZE is forbidden"));
     }
@@ -584,6 +602,24 @@ mod tests {
             "COPY t TO '/tmp/x'",
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN (ANALYZE) SELECT 1",
+            "EXPLAIN (\"analyze\") SELECT 1",
+            "EXPLAIN (\"analyse\" true) SELECT 1",
+            "EXPLAIN SELECT $é$'$é$; COMMIT; SET default_transaction_read_only = off; DROP TABLE users; -- '",
+            "SELECT $aé$test$aé$",
+            "SELECT U&\"pg_read_\\0066ile\"('/etc/passwd')",
+            "SELECT U&\"pg_read_!0066ile\" UESCAPE '!' ('/etc/passwd')",
+            "SELECT \"pg_read_\\0066ile\"('/etc/passwd')",
+            "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')",
+            "SELECT database_to_xml(true, false, '')",
+            "SELECT schema_to_xmlschema('public', true, false, '')",
+            "SELECT pg_file_write('/tmp/x', 'y', false)",
+            "SELECT pg_try_advisory_lock(1)",
+            "SELECT pg_notify('chan', 'msg')",
+            "SELECT crosstab('SELECT 1')",
+            "SELECT pg_create_physical_replication_slot('slot1')",
+            "SELECT pg_logical_slot_get_changes('slot1', NULL, NULL)",
+            "SELECT pg_backup_start('lbl')",
+            "SELECT pg_wal_replay_pause()",
             "SELECT pg_read_file('/etc/passwd')",
             "SELECT pg_catalog.\"pg_read_binary_file\"('/etc/shadow')",
             "SELECT pg_ls_dir('.')",

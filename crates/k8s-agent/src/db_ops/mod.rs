@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     AgentResponse, DbAccessMode, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest,
-    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbQueryRequest, DbTargetSpec, ErrorCode,
-    InStreamRedactor, IpCidr,
+    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbQueryOutput, DbQueryRequest,
+    DbTargetSpec, ErrorCode, InStreamRedactor, IpCidr, MAX_DB_OPS_RESPONSE_FRAME_BYTES,
 };
 use secrecy::ExposeSecret;
 use tokio::sync::Semaphore;
@@ -23,7 +23,9 @@ use uuid::Uuid;
 use crate::backup::aws_creds::AwsCredentialProvider;
 use crate::backup::s3_writer::{S3WriteOnlyClient, S3WriterConfig};
 use crate::config::AgentConfig;
-use crate::config::db_ops::{DB_DUMP_STAGED_TTL, DB_OPS_DNS_TIMEOUT, DbOpsConfig};
+use crate::config::db_ops::{
+    DB_DUMP_STAGED_TTL, DB_OPS_DNS_TIMEOUT, DEFAULT_PG_PORT, DEFAULT_REDIS_PORT, DbOpsConfig,
+};
 use crate::docker_ops::{DockerOps, truncate_utf8_bytes};
 
 use staging::StagedDumpManager;
@@ -105,14 +107,14 @@ impl DbOpsService {
                 message: err.to_string(),
             };
         }
-        let host = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(h) => h,
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
             Err(resp) => return *resp,
         };
         let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
             return internal_resp("db ops semaphore closed");
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => postgres::inspect_postgres(&ctx).await,
             DbEngine::Redis => redis::inspect_redis(&ctx).await,
@@ -129,14 +131,14 @@ impl DbOpsService {
                 message: err.to_string(),
             };
         }
-        let host = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(h) => h,
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
             Err(resp) => return *resp,
         };
         let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
             return internal_resp("db ops semaphore closed");
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => {
                 postgres::query_postgres(&ctx, req.sql.as_deref().unwrap_or("")).await
@@ -163,8 +165,8 @@ impl DbOpsService {
                 message: err.to_string(),
             };
         }
-        let host = match validate_db_target_network(&self.cfg, &req.target).await {
-            Ok(h) => h,
+        let (host, resolved_ip) = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(pair) => pair,
             Err(resp) => return *resp,
         };
         if req.destination == DbDumpDestination::S3 && self.build_s3_client().is_err() {
@@ -185,7 +187,7 @@ impl DbOpsService {
             Some(s) => Duration::from_secs(u64::from(s)).min(self.cfg.dump_timeout),
             None => self.cfg.dump_timeout,
         };
-        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host, resolved_ip);
         match req.target.engine {
             DbEngine::Postgres => postgres::dump_postgres(&ctx, &req, timeout, slot).await,
             DbEngine::Redis => redis::dump_redis(&ctx, &req, timeout, slot).await,
@@ -257,6 +259,22 @@ impl DbOpsService {
             message: "S3 writer is not configured on this agent".to_owned(),
         }))
     }
+
+    pub(crate) fn s3_secret_for_scrub(&self) -> Option<String> {
+        if let Some(ref static_cfg) = self.s3_writer {
+            let s = static_cfg.secret_access_key.expose_secret();
+            if s.len() >= MIN_SCRUB_LEN {
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(ref provider) = self.aws_creds
+            && let Some(s) = provider.config().expose_secret_key()
+            && s.len() >= MIN_SCRUB_LEN
+        {
+            return Some(s.to_owned());
+        }
+        None
+    }
 }
 
 pub(crate) struct DbExecCtx<'a> {
@@ -265,6 +283,7 @@ pub(crate) struct DbExecCtx<'a> {
     pub(crate) target: &'a DbTargetSpec,
     pub(crate) creds: &'a DbConnectionCredentials,
     pub(crate) effective_host: String,
+    pub(crate) resolved_ip: Option<IpAddr>,
     password_scrub: Option<String>,
 }
 
@@ -274,6 +293,7 @@ impl<'a> DbExecCtx<'a> {
         target: &'a DbTargetSpec,
         creds: &'a DbConnectionCredentials,
         effective_host: String,
+        resolved_ip: Option<IpAddr>,
     ) -> Self {
         let password_scrub = creds
             .password
@@ -286,6 +306,7 @@ impl<'a> DbExecCtx<'a> {
             target,
             creds,
             effective_host,
+            resolved_ip,
             password_scrub,
         }
     }
@@ -302,11 +323,13 @@ impl<'a> DbExecCtx<'a> {
 }
 
 /// Enforces loopback-only for `docker_container` and loopback-or-`AGENT_DB_OPS_ALLOW_CIDRS` (never IMDS) for `host_tcp`.
+/// Returns `(host_for_sni, pinned_ip)` so `host_tcp` pins TCP connections to validated IPs without breaking TLS SNI.
 pub(crate) async fn validate_db_target_network(
     cfg: &DbOpsConfig,
     target: &DbTargetSpec,
-) -> Result<String, Box<AgentResponse>> {
-    let loopback_str = IpAddr::V4(Ipv4Addr::LOCALHOST).to_string();
+) -> Result<(String, Option<IpAddr>), Box<AgentResponse>> {
+    let loopback_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_str = loopback_ip.to_string();
     match target.access_mode {
         DbAccessMode::DockerContainer => {
             if let Some(ref raw_host) = target.host {
@@ -323,9 +346,9 @@ pub(crate) async fn validate_db_target_network(
                             .to_owned(),
                     }));
                 }
-                return Ok(h.to_owned());
+                return Ok((h.to_owned(), None));
             }
-            Ok(loopback_str)
+            Ok((loopback_str, None))
         }
         DbAccessMode::HostTcp => {
             let raw = target
@@ -342,12 +365,16 @@ pub(crate) async fn validate_db_target_network(
             let clean = raw.trim_start_matches('[').trim_end_matches(']');
             if let Ok(ip) = clean.parse::<IpAddr>() {
                 check_db_tcp_ip(ip, &cfg.allow_cidrs)?;
-                return Ok(clean.to_owned());
+                return Ok((clean.to_owned(), Some(ip)));
             }
             if clean.eq_ignore_ascii_case("localhost") {
-                return Ok(loopback_str);
+                return Ok((clean.to_owned(), Some(loopback_ip)));
             }
-            let port = target.port.unwrap_or(5432);
+            let default_port = match target.engine {
+                DbEngine::Postgres => DEFAULT_PG_PORT,
+                DbEngine::Redis => DEFAULT_REDIS_PORT,
+            };
+            let port = target.port.unwrap_or(default_port);
             let addrs: Vec<SocketAddr> =
                 tokio::time::timeout(DB_OPS_DNS_TIMEOUT, tokio::net::lookup_host((clean, port)))
                     .await
@@ -373,7 +400,7 @@ pub(crate) async fn validate_db_target_network(
             for addr in &addrs {
                 check_db_tcp_ip(addr.ip(), &cfg.allow_cidrs)?;
             }
-            Ok(clean.to_owned())
+            Ok((clean.to_owned(), Some(addrs[0].ip())))
         }
     }
 }
@@ -397,12 +424,61 @@ fn is_never_allowed_db_ip(ip: IpAddr) -> bool {
             if v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
+            if v6.is_loopback() {
+                return false;
+            }
             if let Some(m) = v6.to_ipv4_mapped() {
                 return is_never_allowed_db_ip(IpAddr::V4(m));
             }
             let segs = v6.segments();
-            (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xfe00) == 0xfc00
+            // Deprecated IPv4-compatible ::/96 (excluding ::1) and SIIT ::ffff:0:0:0/96.
+            let is_compat_v4 = segs[0..6] == [0, 0, 0, 0, 0, 0];
+            let is_siit = segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_nat64_wkp = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            is_compat_v4
+                || is_siit
+                || is_link_local
+                || is_ula
+                || is_nat64_wkp
+                || is_nat64_local
+                || is_teredo
+                || is_6to4
+                || is_doc
         }
+    }
+}
+
+pub(crate) fn enforce_query_output_frame_cap(out: &mut DbQueryOutput) {
+    while serde_json::to_vec(out)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > MAX_DB_OPS_RESPONSE_FRAME_BYTES
+    {
+        out.truncated = true;
+        if let Some(ref mut raw) = out.raw_output
+            && raw.len() > 256
+        {
+            let next_len = raw.len() / 2;
+            *raw = truncate_utf8_bytes(raw, next_len);
+            continue;
+        }
+        if !out.rows.is_empty() {
+            let keep = out.rows.len() / 2;
+            out.rows.truncate(keep);
+            out.row_count = out.rows.len();
+            continue;
+        }
+        if let Some(ref mut raw) = out.raw_output {
+            raw.clear();
+            continue;
+        }
+        break;
     }
 }
 

@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -23,21 +23,46 @@ use super::process::{
     scrub_deploy_text,
 };
 
-/// Ephemeral `0700` clone directory that removes itself unconditionally on drop.
-pub(crate) struct TempCloneDir(PathBuf);
+/// Ephemeral `0700` clone directory cleaned up asynchronously on normal completion and via `Drop` on panic/cancel.
+pub(crate) struct TempCloneDir(Option<PathBuf>);
 
 impl TempCloneDir {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// Removes the ephemeral clone directory off the Tokio `current_thread` runtime.
+    pub(crate) async fn cleanup(mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(join_err) = tokio::task::spawn_blocking(move || {
+                if let Err(err) = fs::remove_dir_all(&path)
+                    && err.kind() != ErrorKind::NotFound
+                {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "async cleanup temp git clone dir failed"
+                    );
+                }
+            })
+            .await
+        {
+            tracing::debug!(error = %join_err, "async temp git clone cleanup join failed");
+        }
     }
 }
 
 impl Drop for TempCloneDir {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.0)
+        if let Some(path) = self.0.take()
+            && let Err(err) = fs::remove_dir_all(&path)
             && err.kind() != ErrorKind::NotFound
         {
-            tracing::debug!(path = %self.0.display(), error = %err, "cleanup temp git clone dir failed");
+            tracing::debug!(path = %path.display(), error = %err, "cleanup temp git clone dir failed");
         }
     }
 }
@@ -162,11 +187,25 @@ pub(crate) struct CloneRepoOpts<'a> {
     pub(crate) pinned_commit_sha: Option<&'a str>,
     pub(crate) deploy_username: Option<&'a str>,
     pub(crate) deploy_token: Option<&'a SecretString>,
-    pub(crate) timeout: Duration,
+    pub(crate) deadline: Instant,
     pub(crate) secrets: &'a [String],
 }
 
-/// Clones a validated Git repository with shell-free hardened flags, origin-pinned PAT, and timeout reap.
+pub(crate) fn remaining_before_deadline(
+    deadline: Instant,
+    step: &str,
+) -> Result<Duration, Box<AgentResponse>> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::UpstreamTimeout,
+            message: format!("deploy wall-time deadline exhausted before {step}"),
+        }));
+    }
+    Ok(rem)
+}
+
+/// Clones a validated Git repository with shell-free hardened flags, origin-pinned PAT, and shared deadline.
 pub(crate) async fn clone_repo_hardened(
     cfg: &GitDeployConfig,
     opts: CloneRepoOpts<'_>,
@@ -177,7 +216,7 @@ pub(crate) async fn clone_repo_hardened(
         pinned_commit_sha,
         deploy_username,
         deploy_token,
-        timeout,
+        deadline,
         secrets,
     } = opts;
     let target = validate_git_repo_url(cfg, repo_url).await?;
@@ -187,7 +226,7 @@ pub(crate) async fn clone_repo_hardened(
         ensure_dir_0700_no_symlink(&apps_dir, "AGENT_DEPLOY_APPS_DIR")?;
         let ephem = apps_dir.join(format!(".clone-{}", Uuid::new_v4()));
         ensure_dir_0700_no_symlink(&ephem, "AGENT_DEPLOY_APPS_DIR")?;
-        Ok::<TempCloneDir, Box<AgentResponse>>(TempCloneDir(ephem))
+        Ok::<TempCloneDir, Box<AgentResponse>>(TempCloneDir::new(ephem))
     })
     .await
     .map_err(|e| internal_err(format!("clone dir join failed: {e}")))??;
@@ -226,12 +265,13 @@ pub(crate) async fn clone_repo_hardened(
         allow_local_file,
     );
     let git_bin = git_program(cfg);
+    let clone_budget = remaining_before_deadline(deadline, "git clone")?;
     let clone_out = run_command_bounded(
         git_bin,
         &args,
         clone_parent.path(),
         &extra_env,
-        timeout,
+        clone_budget,
         cfg,
         None,
     )
@@ -262,12 +302,13 @@ pub(crate) async fn clone_repo_hardened(
             sha.to_owned(),
         ]);
         let co_env = build_git_env(cfg, clone_parent.path(), None, None, None, allow_local_file);
+        let co_budget = remaining_before_deadline(deadline, "git checkout")?;
         let co_out = run_command_bounded(
             git_bin,
             &co_args,
             clone_parent.path(),
             &co_env,
-            timeout,
+            co_budget,
             cfg,
             None,
         )
@@ -298,12 +339,13 @@ pub(crate) async fn clone_repo_hardened(
         "HEAD".to_owned(),
     ]);
     let rev_env = build_git_env(cfg, clone_parent.path(), None, None, None, allow_local_file);
+    let rev_budget = remaining_before_deadline(deadline, "git rev-parse")?;
     let rev_out = run_command_bounded(
         git_bin,
         &rev_args,
         clone_parent.path(),
         &rev_env,
-        timeout,
+        rev_budget,
         cfg,
         None,
     )
@@ -355,6 +397,8 @@ fn hardened_git_base_args(allow_local_file: bool) -> Vec<String> {
         proto_rule.to_owned(),
         "-c".to_owned(),
         "http.followRedirects=false".to_owned(),
+        "-c".to_owned(),
+        "http.sslVerify=true".to_owned(),
     ]
 }
 

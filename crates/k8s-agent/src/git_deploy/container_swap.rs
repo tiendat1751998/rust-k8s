@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 use crate::docker_ops::DockerOps;
 
+use super::process::scrub_deploy_text;
+
 /// Parameters for zero-downtime replacement of `k8sagents-app-<slug>` container.
 pub(crate) struct AppSwapParams<'a> {
     pub(crate) slug: &'a str,
@@ -12,8 +14,10 @@ pub(crate) struct AppSwapParams<'a> {
     pub(crate) image_tag: &'a str,
     pub(crate) env_vars: &'a [DeployRuntimeEnvSecret],
     pub(crate) preserve_existing_env_if_empty: bool,
+    pub(crate) preserve_existing_ports_if_none: bool,
     pub(crate) target_port: Option<u16>,
     pub(crate) host_port: Option<u16>,
+    pub(crate) secrets: &'a [String],
 }
 
 pub(crate) struct AppSwapFailure {
@@ -37,7 +41,7 @@ pub(crate) async fn swap_app_container_zero_downtime(
         ContainerStateStatusEnum, HostConfig, PortBinding, PortMap, RestartPolicy,
         RestartPolicyNameEnum,
     };
-    use common::{DEPLOY_IMAGE_PREFIX, InStreamRedactor};
+    use common::DEPLOY_IMAGE_PREFIX;
     use secrecy::ExposeSecret;
 
     use crate::config::git_deploy::GIT_DEPLOY_STOP_TIMEOUT_SECS;
@@ -57,7 +61,10 @@ pub(crate) async fn swap_app_container_zero_downtime(
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
             return Err(AppSwapFailure {
-                reason: format!("target image '{}' unavailable: {err}", params.image_tag),
+                reason: scrub_deploy_text(
+                    &format!("target image '{}' unavailable: {err}", params.image_tag),
+                    params.secrets,
+                ),
                 rolled_back: false,
             });
         }
@@ -82,7 +89,10 @@ pub(crate) async fn swap_app_container_zero_downtime(
         })) => None,
         Ok(Err(err)) => {
             return Err(AppSwapFailure {
-                reason: format!("inspect existing container failed: {err}"),
+                reason: scrub_deploy_text(
+                    &format!("inspect existing container failed: {err}"),
+                    params.secrets,
+                ),
                 rolled_back: false,
             });
         }
@@ -121,7 +131,7 @@ pub(crate) async fn swap_app_container_zero_downtime(
                 }]),
             );
         }
-    } else if params.preserve_existing_env_if_empty
+    } else if params.preserve_existing_ports_if_none
         && let Some(ref old) = existing
         && let Some(old_pb) = old
             .host_config
@@ -200,7 +210,10 @@ pub(crate) async fn swap_app_container_zero_downtime(
                 })) => {}
                 Ok(Err(err)) => {
                     return Err(AppSwapFailure {
-                        reason: format!("stop existing container failed: {err}"),
+                        reason: scrub_deploy_text(
+                            &format!("stop existing container failed: {err}"),
+                            params.secrets,
+                        ),
                         rolled_back: false,
                     });
                 }
@@ -226,18 +239,24 @@ pub(crate) async fn swap_app_container_zero_downtime(
         .map_err(|_| "rename timed out".to_owned())
         .and_then(|r| r.map_err(|e| e.to_string()))
         {
-            if was_running
-                && let Err(restart_err) = tokio::time::timeout(
-                    DOCKER_TIMEOUT,
-                    docker.start_container(&old_id, None::<StartContainerOptions<String>>),
+            let rolled_back = if was_running {
+                matches!(
+                    tokio::time::timeout(
+                        DOCKER_TIMEOUT,
+                        docker.start_container(&old_id, None::<StartContainerOptions<String>>),
+                    )
+                    .await,
+                    Ok(Ok(()))
                 )
-                .await
-            {
-                tracing::debug!(error = %restart_err, "rollback restart timed out after rename failure");
-            }
+            } else {
+                true
+            };
             return Err(AppSwapFailure {
-                reason: format!("rename backup container failed: {err}"),
-                rolled_back: true,
+                reason: scrub_deploy_text(
+                    &format!("rename backup container failed: {err}"),
+                    params.secrets,
+                ),
+                rolled_back,
             });
         }
         Some((old_id, was_running))
@@ -373,7 +392,7 @@ pub(crate) async fn swap_app_container_zero_downtime(
                 rolled_back = renamed_ok && started_ok;
             }
             Err(AppSwapFailure {
-                reason: InStreamRedactor::redact_str(&reason),
+                reason: scrub_deploy_text(&reason, params.secrets),
                 rolled_back,
             })
         }
@@ -391,19 +410,25 @@ pub(crate) async fn swap_app_container_zero_downtime(
         image_tag,
         env_vars,
         preserve_existing_env_if_empty,
+        preserve_existing_ports_if_none,
         target_port,
         host_port,
+        secrets,
     } = params;
     let _ = (
         release_id,
         env_vars.len(),
         preserve_existing_env_if_empty,
+        preserve_existing_ports_if_none,
         target_port,
         host_port,
     );
     Err(AppSwapFailure {
-        reason: format!(
-            "RUNTIME_UNAVAILABLE: Docker daemon is not available on this platform to swap '{slug}' ({image_tag})"
+        reason: scrub_deploy_text(
+            &format!(
+                "RUNTIME_UNAVAILABLE: Docker daemon is not available on this platform to swap '{slug}' ({image_tag})"
+            ),
+            secrets,
         ),
         rolled_back: false,
     })

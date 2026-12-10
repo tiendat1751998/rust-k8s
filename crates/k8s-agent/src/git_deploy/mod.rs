@@ -34,7 +34,7 @@ struct ClonedBuildCtx<'a> {
     commit_sha: &'a str,
     clone_log: &'a str,
     clone_trunc: bool,
-    timeout: Duration,
+    deadline: Instant,
     secrets: &'a [String],
     started: Instant,
 }
@@ -118,7 +118,7 @@ impl GitDeployService {
         };
 
         let started = Instant::now();
-        let timeout = self.effective_timeout(req.timeout_secs);
+        let deadline = started + self.effective_timeout(req.timeout_secs);
         let secrets = collect_deploy_secrets(
             req.deploy_username.as_deref(),
             req.deploy_token.as_ref(),
@@ -134,7 +134,7 @@ impl GitDeployService {
                 pinned_commit_sha: req.pinned_commit_sha.as_deref(),
                 deploy_username: req.deploy_username.as_deref(),
                 deploy_token: req.deploy_token.as_ref(),
-                timeout,
+                deadline,
                 secrets: &secrets,
             },
         )
@@ -151,7 +151,7 @@ impl GitDeployService {
             commit_sha: &commit_sha,
             clone_log: &cloned.clone_log,
             clone_trunc: cloned.truncated,
-            timeout,
+            deadline,
             secrets: &secrets,
             started,
         };
@@ -164,7 +164,7 @@ impl GitDeployService {
             },
         };
 
-        drop(cloned);
+        cloned.dir.cleanup().await;
         if let AgentResponse::GitDeployResult(res) = &mut outcome {
             enforce_outcome_frame_cap(res);
         }
@@ -209,7 +209,7 @@ impl GitDeployService {
                 context_abs: &ctx_abs,
                 build_args: &req.build_args,
                 registries: &req.registries,
-                timeout: ctx.timeout,
+                deadline: ctx.deadline,
                 secrets: ctx.secrets,
             },
         )
@@ -248,8 +248,10 @@ impl GitDeployService {
                 image_tag: &image_tag,
                 env_vars: &req.env_vars,
                 preserve_existing_env_if_empty: false,
+                preserve_existing_ports_if_none: false,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                secrets: ctx.secrets,
             },
         )
         .await
@@ -320,7 +322,7 @@ impl GitDeployService {
                 allow_bind_mounts: req.allow_bind_mounts,
                 env_vars: &req.env_vars,
                 registries: &req.registries,
-                timeout: ctx.timeout,
+                deadline: ctx.deadline,
                 secrets: ctx.secrets,
             },
         )
@@ -378,6 +380,7 @@ impl GitDeployService {
         };
 
         let started = Instant::now();
+        let secrets = collect_deploy_secrets(None, None, &req.env_vars, &[]);
         match swap_app_container_zero_downtime(
             &self.docker,
             AppSwapParams {
@@ -386,8 +389,10 @@ impl GitDeployService {
                 image_tag: &req.image_tag,
                 env_vars: &req.env_vars,
                 preserve_existing_env_if_empty: !req.replace_env,
+                preserve_existing_ports_if_none: true,
                 target_port: req.target_port,
                 host_port: req.host_port,
+                secrets: &secrets,
             },
         )
         .await
@@ -443,7 +448,7 @@ impl GitDeployService {
         };
 
         let started = Instant::now();
-        let timeout = self.effective_timeout(req.timeout_secs);
+        let deadline = started + self.effective_timeout(req.timeout_secs);
         let secrets = collect_deploy_secrets(
             req.deploy_username.as_deref(),
             req.deploy_token.as_ref(),
@@ -459,7 +464,7 @@ impl GitDeployService {
                 pinned_commit_sha: req.pinned_commit_sha.as_deref(),
                 deploy_username: req.deploy_username.as_deref(),
                 deploy_token: req.deploy_token.as_ref(),
-                timeout,
+                deadline,
                 secrets: &secrets,
             },
         )
@@ -477,7 +482,7 @@ impl GitDeployService {
         })
         .await;
         let commit_sha = cloned.commit_sha.clone();
-        drop(cloned);
+        cloned.dir.cleanup().await;
 
         let manifest_yaml = match read_res {
             Ok(Ok(y)) => y,

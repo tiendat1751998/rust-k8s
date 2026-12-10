@@ -1460,6 +1460,44 @@ async fn a6_client_ip_x_real_ip_fallback_honors_trusted_cidrs_and_rejects_untrus
             "trusted headers={headers:?}"
         );
     }
+
+    // Class 2 (Adversarial): Non-ASCII obs-text X-Forwarded-For MUST fail closed to peer_ip
+    // and NEVER fall back to attacker-supplied X-Real-IP!
+    let non_ascii_xff = reqwest::header::HeaderValue::from_bytes(b"\x80, 198.51.100.99").unwrap();
+    let body_non_ascii_xff: Value = client
+        .get(format!("http://{addr_trusted}/test-ip"))
+        .header("x-forwarded-for", non_ascii_xff)
+        .header("x-real-ip", "203.0.113.5")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_non_ascii_xff["ip"].as_str(),
+        Some("127.0.0.1"),
+        "non-ASCII X-Forwarded-For must fail closed to peer_ip and never fall back to X-Real-IP"
+    );
+
+    // Non-ASCII X-Real-IP must also fail closed to peer_ip even alongside a valid XFF header.
+    let non_ascii_real = reqwest::header::HeaderValue::from_bytes(b"\x80").unwrap();
+    let body_non_ascii_real: Value = client
+        .get(format!("http://{addr_trusted}/test-ip"))
+        .header("x-forwarded-for", "203.0.113.10")
+        .header("x-real-ip", non_ascii_real)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_non_ascii_real["ip"].as_str(),
+        Some("127.0.0.1"),
+        "non-ASCII X-Real-IP must fail closed to peer_ip"
+    );
+
     state_trusted.shutdown.cancel();
     let _ = handle_trusted.await;
 

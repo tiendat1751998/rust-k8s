@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use common::{ErrorCode, GovernanceMode, IpCidr, UserId, WorkspaceId};
 use serde::Serialize;
@@ -66,6 +67,33 @@ pub fn resolve_client_ip(
     resolve_client_ip_with_real_ip(peer_ip, xff_headers, None, trusted_proxies)
 }
 
+/// Extracts forwarded IP headers fail-closed from [`HeaderMap`]: any non-ASCII `X-Forwarded-For`
+/// or `X-Real-IP` header, or duplicate `X-Real-IP` headers, immediately return `peer_ip`.
+pub fn resolve_client_ip_from_headers(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpCidr],
+) -> Option<IpAddr> {
+    let mut xff_vals = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(s) = val.to_str() else {
+            return peer_ip;
+        };
+        xff_vals.push(s);
+    }
+    let mut x_real_ip: Option<&str> = None;
+    for val in headers.get_all("x-real-ip") {
+        let Ok(s) = val.to_str() else {
+            return peer_ip;
+        };
+        if x_real_ip.is_some() {
+            return peer_ip;
+        }
+        x_real_ip = Some(s);
+    }
+    resolve_client_ip_with_real_ip(peer_ip, &xff_vals, x_real_ip, trusted_proxies)
+}
+
 /// Optional remote client IP extractor supporting trusted proxies (`TRUSTED_PROXY_CIDRS`) and `oneshot` tests.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientIp(pub Option<IpAddr>);
@@ -81,22 +109,9 @@ impl FromRequestParts<AppState> for ClientIp {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
-        let xff_vals: Vec<&str> = parts
-            .headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        let real_ip_hdrs: Vec<_> = parts.headers.get_all("x-real-ip").iter().collect();
-        let x_real_ip = if real_ip_hdrs.len() == 1 {
-            real_ip_hdrs[0].to_str().ok()
-        } else {
-            None
-        };
-        Ok(Self(resolve_client_ip_with_real_ip(
+        Ok(Self(resolve_client_ip_from_headers(
             peer_ip,
-            &xff_vals,
-            x_real_ip,
+            &parts.headers,
             &state.config.trusted_proxy_cidrs,
         )))
     }
@@ -337,6 +352,52 @@ mod tests {
         assert_eq!(
             resolve_client_ip_with_real_ip(None, &[], Some("203.0.113.11"), &trusted),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_client_ip_from_headers_fails_closed_on_non_ascii_or_duplicate_headers() {
+        use axum::http::HeaderValue;
+
+        let trusted = vec![IpCidr::parse("127.0.0.1/32").unwrap()];
+        let peer_ok = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // Non-ASCII obs-text XFF MUST fail closed to peer_ip and NEVER fall back to X-Real-IP.
+        let mut h_non_ascii_xff = HeaderMap::new();
+        h_non_ascii_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80, 198.51.100.99").unwrap(),
+        );
+        h_non_ascii_xff.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        assert_eq!(
+            resolve_client_ip_from_headers(peer_ok, &h_non_ascii_xff, &trusted),
+            peer_ok
+        );
+
+        // Non-ASCII X-Real-IP fails closed to peer_ip even when valid XFF is present.
+        let mut h_non_ascii_real = HeaderMap::new();
+        h_non_ascii_real.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.44"));
+        h_non_ascii_real.insert("x-real-ip", HeaderValue::from_bytes(b"\x80").unwrap());
+        assert_eq!(
+            resolve_client_ip_from_headers(peer_ok, &h_non_ascii_real, &trusted),
+            peer_ok
+        );
+
+        // Duplicate X-Real-IP headers fail closed to peer_ip.
+        let mut h_dup_real = HeaderMap::new();
+        h_dup_real.append("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        h_dup_real.append("x-real-ip", HeaderValue::from_static("203.0.113.6"));
+        assert_eq!(
+            resolve_client_ip_from_headers(peer_ok, &h_dup_real, &trusted),
+            peer_ok
+        );
+
+        // Valid single X-Real-IP without XFF resolves cleanly.
+        let mut h_valid_real = HeaderMap::new();
+        h_valid_real.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        assert_eq!(
+            resolve_client_ip_from_headers(peer_ok, &h_valid_real, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
         );
     }
 }

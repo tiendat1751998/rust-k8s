@@ -100,6 +100,8 @@ function makeHost(overrides: Partial<HostSummaryDto> = {}): HostSummaryDto {
       swarm_active: false,
       k8s_available: true,
       region: 'ap-southeast-1',
+      topology: { zone: 'az-1', nested: { rack: 'r4' } },
+      mounts: [{ path: '/var/lib/docker' }],
     },
     tunnel_connected: true,
     tunnel_rtt_ms: 12,
@@ -288,6 +290,9 @@ describe('Stage 6 Track 2 — Wave 2D Drawers, Modals & Views', () => {
     expect(caps).toContain('Swarm');
     expect(caps).toContain('K8s');
     expect(text).toContain('ap-southeast-1');
+    expect(text).not.toContain('[object Object]');
+    expect(text).toContain('rack');
+    expect(text).toContain('/var/lib/docker');
     wrap.unmount();
   });
 
@@ -658,16 +663,38 @@ describe('Stage 6 Track 2 — Wave 2D Drawers, Modals & Views', () => {
   });
 
   it('Class 2 & 3 (AC 8): HelmChartDeployModal Upgrade prefetches values (JSON->YAML fallback), warns on masked "***" secrets, aborts stale fetches on rapid switch, and preserves user edits', async () => {
-    // Pure-TS formatter + masked detector unit checks
+    // Pure-TS formatter + masked detector unit checks (including depth-16 boundary & non-finite numbers)
     const formatted = formatHelmValuesAsYaml({
       replicaCount: 3,
+      limit: Number.POSITIVE_INFINITY,
+      badNum: Number.NaN,
       auth: { password: '***', enabled: true },
       tags: ['prod', 'eu'],
     });
     expect(formatted).toContain('replicaCount: 3');
+    expect(formatted).toContain('limit: null');
+    expect(formatted).toContain('badNum: null');
     expect(formatted).toContain('password: "***"');
     expect(detectMaskedHelmValuesYaml(formatted)).toBe(true);
     expect(detectMaskedHelmValuesYaml('replicaCount: 3\nauth:\n  enabled: true\n')).toBe(false);
+
+    // Depth-16 boundary: nested object value (depth=16) and array element object (depth=16) stay indented & intact
+    let deepObj: Record<string, unknown> = { leafObj: { secretKey: 'kept-value' } };
+    for (let d = 14; d >= 0; d -= 1) {
+      deepObj = { [`l${d}`]: deepObj };
+    }
+    const deepObjYaml = formatHelmValuesAsYaml(deepObj);
+    const leafObjLine = deepObjYaml.split('\n').find((line) => line.includes('secretKey'));
+    expect(leafObjLine).toBe(`${' '.repeat(32)}{"secretKey":"kept-value"}`);
+
+    // Array sits at depth=15 (indent=30) so its object item hits depth=16 (indent=32) inside rendered.slice(indent+2)
+    let deepArrRoot: Record<string, unknown> = { items: [{ alpha: 'one', beta: 'two' }] };
+    for (let d = 13; d >= 0; d -= 1) {
+      deepArrRoot = { [`a${d}`]: deepArrRoot };
+    }
+    const deepArrYaml = formatHelmValuesAsYaml(deepArrRoot);
+    const arrItemLine = deepArrYaml.split('\n').find((line) => line.includes('alpha'));
+    expect(arrItemLine).toBe(`${' '.repeat(30)}- {"alpha":"one","beta":"two"}`);
 
     useAuthStore().setSession('jwt-solo', makeProfile());
     useAppStore();

@@ -398,8 +398,9 @@ const MAX_YAML_FORMAT_DEPTH = 16;
 
 function formatYamlScalar(value: unknown): string {
   if (value === null || value === undefined) return 'null';
-  if (typeof value === 'boolean' || typeof value === 'number') {
-    return Number.isNaN(value) ? 'null' : String(value);
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : 'null';
   }
   const str = String(value);
   if (!str || YAML_SPECIAL_SCALAR_RE.test(str) || YAML_UNSAFE_CHARS_RE.test(str)) {
@@ -415,10 +416,10 @@ function formatYamlKey(key: string): string {
 }
 
 function renderYamlNode(value: unknown, indent: number, depth: number): string {
-  if (depth >= MAX_YAML_FORMAT_DEPTH) return JSON.stringify(value);
   const pad = ' '.repeat(indent);
+  if (depth >= MAX_YAML_FORMAT_DEPTH) return `${pad}${JSON.stringify(value) ?? 'null'}`;
   if (Array.isArray(value)) {
-    if (value.length === 0) return '[]';
+    if (value.length === 0) return `${pad}[]`;
     return value
       .map((item) => {
         if (item !== null && typeof item === 'object') {
@@ -438,7 +439,7 @@ function renderYamlNode(value: unknown, indent: number, depth: number): string {
   }
   if (value !== null && typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>);
-    if (entries.length === 0) return '{}';
+    if (entries.length === 0) return `${pad}{}`;
     return entries
       .map(([k, v]) => {
         const keyStr = formatYamlKey(k);

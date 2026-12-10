@@ -956,7 +956,7 @@ onUnmounted(() => {
 .modal-title { font-size: var(--text-title-sm); font-weight: 600; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
 .deep-tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
-.deep-body { display: flex; flex-direction: column; gap: 12px; height: min(60vh, 560px); min-height: 420px; overflow-y: auto; padding-right: 2px; }
+.deep-body { display: flex; flex-direction: column; gap: 12px; height: min(60vh, 560px); min-height: min(420px, 55vh); overflow-y: auto; padding-right: 2px; }
 .skeleton-stack { display: flex; flex-direction: column; gap: 10px; }
 .spec-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
 .spec-tile, .panel-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: var(--rounded-lg); background-color: var(--surface-2); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-card-specular); }

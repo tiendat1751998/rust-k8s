@@ -405,12 +405,12 @@ onUnmounted(() => {
 .sys-toolbar, .journal-head { justify-content: space-between; }
 .sys-search { width: min(280px, 100%); }
 .sys-skeleton { display: flex; flex-direction: column; gap: 8px; }
-.systemd-table { table-layout: fixed; width: 100%; min-width: 680px; }
+.systemd-table { table-layout: fixed; width: 100%; min-width: 740px; }
 .systemd-table th, .systemd-table td { padding: 8px 10px; vertical-align: middle; }
 .systemd-table .col-unit { width: auto; }
-.systemd-table .col-state { width: 132px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.systemd-table .col-load { width: 78px; white-space: nowrap; }
-.systemd-table .col-actions { width: 236px; white-space: nowrap; }
+.systemd-table .col-state { width: 164px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.systemd-table .col-load { width: 80px; white-space: nowrap; }
+.systemd-table .col-actions { width: 268px; white-space: nowrap; }
 .unit-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; }
 .unit-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
 .unit-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -420,4 +420,8 @@ onUnmounted(() => {
 .journal-pre { margin: 0; padding: 8px 10px; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .redacted-chip { display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: var(--rounded-sm); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: 11px; font-weight: 600; }
 .sub-copy { font-size: 11px; color: var(--text-muted); }
+@media (max-width: 767.98px) {
+  .systemd-table { min-width: 800px; }
+  .systemd-table .col-actions { width: 312px; }
+}
 </style>

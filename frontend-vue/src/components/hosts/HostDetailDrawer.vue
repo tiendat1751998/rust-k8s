@@ -225,14 +225,39 @@ function formatMetadataKey(raw: string): string {
     .join(' ');
 }
 
+const MAX_METADATA_VALUE_LEN = 140;
+
+function truncateMetadataText(raw: string): string {
+  return raw.length > MAX_METADATA_VALUE_LEN
+    ? `${raw.slice(0, MAX_METADATA_VALUE_LEN - 1)}…`
+    : raw;
+}
+
+function formatCompactValue(v: unknown): string {
+  if (v === null || v === undefined) return '--';
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  if (typeof v === 'string' || typeof v === 'number') return String(v);
+  try {
+    return JSON.stringify(v) ?? '--';
+  } catch {
+    return '[unserializable]';
+  }
+}
+
 function formatMetadataValue(value: unknown): string {
   if (value === null || value === undefined) return '--';
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'string' || typeof value === 'number') return String(value);
-  if (Array.isArray(value)) return value.map((v) => String(v)).join(', ');
-  return Object.entries(value as Record<string, unknown>)
-    .map(([k, v]) => `${k}=${String(v)}`)
-    .join(', ');
+  if (typeof value === 'string' || typeof value === 'number') {
+    return truncateMetadataText(String(value));
+  }
+  if (Array.isArray(value)) {
+    return truncateMetadataText(value.map((v) => formatCompactValue(v)).join(', '));
+  }
+  return truncateMetadataText(
+    Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => `${k}=${formatCompactValue(v)}`)
+      .join(', '),
+  );
 }
 
 const hostEndpointBadge = computed<{ label: string; cls: string }>(() => {

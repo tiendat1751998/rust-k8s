@@ -2,37 +2,37 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
-#[cfg(unix)]
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use chrono::Utc;
 use common::{
-    AgentResponse, ErrorCode, HostDiskIoDto, HostListeningPortDto, HostNicTelemetryDto,
+    AgentResponse, ErrorCode, HostDeepTelemetrySnapshot, HostDiskIoDto, HostListeningPortDto,
+    HostMountTelemetryDto, HostNicTelemetryDto, HostProcessTelemetryDto, InStreamRedactor,
     InspectHostDeepTelemetryRequest, ListeningProto, MAX_TELEMETRY_CORES, MAX_TELEMETRY_DISK_IO,
     MAX_TELEMETRY_LISTENING_PORTS, MAX_TELEMETRY_MOUNTS, MAX_TELEMETRY_NICS,
 };
 #[cfg(unix)]
-use common::{
-    HostDeepTelemetrySnapshot, HostMountTelemetryDto, HostProcessTelemetryDto, HostThermalZoneDto,
-    InStreamRedactor, MAX_HOST_TELEMETRY_PROCESS_LIMIT, MAX_TELEMETRY_THERMAL_ZONES,
+use common::{HostThermalZoneDto, MAX_HOST_TELEMETRY_PROCESS_LIMIT, MAX_TELEMETRY_THERMAL_ZONES};
+#[cfg(unix)]
+use futures_util::stream::{self, StreamExt};
+
+use crate::config::host_telemetry::{
+    CPU_COLD_SAMPLE_WINDOW, MAX_CACHED_PIDS, MAX_FD_SCAN_PROCS, MAX_FDS_PER_PROC,
+    PREV_SAMPLE_MAX_AGE, PREV_SAMPLE_MIN_AGE,
 };
-
+#[cfg(unix)]
+use crate::config::host_telemetry::{
+    HOST_SNAPSHOT_TIMEOUT, NETWORK_MOUNT_PROBE_CONCURRENCY, NETWORK_MOUNT_STATVFS_TIMEOUT,
+};
 use crate::docker_ops::DockerOps;
-use crate::telemetry_proc::{CpuJiffies, compute_cpu_pct};
+use crate::host_ops::{parse_os_release, parse_proc_uptime};
+use crate::telemetry_proc::{CpuJiffies, compute_cpu_pct, parse_proc_stat_cpu};
 
-#[cfg(unix)]
-const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(60); // hardcode-allow: fixed two-sample /proc/stat CPU delta window
-#[cfg(unix)]
-const HOST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8); // hardcode-allow: bounded Linux /proc + statvfs snapshot timeout
-#[cfg(unix)]
 const MAX_CMDLINE_BYTES: usize = 1024;
 const SECTOR_BYTES: u64 = 512;
 const TCP_LISTEN_STATE: u8 = 0x0A;
@@ -44,7 +44,6 @@ const PSEUDO_FS_TYPES: &[&str] = &[
     "bpf",
     "cgroup",
     "cgroup2",
-    "cifs",
     "configfs",
     "debugfs",
     "devpts",
@@ -54,8 +53,6 @@ const PSEUDO_FS_TYPES: &[&str] = &[
     "fusectl",
     "hugetlbfs",
     "mqueue",
-    "nfs",
-    "nfs4",
     "nsfs",
     "overlay",
     "proc",
@@ -64,12 +61,38 @@ const PSEUDO_FS_TYPES: &[&str] = &[
     "rpc_pipefs",
     "securityfs",
     "selinuxfs",
-    "smb3",
     "squashfs",
     "sysfs",
     "tmpfs",
     "tracefs",
 ];
+
+const NETWORK_FS_TYPES: &[&str] = &["cifs", "nfs", "nfs4", "smb3"];
+
+/// Returns `true` for network filesystem types probed behind per-mount `1s` `statvfs` timeouts.
+pub fn is_network_fs_type(fs_type: &str) -> bool {
+    NETWORK_FS_TYPES.contains(&fs_type)
+}
+
+/// Bounded cached `/proc` CPU and per-PID tick snapshot stored on [`crate::dispatcher::AgentDispatcher`].
+#[derive(Debug, Clone)]
+pub struct PrevProcSample {
+    pub captured_at: Instant,
+    pub agg_cpu: CpuJiffies,
+    pub cores: Vec<(u16, CpuJiffies)>,
+    /// Keyed by `(pid, start_time_ticks)` so PID reuse never produces bogus CPU spikes.
+    pub pid_ticks: HashMap<(u32, u64), u64>,
+}
+
+/// Filesystem capacity and inode totals returned by a single `statvfs` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MountStatUsage {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub inodes_total: u64,
+    pub inodes_used: u64,
+}
 
 /// Parsed `/proc/meminfo` fields normalized to bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -366,6 +389,8 @@ pub fn parse_proc_net_listening(proto: ListeningProto, content: &str) -> Vec<Hos
                 bind_addr,
                 port,
                 inode,
+                pid: None,
+                process_name: None,
             });
         }
     }
@@ -438,8 +463,8 @@ pub fn parse_proc_status_uid(content: &str) -> u32 {
     0
 }
 
-/// Parses real local filesystem mounts from `/proc/mounts`, skipping kernel pseudo/network filesystems,
-/// deduplicating mount points, and prioritizing `/dev/*` block devices before capping at `64`.
+/// Parses real local and network filesystem mounts from `/proc/mounts`, skipping kernel pseudo
+/// filesystems, deduplicating mount points, and prioritizing `/dev/*` block devices before capping at `64`.
 pub fn parse_proc_mounts(content: &str) -> Vec<(String, String, String, bool)> {
     const MAX_PARSED_MOUNT_CANDIDATES: usize = 1024;
     let mut out: Vec<(String, String, String, bool)> = Vec::new();
@@ -476,6 +501,198 @@ pub fn parse_proc_mounts(content: &str) -> Vec<(String, String, String, bool)> {
     out
 }
 
+/// Computes Irix-mode per-process CPU percentage `(proc_delta / total_cpu_delta) * 100.0 * logical_cores`,
+/// clamped `>= 0.0` (and `<= logical_cores * 100.0`) and rounded to 1 decimal place.
+pub fn compute_process_cpu_pct(
+    prev_ticks: u64,
+    curr_ticks: u64,
+    total_cpu_delta: u64,
+    logical_cores: u16,
+) -> f32 {
+    if total_cpu_delta == 0 || curr_ticks < prev_ticks {
+        return 0.0;
+    }
+    let proc_delta = curr_ticks.saturating_sub(prev_ticks);
+    let cores = f64::from(logical_cores.max(1));
+    let raw = (proc_delta as f64 / total_cpu_delta as f64) * 100.0 * cores;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    let clamped = raw.min(cores * 100.0);
+    let rounded = (clamped * 10.0).round() / 10.0;
+    if rounded.is_finite() && rounded >= 0.0 {
+        rounded as f32
+    } else {
+        0.0
+    }
+}
+
+/// Extracts a socket inode number from a `/proc/<pid>/fd/<n>` link target (`"socket:[12345]"`).
+pub fn parse_socket_inode_link(target: &str) -> Option<u64> {
+    let inner = target.trim().strip_prefix("socket:[")?.strip_suffix(']')?;
+    inner.parse::<u64>().ok().filter(|&inode| inode > 0)
+}
+
+/// Resolves listening socket `inode`s to `(pid, process_name)` via bounded `/proc/<pid>/fd` scanning
+/// (`<= 2,048` procs, `<= 256` fds/proc) with early exit as soon as all target inodes match.
+pub fn resolve_socket_inodes(
+    proc_root: &Path,
+    target_inodes: &HashSet<u64>,
+) -> HashMap<u64, (u32, String)> {
+    resolve_socket_inodes_with(proc_root, target_inodes, read_fd_link_target)
+}
+
+/// Injectable variant of [`resolve_socket_inodes`] allowing deterministic cross-platform `/proc` testing.
+pub fn resolve_socket_inodes_with<F>(
+    proc_root: &Path,
+    target_inodes: &HashSet<u64>,
+    mut read_target: F,
+) -> HashMap<u64, (u32, String)>
+where
+    F: FnMut(&Path) -> Option<String>,
+{
+    let mut resolved = HashMap::new();
+    let target_count = target_inodes.iter().filter(|&&i| i > 0).count();
+    if target_count == 0 {
+        return resolved;
+    }
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return resolved;
+    };
+
+    let mut scanned_procs = 0_usize;
+    for entry in entries.flatten() {
+        if scanned_procs >= MAX_FD_SCAN_PROCS {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        scanned_procs += 1;
+
+        let pid_dir = entry.path();
+        let Ok(fd_entries) = std::fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        let mut cached_proc_name: Option<String> = None;
+
+        for fd_entry in fd_entries.flatten().take(MAX_FDS_PER_PROC) {
+            let Some(target) = read_target(&fd_entry.path()) else {
+                continue;
+            };
+            let Some(inode) = parse_socket_inode_link(&target) else {
+                continue;
+            };
+            if !target_inodes.contains(&inode) || resolved.contains_key(&inode) {
+                continue;
+            }
+            let proc_name = cached_proc_name
+                .get_or_insert_with(|| read_proc_name(&pid_dir))
+                .clone();
+            resolved.insert(inode, (pid, proc_name));
+            if resolved.len() >= target_count {
+                return resolved;
+            }
+        }
+    }
+    resolved
+}
+
+fn read_fd_link_target(fd_path: &Path) -> Option<String> {
+    std::fs::read_link(fd_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn read_proc_name(pid_dir: &Path) -> String {
+    if let Ok(comm) = std::fs::read_to_string(pid_dir.join("comm")) {
+        let cleaned: String = comm
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Ok(stat_raw) = std::fs::read_to_string(pid_dir.join("stat"))
+        && let Some(parsed) = parse_proc_pid_stat(&stat_raw)
+    {
+        return parsed
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+    }
+    String::new()
+}
+
+fn enrich_listening_ports_from_proc(
+    proc_root: &Path,
+    listening_ports: &mut [HostListeningPortDto],
+) {
+    let target_inodes: HashSet<u64> = listening_ports
+        .iter()
+        .filter(|lp| lp.inode > 0)
+        .map(|lp| lp.inode)
+        .collect();
+    if target_inodes.is_empty() {
+        return;
+    }
+    let resolved = resolve_socket_inodes(proc_root, &target_inodes);
+    for lp in listening_ports {
+        if let Some((pid, proc_name)) = resolved.get(&lp.inode) {
+            lp.pid = Some(*pid);
+            lp.process_name = (!proc_name.is_empty()).then(|| proc_name.clone());
+        }
+    }
+}
+
+/// Probes a single mountpoint behind a per-mount timeout, falling back to `total_bytes = 0` on
+/// timeout or error so a hung NFS/SMB share never wedges host telemetry.
+pub async fn probe_mount_with_timeout<F>(
+    device: String,
+    mount_point: String,
+    fs_type: String,
+    read_only: bool,
+    timeout: Duration,
+    stat_fn: F,
+) -> HostMountTelemetryDto
+where
+    F: FnOnce(String) -> Option<MountStatUsage> + Send + 'static,
+{
+    let mp_probe = mount_point.clone();
+    let usage = match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || stat_fn(mp_probe)),
+    )
+    .await
+    {
+        Ok(Ok(Some(u))) => u,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => MountStatUsage::default(),
+    };
+    HostMountTelemetryDto {
+        device,
+        mount_point,
+        fs_type,
+        read_only,
+        total_bytes: usage.total_bytes,
+        used_bytes: usage.used_bytes,
+        available_bytes: usage.available_bytes,
+        inodes_total: usage.inodes_total,
+        inodes_used: usage.inodes_used,
+    }
+}
+
 /// Collects a bounded deep host telemetry snapshot (Linux `/proc` + `statvfs` + `/sys` + optional Docker live stats).
 pub async fn inspect_host_deep_telemetry(
     req: InspectHostDeepTelemetryRequest,
@@ -483,6 +700,7 @@ pub async fn inspect_host_deep_telemetry(
     os_release_path: PathBuf,
     page_size_bytes: u64,
     docker: &DockerOps,
+    prev_sample: &Arc<Mutex<Option<PrevProcSample>>>,
 ) -> AgentResponse {
     if let Err(err) = req.validate() {
         return AgentResponse::Error {
@@ -494,25 +712,23 @@ pub async fn inspect_host_deep_telemetry(
     #[cfg(unix)]
     {
         let proc_limit = usize::from(req.process_limit.clamp(1, MAX_HOST_TELEMETRY_PROCESS_LIMIT));
-        let blocking = tokio::time::timeout(
+        let mut snap = match tokio::time::timeout(
             HOST_SNAPSHOT_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                collect_unix_host_snapshot(
-                    &proc_root,
-                    &os_release_path,
-                    page_size_bytes,
-                    proc_limit,
-                )
-            }),
+            collect_proc_telemetry_snapshot(
+                &proc_root,
+                &os_release_path,
+                page_size_bytes,
+                proc_limit,
+                prev_sample,
+            ),
         )
-        .await;
-
-        let mut snap = match blocking {
+        .await
+        {
             Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
+            Ok(Err(message)) => {
                 return AgentResponse::Error {
                     code: ErrorCode::InternalError,
-                    message: format!("host deep telemetry task join failure: {err}"),
+                    message,
                 };
             }
             Err(_) => {
@@ -539,7 +755,13 @@ pub async fn inspect_host_deep_telemetry(
 
     #[cfg(not(unix))]
     {
-        let _ = (proc_root, os_release_path, page_size_bytes, docker);
+        let _ = (
+            proc_root,
+            os_release_path,
+            page_size_bytes,
+            docker,
+            prev_sample,
+        );
         AgentResponse::Error {
             code: ErrorCode::AgentUnreachable,
             message: "RUNTIME_UNAVAILABLE: deep host telemetry requires Linux /proc".to_owned(),
@@ -547,37 +769,237 @@ pub async fn inspect_host_deep_telemetry(
     }
 }
 
-#[cfg(unix)]
-fn collect_unix_host_snapshot(
+type PidTicksMap = HashMap<(u32, u64), u64>;
+type ParsedPidEntries = Vec<(PathBuf, ParsedPidStat)>;
+
+struct RawProcSample {
+    captured_at: Instant,
+    agg_cpu: Option<CpuJiffies>,
+    cores: Vec<(u16, CpuJiffies)>,
+    pid_ticks: PidTicksMap,
+    parsed_procs: ParsedPidEntries,
+}
+
+fn load_warm_prev_sample(
+    cache: &Arc<Mutex<Option<PrevProcSample>>>,
+    now: Instant,
+) -> Option<PrevProcSample> {
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = guard.as_ref()?;
+    let age = now.saturating_duration_since(prev.captured_at);
+    if (PREV_SAMPLE_MIN_AGE..=PREV_SAMPLE_MAX_AGE).contains(&age) {
+        Some(prev.clone())
+    } else {
+        None
+    }
+}
+
+fn store_prev_sample(cache: &Arc<Mutex<Option<PrevProcSample>>>, next: PrevProcSample) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let should_replace = guard
+        .as_ref()
+        .is_none_or(|existing| next.captured_at >= existing.captured_at);
+    if should_replace {
+        *guard = Some(next);
+    }
+}
+
+fn capture_raw_proc_sample(proc_root: &Path) -> RawProcSample {
+    let captured_at = Instant::now();
+    let stat_raw = std::fs::read_to_string(proc_root.join("stat")).unwrap_or_default();
+    let agg_cpu = parse_proc_stat_cpu(&stat_raw);
+    let cores = parse_proc_stat_cores(&stat_raw);
+    let (pid_ticks, parsed_procs) = scan_pid_stats_bounded(proc_root);
+    RawProcSample {
+        captured_at,
+        agg_cpu,
+        cores,
+        pid_ticks,
+        parsed_procs,
+    }
+}
+
+fn scan_pid_stats_bounded(proc_root: &Path) -> (PidTicksMap, ParsedPidEntries) {
+    let mut pid_ticks = HashMap::new();
+    let mut parsed_procs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return (pid_ticks, parsed_procs);
+    };
+    for entry in entries.flatten() {
+        if pid_ticks.len() >= MAX_CACHED_PIDS {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = std::fs::read_to_string(path.join("stat")) else {
+            continue;
+        };
+        let Some(parsed) = parse_proc_pid_stat(&raw) else {
+            continue;
+        };
+        let key = (parsed.pid, parsed.start_time_ticks.unwrap_or(0));
+        pid_ticks.insert(key, parsed.utime_ticks.saturating_add(parsed.stime_ticks));
+        parsed_procs.push((path, parsed));
+    }
+    (pid_ticks, parsed_procs)
+}
+
+/// Collects a full deep telemetry snapshot from `proc_root` using warm (`500ms..=30s`, `0ms` sleep)
+/// or cold (`250ms` window) Irix CPU % deltas, bounded `/proc/<pid>/fd` socket attribution, and
+/// timeout-protected NFS/SMB mount probes.
+pub async fn collect_proc_telemetry_snapshot(
     proc_root: &Path,
     os_release_path: &Path,
     page_size_bytes: u64,
     process_limit: usize,
-) -> HostDeepTelemetrySnapshot {
-    use crate::host_ops::{parse_os_release, parse_proc_uptime};
-    use crate::telemetry_proc::parse_proc_stat_cpu;
+    prev_sample: &Arc<Mutex<Option<PrevProcSample>>>,
+) -> Result<HostDeepTelemetrySnapshot, String> {
+    let warm_prev = load_warm_prev_sample(prev_sample, Instant::now());
+    let proc_s1 = proc_root.to_path_buf();
+    let sample_a = tokio::task::spawn_blocking(move || capture_raw_proc_sample(&proc_s1))
+        .await
+        .map_err(|err| format!("host deep telemetry sample join failure: {err}"))?;
 
-    let stat_t1_raw = std::fs::read_to_string(proc_root.join("stat")).unwrap_or_default();
-    let agg_t1 = parse_proc_stat_cpu(&stat_t1_raw);
-    let cores_t1 = parse_proc_stat_cores(&stat_t1_raw);
-    let pid_ticks_t1 = scan_pid_ticks(proc_root);
-
-    std::thread::sleep(CPU_SAMPLE_WINDOW);
-
-    let stat_t2_raw = std::fs::read_to_string(proc_root.join("stat")).unwrap_or_default();
-    let agg_t2 = parse_proc_stat_cpu(&stat_t2_raw);
-    let cores_t2 = parse_proc_stat_cores(&stat_t2_raw);
-    let per_core_pct = compute_per_core_pct(&cores_t1, &cores_t2);
-    let logical_cores = u16::try_from(cores_t2.len()).unwrap_or(u16::MAX);
-    let total_cpu_delta = match (agg_t1, agg_t2) {
-        (Some(p), Some(c)) => c.total.saturating_sub(p.total),
-        _ => 0,
+    let (prev_cores, prev_pid_ticks, total_cpu_delta, final_sample) = if let Some(prev) = warm_prev
+        && let Some(curr_agg) = sample_a.agg_cpu
+        && curr_agg.total > prev.agg_cpu.total
+    {
+        let delta = curr_agg.total.saturating_sub(prev.agg_cpu.total);
+        (prev.cores, prev.pid_ticks, delta, sample_a)
+    } else {
+        tokio::time::sleep(CPU_COLD_SAMPLE_WINDOW).await;
+        let proc_s2 = proc_root.to_path_buf();
+        let sample_b = tokio::task::spawn_blocking(move || capture_raw_proc_sample(&proc_s2))
+            .await
+            .map_err(|err| format!("host deep telemetry second sample join failure: {err}"))?;
+        let delta = match (sample_a.agg_cpu, sample_b.agg_cpu) {
+            (Some(p), Some(c)) => c.total.saturating_sub(p.total),
+            _ => 0,
+        };
+        (sample_a.cores, sample_a.pid_ticks, delta, sample_b)
     };
 
-    let top_processes = collect_top_processes(
-        proc_root,
-        &pid_ticks_t1,
+    if let Some(agg_cpu) = final_sample.agg_cpu {
+        store_prev_sample(
+            prev_sample,
+            PrevProcSample {
+                captured_at: final_sample.captured_at,
+                agg_cpu,
+                cores: final_sample.cores.clone(),
+                pid_ticks: final_sample.pid_ticks,
+            },
+        );
+    }
+
+    let proc_dir = proc_root.to_path_buf();
+    let os_rel = os_release_path.to_path_buf();
+    let cpu_ctx = CpuDeltaContext {
+        prev_cores,
+        curr_cores: final_sample.cores,
+        prev_pid_ticks,
         total_cpu_delta,
+        parsed_procs: final_sample.parsed_procs,
+    };
+
+    let (mut snap, local_mounts, pending_net_mounts) = tokio::task::spawn_blocking(move || {
+        assemble_proc_snapshot_blocking(&proc_dir, &os_rel, page_size_bytes, process_limit, cpu_ctx)
+    })
+    .await
+    .map_err(|err| format!("host deep telemetry assemble join failure: {err}"))?;
+
+    #[cfg(unix)]
+    {
+        let mut indexed = local_mounts;
+        if !pending_net_mounts.is_empty() {
+            let probed: Vec<(usize, HostMountTelemetryDto)> = stream::iter(pending_net_mounts)
+                .map(
+                    |(idx, device, mount_point, fs_type, read_only)| async move {
+                        let dto = probe_mount_with_timeout(
+                            device,
+                            mount_point,
+                            fs_type,
+                            read_only,
+                            NETWORK_MOUNT_STATVFS_TIMEOUT,
+                            |mp| statvfs_mount(&mp),
+                        )
+                        .await;
+                        (idx, dto)
+                    },
+                )
+                .buffer_unordered(NETWORK_MOUNT_PROBE_CONCURRENCY)
+                .collect()
+                .await;
+            indexed.extend(probed);
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        snap.mounts = indexed.into_iter().map(|(_, m)| m).collect();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut indexed = local_mounts;
+        for (idx, device, mount_point, fs_type, read_only) in pending_net_mounts {
+            indexed.push((
+                idx,
+                HostMountTelemetryDto {
+                    device,
+                    mount_point,
+                    fs_type,
+                    read_only,
+                    total_bytes: 0,
+                    used_bytes: 0,
+                    available_bytes: 0,
+                    inodes_total: 0,
+                    inodes_used: 0,
+                },
+            ));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        snap.mounts = indexed.into_iter().map(|(_, m)| m).collect();
+    }
+
+    Ok(snap)
+}
+
+type IndexedMountEntry = (usize, HostMountTelemetryDto);
+type PendingNetMount = (usize, String, String, String, bool);
+
+struct CpuDeltaContext {
+    prev_cores: Vec<(u16, CpuJiffies)>,
+    curr_cores: Vec<(u16, CpuJiffies)>,
+    prev_pid_ticks: PidTicksMap,
+    total_cpu_delta: u64,
+    parsed_procs: ParsedPidEntries,
+}
+
+fn assemble_proc_snapshot_blocking(
+    proc_root: &Path,
+    os_release_path: &Path,
+    page_size_bytes: u64,
+    process_limit: usize,
+    cpu_ctx: CpuDeltaContext,
+) -> (
+    HostDeepTelemetrySnapshot,
+    Vec<IndexedMountEntry>,
+    Vec<PendingNetMount>,
+) {
+    let per_core_pct = compute_per_core_pct(&cpu_ctx.prev_cores, &cpu_ctx.curr_cores);
+    let logical_cores = u16::try_from(cpu_ctx.curr_cores.len()).unwrap_or(u16::MAX);
+
+    let top_processes = rank_top_processes(
+        cpu_ctx.parsed_procs,
+        &cpu_ctx.prev_pid_ticks,
+        cpu_ctx.total_cpu_delta,
+        logical_cores,
         page_size_bytes,
         process_limit,
     );
@@ -601,14 +1023,22 @@ fn collect_unix_host_snapshot(
     let meminfo_raw = std::fs::read_to_string(proc_root.join("meminfo")).unwrap_or_default();
     let mem = parse_proc_meminfo(&meminfo_raw);
 
-    let mounts = collect_unix_mounts(proc_root);
+    let (local_mounts, pending_net_mounts) = partition_proc_mounts(proc_root);
     let disk_io = std::fs::read_to_string(proc_root.join("diskstats"))
         .map(|raw| parse_proc_diskstats(&raw))
         .unwrap_or_default();
-    let mut network_interfaces = std::fs::read_to_string(proc_root.join("net/dev"))
+    #[cfg(unix)]
+    let network_interfaces = {
+        let mut nics = std::fs::read_to_string(proc_root.join("net/dev"))
+            .map(|raw| parse_proc_net_dev(&raw))
+            .unwrap_or_default();
+        enrich_sysfs_nics(&mut nics);
+        nics
+    };
+    #[cfg(not(unix))]
+    let network_interfaces = std::fs::read_to_string(proc_root.join("net/dev"))
         .map(|raw| parse_proc_net_dev(&raw))
         .unwrap_or_default();
-    enrich_sysfs_nics(&mut network_interfaces);
 
     let mut listening_ports = Vec::new();
     for (proto, rel_path) in [
@@ -627,10 +1057,14 @@ fn collect_unix_host_snapshot(
             .then_with(|| a.protocol.cmp(&b.protocol))
     });
     listening_ports.truncate(MAX_TELEMETRY_LISTENING_PORTS);
+    enrich_listening_ports_from_proc(proc_root, &mut listening_ports);
 
+    #[cfg(unix)]
     let thermal_zones = collect_sysfs_thermal_zones();
+    #[cfg(not(unix))]
+    let thermal_zones = Vec::new();
 
-    HostDeepTelemetrySnapshot {
+    let snap = HostDeepTelemetrySnapshot {
         checked_at: Utc::now(),
         cpu_model,
         logical_cores,
@@ -648,7 +1082,7 @@ fn collect_unix_host_snapshot(
         mem_cached_bytes: mem.cached_bytes,
         swap_total_bytes: mem.swap_total_bytes,
         swap_used_bytes: mem.swap_used_bytes,
-        mounts,
+        mounts: Vec::new(),
         disk_io,
         network_interfaces,
         listening_ports,
@@ -656,75 +1090,25 @@ fn collect_unix_host_snapshot(
         thermal_zones,
         containers: Vec::new(),
         docker_available: false,
-    }
-}
-
-#[cfg(unix)]
-fn scan_pid_ticks(proc_root: &Path) -> HashMap<u32, u64> {
-    let mut map = HashMap::new();
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return map;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            continue;
-        };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read_to_string(entry.path().join("stat"))
-            && let Some(parsed) = parse_proc_pid_stat(&raw)
-        {
-            map.insert(
-                parsed.pid,
-                parsed.utime_ticks.saturating_add(parsed.stime_ticks),
-            );
-        }
-    }
-    map
+    (snap, local_mounts, pending_net_mounts)
 }
 
-#[cfg(unix)]
-fn collect_top_processes(
-    proc_root: &Path,
-    prev_ticks: &HashMap<u32, u64>,
+fn rank_top_processes(
+    parsed_procs: Vec<(PathBuf, ParsedPidStat)>,
+    prev_ticks: &HashMap<(u32, u64), u64>,
     total_cpu_delta: u64,
+    logical_cores: u16,
     page_size_bytes: u64,
     limit: usize,
 ) -> Vec<HostProcessTelemetryDto> {
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
-    let mut ranked = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            continue;
-        };
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(raw) = std::fs::read_to_string(path.join("stat")) else {
-            continue;
-        };
-        let Some(parsed) = parse_proc_pid_stat(&raw) else {
-            continue;
-        };
+    let mut ranked = Vec::with_capacity(parsed_procs.len());
+    for (path, parsed) in parsed_procs {
         let now_ticks = parsed.utime_ticks.saturating_add(parsed.stime_ticks);
-        let cpu_pct = match prev_ticks.get(&parsed.pid) {
-            Some(&prev) if total_cpu_delta > 0 && now_ticks >= prev => {
-                let delta = now_ticks.saturating_sub(prev);
-                let pct = ((delta as f64 / total_cpu_delta as f64) * 100.0) as f32;
-                if pct.is_finite() {
-                    pct.clamp(0.0, 100.0)
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
+        let key = (parsed.pid, parsed.start_time_ticks.unwrap_or(0));
+        let cpu_pct = prev_ticks.get(&key).map_or(0.0, |&prev| {
+            compute_process_cpu_pct(prev, now_ticks, total_cpu_delta, logical_cores)
+        });
         let rss_bytes = parsed.rss_pages.saturating_mul(page_size_bytes);
         ranked.push((path, parsed, cpu_pct, rss_bytes));
     }
@@ -758,7 +1142,6 @@ fn collect_top_processes(
         .collect()
 }
 
-#[cfg(unix)]
 fn read_scrubbed_cmdline(path: &Path) -> String {
     let Ok(file) = std::fs::File::open(path) else {
         return String::new();
@@ -786,38 +1169,74 @@ fn read_scrubbed_cmdline(path: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn collect_unix_mounts(proc_root: &Path) -> Vec<HostMountTelemetryDto> {
-    let Ok(raw) = std::fs::read_to_string(proc_root.join("mounts")) else {
-        return Vec::new();
+fn statvfs_mount(mount_point: &str) -> Option<MountStatUsage> {
+    let vfs = rustix::fs::statvfs(mount_point).ok()?;
+    let bs = if vfs.f_frsize > 0 {
+        vfs.f_frsize
+    } else {
+        vfs.f_bsize
     };
-    let mut mounts = Vec::new();
-    for (device, mount_point, fs_type, read_only) in parse_proc_mounts(&raw) {
-        let Ok(vfs) = rustix::fs::statvfs(mount_point.as_str()) else {
+    Some(MountStatUsage {
+        total_bytes: vfs.f_blocks.saturating_mul(bs),
+        used_bytes: vfs.f_blocks.saturating_sub(vfs.f_bfree).saturating_mul(bs),
+        available_bytes: vfs.f_bavail.saturating_mul(bs),
+        inodes_total: vfs.f_files,
+        inodes_used: vfs.f_files.saturating_sub(vfs.f_ffree),
+    })
+}
+
+fn partition_proc_mounts(proc_root: &Path) -> (Vec<IndexedMountEntry>, Vec<PendingNetMount>) {
+    let Ok(raw) = std::fs::read_to_string(proc_root.join("mounts")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut local = Vec::new();
+    let mut net = Vec::new();
+    for (idx, (device, mount_point, fs_type, read_only)) in
+        parse_proc_mounts(&raw).into_iter().enumerate()
+    {
+        if is_network_fs_type(&fs_type) {
+            net.push((idx, device, mount_point, fs_type, read_only));
             continue;
-        };
-        let bs = if vfs.f_frsize > 0 {
-            vfs.f_frsize
-        } else {
-            vfs.f_bsize
-        };
-        let total_bytes = vfs.f_blocks.saturating_mul(bs);
-        let used_bytes = vfs.f_blocks.saturating_sub(vfs.f_bfree).saturating_mul(bs);
-        let available_bytes = vfs.f_bavail.saturating_mul(bs);
-        let inodes_total = vfs.f_files;
-        let inodes_used = vfs.f_files.saturating_sub(vfs.f_ffree);
-        mounts.push(HostMountTelemetryDto {
-            device,
-            mount_point,
-            fs_type,
-            read_only,
-            total_bytes,
-            used_bytes,
-            available_bytes,
-            inodes_total,
-            inodes_used,
-        });
+        }
+        #[cfg(unix)]
+        {
+            let Some(usage) = statvfs_mount(&mount_point) else {
+                continue;
+            };
+            local.push((
+                idx,
+                HostMountTelemetryDto {
+                    device,
+                    mount_point,
+                    fs_type,
+                    read_only,
+                    total_bytes: usage.total_bytes,
+                    used_bytes: usage.used_bytes,
+                    available_bytes: usage.available_bytes,
+                    inodes_total: usage.inodes_total,
+                    inodes_used: usage.inodes_used,
+                },
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            local.push((
+                idx,
+                HostMountTelemetryDto {
+                    device,
+                    mount_point,
+                    fs_type,
+                    read_only,
+                    total_bytes: 0,
+                    used_bytes: 0,
+                    available_bytes: 0,
+                    inodes_total: 0,
+                    inodes_used: 0,
+                },
+            ));
+        }
     }
-    mounts
+    (local, net)
 }
 
 #[cfg(unix)]

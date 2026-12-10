@@ -1548,7 +1548,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
         dispatcher
             .handle_command_with_context(31, AgentCommand::ListDockerVolumes, tx.clone(), &streams)
             .await,
-        AgentResponse::DockerVolumes(vs) if vs.len() == 1
+        AgentResponse::DockerVolumes { volumes: vs, .. } if vs.len() == 1
     ));
     assert!(matches!(
         dispatcher
@@ -1607,7 +1607,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
         dispatcher
             .handle_command_with_context(41, AgentCommand::ListDockerNetworks, tx.clone(), &streams)
             .await,
-        AgentResponse::DockerNetworks(ns) if ns.iter().any(|n| n.name == "app-net")
+        AgentResponse::DockerNetworks { networks: ns, .. } if ns.iter().any(|n| n.name == "app-net")
     ));
     assert_eq!(
         dispatcher
@@ -1650,7 +1650,7 @@ async fn class3_stack_deploy_idempotent_scale_inspect_remove_and_resources_e2e()
         dispatcher
             .handle_command_with_context(50, AgentCommand::ListDockerImages, tx.clone(), &streams)
             .await,
-        AgentResponse::DockerImages(imgs) if imgs.len() == 2
+        AgentResponse::DockerImages { images: imgs, .. } if imgs.len() == 2
     ));
     assert!(matches!(
         dispatcher

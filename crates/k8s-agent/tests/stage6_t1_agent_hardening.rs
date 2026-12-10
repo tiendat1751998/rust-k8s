@@ -570,7 +570,7 @@ fn main() {{
     assert!(recorded.contains("ENV:BUILDKIT_PROGRESS=plain"));
     assert!(!recorded.contains("ENV:CARGO_PKG_NAME="));
 
-    // SEC-P0-3: container_swap enforces host_port >= 1024 fail-closed on rollback even before contacting Docker.
+    // SEC-P0-3 / Stage 6 A3: GitDeployRollbackRequest::validate() enforces host_port >= 1024 fail-closed when allow_privileged_ports=false.
     let rb_resp = disp
         .handle_command(
             2,
@@ -582,22 +582,20 @@ fn main() {{
                 replace_env: false,
                 target_port: Some(80),
                 host_port: Some(80),
+                allow_privileged_ports: false,
             })),
             mpsc::channel(4).0,
         )
         .await;
     match rb_resp {
-        AgentResponse::GitDeployResult(out) => {
-            assert_eq!(out.status, common::DeployReleaseStatus::Failed);
+        AgentResponse::Error { code, message } => {
+            assert_eq!(code, ErrorCode::InvalidInput);
             assert!(
-                out.error_message
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("allow_privileged_ports"),
-                "expected allow_privileged_ports rejection in container_swap, got {out:?}"
+                message.contains("allow_privileged_ports"),
+                "expected allow_privileged_ports rejection in rollback validation, got {message}"
             );
         }
-        other => panic!("expected Failed GitDeployResult from container_swap, got {other:?}"),
+        other => panic!("expected InvalidInput Error for privileged rollback port, got {other:?}"),
     }
 }
 
@@ -1582,6 +1580,7 @@ fn main() {{
                 replace_env: false,
                 target_port: None,
                 host_port: None,
+                allow_privileged_ports: false,
             })),
             tx.clone(),
         )

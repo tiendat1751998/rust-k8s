@@ -302,6 +302,7 @@ pub struct AgentDispatcher {
     docker_compose: DockerComposeRunner,
     git_deploy: GitDeployService,
     db_ops: DbOpsService,
+    prev_proc_sample: Arc<Mutex<Option<crate::host_telemetry::PrevProcSample>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub systemctl_override: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
@@ -421,6 +422,7 @@ impl AgentDispatcher {
             docker_compose,
             git_deploy,
             db_ops,
+            prev_proc_sample: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             systemctl_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1100,6 +1102,7 @@ impl CommandHandler for AgentDispatcher {
                     self.os_release_path.clone(),
                     self.os_page_size,
                     &self.docker,
+                    &self.prev_proc_sample,
                 )
                 .await
             }

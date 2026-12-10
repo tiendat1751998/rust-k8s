@@ -874,6 +874,7 @@ fn main() {{
                 replace_env: false,
                 target_port: None,
                 host_port: None,
+                allow_privileged_ports: false,
             })),
             tx,
         )
@@ -1021,6 +1022,7 @@ async fn class2_fail_closed_when_git_deploy_disabled() {
                 replace_env: false,
                 target_port: None,
                 host_port: None,
+                allow_privileged_ports: false,
             })),
             tx.clone(),
         )
@@ -1856,6 +1858,7 @@ async fn class2_dockerfile_from_ssrf_secret_build_args_and_rollback_port_preserv
                 replace_env: true,
                 target_port: None,
                 host_port: None,
+                allow_privileged_ports: false,
             })),
             tx,
         )

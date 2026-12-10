@@ -279,6 +279,25 @@ async fn collect_packages_snapshot(
 
 const MAX_REBOOT_PKGS_BYTES: u64 = 64 * 1024;
 
+/// Parses and deduplicates `/var/run/reboot-required.pkgs` lines preserving first-seen order.
+pub fn parse_reboot_required_pkgs(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut pkgs = Vec::new();
+    for line in raw.lines() {
+        let clean = sanitize_single_line(line, 128);
+        if clean.is_empty() {
+            continue;
+        }
+        if seen.insert(clean.clone()) {
+            pkgs.push(clean);
+            if pkgs.len() >= MAX_APT_LIST_PACKAGES {
+                break;
+            }
+        }
+    }
+    pkgs
+}
+
 fn read_reboot_required(reboot_path: &Path) -> (bool, Vec<String>) {
     let exists = std::fs::symlink_metadata(reboot_path).is_ok();
     if !exists {
@@ -288,13 +307,7 @@ fn read_reboot_required(reboot_path: &Path) -> (bool, Vec<String>) {
     let Some(raw) = read_bounded_regular_text(&pkgs_path, MAX_REBOOT_PKGS_BYTES) else {
         return (true, Vec::new());
     };
-    let pkgs = raw
-        .lines()
-        .map(|l| sanitize_single_line(l, 128))
-        .filter(|s| !s.is_empty())
-        .take(MAX_APT_LIST_PACKAGES)
-        .collect();
-    (true, pkgs)
+    (true, parse_reboot_required_pkgs(&raw))
 }
 
 fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
@@ -345,9 +358,11 @@ fn read_bounded_regular_text(path: &Path, max_bytes: u64) -> Option<String> {
     }
 }
 
-/// Parses `apt list --upgradable` output into `(packages, total_upgradable, security_upgradable, truncated)`.
+/// Parses `apt list --upgradable` output into `(packages, total_upgradable, security_upgradable, truncated)`,
+/// deduplicating by `(name, arch)` while preserving first-seen order.
 pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, bool) {
     let mut pkgs = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut total: u32 = 0;
     let mut security: u32 = 0;
     let mut truncated = false;
@@ -374,6 +389,11 @@ pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, 
         let Some(arch) = parts.next() else {
             continue;
         };
+        let clean_name = sanitize_single_line(name, 128);
+        let clean_arch = sanitize_single_line(arch, 32);
+        if clean_name.is_empty() || !seen.insert((clean_name.clone(), clean_arch.clone())) {
+            continue;
+        }
         let current = extract_upgradable_from(trimmed).unwrap_or_else(|| "unknown".to_owned());
         let is_security = suite.to_ascii_lowercase().contains("-security");
 
@@ -383,10 +403,10 @@ pub fn parse_apt_upgradable(raw: &str) -> (Vec<HostPackageUpdateDto>, u32, u32, 
         }
         if pkgs.len() < MAX_APT_LIST_PACKAGES {
             pkgs.push(HostPackageUpdateDto {
-                name: sanitize_single_line(name, 128),
+                name: clean_name,
                 current_version: sanitize_single_line(&current, 128),
                 candidate_version: sanitize_single_line(candidate, 128),
-                arch: sanitize_single_line(arch, 32),
+                arch: clean_arch,
                 suite: sanitize_single_line(suite, 128),
                 is_security,
             });

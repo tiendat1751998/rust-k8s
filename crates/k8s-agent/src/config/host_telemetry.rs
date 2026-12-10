@@ -1,0 +1,22 @@
+//! Tier-1 timing and memory-bound constants for deep Linux host telemetry collection.
+
+use std::time::Duration;
+
+/// Cold two-sample `/proc` CPU delta window when no warm cached sample is available (`250ms`).
+pub const CPU_COLD_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+/// Minimum cached sample age eligible for instant (`0ms` sleep) warm CPU delta computation (`500ms`).
+pub const PREV_SAMPLE_MIN_AGE: Duration = Duration::from_millis(500);
+/// Maximum cached sample age eligible for warm CPU delta computation (`30s`).
+pub const PREV_SAMPLE_MAX_AGE: Duration = Duration::from_secs(30);
+/// End-to-end bounded timeout for a single host deep telemetry `/proc` + `statvfs` snapshot (`8s`).
+pub const HOST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Per-mount timeout for NFS/SMB/CIFS `statvfs` probes so a hung share never wedges telemetry (`1s`).
+pub const NETWORK_MOUNT_STATVFS_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum per-PID tick entries retained in `PrevProcSample` (`~200 KiB` bounded edge RSS).
+pub const MAX_CACHED_PIDS: usize = 8_192;
+/// Maximum numeric `/proc/<pid>` directories inspected during socket `inode -> PID` resolution.
+pub const MAX_FD_SCAN_PROCS: usize = 2_048;
+/// Maximum `/proc/<pid>/fd/*` entries inspected per process during socket `inode -> PID` resolution.
+pub const MAX_FDS_PER_PROC: usize = 256;
+/// Maximum concurrent async network-mount `statvfs` probes per snapshot.
+pub const NETWORK_MOUNT_PROBE_CONCURRENCY: usize = 4;

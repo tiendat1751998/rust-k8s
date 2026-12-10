@@ -15,8 +15,12 @@ use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 
 pub use crate::docker_ops::extract_image_registry_host;
+use crate::docker_ops::truncate_utf8_bytes;
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
 use crate::docker_ops::{validate_registry_auth, validate_registry_ssrf};
+use crate::docker_resources::{
+    MAX_DOCKER_REPO_TAG_BYTES, MAX_DOCKER_REPO_TAGS, pack_docker_list_within_frame,
+};
 
 pub const DOCKER_PULL_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_PULL_PROGRESS_CHUNKS: usize = 100_000;
@@ -209,17 +213,27 @@ pub(crate) async fn list_docker_images(docker: &Docker) -> AgentResponse {
     };
     match tokio::time::timeout(DOCKER_TIMEOUT, docker.list_images(Some(opts))).await {
         Ok(Ok(list)) => {
-            let images = list
+            let images: Vec<DockerImageDto> = list
                 .into_iter()
-                .take(200)
                 .map(|img| DockerImageDto {
                     id: img.id,
-                    repo_tags: img.repo_tags,
+                    repo_tags: img
+                        .repo_tags
+                        .into_iter()
+                        .take(MAX_DOCKER_REPO_TAGS)
+                        .map(|t| truncate_utf8_bytes(&t, MAX_DOCKER_REPO_TAG_BYTES))
+                        .collect(),
                     size_bytes: u64::try_from(img.size.max(0)).unwrap_or(0),
                     created_at: img.created,
                 })
                 .collect();
-            AgentResponse::DockerImages(images)
+            pack_docker_list_within_frame(images, |images, truncated, total_count| {
+                AgentResponse::DockerImages {
+                    images,
+                    truncated,
+                    total_count,
+                }
+            })
         }
         Ok(Err(err)) => map_bollard_err("list_images", err),
         Err(_) => timeout_err("list_images"),

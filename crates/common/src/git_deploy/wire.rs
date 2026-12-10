@@ -107,6 +107,7 @@ pub(crate) fn serialize_wire_git_deploy_rollback<S: Serializer>(
         target_port: Option<u16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         host_port: Option<u16>,
+        allow_privileged_ports: bool,
     }
     Wire {
         kind: "git_deploy_rollback",
@@ -117,6 +118,7 @@ pub(crate) fn serialize_wire_git_deploy_rollback<S: Serializer>(
         replace_env: r.replace_env,
         target_port: r.target_port,
         host_port: r.host_port,
+        allow_privileged_ports: r.allow_privileged_ports,
     }
     .serialize(serializer)
 }
@@ -232,6 +234,7 @@ mod tests {
             replace_env: true,
             target_port: Some(8080),
             host_port: Some(18080),
+            allow_privileged_ports: true,
         }));
         assert!(!serde_json::to_string(&rb_cmd).unwrap().contains(&env_val));
         assert!(!format!("{rb_cmd:?}").contains(&env_val));
@@ -243,6 +246,7 @@ mod tests {
         match rb_frame.decode_rpc_request().unwrap().cmd {
             AgentCommand::GitDeployRollback(req) => {
                 assert_eq!(req.env_vars[0].value.expose_secret(), env_val);
+                assert!(req.allow_privileged_ports);
             }
             other => panic!("unexpected rollback command: {other:?}"),
         }

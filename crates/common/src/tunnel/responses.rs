@@ -90,17 +90,35 @@ pub enum AgentResponse {
         removed_networks: u32,
         removed_volumes: u32,
     },
-    DockerVolumes(Vec<DockerVolumeDto>),
+    DockerVolumes {
+        volumes: Vec<DockerVolumeDto>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        total_count: u64,
+    },
     DockerVolumeCreated(DockerVolumeDto),
     DockerVolumeRemoved {
         name: String,
     },
-    DockerNetworks(Vec<DockerNetworkDto>),
+    DockerNetworks {
+        networks: Vec<DockerNetworkDto>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        total_count: u64,
+    },
     DockerNetworkCreated(DockerNetworkDto),
     DockerNetworkRemoved {
         id_or_name: String,
     },
-    DockerImages(Vec<DockerImageDto>),
+    DockerImages {
+        images: Vec<DockerImageDto>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        total_count: u64,
+    },
     DockerImagePulled(DockerImageDto),
     DockerImageRemoved {
         image_id: String,

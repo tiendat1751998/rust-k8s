@@ -260,6 +260,8 @@ fn sample_deep_telemetry(secret: &str) -> HostDeepTelemetrySnapshot {
             bind_addr: "0.0.0.0".to_owned(),
             port: 6443,
             inode: 42_001,
+            pid: Some(1001),
+            process_name: Some("kube-apiserver".to_owned()),
         }],
         top_processes: vec![HostProcessTelemetryDto {
             pid: 1001,

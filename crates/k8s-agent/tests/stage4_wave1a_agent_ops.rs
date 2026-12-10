@@ -488,9 +488,9 @@ async fn unavailable_docker_degrades_gracefully_for_new_container_commands() {
 }
 
 #[test]
-fn proc_mounts_skips_tmpfs_network_fs_and_prioritizes_dev_before_truncation() {
+fn proc_mounts_skips_pseudo_fs_keeps_nfs_smb_and_prioritizes_dev_before_truncation() {
     let mut lines = String::new();
-    // 70 kubelet tmpfs/nfs/cifs/non-dev mounts first to verify they never crowd out real /dev/* disks.
+    // 40 kubelet tmpfs + fuse.sshfs mounts + 70 zfs + NFS/SMB mounts to verify /dev/* always stays prioritized.
     for i in 0..40 {
         lines.push_str(&format!(
             "tmpfs /var/lib/kubelet/pods/p{i}/volumes/secret tmpfs rw 0 0\n"
@@ -508,16 +508,30 @@ fn proc_mounts_skips_tmpfs_network_fs_and_prioritizes_dev_before_truncation() {
 
     let parsed = parse_proc_mounts(&lines);
     assert_eq!(parsed.len(), common::MAX_TELEMETRY_MOUNTS);
-    assert!(parsed.iter().all(|(_, _, fs, _)| !matches!(
-        fs.as_str(),
-        "tmpfs" | "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs"
-    )));
+    assert!(
+        parsed
+            .iter()
+            .all(|(_, _, fs, _)| !matches!(fs.as_str(), "tmpfs" | "fuse.sshfs"))
+    );
     assert_eq!(parsed[0].0, "/dev/nvme0n1p1");
     assert_eq!(parsed[0].1, "/");
     assert!(!parsed[0].3);
     assert_eq!(parsed[1].0, "/dev/nvme0n1p2");
     assert_eq!(parsed[1].1, "/var");
     assert!(parsed[1].3);
+
+    // When total real mounts fit within the 64 cap, NFS/SMB mounts are preserved (Stage 6 A4).
+    let with_net = "\
+tmpfs /run tmpfs rw 0 0
+sshfs#user@host:/ /mnt/ssh fuse.sshfs rw 0 0
+10.0.0.5:/export /mnt/nfs nfs4 rw 0 0
+//files.local/share /mnt/smb cifs rw 0 0
+//files.local/s3 /mnt/smb3 smb3 rw 0 0
+/dev/nvme0n1p1 / ext4 rw,relatime 0 0
+";
+    let parsed_net = parse_proc_mounts(with_net);
+    let net_fs: Vec<&str> = parsed_net.iter().map(|(_, _, fs, _)| fs.as_str()).collect();
+    assert_eq!(net_fs, vec!["ext4", "nfs4", "cifs", "smb3"]);
 }
 
 #[cfg(feature = "test-support")]

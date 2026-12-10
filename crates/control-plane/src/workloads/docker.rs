@@ -612,7 +612,7 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerVolumes(items) => Ok(items),
+            AgentResponse::DockerVolumes { volumes, .. } => Ok(volumes),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }
@@ -701,7 +701,7 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerNetworks(items) => Ok(items),
+            AgentResponse::DockerNetworks { networks, .. } => Ok(networks),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }
@@ -789,7 +789,7 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerImages(items) => Ok(items),
+            AgentResponse::DockerImages { images, .. } => Ok(images),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }

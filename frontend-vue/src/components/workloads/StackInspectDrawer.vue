@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   getDockerStack,
+  isStructuredStackSpec,
   stackHasBindMounts,
   type DockerStackDto,
   type DockerStackInspectReport,
@@ -48,8 +49,9 @@ const nodeLabel = computed(() => {
 const hasBindMounts = computed(() => stackHasBindMounts(currentStack.value?.normalized_spec));
 
 const serviceEntries = computed(() => {
-  const services = currentStack.value?.normalized_spec?.services ?? {};
-  return Object.entries(services);
+  const spec = currentStack.value?.normalized_spec;
+  if (!isStructuredStackSpec(spec)) return [];
+  return Object.entries(spec.services);
 });
 
 const liveByService = computed(() => {

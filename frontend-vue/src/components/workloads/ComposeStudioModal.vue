@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
 import { ApiError } from '@/api/client';
 import {
   isFourEyesApprovalRequiredError,
@@ -12,6 +12,8 @@ import {
   COMPOSE_DEPLOY_STATUS,
   COMPOSE_ENV_MODE,
   DEFAULT_COMPOSE_LOG_TAIL_LINES,
+  DOCKER_STACK_KIND,
+  buildComposeDownVolumesApprovalPayload,
   getComposeDeployLog,
   parseDotenvLines,
   runComposeStackAction,
@@ -54,14 +56,32 @@ interface EnvEditorRow {
   revealed: boolean;
 }
 
-const STUDIO_TAB = {
-  EDITOR: 'editor',
-  LOG: 'log',
-} as const;
+const STUDIO_TAB = { EDITOR: 'editor', LOG: 'log' } as const;
 type StudioTab = (typeof STUDIO_TAB)[keyof typeof STUDIO_TAB];
+const FOUR_EYES_CTX = { UPSERT: 'upsert', DOWN: 'down', UP: 'up' } as const;
+type FourEyesCtx = (typeof FOUR_EYES_CTX)[keyof typeof FOUR_EYES_CTX];
 
 const NODE_STATE = { ONLINE: 'online' } as const;
 const SERVICE_STATE = { RUNNING: 'running' } as const;
+
+const STACK_ACTION_BTNS: ReadonlyArray<{
+  action: ComposeActionKind;
+  label: string;
+  testId: string;
+  danger?: boolean;
+}> = [
+  { action: COMPOSE_ACTION.PULL, label: 'Pull Images', testId: 'compose-action-pull-btn' },
+  { action: COMPOSE_ACTION.UP, label: 'Up', testId: 'compose-action-up-btn' },
+  { action: COMPOSE_ACTION.PS, label: 'Live Status (Ps)', testId: 'compose-action-ps-btn' },
+  { action: COMPOSE_ACTION.LOGS, label: 'Live Logs', testId: 'compose-action-logs-btn' },
+  { action: COMPOSE_ACTION.DOWN, label: 'Down', testId: 'compose-action-down-btn', danger: true },
+];
+
+const ENV_MODE_OPTIONS: ReadonlyArray<{ mode: ComposeEnvUpdateMode; label: string; testId: string }> = [
+  { mode: COMPOSE_ENV_MODE.KEEP, label: 'Keep Existing', testId: 'compose-env-mode-keep' },
+  { mode: COMPOSE_ENV_MODE.REPLACE, label: 'Replace / Edit', testId: 'compose-env-mode-replace' },
+  { mode: COMPOSE_ENV_MODE.CLEAR, label: 'Clear .env', testId: 'compose-env-mode-clear' },
+];
 
 const SAMPLE_COMPOSE_YAML = `services:
   web:
@@ -90,6 +110,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   close: [];
   saved: [stack: DockerStackDto];
+  'action-completed': [stackId: string];
   deleted: [stackId: string];
 }>();
 
@@ -120,6 +141,7 @@ const selectedRegistryIds = ref<string[]>([]);
 const envMode = ref<ComposeEnvUpdateMode>(COMPOSE_ENV_MODE.KEEP);
 const envRows = ref<EnvEditorRow[]>([]);
 const dotenvPaste = ref('');
+const dotenvPasteRevealed = ref(false);
 const existingEnvKeys = ref<string[]>([]);
 const hasExistingEnv = ref(false);
 
@@ -127,7 +149,8 @@ const removeVolumesOnDown = ref(false);
 const removeFilesOnDown = ref(false);
 const approvalRequestId = ref('');
 const serverRequiresFourEyes = ref(false);
-const fourEyesActionKind = ref<string>(ACTION_DOCKER_STACK_BIND_MOUNT);
+const fourEyesCtx = ref<FourEyesCtx>(FOUR_EYES_CTX.UPSERT);
+const fourEyesPayloadSha = ref<string | null>(null);
 
 const submitting = ref(false);
 const actionInFlight = ref<ComposeActionKind | null>(null);
@@ -174,6 +197,47 @@ const effectiveDeployedAt = computed<string | null>(
 const effectiveLogOutput = computed(
   () => liveOutputText.value ?? deployLogInfo.value?.last_deploy_log ?? '',
 );
+const showFourEyesBar = computed(
+  () =>
+    serverRequiresFourEyes.value ||
+    (props.requireFourEyes && isEditingExisting.value && removeVolumesOnDown.value),
+);
+const effectiveFourEyesAction = computed(() =>
+  fourEyesCtx.value === FOUR_EYES_CTX.DOWN ||
+  (!serverRequiresFourEyes.value && removeVolumesOnDown.value && isEditingExisting.value)
+    ? ACTION_DOCKER_STACK_REMOVE_VOLUMES
+    : ACTION_DOCKER_STACK_BIND_MOUNT,
+);
+const effectiveFourEyesTargetId = computed(() => {
+  if (serverRequiresFourEyes.value && fourEyesCtx.value === FOUR_EYES_CTX.UPSERT) {
+    return `${targetNodeId.value}:${stackName.value.trim()}`;
+  }
+  return currentStack.value?.id ?? `${targetNodeId.value}:${stackName.value.trim()}`;
+});
+const effectiveFourEyesPayload = computed<Record<string, unknown> | null>(() => {
+  if (effectiveFourEyesAction.value === ACTION_DOCKER_STACK_REMOVE_VOLUMES && currentStack.value) {
+    return buildComposeDownVolumesApprovalPayload({
+      nodeId: currentStack.value.node_id,
+      stackId: currentStack.value.id,
+      specSha256: currentStack.value.spec_sha256,
+      removeFiles: removeFilesOnDown.value,
+    });
+  }
+  return null;
+});
+
+function wipeSecretDrafts(): void {
+  envRows.value = [];
+  dotenvPaste.value = '';
+  dotenvPasteRevealed.value = false;
+}
+
+function cancelDeployLogFetch(): void {
+  deployLogEpoch += 1;
+  logController?.abort();
+  logController = null;
+  logLoading.value = false;
+}
 
 function deployStatusBadgeClass(st: ComposeDeployStatus | null): string {
   if (st === COMPOSE_DEPLOY_STATUS.SUCCEEDED) return 'badge-teal';
@@ -218,6 +282,10 @@ function addEnvRow(): void {
 
 function removeEnvRow(id: number): void {
   envRows.value = envRows.value.filter((r) => r.id !== id);
+}
+
+function toggleDotenvPasteReveal(): void {
+  dotenvPasteRevealed.value = !dotenvPasteRevealed.value;
 }
 
 function handleEnvValueInput(row: EnvEditorRow): void {
@@ -374,6 +442,7 @@ async function handleUpsert(deploy: boolean): Promise<void> {
   errorMessage.value = null;
   conflictMessage.value = null;
   noticeMessage.value = null;
+  cancelDeployLogFetch();
   mutationController?.abort();
   const ctrl = new AbortController();
   mutationController = ctrl;
@@ -396,14 +465,28 @@ async function handleUpsert(deploy: boolean): Promise<void> {
       },
     );
     if (ctrl.signal.aborted) return;
+    cancelDeployLogFetch();
 
     currentStack.value = res.data.stack;
     existingEnvKeys.value = Array.isArray(res.data.stack.env_keys) ? res.data.stack.env_keys : [];
     hasExistingEnv.value = Boolean(res.data.stack.has_env);
     envMode.value = COMPOSE_ENV_MODE.KEEP;
-    envRows.value = [];
+    wipeSecretDrafts();
     approvalRequestId.value = '';
     serverRequiresFourEyes.value = false;
+    fourEyesPayloadSha.value = null;
+
+    deployLogInfo.value = {
+      id: res.data.stack.id,
+      name: res.data.stack.name,
+      stack_kind: res.data.stack.stack_kind ?? DOCKER_STACK_KIND.COMPOSE_YAML,
+      status: res.data.stack.status,
+      last_deploy_status: res.data.result?.status ?? res.data.stack.last_deploy_status ?? null,
+      last_deploy_log: res.data.result?.output ?? deployLogInfo.value?.last_deploy_log ?? null,
+      last_deployed_at: res.data.stack.last_deployed_at ?? null,
+      env_keys: existingEnvKeys.value,
+      has_env: hasExistingEnv.value,
+    };
 
     if (res.data.result) {
       liveOutputText.value = res.data.result.output;
@@ -423,7 +506,11 @@ async function handleUpsert(deploy: boolean): Promise<void> {
         'Stack was modified concurrently or is locked by an active deployment. Reload latest before saving.';
     } else {
       if (isFourEyesApprovalRequiredError(err)) {
-        fourEyesActionKind.value = ACTION_DOCKER_STACK_BIND_MOUNT;
+        fourEyesCtx.value = FOUR_EYES_CTX.UPSERT;
+        fourEyesPayloadSha.value =
+          err instanceof ApiError && typeof err.details?.payload_sha256 === 'string'
+            ? err.details.payload_sha256
+            : null;
         serverRequiresFourEyes.value = true;
       }
       errorMessage.value = err instanceof Error ? err.message : 'Compose stack operation failed.';
@@ -439,6 +526,10 @@ async function handleUpsert(deploy: boolean): Promise<void> {
 async function handleStackAction(action: ComposeActionKind): Promise<void> {
   const sid = currentStack.value?.id;
   if (!sid || isMutating.value) return;
+  if (action === COMPOSE_ACTION.DOWN && removeVolumesOnDown.value && !auth.isAdmin) {
+    errorMessage.value = 'Admin role is required when removing Compose stack volumes.';
+    return;
+  }
   const approvalErr = validateOptionalApprovalUuid(approvalRequestId.value);
   if (approvalErr) {
     errorMessage.value = approvalErr;
@@ -449,6 +540,7 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
   errorMessage.value = null;
   conflictMessage.value = null;
   noticeMessage.value = null;
+  cancelDeployLogFetch();
   mutationController?.abort();
   const ctrl = new AbortController();
   mutationController = ctrl;
@@ -493,6 +585,7 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
       },
     );
     if (ctrl.signal.aborted) return;
+    cancelDeployLogFetch();
 
     liveOutputText.value = res.data.output;
     liveOutputTruncated.value = Boolean(res.data.truncated);
@@ -512,7 +605,23 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
       return;
     }
     if (action !== COMPOSE_ACTION.PS && action !== COMPOSE_ACTION.LOGS) {
-      void fetchDeployLog(sid);
+      if (currentStack.value) {
+        deployLogInfo.value = {
+          id: currentStack.value.id,
+          name: currentStack.value.name,
+          stack_kind: currentStack.value.stack_kind ?? DOCKER_STACK_KIND.COMPOSE_YAML,
+          status: currentStack.value.status,
+          last_deploy_status: res.data.status,
+          last_deploy_log: res.data.output,
+          last_deployed_at: new Date().toISOString(),
+          env_keys: existingEnvKeys.value,
+          has_env: hasExistingEnv.value,
+        };
+      }
+      approvalRequestId.value = '';
+      serverRequiresFourEyes.value = false;
+      fourEyesPayloadSha.value = null;
+      emit('action-completed', sid);
     }
   } catch (err) {
     if (isAbortError(err)) return;
@@ -522,10 +631,14 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
         'Stack spec changed concurrently or is busy. Reload latest stack before retrying.';
     } else {
       if (isFourEyesApprovalRequiredError(err)) {
-        fourEyesActionKind.value =
+        fourEyesCtx.value =
           action === COMPOSE_ACTION.DOWN && removeVolumesOnDown.value
-            ? ACTION_DOCKER_STACK_REMOVE_VOLUMES
-            : ACTION_DOCKER_STACK_BIND_MOUNT;
+            ? FOUR_EYES_CTX.DOWN
+            : FOUR_EYES_CTX.UP;
+        fourEyesPayloadSha.value =
+          err instanceof ApiError && typeof err.details?.payload_sha256 === 'string'
+            ? err.details.payload_sha256
+            : null;
         serverRequiresFourEyes.value = true;
       }
       errorMessage.value = err instanceof Error ? err.message : `Compose ${action} failed.`;
@@ -540,10 +653,11 @@ async function handleStackAction(action: ComposeActionKind): Promise<void> {
 
 function handleClose(): void {
   if (isMutating.value) return;
-  logController?.abort();
+  cancelDeployLogFetch();
   reloadController?.abort();
   mutationController?.abort();
   cancelStepUpIfWaiting();
+  wipeSecretDrafts();
   emit('close');
 }
 
@@ -584,12 +698,13 @@ watch(
       }
       selectedRegistryIds.value = [];
       envMode.value = COMPOSE_ENV_MODE.KEEP;
-      envRows.value = [];
-      dotenvPaste.value = '';
+      wipeSecretDrafts();
       removeVolumesOnDown.value = false;
       removeFilesOnDown.value = false;
       approvalRequestId.value = '';
       serverRequiresFourEyes.value = false;
+      fourEyesCtx.value = FOUR_EYES_CTX.UPSERT;
+      fourEyesPayloadSha.value = null;
       errorMessage.value = null;
       conflictMessage.value = null;
       noticeMessage.value = null;
@@ -600,31 +715,47 @@ watch(
     } else {
       window.removeEventListener('keydown', onKeydown);
       cancelStepUpIfWaiting();
+      wipeSecretDrafts();
     }
   },
   { immediate: true },
 );
 
 watch(
-  () => auth.workspaceId,
-  () => {
-    deployLogEpoch += 1;
-    reloadStackEpoch += 1;
-    logController?.abort();
-    reloadController?.abort();
-    mutationController?.abort();
-    cancelStepUpIfWaiting();
+  () => removeVolumesOnDown.value,
+  (rmVol) => {
+    if (!rmVol && fourEyesCtx.value === FOUR_EYES_CTX.DOWN) {
+      serverRequiresFourEyes.value = false;
+      fourEyesPayloadSha.value = null;
+      fourEyesCtx.value = FOUR_EYES_CTX.UPSERT;
+    }
   },
 );
 
+watch(
+  () => auth.workspaceId,
+  () => {
+    cancelDeployLogFetch();
+    reloadStackEpoch += 1;
+    reloadController?.abort();
+    mutationController?.abort();
+    cancelStepUpIfWaiting();
+    wipeSecretDrafts();
+  },
+);
+
+onBeforeUnmount(() => {
+  wipeSecretDrafts();
+});
+
 onUnmounted(() => {
-  deployLogEpoch += 1;
+  cancelDeployLogFetch();
   reloadStackEpoch += 1;
   window.removeEventListener('keydown', onKeydown);
-  logController?.abort();
   reloadController?.abort();
   mutationController?.abort();
   cancelStepUpIfWaiting();
+  wipeSecretDrafts();
 });
 </script>
 
@@ -738,56 +869,20 @@ onUnmounted(() => {
           </div>
 
           <div class="action-bar">
-            <button
-              v-if="isEditingExisting"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="compose-action-pull-btn"
-              :disabled="isMutating"
-              @click="handleStackAction(COMPOSE_ACTION.PULL)"
-            >
-              Pull Images
-            </button>
-            <button
-              v-if="isEditingExisting"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="compose-action-up-btn"
-              :disabled="isMutating"
-              @click="handleStackAction(COMPOSE_ACTION.UP)"
-            >
-              Up
-            </button>
-            <button
-              v-if="isEditingExisting"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="compose-action-ps-btn"
-              :disabled="isMutating"
-              @click="handleStackAction(COMPOSE_ACTION.PS)"
-            >
-              Live Status (Ps)
-            </button>
-            <button
-              v-if="isEditingExisting"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="compose-action-logs-btn"
-              :disabled="isMutating"
-              @click="handleStackAction(COMPOSE_ACTION.LOGS)"
-            >
-              Live Logs
-            </button>
-            <button
-              v-if="isEditingExisting"
-              type="button"
-              class="btn btn-danger btn-xs"
-              data-testid="compose-action-down-btn"
-              :disabled="isMutating"
-              @click="handleStackAction(COMPOSE_ACTION.DOWN)"
-            >
-              Down
-            </button>
+            <template v-if="isEditingExisting">
+              <button
+                v-for="act in STACK_ACTION_BTNS"
+                :key="act.action"
+                type="button"
+                class="btn btn-xs"
+                :class="act.danger ? 'btn-danger' : 'btn-secondary'"
+                :data-testid="act.testId"
+                :disabled="isMutating"
+                @click="handleStackAction(act.action)"
+              >
+                {{ act.label }}
+              </button>
+            </template>
           </div>
         </div>
 
@@ -796,25 +891,11 @@ onUnmounted(() => {
           <div class="grid-two">
             <div class="field-group">
               <label :for="nameIdAttr" class="field-label">Stack Name</label>
-              <input
-                :id="nameIdAttr"
-                v-model="stackName"
-                type="text"
-                class="input font-mono"
-                placeholder="e.g. edge-stack"
-                data-testid="compose-stack-name-input"
-                :disabled="isMutating || isEditingExisting"
-              />
+              <input :id="nameIdAttr" v-model="stackName" type="text" class="input font-mono" placeholder="e.g. edge-stack" data-testid="compose-stack-name-input" :disabled="isMutating || isEditingExisting" />
             </div>
             <div class="field-group">
               <label :for="nodeIdAttr" class="field-label">Target Docker Host</label>
-              <select
-                :id="nodeIdAttr"
-                v-model="targetNodeId"
-                class="select"
-                data-testid="compose-node-select"
-                :disabled="isMutating || isEditingExisting"
-              >
+              <select :id="nodeIdAttr" v-model="targetNodeId" class="select" data-testid="compose-node-select" :disabled="isMutating || isEditingExisting">
                 <option v-for="n in dockerNodes" :key="n.id" :value="n.id">
                   {{ n.hostname }} ({{ n.tunnel_connected ? 'online' : n.status }})
                 </option>
@@ -825,12 +906,7 @@ onUnmounted(() => {
           <div v-if="registries.length > 0" class="reg-row">
             <span class="field-label">Private Registries:</span>
             <label v-for="reg in registries" :key="reg.id" class="reg-pill">
-              <input
-                type="checkbox"
-                :checked="selectedRegistryIds.includes(reg.id)"
-                :disabled="isMutating"
-                @change="toggleRegistry(reg.id)"
-              />
+              <input type="checkbox" :checked="selectedRegistryIds.includes(reg.id)" :disabled="isMutating" @change="toggleRegistry(reg.id)" />
               <span>{{ reg.name }}</span>
               <span class="sub-copy font-mono">({{ reg.server_address }})</span>
             </label>
@@ -844,22 +920,8 @@ onUnmounted(() => {
           </div>
 
           <div class="code-editor-shell">
-            <pre
-              ref="gutterRef"
-              class="line-gutter font-mono"
-              aria-hidden="true"
-              data-testid="compose-yaml-gutter"
-            >{{ lineNumbersText }}</pre>
-            <textarea
-              v-model="composeYaml"
-              class="code-textarea font-mono"
-              data-testid="compose-yaml-textarea"
-              spellcheck="false"
-              wrap="off"
-              aria-label="Docker Compose YAML editor"
-              :disabled="isMutating"
-              @scroll="syncGutterScroll"
-            />
+            <pre ref="gutterRef" class="line-gutter font-mono" aria-hidden="true" data-testid="compose-yaml-gutter">{{ lineNumbersText }}</pre>
+            <textarea v-model="composeYaml" class="code-textarea font-mono" data-testid="compose-yaml-textarea" spellcheck="false" wrap="off" aria-label="Docker Compose YAML editor" :disabled="isMutating" @scroll="syncGutterScroll" />
           </div>
 
           <!-- Encrypted .env Vault Section -->
@@ -872,34 +934,16 @@ onUnmounted(() => {
               </div>
               <div class="segmented-control" role="group" aria-label=".env update mode">
                 <button
+                  v-for="opt in ENV_MODE_OPTIONS"
+                  :key="opt.mode"
                   type="button"
                   class="segmented-btn"
-                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.KEEP }"
-                  data-testid="compose-env-mode-keep"
+                  :class="{ 'is-active': envMode === opt.mode }"
+                  :data-testid="opt.testId"
                   :disabled="isMutating"
-                  @click="selectEnvMode(COMPOSE_ENV_MODE.KEEP)"
+                  @click="selectEnvMode(opt.mode)"
                 >
-                  Keep Existing
-                </button>
-                <button
-                  type="button"
-                  class="segmented-btn"
-                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.REPLACE }"
-                  data-testid="compose-env-mode-replace"
-                  :disabled="isMutating"
-                  @click="selectEnvMode(COMPOSE_ENV_MODE.REPLACE)"
-                >
-                  Replace / Edit
-                </button>
-                <button
-                  type="button"
-                  class="segmented-btn"
-                  :class="{ 'is-active': envMode === COMPOSE_ENV_MODE.CLEAR }"
-                  data-testid="compose-env-mode-clear"
-                  :disabled="isMutating"
-                  @click="selectEnvMode(COMPOSE_ENV_MODE.CLEAR)"
-                >
-                  Clear .env
+                  {{ opt.label }}
                 </button>
               </div>
             </div>
@@ -907,84 +951,34 @@ onUnmounted(() => {
             <div class="env-keys-strip">
               <span class="sub-copy">Stored keys ({{ existingEnvKeys.length }}):</span>
               <span v-if="!hasExistingEnv && existingEnvKeys.length === 0" class="sub-copy">None stored</span>
-              <span
-                v-for="k in existingEnvKeys"
-                :key="k"
-                class="badge badge-neutral font-mono"
-              >
-                {{ k }}
-              </span>
+              <span v-for="k in existingEnvKeys" :key="k" class="badge badge-neutral font-mono">{{ k }}</span>
             </div>
 
             <div v-if="envMode === COMPOSE_ENV_MODE.REPLACE" class="env-editor-body">
               <div v-for="(row, idx) in envRows" :key="row.id" class="env-edit-row">
-                <input
-                  v-model="row.key"
-                  type="text"
-                  class="input input-sm font-mono"
-                  placeholder="VAR_NAME"
-                  :aria-label="`.env key ${idx + 1}`"
-                  :data-testid="`compose-env-key-${idx}`"
-                  :disabled="isMutating"
-                />
+                <input v-model="row.key" type="text" class="input input-sm font-mono" placeholder="VAR_NAME" :aria-label="`.env key ${idx + 1}`" :data-testid="`compose-env-key-${idx}`" :disabled="isMutating" />
                 <div class="secret-wrap">
-                  <input
-                    v-model="row.value"
-                    :type="row.revealed ? 'text' : 'password'"
-                    class="input input-sm font-mono"
-                    :placeholder="row.preserveExisting ? 'Unchanged (type to overwrite)' : 'Secret value'"
-                    autocomplete="off"
-                    :aria-label="`.env value ${idx + 1}`"
-                    :data-testid="`compose-env-val-${idx}`"
-                    :disabled="isMutating"
-                    @input="handleEnvValueInput(row)"
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-ghost icon-btn"
-                    :aria-label="row.revealed ? 'Hide value' : 'Show value'"
-                    @click="row.revealed = !row.revealed"
-                  >
+                  <input v-model="row.value" :type="row.revealed ? 'text' : 'password'" class="input input-sm font-mono" :placeholder="row.preserveExisting ? 'Unchanged (type to overwrite)' : 'Secret value'" autocomplete="off" :aria-label="`.env value ${idx + 1}`" :data-testid="`compose-env-val-${idx}`" :disabled="isMutating" @input="handleEnvValueInput(row)" />
+                  <button type="button" class="btn btn-ghost icon-btn" :aria-label="row.revealed ? 'Hide value' : 'Show value'" @click="row.revealed = !row.revealed">
                     <BaseIcon :name="row.revealed ? 'eye-off' : 'eye'" :size="13" />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  class="btn btn-ghost icon-btn"
-                  aria-label="Remove .env entry"
-                  :disabled="isMutating"
-                  @click="removeEnvRow(row.id)"
-                >
+                <button type="button" class="btn btn-ghost icon-btn" aria-label="Remove .env entry" :disabled="isMutating" @click="removeEnvRow(row.id)">
                   <BaseIcon name="trash" :size="13" />
                 </button>
               </div>
 
               <div class="env-actions-row">
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  data-testid="compose-env-add-btn"
-                  :disabled="isMutating"
-                  @click="addEnvRow"
-                >
+                <button type="button" class="btn btn-secondary btn-xs" data-testid="compose-env-add-btn" :disabled="isMutating" @click="addEnvRow">
                   <BaseIcon name="plus" :size="12" />
                   <span>Add Variable</span>
                 </button>
                 <div class="paste-inline">
-                  <input
-                    v-model="dotenvPaste"
-                    type="text"
-                    class="input input-sm font-mono"
-                    placeholder="Quick import KEY=VALUE..."
-                    aria-label="Quick import dotenv line"
-                    :disabled="isMutating"
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-xs"
-                    :disabled="isMutating || !dotenvPaste.trim()"
-                    @click="applyDotenvPaste"
-                  >
+                  <input v-model="dotenvPaste" :type="dotenvPasteRevealed ? 'text' : 'password'" autocomplete="off" class="input input-sm font-mono" placeholder="Quick import KEY=VALUE..." aria-label="Quick import dotenv line" data-testid="compose-env-paste-input" :disabled="isMutating" />
+                  <button type="button" class="btn btn-ghost icon-btn" data-testid="compose-env-paste-toggle" :aria-label="dotenvPasteRevealed ? 'Hide import line' : 'Show import line'" @click="toggleDotenvPasteReveal">
+                    <BaseIcon :name="dotenvPasteRevealed ? 'eye-off' : 'eye'" :size="13" />
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-xs" :disabled="isMutating || !dotenvPaste.trim()" @click="applyDotenvPaste">
                     Import
                   </button>
                 </div>
@@ -994,23 +988,26 @@ onUnmounted(() => {
 
           <div v-if="isEditingExisting" class="down-options-row">
             <label :for="rmVolId" class="check-row">
-              <input :id="rmVolId" v-model="removeVolumesOnDown" type="checkbox" class="ui-switch" :disabled="isMutating" />
+              <input :id="rmVolId" v-model="removeVolumesOnDown" type="checkbox" class="ui-switch" data-testid="compose-down-remove-volumes-checkbox" :disabled="isMutating" />
               <span>Down: remove named volumes (Admin)</span>
             </label>
             <label :for="rmFilesId" class="check-row">
-              <input :id="rmFilesId" v-model="removeFilesOnDown" type="checkbox" class="ui-switch" :disabled="isMutating" />
+              <input :id="rmFilesId" v-model="removeFilesOnDown" type="checkbox" class="ui-switch" data-testid="compose-down-remove-files-checkbox" :disabled="isMutating" />
               <span>Down: remove stack &amp; project files</span>
             </label>
           </div>
 
           <FourEyesApprovalBar
-            v-if="serverRequiresFourEyes || requireFourEyes"
+            v-if="showFourEyesBar"
             v-model="approvalRequestId"
-            :action-kind="fourEyesActionKind"
-            :target-id="currentStack?.id ?? `${targetNodeId}:${stackName.trim()}`"
+            :action-kind="effectiveFourEyesAction"
+            :target-id="effectiveFourEyesTargetId"
             :target-label="stackName.trim() || 'compose-stack'"
-            :mandatory="serverRequiresFourEyes"
+            :payload="effectiveFourEyesPayload"
+            :payload-sha256="fourEyesPayloadSha"
+            :mandatory="serverRequiresFourEyes || removeVolumesOnDown"
             input-test-id="compose-approval-input"
+            queue-btn-test-id="compose-request-approval-btn"
             :disabled="isMutating"
           />
         </div>

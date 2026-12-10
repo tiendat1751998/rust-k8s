@@ -1049,7 +1049,7 @@ onUnmounted(() => {
     <StackDeployModal :open="stackDeployOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="editingStack" :require-four-eyes="requireFourEyes" @close="stackDeployOpen = false; editingStack = null" @deployed="handleStackDeployed" />
     <CreateContainerModal :open="createContainerOpen" :docker-nodes="dockerNodes" :registries="registries" :require-four-eyes="requireFourEyes" @close="createContainerOpen = false" @created="handleContainerCreated" />
     <RecreateContainerModal :open="Boolean(recreateTarget)" :workload="recreateTarget" :registries="registries" :require-four-eyes="requireFourEyes" @close="recreateTarget = null" @recreated="handleContainerRecreated" />
-    <ComposeStudioModal :open="composeStudioOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="composeStudioStack" :initial-tab="composeStudioTab" :require-four-eyes="requireFourEyes" @close="composeStudioOpen = false; composeStudioStack = null" @saved="handleComposeStackSaved" @deleted="handleComposeStackDeleted" />
+    <ComposeStudioModal :open="composeStudioOpen" :docker-nodes="dockerNodes" :registries="registries" :initial-stack="composeStudioStack" :initial-tab="composeStudioTab" :require-four-eyes="requireFourEyes" @close="composeStudioOpen = false; composeStudioStack = null" @saved="handleComposeStackSaved" @action-completed="() => void refreshStacksOnly()" @deleted="handleComposeStackDeleted" />
   </div>
 </template>
 

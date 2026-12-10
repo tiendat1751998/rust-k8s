@@ -7,6 +7,9 @@ import ui from '@nuxt/ui/vue-plugin';
 import { createAppRouter } from '@/router';
 import { SOLO_DIRECT_CONFIRMATION_TOKEN } from '@/api/governance';
 import {
+  ACTION_DOCKER_CONTAINER_BIND_MOUNT,
+  ACTION_DOCKER_STACK_BIND_MOUNT,
+  ACTION_DOCKER_STACK_REMOVE_VOLUMES,
   COMPOSE_ACTION,
   COMPOSE_DEPLOY_STATUS,
   COMPOSE_ENV_MODE,
@@ -1080,5 +1083,479 @@ describe('Stage 5 M3 Wave 3C — Docker Container Ops, 1-Click Shell & Compose Y
     expect(wrapper.find('[data-testid="compose-deploy-log-output"]').text()).toContain('FRESH_LOG_EPOCH_2');
     expect(wrapper.find('[data-testid="compose-deploy-log-output"]').text()).not.toContain('STALE_LOG_EPOCH_1');
     wrapper.unmount();
+  });
+
+  it('Class 1F: useContainerExec enforces step-up in team_four_eyes & solo_devops+totp_enabled, and recreateDockerContainer normalizes stepUpTargetId', async () => {
+    const auth = useAuthStore();
+    const app = useAppStore();
+    const termStore = useTerminalStore();
+
+    const stepUpTeamTok = ['stepup', 'team', 'tok'].join('-');
+    const stepUpSoloTotpTok = ['stepup', 'solo', 'totp'].join('-');
+    const seenStepUpHeaders: Array<string | null> = [];
+    const seenStepUpRequests: Array<{ action?: string; targetId?: string }> = [];
+
+    const stepUpSpy = vi.spyOn(app, 'requestStepUp').mockImplementation(async (req) => {
+      seenStepUpRequests.push({ action: req.action, targetId: req.targetId });
+      return auth.governanceMode === 'team_four_eyes' ? stepUpTeamTok : stepUpSoloTotpTok;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.includes('/api/v1/auth/ws-ticket')) {
+        seenStepUpHeaders.push(headers.get('X-Step-Up-Token'));
+        return jsonRes({ data: { ticket: 'tkt-stepup-ok', expires_in_secs: 60 }, meta: { request_id: 'r-tkt' } });
+      }
+      if (url.includes('/recreate')) {
+        if (!headers.get('X-Step-Up-Token')) {
+          return jsonRes({ error: { code: 'STEP_UP_REQUIRED', message: 'Step-up required', request_id: 'r-su' } }, 403);
+        }
+        return jsonRes({
+          data: {
+            old_container_id: 'ctr-raw-id',
+            new_container_id: 'ctr-new-id',
+            name: 'edge-nginx',
+            image: 'nginx:1.27-alpine',
+            recreated: true,
+            rolled_back: false,
+            was_running: true,
+            warnings: [],
+          },
+          meta: { request_id: 'r-ok' },
+        });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-0' } });
+    });
+
+    const { openDockerContainerShell } = useContainerExec();
+
+    // 1. team_four_eyes -> MUST invoke requestStepUp and forward real X-Step-Up-Token
+    auth.setSession('jwt-team', makeProfile({ governance_mode: 'team_four_eyes', totp_enabled: false }));
+    const okTeam = await openDockerContainerShell({
+      nodeId: NODE_1,
+      containerId: 'ctr-team-01',
+      containerName: 'edge-team',
+      shellPreset: CONTAINER_SHELL_PRESET.AUTO,
+    });
+    expect(okTeam).toBe(true);
+    expect(stepUpSpy).toHaveBeenCalledTimes(1);
+    expect(seenStepUpHeaders[0]).toBe(stepUpTeamTok);
+    expect(seenStepUpHeaders[0]).not.toBe(SOLO_DIRECT_CONFIRMATION_TOKEN);
+
+    // 2. solo_devops with totp_enabled=true -> MUST STILL invoke requestStepUp and forward real X-Step-Up-Token
+    auth.setSession('jwt-solo-totp', makeProfile({ governance_mode: 'solo_devops', totp_enabled: true }));
+    const okSoloTotp = await openDockerContainerShell({
+      nodeId: NODE_1,
+      containerId: 'ctr-totp-01',
+      containerName: 'edge-totp',
+      shellPreset: CONTAINER_SHELL_PRESET.SH,
+    });
+    expect(okSoloTotp).toBe(true);
+    expect(stepUpSpy).toHaveBeenCalledTimes(2);
+    expect(seenStepUpHeaders[1]).toBe(stepUpSoloTotpTok);
+    expect(seenStepUpHeaders[1]).not.toBe(SOLO_DIRECT_CONFIRMATION_TOKEN);
+    expect(termStore.tabs).toHaveLength(2);
+
+    // 3. P2-2: recreateDockerContainer normalizes raw containerId into `${node_id}:${cid}` for stepUpTargetId
+    const res = await recreateDockerContainer('ctr-raw-id', {
+      node_id: NODE_1,
+      allow_bind_mounts: true,
+    });
+    expect(res.data.recreated).toBe(true);
+    const lastStepUp = seenStepUpRequests[seenStepUpRequests.length - 1];
+    expect(lastStepUp?.action).toBe(ACTION_DOCKER_CONTAINER_BIND_MOUNT);
+    expect(lastStepUp?.targetId).toBe(`${NODE_1}:ctr-raw-id`);
+  });
+
+  it('Class 2D: ComposeStudioModal 4-Eyes Down+remove_volumes 9-field payload, Operator pre-check, and existing-stack bind-mount target', async () => {
+    const auth = useAuthStore();
+    const app = useAppStore();
+    auth.setSession('jwt-team-admin', makeProfile({ role: 'admin', governance_mode: 'team_four_eyes' }));
+
+    const approvalPosts: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/deploy-log')) {
+        return jsonRes({
+          data: {
+            id: STACK_1,
+            name: 'edge-compose',
+            stack_kind: DOCKER_STACK_KIND.COMPOSE_YAML,
+            status: 'running',
+            last_deploy_status: COMPOSE_DEPLOY_STATUS.SUCCEEDED,
+            last_deploy_log: 'ok',
+            last_deployed_at: '2026-12-10T03:30:00Z',
+            env_keys: ['APP_ENV'],
+            has_env: true,
+          },
+          meta: { request_id: 'r-dl' },
+        });
+      }
+      if (url.includes('/api/v1/approvals') && method === 'GET') {
+        return jsonRes({ data: [], meta: { request_id: 'r-al' } });
+      }
+      if (url.includes('/api/v1/approvals') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        approvalPosts.push(body);
+        return jsonRes({
+          data: {
+            id: '99999999-1111-4222-8333-444444444401',
+            action_kind: body.action_kind,
+            target_id: body.target_id,
+            status: 'pending',
+            requested_by: 'u-solo-1',
+            payload_sha256: SHA_B,
+          },
+          meta: { request_id: 'r-ap' },
+        }, 201);
+      }
+      if (url.endsWith('/api/v1/workloads/docker/stacks/compose') && method === 'POST') {
+        return jsonRes({
+          error: {
+            code: 'APPROVAL_REQUIRED',
+            message: '4-Eyes approval required for Compose bind mounts.',
+            details: { payload_sha256: SHA_B },
+            request_id: 'r-fe',
+          },
+        }, 403);
+      }
+      if (url.includes('/compose/pull') && method === 'POST') {
+        return jsonRes({
+          data: {
+            stack_name: 'edge-compose',
+            action: COMPOSE_ACTION.PULL,
+            status: COMPOSE_DEPLOY_STATUS.SUCCEEDED,
+            exit_code: 0,
+            output: 'Pulled latest images',
+            truncated: false,
+            duration_ms: 300,
+            services: [],
+          },
+          meta: { request_id: 'r-pull' },
+        });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-0' } });
+    });
+
+    const wrapper = mount(ComposeStudioModal, {
+      props: {
+        open: true,
+        dockerNodes: [makeHost()],
+        registries: [],
+        initialStack: makeComposeStack(),
+        requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // 1. Bar is NOT shown on bind-mount-free stack when removeVolumesOnDown is false
+    expect(wrapper.find('[data-testid="compose-request-approval-btn"]').exists()).toBe(false);
+
+    // 2. Toggle Down + remove_volumes -> bar appears & button enabled with exact 9-field payload + stack.id target
+    await wrapper.find('[data-testid="compose-down-remove-volumes-checkbox"]').setValue(true);
+    await flushPromises();
+    const reqBtn = wrapper.find('[data-testid="compose-request-approval-btn"]');
+    expect(reqBtn.exists()).toBe(true);
+    expect((reqBtn.element as HTMLButtonElement).disabled).toBe(false);
+    await reqBtn.trigger('click');
+    await flushPromises();
+
+    expect(approvalPosts).toHaveLength(1);
+    expect(approvalPosts[0].action_kind).toBe(ACTION_DOCKER_STACK_REMOVE_VOLUMES);
+    expect(approvalPosts[0].target_id).toBe(STACK_1);
+    expect(approvalPosts[0].payload).toEqual({
+      node_id: NODE_1,
+      stack_id: STACK_1,
+      action: COMPOSE_ACTION.DOWN,
+      spec_sha256: SHA_A,
+      bind_sources: [],
+      service: null,
+      remove_volumes: true,
+      remove_files: false,
+      registry_ids: [],
+    });
+
+    // 3. Uncheck removeVolumesOnDown & upsert existing stack with bind mount -> target is `${node_id}:${name}` (NOT stack.id!)
+    await wrapper.find('[data-testid="compose-down-remove-volumes-checkbox"]').setValue(false);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="compose-request-approval-btn"]').exists()).toBe(false);
+
+    await wrapper.find('[data-testid="compose-save-deploy-btn"]').trigger('click');
+    await flushPromises();
+    const bindReqBtn = wrapper.find('[data-testid="compose-request-approval-btn"]');
+    expect(bindReqBtn.exists()).toBe(true);
+    expect((bindReqBtn.element as HTMLButtonElement).disabled).toBe(false);
+    await bindReqBtn.trigger('click');
+    await flushPromises();
+
+    expect(approvalPosts).toHaveLength(2);
+    expect(approvalPosts[1].action_kind).toBe(ACTION_DOCKER_STACK_BIND_MOUNT);
+    expect(approvalPosts[1].target_id).toBe(`${NODE_1}:edge-compose`);
+    expect(approvalPosts[1].payload_sha256).toBe(SHA_B);
+
+    // 4. Mutating stack action (Pull) emits action-completed for parent refresh
+    await wrapper.find('[data-testid="compose-action-pull-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.emitted('action-completed')).toEqual([[STACK_1]]);
+    wrapper.unmount();
+
+    // 5. Operator clicking Down with removeVolumesOnDown=true is blocked BEFORE calling app.requestStepUp
+    auth.setSession('jwt-team-op', makeProfile({ role: 'operator', governance_mode: 'team_four_eyes' }));
+    const stepUpSpy = vi.spyOn(app, 'requestStepUp');
+    const opWrap = mount(ComposeStudioModal, {
+      props: {
+        open: true,
+        dockerNodes: [makeHost()],
+        registries: [],
+        initialStack: makeComposeStack(),
+        requireFourEyes: true,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await opWrap.find('[data-testid="compose-down-remove-volumes-checkbox"]').setValue(true);
+    await opWrap.find('[data-testid="compose-action-down-btn"]').trigger('click');
+    await flushPromises();
+    expect(stepUpSpy).not.toHaveBeenCalled();
+    expect(opWrap.find('[data-testid="compose-studio-error"]').text()).toContain('Admin role is required');
+    opWrap.unmount();
+  });
+
+  it('Class 3C: ComposeStudioModal blocks stale modal-open fetchDeployLog from clobbering Save & Deploy, masks dotenvPaste, and wipes secrets on close', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-solo', makeProfile());
+
+    const initialLogResolvers: Array<(res: Response) => void> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/deploy-log')) {
+        return new Promise<Response>((resolve) => {
+          initialLogResolvers.push(resolve);
+        });
+      }
+      if (url.endsWith('/api/v1/workloads/docker/stacks/compose') && method === 'POST') {
+        return Promise.resolve(jsonRes({
+          data: {
+            stack: makeComposeStack({
+              spec_sha256: SHA_B,
+              last_deploy_status: COMPOSE_DEPLOY_STATUS.SUCCEEDED,
+              last_deployed_at: '2026-12-10T05:00:00Z',
+              env_keys: ['FRESH_KEY'],
+              has_env: true,
+            }),
+            result: {
+              stack_name: 'edge-compose',
+              action: COMPOSE_ACTION.UP,
+              status: COMPOSE_DEPLOY_STATUS.SUCCEEDED,
+              exit_code: 0,
+              output: 'NEW_DEPLOY_OK',
+              truncated: false,
+              duration_ms: 420,
+              services: [],
+            },
+            validation: { service_names: ['web'], images: ['nginx:1.27-alpine'], bind_sources: [] },
+          },
+          meta: { request_id: 'r-deploy' },
+        }));
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r-0' } }));
+    });
+
+    const wrapper = mount(ComposeStudioModal, {
+      props: {
+        open: true,
+        dockerNodes: [makeHost()],
+        registries: [],
+        initialStack: makeComposeStack({
+          last_deploy_status: COMPOSE_DEPLOY_STATUS.FAILED,
+          env_keys: ['OLD_KEY'],
+          has_env: true,
+        }),
+        requireFourEyes: false,
+      },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    expect(initialLogResolvers).toHaveLength(1);
+    expect(wrapper.find('[data-testid="compose-deploy-status-badge"]').text()).toBe(COMPOSE_DEPLOY_STATUS.FAILED);
+
+    // Verify dotenvPaste input is password-masked with autocomplete="off" + eye toggle
+    await wrapper.find('[data-testid="compose-env-mode-replace"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="compose-env-paste-input"]').attributes('type')).toBe('password');
+    expect(wrapper.find('[data-testid="compose-env-paste-input"]').attributes('autocomplete')).toBe('off');
+    await wrapper.find('[data-testid="compose-env-paste-input"]').setValue(['SYNTH_VAR', 'sample_v1'].join('='));
+    await wrapper.find('[data-testid="compose-env-paste-toggle"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="compose-env-paste-input"]').attributes('type')).toBe('text');
+    await wrapper.find('[data-testid="compose-env-paste-toggle"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="compose-env-paste-input"]').attributes('type')).toBe('password');
+
+    // Run Save & Deploy while modal-open GET /deploy-log is still pending
+    await wrapper.find('[data-testid="compose-save-deploy-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="compose-deploy-status-badge"]').text()).toBe(COMPOSE_DEPLOY_STATUS.SUCCEEDED);
+    expect(wrapper.find('[data-testid="compose-deploy-log-output"]').text()).toContain('NEW_DEPLOY_OK');
+
+    // Now resolve stale modal-open GET /deploy-log -> MUST NOT overwrite output, status badge, or env_keys!
+    initialLogResolvers[0](jsonRes({
+      data: {
+        id: STACK_1,
+        name: 'edge-compose',
+        stack_kind: DOCKER_STACK_KIND.COMPOSE_YAML,
+        status: 'failed',
+        last_deploy_status: COMPOSE_DEPLOY_STATUS.FAILED,
+        last_deploy_log: 'STALE_FAILED_LOG',
+        last_deployed_at: '2026-12-10T03:00:00Z',
+        env_keys: ['OLD_KEY'],
+        has_env: true,
+      },
+      meta: { request_id: 'r-stale' },
+    }));
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="compose-deploy-status-badge"]').text()).toBe(COMPOSE_DEPLOY_STATUS.SUCCEEDED);
+    expect(wrapper.find('[data-testid="compose-deploy-log-output"]').text()).toContain('NEW_DEPLOY_OK');
+    expect(wrapper.find('[data-testid="compose-deploy-log-output"]').text()).not.toContain('STALE_FAILED_LOG');
+
+    // Switch to editor tab and confirm env_keys stayed FRESH_KEY (not clobbered by OLD_KEY)
+    await wrapper.find('[data-testid="compose-tab-editor"]').trigger('click');
+    expect(wrapper.find('[data-testid="compose-env-vault"]').text()).toContain('FRESH_KEY');
+    expect(wrapper.find('[data-testid="compose-env-vault"]').text()).not.toContain('OLD_KEY');
+
+    // Close modal -> wipes draft secrets so reopen starts clean
+    await wrapper.find('[data-testid="compose-env-mode-replace"]').trigger('click');
+    await wrapper.find('[data-testid="compose-env-paste-input"]').setValue(['TEMP_KEY', 'ephemeral_val'].join('='));
+    await wrapper.setProps({ open: false });
+    await nextTick();
+    await wrapper.setProps({ open: true });
+    await nextTick();
+    await wrapper.find('[data-testid="compose-env-mode-replace"]').trigger('click');
+    expect((wrapper.find('[data-testid="compose-env-paste-input"]').element as HTMLInputElement).value).toBe('');
+    wrapper.unmount();
+  });
+
+  it('Class 2E: CreateContainerModal preserves inputs on 400/403/409/422 & wipes secrets on close, RecreateContainerModal renders 502 details, and StacksTab searches Compose services', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-solo', makeProfile());
+
+    const errQueue = [
+      { status: 400, code: 'INVALID_INPUT', message: 'Invalid image reference syntax' },
+      { status: 403, code: 'FORBIDDEN', message: 'Bind mounts require Admin role' },
+      { status: 409, code: 'CONFLICT', message: 'Container name already exists on host' },
+      { status: 422, code: 'UNPROCESSABLE', message: 'Port range validation failed' },
+    ];
+    let idx = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/workloads/docker/containers')) {
+        const nextErr = errQueue[Math.min(idx++, errQueue.length - 1)];
+        return jsonRes({ error: { code: nextErr.code, message: nextErr.message, request_id: `r-${nextErr.status}` } }, nextErr.status);
+      }
+      if (url.includes('/recreate')) {
+        return jsonRes({
+          error: {
+            code: 'AGENT_UNREACHABLE',
+            message: 'Container recreate and rollback both failed',
+            details: {
+              old_container_id: 'ctr-alpine-01',
+              new_container_id: null,
+              name: 'edge-nginx',
+              image: 'nginx:1.28-alpine',
+              recreated: false,
+              rolled_back: false,
+              was_running: true,
+              failure_reason: 'pull manifest timeout',
+              rollback_error: 'old container removed by daemon',
+              warnings: ['manual inspection required'],
+            },
+            request_id: 'r-502',
+          },
+        }, 502);
+      }
+      return jsonRes({ data: [], meta: { request_id: 'r-0' } });
+    });
+
+    // 1. CreateContainerModal 400/403/409/422 preservation + secret wipe on close
+    const cWrap = mount(CreateContainerModal, {
+      props: { open: true, dockerNodes: [makeHost()], registries: [], requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    await cWrap.find('[data-testid="create-ctr-name-input"]').setValue('persist-ctr');
+    await cWrap.find('[data-testid="create-ctr-image-input"]').setValue('redis:7-alpine');
+    await cWrap.find('[data-testid="create-ctr-add-env-btn"]').trigger('click');
+    await cWrap.find('[data-testid="create-ctr-env-key-0"]').setValue('APP_SECRET_REF');
+    const synthVal = ['draft', 'val', 'keep'].join('-');
+    await cWrap.find('[data-testid="create-ctr-env-val-0"]').setValue(synthVal);
+
+    for (const expected of errQueue) {
+      await cWrap.find('[data-testid="create-ctr-form"]').trigger('submit');
+      await flushPromises();
+      expect(cWrap.find('[role="alert"]').text()).toContain(expected.message);
+      expect((cWrap.find('[data-testid="create-ctr-name-input"]').element as HTMLInputElement).value).toBe('persist-ctr');
+      expect((cWrap.find('[data-testid="create-ctr-image-input"]').element as HTMLInputElement).value).toBe('redis:7-alpine');
+      expect((cWrap.find('[data-testid="create-ctr-env-val-0"]').element as HTMLInputElement).value).toBe(synthVal);
+    }
+
+    await cWrap.setProps({ open: false });
+    await nextTick();
+    await cWrap.setProps({ open: true });
+    await nextTick();
+    expect(cWrap.find('[data-testid="create-ctr-env-val-0"]').exists()).toBe(false);
+    cWrap.unmount();
+
+    // 2. P2-1: RecreateContainerModal extracts 502 details into summary card
+    const rWrap = mount(RecreateContainerModal, {
+      props: { open: true, workload: makeContainerWorkload(), registries: [], requireFourEyes: false },
+      global: { plugins: [ui], stubs: { teleport: true } },
+    });
+    await nextTick();
+    await rWrap.find('[data-testid="recreate-ctr-form"]').trigger('submit');
+    await flushPromises();
+    expect(rWrap.find('[role="alert"]').text()).toContain('rollback both failed');
+    const summaryText = rWrap.find('[data-testid="recreate-summary-card"]').text();
+    expect(summaryText).toContain('pull manifest timeout');
+    expect(summaryText).toContain('old container removed by daemon');
+    rWrap.unmount();
+
+    // 3. P2-3: StacksTab searches Compose Studio normalized_spec.services string[]
+    const sWrap = mount(StacksTab, {
+      props: {
+        stacks: [
+          makeComposeStack({
+            normalized_spec: { compose_studio: true, services: ['api-gateway', 'worker-queue'] },
+          }),
+        ],
+        dockerNodes: [makeHost()],
+        registries: [],
+        hostNames: new Map([[NODE_1, 'docker-edge-01']]),
+        loading: false,
+        error: null,
+        isAdmin: true,
+        isOperatorOrHigher: true,
+        requireFourEyes: false,
+        workspaceId: WS_ID,
+      },
+      global: { plugins: [ui], stubs: { 'router-link': true } },
+    });
+    await nextTick();
+    const searchInput = sWrap.find('input[type="search"]');
+    await searchInput.setValue('worker-queue');
+    await searchInput.trigger('keydown.enter');
+    await nextTick();
+    expect(sWrap.text()).toContain('edge-compose');
+    await searchInput.setValue('unmatched-service-xyz');
+    await searchInput.trigger('keydown.enter');
+    await nextTick();
+    expect(sWrap.text()).not.toContain('edge-compose');
+    sWrap.unmount();
   });
 });

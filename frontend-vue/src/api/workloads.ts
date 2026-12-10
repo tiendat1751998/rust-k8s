@@ -419,6 +419,19 @@ export interface DockerStackSpec {
   networks: Record<string, DockerStackNetworkSpec>;
 }
 
+export interface ComposeStudioNormalizedSpec {
+  compose_studio?: boolean;
+  services?: string[];
+}
+
+export type DockerStackNormalizedSpec = DockerStackSpec | ComposeStudioNormalizedSpec;
+
+export function isStructuredStackSpec(
+  spec: DockerStackNormalizedSpec | null | undefined,
+): spec is DockerStackSpec {
+  return Boolean(spec && spec.services && !Array.isArray(spec.services));
+}
+
 export interface DockerStackDto {
   id: string;
   workspace_id: string;
@@ -426,7 +439,7 @@ export interface DockerStackDto {
   name: string;
   stack_kind?: 'structured' | 'compose_yaml';
   compose_yaml: string;
-  normalized_spec: DockerStackSpec;
+  normalized_spec: DockerStackNormalizedSpec;
   spec_sha256: string;
   status: StackStatus;
   services_count: number;
@@ -621,8 +634,8 @@ export function parseKeyValueLines(raw: string): {
   return { labels, error: null };
 }
 
-export function stackHasBindMounts(spec: DockerStackSpec | null | undefined): boolean {
-  if (!spec?.services) return false;
+export function stackHasBindMounts(spec: DockerStackNormalizedSpec | null | undefined): boolean {
+  if (!isStructuredStackSpec(spec)) return false;
   return Object.values(spec.services).some((svc) =>
     svc.volumes?.some((mount) => mount.kind === 'bind'),
   );

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { ApiError } from '@/api/client';
 import {
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
@@ -9,6 +10,7 @@ import {
   DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
   MAX_CONTAINER_STOP_TIMEOUT_SECS,
   buildRecreateContainerBindApprovalPayload,
+  extractRecreateResultFromDetails,
   recreateDockerContainer,
   type RecreateContainerResult,
 } from '@/api/dockerOps';
@@ -160,6 +162,12 @@ async function handleSubmit(): Promise<void> {
     if (isAbortError(err)) return;
     if (isFourEyesApprovalRequiredError(err)) {
       serverRequiresFourEyes.value = true;
+    }
+    if (err instanceof ApiError && err.details) {
+      const diag = extractRecreateResultFromDetails(err.details);
+      if (diag) {
+        resultSummary.value = diag;
+      }
     }
     errorMessage.value = err instanceof Error ? err.message : 'Failed to recreate container.';
   } finally {

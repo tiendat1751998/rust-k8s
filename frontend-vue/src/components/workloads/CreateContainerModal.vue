@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
 import {
   isFourEyesApprovalRequiredError,
   validateOptionalApprovalUuid,
@@ -426,6 +426,7 @@ async function handleSubmit(): Promise<void> {
       signal: ctrl.signal,
     });
     if (ctrl.signal.aborted) return;
+    wipeSecretDrafts();
     emit('created', res.data);
     emit('close');
   } catch (err) {
@@ -442,10 +443,15 @@ async function handleSubmit(): Promise<void> {
   }
 }
 
+function wipeSecretDrafts(): void {
+  envRows.value = [];
+}
+
 function handleClose(): void {
   if (submitting.value) return;
   controller?.abort();
   cancelStepUpIfWaiting();
+  wipeSecretDrafts();
   emit('close');
 }
 
@@ -466,6 +472,7 @@ watch(
       window.removeEventListener('keydown', onKeydown);
       controller?.abort();
       cancelStepUpIfWaiting();
+      wipeSecretDrafts();
     }
   },
   { immediate: true },
@@ -476,13 +483,19 @@ watch(
   () => {
     controller?.abort();
     cancelStepUpIfWaiting();
+    wipeSecretDrafts();
   },
 );
+
+onBeforeUnmount(() => {
+  wipeSecretDrafts();
+});
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   controller?.abort();
   cancelStepUpIfWaiting();
+  wipeSecretDrafts();
 });
 </script>
 

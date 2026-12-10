@@ -9,6 +9,7 @@ import {
 import {
   buildApprovalHelper,
   deleteDockerStack,
+  isStructuredStackSpec,
   normalizeSortedRegistryIds,
   reconcileDockerStack,
   stackHasBindMounts,
@@ -115,14 +116,19 @@ const filteredStacks = computed(() => {
     }
     if (!q) return true;
     const nodeName = props.hostNames.get(stk.node_id) ?? stk.node_id;
-    const images = Object.values(stk.normalized_spec?.services ?? {})
-      .map((s) => s.image)
-      .join(' ')
-      .toLowerCase();
+    const spec = stk.normalized_spec;
+    const serviceHaystack = isStructuredStackSpec(spec)
+      ? Object.entries(spec.services)
+          .map(([svcName, s]) => `${svcName} ${s.image}`)
+          .join(' ')
+          .toLowerCase()
+      : Array.isArray(spec?.services)
+        ? spec.services.join(' ').toLowerCase()
+        : '';
     return (
       stk.name.toLowerCase().includes(q) ||
       nodeName.toLowerCase().includes(q) ||
-      images.includes(q)
+      serviceHaystack.includes(q)
     );
   });
 });
@@ -185,7 +191,7 @@ function stackStatusLabel(status: string): string {
 }
 
 function stackStatusVariant(status: string): 'auto' | 'warning' {
-  return status.trim().toLowerCase() === 'reconciling' ? 'warning' : 'auto';
+  return status.trim().toLowerCase() === STACK_STATE.RECONCILING ? 'warning' : 'auto';
 }
 
 function openDeleteModal(stk: DockerStackDto): void {

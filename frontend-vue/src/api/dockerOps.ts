@@ -383,6 +383,54 @@ export function buildRecreateContainerBindApprovalPayload(opts: {
   };
 }
 
+export function buildComposeDownVolumesApprovalPayload(opts: {
+  nodeId: string;
+  stackId: string;
+  specSha256: string;
+  removeFiles: boolean;
+}): Record<string, unknown> {
+  return {
+    node_id: opts.nodeId,
+    stack_id: opts.stackId,
+    action: COMPOSE_ACTION.DOWN,
+    spec_sha256: opts.specSha256,
+    bind_sources: [],
+    service: null,
+    remove_volumes: true,
+    remove_files: Boolean(opts.removeFiles),
+    registry_ids: [],
+  };
+}
+
+export function extractRecreateResultFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): RecreateContainerResult | null {
+  if (!details || typeof details !== 'object') return null;
+  if (
+    typeof details.old_container_id !== 'string' ||
+    typeof details.name !== 'string' ||
+    typeof details.image !== 'string' ||
+    typeof details.recreated !== 'boolean' ||
+    typeof details.rolled_back !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    old_container_id: details.old_container_id,
+    new_container_id: typeof details.new_container_id === 'string' ? details.new_container_id : null,
+    name: details.name,
+    image: details.image,
+    recreated: details.recreated,
+    rolled_back: details.rolled_back,
+    was_running: Boolean(details.was_running),
+    failure_reason: typeof details.failure_reason === 'string' ? details.failure_reason : null,
+    rollback_error: typeof details.rollback_error === 'string' ? details.rollback_error : null,
+    warnings: Array.isArray(details.warnings)
+      ? details.warnings.filter((w): w is string => typeof w === 'string')
+      : [],
+  };
+}
+
 const DOTENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 
 export function parseDotenvLines(raw: string): {
@@ -506,6 +554,10 @@ export async function recreateDockerContainer(
   };
 
   const cleanStepUp = sanitizeStepUpToken(stepUpToken);
+  const stepUpTargetId =
+    cleanId.includes(':') || !payload.node_id?.trim()
+      ? cleanId
+      : `${payload.node_id.trim()}:${cleanId}`;
   return apiClient.request<RecreateContainerResult>(
     `/api/v1/workloads/docker/containers/${encodeURIComponent(cleanId)}/recreate`,
     {
@@ -519,8 +571,8 @@ export async function recreateDockerContainer(
       ...(body.allow_bind_mounts
         ? {
             stepUpAction: ACTION_DOCKER_CONTAINER_BIND_MOUNT,
-            stepUpTargetId: cleanId,
-            stepUpSummary: `Recreate Container with Bind Mounts (${cleanId})`,
+            stepUpTargetId,
+            stepUpSummary: `Recreate Container with Bind Mounts (${stepUpTargetId})`,
           }
         : {}),
     },

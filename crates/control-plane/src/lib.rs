@@ -60,6 +60,7 @@ pub use workloads::k8s_pool::K8sClientPool;
 pub use ws_registry::{ActiveWsEntrySnapshot, ActiveWsGuard, ActiveWsRegistry};
 
 const EVENT_BUS_CAPACITY: usize = 1024;
+const HELM_REPO_FETCH_MAX_CONCURRENCY: usize = 8;
 
 /// Returns the service metadata tuple used during bootstrap diagnostics.
 pub fn service_info() -> (&'static str, &'static str) {
@@ -190,6 +191,7 @@ pub struct AppState {
     pub backup_runtime: Arc<backups::BackupJobRuntime>,
     pub rca_queue: alerts::rca::RcaQueue,
     pub script_run_sem: Arc<Semaphore>,
+    pub helm_repo_fetch_sem: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -273,6 +275,7 @@ impl AppState {
         let script_run_sem = Arc::new(Semaphore::new(
             config.script_runner.max_concurrent_runs.max(1),
         ));
+        let helm_repo_fetch_sem = Arc::new(Semaphore::new(HELM_REPO_FETCH_MAX_CONCURRENCY));
         Ok(Self {
             pool,
             config,
@@ -298,6 +301,7 @@ impl AppState {
             backup_runtime: Arc::new(backups::BackupJobRuntime::new()),
             rca_queue: alerts::rca::RcaQueue::new(),
             script_run_sem,
+            helm_repo_fetch_sem,
         })
     }
 }

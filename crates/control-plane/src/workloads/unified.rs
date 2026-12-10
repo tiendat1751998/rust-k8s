@@ -32,11 +32,14 @@ use crate::inventory::pty_proxy::PtyAuditMeta;
 use crate::workloads::docker::{DockerWorkloadsAdapter, ExecContainerWsQuery, exec_container_ws};
 use crate::workloads::k8s::{
     DrainOutcomeDto, K8sResourceKind, WorkloadDetail, WorkloadSummary, WorkloadsListResponse,
-    drain_k8s_node, inspect_k8s_workload, list_k8s_workloads, mask_env_pairs, parse_k8s_target,
-    resolve_workspace_k8s_client_pg, restart_k8s_deployment, rollback_k8s_deployment,
-    scale_k8s_deployment, validate_k8s_ident,
+    inspect_k8s_workload, list_k8s_workloads, mask_env_pairs, parse_k8s_target,
+    resolve_workspace_k8s_client_pg, validate_k8s_ident,
 };
 use crate::workloads::k8s_client::K8sClient;
+use crate::workloads::k8s_drain::{DrainExecutionOpts, execute_k8s_node_drain_leased};
+use crate::workloads::k8s_lifecycle::{
+    K8sWorkloadKind, restart_k8s_workload_exec, rollback_k8s_workload_exec, scale_k8s_workload_exec,
+};
 use crate::workloads::k8s_ops::{
     K8sDiffResponse, apply_k8s_manifests, diff_k8s_manifests, validate_k8s_multi_manifests,
 };
@@ -573,7 +576,34 @@ async fn authorize_k8s_mutation(
     Ok(resolved_cluster_id)
 }
 
-/// `POST /api/v1/workloads/{runtime}/{id}/scale` (`operator+`, `0..=500` replicas).
+fn parse_legacy_k8s_lifecycle_target(
+    raw_id: &str,
+    query_ns: Option<&str>,
+) -> Result<(K8sWorkloadKind, String, String), AppError> {
+    let parts: Vec<&str> = raw_id.split(':').collect();
+    let (kind, ns_raw, name_raw) = match parts.as_slice() {
+        [k, ns, name] => (K8sWorkloadKind::parse(k)?, *ns, *name),
+        [ns, name] => (K8sWorkloadKind::Deployment, *ns, *name),
+        [name] => (
+            K8sWorkloadKind::Deployment,
+            query_ns.unwrap_or("default"),
+            *name,
+        ),
+        _ => {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "invalid Kubernetes workload identifier format",
+            ));
+        }
+    };
+    Ok((
+        kind,
+        validate_k8s_ident(ns_raw, "namespace")?,
+        validate_k8s_ident(name_raw, "name")?,
+    ))
+}
+
+/// `POST /api/v1/workloads/{runtime}/{id}/scale` (`operator+`, `0..=500` replicas; Deployment + StatefulSet).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn scale_unified_workload(
     State(state): State<AppState>,
@@ -590,31 +620,27 @@ pub async fn scale_unified_workload(
     }
     let outcome = match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
-            let target = parse_k8s_target(
-                &id,
-                body.namespace.as_deref(),
-                Some("deployment"),
-                K8sResourceKind::Deployment,
-            )?;
-            if target.kind != K8sResourceKind::Deployment {
+            let (kind, ns, name) =
+                parse_legacy_k8s_lifecycle_target(&id, body.namespace.as_deref())?;
+            if !kind.supports_scale() {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
-                    "only Kubernetes Deployments support scaling",
+                    "only Kubernetes Deployments and StatefulSets support scaling",
                 ));
             }
             let resolved_cluster_id = authorize_k8s_mutation(
                 &state,
                 &ctx,
                 body.cluster_id,
-                target.kind.as_str(),
-                &target.namespace,
-                &target.name,
+                kind.as_str(),
+                &ns,
+                &name,
                 json!({ "action": "scale", "replicas": body.replicas }),
             )
             .await?;
             let client =
                 require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
-            scale_k8s_deployment(&client, &target.namespace, &target.name, body.replicas).await?
+            scale_k8s_workload_exec(&client, kind, &ns, &name, body.replicas).await?
         }
         "swarm" => {
             let adapter = DockerWorkloadsAdapter::new(state.clone());
@@ -646,7 +672,7 @@ pub async fn scale_unified_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/{runtime}/{id}/restart` (`operator+`).
+/// `POST /api/v1/workloads/{runtime}/{id}/restart` (`operator+`; Deployment, StatefulSet, DaemonSet).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, runtime = %runtime, workload_id = %id))]
 pub async fn restart_unified_workload(
     State(state): State<AppState>,
@@ -657,31 +683,21 @@ pub async fn restart_unified_workload(
     ctx.ws.require(WorkspaceRole::Operator)?;
     let outcome = match runtime.trim().to_ascii_lowercase().as_str() {
         "k8s" => {
-            let target = parse_k8s_target(
-                &id,
-                query.namespace.as_deref(),
-                Some("deployment"),
-                K8sResourceKind::Deployment,
-            )?;
-            if target.kind != K8sResourceKind::Deployment {
-                return Err(AppError::new(
-                    ErrorCode::InvalidInput,
-                    "only Kubernetes Deployments support rolling restart",
-                ));
-            }
+            let (kind, ns, name) =
+                parse_legacy_k8s_lifecycle_target(&id, query.namespace.as_deref())?;
             let resolved_cluster_id = authorize_k8s_mutation(
                 &state,
                 &ctx,
                 query.cluster_id,
-                target.kind.as_str(),
-                &target.namespace,
-                &target.name,
+                kind.as_str(),
+                &ns,
+                &name,
                 json!({ "action": "restart" }),
             )
             .await?;
             let client =
                 require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
-            restart_k8s_deployment(&client, &target.namespace, &target.name).await?
+            restart_k8s_workload_exec(&client, kind, &ns, &name).await?
         }
         "docker" => {
             let adapter = DockerWorkloadsAdapter::new(state.clone());
@@ -713,7 +729,7 @@ pub async fn restart_unified_workload(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
-/// `POST /api/v1/workloads/k8s/{id}/rollback` (`operator+`) — Rolls back Deployment to a ReplicaSet revision.
+/// `POST /api/v1/workloads/k8s/{id}/rollback` (`operator+`) — Rolls back Deployment, StatefulSet, or DaemonSet.
 #[tracing::instrument(skip(state, ctx, raw_body), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, workload_id = %id))]
 pub async fn rollback_k8s_workload(
     State(state): State<AppState>,
@@ -728,31 +744,19 @@ pub async fn rollback_k8s_workload(
         serde_json::from_slice(&raw_body)
             .map_err(|_| AppError::new(ErrorCode::InvalidInput, "invalid JSON rollback payload"))?
     };
-    let target = parse_k8s_target(
-        &id,
-        req.namespace.as_deref(),
-        Some("deployment"),
-        K8sResourceKind::Deployment,
-    )?;
-    if target.kind != K8sResourceKind::Deployment {
-        return Err(AppError::new(
-            ErrorCode::InvalidInput,
-            "only Kubernetes Deployments support rollback",
-        ));
-    }
+    let (kind, ns, name) = parse_legacy_k8s_lifecycle_target(&id, req.namespace.as_deref())?;
     let resolved_cluster_id = authorize_k8s_mutation(
         &state,
         &ctx,
         req.cluster_id,
-        target.kind.as_str(),
-        &target.namespace,
-        &target.name,
+        kind.as_str(),
+        &ns,
+        &name,
         json!({ "action": "rollback", "revision": req.revision }),
     )
     .await?;
     let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cluster_id).await?;
-    let outcome =
-        rollback_k8s_deployment(&client, &target.namespace, &target.name, req.revision).await?;
+    let outcome = rollback_k8s_workload_exec(&client, kind, &ns, &name, req.revision).await?;
     audit_if_pg(
         &state,
         &ctx,
@@ -1026,8 +1030,37 @@ pub async fn drain_host(
 
     let outcome = match runtime_kind {
         RuntimeKind::Kubernetes => {
-            let client = require_k8s_client(&state, ctx.ws.workspace_id, cluster_id).await?;
-            drain_k8s_node(&client, node_id, &hostname).await?
+            let resolved_cid =
+                check_k8s_cluster_scope(&state, ctx.ws.workspace_id, &scope, cluster_id).await?;
+            let client = require_k8s_client(&state, ctx.ws.workspace_id, resolved_cid)
+                .await?
+                .with_mutation_timeout();
+            let drain_resp = execute_k8s_node_drain_leased(
+                &state,
+                ctx.ws.workspace_id,
+                resolved_cid,
+                client,
+                hostname.clone(),
+                DrainExecutionOpts {
+                    ignore_empty_dir: true,
+                    force_delete_standalone: true,
+                    grace_period_secs: None,
+                    timeout_secs: state
+                        .config
+                        .timings
+                        .k8s_node_drain_default_timeout
+                        .as_secs(),
+                },
+            )
+            .await?;
+            DrainOutcomeDto {
+                node_id,
+                hostname: hostname.clone(),
+                runtime_kind,
+                cordoned: drain_resp.cordoned,
+                evicted_pods: drain_resp.evicted_count,
+                skipped_pods: drain_resp.skipped_count,
+            }
         }
         RuntimeKind::DockerSwarm => {
             DockerWorkloadsAdapter::new(state.clone())

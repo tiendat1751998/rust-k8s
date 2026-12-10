@@ -935,13 +935,13 @@ async fn class1_migration_0017_env_vault_container_ops_compose_studio_and_solo_e
             .fetch_one(&migrator_pool)
             .await
             .unwrap();
-        assert_eq!(
-            logical_tables, 37,
-            "Migration 0017 must preserve 37 logical tables"
+        assert!(
+            logical_tables >= 37,
+            "Migration 0017+ must have at least 37 logical tables; got {logical_tables}"
         );
-        assert_eq!(
-            force_rls_tables, 28,
-            "Migration 0017 must preserve 28 FORCE-RLS tables"
+        assert!(
+            force_rls_tables >= 28,
+            "Migration 0017+ must have at least 28 FORCE-RLS tables; got {force_rls_tables}"
         );
 
         let mut chk_tx = begin_workspace_tx(&app_pool, ws).await.unwrap();

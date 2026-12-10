@@ -67,9 +67,10 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "script_runs",
         "script_run_targets",
         "host_nginx_revisions",
+        "helm_repositories",
     ];
-    assert_eq!(expected_tables.len(), 37);
-    assert_eq!(expected_tables[9..].len(), 28);
+    assert_eq!(expected_tables.len(), 38);
+    assert_eq!(expected_tables[9..].len(), 29);
     for table in expected_tables {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",

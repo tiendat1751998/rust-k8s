@@ -13,11 +13,12 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::approvals::{
-    ACTION_K8S_KUBE_SYSTEM_MUTATE, canonical_payload_sha256,
+    ACTION_K8S_KUBE_SYSTEM_MUTATE, GovernanceApprovalAudit, canonical_payload_sha256,
+    consume_four_eyes_defer_audit_in_tx_with_governance,
     consume_four_eyes_if_enabled_with_governance,
 };
 use crate::auth::profile::ClientIp;
-use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
+use crate::auth::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
@@ -337,4 +338,115 @@ impl FromRequestParts<AppState> for RequestAuditCtx {
             headers: parts.headers.clone(),
         })
     }
+}
+
+/// Consumes 4-Eyes (when requested) and Step-Up inside an existing workspace PG transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn consume_governance_gates_on_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    step_up_action: &str,
+    target_id: &str,
+    four_eyes: Option<(&str, &[u8; 32])>,
+    peeked_totp: bool,
+) -> Result<(bool, Option<GovernanceApprovalAudit>), AppError> {
+    let approval_audit = match four_eyes {
+        Some((action, sha)) => {
+            consume_four_eyes_defer_audit_in_tx_with_governance(
+                tx,
+                state,
+                ctx.ws.workspace_id,
+                ctx.auth.user_id,
+                ctx.ws.role,
+                ctx.auth.session_id.is_some(),
+                ctx.req_id.as_uuid(),
+                ctx.ip_addr,
+                &ctx.headers,
+                action,
+                target_id,
+                sha,
+                peeked_totp,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((step_up_action, target_id)),
+    )
+    .await?;
+    Ok((step_up.used_totp, approval_audit))
+}
+
+/// Atomically consumes Step-Up and optional 4-Eyes in a single PG transaction, rolling back cleanly on failure.
+pub(crate) async fn consume_governance_gates_in_tx(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    step_up_action: &str,
+    target_id: &str,
+    four_eyes: Option<(&str, &[u8; 32])>,
+    peeked_totp: bool,
+) -> Result<bool, AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let (used_totp, approval_audit) = match consume_governance_gates_on_tx(
+        &mut tx,
+        state,
+        ctx,
+        step_up_action,
+        target_id,
+        four_eyes,
+        peeked_totp,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(used_totp)
+}
+
+/// Persists a single workspace-scoped audit event in its own short RLS transaction.
+pub(crate) async fn record_workload_audit(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    step_up: bool,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    metadata: Value,
+) -> Result<(), AppError> {
+    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ctx.ws.workspace_id,
+            actor_user_id: Some(ctx.auth.user_id),
+            request_id: ctx.req_id.as_uuid(),
+            step_up,
+            action,
+            target_type,
+            target_id,
+            metadata,
+            ip_addr: ctx.ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }

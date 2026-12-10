@@ -427,6 +427,7 @@ pub fn resolve_k8s_manifest_doc(
             None,
         ),
         "Namespace" => ("/api/v1", "namespaces", true, None),
+        "Node" => ("/api/v1", "nodes", true, None),
         "CustomResourceDefinition" => (
             "/apis/apiextensions.k8s.io/v1",
             "customresourcedefinitions",

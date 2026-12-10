@@ -510,17 +510,61 @@ fn match_bearer(buf: &[u8], idx: usize) -> Match {
         return Match::None;
     }
     let rem = &buf[idx..];
-    if rem.len() < 7 {
-        return hold_if(b"bearer "[..rem.len()].eq_ignore_ascii_case(rem), idx);
+    // 1. Match `Bearer <token>` (case-insensitive)
+    if rem.len() < 7 && b"bearer "[..rem.len()].eq_ignore_ascii_case(rem) {
+        return Match::Hold(idx);
     }
-    if !rem[..6].eq_ignore_ascii_case(b"bearer") || !matches!(rem[6], b' ' | b'\t') {
+    if rem.len() >= 7 && rem[..6].eq_ignore_ascii_case(b"bearer") && matches!(rem[6], b' ' | b'\t')
+    {
+        let tok_start = scan_while(buf, idx + 7, |b| matches!(b, b' ' | b'\t'));
+        return if tok_start >= buf.len() {
+            Match::Hold(idx)
+        } else {
+            scan_unquoted_secret(buf, idx, tok_start)
+        };
+    }
+    // 2. Match `Basic <base64_token>` (case-insensitive)
+    if rem.len() < 6 {
+        return hold_if(b"basic "[..rem.len()].eq_ignore_ascii_case(rem), idx);
+    }
+    if !rem[..5].eq_ignore_ascii_case(b"basic") || !matches!(rem[5], b' ' | b'\t') {
         return Match::None;
     }
-    let tok_start = scan_while(buf, idx + 7, |b| matches!(b, b' ' | b'\t'));
+    let tok_start = scan_while(buf, idx + 6, |b| matches!(b, b' ' | b'\t'));
     if tok_start >= buf.len() {
-        Match::Hold(idx)
-    } else {
-        scan_unquoted_secret(buf, idx, tok_start)
+        return Match::Hold(idx);
+    }
+    let m = scan_unquoted_secret(buf, idx, tok_start);
+    match m {
+        Match::Sub {
+            hold,
+            start,
+            end,
+            open,
+            cont,
+        } => {
+            let tok = &buf[start..end];
+            let is_b64 = !tok.is_empty()
+                && tok.iter().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                });
+            if !is_b64 {
+                Match::None
+            } else if open && tok.len() < 4 {
+                Match::Hold(hold)
+            } else if !open && tok.len() < 4 {
+                Match::None
+            } else {
+                Match::Sub {
+                    hold,
+                    start,
+                    end,
+                    open,
+                    cont,
+                }
+            }
+        }
+        other => other,
     }
 }
 
@@ -675,8 +719,10 @@ fn holdback_tail(buf: &[u8], pos: usize, floor: usize, utf8_end: usize) -> usize
             let is_kv = KV_KEYS
                 .iter()
                 .any(|kw| kw.len() >= cand.len() && kw[..cand.len()].eq_ignore_ascii_case(cand));
-            let is_bearer = cand.len() <= 6 && b"bearer"[..cand.len()].eq_ignore_ascii_case(cand);
-            if is_kv || is_bearer {
+            let is_auth_scheme = (cand.len() <= 6
+                && b"bearer"[..cand.len()].eq_ignore_ascii_case(cand))
+                || (cand.len() <= 5 && b"basic"[..cand.len()].eq_ignore_ascii_case(cand));
+            if is_kv || is_auth_scheme {
                 hold = hold.min(start + p);
             }
         }
@@ -737,4 +783,27 @@ const fn is_jwt_char(b: u8) -> bool {
 
 const fn is_token_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'&')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InStreamRedactor;
+
+    #[test]
+    fn redacts_basic_auth_header_case_insensitively_and_across_chunks() {
+        let b64_tok = concat!("YWxpY2U6", "c3VwZXJzZWNyZXQ=");
+        let line = format!("Authorization: Basic {b64_tok} next=ok\n");
+        let out = InStreamRedactor::redact_str(&line);
+        assert_eq!(out, "Authorization: Basic [REDACTED] next=ok\n");
+        assert_eq!(InStreamRedactor::redact_str(&out), out);
+
+        let lower = format!("header: basic {b64_tok}\n");
+        let mut r = InStreamRedactor::new();
+        let mut streamed = Vec::new();
+        for ch in lower.as_bytes().chunks(2) {
+            streamed.extend_from_slice(&r.redact_chunk(ch));
+        }
+        streamed.extend_from_slice(&r.finish());
+        assert_eq!(streamed, b"header: basic [REDACTED]\n");
+    }
 }

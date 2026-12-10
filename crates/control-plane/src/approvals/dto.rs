@@ -58,6 +58,11 @@ pub const ACTION_HOST_PACKAGES_MUTATE: &str = "host.packages_mutate";
 pub const ACTION_HOST_CRON_MUTATE: &str = "host.cron_mutate";
 pub const ACTION_HOST_NGINX_MUTATE: &str = "host.nginx_mutate";
 pub const ACTION_SCRIPT_RUN: &str = "automation.script_run";
+pub const ACTION_K8S_SECRET_MUTATE: &str = "k8s.secret.mutate";
+pub const ACTION_HELM_REPO_MUTATE: &str = "helm.repo.mutate";
+pub const ACTION_HELM_REPO_DELETE: &str = "helm.repo.delete";
+pub const ACTION_HELM_INSTALL: &str = "helm.install";
+pub const ACTION_HELM_UPGRADE: &str = "helm.upgrade";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;
@@ -382,6 +387,11 @@ mod tests {
             ACTION_DOCKER_CONTAINER_BIND_MOUNT,
             ACTION_DOCKER_STACK_BIND_MOUNT,
             ACTION_DOCKER_STACK_REMOVE_VOLUMES,
+            ACTION_K8S_SECRET_MUTATE,
+            ACTION_HELM_REPO_MUTATE,
+            ACTION_HELM_REPO_DELETE,
+            ACTION_HELM_INSTALL,
+            ACTION_HELM_UPGRADE,
         ] {
             assert_eq!(validate_action_kind(sysops_action).unwrap(), sysops_action);
         }

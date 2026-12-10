@@ -4,6 +4,7 @@
 use core::fmt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -116,6 +117,9 @@ pub struct TimingsConfig {
     pub docker_compose_rpc_timeout: Duration,
     pub docker_container_ops_lease_ttl: Duration,
     pub docker_compose_lease_ttl: Duration,
+    pub k8s_node_drain_default_timeout: Duration,
+    pub k8s_node_drain_lease_ttl: Duration,
+    pub helm_repo_http_timeout: Duration,
 }
 
 impl TimingsConfig {
@@ -506,6 +510,31 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
     let docker_compose_lease_ttl = docker_compose_rpc_timeout
         .saturating_add(Duration::from_secs(30))
         .min(Duration::from_secs(300));
+    let k8s_node_drain_default_timeout = Duration::from_secs(parse_range(
+        map,
+        "K8S_NODE_DRAIN_DEFAULT_TIMEOUT_SECS",
+        90_u64,
+        15,
+        240,
+    )?);
+    let k8s_node_drain_lease_ttl = Duration::from_secs(parse_range(
+        map,
+        "K8S_NODE_DRAIN_LEASE_TTL_SECS",
+        270_u64,
+        30,
+        300,
+    )?);
+    ensure!(
+        k8s_node_drain_lease_ttl >= Duration::from_secs(240),
+        "K8S_NODE_DRAIN_LEASE_TTL_SECS must be >= 240 (max drain timeout)"
+    );
+    let helm_repo_http_timeout = Duration::from_secs(parse_range(
+        map,
+        "HELM_REPO_HTTP_TIMEOUT_SECS",
+        15_u64,
+        3,
+        60,
+    )?);
     Ok(TimingsConfig {
         http_request_timeout: parse_secs(map, "HTTP_REQUEST_TIMEOUT_SECS", 15, 3_600)?,
         http_long_ops_timeout,
@@ -539,6 +568,9 @@ pub(super) fn parse_timings(map: &mut HashMap<String, String>) -> anyhow::Result
         docker_compose_rpc_timeout,
         docker_container_ops_lease_ttl,
         docker_compose_lease_ttl,
+        k8s_node_drain_default_timeout,
+        k8s_node_drain_lease_ttl,
+        helm_repo_http_timeout,
     })
 }
 
@@ -874,6 +906,36 @@ pub(super) fn parse_rds_config(
         ca_bundle_path,
         auth_mode,
     })
+}
+
+pub(super) fn parse_private_helm_repo_cidrs(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<Vec<IpCidr>> {
+    match parse_optional_trimmed(map.remove("ALLOW_PRIVATE_HELM_REPO_CIDRS")) {
+        None => Ok(Vec::new()),
+        Some(raw) => raw
+            .split(',')
+            .map(|part| IpCidr::parse(part).map_err(anyhow::Error::msg))
+            .collect(),
+    }
+}
+
+pub(super) fn parse_helm_bin_path(
+    map: &mut HashMap<String, String>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(raw) = parse_optional_trimmed(map.remove("HELM_BIN_PATH")) else {
+        return Ok(None);
+    };
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "HELM_BIN_PATH must not contain control characters"
+    );
+    let path = PathBuf::from(&raw);
+    ensure!(
+        path.is_absolute(),
+        "HELM_BIN_PATH must be an absolute filesystem path (got '{raw}')"
+    );
+    Ok(Some(path))
 }
 
 pub(super) fn parse_k8s_security(
@@ -1517,5 +1579,74 @@ mod tests {
             let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
             assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
         }
+    }
+
+    #[test]
+    fn stage5_m4_drain_and_helm_config_validates_bounds_cidrs_and_abs_path() {
+        let def = parse_timings(&mut HashMap::new()).unwrap();
+        assert_eq!(def.k8s_node_drain_default_timeout, Duration::from_secs(90));
+        assert_eq!(def.k8s_node_drain_lease_ttl, Duration::from_secs(270));
+        assert_eq!(def.helm_repo_http_timeout, Duration::from_secs(15));
+
+        let mut custom = HashMap::from([
+            (
+                "K8S_NODE_DRAIN_DEFAULT_TIMEOUT_SECS".to_owned(),
+                "120".to_owned(),
+            ),
+            ("K8S_NODE_DRAIN_LEASE_TTL_SECS".to_owned(), "240".to_owned()),
+            ("HELM_REPO_HTTP_TIMEOUT_SECS".to_owned(), "30".to_owned()),
+        ]);
+        let parsed = parse_timings(&mut custom).unwrap();
+        assert_eq!(
+            parsed.k8s_node_drain_default_timeout,
+            Duration::from_secs(120)
+        );
+        assert_eq!(parsed.k8s_node_drain_lease_ttl, Duration::from_secs(240));
+        assert_eq!(parsed.helm_repo_http_timeout, Duration::from_secs(30));
+
+        for (k, v) in [
+            ("K8S_NODE_DRAIN_DEFAULT_TIMEOUT_SECS", "14"),
+            ("K8S_NODE_DRAIN_DEFAULT_TIMEOUT_SECS", "241"),
+            ("K8S_NODE_DRAIN_LEASE_TTL_SECS", "239"),
+            ("K8S_NODE_DRAIN_LEASE_TTL_SECS", "301"),
+            ("HELM_REPO_HTTP_TIMEOUT_SECS", "2"),
+            ("HELM_REPO_HTTP_TIMEOUT_SECS", "61"),
+        ] {
+            let mut bad = HashMap::from([(k.to_owned(), v.to_owned())]);
+            assert!(parse_timings(&mut bad).is_err(), "{k}={v} must fail fast");
+        }
+
+        assert!(
+            parse_private_helm_repo_cidrs(&mut HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        let mut cidrs_map = HashMap::from([(
+            "ALLOW_PRIVATE_HELM_REPO_CIDRS".to_owned(),
+            "10.0.0.0/8, 192.168.10.0/24".to_owned(),
+        )]);
+        assert_eq!(
+            parse_private_helm_repo_cidrs(&mut cidrs_map).unwrap().len(),
+            2
+        );
+        let mut bad_cidr = HashMap::from([(
+            "ALLOW_PRIVATE_HELM_REPO_CIDRS".to_owned(),
+            "not-a-cidr".to_owned(),
+        )]);
+        assert!(parse_private_helm_repo_cidrs(&mut bad_cidr).is_err());
+
+        assert!(parse_helm_bin_path(&mut HashMap::new()).unwrap().is_none());
+        let mut rel_path = HashMap::from([("HELM_BIN_PATH".to_owned(), "bin/helm".to_owned())]);
+        assert!(parse_helm_bin_path(&mut rel_path).is_err());
+        let abs = if cfg!(windows) {
+            r"C:\tools\helm.exe"
+        } else {
+            "/usr/local/bin/helm"
+        };
+        let mut ok_path = HashMap::from([("HELM_BIN_PATH".to_owned(), abs.to_owned())]);
+        assert_eq!(
+            parse_helm_bin_path(&mut ok_path).unwrap(),
+            Some(PathBuf::from(abs))
+        );
     }
 }

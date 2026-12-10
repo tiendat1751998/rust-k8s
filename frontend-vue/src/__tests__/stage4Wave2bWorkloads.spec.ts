@@ -325,9 +325,9 @@ describe('Stage 4 Wave 2B — 13-Kind K8s Explorer, Docker Lifecycle, 2FA Exec &
 
     await flushPromises();
 
-    // Must expose all 13 kinds without adding role="tab" elements
+    // Must expose all 14 kinds (incl. Secret) without adding role="tab" elements
     expect(wrapper.findAll('[role="tab"]').length).toBe(0);
-    expect(wrapper.findAll('[data-testid^="k8s-kind-pill-"]').length).toBe(13);
+    expect(wrapper.findAll('[data-testid^="k8s-kind-pill-"]').length).toBe(14);
     expect(k8sExplorerCanonicalKind(K8S_EXPLORER_KIND.STATEFULSET)).toBe('stateful_set');
 
     // Multi-container Pod selector passes chosen container on exec & logs emits

@@ -2,11 +2,20 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { ClusterSummaryDto } from '@/api/hosts';
 import { listHelmReleases, type HelmReleaseSummaryDto } from '@/api/k8sExtended';
+import {
+  HELM_DEPLOY_OP,
+  type HelmChartSummaryDto,
+  type HelmDeployOp,
+  type HelmRepoDto,
+} from '@/api/k8sOps';
+import BaseIcon from '@/components/common/BaseIcon.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
 import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
+import HelmChartDeployModal from '@/components/workloads/HelmChartDeployModal.vue';
 import HelmReleaseDrawer from '@/components/workloads/HelmReleaseDrawer.vue';
+import HelmReposPanel from '@/components/workloads/HelmReposPanel.vue';
 import {
   formatRelativeTime,
   helmStatusLabel,
@@ -37,6 +46,10 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
+const HELM_SUBVIEW = { RELEASES: 'releases', REPOS: 'repos' } as const;
+type HelmSubView = (typeof HELM_SUBVIEW)[keyof typeof HELM_SUBVIEW];
+
+const subView = ref<HelmSubView>(HELM_SUBVIEW.RELEASES);
 const search = ref('');
 const targetClusterId = ref('');
 const namespaceFilter = ref('all');
@@ -44,6 +57,46 @@ const releases = ref<HelmReleaseSummaryDto[]>([]);
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 const inspectingRelease = ref<HelmReleaseSummaryDto | null>(null);
+
+const deployOpen = ref(false);
+const deployMode = ref<HelmDeployOp>(HELM_DEPLOY_OP.INSTALL);
+const deployRepo = ref<HelmRepoDto | null>(null);
+const deployChart = ref<HelmChartSummaryDto | null>(null);
+const deployVersion = ref('');
+const deployExistingRelease = ref<HelmReleaseSummaryDto | null>(null);
+
+function openInstallEmpty(): void {
+  deployMode.value = HELM_DEPLOY_OP.INSTALL;
+  deployRepo.value = null;
+  deployChart.value = null;
+  deployVersion.value = '';
+  deployExistingRelease.value = null;
+  deployOpen.value = true;
+}
+
+function openDeployFromCatalog(payload: { repo: HelmRepoDto; chart: HelmChartSummaryDto; version: string }): void {
+  deployMode.value = HELM_DEPLOY_OP.INSTALL;
+  deployRepo.value = payload.repo;
+  deployChart.value = payload.chart;
+  deployVersion.value = payload.version;
+  deployExistingRelease.value = null;
+  deployOpen.value = true;
+}
+
+function openUpgradeRelease(rel: HelmReleaseSummaryDto): void {
+  deployMode.value = HELM_DEPLOY_OP.UPGRADE;
+  deployRepo.value = null;
+  deployChart.value = null;
+  deployVersion.value = rel.chart_version;
+  deployExistingRelease.value = rel;
+  deployOpen.value = true;
+}
+
+function handleDeployed(message: string): void {
+  emit('notice', message);
+  subView.value = HELM_SUBVIEW.RELEASES;
+  void loadReleases();
+}
 
 let controller: AbortController | null = null;
 let loadEpoch = 0;
@@ -172,6 +225,7 @@ watch(
     controller?.abort();
     releases.value = [];
     inspectingRelease.value = null;
+    deployOpen.value = false;
     targetClusterId.value = '';
     namespaceFilter.value = 'all';
     loadError.value = null;
@@ -195,8 +249,54 @@ defineExpose({ refresh: loadReleases });
 
 <template>
   <div class="helm-tab">
+    <div class="helm-subview-bar">
+      <div class="segmented-control" role="group" aria-label="Helm Views">
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': subView === HELM_SUBVIEW.RELEASES }"
+          :aria-pressed="subView === HELM_SUBVIEW.RELEASES"
+          data-testid="helm-subview-releases"
+          @click="subView = HELM_SUBVIEW.RELEASES"
+        >
+          Releases
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': subView === HELM_SUBVIEW.REPOS }"
+          :aria-pressed="subView === HELM_SUBVIEW.REPOS"
+          data-testid="helm-subview-repos"
+          @click="subView = HELM_SUBVIEW.REPOS"
+        >
+          Repositories &amp; Catalog
+        </button>
+      </div>
+      <button
+        v-if="isAdmin && k8sClusters.length > 0"
+        type="button"
+        class="btn btn-primary btn-xs"
+        data-testid="helm-install-cta-btn"
+        @click="openInstallEmpty"
+      >
+        <BaseIcon name="plus" :size="13" />
+        <span>Install Chart</span>
+      </button>
+    </div>
+
+    <HelmReposPanel
+      v-if="subView === HELM_SUBVIEW.REPOS"
+      :is-admin="isAdmin"
+      :is-operator-or-higher="isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      :workspace-id="workspaceId"
+      @notice="emit('notice', $event)"
+      @error="emit('error', $event)"
+      @deploy-chart="openDeployFromCatalog"
+    />
+
     <EmptyState
-      v-if="k8sClusters.length === 0"
+      v-else-if="k8sClusters.length === 0"
       icon="layers"
       title="No Kubernetes Cluster Configured"
       description="Configure a Kubernetes cluster in Nodes & Clusters."
@@ -274,14 +374,25 @@ defineExpose({ refresh: loadReleases });
         </template>
         <template #cell-updated_at="{ row }">{{ formatRelativeTime(asRelease(row).updated_at) }}</template>
         <template #cell-actions="{ row }">
-          <button
-            type="button"
-            class="btn btn-secondary btn-xs"
-            :data-testid="`helm-inspect-${asRelease(row).namespace}-${asRelease(row).name}`"
-            @click="inspectingRelease = asRelease(row)"
-          >
-            Inspect
-          </button>
+          <div class="row-actions">
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :data-testid="`helm-upgrade-${asRelease(row).namespace}-${asRelease(row).name}`"
+              @click="openUpgradeRelease(asRelease(row))"
+            >
+              Upgrade
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              :data-testid="`helm-inspect-${asRelease(row).namespace}-${asRelease(row).name}`"
+              @click="inspectingRelease = asRelease(row)"
+            >
+              Inspect
+            </button>
+          </div>
         </template>
       </OperationalTable>
 
@@ -296,10 +407,26 @@ defineExpose({ refresh: loadReleases });
         @mutated="handleMutated"
       />
     </template>
+
+    <HelmChartDeployModal
+      :open="deployOpen"
+      :mode="deployMode"
+      :cluster-id="targetClusterId || selectedClusterId"
+      :default-namespace="namespaceFilter !== 'all' ? namespaceFilter : selectedNamespace"
+      :repo="deployRepo"
+      :chart="deployChart"
+      :initial-version="deployVersion"
+      :existing-release="deployExistingRelease"
+      :require-four-eyes="requireFourEyes"
+      @close="deployOpen = false"
+      @deployed="handleDeployed"
+    />
   </div>
 </template>
 
 <style scoped>
 .helm-tab { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.helm-subview-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; }
 .sub-cap { font-size: 11px; color: var(--text-muted); }
 </style>

@@ -1,23 +1,35 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import {
-  isClusterScopedExplorerKind,
-  isElevatedK8sDelete,
-  K8S_EXPLORER_KIND,
-  K8S_EXPLORER_KINDS_LIST,
   listK8sEvents,
-  listK8sExplorerResources,
-  normalizeK8sExplorerKind,
   WORKLOAD_RUNTIME,
   type K8sExplorerItemDto,
-  type K8sExplorerKind,
   type WorkloadSummary,
 } from '@/api/workloads';
+import {
+  K8S_OPS_EXPLORER_KIND,
+  K8S_OPS_EXPLORER_KINDS_LIST,
+  isElevatedK8sSecret,
+  isHelmReleaseSecret,
+  isK8sOpsClusterScoped,
+  isK8sOpsRolloutKind,
+  isKubeSystemNamespace,
+  isPrivilegedK8sResource,
+  listK8sOpsExplorerResources,
+  normalizeK8sOpsKind,
+  parseSecretTypeFromSummary,
+  triggerK8sCronJob,
+  type K8sOpsExplorerKind,
+} from '@/api/k8sOps';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import CopyButton from '@/components/common/CopyButton.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import StatusDot from '@/components/common/StatusDot.vue';
 import K8sExplorerGuardModal from '@/components/workloads/K8sExplorerGuardModal.vue';
+import K8sLiveYamlDrawer from '@/components/workloads/K8sLiveYamlDrawer.vue';
+import K8sNodeDrainModal from '@/components/workloads/K8sNodeDrainModal.vue';
+import K8sRolloutDrawer from '@/components/workloads/K8sRolloutDrawer.vue';
+import K8sSecretInspectorDrawer from '@/components/workloads/K8sSecretInspectorDrawer.vue';
 import {
   formatRelativeTime,
   isAbortError,
@@ -27,11 +39,11 @@ import {
 
 const EVENT_SEVERITY = { WARNING: 'warning' } as const;
 const FILTER_STATUS = { HEALTHY: 'healthy', DEGRADED: 'degraded' } as const;
-const INSPECTABLE_K8S_KINDS: ReadonlySet<K8sExplorerKind> = new Set([
-  K8S_EXPLORER_KIND.POD,
-  K8S_EXPLORER_KIND.DEPLOYMENT,
-  K8S_EXPLORER_KIND.SERVICE,
-  K8S_EXPLORER_KIND.CONFIGMAP,
+const INSPECTABLE_K8S_KINDS: ReadonlySet<K8sOpsExplorerKind> = new Set([
+  K8S_OPS_EXPLORER_KIND.POD,
+  K8S_OPS_EXPLORER_KIND.DEPLOYMENT,
+  K8S_OPS_EXPLORER_KIND.SERVICE,
+  K8S_OPS_EXPLORER_KIND.CONFIGMAP,
 ]);
 const MENU_UI = {
   content: 'z-[60] min-w-[160px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
@@ -68,7 +80,7 @@ const emit = defineEmits<{
   'count-change': [count: number];
 }>();
 
-const selectedKind = ref<K8sExplorerKind>(K8S_EXPLORER_KIND.POD);
+const selectedKind = ref<K8sOpsExplorerKind>(K8S_OPS_EXPLORER_KIND.POD);
 const items = ref<K8sExplorerItemDto[]>([]);
 const resolvedClusterId = ref<string>('');
 const loading = ref(false);
@@ -76,13 +88,21 @@ const loadError = ref<string | null>(null);
 const selectedContainers = ref<Record<string, string>>({});
 const deleteTarget = ref<K8sExplorerItemDto | null>(null);
 const cordonTarget = ref<K8sExplorerItemDto | null>(null);
+const yamlTarget = ref<K8sExplorerItemDto | null>(null);
+const secretTarget = ref<K8sExplorerItemDto | null>(null);
+const rolloutTarget = ref<K8sExplorerItemDto | null>(null);
+const drainTarget = ref<K8sExplorerItemDto | null>(null);
+const triggeringCronKey = ref<string | null>(null);
 
 let activeController: AbortController | null = null;
 let loadEpoch = 0;
 
-const isEventKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.EVENT);
-const isNodeKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.NODE);
-const isPodKind = computed(() => selectedKind.value === K8S_EXPLORER_KIND.POD);
+const isEventKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.EVENT);
+const isNodeKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.NODE);
+const isPodKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.POD);
+const isSecretKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.SECRET);
+const isCronJobKind = computed(() => selectedKind.value === K8S_OPS_EXPLORER_KIND.CRONJOB);
+const isRolloutKind = computed(() => isK8sOpsRolloutKind(selectedKind.value));
 
 const isHealthyStatus = (st: string): boolean =>
   ['ready', 'running', 'available', 'active', 'clusterip', 'succeeded', 'bound', 'normal'].includes(
@@ -103,10 +123,10 @@ function setChosenContainer(item: K8sExplorerItemDto, value: string): void {
 }
 
 function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
-  const normKind = normalizeK8sExplorerKind(item.kind);
+  const normKind = normalizeK8sOpsKind(item.kind);
   const ns = item.namespace || 'default';
   const id =
-    normKind === K8S_EXPLORER_KIND.POD
+    normKind === K8S_OPS_EXPLORER_KIND.POD
       ? `pod:${ns}:${item.name}`
       : `${normKind}:${item.namespace ?? '_'}:${item.name}`;
   const concreteClusterId =
@@ -129,16 +149,16 @@ function toWorkloadSummary(item: K8sExplorerItemDto): WorkloadSummary {
 }
 
 function canInspectItem(item: K8sExplorerItemDto): boolean {
-  return INSPECTABLE_K8S_KINDS.has(normalizeK8sExplorerKind(item.kind));
+  return INSPECTABLE_K8S_KINDS.has(normalizeK8sOpsKind(item.kind));
 }
 
-function mapFallbackItems(kind: K8sExplorerKind): K8sExplorerItemDto[] {
+function mapFallbackItems(kind: K8sOpsExplorerKind): K8sExplorerItemDto[] {
   const fallbackCid = props.clusterId && props.clusterId !== 'all' ? props.clusterId : '';
   return props.fallbackItems
-    .filter((w) => normalizeK8sExplorerKind(w.kind) === kind)
+    .filter((w) => normalizeK8sOpsKind(w.kind) === kind)
     .map((w) => ({
       cluster_id: fallbackCid,
-      kind: normalizeK8sExplorerKind(w.kind),
+      kind: normalizeK8sOpsKind(w.kind),
       namespace: w.namespace,
       name: w.name,
       status: w.status,
@@ -174,10 +194,43 @@ const visibleItems = computed(() => {
 });
 
 function canDeleteItem(item: K8sExplorerItemDto): boolean {
-  const norm = normalizeK8sExplorerKind(item.kind);
-  if (norm === K8S_EXPLORER_KIND.EVENT) return false;
-  if (isElevatedK8sDelete(norm, item.namespace)) return props.isAdmin;
+  const norm = normalizeK8sOpsKind(item.kind);
+  if (norm === K8S_OPS_EXPLORER_KIND.EVENT) return false;
+  if (norm === K8S_OPS_EXPLORER_KIND.SECRET) {
+    const secType = parseSecretTypeFromSummary(item.summary);
+    if (isHelmReleaseSecret(item.name, secType)) return false;
+    if (isElevatedK8sSecret(item.namespace ?? 'default', secType)) return props.isAdmin;
+    return props.isOperatorOrHigher;
+  }
+  if (isPrivilegedK8sResource(norm, item.namespace)) return props.isAdmin;
   return props.isOperatorOrHigher;
+}
+
+function canTriggerCronJob(item: K8sExplorerItemDto): boolean {
+  return isKubeSystemNamespace(item.namespace) ? props.isAdmin : props.isOperatorOrHigher;
+}
+
+async function handleTriggerCronJob(item: K8sExplorerItemDto): Promise<void> {
+  const key = itemKey(item);
+  if (triggeringCronKey.value !== null || !canTriggerCronJob(item)) return;
+  const ns = item.namespace?.trim() || 'default';
+  const cid =
+    item.cluster_id || resolvedClusterId.value || (props.clusterId && props.clusterId !== 'all' ? props.clusterId : undefined);
+  triggeringCronKey.value = key;
+  try {
+    const res = await triggerK8sCronJob(ns, item.name, { cluster_id: cid });
+    emit('notice', `Triggered CronJob "${ns}/${item.name}" → created Job "${res.data.job_name}".`);
+    void refresh();
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : `Failed to trigger CronJob "${item.name}".`);
+  } finally {
+    triggeringCronKey.value = null;
+  }
+}
+
+function openSecretFromYaml(item: K8sExplorerItemDto): void {
+  yamlTarget.value = null;
+  secretTarget.value = item;
 }
 
 function podMenuItems(item: K8sExplorerItemDto) {
@@ -188,6 +241,11 @@ function podMenuItems(item: K8sExplorerItemDto) {
       label: 'Inspect',
       icon: 'lucide:eye',
       onSelect: () => emit('inspect', summary),
+    },
+    {
+      label: 'Edit YAML',
+      icon: 'lucide:file-code',
+      onSelect: () => { yamlTarget.value = item; },
     },
   ];
   if (props.isOperatorOrHigher) {
@@ -217,17 +275,17 @@ async function refresh(): Promise<void> {
   try {
     const reqCluster = props.clusterId && props.clusterId !== 'all' ? props.clusterId : undefined;
     const reqNs =
-      !isClusterScopedExplorerKind(selectedKind.value) && props.namespace && props.namespace !== 'all'
+      !isK8sOpsClusterScoped(selectedKind.value) && props.namespace && props.namespace !== 'all'
         ? props.namespace
         : undefined;
 
-    if (selectedKind.value === K8S_EXPLORER_KIND.EVENT) {
+    if (selectedKind.value === K8S_OPS_EXPLORER_KIND.EVENT) {
       const res = await listK8sEvents({ cluster_id: reqCluster, namespace: reqNs, limit: 200 }, ctrl.signal);
       if (myEpoch !== loadEpoch || ctrl.signal.aborted) return;
       resolvedClusterId.value = res.data?.cluster_id ?? '';
       items.value = Array.isArray(res.data?.items) ? res.data.items : [];
     } else {
-      const res = await listK8sExplorerResources(
+      const res = await listK8sOpsExplorerResources(
         { cluster_id: reqCluster, namespace: reqNs, kind: selectedKind.value, limit: 200 },
         ctrl.signal,
       );
@@ -250,7 +308,7 @@ async function refresh(): Promise<void> {
   }
 }
 
-function selectKind(kind: K8sExplorerKind): void {
+function selectKind(kind: K8sOpsExplorerKind): void {
   if (selectedKind.value === kind) return;
   selectedKind.value = kind;
   void refresh();
@@ -266,6 +324,10 @@ watch(
   () => {
     deleteTarget.value = null;
     cordonTarget.value = null;
+    yamlTarget.value = null;
+    secretTarget.value = null;
+    rolloutTarget.value = null;
+    drainTarget.value = null;
     void refresh();
   },
   { immediate: true },
@@ -294,7 +356,7 @@ defineExpose({ refresh });
     <div class="explorer-head">
       <div class="kind-pill-bar" role="group" aria-label="Kubernetes Resource Kinds">
         <button
-          v-for="entry in K8S_EXPLORER_KINDS_LIST"
+          v-for="entry in K8S_OPS_EXPLORER_KINDS_LIST"
           :key="entry.kind"
           type="button"
           class="kind-pill"
@@ -454,6 +516,14 @@ defineExpose({ refresh });
                   >
                     Exec
                   </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`k8s-edit-yaml-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="yamlTarget = item"
+                  >
+                    Edit YAML
+                  </button>
                   <UDropdownMenu :items="podMenuItems(item)" :content="{ align: 'end', sideOffset: 6 }" :ui="MENU_UI">
                     <button
                       type="button"
@@ -467,6 +537,35 @@ defineExpose({ refresh });
                 </template>
                 <template v-else>
                   <button
+                    v-if="isSecretKind"
+                    type="button"
+                    class="btn btn-primary btn-xs"
+                    :data-testid="`k8s-secret-inspect-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="secretTarget = item"
+                  >
+                    Inspect Secret
+                  </button>
+                  <button
+                    v-if="isRolloutKind"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :data-testid="`k8s-rollout-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    @click="rolloutTarget = item"
+                  >
+                    Scale / Rollout
+                  </button>
+                  <button
+                    v-if="isCronJobKind && canTriggerCronJob(item)"
+                    type="button"
+                    class="btn btn-primary btn-xs"
+                    :data-testid="`k8s-cronjob-trigger-btn-${item.namespace ?? 'default'}-${item.name}`"
+                    :disabled="triggeringCronKey !== null"
+                    @click="handleTriggerCronJob(item)"
+                  >
+                    <span v-if="triggeringCronKey === itemKey(item)" class="spinner" aria-hidden="true" />
+                    <span>Trigger Now</span>
+                  </button>
+                  <button
                     v-if="isNodeKind && isAdmin"
                     type="button"
                     class="btn btn-secondary btn-xs"
@@ -476,6 +575,15 @@ defineExpose({ refresh });
                     {{ item.unschedulable ? 'Uncordon' : 'Cordon' }}
                   </button>
                   <button
+                    v-if="isNodeKind && isAdmin"
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :data-testid="`k8s-node-drain-btn-${item.name}`"
+                    @click="drainTarget = item"
+                  >
+                    Drain
+                  </button>
+                  <button
                     v-if="canInspectItem(item)"
                     type="button"
                     class="btn btn-secondary btn-xs"
@@ -483,6 +591,14 @@ defineExpose({ refresh });
                     @click="emit('inspect', toWorkloadSummary(item))"
                   >
                     Inspect
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :data-testid="`k8s-edit-yaml-btn-${item.namespace ?? '_'}-${item.name}`"
+                    @click="yamlTarget = item"
+                  >
+                    Edit YAML
                   </button>
                 </template>
 
@@ -510,6 +626,49 @@ defineExpose({ refresh });
       @close-delete="deleteTarget = null"
       @close-cordon="cordonTarget = null"
       @completed="handleGuardCompleted"
+    />
+
+    <K8sLiveYamlDrawer
+      :open="Boolean(yamlTarget)"
+      :target="yamlTarget"
+      :cluster-id="resolvedClusterId || clusterId"
+      :is-admin="isAdmin"
+      :is-operator-or-higher="isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      @close="yamlTarget = null"
+      @applied="handleGuardCompleted"
+      @open-secret-inspector="openSecretFromYaml"
+    />
+
+    <K8sSecretInspectorDrawer
+      :open="Boolean(secretTarget)"
+      :target="secretTarget"
+      :cluster-id="resolvedClusterId || clusterId"
+      :is-admin="isAdmin"
+      :is-operator-or-higher="isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      @close="secretTarget = null"
+      @updated="handleGuardCompleted"
+    />
+
+    <K8sRolloutDrawer
+      :open="Boolean(rolloutTarget)"
+      :target="rolloutTarget"
+      :cluster-id="resolvedClusterId || clusterId"
+      :is-admin="isAdmin"
+      :is-operator-or-higher="isOperatorOrHigher"
+      :require-four-eyes="requireFourEyes"
+      @close="rolloutTarget = null"
+      @mutated="handleGuardCompleted"
+    />
+
+    <K8sNodeDrainModal
+      :open="Boolean(drainTarget)"
+      :node="drainTarget"
+      :cluster-id="resolvedClusterId || clusterId"
+      :require-four-eyes="requireFourEyes"
+      @close="drainTarget = null"
+      @drained="handleGuardCompleted"
     />
   </section>
 </template>

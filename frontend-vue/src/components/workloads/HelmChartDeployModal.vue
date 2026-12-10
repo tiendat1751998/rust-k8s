@@ -1,0 +1,666 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onUnmounted, ref, useId, watch } from 'vue';
+import {
+  isFourEyesApprovalRequiredError,
+  validateOptionalApprovalUuid,
+} from '@/api/approvals';
+import {
+  normalizeClusterTargetId,
+  type HelmReleaseSummaryDto,
+} from '@/api/k8sExtended';
+import {
+  ACTION_HELM_INSTALL,
+  ACTION_HELM_UPGRADE,
+  ACTION_K8S_KUBE_SYSTEM_MUTATE,
+  HELM_DEPLOY_OP,
+  STEP_UP_HELM_INSTALL,
+  STEP_UP_HELM_UPGRADE,
+  buildHelmDeployApprovalPayload,
+  inspectHelmRepoChart,
+  installHelmRelease,
+  isHelmRendererUnavailableError,
+  isKubeSystemNamespace,
+  upgradeHelmRelease,
+  type HelmChartInspectResponse,
+  type HelmChartSummaryDto,
+  type HelmDeployDryRunResponse,
+  type HelmDeployExecuteResponse,
+  type HelmDeployOp,
+  type HelmRepoDto,
+} from '@/api/k8sOps';
+import { useAppStore } from '@/stores/appStore';
+import { useAuthStore } from '@/stores/authStore';
+import BaseIcon from '@/components/common/BaseIcon.vue';
+import FourEyesApprovalBar from '@/components/common/FourEyesApprovalBar.vue';
+import { formatBytes, isAbortError } from '@/utils/format';
+
+const INPUT_MODE = {
+  CHART_VALUES: 'chart_values',
+  RENDERED_YAML: 'rendered_yaml',
+} as const;
+type DeployInputMode = (typeof INPUT_MODE)[keyof typeof INPUT_MODE];
+
+const META_TAB = {
+  CHART_YAML: 'chart_yaml',
+  VALUES_YAML: 'values_yaml',
+  README: 'readme',
+} as const;
+type MetaTab = (typeof META_TAB)[keyof typeof META_TAB];
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    mode: HelmDeployOp;
+    clusterId?: string;
+    defaultNamespace?: string;
+    repo?: HelmRepoDto | null;
+    chart?: HelmChartSummaryDto | null;
+    initialVersion?: string;
+    existingRelease?: HelmReleaseSummaryDto | null;
+    requireFourEyes?: boolean;
+  }>(),
+  {
+    clusterId: 'all',
+    defaultNamespace: 'default',
+    repo: null,
+    chart: null,
+    initialVersion: '',
+    existingRelease: null,
+    requireFourEyes: false,
+  },
+);
+
+const emit = defineEmits<{
+  close: [];
+  deployed: [message: string];
+}>();
+
+const app = useAppStore();
+const auth = useAuthStore();
+const uid = useId();
+const titleId = `helm-deploy-title-${uid}`;
+const nameId = `helm-deploy-name-${uid}`;
+const nsId = `helm-deploy-ns-${uid}`;
+const descId = `helm-deploy-desc-${uid}`;
+const verId = `helm-deploy-ver-${uid}`;
+
+const inputMode = ref<DeployInputMode>(INPUT_MODE.CHART_VALUES);
+const metaTab = ref<MetaTab>(META_TAB.VALUES_YAML);
+const releaseName = ref('');
+const releaseNamespace = ref('default');
+const selectedVersion = ref('');
+const chartLabel = ref('');
+const valuesYaml = ref('');
+const renderedManifest = ref('');
+const description = ref('');
+
+const inspecting = ref(false);
+const chartInfo = ref<HelmChartInspectResponse | null>(null);
+const inspectError = ref<string | null>(null);
+
+const dryRunning = ref(false);
+const submitting = ref(false);
+const dryRunResult = ref<HelmDeployDryRunResponse | null>(null);
+const rendererUnavailable = ref(false);
+const errorMessage = ref<string | null>(null);
+const approvalRequestId = ref('');
+const serverRequiresFourEyes = ref(false);
+const approvalPayload = ref<Record<string, unknown> | null>(null);
+
+let inspectController: AbortController | null = null;
+let inspectEpoch = 0;
+let payloadEpoch = 0;
+let awaitingStepUp = false;
+
+const isUpgrade = computed(() => props.mode === HELM_DEPLOY_OP.UPGRADE);
+const cleanClusterId = computed(() =>
+  props.clusterId && props.clusterId !== 'all' ? props.clusterId.trim() : undefined,
+);
+const isBusy = computed(() => dryRunning.value || submitting.value);
+const hasPrivilegedScope = computed(
+  () =>
+    Boolean(dryRunResult.value?.has_privileged_scope) ||
+    isKubeSystemNamespace(releaseNamespace.value),
+);
+const fourEyesActionKind = computed(() => {
+  if (hasPrivilegedScope.value) return ACTION_K8S_KUBE_SYSTEM_MUTATE;
+  return isUpgrade.value ? ACTION_HELM_UPGRADE : ACTION_HELM_INSTALL;
+});
+const targetBinding = computed(() => {
+  const cid = normalizeClusterTargetId(cleanClusterId.value);
+  return `${cid}:${releaseNamespace.value.trim() || 'default'}:${releaseName.value.trim()}`;
+});
+const showFourEyes = computed(
+  () => props.requireFourEyes || serverRequiresFourEyes.value || hasPrivilegedScope.value,
+);
+
+const activeMetaText = computed(() => {
+  if (!chartInfo.value) return '';
+  if (metaTab.value === META_TAB.CHART_YAML) return chartInfo.value.chart_yaml || 'Chart.yaml not available.';
+  if (metaTab.value === META_TAB.README) return chartInfo.value.readme_md || 'No README.md packaged in this chart.';
+  return chartInfo.value.values_yaml || 'No default values.yaml packaged in this chart.';
+});
+
+function cancelPendingStepUp(): void {
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    app.cancelStepUp();
+  }
+}
+
+function resetState(): void {
+  inspectEpoch += 1;
+  payloadEpoch += 1;
+  inspectController?.abort();
+  inspectController = null;
+  cancelPendingStepUp();
+  chartInfo.value = null;
+  inspectError.value = null;
+  dryRunResult.value = null;
+  rendererUnavailable.value = false;
+  errorMessage.value = null;
+  approvalRequestId.value = '';
+  serverRequiresFourEyes.value = false;
+  approvalPayload.value = null;
+  dryRunning.value = false;
+  submitting.value = false;
+}
+
+async function recomputeApprovalPayload(): Promise<void> {
+  const myEpoch = ++payloadEpoch;
+  const name = releaseName.value.trim();
+  const ns = releaseNamespace.value.trim() || 'default';
+  if (!showFourEyes.value || !name) {
+    approvalPayload.value = null;
+    return;
+  }
+  const rawManifest =
+    inputMode.value === INPUT_MODE.RENDERED_YAML
+      ? renderedManifest.value.trim()
+      : (dryRunResult.value?.rendered_manifest?.trim() ?? '');
+  if (!rawManifest) {
+    approvalPayload.value = null;
+    return;
+  }
+  const built = await buildHelmDeployApprovalPayload({
+    clusterId: cleanClusterId.value ?? null,
+    namespace: ns,
+    name,
+    op: props.mode,
+    chart: props.chart?.name || chartLabel.value.trim() || name,
+    version: selectedVersion.value.trim() || '0.0.0',
+    rawManifest,
+    valuesYaml: valuesYaml.value.trim() ? valuesYaml.value : null,
+  });
+  if (myEpoch === payloadEpoch) {
+    approvalPayload.value = built;
+  }
+}
+
+async function loadChartArchiveMetadata(): Promise<void> {
+  if (!props.open || !props.repo || !props.chart || !selectedVersion.value) return;
+  inspectController?.abort();
+  const ctrl = new AbortController();
+  inspectController = ctrl;
+  const myEpoch = ++inspectEpoch;
+  inspecting.value = true;
+  inspectError.value = null;
+
+  try {
+    const res = await inspectHelmRepoChart(
+      props.repo.id,
+      props.chart.name,
+      selectedVersion.value,
+      ctrl.signal,
+    );
+    if (myEpoch !== inspectEpoch || ctrl.signal.aborted) return;
+    chartInfo.value = res.data;
+    if (!valuesYaml.value && res.data?.values_yaml) {
+      valuesYaml.value = res.data.values_yaml;
+    }
+  } catch (err) {
+    if (isAbortError(err) || myEpoch !== inspectEpoch) return;
+    inspectError.value = err instanceof Error ? err.message : 'Failed to inspect chart archive.';
+  } finally {
+    if (myEpoch === inspectEpoch) {
+      inspecting.value = false;
+    }
+  }
+}
+
+function switchToRenderedYamlMode(): void {
+  inputMode.value = INPUT_MODE.RENDERED_YAML;
+  rendererUnavailable.value = false;
+  errorMessage.value = null;
+}
+
+function buildPayloadBase(dryRun: boolean) {
+  const useRendered = inputMode.value === INPUT_MODE.RENDERED_YAML;
+  return {
+    cluster_id: cleanClusterId.value,
+    repo_id: !useRendered ? props.repo?.id : undefined,
+    chart: props.chart?.name || chartLabel.value.trim() || undefined,
+    version: selectedVersion.value.trim() || undefined,
+    values_yaml: valuesYaml.value.trim() ? valuesYaml.value : undefined,
+    rendered_manifest: useRendered ? renderedManifest.value : undefined,
+    description: description.value.trim() || undefined,
+    dry_run: dryRun,
+  };
+}
+
+async function handleDryRun(): Promise<void> {
+  if (isBusy.value) return;
+  const name = releaseName.value.trim();
+  const ns = releaseNamespace.value.trim() || 'default';
+  if (!name) {
+    errorMessage.value = 'Release name is required.';
+    return;
+  }
+  if (inputMode.value === INPUT_MODE.RENDERED_YAML && !renderedManifest.value.trim()) {
+    errorMessage.value = 'Supply a pre-rendered YAML manifest or switch to Chart Values mode.';
+    return;
+  }
+  dryRunning.value = true;
+  errorMessage.value = null;
+  rendererUnavailable.value = false;
+
+  try {
+    const base = buildPayloadBase(true);
+    const res = isUpgrade.value
+      ? await upgradeHelmRelease(ns, name, base)
+      : await installHelmRelease({ name, namespace: ns, ...base });
+    dryRunResult.value = res.data as HelmDeployDryRunResponse;
+    void recomputeApprovalPayload();
+  } catch (err) {
+    if (isHelmRendererUnavailableError(err)) {
+      rendererUnavailable.value = true;
+    }
+    errorMessage.value = err instanceof Error ? err.message : 'Helm dry-run preview failed.';
+  } finally {
+    dryRunning.value = false;
+  }
+}
+
+async function handleSubmitDeploy(): Promise<void> {
+  if (isBusy.value) return;
+  const name = releaseName.value.trim();
+  const ns = releaseNamespace.value.trim() || 'default';
+  if (!name) {
+    errorMessage.value = 'Release name is required.';
+    return;
+  }
+  if (inputMode.value === INPUT_MODE.RENDERED_YAML && !renderedManifest.value.trim()) {
+    errorMessage.value = 'Supply a pre-rendered YAML manifest before deploying.';
+    return;
+  }
+  const aprErr = validateOptionalApprovalUuid(approvalRequestId.value);
+  if (aprErr) {
+    errorMessage.value = aprErr;
+    return;
+  }
+
+  submitting.value = true;
+  errorMessage.value = null;
+  rendererUnavailable.value = false;
+
+  try {
+    awaitingStepUp = true;
+    let token: string | null = null;
+    try {
+      token = await app.requestStepUp({
+        actionSummary: `${isUpgrade.value ? 'Upgrade' : 'Install'} Helm Release (${ns}/${name})`,
+        resourceId: targetBinding.value,
+        action: isUpgrade.value ? STEP_UP_HELM_UPGRADE : STEP_UP_HELM_INSTALL,
+        targetId: targetBinding.value,
+      });
+    } finally {
+      awaitingStepUp = false;
+    }
+    if (!token) return;
+
+    const base = buildPayloadBase(false);
+    const res = isUpgrade.value
+      ? await upgradeHelmRelease(ns, name, base, token, {
+          approvalRequestId: approvalRequestId.value.trim() || undefined,
+        })
+      : await installHelmRelease({ name, namespace: ns, ...base }, token, {
+          approvalRequestId: approvalRequestId.value.trim() || undefined,
+        });
+    const out = res.data as HelmDeployExecuteResponse;
+    const msg = `${isUpgrade.value ? 'Upgraded' : 'Installed'} Helm release "${out.namespace}/${out.name}" (v${out.revision}, ${out.applied_resources} resources).`;
+    emit('deployed', msg);
+    emit('close');
+  } catch (err) {
+    if (isHelmRendererUnavailableError(err)) {
+      rendererUnavailable.value = true;
+    }
+    if (isFourEyesApprovalRequiredError(err)) {
+      serverRequiresFourEyes.value = true;
+      void recomputeApprovalPayload();
+    }
+    errorMessage.value = err instanceof Error ? err.message : 'Helm deployment failed.';
+  } finally {
+    submitting.value = false;
+  }
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && props.open && !isBusy.value && !app.stepUpPrompt) {
+    event.preventDefault();
+    emit('close');
+  }
+}
+
+watch(
+  [() => props.open, () => props.mode, () => props.repo?.id, () => props.chart?.name, () => props.existingRelease?.name],
+  ([isOpen]) => {
+    resetState();
+    if (isOpen) {
+      window.addEventListener('keydown', onKeydown);
+      if (props.existingRelease && isUpgrade.value) {
+        releaseName.value = props.existingRelease.name;
+        releaseNamespace.value = props.existingRelease.namespace;
+        chartLabel.value = props.existingRelease.chart;
+        selectedVersion.value = props.existingRelease.chart_version;
+        inputMode.value = props.repo && props.chart ? INPUT_MODE.CHART_VALUES : INPUT_MODE.RENDERED_YAML;
+      } else {
+        releaseName.value = props.chart?.name ?? '';
+        releaseNamespace.value =
+          props.defaultNamespace && props.defaultNamespace !== 'all' ? props.defaultNamespace : 'default';
+        chartLabel.value = props.chart?.name ?? '';
+        selectedVersion.value = props.initialVersion || props.chart?.latest_version || '';
+        inputMode.value = props.repo && props.chart ? INPUT_MODE.CHART_VALUES : INPUT_MODE.RENDERED_YAML;
+      }
+      valuesYaml.value = '';
+      renderedManifest.value = '';
+      description.value = '';
+      if (props.repo && props.chart && selectedVersion.value) {
+        void loadChartArchiveMetadata();
+      }
+    } else {
+      window.removeEventListener('keydown', onKeydown);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  [releaseName, releaseNamespace, selectedVersion, chartLabel, valuesYaml, renderedManifest, inputMode, dryRunResult, showFourEyes],
+  () => {
+    void recomputeApprovalPayload();
+  },
+);
+
+watch(
+  () => auth.workspaceId,
+  () => {
+    resetState();
+  },
+);
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  resetState();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown);
+  resetState();
+});
+</script>
+
+<template>
+  <Teleport to="body">
+    <div v-if="open" class="modal-backdrop" @click.self="!isBusy && emit('close')">
+      <section class="modal-dialog deploy-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId" data-testid="helm-chart-deploy-modal">
+        <header class="modal-head">
+          <div class="head-meta">
+            <h2 :id="titleId" class="modal-title">
+              {{ isUpgrade ? 'Upgrade Helm v3 Release' : 'Install Helm v3 Release' }}
+            </h2>
+            <span class="sub-copy font-mono">
+              {{ repo ? `${repo.name}/${chart?.name ?? chartLabel}` : 'Direct Chart or Pre-Rendered Manifest Deploy' }}
+            </span>
+          </div>
+          <button type="button" class="btn btn-ghost icon-btn" aria-label="Close Helm deploy modal" :disabled="isBusy" @click="emit('close')">
+            <BaseIcon name="x" :size="16" />
+          </button>
+        </header>
+
+        <div v-if="rendererUnavailable" class="conflict-banner" role="alert" data-testid="helm-renderer-unavailable-banner">
+          <BaseIcon name="alert-triangle" :size="15" />
+          <span class="banner-copy">
+            Server <code>HELM_BIN_PATH</code> renderer is not configured. Switch to Pre-Rendered YAML mode to deploy manifests directly without losing your form draft.
+          </span>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            data-testid="helm-switch-rendered-btn"
+            @click="switchToRenderedYamlMode"
+          >
+            Switch to Pre-Rendered YAML
+          </button>
+        </div>
+
+        <div v-if="errorMessage && !rendererUnavailable" class="alert-banner" role="alert" data-testid="helm-deploy-error-banner">
+          <BaseIcon name="alert-circle" :size="15" />
+          <span class="banner-copy">{{ errorMessage }}</span>
+        </div>
+
+        <!-- Release Target Fields -->
+        <div class="form-grid">
+          <div class="field-group">
+            <label :for="nameId" class="field-label">Release Name</label>
+            <input
+              :id="nameId"
+              v-model="releaseName"
+              type="text"
+              class="input input-sm font-mono"
+              placeholder="my-release"
+              data-testid="helm-deploy-name-input"
+              :disabled="isBusy || isUpgrade"
+            />
+          </div>
+          <div class="field-group">
+            <label :for="nsId" class="field-label">Namespace</label>
+            <input
+              :id="nsId"
+              v-model="releaseNamespace"
+              type="text"
+              class="input input-sm font-mono"
+              placeholder="default"
+              data-testid="helm-deploy-ns-input"
+              :disabled="isBusy || isUpgrade"
+            />
+          </div>
+          <div v-if="chart && chart.versions.length > 0" class="field-group">
+            <label :for="verId" class="field-label">Chart Version</label>
+            <select
+              :id="verId"
+              v-model="selectedVersion"
+              class="select select-sm font-mono"
+              data-testid="helm-deploy-version-select"
+              :disabled="isBusy"
+              @change="loadChartArchiveMetadata"
+            >
+              <option v-for="v in chart.versions" :key="v.version" :value="v.version">{{ v.version }}</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label :for="descId" class="field-label">Release Description (Optional)</label>
+            <input
+              :id="descId"
+              v-model="description"
+              type="text"
+              class="input input-sm"
+              placeholder="Deploy via control plane"
+              data-testid="helm-deploy-desc-input"
+              :disabled="isBusy"
+            />
+          </div>
+        </div>
+
+        <!-- Chart Metadata Inspector (Chart.yaml / values.yaml / README.md) -->
+        <section v-if="repo && chart" class="meta-box" data-testid="helm-chart-meta-box">
+          <div class="meta-head">
+            <div class="segmented-control" role="group" aria-label="Chart archive files">
+              <button type="button" class="segmented-btn" :class="{ 'is-active': metaTab === META_TAB.VALUES_YAML }" @click="metaTab = META_TAB.VALUES_YAML">
+                values.yaml
+              </button>
+              <button type="button" class="segmented-btn" :class="{ 'is-active': metaTab === META_TAB.CHART_YAML }" @click="metaTab = META_TAB.CHART_YAML">
+                Chart.yaml
+              </button>
+              <button type="button" class="segmented-btn" :class="{ 'is-active': metaTab === META_TAB.README }" @click="metaTab = META_TAB.README">
+                README.md
+              </button>
+            </div>
+            <div class="meta-badges">
+              <span v-if="chartInfo" class="sub-copy font-mono">
+                {{ formatBytes(chartInfo.size_bytes) }} · sha:{{ chartInfo.digest_sha256.slice(0, 10) }}
+              </span>
+              <button
+                v-if="chartInfo?.values_yaml && inputMode === INPUT_MODE.CHART_VALUES"
+                type="button"
+                class="btn btn-ghost btn-xs"
+                @click="valuesYaml = chartInfo.values_yaml ?? ''"
+              >
+                Use Default Values
+              </button>
+            </div>
+          </div>
+          <div v-if="inspecting" class="sub-copy">Downloading &amp; verifying chart .tgz archive...</div>
+          <div v-else-if="inspectError" class="sub-copy text-danger">{{ inspectError }}</div>
+          <pre v-else-if="chartInfo" class="meta-pre font-mono">{{ activeMetaText }}</pre>
+        </section>
+
+        <!-- Dual Render Mode Switcher -->
+        <div class="mode-bar">
+          <span class="field-label">Render Mode</span>
+          <div class="segmented-control" role="group" aria-label="Helm render mode">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'is-active': inputMode === INPUT_MODE.CHART_VALUES }"
+              data-testid="helm-mode-values-btn"
+              :disabled="isBusy || !repo"
+              @click="inputMode = INPUT_MODE.CHART_VALUES"
+            >
+              Chart Values (HELM_BIN_PATH)
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'is-active': inputMode === INPUT_MODE.RENDERED_YAML }"
+              data-testid="helm-mode-rendered-btn"
+              :disabled="isBusy"
+              @click="inputMode = INPUT_MODE.RENDERED_YAML"
+            >
+              Pre-Rendered YAML Manifest
+            </button>
+          </div>
+        </div>
+
+        <div v-if="inputMode === INPUT_MODE.CHART_VALUES" class="field-group">
+          <label class="field-label">Override values.yaml</label>
+          <textarea
+            v-model="valuesYaml"
+            rows="6"
+            class="textarea font-mono text-xs"
+            placeholder="replicaCount: 2"
+            data-testid="helm-deploy-values-input"
+            spellcheck="false"
+            :disabled="isBusy"
+          />
+        </div>
+
+        <div v-else class="field-group">
+          <label class="field-label">Pre-Rendered Kubernetes YAML Manifest (Multi-Doc Supported)</label>
+          <textarea
+            v-model="renderedManifest"
+            rows="7"
+            class="textarea font-mono text-xs"
+            placeholder="apiVersion: v1&#10;kind: ConfigMap&#10;metadata:&#10;  name: app-cfg"
+            data-testid="helm-deploy-manifest-input"
+            spellcheck="false"
+            :disabled="isBusy"
+          />
+        </div>
+
+        <!-- Dry-Run Diff Preview -->
+        <section v-if="dryRunResult" class="dryrun-card" data-testid="helm-deploy-diff-list">
+          <div class="meta-head">
+            <div class="meta-badges">
+              <span class="badge badge-k8s">Dry-Run v{{ dryRunResult.next_revision }}</span>
+              <span class="badge badge-neutral font-mono">{{ dryRunResult.renderer }}</span>
+              <span v-if="dryRunResult.has_privileged_scope" class="badge badge-amber">Privileged Scope</span>
+            </div>
+            <span class="sub-copy font-mono">{{ dryRunResult.diff.length }} resource(s)</span>
+          </div>
+          <div class="diff-list">
+            <div v-for="doc in dryRunResult.diff" :key="`${doc.kind}:${doc.namespace ?? '_'}:${doc.name}`" class="diff-row font-mono">
+              <span class="badge" :class="doc.changed ? 'badge-teal' : 'badge-neutral'">{{ doc.action }}</span>
+              <span>{{ doc.kind }}/{{ doc.namespace ? `${doc.namespace}/` : '' }}{{ doc.name }}</span>
+            </div>
+          </div>
+        </section>
+
+        <FourEyesApprovalBar
+          v-if="showFourEyes"
+          v-model="approvalRequestId"
+          :action-kind="fourEyesActionKind"
+          :target-id="targetBinding"
+          :target-label="`${releaseNamespace}/${releaseName}`"
+          :payload="approvalPayload"
+          :mandatory="requireFourEyes || serverRequiresFourEyes || hasPrivilegedScope"
+          input-test-id="helm-deploy-approval-input"
+          :disabled="isBusy"
+        />
+
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="isBusy" @click="emit('close')">Cancel</button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="helm-deploy-dryrun-btn"
+            :disabled="isBusy || !releaseName.trim()"
+            @click="handleDryRun"
+          >
+            <span v-if="dryRunning" class="spinner" aria-hidden="true" />
+            <span>{{ dryRunning ? 'Rendering...' : 'Dry-Run Diff' }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="helm-deploy-submit-btn"
+            :disabled="isBusy || !releaseName.trim()"
+            @click="handleSubmitDeploy"
+          >
+            <span v-if="submitting" class="spinner" aria-hidden="true" />
+            <span>{{ submitting ? 'Deploying...' : isUpgrade ? 'Upgrade Release' : 'Install Release' }}</span>
+          </button>
+        </footer>
+      </section>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.deploy-dialog { width: min(820px, 95vw); max-height: 92vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.modal-head, .meta-head, .mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.head-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.modal-title { margin: 0; font-size: var(--text-title-sm); font-weight: 600; }
+.sub-copy { font-size: 11px; color: var(--text-muted); }
+.text-danger { color: var(--color-status-offline); }
+.banner-copy { flex: 1; min-width: 0; }
+.conflict-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-warning-bg); border: 1px solid var(--color-status-warning-border); color: var(--color-status-warning); font-size: var(--text-caption); }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.meta-box, .dryrun-card { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--rounded-md); background-color: var(--surface-1); border: 1px solid var(--color-border-subtle); }
+.meta-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.meta-pre { margin: 0; padding: 8px 10px; max-height: 150px; overflow: auto; border-radius: var(--rounded-sm); background-color: var(--bg-terminal); border: 1px solid var(--color-border-subtle); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.diff-list { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; }
+.diff-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.modal-footer { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--color-border-subtle); }
+@media (max-width: 767.98px) {
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+</style>

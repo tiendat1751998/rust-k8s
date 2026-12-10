@@ -574,7 +574,7 @@ async function handleStartDump(): Promise<void> {
           <div class="summary-meta font-mono">
             <span>File: {{ dumpSummary.filename }}</span>
             <span>Size: {{ formatBytes(dumpSummary.compressedBytes) }}</span>
-            <span class="sha-row">SHA-256: <code>{{ dumpSummary.sha256 }}</code> <CopyButton :value="dumpSummary.sha256" size="xs" /></span>
+            <span class="sha-row">SHA-256: <code>{{ dumpSummary.sha256 }}</code> <CopyButton v-if="dumpSummary.sha256 && dumpSummary.sha256 !== '--'" :value="dumpSummary.sha256" size="xs" /></span>
             <span v-if="dumpSummary.s3Uri">S3 URI: <code>{{ dumpSummary.s3Uri }}</code></span>
           </div>
         </div>
@@ -587,6 +587,7 @@ async function handleStartDump(): Promise<void> {
 .wb-stack, .section-stack { display: flex; flex-direction: column; gap: 12px; }
 .subtab-bar { display: flex; gap: 8px; border-bottom: 1px solid var(--color-border-subtle); padding-bottom: 8px; flex-wrap: wrap; }
 .subtab-btn { height: 32px; padding: 0 12px; border-radius: var(--rounded-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); font-size: var(--text-caption); font-weight: 500; }
+.subtab-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 .subtab-btn[aria-selected="true"] { background-color: var(--bg-card); border-color: var(--color-border-strong); color: var(--text-primary); font-weight: 600; }
 .toolbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .chip-row, .radio-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -606,5 +607,6 @@ async function handleStartDump(): Promise<void> {
 .empty-cell { text-align: center; color: var(--text-muted); padding: 18px 12px; }
 @media (max-width: 767.98px) {
   .form-grid-2 { grid-template-columns: 1fr; }
+  .subtab-btn { min-height: 44px; }
 }
 </style>

@@ -4,6 +4,7 @@ import {
   type ApiEnvelope, type ApiErrorEnvelope, type RequestOptions,
 } from '@/api/client';
 import { sanitizeStepUpToken } from '@/api/dockerOps';
+import { useAppStore } from '@/stores/appStore';
 import { useAuthStore } from '@/stores/authStore';
 
 const enc = encodeURIComponent;
@@ -290,7 +291,7 @@ function parseDumpFilename(raw: string | null): string {
 
 export async function dumpDbConnection(
   connId: string, payload: DbDumpHttpRequest, stepUpToken?: string,
-  opts: DbOpsCallOptions = {}, retriedRefresh = false,
+  opts: DbOpsCallOptions = {}, retriedRefresh = false, retriedStepUp = false,
 ): Promise<DbDumpResult> {
   const id = connId.trim();
   const path = `/api/v1/db-ops/connections/${enc(id)}/dump`;
@@ -341,7 +342,20 @@ export async function dumpDbConnection(
   });
   if (response.status === 401 && !retriedRefresh && (apiErr.code === 'TOKEN_EXPIRED' || apiErr.code === 'UNAUTHORIZED')) {
     const refreshed = await apiClient.refreshAccessToken();
-    if (refreshed) return dumpDbConnection(connId, payload, stepUpToken, opts, true);
+    if (refreshed) return dumpDbConnection(connId, payload, stepUpToken, opts, true, retriedStepUp);
+    auth.clearSession();
+    throw apiErr;
+  }
+  if (response.status === 403 && apiErr.code === 'STEP_UP_REQUIRED' && !retriedStepUp) {
+    const nextToken = await useAppStore().requestStepUp({
+      actionSummary: `Logical DB Dump (${id.slice(0, 8)})`,
+      resourceId: id,
+      action: ACTION_DB_CONN_DUMP,
+      targetId: id,
+      forceTotp: true,
+    });
+    if (!nextToken) throw apiErr;
+    return dumpDbConnection(connId, payload, nextToken, opts, retriedRefresh, true);
   }
   throw apiErr;
 }

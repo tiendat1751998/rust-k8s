@@ -842,4 +842,144 @@ describe('Stage 5 M5 Wave 5C — Pillar B: Quick PostgreSQL & Redis DB Ops UI (3
     expect(panel.text()).toContain('staging-pg');
     panel.unmount();
   });
+
+  it('C2.4 Edit-mode DbConnectionModal preserves existing databaseName/username in 4-Eyes payload unless clear_* checked and unlocks submitting on workspace switch', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-team-dbedit',
+      makeProfile({ role: 'admin', governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }),
+    );
+    const appStore = useAppStore();
+    vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('real-totp-db-edit');
+
+    const captured: { approvalPayload: Record<string, unknown> | null } = { approvalPayload: null };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/approvals') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { payload?: Record<string, unknown> };
+        captured.approvalPayload = body.payload ?? null;
+        return jsonRes({ data: { id: APR_UUID, status: 'pending', action_kind: ACTION_DB_CONN_MUTATE, target_id: PG_CONN_ID }, meta: { request_id: 'ap' } }, 201);
+      }
+      if (url.includes('/api/v1/approvals')) return jsonRes({ data: [], meta: { request_id: 'al' } });
+      if (url.includes(`/api/v1/db-ops/connections/${PG_CONN_ID}`) && method === 'PUT') {
+        return new Promise<Response>(() => {}); // stays pending to verify unlock on workspace switch
+      }
+      return jsonRes({ data: [], meta: { request_id: 'd' } });
+    });
+
+    const modal = mount(DbConnectionModal, {
+      props: { open: true, connection: makePgConn({ database_name: 'app_prod', username: 'ro_auditor' }), hosts: [makeHost()] },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Clear databaseName & username inputs WITHOUT checking clear_* -> backend keeps existing values!
+    const dbIn = document.body.querySelector<HTMLInputElement>('[data-testid="db-conn-dbname-input"]')!;
+    const userIn = document.body.querySelector<HTMLInputElement>('[data-testid="db-conn-username-input"]')!;
+    dbIn.value = '';
+    dbIn.dispatchEvent(new Event('input'));
+    userIn.value = '';
+    userIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(captured.approvalPayload?.database_name).toBe('app_prod');
+    expect(captured.approvalPayload?.username).toBe('ro_auditor');
+
+    // Submit mid-flight then switch workspace -> submitting must unlock cleanly
+    const aprIn = document.body.querySelector<HTMLInputElement>('[data-testid="db-conn-approval-input"]')!;
+    aprIn.value = APR_UUID;
+    aprIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="db-conn-save-btn"]')!.click();
+    await nextTick();
+    auth.setWorkspaceId(WS_ID_B);
+    await flushPromises();
+    // Re-enter valid approval UUID after workspace wipe -> save button must NOT be permanently stuck disabled
+    aprIn.value = APR_UUID;
+    aprIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(document.body.querySelector<HTMLButtonElement>('[data-testid="db-conn-save-btn"]')?.disabled).toBe(false);
+    modal.unmount();
+  });
+
+  it('C3.3 resets stale delete approval UUID when switching target DB connection row in Team 4-Eyes mode', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-team-dbdel',
+      makeProfile({ role: 'admin', governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }),
+    );
+    const appStore = useAppStore();
+    const stepUpSpy = vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('real-totp-del');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/v1/db-ops/connections')) {
+        return jsonRes({ data: [makePgConn(), makeRedisConn()], meta: { request_id: 'l' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'd' } });
+    });
+
+    const panel = mount(DbOpsPanel, {
+      props: { hosts: [makeHost()], policies: [], isAdmin: true, isOperatorOrHigher: true, workspaceId: WS_ID },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Open Team 4-Eyes delete card for PG -> enter UUID -> click Delete on Redis row -> must clear UUID & NOT call stepUp!
+    await panel.find(`[data-testid="delete-db-conn-${PG_CONN_ID}"]`).trigger('click');
+    await flushPromises();
+    const delIn = panel.find<HTMLInputElement>('[data-testid="db-delete-approval-input"]');
+    await delIn.setValue(APR_UUID);
+    expect(delIn.element.value).toBe(APR_UUID);
+
+    await panel.find(`[data-testid="delete-db-conn-${REDIS_CONN_ID}"]`).trigger('click');
+    await flushPromises();
+    expect(stepUpSpy).not.toHaveBeenCalled();
+    expect(panel.find<HTMLInputElement>('[data-testid="db-delete-approval-input"]').element.value).toBe('');
+    panel.unmount();
+  });
+
+  it('C2.5 dumpDbConnection clears session on failed 401 refresh and retries once on 403 STEP_UP_REQUIRED', async () => {
+    const auth = useAuthStore();
+    auth.setSession('jwt-dump-403', makeProfile({ role: 'admin' }));
+    const appStore = useAppStore();
+    const stepUpSpy = vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('retried-totp-tok');
+    let dumpCalls = 0;
+    let retryHeader: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/dump')) {
+        dumpCalls += 1;
+        if (dumpCalls === 1) {
+          return jsonRes(
+            { error: { code: 'STEP_UP_REQUIRED', message: 'Step-Up required' } },
+            403,
+          );
+        }
+        retryHeader = new Headers(init?.headers).get('X-Step-Up-Token');
+        return new Response(new Uint8Array([31, 139, 8, 0]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/gzip', 'Content-Disposition': 'attachment; filename="retry.sql.gz"' },
+        });
+      }
+      return jsonRes({ error: { code: 'UNAUTHORIZED', message: 'Refresh rejected' } }, 401);
+    });
+
+    const retried = await dumpDbConnection(PG_CONN_ID, { destination: DB_DUMP_DESTINATION.DOWNLOAD });
+    expect(stepUpSpy).toHaveBeenCalledTimes(1);
+    expect(retryHeader).toBe('retried-totp-tok');
+    expect(retried.kind).toBe('download');
+
+    // Now simulate 401 with failed refresh -> session must be cleared
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      jsonRes({ error: { code: 'TOKEN_EXPIRED', message: 'Expired' } }, 401),
+    );
+    await expect(
+      dumpDbConnection(PG_CONN_ID, { destination: DB_DUMP_DESTINATION.DOWNLOAD }),
+    ).rejects.toThrow('Expired');
+    expect(auth.accessToken).toBeNull();
+  });
 });

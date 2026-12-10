@@ -89,8 +89,10 @@ const isRedis = computed(() => dbEngine.value === DB_ENGINE.REDIS);
 const isDockerAccess = computed(() => accessMode.value === DB_ACCESS_MODE.DOCKER_CONTAINER);
 const tlsOptions = computed(() => (isRedis.value ? REDIS_TLS_MODE_OPTIONS : PG_TLS_MODE_OPTIONS));
 
-function parsePortValue(raw: string): number | null {
-  const n = Number.parseInt(raw.trim(), 10);
+function parsePortValue(raw: string | number): number | null {
+  const t = String(raw ?? '').trim();
+  if (!t || !/^\d+$/.test(t)) return null;
+  const n = Number.parseInt(t, 10);
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
 }
 
@@ -100,21 +102,24 @@ const approvalTargetId = computed(() =>
 
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
   if (!auth.isAdmin || !name.value.trim() || !nodeId.value.trim()) return null;
+  const ex = isEditMode.value ? props.connection : null;
   const spec = {
     node_id: nodeId.value.trim(),
     name: name.value.trim(),
     db_engine: dbEngine.value,
     access_mode: accessMode.value,
-    container_name: isDockerAccess.value ? containerName.value.trim() || null : null,
-    host: hostAddr.value.trim() || DEFAULT_DB_HOST,
-    port: parsePortValue(port.value) ?? defaultPortForEngine(dbEngine.value),
-    database_name: clearDatabaseName.value ? null : databaseName.value.trim() || null,
-    username: clearUsername.value ? null : username.value.trim() || null,
+    container_name: isDockerAccess.value
+      ? containerName.value.trim() || ex?.container_name || null
+      : null,
+    host: hostAddr.value.trim() || ex?.host || DEFAULT_DB_HOST,
+    port: parsePortValue(port.value) ?? ex?.port ?? defaultPortForEngine(dbEngine.value),
+    database_name: clearDatabaseName.value ? null : databaseName.value.trim() || ex?.database_name || null,
+    username: clearUsername.value ? null : username.value.trim() || ex?.username || null,
     tls_mode: tlsMode.value,
   };
   const pwChanged = Boolean(dbPassword.value.length > 0 || clearPassword.value);
-  return isEditMode.value && props.connection
-    ? buildDbConnUpdateApprovalPayload(props.connection.id, spec, pwChanged)
+  return ex
+    ? buildDbConnUpdateApprovalPayload(ex.id, spec, pwChanged)
     : buildDbConnCreateApprovalPayload(spec, Boolean(dbPassword.value.length > 0));
 });
 
@@ -130,7 +135,8 @@ const validationError = computed<string | null>(() => {
   }
   if (parsePortValue(port.value) === null) return 'Port must be between 1 and 65535.';
   if (isRedis.value && !clearDatabaseName.value && databaseName.value.trim()) {
-    const idx = Number.parseInt(databaseName.value.trim(), 10);
+    const rawIdx = databaseName.value.trim();
+    const idx = /^\d+$/.test(rawIdx) ? Number.parseInt(rawIdx, 10) : -1;
     if (!Number.isInteger(idx) || idx < 0 || idx > 15) {
       return 'Redis DB index must be an integer between 0 and 15.';
     }
@@ -151,6 +157,7 @@ function abortActiveSubmit(): void {
   submitEpoch += 1;
   submitController?.abort();
   submitController = null;
+  submitting.value = false;
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
@@ -297,7 +304,7 @@ async function handleSubmit(): Promise<void> {
         name: name.value.trim(),
         access_mode: accessMode.value,
         container_name: isDockerAccess.value ? containerName.value.trim() : null,
-        host: hostAddr.value.trim() || DEFAULT_DB_HOST,
+        host: hostAddr.value.trim() || props.connection.host || DEFAULT_DB_HOST,
         port: parsedPort,
         tls_mode: tlsMode.value,
         read_only_only: true,
@@ -482,6 +489,10 @@ async function handleSubmit(): Promise<void> {
             :disabled="submitting"
           />
 
+          <p v-if="validationError" class="validation-hint" role="status" data-testid="db-conn-validation-hint">
+            {{ validationError }}
+          </p>
+
           <footer class="modal-foot">
             <button type="button" class="btn btn-secondary btn-sm" :disabled="submitting" @click="handleClose">Cancel</button>
             <button type="submit" class="btn btn-primary btn-sm" data-testid="db-conn-save-btn" :disabled="submitting || Boolean(validationError)">
@@ -505,6 +516,7 @@ async function handleSubmit(): Promise<void> {
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .mini-check { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.validation-hint { margin: 0; font-size: var(--text-caption); color: var(--color-status-warning-text); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
 @media (max-width: 767.98px) {
   .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }

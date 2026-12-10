@@ -841,4 +841,282 @@ describe('Stage 5 M5 Wave 5C — Pillar A: Coolify Git-to-Deploy CI/CD UI (3-Cla
     expect(wrapper.text()).toContain('Staging App');
     wrapper.unmount();
   });
+
+  it('C2.4 Team 4-Eyes DELETE /env/{key} builds op=delete approval card, blocks TOTP burn before UUID entry, and forwards X-Approval-Request-Id', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-team-env',
+      makeProfile({ role: 'admin', governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }),
+    );
+    const appStore = useAppStore();
+    const stepUpSpy = vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('real-totp-env-del');
+
+    const captured: { deleteHeader: string | null; approvalPayload: Record<string, unknown> | null } = {
+      deleteHeader: null,
+      approvalPayload: null,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/approvals') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { payload?: Record<string, unknown> };
+        captured.approvalPayload = body.payload ?? null;
+        return jsonRes({ data: { id: APR_UUID, status: 'pending', action_kind: ACTION_DEPLOY_APP_MUTATE, target_id: APP_ID }, meta: { request_id: 'ap' } }, 201);
+      }
+      if (url.includes('/api/v1/approvals')) return jsonRes({ data: [], meta: { request_id: 'apl' } });
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/releases`)) return jsonRes({ data: [], meta: { request_id: 'r' } });
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/env/DATABASE_URL`) && method === 'DELETE') {
+        captured.deleteHeader = new Headers(init?.headers).get('X-Approval-Request-Id');
+        return jsonRes({ data: { deleted: true, app_id: APP_ID, env_key: 'DATABASE_URL' }, meta: { request_id: 'del' } });
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/env`)) {
+        return jsonRes({ data: [makeEnvVar({ env_key: 'DATABASE_URL' })], meta: { request_id: 'eg' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'd' } });
+    });
+
+    const wrapper = mount(DeployAppDetailDrawer, {
+      props: {
+        open: true,
+        app: makeApp({ require_approval: true }),
+        workspaceId: WS_ID,
+        isAdmin: true,
+        isOperatorOrHigher: true,
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-subtab-env"]')!.click();
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="delete-env-DATABASE_URL"]')!.click();
+    await flushPromises();
+
+    // Must NOT burn TOTP before approval UUID is supplied; renders op="delete" 4-Eyes bar!
+    expect(stepUpSpy).not.toHaveBeenCalled();
+    const delAprInput = document.body.querySelector<HTMLInputElement>('[data-testid="env-delete-approval-input"]');
+    expect(delAprInput).toBeTruthy();
+
+    // Click Request 4-Eyes Approval inside delete card -> payload must have op === 'delete'
+    const delCard = document.body.querySelector<HTMLElement>('[data-testid="env-delete-confirm-card"]')!;
+    delCard.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(captured.approvalPayload).toEqual({ app_id: APP_ID, op: 'delete', keys: ['DATABASE_URL'] });
+
+    delAprInput!.value = APR_UUID;
+    delAprInput!.dispatchEvent(new Event('input'));
+    await nextTick();
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="confirm-delete-env-btn"]')!.click();
+    await flushPromises();
+    expect(stepUpSpy).toHaveBeenCalledTimes(1);
+    expect(captured.deleteHeader).toBe(APR_UUID);
+    wrapper.unmount();
+  });
+
+  it('C2.5 strips one-time webhook_secret from stored apps/detailApp and emitted updated DTO', async () => {
+    const oneTimeSecret = synthSecret('strip_whsec');
+    const rotatedSecret = synthSecret('strip_rotsec');
+    const appStore = useAppStore();
+    vi.spyOn(appStore, 'requestStepUp').mockResolvedValue(SOLO_DIRECT_CONFIRMATION_TOKEN);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/rotate-webhook-secret') && method === 'POST') {
+        return jsonRes({ data: makeApp({ webhook_secret: rotatedSecret }), meta: { request_id: 'rot' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'd' } });
+    });
+
+    const drawer = mount(DeployAppDetailDrawer, {
+      props: { open: true, app: makeApp(), workspaceId: WS_ID, isAdmin: true, isOperatorOrHigher: true },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-subtab-webhook"]')!.click();
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="rotate-webhook-secret-btn"]')!.click();
+    await flushPromises();
+
+    const updatedEvents = drawer.emitted('updated');
+    expect(updatedEvents?.[0]?.[0]).toBeTruthy();
+    expect((updatedEvents![0][0] as DeployAppDto).webhook_secret).toBeUndefined();
+    drawer.unmount();
+
+    // Panel create: webhook_secret shown only in one-time banner and stripped from apps array
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/deploy/apps') && method === 'POST') {
+        return jsonRes({ data: makeApp({ webhook_secret: oneTimeSecret }), meta: { request_id: 'c1' } }, 201);
+      }
+      return jsonRes({ data: [], meta: { request_id: 'l1' } });
+    });
+
+    const panel = mount(GitDeployAppsPanel, {
+      props: { hosts: [makeHost()], isAdmin: true, isOperatorOrHigher: true, workspaceId: WS_ID },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await panel.find('[data-testid="new-deploy-app-btn"]').trigger('click');
+    await nextTick();
+    const nIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-name-input"]')!;
+    const rIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-repo-input"]')!;
+    nIn.value = 'Secret Check';
+    nIn.dispatchEvent(new Event('input'));
+    rIn.value = 'https://example.com/org/sec.git';
+    rIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-app-save-btn"]')!.click();
+    await flushPromises();
+
+    expect(panel.text()).toContain(oneTimeSecret);
+    await panel.find('[data-testid="dismiss-webhook-secret-btn"]').trigger('click');
+    await nextTick();
+    // Open drawer for the saved app — app prop passed to drawer must NOT contain webhook_secret!
+    await panel.find(`[data-testid="inspect-deploy-app-${APP_ID}"]`).trigger('click');
+    await nextTick();
+    const drawerPropApp = panel.findComponent(DeployAppDetailDrawer).props('app') as DeployAppDto | null;
+    expect(drawerPropApp?.webhook_secret).toBeUndefined();
+    panel.unmount();
+  });
+
+  it('C2.6 Edit-mode DeployAppModal preserves existing ports in 4-Eyes payload unless clearPorts checked, and wires clearPorts + clearPublicDomain', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-team-edit',
+      makeProfile({ role: 'admin', governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }),
+    );
+    const appStore = useAppStore();
+    vi.spyOn(appStore, 'requestStepUp').mockResolvedValue('real-totp-edit');
+
+    const captured: { approvalPayload: Record<string, unknown> | null; putBody: Record<string, unknown> | null } = {
+      approvalPayload: null,
+      putBody: null,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/v1/approvals') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { payload?: Record<string, unknown> };
+        captured.approvalPayload = body.payload ?? null;
+        return jsonRes({ data: { id: APR_UUID, status: 'pending', action_kind: ACTION_DEPLOY_APP_MUTATE, target_id: APP_ID }, meta: { request_id: 'ap' } }, 201);
+      }
+      if (url.includes('/api/v1/approvals')) return jsonRes({ data: [], meta: { request_id: 'al' } });
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}`) && method === 'PUT') {
+        captured.putBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonRes({ data: makeApp({ target_port: null, host_port: null, public_domain: null }), meta: { request_id: 'pu' } });
+      }
+      return jsonRes({ data: [], meta: { request_id: 'd' } });
+    });
+
+    const modal = mount(DeployAppModal, {
+      props: {
+        open: true,
+        app: makeApp({ require_approval: true, target_port: 8080, host_port: 8080, public_domain: 'api.example.com' }),
+        hosts: [makeHost()],
+        clusters: [makeCluster()],
+      },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Clear text in target_port input WITHOUT checking clearPorts -> backend falls back to existing 8080!
+    const tPortIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-target-port-input"]')!;
+    const hPortIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-host-port-input"]')!;
+    tPortIn.value = '';
+    tPortIn.dispatchEvent(new Event('input'));
+    hPortIn.value = '';
+    hPortIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(captured.approvalPayload?.target_port).toBe(8080);
+    expect(captured.approvalPayload?.host_port).toBe(8080);
+
+    // Check clearPorts + clearPublicDomain -> payload sets ports to null and PUT sends clear_ports & clear_public_domain
+    const clearPortsChk = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-clear-ports-checkbox"]')!;
+    const clearDomainChk = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-clear-domain-checkbox"]')!;
+    clearPortsChk.checked = true;
+    clearPortsChk.dispatchEvent(new Event('change'));
+    clearDomainChk.checked = true;
+    clearDomainChk.dispatchEvent(new Event('change'));
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
+    await flushPromises();
+    expect(captured.approvalPayload?.target_port).toBeNull();
+    expect(captured.approvalPayload?.host_port).toBeNull();
+
+    const aprIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-app-approval-input"]')!;
+    aprIn.value = APR_UUID;
+    aprIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    document.body.querySelector<HTMLButtonElement>('[data-testid="deploy-app-save-btn"]')!.click();
+    await flushPromises();
+    expect(captured.putBody?.clear_ports).toBe(true);
+    expect(captured.putBody?.clear_public_domain).toBe(true);
+    modal.unmount();
+  });
+
+  it('C3.3 resets deploying flag when switching app mid-flight and clears stale rollback/delete approval UUID across target switches', async () => {
+    const auth = useAuthStore();
+    auth.setSession(
+      'jwt-team-race',
+      makeProfile({ role: 'admin', governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }),
+    );
+    const relA = makeRelease({ id: REL_OK_ID, release_number: 2 });
+    const relB = makeRelease({ id: REL_NEW_ID, release_number: 3 });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/deploy`) && method === 'POST') {
+        return new Promise<Response>(() => {}); // never settles before switch
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID}/releases`)) {
+        return Promise.resolve(jsonRes({ data: [relB, relA], meta: { request_id: 'r1' } }));
+      }
+      if (url.includes(`/api/v1/deploy/apps/${APP_ID_2}/releases`)) {
+        return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'r2' } }));
+      }
+      return Promise.resolve(jsonRes({ data: [], meta: { request_id: 'd' } }));
+    });
+
+    const drawer = mount(DeployAppDetailDrawer, {
+      props: { open: true, app: makeApp({ id: APP_ID }), workspaceId: WS_ID, isAdmin: true, isOperatorOrHigher: true },
+      global: { plugins: [ui] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Start Deploy Now (in-flight) -> switch app -> Deploy Now button on APP_ID_2 MUST be unlocked!
+    document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-deploy-now-btn"]')!.click();
+    await nextTick();
+    expect(document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-deploy-now-btn"]')?.disabled).toBe(true);
+
+    await drawer.setProps({ app: makeApp({ id: APP_ID_2, slug: 'app-two' }) });
+    await flushPromises();
+    expect(document.body.querySelector<HTMLButtonElement>('[data-testid="drawer-deploy-now-btn"]')?.disabled).toBe(false);
+
+    // Switch back to APP_ID: click Rollback on relA -> enter APR_UUID -> click Rollback on relB -> stale UUID must be cleared!
+    await drawer.setProps({ app: makeApp({ id: APP_ID }) });
+    await flushPromises();
+    document.body.querySelector<HTMLButtonElement>(`[data-testid="rollback-release-${relA.id}"]`)!.click();
+    await flushPromises();
+    const rbIn = document.body.querySelector<HTMLInputElement>('[data-testid="deploy-rollback-approval-input"]')!;
+    rbIn.value = APR_UUID;
+    rbIn.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(rbIn.value).toBe(APR_UUID);
+
+    document.body.querySelector<HTMLButtonElement>(`[data-testid="rollback-release-${relB.id}"]`)!.click();
+    await flushPromises();
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="deploy-rollback-approval-input"]')!.value).toBe('');
+    drawer.unmount();
+  });
 });

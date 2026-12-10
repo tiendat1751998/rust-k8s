@@ -61,8 +61,30 @@ const deleteApprovalId = ref('');
 const webhookSecretOnce = ref<{ appId: string; appName: string; workspaceId: string; secret: string } | null>(null);
 
 let loadController: AbortController | null = null;
+let mutateController: AbortController | null = null;
 let loadEpoch = 0;
+let mutateEpoch = 0;
 let awaitingStepUp = false;
+
+function stripWebhookSecret(app: DeployAppDto): DeployAppDto {
+  const { webhook_secret: _drop, ...sanitized } = app;
+  return sanitized;
+}
+
+function abortAllAsync(): void {
+  loadEpoch += 1;
+  mutateEpoch += 1;
+  loadController?.abort();
+  loadController = null;
+  mutateController?.abort();
+  mutateController = null;
+  loading.value = false;
+  busyId.value = null;
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    appStore.cancelStepUp();
+  }
+}
 
 const asApp = (row: Record<string, unknown>): DeployAppDto => row as unknown as DeployAppDto;
 const hostMap = computed(() => new Map(props.hosts.map((h) => [h.id, h.hostname])));
@@ -159,22 +181,25 @@ async function refreshAll(): Promise<void> {
 function handleAppSaved(saved: DeployAppDto): void {
   modalOpen.value = false;
   editingApp.value = null;
-  const exists = apps.value.some((a) => a.id === saved.id);
-  apps.value = exists ? apps.value.map((a) => (a.id === saved.id ? saved : a)) : [saved, ...apps.value];
+  const sanitized = stripWebhookSecret(saved);
+  const exists = apps.value.some((a) => a.id === sanitized.id);
+  apps.value = exists ? apps.value.map((a) => (a.id === sanitized.id ? sanitized : a)) : [sanitized, ...apps.value];
+  if (detailApp.value?.id === sanitized.id) detailApp.value = sanitized;
   if (saved.webhook_secret) {
     webhookSecretOnce.value = {
-      appId: saved.id,
-      appName: saved.name,
-      workspaceId: saved.workspace_id || props.workspaceId,
+      appId: sanitized.id,
+      appName: sanitized.name,
+      workspaceId: sanitized.workspace_id || props.workspaceId,
       secret: saved.webhook_secret,
     };
   }
-  actionNotice.value = exists ? `Updated deploy app "${saved.name}".` : `Created deploy app "${saved.name}".`;
+  actionNotice.value = exists ? `Updated deploy app "${sanitized.name}".` : `Created deploy app "${sanitized.name}".`;
 }
 
 function handleDrawerUpdated(updated: DeployAppDto): void {
-  apps.value = apps.value.map((a) => (a.id === updated.id ? updated : a));
-  if (detailApp.value?.id === updated.id) detailApp.value = updated;
+  const sanitized = stripWebhookSecret(updated);
+  apps.value = apps.value.map((a) => (a.id === sanitized.id ? sanitized : a));
+  if (detailApp.value?.id === sanitized.id) detailApp.value = sanitized;
 }
 
 async function handleQuickDeploy(app: DeployAppDto): Promise<void> {
@@ -183,26 +208,50 @@ async function handleQuickDeploy(app: DeployAppDto): Promise<void> {
     detailApp.value = app;
     return;
   }
+  const reqWs = props.workspaceId;
+  mutateEpoch += 1;
+  const myEpoch = mutateEpoch;
+  loadController?.abort();
+  mutateController?.abort();
+  const ctrl = new AbortController();
+  mutateController = ctrl;
   busyId.value = app.id;
   errorMessage.value = null;
   try {
-    const res = await triggerDeployApp(app.id);
+    const res = await triggerDeployApp(app.id, {}, undefined, { signal: ctrl.signal });
+    if (myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     actionNotice.value = `Queued release #${res.data.release_number} for "${app.name}".`;
     detailApp.value = app;
     void refreshAll();
   } catch (err) {
+    if (isAbortError(err) || myEpoch !== mutateEpoch || props.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to trigger deploy.';
   } finally {
-    busyId.value = null;
+    if (myEpoch === mutateEpoch) busyId.value = null;
   }
 }
 
 async function handleDeleteApp(app: DeployAppDto): Promise<void> {
   if (!props.isAdmin || busyId.value) return;
-  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
-    deleteTarget.value = app;
-    return;
+  if (!auth.canBypassFourEyes) {
+    if (deleteTarget.value?.id !== app.id) {
+      deleteTarget.value = app;
+      deleteApprovalId.value = '';
+      errorMessage.value = null;
+      return;
+    }
+    if (!APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
+      errorMessage.value = 'Approved 4-Eyes ticket UUID is required to delete this deploy app.';
+      return;
+    }
   }
+  const reqWs = props.workspaceId;
+  mutateEpoch += 1;
+  const myEpoch = mutateEpoch;
+  loadController?.abort();
+  mutateController?.abort();
+  const ctrl = new AbortController();
+  mutateController = ctrl;
   busyId.value = app.id;
   errorMessage.value = null;
   try {
@@ -218,19 +267,22 @@ async function handleDeleteApp(app: DeployAppDto): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken) return;
+    if (!stepUpToken || myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     await deleteDeployApp(app.id, stepUpToken, {
       approvalRequestId: deleteApprovalId.value.trim() || undefined,
+      signal: ctrl.signal,
     });
+    if (myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     apps.value = apps.value.filter((a) => a.id !== app.id);
     if (detailApp.value?.id === app.id) detailApp.value = null;
     deleteTarget.value = null;
     deleteApprovalId.value = '';
     actionNotice.value = `Deleted deploy app "${app.name}".`;
   } catch (err) {
+    if (isAbortError(err) || myEpoch !== mutateEpoch || props.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to delete deploy app.';
   } finally {
-    busyId.value = null;
+    if (myEpoch === mutateEpoch) busyId.value = null;
   }
 }
 
@@ -238,6 +290,7 @@ watch(
   () => props.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
+    abortAllAsync();
     wipeOneTimeSecret();
     detailApp.value = null;
     modalOpen.value = false;
@@ -250,15 +303,11 @@ watch(
 
 onMounted(() => void refreshAll());
 onBeforeUnmount(() => {
-  loadController?.abort();
+  abortAllAsync();
   wipeOneTimeSecret();
-  if (awaitingStepUp) {
-    awaitingStepUp = false;
-    appStore.cancelStepUp();
-  }
 });
 onUnmounted(() => {
-  loadController?.abort();
+  abortAllAsync();
   wipeOneTimeSecret();
 });
 
@@ -307,6 +356,7 @@ defineExpose({ refreshAll });
         :action-kind="ACTION_DEPLOY_APP_DELETE"
         :target-id="deleteTarget.id"
         :payload="buildDeployAppDeleteApprovalPayload(deleteTarget.id)"
+        input-test-id="deploy-delete-approval-input"
         mandatory
         :disabled="busyId === deleteTarget.id"
       />
@@ -338,7 +388,7 @@ defineExpose({ refreshAll });
           data-testid="new-deploy-app-btn"
           @click="editingApp = null; modalOpen = true"
         >
-          <BaseIcon name="plus" :size="14" /><span>+ New Deploy App</span>
+          <BaseIcon name="plus" :size="14" /><span>New Deploy App</span>
         </button>
       </template>
     </FilterToolbar>

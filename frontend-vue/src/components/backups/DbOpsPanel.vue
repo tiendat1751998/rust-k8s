@@ -55,8 +55,25 @@ const deleteTarget = ref<DbConnectionDto | null>(null);
 const deleteApprovalId = ref('');
 
 let loadController: AbortController | null = null;
+let mutateController: AbortController | null = null;
 let loadEpoch = 0;
+let mutateEpoch = 0;
 let awaitingStepUp = false;
+
+function abortAllAsync(): void {
+  loadEpoch += 1;
+  mutateEpoch += 1;
+  loadController?.abort();
+  loadController = null;
+  mutateController?.abort();
+  mutateController = null;
+  loading.value = false;
+  busyId.value = null;
+  if (awaitingStepUp) {
+    awaitingStepUp = false;
+    appStore.cancelStepUp();
+  }
+}
 
 const asConn = (row: Record<string, unknown>): DbConnectionDto => row as unknown as DbConnectionDto;
 const hostMap = computed(() => new Map(props.hosts.map((h) => [h.id, h.hostname])));
@@ -165,10 +182,25 @@ function handleInspected(connId: string, nextStatus: DbConnectionStatus): void {
 
 async function handleDeleteConn(conn: DbConnectionDto): Promise<void> {
   if (!props.isAdmin || busyId.value) return;
-  if (!auth.canBypassFourEyes && !APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
-    deleteTarget.value = conn;
-    return;
+  if (!auth.canBypassFourEyes) {
+    if (deleteTarget.value?.id !== conn.id) {
+      deleteTarget.value = conn;
+      deleteApprovalId.value = '';
+      errorMessage.value = null;
+      return;
+    }
+    if (!APPROVAL_UUID_REGEX.test(deleteApprovalId.value.trim())) {
+      errorMessage.value = 'Approved 4-Eyes ticket UUID is required to delete this DB connection.';
+      return;
+    }
   }
+  const reqWs = props.workspaceId;
+  mutateEpoch += 1;
+  const myEpoch = mutateEpoch;
+  loadController?.abort();
+  mutateController?.abort();
+  const ctrl = new AbortController();
+  mutateController = ctrl;
   busyId.value = conn.id;
   errorMessage.value = null;
   try {
@@ -184,19 +216,22 @@ async function handleDeleteConn(conn: DbConnectionDto): Promise<void> {
     } finally {
       awaitingStepUp = false;
     }
-    if (!stepUpToken) return;
+    if (!stepUpToken || myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     await deleteDbConnection(conn.id, stepUpToken, {
       approvalRequestId: deleteApprovalId.value.trim() || undefined,
+      signal: ctrl.signal,
     });
+    if (myEpoch !== mutateEpoch || ctrl.signal.aborted || props.workspaceId !== reqWs) return;
     connections.value = connections.value.filter((c) => c.id !== conn.id);
     if (workbenchConn.value?.id === conn.id) workbenchConn.value = null;
     deleteTarget.value = null;
     deleteApprovalId.value = '';
     actionNotice.value = `Deleted DB connection "${conn.name}".`;
   } catch (err) {
+    if (isAbortError(err) || myEpoch !== mutateEpoch || props.workspaceId !== reqWs) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to delete DB connection.';
   } finally {
-    busyId.value = null;
+    if (myEpoch === mutateEpoch) busyId.value = null;
   }
 }
 
@@ -204,6 +239,7 @@ watch(
   () => props.workspaceId,
   (nextWs, prevWs) => {
     if (!nextWs || nextWs === prevWs) return;
+    abortAllAsync();
     workbenchConn.value = null;
     modalOpen.value = false;
     deleteTarget.value = null;
@@ -214,14 +250,8 @@ watch(
 );
 
 onMounted(() => void refreshAll());
-onBeforeUnmount(() => {
-  loadController?.abort();
-  if (awaitingStepUp) {
-    awaitingStepUp = false;
-    appStore.cancelStepUp();
-  }
-});
-onUnmounted(() => loadController?.abort());
+onBeforeUnmount(() => abortAllAsync());
+onUnmounted(() => abortAllAsync());
 
 defineExpose({ refreshAll });
 </script>
@@ -251,6 +281,7 @@ defineExpose({ refreshAll });
         :action-kind="ACTION_DB_CONN_DELETE"
         :target-id="deleteTarget.id"
         :payload="buildDbConnDeleteApprovalPayload(deleteTarget)"
+        input-test-id="db-delete-approval-input"
         mandatory
         :disabled="busyId === deleteTarget.id"
       />
@@ -282,7 +313,7 @@ defineExpose({ refreshAll });
           data-testid="add-db-conn-btn"
           @click="editingConn = null; modalOpen = true"
         >
-          <BaseIcon name="plus" :size="14" /><span>+ Add DB Connection</span>
+          <BaseIcon name="plus" :size="14" /><span>Add DB Connection</span>
         </button>
       </template>
     </FilterToolbar>

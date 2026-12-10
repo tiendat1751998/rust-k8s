@@ -103,9 +103,9 @@ const isK8sKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.K8S_MANIF
 const isComposeKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.COMPOSE);
 const isDockerfileKind = computed(() => buildKind.value === DEPLOY_BUILD_KIND.DOCKERFILE);
 
-function parseOptPort(raw: string): number | null {
-  const t = raw.trim();
-  if (!t) return null;
+function parseOptPort(raw: string | number): number | null {
+  const t = String(raw ?? '').trim();
+  if (!t || !/^\d+$/.test(t)) return null;
   const n = Number.parseInt(t, 10);
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
 }
@@ -127,26 +127,27 @@ const blockedByNonAdmin = computed(() => requiresGovernance.value && !auth.isAdm
 
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
   if (!requiresGovernance.value) return null;
+  const ex = isEditMode.value ? props.app : null;
   const specInput = {
-    slug: isEditMode.value && props.app ? props.app.slug : slug.value.trim(),
+    slug: ex ? ex.slug : slug.value.trim(),
     build_kind: buildKind.value,
-    node_id: nodeId.value.trim() || null,
-    cluster_id: isK8sKind.value ? clusterId.value.trim() || null : null,
-    k8s_namespace: isK8sKind.value ? k8sNamespace.value.trim() || null : null,
+    node_id: nodeId.value.trim() || ex?.node_id || null,
+    cluster_id: isK8sKind.value ? clusterId.value.trim() || ex?.cluster_id || null : null,
+    k8s_namespace: isK8sKind.value ? k8sNamespace.value.trim() || ex?.k8s_namespace || null : null,
     repo_url: repoUrl.value.trim(),
-    branch: branch.value.trim() || DEFAULT_DEPLOY_BRANCH,
-    dockerfile_path: isDockerfileKind.value ? dockerfilePath.value.trim() || DEFAULT_DOCKERFILE_PATH : null,
-    compose_path: isComposeKind.value ? composePath.value.trim() || DEFAULT_COMPOSE_PATH : null,
-    manifest_path: isK8sKind.value ? manifestPath.value.trim() || null : null,
-    build_context_dir: buildContextDir.value.trim() || DEFAULT_DEPLOY_CONTEXT_DIR,
+    branch: branch.value.trim() || ex?.branch || DEFAULT_DEPLOY_BRANCH,
+    dockerfile_path: isDockerfileKind.value ? dockerfilePath.value.trim() || ex?.dockerfile_path || DEFAULT_DOCKERFILE_PATH : null,
+    compose_path: isComposeKind.value ? composePath.value.trim() || ex?.compose_path || DEFAULT_COMPOSE_PATH : null,
+    manifest_path: isK8sKind.value ? manifestPath.value.trim() || ex?.manifest_path || null : null,
+    build_context_dir: buildContextDir.value.trim() || ex?.build_context_dir || DEFAULT_DEPLOY_CONTEXT_DIR,
     allow_bind_mounts: !isK8sKind.value && allowBindMounts.value,
     auto_deploy: autoDeploy.value,
     require_approval: requireApproval.value,
-    target_port: clearPorts.value ? null : parseOptPort(targetPort.value),
-    host_port: clearPorts.value ? null : parseOptPort(hostPort.value),
+    target_port: clearPorts.value ? null : parseOptPort(targetPort.value) ?? ex?.target_port ?? null,
+    host_port: clearPorts.value ? null : parseOptPort(hostPort.value) ?? ex?.host_port ?? null,
   };
-  return isEditMode.value && props.app
-    ? buildDeployAppUpdateApprovalPayload(props.app.id, specInput)
+  return ex
+    ? buildDeployAppUpdateApprovalPayload(ex.id, specInput)
     : buildDeployAppCreateApprovalPayload(specInput);
 });
 
@@ -181,7 +182,8 @@ const validationError = computed<string | null>(() => {
     if (hostPort.value.trim() && parseOptPort(hostPort.value) === null) {
       return 'Host port must be between 1 and 65535.';
     }
-    if (hostPort.value.trim() && !targetPort.value.trim()) {
+    const effTarget = parseOptPort(targetPort.value) ?? (isEditMode.value ? props.app?.target_port ?? null : null);
+    if (hostPort.value.trim() && effTarget === null) {
       return 'Host port requires a target port.';
     }
   }
@@ -203,6 +205,7 @@ function abortActiveSubmit(): void {
   submitEpoch += 1;
   submitController?.abort();
   submitController = null;
+  submitting.value = false;
   if (awaitingStepUp) {
     awaitingStepUp = false;
     appStore.cancelStepUp();
@@ -601,15 +604,21 @@ async function handleSubmit(): Promise<void> {
           <div class="form-grid-3">
             <div class="field-group">
               <label :for="targetPortId" class="field-label">Target Port</label>
-              <input :id="targetPortId" v-model="targetPort" type="number" min="1" max="65535" class="input font-mono" placeholder="8080" :disabled="submitting || clearPorts" />
+              <input :id="targetPortId" v-model="targetPort" type="number" min="1" max="65535" class="input font-mono" placeholder="8080" data-testid="deploy-app-target-port-input" :disabled="submitting || clearPorts" />
+              <label v-if="isEditMode && (app?.target_port || app?.host_port)" class="mini-check">
+                <input v-model="clearPorts" type="checkbox" data-testid="deploy-app-clear-ports-checkbox" :disabled="submitting" /><span>Clear saved ports</span>
+              </label>
             </div>
             <div class="field-group">
               <label :for="hostPortId" class="field-label">Host Port</label>
-              <input :id="hostPortId" v-model="hostPort" type="number" min="1" max="65535" class="input font-mono" placeholder="8080" :disabled="submitting || clearPorts" />
+              <input :id="hostPortId" v-model="hostPort" type="number" min="1" max="65535" class="input font-mono" placeholder="8080" data-testid="deploy-app-host-port-input" :disabled="submitting || clearPorts" />
             </div>
             <div class="field-group">
               <label :for="domainId" class="field-label">Public Domain (Optional)</label>
-              <input :id="domainId" v-model="publicDomain" type="text" class="input font-mono" placeholder="app.example.com" :disabled="submitting || clearPublicDomain" />
+              <input :id="domainId" v-model="publicDomain" type="text" class="input font-mono" placeholder="app.example.com" data-testid="deploy-app-domain-input" :disabled="submitting || clearPublicDomain" />
+              <label v-if="isEditMode && app?.public_domain" class="mini-check">
+                <input v-model="clearPublicDomain" type="checkbox" data-testid="deploy-app-clear-domain-checkbox" :disabled="submitting" /><span>Clear saved domain</span>
+              </label>
             </div>
           </div>
 
@@ -648,6 +657,8 @@ async function handleSubmit(): Promise<void> {
             :disabled="submitting"
           />
 
+          <p v-if="validationError" class="validation-hint" role="status" data-testid="deploy-app-validation-hint">{{ validationError }}</p>
+
           <footer class="modal-foot">
             <button type="button" class="btn btn-secondary btn-sm" :disabled="submitting" @click="handleClose">Cancel</button>
             <button type="submit" class="btn btn-primary btn-sm" data-testid="deploy-app-save-btn" :disabled="submitting || Boolean(validationError)">
@@ -674,6 +685,7 @@ async function handleSubmit(): Promise<void> {
 .toggle-title { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-body-sm); font-weight: 500; color: var(--text-primary); }
 .toggle-sub { font-size: 11px; color: var(--text-muted); }
 .mini-check { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.validation-hint { margin: 0; font-size: var(--text-caption); color: var(--color-status-warning-text); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-subtle); }
 @media (max-width: 767.98px) {
   .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }

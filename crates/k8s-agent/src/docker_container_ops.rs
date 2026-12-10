@@ -691,6 +691,17 @@ fn is_path_like_mount_source(src: &str) -> bool {
         || src.contains('\\')
 }
 
+/// Validates Docker named and 64-char hex anonymous volume names (`1..=255` bytes, URL-path-safe).
+fn is_valid_docker_volume_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (1..=255).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !raw.contains("..")
+}
+
 fn split_legacy_bind_source(spec: &str) -> Option<&str> {
     let bytes = spec.as_bytes();
     if bytes.len() >= 3
@@ -758,7 +769,7 @@ fn validate_recreate_host_config(
                         }
                     }
                     if let Some(src) = m.source.as_deref().filter(|s| !s.is_empty()) {
-                        if is_path_like_mount_source(src) || !is_valid_docker_name(src) {
+                        if is_path_like_mount_source(src) || !is_valid_docker_volume_name(src) {
                             return Err(forbidden_mount(
                                 name,
                                 &format!("volume mount source '{src}' is not a safe named volume"),
@@ -793,7 +804,7 @@ fn validate_recreate_host_config(
             if is_path_like_mount_source(src) {
                 check_bind(src)?;
             } else {
-                if !is_valid_docker_name(src) {
+                if !is_valid_docker_volume_name(src) {
                     return Err(forbidden_mount(
                         name,
                         &format!("invalid named volume '{src}' in HostConfig.Binds"),
@@ -826,7 +837,7 @@ fn validate_recreate_host_config(
                     match mp.name.as_deref().filter(|s| !s.is_empty()) {
                         Some(vol_name) => {
                             if is_path_like_mount_source(vol_name)
-                                || !is_valid_docker_name(vol_name)
+                                || !is_valid_docker_volume_name(vol_name)
                             {
                                 return Err(forbidden_mount(
                                     name,

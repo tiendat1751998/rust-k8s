@@ -2323,7 +2323,7 @@ async fn class2_recreate_mount_and_volume_driver_hardening() {
         assert!(running, "case {idx} must keep original container running");
     }
 
-    // 3b) Clean `local` volume with empty `Options: {}` recreates cleanly!
+    // 3b) Clean `local` named volume and 64-char hex anonymous volume with empty `Options: {}` recreate cleanly!
     let (ok_resp, _, _) = run_recreate_case(
         &tmp.path().join("safe_vol"),
         json!({
@@ -2339,5 +2339,24 @@ async fn class2_recreate_mount_and_volume_driver_hardening() {
     assert!(
         matches!(ok_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated),
         "safe local volume with empty options must succeed, got {ok_resp:?}"
+    );
+    let anon_vol = "a".repeat(64);
+    let (anon_resp, _, _) = run_recreate_case(
+        &tmp.path().join("anon_vol"),
+        json!({ "Privileged": false }),
+        Some(json!({
+            "Type": "volume",
+            "Name": &anon_vol,
+            "Source": format!("/var/lib/docker/volumes/{anon_vol}/_data"),
+            "Destination": "/var/lib/postgresql/data",
+            "Driver": "local"
+        })),
+        Some((anon_vol.as_str(), vol_json(&anon_vol, "local", json!({})))),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(anon_resp, AgentResponse::ContainerRecreated(ref r) if r.recreated),
+        "64-char hex anonymous local volume must succeed on recreate, got {anon_resp:?}"
     );
 }

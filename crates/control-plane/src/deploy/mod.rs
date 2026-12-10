@@ -425,6 +425,10 @@ pub(crate) fn deploy_webhook_delivery_key(
     format!("deploy_webhook_delivery:{ws}:{app_id}:{delivery_id}")
 }
 
+pub(crate) fn deploy_webhook_sig_key(ws: WorkspaceId, app_id: Uuid, sig_digest: &str) -> String {
+    format!("deploy_webhook_sig:{ws}:{app_id}:{sig_digest}")
+}
+
 /// Redacts standard secret patterns and exact literal secrets, then UTF-8-safely caps to `max_bytes`.
 pub(crate) fn scrub_deploy_text(
     raw: &str,

@@ -15,22 +15,21 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
-use crate::approvals::{
-    ACTION_DB_CONN_DELETE, ACTION_DB_CONN_MUTATE, GovernanceApprovalAudit, canonical_payload_sha256,
-};
+use crate::approvals::{ACTION_DB_CONN_DELETE, ACTION_DB_CONN_MUTATE, GovernanceApprovalAudit};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, check_docker_node_scope, consume_governance_gates_on_tx,
-    load_allowed_node_ids, load_member_rbac_scope,
+    RequestAuditCtx, check_docker_node_scope, load_allowed_node_ids, load_member_rbac_scope,
 };
 
 use super::{
-    CreateDbConnectionRequest, ListDbConnectionsQuery, LoadedDbConnection, RawDbConnInput,
-    UpdateDbConnectionRequest, db_access_mode_as_str, db_conn_password_aad, db_engine_as_str,
-    db_tls_mode_as_str, normalize_db_conn, row_to_conn_dto,
+    CreateDbConnectionRequest, DbConnectionDto, ListDbConnectionsQuery, LoadedDbConnection,
+    NormalizedDbConn, RawDbConnInput, UpdateDbConnectionRequest, consume_db_mandatory_gov_in_tx,
+    db_access_mode_as_str, db_conn_create_payload_sha, db_conn_delete_payload_sha,
+    db_conn_password_aad, db_conn_update_payload_sha, db_engine_as_str, db_tls_mode_as_str,
+    normalize_db_conn, row_to_conn_dto,
 };
 
 const DB_CONN_COLS: &str = "id, workspace_id, node_id, name, db_engine, access_mode, \
@@ -56,6 +55,32 @@ fn map_unique_err(err: sqlx::Error) -> AppError {
         );
     }
     err.into()
+}
+
+pub(crate) async fn load_db_connection_locked_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    ws_id: WorkspaceId,
+    conn_id: Uuid,
+    for_update: bool,
+) -> Result<LoadedDbConnection, AppError> {
+    let lock_clause = if for_update {
+        "FOR UPDATE"
+    } else {
+        "FOR SHARE"
+    };
+    let sql = format!(
+        "SELECT {DB_CONN_COLS}, password_enc FROM db_connections \
+         WHERE id = $1 AND workspace_id = $2 {lock_clause}"
+    );
+    let row = sqlx::query(&sql)
+        .bind(conn_id)
+        .bind(ws_id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(not_found)?;
+    let dto = row_to_conn_dto(&row)?;
+    let password_enc: Option<Vec<u8>> = row.try_get("password_enc")?;
+    Ok(LoadedDbConnection { dto, password_enc })
 }
 
 pub(crate) async fn load_db_connection_for_member(
@@ -137,6 +162,41 @@ async fn finalize_conn_tx(
     }
     tx.commit().await?;
     Ok(())
+}
+
+fn normalize_conn_update(
+    existing: &DbConnectionDto,
+    req: &UpdateDbConnectionRequest,
+) -> Result<NormalizedDbConn, AppError> {
+    let next_mode = req.access_mode.unwrap_or(existing.access_mode);
+    normalize_db_conn(&RawDbConnInput {
+        node_id: req.node_id.unwrap_or(existing.node_id),
+        name: req.name.as_deref().unwrap_or(&existing.name),
+        db_engine: existing.db_engine,
+        access_mode: next_mode,
+        container_name: match next_mode {
+            DbAccessMode::DockerContainer => req
+                .container_name
+                .as_deref()
+                .or(existing.container_name.as_deref()),
+            DbAccessMode::HostTcp => req.container_name.as_deref(),
+        },
+        host: Some(req.host.as_deref().unwrap_or(&existing.host)),
+        port: Some(req.port.unwrap_or(existing.port)),
+        database_name: (!req.clear_database_name)
+            .then(|| {
+                req.database_name
+                    .as_deref()
+                    .or(existing.database_name.as_deref())
+            })
+            .flatten(),
+        username: (!req.clear_username)
+            .then(|| req.username.as_deref().or(existing.username.as_deref()))
+            .flatten(),
+        password: req.password.as_ref(),
+        tls_mode: req.tls_mode.unwrap_or(existing.tls_mode),
+        read_only_only: req.read_only_only.unwrap_or(true),
+    })
 }
 
 /// `GET /api/v1/db-ops/connections` (`viewer+`, keyset paginated `limit <= 100`, `MemberRbacScope` filtered).
@@ -232,7 +292,7 @@ pub async fn get_connection(
     Ok(ok_json(&ctx.req_id, loaded.dto))
 }
 
-/// `POST /api/v1/db-ops/connections` (`admin` + Step-Up + 4-Eyes `ACTION_DB_CONN_MUTATE`).
+/// `POST /api/v1/db-ops/connections` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DB_CONN_MUTATE`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_connection(
     State(state): State<AppState>,
@@ -285,6 +345,18 @@ pub async fn create_connection(
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     verify_node_exists_in_tx(&mut tx, ctx.ws.workspace_id, norm.node_id).await?;
+    let sha = db_conn_create_payload_sha(&norm, req.password.is_some());
+    let (used_totp, approval_audit) = consume_db_mandatory_gov_in_tx(
+        &mut tx,
+        &state,
+        &ctx,
+        ACTION_DB_CONN_MUTATE,
+        &norm.name,
+        &sha,
+        peek_totp,
+    )
+    .await?;
+
     let insert_sql = format!(
         "INSERT INTO db_connections \
          (id, workspace_id, node_id, name, db_engine, access_mode, container_name, host, port, \
@@ -311,23 +383,6 @@ pub async fn create_connection(
         .await
         .map_err(map_unique_err)?;
 
-    let sha = canonical_payload_sha256(&json!({
-        "node_id": norm.node_id, "name": &norm.name,
-        "db_engine": db_engine_as_str(norm.db_engine),
-        "access_mode": db_access_mode_as_str(norm.access_mode),
-        "host": &norm.host, "port": norm.port,
-    }));
-    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
-        &mut tx,
-        &state,
-        &ctx,
-        ACTION_DB_CONN_MUTATE,
-        &norm.name,
-        Some((ACTION_DB_CONN_MUTATE, &sha)),
-        peek_totp,
-    )
-    .await?;
-
     let dto = row_to_conn_dto(&row)?;
     let meta = json!({
         "name": dto.name, "node_id": dto.node_id, "db_engine": dto.db_engine,
@@ -339,7 +394,7 @@ pub async fn create_connection(
         &ctx,
         ConnAuditFinalize {
             step_up: used_totp,
-            approval_audit,
+            approval_audit: Some(approval_audit),
             action: "db_ops.connection.created",
             conn_id: dto.id,
             metadata: meta,
@@ -349,7 +404,7 @@ pub async fn create_connection(
     Ok((StatusCode::CREATED, ok_json(&ctx.req_id, dto)))
 }
 
-/// `PUT /api/v1/db-ops/connections/{id}` (`admin` + Step-Up + 4-Eyes `ACTION_DB_CONN_MUTATE`).
+/// `PUT /api/v1/db-ops/connections/{id}` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DB_CONN_MUTATE`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, conn_id = %id))]
 pub async fn update_connection(
     State(state): State<AppState>,
@@ -369,36 +424,8 @@ pub async fn update_connection(
     }
 
     let existing = load_db_connection_for_member(&state, &ctx, id).await?.dto;
-    let next_mode = req.access_mode.unwrap_or(existing.access_mode);
-    let norm = normalize_db_conn(&RawDbConnInput {
-        node_id: req.node_id.unwrap_or(existing.node_id),
-        name: req.name.as_deref().unwrap_or(&existing.name),
-        db_engine: existing.db_engine,
-        access_mode: next_mode,
-        container_name: match next_mode {
-            DbAccessMode::DockerContainer => req
-                .container_name
-                .as_deref()
-                .or(existing.container_name.as_deref()),
-            DbAccessMode::HostTcp => req.container_name.as_deref(),
-        },
-        host: Some(req.host.as_deref().unwrap_or(&existing.host)),
-        port: Some(req.port.unwrap_or(existing.port)),
-        database_name: (!req.clear_database_name)
-            .then(|| {
-                req.database_name
-                    .as_deref()
-                    .or(existing.database_name.as_deref())
-            })
-            .flatten(),
-        username: (!req.clear_username)
-            .then(|| req.username.as_deref().or(existing.username.as_deref()))
-            .flatten(),
-        password: req.password.as_ref(),
-        tls_mode: req.tls_mode.unwrap_or(existing.tls_mode),
-        read_only_only: req.read_only_only.unwrap_or(true),
-    })?;
-    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, norm.node_id).await?;
+    let pre_norm = normalize_conn_update(&existing, &req)?;
+    check_docker_node_scope(&state, ctx.ws.workspace_id, &ctx.auth, pre_norm.node_id).await?;
 
     let target_binding = id.to_string();
     let peek_totp = StepUpVerified::peek_with_governance(
@@ -428,8 +455,23 @@ pub async fn update_connection(
             None => (None, None),
         };
 
+    // Re-load locked row FOR UPDATE inside write TX to prevent TOCTOU before 4-Eyes digest verification.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = load_db_connection_locked_in_tx(&mut tx, ctx.ws.workspace_id, id, true).await?;
+    let norm = normalize_conn_update(&locked.dto, &req)?;
     verify_node_exists_in_tx(&mut tx, ctx.ws.workspace_id, norm.node_id).await?;
+    let sha = db_conn_update_payload_sha(id, &norm, req.password.is_some() || req.clear_password);
+    let (used_totp, approval_audit) = consume_db_mandatory_gov_in_tx(
+        &mut tx,
+        &state,
+        &ctx,
+        ACTION_DB_CONN_MUTATE,
+        &target_binding,
+        &sha,
+        peek_totp,
+    )
+    .await?;
+
     let update_sql = format!(
         "UPDATE db_connections SET \
          node_id=$3, name=$4, access_mode=$5, container_name=$6, host=$7, port=$8, \
@@ -459,21 +501,6 @@ pub async fn update_connection(
         .map_err(map_unique_err)?
         .ok_or_else(not_found)?;
 
-    let sha = canonical_payload_sha256(&json!({
-        "connection_id": id, "node_id": norm.node_id, "name": &norm.name,
-        "host": &norm.host, "port": norm.port,
-    }));
-    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
-        &mut tx,
-        &state,
-        &ctx,
-        ACTION_DB_CONN_MUTATE,
-        &target_binding,
-        Some((ACTION_DB_CONN_MUTATE, &sha)),
-        peek_totp,
-    )
-    .await?;
-
     let dto = row_to_conn_dto(&row)?;
     let meta = json!({
         "name": dto.name, "node_id": dto.node_id,
@@ -485,7 +512,7 @@ pub async fn update_connection(
         &ctx,
         ConnAuditFinalize {
             step_up: used_totp,
-            approval_audit,
+            approval_audit: Some(approval_audit),
             action: "db_ops.connection.updated",
             conn_id: dto.id,
             metadata: meta,
@@ -495,7 +522,7 @@ pub async fn update_connection(
     Ok(ok_json(&ctx.req_id, dto))
 }
 
-/// `DELETE /api/v1/db-ops/connections/{id}` (`admin` + Step-Up + 4-Eyes `ACTION_DB_CONN_DELETE`).
+/// `DELETE /api/v1/db-ops/connections/{id}` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DB_CONN_DELETE`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, conn_id = %id))]
 pub async fn delete_connection(
     State(state): State<AppState>,
@@ -503,7 +530,7 @@ pub async fn delete_connection(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Admin)?;
-    let existing = load_db_connection_for_member(&state, &ctx, id).await?.dto;
+    let _existing = load_db_connection_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
     let peek_totp = StepUpVerified::peek_with_governance(
         &state,
@@ -516,14 +543,15 @@ pub async fn delete_connection(
     .used_totp;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let sha = canonical_payload_sha256(&json!({ "connection_id": id }));
-    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
+    let locked = load_db_connection_locked_in_tx(&mut tx, ctx.ws.workspace_id, id, true).await?;
+    let sha = db_conn_delete_payload_sha(&locked.dto);
+    let (used_totp, approval_audit) = consume_db_mandatory_gov_in_tx(
         &mut tx,
         &state,
         &ctx,
         ACTION_DB_CONN_DELETE,
         &target_binding,
-        Some((ACTION_DB_CONN_DELETE, &sha)),
+        &sha,
         peek_totp,
     )
     .await?;
@@ -543,10 +571,10 @@ pub async fn delete_connection(
         &ctx,
         ConnAuditFinalize {
             step_up: used_totp,
-            approval_audit,
+            approval_audit: Some(approval_audit),
             action: "db_ops.connection.deleted",
             conn_id: id,
-            metadata: json!({ "name": existing.name, "db_engine": existing.db_engine }),
+            metadata: json!({ "name": locked.dto.name, "db_engine": locked.dto.db_engine }),
         },
     )
     .await?;

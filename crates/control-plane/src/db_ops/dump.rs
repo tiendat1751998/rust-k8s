@@ -1,4 +1,5 @@
-//! Privileged streaming `.gz` & S3 DB dump handler (`ACTION_DB_CONN_DUMP` + PG lease + RAII abort).
+//! Privileged streaming `.gz` & S3 DB dump handler (`ACTION_DB_CONN_DUMP` + PG lease +
+//! cancel-safe `DbDumpPrepare` + bounded chunk ceiling + shutdown-aware RAII abort).
 
 #![forbid(unsafe_code)]
 
@@ -13,19 +14,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{
     AgentCommand, AgentResponse, DB_DUMP_CHUNK_BYTES, DbDumpDestination, DbDumpPrepareRequest,
-    DbDumpPreparedResult, DbDumpReadChunkRequest, ErrorCode, NodeId, WorkspaceId,
+    DbDumpPreparedResult, DbDumpReadChunkRequest, ErrorCode, MAX_DB_DUMP_COMPRESSED_BYTES, NodeId,
+    WorkspaceId,
 };
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::approvals::{
-    ACTION_DB_CONN_DUMP, canonical_payload_sha256,
-    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
-};
+use crate::approvals::ACTION_DB_CONN_DUMP;
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::backups::net_guard::parse_strict_s3_uri;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -36,9 +35,10 @@ use crate::inventory::TunnelHub;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::actions::decrypt_connection_credentials;
-use super::connections::load_db_connection_for_member;
+use super::connections::{load_db_connection_for_member, load_db_connection_locked_in_tx};
 use super::{
-    DbDumpHttpRequest, DbDumpS3Response, LoadedDbConnection, db_dump_lease_key, scrub_db_text,
+    DbDumpHttpRequest, DbDumpS3Response, LoadedDbConnection, consume_db_mandatory_gov_in_tx,
+    db_conn_dump_payload_sha, db_dump_lease_key, scrub_db_text,
 };
 
 const DUMP_STREAM_CHANNEL_CAP: usize = 2;
@@ -145,15 +145,16 @@ async fn run_dump_cleanup(task: DumpCleanupTask) {
 }
 
 fn sanitize_content_disposition_filename(raw: &str) -> String {
-    let cleaned: String = raw
+    let filtered: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .take(128)
         .collect();
+    let cleaned = filtered.trim_start_matches('.');
     if cleaned.is_empty() {
         "database-dump.gz".to_owned()
     } else {
-        cleaned
+        cleaned.to_owned()
     }
 }
 
@@ -207,142 +208,189 @@ async fn send_stream_err(
     }
 }
 
-struct DumpPrepareOpts<'a> {
-    loaded: &'a LoadedDbConnection,
-    target: common::DbTargetSpec,
+struct DumpPrepareOpts {
+    conn_id: Uuid,
     destination: DbDumpDestination,
     resolved_s3_uri: Option<String>,
     effective_timeout_secs: u32,
     peek_totp: bool,
 }
 
+/// Locks `db_connections FOR SHARE`, verifies mandatory 4-Eyes + Step-Up against the locked row,
+/// and runs `DbDumpPrepare` inside a detached cancel-safe task so mid-prepare HTTP client
+/// disconnects still send `DbDumpAbort` and release `db_dump_lease`.
 async fn prepare_and_audit_dump(
     state: &AppState,
     ctx: &RequestAuditCtx,
-    opts: DumpPrepareOpts<'_>,
-    guard: &mut DbDumpCleanupGuard,
-) -> Result<DbDumpPreparedResult, AppError> {
+    opts: DumpPrepareOpts,
+    guard: DbDumpCleanupGuard,
+) -> Result<(LoadedDbConnection, DbDumpPreparedResult, DbDumpCleanupGuard), AppError> {
     let DumpPrepareOpts {
-        loaded,
-        target,
+        conn_id,
         destination,
         resolved_s3_uri,
         effective_timeout_secs,
         peek_totp,
     } = opts;
-    let conn_id = loaded.dto.id;
     let target_binding = conn_id.to_string();
-    let approval_sha = canonical_payload_sha256(&json!({
-        "connection_id": conn_id,
-        "destination": destination,
-        "s3_uri": &resolved_s3_uri,
-    }));
 
-    let mut gov_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let approval_audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
-        &mut gov_tx,
-        ctx.ws.workspace_id,
-        ctx.auth.user_id,
-        ctx.ws.role,
-        ctx.auth.session_id.is_some(),
-        ctx.req_id.as_uuid(),
-        ctx.ip_addr,
-        &ctx.headers,
-        ACTION_DB_CONN_DUMP,
-        &target_binding,
-        &approval_sha,
-        peek_totp,
-    )
-    .await?;
-    let step_up = StepUpVerified::consume_with_governance_in_tx(
-        &mut gov_tx,
-        state,
-        &ctx.headers,
-        &ctx.auth,
-        ctx.ws,
-        Some((ACTION_DB_CONN_DUMP, &target_binding)),
-    )
-    .await?;
-    approval_audit
-        .record(&mut gov_tx, state.audit_chain_key.as_bytes())
+    let gov_res: Result<(LoadedDbConnection, bool), AppError> = async {
+        let mut gov_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let locked =
+            load_db_connection_locked_in_tx(&mut gov_tx, ctx.ws.workspace_id, conn_id, false)
+                .await?;
+        let approval_sha =
+            db_conn_dump_payload_sha(&locked.dto, destination, resolved_s3_uri.as_deref());
+        let (used_totp, approval_audit) = consume_db_mandatory_gov_in_tx(
+            &mut gov_tx,
+            state,
+            ctx,
+            ACTION_DB_CONN_DUMP,
+            &target_binding,
+            &approval_sha,
+            peek_totp,
+        )
         .await?;
-    gov_tx.commit().await?;
+        approval_audit
+            .record(&mut gov_tx, state.audit_chain_key.as_bytes())
+            .await?;
+        gov_tx.commit().await?;
+        Ok((locked, used_totp))
+    }
+    .await;
 
-    let credentials = decrypt_connection_credentials(state, loaded).await?;
-    let pw_ref = credentials.password.clone();
-    let cmd = AgentCommand::DbDumpPrepare(Box::new(DbDumpPrepareRequest {
-        dump_id: Uuid::new_v4(),
-        target,
-        credentials,
-        destination,
-        s3_uri: resolved_s3_uri,
-        timeout_secs: Some(effective_timeout_secs),
-    }));
-    cmd.validate()?;
-
-    let rpc_timeout = Duration::from_secs(u64::from(effective_timeout_secs));
-    let prepared = match state
-        .tunnel_hub
-        .dispatch_rpc_in_workspace(ctx.ws.workspace_id, loaded.dto.node_id, cmd, rpc_timeout)
-        .await
-    {
-        Ok(AgentResponse::DbDumpPrepared(res)) => res,
-        Ok(AgentResponse::Error { code, message }) => {
-            return Err(AppError::new(
-                code,
-                scrub_db_text(&message, pw_ref.as_ref(), 2048),
-            ));
-        }
-        Ok(other) => {
-            tracing::warn!(?other, "unexpected agent response for DbDumpPrepare");
-            return Err(AppError::new(
-                ErrorCode::AgentUnreachable,
-                "unexpected response payload returned by edge agent",
-            ));
-        }
+    let (locked, used_totp) = match gov_res {
+        Ok(pair) => pair,
         Err(err) => {
-            return Err(AppError::new(
-                err.code(),
-                scrub_db_text(err.message(), pw_ref.as_ref(), 2048),
-            ));
+            guard.cleanup_now().await;
+            return Err(err);
         }
     };
 
-    if destination == DbDumpDestination::Download {
-        guard.staged_dump_id = Some(prepared.dump_id);
+    let prep_setup: Result<(AgentCommand, Option<secrecy::SecretString>), AppError> = async {
+        let target = locked.to_target_spec()?;
+        let credentials = decrypt_connection_credentials(state, &locked).await?;
+        let pw_ref = credentials.password.clone();
+        let cmd = AgentCommand::DbDumpPrepare(Box::new(DbDumpPrepareRequest {
+            dump_id: Uuid::new_v4(),
+            target,
+            credentials,
+            destination,
+            s3_uri: resolved_s3_uri,
+            timeout_secs: Some(effective_timeout_secs),
+        }));
+        cmd.validate()?;
+        Ok((cmd, pw_ref))
+    }
+    .await;
+
+    let (cmd, pw_ref) = match prep_setup {
+        Ok(pair) => pair,
+        Err(err) => {
+            guard.cleanup_now().await;
+            return Err(err);
+        }
+    };
+
+    // Run DbDumpPrepare inside a detached task owning `guard` so client cancellation mid-RPC
+    // still captures `prepared.dump_id`, fires `DbDumpAbort`, and releases `db_dump_lease`.
+    let (tx_res, rx_res) =
+        oneshot::channel::<Result<(DbDumpPreparedResult, DbDumpCleanupGuard), AppError>>();
+    let hub = Arc::clone(&state.tunnel_hub);
+    let ws_id = ctx.ws.workspace_id;
+    let node_id = locked.dto.node_id;
+    let rpc_timeout = Duration::from_secs(u64::from(effective_timeout_secs));
+    tokio::spawn(async move {
+        let mut g = guard;
+        g.node_id = node_id;
+        let rpc_out = match hub
+            .dispatch_rpc_in_workspace(ws_id, node_id, cmd, rpc_timeout)
+            .await
+        {
+            Ok(AgentResponse::DbDumpPrepared(res)) => Ok(res),
+            Ok(AgentResponse::Error { code, message }) => Err(AppError::new(
+                code,
+                scrub_db_text(&message, pw_ref.as_ref(), 2048),
+            )),
+            Ok(other) => {
+                tracing::warn!(?other, "unexpected agent response for DbDumpPrepare");
+                Err(AppError::new(
+                    ErrorCode::AgentUnreachable,
+                    "unexpected response payload returned by edge agent",
+                ))
+            }
+            Err(err) => Err(AppError::new(
+                err.code(),
+                scrub_db_text(err.message(), pw_ref.as_ref(), 2048),
+            )),
+        };
+
+        match rpc_out {
+            Ok(prepared) => {
+                if destination == DbDumpDestination::Download {
+                    g.staged_dump_id = Some(prepared.dump_id);
+                }
+                if let Err(Ok((_, orphan_guard))) = tx_res.send(Ok((prepared, g))) {
+                    // HTTP caller disconnected mid-DbDumpPrepare; abort staged dump + release lease now!
+                    orphan_guard.cleanup_now().await;
+                }
+            }
+            Err(err) => {
+                g.cleanup_now().await;
+                if tx_res.send(Err(err)).is_err() {
+                    tracing::debug!("dump caller disconnected before prepare error delivery");
+                }
+            }
+        }
+    });
+
+    let (prepared, guard) = rx_res.await.map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            "database dump preparation worker terminated unexpectedly",
+        )
+    })??;
+
+    let audit_res: Result<(), AppError> = async {
+        let mut audit_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        record_audit_event(
+            &mut audit_tx,
+            state.audit_chain_key.as_bytes(),
+            AuditEventInsert {
+                workspace_id: ctx.ws.workspace_id,
+                actor_user_id: Some(ctx.auth.user_id),
+                request_id: ctx.req_id.as_uuid(),
+                step_up: used_totp,
+                action: "db_ops.dump.executed",
+                target_type: "db_connection",
+                target_id: &target_binding,
+                metadata: json!({
+                    "name": locked.dto.name,
+                    "node_id": locked.dto.node_id,
+                    "db_engine": locked.dto.db_engine,
+                    "destination": prepared.destination,
+                    "dump_id": prepared.dump_id,
+                    "filename": &prepared.filename,
+                    "compressed_bytes": prepared.compressed_bytes,
+                    "sha256": &prepared.sha256_hex,
+                    "s3_uri": &prepared.s3_uri,
+                    "truncated": prepared.truncated,
+                    "duration_ms": prepared.duration_ms,
+                }),
+                ip_addr: ctx.ip_addr,
+            },
+        )
+        .await?;
+        audit_tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = audit_res {
+        guard.cleanup_now().await;
+        return Err(err);
     }
 
-    let mut audit_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    record_audit_event(
-        &mut audit_tx,
-        state.audit_chain_key.as_bytes(),
-        AuditEventInsert {
-            workspace_id: ctx.ws.workspace_id,
-            actor_user_id: Some(ctx.auth.user_id),
-            request_id: ctx.req_id.as_uuid(),
-            step_up: step_up.used_totp,
-            action: "db_ops.dump.executed",
-            target_type: "db_connection",
-            target_id: &target_binding,
-            metadata: json!({
-                "name": loaded.dto.name,
-                "node_id": loaded.dto.node_id,
-                "db_engine": loaded.dto.db_engine,
-                "destination": prepared.destination,
-                "dump_id": prepared.dump_id,
-                "filename": &prepared.filename,
-                "compressed_bytes": prepared.compressed_bytes,
-                "sha256": &prepared.sha256_hex,
-                "s3_uri": &prepared.s3_uri,
-                "truncated": prepared.truncated,
-                "duration_ms": prepared.duration_ms,
-            }),
-            ip_addr: ctx.ip_addr,
-        },
-    )
-    .await?;
-    audit_tx.commit().await?;
-    Ok(prepared)
+    Ok((locked, prepared, guard))
 }
 
 /// `POST /api/v1/db-ops/connections/{id}/dump` (`admin` + mandatory Step-Up + 4-Eyes `ACTION_DB_CONN_DUMP`
@@ -367,7 +415,6 @@ pub async fn dump_connection(
     };
 
     let loaded = load_db_connection_for_member(&state, &ctx, id).await?;
-    let target = loaded.to_target_spec()?;
     let resolved_s3_uri = match req.destination {
         DbDumpDestination::Download => {
             if req.s3_uri.is_some() {
@@ -423,7 +470,7 @@ pub async fn dump_connection(
             "a database dump is already in progress for this connection",
         ));
     }
-    let mut guard = DbDumpCleanupGuard::new(
+    let guard = DbDumpCleanupGuard::new(
         &state,
         ctx.ws.workspace_id,
         loaded.dto.node_id,
@@ -431,27 +478,19 @@ pub async fn dump_connection(
         lease_owner,
     );
 
-    let prepared = match prepare_and_audit_dump(
+    let (locked, prepared, guard) = prepare_and_audit_dump(
         &state,
         &ctx,
         DumpPrepareOpts {
-            loaded: &loaded,
-            target,
+            conn_id: id,
             destination: req.destination,
             resolved_s3_uri,
             effective_timeout_secs,
             peek_totp,
         },
-        &mut guard,
+        guard,
     )
-    .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            guard.cleanup_now().await;
-            return Err(err);
-        }
-    };
+    .await?;
 
     if req.destination == DbDumpDestination::S3 {
         guard.cleanup_now().await;
@@ -488,18 +527,22 @@ pub async fn dump_connection(
         .map_err(|_| AppError::new(ErrorCode::InternalError, "invalid X-Content-Sha256 header"))?;
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(DUMP_STREAM_CHANNEL_CAP);
-    let (state_bg, ws_id, node_id) = (state.clone(), ctx.ws.workspace_id, loaded.dto.node_id);
+    let (state_bg, ws_id, node_id) = (state.clone(), ctx.ws.workspace_id, locked.dto.node_id);
     let (chunk_timeout, dump_id) = (
         state.config.timings.db_ops_dump_chunk_timeout,
         prepared.dump_id,
     );
+    let max_bytes = prepared
+        .compressed_bytes
+        .min(MAX_DB_DUMP_COMPRESSED_BYTES as u64);
+    let shutdown = state.shutdown.child_token();
 
     tokio::spawn(async move {
         let mut cleanup = guard;
         let mut offset: u64 = 0;
         let mut completed_eof = false;
         loop {
-            if tx.is_closed() {
+            if tx.is_closed() || shutdown.is_cancelled() {
                 break;
             }
             let req_cmd = AgentCommand::DbDumpReadChunk(DbDumpReadChunkRequest {
@@ -515,6 +558,7 @@ pub async fn dump_connection(
             );
             let rpc_res = tokio::select! {
                 biased;
+                () = shutdown.cancelled() => break,
                 () = tx.closed() => break,
                 res = rpc_fut => res,
             };
@@ -530,10 +574,14 @@ pub async fn dump_connection(
                     break;
                 }
                 Err(err) => {
-                    send_stream_err(&tx, dump_id, err.message().to_owned()).await;
+                    send_stream_err(&tx, dump_id, scrub_db_text(err.message(), None, 512)).await;
                     break;
                 }
             };
+            if chunk.offset != offset {
+                send_stream_err(&tx, dump_id, "dump chunk offset mismatch".to_owned()).await;
+                break;
+            }
             let decoded = match B64.decode(&chunk.data_b64) {
                 Ok(b) if b.len() == chunk.chunk_bytes as usize => b,
                 _ => {
@@ -541,7 +589,17 @@ pub async fn dump_connection(
                     break;
                 }
             };
-            offset = offset.saturating_add(decoded.len() as u64);
+            let next_offset = offset.saturating_add(decoded.len() as u64);
+            if next_offset > max_bytes {
+                send_stream_err(
+                    &tx,
+                    dump_id,
+                    "dump stream exceeded compressed byte ceiling".to_owned(),
+                )
+                .await;
+                break;
+            }
+            offset = next_offset;
             if !decoded.is_empty() && tx.send(Ok(Bytes::from(decoded))).await.is_err() {
                 break;
             }

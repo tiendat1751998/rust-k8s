@@ -400,6 +400,26 @@ async fn create_session_jwt(
     sign_access_token(&state.jwt_keys, user_id, false, Some(sid)).unwrap()
 }
 
+async fn create_api_key_token(pool: &PgPool, user_id: UserId, ws_id: WorkspaceId) -> String {
+    let raw = generate_opaque_token("k8s_");
+    let hash = sha256_hex(raw.as_bytes());
+    let exp = Utc::now() + ChronoDuration::hours(1);
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id, user_id, workspace_id, token_kind, token_hash, max_role, expires_at) \
+         VALUES ($1, $2, $3, 'api_key', $4, 'admin', $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id.as_uuid())
+    .bind(ws_id.as_uuid())
+    .bind(hash)
+    .bind(exp)
+    .execute(pool)
+    .await
+    .unwrap();
+    raw
+}
+
 async fn mint_bound_step_up(
     state: &AppState,
     user_id: UserId,
@@ -706,8 +726,37 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
             assert_eq!(st_ro_bad, StatusCode::BAD_REQUEST);
 
             // =========================================================================
-            // CLASS 1: Create Postgres & Redis Connections (4-Eyes + Step-Up, masked password, UNIQUE 409)
+            // CLASS 1 + 2: Default team_four_eyes (settings='{}') blocks create without 4-Eyes ticket,
+            //              then Create Postgres & Redis Connections (4-Eyes + Step-Up, masked password, UNIQUE 409)
             // =========================================================================
+            let no4e_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DB_CONN_MUTATE, "prod-pg").await;
+            let (st_create_no4e, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/db-ops/connections",
+                    &jwt_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, no4e_stp)],
+                    Some(json!({
+                        "node_id": node_id,
+                        "name": "prod-pg",
+                        "db_engine": "postgres",
+                        "access_mode": "host_tcp",
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database_name": "appdb",
+                        "username": "ro_user",
+                        "password": pg_pass,
+                        "tls_mode": "prefer",
+                    })),
+                )
+                .await;
+            assert_eq!(
+                st_create_no4e,
+                StatusCode::FORBIDDEN,
+                "default team_four_eyes (settings={{}}) must block db_ops create without 4-Eyes ticket"
+            );
+
             let pg_ap = api
                 .approve_four_eyes(
                     &jwt_a1,
@@ -715,8 +764,17 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                     ACTION_DB_CONN_MUTATE,
                     "prod-pg",
                     json!({
-                        "node_id": node_id, "name": "prod-pg", "db_engine": "postgres",
-                        "access_mode": "host_tcp", "host": "127.0.0.1", "port": 5432,
+                        "name": "prod-pg",
+                        "node_id": node_id,
+                        "db_engine": "postgres",
+                        "access_mode": "host_tcp",
+                        "container_name": null,
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database_name": "appdb",
+                        "username": "ro_user",
+                        "tls_mode": "prefer",
+                        "password_changed": true,
                     }),
                 )
                 .await;
@@ -761,8 +819,17 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                     ACTION_DB_CONN_MUTATE,
                     "prod-pg",
                     json!({
-                        "node_id": node_id, "name": "prod-pg", "db_engine": "postgres",
-                        "access_mode": "host_tcp", "host": "127.0.0.1", "port": 5432,
+                        "name": "prod-pg",
+                        "node_id": node_id,
+                        "db_engine": "postgres",
+                        "access_mode": "host_tcp",
+                        "container_name": null,
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database_name": null,
+                        "username": null,
+                        "tls_mode": "prefer",
+                        "password_changed": false,
                     }),
                 )
                 .await;
@@ -793,8 +860,17 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                     ACTION_DB_CONN_MUTATE,
                     "prod-redis",
                     json!({
-                        "node_id": node_id, "name": "prod-redis", "db_engine": "redis",
-                        "access_mode": "host_tcp", "host": "127.0.0.1", "port": 6379,
+                        "name": "prod-redis",
+                        "node_id": node_id,
+                        "db_engine": "redis",
+                        "access_mode": "host_tcp",
+                        "container_name": null,
+                        "host": "127.0.0.1",
+                        "port": 6379,
+                        "database_name": "0",
+                        "username": null,
+                        "tls_mode": "disable",
+                        "password_changed": true,
                     }),
                 )
                 .await;
@@ -1041,7 +1117,20 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
                     &jwt_a2,
                     ACTION_DB_CONN_DUMP,
                     &pg_id,
-                    json!({ "connection_id": pg_id, "destination": "download", "s3_uri": null }),
+                    json!({
+                        "conn_id": pg_id,
+                        "node_id": node_id,
+                        "db_engine": "postgres",
+                        "access_mode": "host_tcp",
+                        "container_name": null,
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "database_name": "appdb",
+                        "username": "ro_user",
+                        "tls_mode": "prefer",
+                        "destination": "download",
+                        "s3_uri": null,
+                    }),
                 )
                 .await;
             let dmp_stp =
@@ -1095,12 +1184,31 @@ async fn stage5_m5_db_ops_pillar_b_3class_real_boundary_pg16() {
             assert!(sql_text.contains("Stage 5 M5 PostgreSQL Dump"));
             assert!(sql_text.contains("INSERT INTO orders VALUES (1200,"));
 
-            // Switch ws_a to `solo_devops` -> interactive Admin bypasses 2nd-Admin ticket for S3 dump & concurrent dump test!
+            // Switch ws_a to `solo_devops` -> interactive Admin bypasses 2nd-Admin ticket for S3 dump & concurrent dump test,
+            // while real API key (`token_kind = 'api_key'`, `session_id = None`) CANNOT bypass 4-Eyes!
             sqlx::query("UPDATE workspaces SET governance_mode = 'solo_devops' WHERE id = $1")
                 .bind(ws_a.as_uuid())
                 .execute(&mig_pool)
                 .await
                 .unwrap();
+
+            let api_key_a1 = create_api_key_token(&mig_pool, admin1, ws_a).await;
+            let api_key_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DB_CONN_DUMP, &pg_id).await;
+            let (st_apikey_dmp, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/db-ops/connections/{pg_id}/dump"),
+                    &api_key_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, api_key_stp)],
+                    Some(json!({ "destination": "download" })),
+                )
+                .await;
+            assert_eq!(
+                st_apikey_dmp,
+                StatusCode::FORBIDDEN,
+                "real API key must NOT bypass 4-Eyes on /dump in solo_devops"
+            );
 
             let (st_s3, s3_resp) = api
                 .call(

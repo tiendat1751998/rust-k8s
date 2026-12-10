@@ -17,7 +17,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::auth::WorkspaceRole;
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::workloads::k8s::resolve_workspace_k8s_client_pg;
@@ -25,6 +24,7 @@ use crate::workloads::k8s_ops::{apply_k8s_manifests, validate_k8s_multi_manifest
 use crate::workloads::registries::decrypt_registries_outside_tx;
 
 use super::runner::{DeployExecMode, DeployReleaseJob, update_release_phase};
+use super::spec::validate_repo_url;
 use super::{deploy_token_aad, env_var_aad, scrub_deploy_text};
 
 pub(crate) const MAX_RELEASE_ERROR_BYTES: usize = 4_096;
@@ -180,6 +180,8 @@ pub(crate) async fn execute_k8s_manifest_release(
     pinned_commit_sha: Option<String>,
     started: Instant,
 ) -> Result<TerminalDeployOutcome, AppError> {
+    // Re-validate repo_url at execution time so tightened ALLOW_PRIVATE_GIT_CIDRS blocks pre-existing apps.
+    validate_repo_url(&job.state, &job.app.repo_url)?;
     let fetch_node = job
         .app
         .node_id
@@ -261,26 +263,25 @@ pub(crate) async fn execute_k8s_manifest_release(
     let docs = validate_k8s_multi_manifests(&fetched.manifest_yaml, app_ns, false)?;
     for doc in &docs {
         if doc.is_cluster_scoped {
-            if job.actor_role != WorkspaceRole::Admin || job.scope.allowed_namespaces.is_some() {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    format!(
-                        "cluster-scoped manifest '{} {}' requires unrestricted workspace admin",
-                        doc.kind, doc.name
-                    ),
-                ));
-            }
-        } else if let Some(ref doc_ns) = doc.namespace {
-            job.scope.check_namespace(doc_ns)?;
-            if doc_ns.eq_ignore_ascii_case("kube-system")
-                && (!job.app.is_kube_system() || job.actor_role != WorkspaceRole::Admin)
-            {
-                return Err(AppError::new(
-                    ErrorCode::Forbidden,
-                    "manifest targeting kube-system requires an admin kube-system app",
-                ));
-            }
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "cluster-scoped manifest '{} {}' is forbidden in Git-to-Deploy manifests",
+                    doc.kind, doc.name
+                ),
+            ));
         }
+        let doc_ns = doc.namespace.as_deref().unwrap_or(app_ns);
+        if !doc_ns.eq_ignore_ascii_case(app_ns) {
+            return Err(AppError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "manifest '{} {}' namespace '{}' does not match pinned app namespace '{}'",
+                    doc.kind, doc.name, doc_ns, app_ns
+                ),
+            ));
+        }
+        job.scope.check_namespace(doc_ns)?;
     }
 
     let client =
@@ -335,7 +336,7 @@ pub(crate) async fn execute_agent_deploy_release(
     })?;
     let timeout = job.state.config.deploy.build_rpc_timeout;
     let cmd = match &job.mode {
-        DeployExecMode::DockerfileRollback { image_tag } => {
+        DeployExecMode::DockerfileRollback { image_tag, .. } => {
             update_release_phase(
                 &job.state,
                 job.app.workspace_id,
@@ -355,6 +356,8 @@ pub(crate) async fn execute_agent_deploy_release(
             }))
         }
         DeployExecMode::Build { pinned_commit_sha } => {
+            // Re-validate repo_url at execution time so tightened ALLOW_PRIVATE_GIT_CIDRS blocks pre-existing apps.
+            validate_repo_url(&job.state, &job.app.repo_url)?;
             AgentCommand::GitDeployBuild(Box::new(GitDeployBuildRequest {
                 release_id: job.release_id,
                 slug: job.app.slug.clone(),
@@ -411,10 +414,14 @@ pub(crate) async fn execute_agent_deploy_release(
             } else {
                 DeployReleaseStatus::Failed
             };
+            let fallback_sha = match &job.mode {
+                DeployExecMode::DockerfileRollback { commit_sha, .. } => commit_sha.clone(),
+                DeployExecMode::Build { .. } => None,
+            };
             Ok(TerminalDeployOutcome {
                 succeeded,
                 release_status,
-                commit_sha: res.commit_sha,
+                commit_sha: res.commit_sha.or(fallback_sha),
                 image_tag: res.image_tag,
                 build_log: log,
                 log_truncated: res.truncated || trunc_more,

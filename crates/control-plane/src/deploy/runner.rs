@@ -1,5 +1,5 @@
 //! Async deploy queue & lifecycle orchestration: semaphore (`429`) + PG CAS lease (`409`),
-//! detached worker, RAII panic guard, and terminal outcome persistence.
+//! pre-TX1 cancel-safe lease guard, locked-row governance, detached worker, and RAII panic guard.
 
 #![forbid(unsafe_code)]
 
@@ -10,35 +10,55 @@ use common::{
     DeployBuildKind, DeployReleaseStatus, DeployTriggerKind, ErrorCode, UserId, WorkspaceId,
 };
 use serde_json::json;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Row};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::approvals::consume_mandatory_four_eyes_defer_audit_in_tx_with_governance;
-use crate::auth::{StepUpVerified, WorkspaceRole};
+use crate::approvals::{ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER};
+use crate::auth::WorkspaceRole;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
-use crate::workloads::rbac_scope::{
-    MemberRbacScope, RequestAuditCtx, consume_governance_gates_on_tx,
-};
+use crate::workloads::rbac_scope::{MemberRbacScope, RequestAuditCtx};
 
 use super::executor::{
     MAX_RELEASE_ERROR_BYTES, TerminalDeployOutcome, execute_agent_deploy_release,
     execute_k8s_manifest_release, load_and_decrypt_materials,
 };
+use super::spec::{
+    consume_deploy_mandatory_gov_in_tx, deploy_rollback_payload_sha, deploy_trigger_payload_sha,
+    load_deploy_app_for_update_in_tx, verify_active_deploy_creator_in_tx,
+};
 use super::{
     DeployAppDto, DeployAppLastStatus, DeployReleaseDto, RELEASE_SUMMARY_COLS,
-    deploy_app_lease_key, release_status_as_str, row_to_release_dto, scrub_deploy_text,
-    trigger_kind_as_str,
+    deploy_app_lease_key, parse_release_status_db, release_status_as_str, row_to_release_dto,
+    scrub_deploy_text, trigger_kind_as_str,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) enum DeployExecMode {
-    Build { pinned_commit_sha: Option<String> },
-    DockerfileRollback { image_tag: String },
+    Build {
+        pinned_commit_sha: Option<String>,
+    },
+    DockerfileRollback {
+        image_tag: String,
+        commit_sha: Option<String>,
+    },
+}
+
+pub(crate) enum DeployGovContext<'a> {
+    Trigger {
+        ctx: &'a RequestAuditCtx,
+        peek_totp: bool,
+    },
+    Rollback {
+        ctx: &'a RequestAuditCtx,
+        target_release_id: Uuid,
+        peek_totp: bool,
+    },
+    WebhookUnauthenticated,
 }
 
 pub(crate) struct EnqueueDeployParams<'a> {
@@ -55,16 +75,7 @@ pub(crate) struct EnqueueDeployParams<'a> {
     pub registry_ids: Vec<Uuid>,
     pub update_last_webhook_at: bool,
     pub audit_action: &'a str,
-    pub gov: Option<DeployGovGate<'a>>,
-}
-
-pub(crate) struct DeployGovGate<'a> {
-    pub ctx: &'a RequestAuditCtx,
-    pub action: &'a str,
-    pub target_binding: String,
-    pub payload_sha: [u8; 32],
-    pub mandatory_four_eyes: bool,
-    pub peek_totp: bool,
+    pub gov: DeployGovContext<'a>,
 }
 
 pub(crate) struct DeployReleaseJob {
@@ -72,7 +83,6 @@ pub(crate) struct DeployReleaseJob {
     pub app: DeployAppDto,
     pub scope: MemberRbacScope,
     pub actor_user_id: UserId,
-    pub actor_role: WorkspaceRole,
     pub request_id: Option<Uuid>,
     pub ip_addr: Option<IpAddr>,
     pub release_id: Uuid,
@@ -83,6 +93,28 @@ pub(crate) struct DeployReleaseJob {
     pub registry_ids: Vec<Uuid>,
     pub lease_key: String,
     pub lease_owner: Uuid,
+}
+
+/// RAII Drop guard releasing `deploy_app_lease` if TX1 fails or the HTTP request future is cancelled.
+struct DeployLeaseGuard {
+    pool: PgPool,
+    lease_key: String,
+    lease_owner: Uuid,
+    armed: bool,
+}
+
+impl Drop for DeployLeaseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (pool, key, owner) = (self.pool.clone(), self.lease_key.clone(), self.lease_owner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                release_deploy_lease_with_warn(&pool, &key, owner).await;
+            });
+        }
+    }
 }
 
 /// RAII Drop guard marking an active release `failed` and releasing its PG lease if the task unwinds.
@@ -121,7 +153,13 @@ impl Drop for DeployReleasePanicGuard {
                     let u2 = sqlx::query(
                         "UPDATE deploy_apps SET last_status = 'failed', updated_at = now() \
                          WHERE id = $1 AND workspace_id = $2 \
-                           AND last_status IN ('queued','building','deploying')",
+                           AND last_status IN ('queued','building','deploying') \
+                           AND NOT EXISTS ( \
+                             SELECT 1 FROM deploy_releases r \
+                             WHERE r.app_id = deploy_apps.id \
+                               AND r.workspace_id = deploy_apps.workspace_id \
+                               AND r.status IN ('queued','building','deploying') \
+                           )",
                     )
                     .bind(app_id)
                     .bind(ws_id.as_uuid())
@@ -144,51 +182,6 @@ impl Drop for DeployReleasePanicGuard {
 async fn release_deploy_lease_with_warn(pool: &PgPool, key: &str, owner: Uuid) {
     if let Err(err) = release_lease_async(pool, key, owner).await {
         tracing::warn!(error = ?err, lease_key = %key, owner_id = %owner, "failed releasing deploy app lease");
-    }
-}
-
-async fn consume_deploy_gov_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    state: &AppState,
-    gate: &DeployGovGate<'_>,
-) -> Result<(bool, Option<crate::approvals::GovernanceApprovalAudit>), AppError> {
-    if gate.mandatory_four_eyes {
-        let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
-            tx,
-            gate.ctx.ws.workspace_id,
-            gate.ctx.auth.user_id,
-            gate.ctx.ws.role,
-            gate.ctx.auth.session_id.is_some(),
-            gate.ctx.req_id.as_uuid(),
-            gate.ctx.ip_addr,
-            &gate.ctx.headers,
-            gate.action,
-            &gate.target_binding,
-            &gate.payload_sha,
-            gate.peek_totp,
-        )
-        .await?;
-        let step_up = StepUpVerified::consume_with_governance_in_tx(
-            tx,
-            state,
-            &gate.ctx.headers,
-            &gate.ctx.auth,
-            gate.ctx.ws,
-            Some((gate.action, &gate.target_binding)),
-        )
-        .await?;
-        Ok((step_up.used_totp, Some(audit)))
-    } else {
-        consume_governance_gates_on_tx(
-            tx,
-            state,
-            gate.ctx,
-            gate.action,
-            &gate.target_binding,
-            Some((gate.action, &gate.payload_sha)),
-            gate.peek_totp,
-        )
-        .await
     }
 }
 
@@ -219,7 +212,9 @@ pub(crate) async fn update_release_phase(
     Ok(())
 }
 
-/// Acquires semaphore (`429`) + PG CAS lease (`409`), commits queued release TX1, and spawns worker.
+/// Acquires semaphore (`429`) + PG CAS lease (`409`) guarded by RAII `DeployLeaseGuard`,
+/// locks `deploy_apps FOR UPDATE`, verifies mandatory governance against the locked row,
+/// commits queued release TX1, and spawns the detached worker.
 pub(crate) async fn enqueue_and_spawn_deploy(
     state: &AppState,
     params: EnqueueDeployParams<'_>,
@@ -250,129 +245,243 @@ pub(crate) async fn enqueue_and_spawn_deploy(
         ));
     }
 
-    let tx_res: Result<DeployReleaseDto, AppError> = async {
-        let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-        let locked: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM deploy_apps WHERE id = $1 AND workspace_id = $2 FOR UPDATE",
-        )
-        .bind(app_id)
-        .bind(ws_id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if locked.is_none() {
-            return Err(AppError::new(
-                ErrorCode::NotFound,
-                "deploy application not found",
-            ));
-        }
+    let mut lease_guard = DeployLeaseGuard {
+        pool: state.pool.clone(),
+        lease_key: lease_key.clone(),
+        lease_owner,
+        armed: true,
+    };
 
-        let (used_totp, approval_audit) = match params.gov.as_ref() {
-            Some(gate) => consume_deploy_gov_in_tx(&mut tx, state, gate).await?,
-            None => (false, None),
-        };
-        let next_num: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(release_number), 0) + 1 \
-             FROM deploy_releases WHERE app_id = $1 AND workspace_id = $2",
-        )
-        .bind(app_id)
-        .bind(ws_id.as_uuid())
-        .fetch_one(&mut *tx)
-        .await?;
+    let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ws_id, app_id).await?;
 
-        let release_id = Uuid::new_v4();
-        let (init_sha, init_img) = match &params.mode {
-            DeployExecMode::Build { pinned_commit_sha } => (pinned_commit_sha.as_deref(), None),
-            DeployExecMode::DockerfileRollback { image_tag } => (None, Some(image_tag.as_str())),
-        };
-        let insert_sql = format!(
-            "INSERT INTO deploy_releases \
-             (id, workspace_id, app_id, release_number, trigger_kind, status, branch, commit_sha, \
-              image_tag, rollback_from_release_id, triggered_by) \
-             VALUES ($1,$2,$3,$4,$5,'queued',$6,$7,$8,$9,$10) RETURNING {RELEASE_SUMMARY_COLS}"
-        );
-        let row = sqlx::query(&insert_sql)
-            .bind(release_id)
-            .bind(ws_id.as_uuid())
-            .bind(app_id)
-            .bind(next_num)
-            .bind(trigger_kind_as_str(params.trigger_kind))
-            .bind(&params.branch)
-            .bind(init_sha)
-            .bind(init_img)
-            .bind(params.rollback_from_release_id)
-            .bind(params.actor_user_id.as_uuid())
-            .fetch_one(&mut *tx)
-            .await?;
-
-        let app_upd = if params.update_last_webhook_at {
-            "UPDATE deploy_apps SET last_status='queued', last_webhook_at=now(), updated_at=now() \
-             WHERE id=$1 AND workspace_id=$2"
-        } else {
-            "UPDATE deploy_apps SET last_status='queued', updated_at=now() \
-             WHERE id=$1 AND workspace_id=$2"
-        };
-        sqlx::query(app_upd)
-            .bind(app_id)
-            .bind(ws_id.as_uuid())
-            .execute(&mut *tx)
-            .await?;
-
-        let dto = row_to_release_dto(&row)?;
-        record_audit_event(
-            &mut tx,
-            state.audit_chain_key.as_bytes(),
-            AuditEventInsert {
-                workspace_id: ws_id,
-                actor_user_id: Some(params.actor_user_id),
-                request_id: params.request_id,
-                step_up: used_totp,
-                action: params.audit_action,
-                target_type: "deploy_release",
-                target_id: &dto.id.to_string(),
-                metadata: json!({
-                    "app_id": app_id,
-                    "slug": &params.app.slug,
-                    "release_number": dto.release_number,
-                    "trigger_kind": dto.trigger_kind,
-                    "branch": &dto.branch,
-                    "rollback_from_release_id": dto.rollback_from_release_id,
-                }),
-                ip_addr: params.ip_addr,
-            },
-        )
-        .await?;
-        if let Some(audit) = approval_audit {
-            audit
-                .record(&mut tx, state.audit_chain_key.as_bytes())
+    let (used_totp, approval_audit, effective_mode) = match params.gov {
+        DeployGovContext::Trigger { ctx, peek_totp } => {
+            if locked_app.is_privileged_config() {
+                ctx.ws.require(WorkspaceRole::Admin)?;
+            }
+            if locked_app.is_privileged_config() || locked_app.require_approval {
+                let pinned = match &params.mode {
+                    DeployExecMode::Build { pinned_commit_sha } => pinned_commit_sha.as_deref(),
+                    DeployExecMode::DockerfileRollback { commit_sha, .. } => commit_sha.as_deref(),
+                };
+                let sha = deploy_trigger_payload_sha(&locked_app, &params.branch, pinned);
+                let target_binding = locked_app.id.to_string();
+                let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+                    &mut tx,
+                    state,
+                    ctx,
+                    ACTION_DEPLOY_APP_TRIGGER,
+                    &target_binding,
+                    &sha,
+                    peek_totp,
+                )
                 .await?;
+                (totp, Some(audit), params.mode)
+            } else {
+                (false, None, params.mode)
+            }
         }
-        tx.commit().await?;
-        Ok(dto)
-    }
-    .await;
-
-    let dto = match tx_res {
-        Ok(d) => d,
-        Err(err) => {
-            release_deploy_lease_with_warn(&state.pool, &lease_key, lease_owner).await;
-            return Err(err);
+        DeployGovContext::Rollback {
+            ctx,
+            target_release_id,
+            peek_totp,
+        } => {
+            if locked_app.is_privileged_config() {
+                ctx.ws.require(WorkspaceRole::Admin)?;
+            }
+            let target_row = sqlx::query(
+                "SELECT status, commit_sha, image_tag FROM deploy_releases \
+                 WHERE id = $1 AND app_id = $2 AND workspace_id = $3 FOR SHARE",
+            )
+            .bind(target_release_id)
+            .bind(app_id)
+            .bind(ws_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::NotFound,
+                    "target deploy release not found for app",
+                )
+            })?;
+            let target_status =
+                parse_release_status_db(&target_row.try_get::<String, _>("status")?)?;
+            if target_status != DeployReleaseStatus::Succeeded {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "can only rollback to a previously succeeded release",
+                ));
+            }
+            let target_sha: Option<String> = target_row.try_get("commit_sha")?;
+            let target_img: Option<String> = target_row.try_get("image_tag")?;
+            let resolved_mode = match locked_app.build_kind {
+                DeployBuildKind::Dockerfile => {
+                    let tag = target_img.clone().ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::InvalidInput,
+                            "target release has no recorded image_tag for Dockerfile rollback",
+                        )
+                    })?;
+                    DeployExecMode::DockerfileRollback {
+                        image_tag: tag,
+                        commit_sha: target_sha.clone(),
+                    }
+                }
+                DeployBuildKind::Compose | DeployBuildKind::K8sManifest => {
+                    let sha = target_sha.clone().ok_or_else(|| {
+                        AppError::new(
+                            ErrorCode::InvalidInput,
+                            "target release has no recorded commit_sha for pinned rollback",
+                        )
+                    })?;
+                    DeployExecMode::Build {
+                        pinned_commit_sha: Some(sha),
+                    }
+                }
+            };
+            let sha = deploy_rollback_payload_sha(
+                &locked_app,
+                target_release_id,
+                target_sha.as_deref(),
+                target_img.as_deref(),
+            );
+            let target_binding = format!("{app_id}:{target_release_id}");
+            let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+                &mut tx,
+                state,
+                ctx,
+                ACTION_DEPLOY_APP_ROLLBACK,
+                &target_binding,
+                &sha,
+                peek_totp,
+            )
+            .await?;
+            (totp, Some(audit), resolved_mode)
+        }
+        DeployGovContext::WebhookUnauthenticated => {
+            if !locked_app.auto_deploy {
+                return Err(AppError::new(
+                    ErrorCode::Unauthorized,
+                    "invalid deploy webhook credentials",
+                ));
+            }
+            if locked_app.require_approval || locked_app.is_privileged_config() {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "privileged or approval-gated deploy app cannot execute unauthenticated webhook directly",
+                ));
+            }
+            let (live_auth, _live_role) =
+                verify_active_deploy_creator_in_tx(&mut tx, ws_id, locked_app.created_by, false)
+                    .await?;
+            if live_auth.user_id != params.actor_user_id {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "deploy app creator changed concurrently during webhook enqueue",
+                ));
+            }
+            (false, None, params.mode)
         }
     };
 
+    let next_num: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(release_number), 0) + 1 \
+         FROM deploy_releases WHERE app_id = $1 AND workspace_id = $2",
+    )
+    .bind(app_id)
+    .bind(ws_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let release_id = Uuid::new_v4();
+    let (init_sha, init_img) = match &effective_mode {
+        DeployExecMode::Build { pinned_commit_sha } => (pinned_commit_sha.as_deref(), None),
+        DeployExecMode::DockerfileRollback {
+            image_tag,
+            commit_sha,
+        } => (commit_sha.as_deref(), Some(image_tag.as_str())),
+    };
+    let insert_sql = format!(
+        "INSERT INTO deploy_releases \
+         (id, workspace_id, app_id, release_number, trigger_kind, status, branch, commit_sha, \
+          image_tag, rollback_from_release_id, triggered_by) \
+         VALUES ($1,$2,$3,$4,$5,'queued',$6,$7,$8,$9,$10) RETURNING {RELEASE_SUMMARY_COLS}"
+    );
+    let row = sqlx::query(&insert_sql)
+        .bind(release_id)
+        .bind(ws_id.as_uuid())
+        .bind(app_id)
+        .bind(next_num)
+        .bind(trigger_kind_as_str(params.trigger_kind))
+        .bind(&params.branch)
+        .bind(init_sha)
+        .bind(init_img)
+        .bind(params.rollback_from_release_id)
+        .bind(params.actor_user_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let app_upd = if params.update_last_webhook_at {
+        "UPDATE deploy_apps SET last_status='queued', last_webhook_at=now(), updated_at=now() \
+         WHERE id=$1 AND workspace_id=$2"
+    } else {
+        "UPDATE deploy_apps SET last_status='queued', updated_at=now() \
+         WHERE id=$1 AND workspace_id=$2"
+    };
+    sqlx::query(app_upd)
+        .bind(app_id)
+        .bind(ws_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+
+    let dto = row_to_release_dto(&row)?;
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ws_id,
+            actor_user_id: Some(params.actor_user_id),
+            request_id: params.request_id,
+            step_up: used_totp,
+            action: params.audit_action,
+            target_type: "deploy_release",
+            target_id: &dto.id.to_string(),
+            metadata: json!({
+                "app_id": app_id,
+                "slug": &locked_app.slug,
+                "release_number": dto.release_number,
+                "trigger_kind": dto.trigger_kind,
+                "branch": &dto.branch,
+                "rollback_from_release_id": dto.rollback_from_release_id,
+            }),
+            ip_addr: params.ip_addr,
+        },
+    )
+    .await?;
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
+    tx.commit().await?;
+
+    // Disarm pre-TX1 lease guard and transfer lease ownership to detached worker + panic guard.
+    lease_guard.armed = false;
+    let _ = params.actor_role;
     tokio::spawn(run_deploy_release_task(
         DeployReleaseJob {
             state: state.clone(),
-            app: params.app,
+            app: locked_app,
             scope: params.scope,
             actor_user_id: params.actor_user_id,
-            actor_role: params.actor_role,
             request_id: params.request_id,
             ip_addr: params.ip_addr,
             release_id: dto.id,
             release_number: dto.release_number,
             trigger_kind: params.trigger_kind,
             branch: params.branch,
-            mode: params.mode,
+            mode: effective_mode,
             registry_ids: params.registry_ids,
             lease_key,
             lease_owner,
@@ -410,7 +519,7 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
             DeployBuildKind::K8sManifest => {
                 let pinned = match &job.mode {
                     DeployExecMode::Build { pinned_commit_sha } => pinned_commit_sha.clone(),
-                    DeployExecMode::DockerfileRollback { .. } => None,
+                    DeployExecMode::DockerfileRollback { commit_sha, .. } => commit_sha.clone(),
                 };
                 execute_k8s_manifest_release(&job, &materials, pinned, started).await
             }
@@ -498,7 +607,13 @@ async fn persist_deploy_terminal_outcome(
     } else {
         sqlx::query(
             "UPDATE deploy_apps SET last_status=$3, updated_at=now() \
-             WHERE id=$1 AND workspace_id=$2",
+             WHERE id=$1 AND workspace_id=$2 \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM deploy_releases r \
+                 WHERE r.app_id = deploy_apps.id \
+                   AND r.workspace_id = deploy_apps.workspace_id \
+                   AND r.status IN ('queued','building','deploying') \
+               )",
         )
         .bind(job.app.id)
         .bind(ws_id.as_uuid())

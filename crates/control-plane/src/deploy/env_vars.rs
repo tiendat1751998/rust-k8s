@@ -22,14 +22,18 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::alerts::rules::map_json_rejection;
-use crate::auth::WorkspaceRole;
+use crate::approvals::ACTION_DEPLOY_APP_MUTATE;
+use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::ok_json;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 use super::env_var_aad;
-use super::spec::load_deploy_app_for_member;
+use super::spec::{
+    consume_deploy_mandatory_gov_in_tx, deploy_env_mutate_payload_sha, load_deploy_app_for_member,
+    load_deploy_app_for_update_in_tx,
+};
 
 const fn default_true() -> bool {
     true
@@ -209,9 +213,7 @@ pub async fn list_env_vars(
     let rows = sqlx::query(
         "SELECT id, app_id, env_key, value_enc, key_version, is_secret, is_build_arg, \
                 created_at, updated_at \
-         FROM deploy_env_vars \
-         WHERE app_id = $1 AND workspace_id = $2 \
-         ORDER BY env_key ASC",
+         FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2 ORDER BY env_key ASC",
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
@@ -227,7 +229,7 @@ pub async fn list_env_vars(
     Ok(ok_json(&ctx.req_id, dtos))
 }
 
-struct PreparedEnvUpsert {
+struct NewValueEnvUpsert {
     key: String,
     value_enc: Vec<u8>,
     key_version: i16,
@@ -235,7 +237,13 @@ struct PreparedEnvUpsert {
     is_build_arg: bool,
 }
 
-/// `PUT /api/v1/deploy/apps/{id}/env` (`operator+`; `admin` if app is privileged).
+struct FlagOnlyEnvUpdate {
+    key: String,
+    is_secret: bool,
+    is_build_arg: bool,
+}
+
+/// `PUT /api/v1/deploy/apps/{id}/env` (`operator+`; `admin` + Step-Up + mandatory 4-Eyes if `require_approval`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn upsert_env_vars(
     State(state): State<AppState>,
@@ -251,15 +259,30 @@ pub async fn upsert_env_vars(
         )));
     }
     let (app, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
-    if app.is_privileged_config() {
+    if app.is_privileged_config() || app.require_approval {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
 
-    // Read existing metadata strictly in a short read TX before encryption.
-    let existing_map: HashMap<String, (Vec<u8>, i16, bool, bool)> = {
+    let target_binding = id.to_string();
+    let peek_totp = if app.require_approval {
+        StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
+        )
+        .await?
+        .used_totp
+    } else {
+        false
+    };
+
+    // Short read TX solely to validate flag-only updates against existing plaintext (when is_build_arg=true).
+    let existing_snapshot: HashMap<String, (Vec<u8>, bool)> = {
         let mut read_tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
         let rows = sqlx::query(
-            "SELECT env_key, value_enc, key_version, is_secret, is_build_arg \
+            "SELECT env_key, value_enc, is_secret \
              FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2",
         )
         .bind(id)
@@ -271,23 +294,17 @@ pub async fn upsert_env_vars(
         for r in rows {
             map.insert(
                 r.try_get("env_key")?,
-                (
-                    r.try_get("value_enc")?,
-                    r.try_get("key_version")?,
-                    r.try_get("is_secret")?,
-                    r.try_get("is_build_arg")?,
-                ),
+                (r.try_get("value_enc")?, r.try_get("is_secret")?),
             );
         }
         map
     };
 
+    // All EnvelopeCipher v2 crypto runs strictly outside the write TX.
     let mut seen = HashSet::with_capacity(req.entries.len());
-    let mut prepared = Vec::with_capacity(req.entries.len());
-    let mut projected_flags: HashMap<String, bool> = existing_map
-        .iter()
-        .map(|(k, (_, _, _, is_ba))| (k.clone(), *is_ba))
-        .collect();
+    let mut new_upserts = Vec::new();
+    let mut flag_updates = Vec::new();
+    let mut sorted_keys = Vec::with_capacity(req.entries.len());
 
     for entry in &req.entries {
         let key = entry.key.trim().to_owned();
@@ -299,7 +316,8 @@ pub async fn upsert_env_vars(
                 "secret environment variables cannot be marked as is_build_arg",
             ));
         }
-        let (value_enc, key_version) = match &entry.value {
+        sorted_keys.push(key.clone());
+        match &entry.value {
             Some(secret_val) => {
                 let raw = secret_val.expose_secret();
                 validate_deploy_env_entry(&key, raw, entry.is_secret, entry.is_build_arg)?;
@@ -307,10 +325,16 @@ pub async fn upsert_env_vars(
                     .crypto
                     .encrypt(ctx.ws.workspace_id, &env_var_aad(id, &key), raw.as_bytes())
                     .await?;
-                (sealed.ciphertext, sealed.key_version)
+                new_upserts.push(NewValueEnvUpsert {
+                    key,
+                    value_enc: sealed.ciphertext,
+                    key_version: sealed.key_version,
+                    is_secret: entry.is_secret,
+                    is_build_arg: entry.is_build_arg,
+                });
             }
             None => {
-                let Some((old_enc, old_ver, old_secret, _)) = existing_map.get(&key) else {
+                let Some((old_enc, old_secret)) = existing_snapshot.get(&key) else {
                     return Err(bad_in(format!(
                         "env variable '{key}' requires a value on creation"
                     )));
@@ -334,38 +358,51 @@ pub async fn upsert_env_vars(
                     })?;
                     validate_deploy_env_entry(&key, &text, false, true)?;
                 }
-                (old_enc.clone(), *old_ver)
+                flag_updates.push(FlagOnlyEnvUpdate {
+                    key,
+                    is_secret: entry.is_secret,
+                    is_build_arg: entry.is_build_arg,
+                });
             }
-        };
-        projected_flags.insert(key.clone(), entry.is_build_arg);
-        prepared.push(PreparedEnvUpsert {
-            key,
-            value_enc,
-            key_version,
-            is_secret: entry.is_secret,
-            is_build_arg: entry.is_build_arg,
-        });
+        }
     }
+    sorted_keys.sort();
 
-    if projected_flags.len() > MAX_DEPLOY_ENV_VARS {
-        return Err(bad_in(format!(
-            "app env variables would exceed max {MAX_DEPLOY_ENV_VARS}"
-        )));
-    }
-    let build_arg_count = projected_flags.values().filter(|&&v| v).count();
-    if build_arg_count > MAX_DEPLOY_BUILD_ARGS {
-        return Err(bad_in(format!(
-            "app build_args would exceed max {MAX_DEPLOY_BUILD_ARGS}"
-        )));
-    }
-
-    let audited_keys: Vec<String> = prepared.iter().map(|p| p.key.clone()).collect();
+    // Write TX: lock parent deploy_apps FOR UPDATE, re-verify governance, apply batched UNNEST upserts.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    for item in &prepared {
+    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    if locked_app.is_privileged_config() || locked_app.require_approval {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
+    let (used_totp, approval_audit) = if locked_app.require_approval {
+        let sha = deploy_env_mutate_payload_sha(id, &sorted_keys, "upsert");
+        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            ACTION_DEPLOY_APP_MUTATE,
+            &target_binding,
+            &sha,
+            peek_totp,
+        )
+        .await?;
+        (totp, Some(audit))
+    } else {
+        (false, None)
+    };
+
+    if !new_upserts.is_empty() {
+        let keys: Vec<String> = new_upserts.iter().map(|i| i.key.clone()).collect();
+        let vals: Vec<Vec<u8>> = new_upserts.iter().map(|i| i.value_enc.clone()).collect();
+        let vers: Vec<i16> = new_upserts.iter().map(|i| i.key_version).collect();
+        let secs: Vec<bool> = new_upserts.iter().map(|i| i.is_secret).collect();
+        let bas: Vec<bool> = new_upserts.iter().map(|i| i.is_build_arg).collect();
         sqlx::query(
             "INSERT INTO deploy_env_vars \
              (workspace_id, app_id, env_key, value_enc, key_version, is_secret, is_build_arg) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             SELECT $1, $2, u.k, u.v, u.kv, u.sec, u.ba \
+             FROM UNNEST($3::text[], $4::bytea[], $5::int2[], $6::bool[], $7::bool[]) \
+               AS u(k, v, kv, sec, ba) \
              ON CONFLICT (app_id, env_key) DO UPDATE SET \
                value_enc = EXCLUDED.value_enc, \
                key_version = EXCLUDED.key_version, \
@@ -375,13 +412,82 @@ pub async fn upsert_env_vars(
         )
         .bind(ctx.ws.workspace_id.as_uuid())
         .bind(id)
-        .bind(&item.key)
-        .bind(&item.value_enc)
-        .bind(item.key_version)
-        .bind(item.is_secret)
-        .bind(item.is_build_arg)
+        .bind(&keys)
+        .bind(&vals)
+        .bind(&vers)
+        .bind(&secs)
+        .bind(&bas)
         .execute(&mut *tx)
         .await?;
+    }
+
+    if !flag_updates.is_empty() {
+        let locked_existing: HashMap<String, bool> = sqlx::query(
+            "SELECT env_key, is_secret FROM deploy_env_vars \
+             WHERE app_id = $1 AND workspace_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok((
+                r.try_get::<String, _>("env_key")?,
+                r.try_get::<bool, _>("is_secret")?,
+            ))
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+
+        for item in &flag_updates {
+            let Some(&cur_sec) = locked_existing.get(&item.key) else {
+                return Err(bad_in(format!(
+                    "env variable '{}' requires a value on creation",
+                    item.key
+                )));
+            };
+            if cur_sec && !item.is_secret {
+                return Err(bad_in(format!(
+                    "cannot convert secret env variable '{}' to non-secret without supplying a new value",
+                    item.key
+                )));
+            }
+        }
+        let f_keys: Vec<String> = flag_updates.iter().map(|i| i.key.clone()).collect();
+        let f_secs: Vec<bool> = flag_updates.iter().map(|i| i.is_secret).collect();
+        let f_bas: Vec<bool> = flag_updates.iter().map(|i| i.is_build_arg).collect();
+        sqlx::query(
+            "UPDATE deploy_env_vars d \
+             SET is_secret = u.sec, is_build_arg = u.ba, updated_at = now() \
+             FROM UNNEST($3::text[], $4::bool[], $5::bool[]) AS u(k, sec, ba) \
+             WHERE d.workspace_id = $1 AND d.app_id = $2 AND d.env_key = u.k",
+        )
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .bind(id)
+        .bind(&f_keys)
+        .bind(&f_secs)
+        .bind(&f_bas)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let (total_vars, total_build_args): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE is_build_arg)::bigint \
+         FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.ws.workspace_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    if total_vars > i64::try_from(MAX_DEPLOY_ENV_VARS).unwrap_or(i64::MAX) {
+        return Err(bad_in(format!(
+            "app env variables would exceed max {MAX_DEPLOY_ENV_VARS}"
+        )));
+    }
+    if total_build_args > i64::try_from(MAX_DEPLOY_BUILD_ARGS).unwrap_or(i64::MAX) {
+        return Err(bad_in(format!(
+            "app build_args would exceed max {MAX_DEPLOY_BUILD_ARGS}"
+        )));
     }
 
     record_audit_event(
@@ -391,26 +497,29 @@ pub async fn upsert_env_vars(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: false,
+            step_up: used_totp,
             action: "deploy.env.updated",
             target_type: "deploy_app",
-            target_id: &id.to_string(),
+            target_id: &target_binding,
             metadata: json!({
-                "slug": app.slug,
-                "keys": audited_keys,
-                "count": audited_keys.len(),
+                "slug": locked_app.slug,
+                "keys": sorted_keys,
+                "count": sorted_keys.len(),
             }),
             ip_addr: ctx.ip_addr,
         },
     )
     .await?;
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
 
     let rows = sqlx::query(
         "SELECT id, app_id, env_key, value_enc, key_version, is_secret, is_build_arg, \
                 created_at, updated_at \
-         FROM deploy_env_vars \
-         WHERE app_id = $1 AND workspace_id = $2 \
-         ORDER BY env_key ASC",
+         FROM deploy_env_vars WHERE app_id = $1 AND workspace_id = $2 ORDER BY env_key ASC",
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
@@ -426,7 +535,7 @@ pub async fn upsert_env_vars(
     Ok(ok_json(&ctx.req_id, dtos))
 }
 
-/// `DELETE /api/v1/deploy/apps/{id}/env/{key}` (`operator+`; `admin` if app is privileged).
+/// `DELETE /api/v1/deploy/apps/{id}/env/{key}` (`operator+`; `admin` + Step-Up + mandatory 4-Eyes if `require_approval`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id, env_key = %key))]
 pub async fn delete_env_var(
     State(state): State<AppState>,
@@ -435,19 +544,55 @@ pub async fn delete_env_var(
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
     let (app, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
-    if app.is_privileged_config() {
+    if app.is_privileged_config() || app.require_approval {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
 
+    let clean_key = key.trim().to_owned();
+    let target_binding = id.to_string();
+    let peek_totp = if app.require_approval {
+        StepUpVerified::peek_with_governance(
+            &state,
+            &ctx.headers,
+            &ctx.auth,
+            ctx.ws,
+            Some((ACTION_DEPLOY_APP_MUTATE, &target_binding)),
+        )
+        .await?
+        .used_totp
+    } else {
+        false
+    };
+
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked_app = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    if locked_app.is_privileged_config() || locked_app.require_approval {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
+    let (used_totp, approval_audit) = if locked_app.require_approval {
+        let sha = deploy_env_mutate_payload_sha(id, std::slice::from_ref(&clean_key), "delete");
+        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            ACTION_DEPLOY_APP_MUTATE,
+            &target_binding,
+            &sha,
+            peek_totp,
+        )
+        .await?;
+        (totp, Some(audit))
+    } else {
+        (false, None)
+    };
+
     let deleted: Option<Uuid> = sqlx::query_scalar(
         "DELETE FROM deploy_env_vars \
-         WHERE app_id = $1 AND workspace_id = $2 AND env_key = $3 \
-         RETURNING id",
+         WHERE app_id = $1 AND workspace_id = $2 AND env_key = $3 RETURNING id",
     )
     .bind(id)
     .bind(ctx.ws.workspace_id.as_uuid())
-    .bind(key.trim())
+    .bind(&clean_key)
     .fetch_optional(&mut *tx)
     .await?;
     if deleted.is_none() {
@@ -464,20 +609,25 @@ pub async fn delete_env_var(
             workspace_id: ctx.ws.workspace_id,
             actor_user_id: Some(ctx.auth.user_id),
             request_id: ctx.req_id.as_uuid(),
-            step_up: false,
+            step_up: used_totp,
             action: "deploy.env.deleted",
             target_type: "deploy_app",
-            target_id: &id.to_string(),
-            metadata: json!({ "slug": app.slug, "env_key": key.trim() }),
+            target_id: &target_binding,
+            metadata: json!({ "slug": locked_app.slug, "env_key": &clean_key }),
             ip_addr: ctx.ip_addr,
         },
     )
     .await?;
+    if let Some(audit) = approval_audit {
+        audit
+            .record(&mut tx, state.audit_chain_key.as_bytes())
+            .await?;
+    }
     tx.commit().await?;
 
     Ok(ok_json(
         &ctx.req_id,
-        json!({ "deleted": true, "app_id": id, "env_key": key.trim() }),
+        json!({ "deleted": true, "app_id": id, "env_key": clean_key }),
     ))
 }
 

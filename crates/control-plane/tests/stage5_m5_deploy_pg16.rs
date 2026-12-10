@@ -23,7 +23,7 @@ use control_plane::AppState;
 use control_plane::EphemeralTokenPayload;
 use control_plane::approvals::{
     ACTION_DEPLOY_APP_DELETE, ACTION_DEPLOY_APP_MUTATE, ACTION_DEPLOY_APP_ROLLBACK,
-    X_APPROVAL_REQUEST_ID_HEADER,
+    ACTION_DEPLOY_APP_TRIGGER, X_APPROVAL_REQUEST_ID_HEADER,
 };
 use control_plane::auth::jwt::sign_access_token;
 use control_plane::auth::rbac::{
@@ -59,6 +59,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const SHA_V1: &str = "1111111111111111111111111111111111111111";
 const SHA_V2: &str = "2222222222222222222222222222222222222222";
+const SHA_CLUSTER_RB: &str = "3333333333333333333333333333333333333333";
+const SHA_WRONG_NS: &str = "4444444444444444444444444444444444444444";
 
 struct TempDirGuard(PathBuf);
 
@@ -147,10 +149,16 @@ use std::path::Path;
 fn write_repo_files(dest: &Path, sha: &str) {{
     fs::create_dir_all(dest.join("deploy")).unwrap();
     fs::write(dest.join("Dockerfile"), "FROM alpine:3.20\nEXPOSE 8080\n").unwrap();
-    let ver = if sha.starts_with("1111") {{ "v1" }} else {{ "v2" }};
-    let manifest = format!(
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web-cfg\n  namespace: default\ndata:\n  release: {{ver}}\n  commit: {{sha}}\n"
-    );
+    let manifest = if sha.starts_with("3333") {{
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: bad-crb\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\nsubjects: []\n".to_owned()
+    }} else if sha.starts_with("4444") {{
+        format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: bad-ns-cfg\n  namespace: other-ns\ndata:\n  commit: {{sha}}\n")
+    }} else {{
+        let ver = if sha.starts_with("1111") {{ "v1" }} else {{ "v2" }};
+        format!(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web-cfg\n  namespace: default\ndata:\n  release: {{ver}}\n  commit: {{sha}}\n"
+        )
+    }};
     fs::write(dest.join("deploy").join("manifest.yaml"), manifest).unwrap();
     fs::write(dest.join(".test_sha"), sha).unwrap();
 }}
@@ -528,6 +536,26 @@ async fn create_session_jwt(
     .await
     .unwrap();
     sign_access_token(&state.jwt_keys, user_id, false, Some(sid)).unwrap()
+}
+
+async fn create_api_key_token(pool: &PgPool, user_id: UserId, ws_id: WorkspaceId) -> String {
+    let raw = generate_opaque_token("k8s_");
+    let hash = common::sha256_hex(raw.as_bytes());
+    let exp = Utc::now() + ChronoDuration::hours(1);
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id, user_id, workspace_id, token_kind, token_hash, max_role, expires_at) \
+         VALUES ($1, $2, $3, 'api_key', $4, 'admin', $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id.as_uuid())
+    .bind(ws_id.as_uuid())
+    .bind(hash)
+    .bind(exp)
+    .execute(pool)
+    .await
+    .unwrap();
+    raw
 }
 
 async fn mint_bound_step_up(
@@ -980,17 +1008,80 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
             assert_eq!(rel2_done["commit_sha"], SHA_V2);
 
             // =========================================================================
-            // CLASS 1: 1-Click Dockerfile Rollback (zero git re-clone, reuses rel1 image_tag!)
+            // CLASS 1 + 2: 1-Click Dockerfile Rollback (default team_four_eyes 403 w/o ticket,
+            //              failed rolled_back target -> 400, valid rollback updates last_commit_sha!)
             // =========================================================================
-            let git_lines_before_rb = fs::read_to_string(&git_log).unwrap_or_default().lines().count();
+            // Default team_four_eyes workspace (`settings = '{}'`) MUST block rollback without 2nd-Admin ticket!
             let rb_binding = format!("{app_id}:{rel1_id}");
+            let rb_stp_no_4e =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_ROLLBACK, &rb_binding).await;
+            let (st_rb_no4e, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{app_id}/rollback/{rel1_id}"),
+                    &jwt_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, rb_stp_no_4e)],
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_rb_no4e,
+                StatusCode::FORBIDDEN,
+                "default team_four_eyes (settings={{}}) must block rollback without 4-Eyes ticket"
+            );
+
+            // Rollback targeting a `rolled_back` (failed auto-rollback) release MUST fail 400 INVALID_INPUT!
+            let failed_rb_rel_id = Uuid::new_v4();
+            {
+                let mut tx_a = begin_workspace_tx(&app_pool, ws_a).await.unwrap();
+                sqlx::query(
+                    "INSERT INTO deploy_releases \
+                     (id, workspace_id, app_id, release_number, trigger_kind, status, branch, commit_sha, image_tag, finished_at) \
+                     VALUES ($1, $2, $3, 888, 'manual', 'rolled_back', 'main', $4, $5, now())",
+                )
+                .bind(failed_rb_rel_id)
+                .bind(ws_a.as_uuid())
+                .bind(Uuid::parse_str(&app_id).unwrap())
+                .bind(SHA_V1)
+                .bind(&expected_img1)
+                .execute(&mut *tx_a)
+                .await
+                .unwrap();
+                tx_a.commit().await.unwrap();
+            }
+            let (st_rb_bad_target, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{app_id}/rollback/{failed_rb_rel_id}"),
+                    &jwt_a1,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(
+                st_rb_bad_target,
+                StatusCode::BAD_REQUEST,
+                "rollback to `rolled_back` failed release must return 400 INVALID_INPUT"
+            );
+
+            let git_lines_before_rb = fs::read_to_string(&git_log).unwrap_or_default().lines().count();
             let rb_approval = api
                 .approve_four_eyes(
                     &jwt_a1,
                     &jwt_a2,
                     ACTION_DEPLOY_APP_ROLLBACK,
                     &rb_binding,
-                    json!({ "app_id": app_id, "rollback_from_release_id": rel1_id }),
+                    json!({
+                        "app_id": app_id,
+                        "release_id": rel1_id,
+                        "commit_sha": SHA_V1,
+                        "image_tag": expected_img1,
+                        "build_kind": "dockerfile",
+                        "node_id": node_id,
+                        "cluster_id": null,
+                        "k8s_namespace": null,
+                        "allow_bind_mounts": false,
+                    }),
                 )
                 .await;
             let rb_stp = mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_ROLLBACK, &rb_binding).await;
@@ -1012,6 +1103,11 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
             assert_eq!(rel3_done["status"], "succeeded", "rollback outcome: {rel3_done}");
             assert_eq!(rel3_done["trigger_kind"], "rollback");
             assert_eq!(rel3_done["image_tag"], expected_img1);
+            assert_eq!(rel3_done["commit_sha"], SHA_V1, "Dockerfile rollback must carry target commit_sha");
+            let (_, app_after_rb) = api
+                .call(reqwest::Method::GET, &format!("/api/v1/deploy/apps/{app_id}"), &jwt_vw, vec![], None)
+                .await;
+            assert_eq!(app_after_rb["data"]["last_commit_sha"], SHA_V1, "deploy_apps.last_commit_sha must match rolled-back SHA");
             let git_lines_after_rb = fs::read_to_string(&git_log).unwrap_or_default().lines().count();
             assert_eq!(git_lines_before_rb, git_lines_after_rb, "Dockerfile rollback must NOT re-clone git");
             {
@@ -1079,6 +1175,23 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
             assert_eq!(dup_wh.status(), StatusCode::OK);
             let dup_json: Value = dup_wh.json().await.unwrap();
             assert_eq!(dup_json["data"]["status"], "duplicate_ignored");
+
+            // Replay with identical signed payload & MUTATED X-GitHub-Delivery MUST also be deduplicated!
+            let mutated_dup_wh = api
+                .http
+                .post(&wh_url)
+                .header("x-hub-signature-256", &sig)
+                .header("x-github-delivery", "deliv-m5-mutated-replay-999")
+                .body(push_body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mutated_dup_wh.status(), StatusCode::OK);
+            let mutated_dup_json: Value = mutated_dup_wh.json().await.unwrap();
+            assert_eq!(
+                mutated_dup_json["data"]["status"], "duplicate_ignored",
+                "mutated X-GitHub-Delivery replay must be deduplicated via keyed MAC digest"
+            );
 
             let wh_done = poll_release_terminal(&api, &jwt_vw, &app_id, &wh_rel_id).await;
             assert_eq!(wh_done["status"], "succeeded");
@@ -1204,7 +1317,17 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                     &jwt_a2,
                     ACTION_DEPLOY_APP_ROLLBACK,
                     &krb_binding,
-                    json!({ "app_id": kapp_id, "rollback_from_release_id": krel1_id }),
+                    json!({
+                        "app_id": kapp_id,
+                        "release_id": krel1_id,
+                        "commit_sha": SHA_V1,
+                        "image_tag": null,
+                        "build_kind": "k8s_manifest",
+                        "node_id": node_id,
+                        "cluster_id": cluster_id,
+                        "k8s_namespace": "default",
+                        "allow_bind_mounts": false,
+                    }),
                 )
                 .await;
             let krb_stp = mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_ROLLBACK, &krb_binding).await;
@@ -1225,6 +1348,236 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
             let krel3_done = poll_release_terminal(&api, &jwt_vw, &kapp_id, &krel3_id).await;
             assert_eq!(krel3_done["status"], "succeeded");
             assert_eq!(krel3_done["commit_sha"], SHA_V1, "k8s rollback must redeploy pinned v1 commit_sha");
+
+            // CLASS 2: k8s_manifest scope lockdown — reject ClusterRoleBinding & cross-namespace docs!
+            let applied_before_bad = k8s_state.applied_objects.lock().unwrap().len();
+            let (st_crb, crb_rel) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{kapp_id}/deploy"),
+                    &jwt_op,
+                    vec![],
+                    Some(json!({ "commit_sha": SHA_CLUSTER_RB })),
+                )
+                .await;
+            assert_eq!(st_crb, StatusCode::ACCEPTED);
+            let crb_done = poll_release_terminal(
+                &api,
+                &jwt_vw,
+                &kapp_id,
+                crb_rel["data"]["id"].as_str().unwrap(),
+            )
+            .await;
+            assert_eq!(crb_done["status"], "failed", "ClusterRoleBinding must fail: {crb_done}");
+            assert!(
+                crb_done["error_message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("cluster-scoped"),
+                "expected cluster-scoped rejection: {crb_done}"
+            );
+
+            let (st_wns, wns_rel) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{kapp_id}/deploy"),
+                    &jwt_op,
+                    vec![],
+                    Some(json!({ "commit_sha": SHA_WRONG_NS })),
+                )
+                .await;
+            assert_eq!(st_wns, StatusCode::ACCEPTED);
+            let wns_done = poll_release_terminal(
+                &api,
+                &jwt_vw,
+                &kapp_id,
+                wns_rel["data"]["id"].as_str().unwrap(),
+            )
+            .await;
+            assert_eq!(wns_done["status"], "failed", "cross-namespace manifest must fail: {wns_done}");
+            assert!(
+                wns_done["error_message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("other-ns"),
+                "expected namespace mismatch rejection: {wns_done}"
+            );
+            assert_eq!(
+                k8s_state.applied_objects.lock().unwrap().len(),
+                applied_before_bad,
+                "forbidden k8s manifests must never reach K8s SSA"
+            );
+
+            // =========================================================================
+            // CLASS 2: `require_approval=true` Protection, Webhook -> Approve -> Consume Ticket,
+            //          Default team_four_eyes Enforcement & solo_devops API-Key Non-Bypass
+            // =========================================================================
+            let (st_gc, gov_resp) = api
+                .call(
+                    reqwest::Method::POST,
+                    "/api/v1/deploy/apps",
+                    &jwt_a1,
+                    vec![],
+                    Some(json!({
+                        "name": "Gov Protected App",
+                        "slug": "gov-app",
+                        "build_kind": "dockerfile",
+                        "node_id": node_id,
+                        "repo_url": "https://git.example.com/acme/gov-app.git",
+                        "branch": "main",
+                        "auto_deploy": true,
+                        "require_approval": true,
+                    })),
+                )
+                .await;
+            assert_eq!(st_gc, StatusCode::CREATED, "create gov app: {gov_resp}");
+            let gov_id = gov_resp["data"]["id"].as_str().unwrap().to_owned();
+            let gov_wh_secret = gov_resp["data"]["webhook_secret"].as_str().unwrap().to_owned();
+
+            // Operator attempting to downgrade require_approval: true -> false -> 403!
+            let (st_op_down, _) = api
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/deploy/apps/{gov_id}"),
+                    &jwt_op,
+                    vec![],
+                    Some(json!({ "require_approval": false })),
+                )
+                .await;
+            assert_eq!(
+                st_op_down,
+                StatusCode::FORBIDDEN,
+                "Operator must be 403 downgrading require_approval=true app"
+            );
+
+            // Operator attempting PUT /env on require_approval=true app -> 403!
+            let (st_op_env, _) = api
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/api/v1/deploy/apps/{gov_id}/env"),
+                    &jwt_op,
+                    vec![],
+                    Some(json!({
+                        "entries": [{ "key": "INJECT", "value": "evil", "is_secret": false, "is_build_arg": false }]
+                    })),
+                )
+                .await;
+            assert_eq!(
+                st_op_env,
+                StatusCode::FORBIDDEN,
+                "Operator must be 403 mutating env vars on require_approval=true app"
+            );
+
+            // Default team_four_eyes Admin omitting X-Approval-Request-Id on gov_app deploy -> 403!
+            let gov_stp_no4e =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_TRIGGER, &gov_id).await;
+            let (st_gov_no4e, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{gov_id}/deploy"),
+                    &jwt_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, gov_stp_no4e)],
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(
+                st_gov_no4e,
+                StatusCode::FORBIDDEN,
+                "default team_four_eyes must block require_approval deploy without ticket"
+            );
+
+            // Webhook on require_approval=true app -> 202 approval_pending (returns branch + commit_sha)
+            // -> 2nd Admin approves -> POST /deploy consumes webhook-queued ticket -> 202 -> succeeded!
+            let gov_wh_body =
+                serde_json::to_vec(&json!({ "ref": "refs/heads/main", "after": SHA_V2 })).unwrap();
+            let gov_wh_resp = api
+                .http
+                .post(format!("{}/api/v1/deploy/webhooks/{ws_a}/{gov_id}", api.base))
+                .header(
+                    "x-hub-signature-256",
+                    github_sig_header(&gov_wh_secret, &gov_wh_body),
+                )
+                .header("x-github-delivery", "deliv-gov-001")
+                .body(gov_wh_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(gov_wh_resp.status(), StatusCode::ACCEPTED);
+            let gov_wh_json: Value = gov_wh_resp.json().await.unwrap();
+            assert_eq!(gov_wh_json["data"]["status"], "approval_pending");
+            assert_eq!(gov_wh_json["data"]["branch"], "main");
+            assert_eq!(gov_wh_json["data"]["commit_sha"], SHA_V2);
+            let wh_ap_id = gov_wh_json["data"]["approval_request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let (st_ap_ok, ap_ok) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/approvals/{wh_ap_id}/approve"),
+                    &jwt_a2,
+                    vec![],
+                    None,
+                )
+                .await;
+            assert_eq!(st_ap_ok, StatusCode::OK, "2nd Admin approve webhook ticket: {ap_ok}");
+
+            let gov_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_TRIGGER, &gov_id).await;
+            let (st_gov_dep, gov_dep_resp) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{gov_id}/deploy"),
+                    &jwt_a1,
+                    vec![
+                        (X_STEP_UP_TOKEN_HEADER, gov_stp),
+                        (X_APPROVAL_REQUEST_ID_HEADER, wh_ap_id),
+                    ],
+                    Some(json!({ "branch": "main", "commit_sha": SHA_V2 })),
+                )
+                .await;
+            assert_eq!(
+                st_gov_dep,
+                StatusCode::ACCEPTED,
+                "POST /deploy must consume webhook approval ticket: {gov_dep_resp}"
+            );
+            let gov_rel_id = gov_dep_resp["data"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                poll_release_terminal(&api, &jwt_vw, &gov_id, &gov_rel_id).await["status"],
+                "succeeded"
+            );
+
+            // Switch ws_a temporarily to solo_devops: real API key (`token_kind = 'api_key'`, `session_id = None`)
+            // MUST NOT bypass 4-Eyes on gov_app deploy, then restore team_four_eyes!
+            sqlx::query("UPDATE workspaces SET governance_mode = 'solo_devops' WHERE id = $1")
+                .bind(ws_a.as_uuid())
+                .execute(&mig_pool)
+                .await
+                .unwrap();
+            let api_key_a1 = create_api_key_token(&mig_pool, admin1, ws_a).await;
+            let api_key_stp =
+                mint_bound_step_up(&state, admin1, ws_a, ACTION_DEPLOY_APP_TRIGGER, &gov_id).await;
+            let (st_apikey_forb, _) = api
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/v1/deploy/apps/{gov_id}/deploy"),
+                    &api_key_a1,
+                    vec![(X_STEP_UP_TOKEN_HEADER, api_key_stp)],
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(
+                st_apikey_forb,
+                StatusCode::FORBIDDEN,
+                "real API key must NOT bypass 4-Eyes in solo_devops"
+            );
+            sqlx::query("UPDATE workspaces SET governance_mode = 'team_four_eyes' WHERE id = $1")
+                .bind(ws_a.as_uuid())
+                .execute(&mig_pool)
+                .await
+                .unwrap();
 
             // Disabled auto_deploy on kapp -> webhook returns uniform 401!
             let kwh_secret = kapp_resp["data"]["webhook_secret"].as_str().unwrap();

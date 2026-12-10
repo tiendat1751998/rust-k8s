@@ -23,18 +23,20 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
 use crate::workloads::rbac_scope::{
-    RequestAuditCtx, consume_governance_gates_on_tx, load_allowed_node_ids, load_member_rbac_scope,
+    RequestAuditCtx, load_allowed_node_ids, load_member_rbac_scope,
 };
 
 use super::spec::{
-    DEFAULT_BRANCH, DEFAULT_CONTEXT_DIR, DEPLOY_APP_COLS, RawAppSpec, app_visible_to_scope, bad_in,
-    check_app_member_scope, generate_webhook_secret_hex, load_deploy_app_for_member,
-    map_unique_err, normalize_app_spec, not_found, row_to_app_dto, validate_optional_deploy_token,
+    DEFAULT_BRANCH, DEFAULT_CONTEXT_DIR, DEPLOY_APP_COLS, NormalizedAppSpec, RawAppSpec,
+    app_visible_to_scope, bad_in, check_app_member_scope, consume_deploy_mandatory_gov_in_tx,
+    deploy_app_create_payload_sha, deploy_app_update_payload_sha, generate_webhook_secret_hex,
+    load_deploy_app_for_member, load_deploy_app_for_update_in_tx, map_unique_err,
+    normalize_app_spec, not_found, row_to_app_dto, validate_optional_deploy_token,
     verify_targets_exist_in_tx,
 };
 use super::{
-    CreateDeployAppRequest, ListDeployAppsQuery, UpdateDeployAppRequest, build_kind_as_str,
-    deploy_token_aad, webhook_secret_aad,
+    CreateDeployAppRequest, DeployAppDto, ListDeployAppsQuery, UpdateDeployAppRequest,
+    build_kind_as_str, deploy_token_aad, webhook_secret_aad,
 };
 
 struct AppAuditFinalize<'a> {
@@ -74,6 +76,68 @@ async fn finalize_app_tx(
     }
     tx.commit().await?;
     Ok(())
+}
+
+fn normalize_update_spec(
+    state: &AppState,
+    existing: &DeployAppDto,
+    req: &UpdateDeployAppRequest,
+) -> Result<NormalizedAppSpec, AppError> {
+    normalize_app_spec(
+        state,
+        &RawAppSpec {
+            name: req.name.as_deref().unwrap_or(&existing.name),
+            slug: &existing.slug,
+            build_kind: existing.build_kind,
+            node_id: req.node_id.or(existing.node_id),
+            cluster_id: req.cluster_id.or(existing.cluster_id),
+            k8s_namespace: req
+                .k8s_namespace
+                .as_deref()
+                .or(existing.k8s_namespace.as_deref()),
+            repo_url: req.repo_url.as_deref().unwrap_or(&existing.repo_url),
+            branch: req.branch.as_deref().unwrap_or(&existing.branch),
+            git_username: (!req.clear_git_username)
+                .then(|| {
+                    req.git_username
+                        .as_deref()
+                        .or(existing.git_username.as_deref())
+                })
+                .flatten(),
+            dockerfile_path: req
+                .dockerfile_path
+                .as_deref()
+                .or(existing.dockerfile_path.as_deref()),
+            compose_path: req
+                .compose_path
+                .as_deref()
+                .or(existing.compose_path.as_deref()),
+            manifest_path: req
+                .manifest_path
+                .as_deref()
+                .or(existing.manifest_path.as_deref()),
+            build_context_dir: req
+                .build_context_dir
+                .as_deref()
+                .unwrap_or(&existing.build_context_dir),
+            target_port: (!req.clear_ports)
+                .then(|| req.target_port.or(existing.target_port))
+                .flatten(),
+            host_port: (!req.clear_ports)
+                .then(|| req.host_port.or(existing.host_port))
+                .flatten(),
+            public_domain: (!req.clear_public_domain)
+                .then(|| {
+                    req.public_domain
+                        .as_deref()
+                        .or(existing.public_domain.as_deref())
+                })
+                .flatten(),
+            allow_bind_mounts: req.allow_bind_mounts.unwrap_or(existing.allow_bind_mounts),
+            auto_deploy: req.auto_deploy.unwrap_or(existing.auto_deploy),
+            require_approval: req.require_approval.unwrap_or(existing.require_approval),
+        },
+    )
 }
 
 /// `GET /api/v1/deploy/apps` (`viewer+`, keyset paginated `limit <= 100`, `MemberRbacScope` filtered).
@@ -166,7 +230,7 @@ pub async fn get_app(
     Ok(ok_json(&ctx.req_id, dto))
 }
 
-/// `POST /api/v1/deploy/apps` (`operator+`; `admin` + Step-Up/4-Eyes if privileged).
+/// `POST /api/v1/deploy/apps` (`operator+`; `admin` + Step-Up + mandatory 4-Eyes if privileged).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
 pub async fn create_app(
     State(state): State<AppState>,
@@ -299,20 +363,18 @@ pub async fn create_app(
         .map_err(map_unique_err)?;
 
     let (used_totp, approval_audit) = if spec.is_privileged() {
-        let sha = canonical_payload_sha256(&json!({
-            "slug": &spec.slug, "build_kind": build_kind_as_str(spec.build_kind),
-            "allow_bind_mounts": spec.allow_bind_mounts, "k8s_namespace": &spec.k8s_namespace,
-        }));
-        consume_governance_gates_on_tx(
+        let sha = deploy_app_create_payload_sha(&spec);
+        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
             &mut tx,
             &state,
             &ctx,
             ACTION_DEPLOY_APP_MUTATE,
             &spec.slug,
-            Some((ACTION_DEPLOY_APP_MUTATE, &sha)),
+            &sha,
             peek_totp,
         )
-        .await?
+        .await?;
+        (totp, Some(audit))
     } else {
         (false, None)
     };
@@ -340,7 +402,7 @@ pub async fn create_app(
     Ok((StatusCode::CREATED, ok_json(&ctx.req_id, dto)))
 }
 
-/// `PUT /api/v1/deploy/apps/{id}` (`operator+`; `admin` + Step-Up/4-Eyes if privileged).
+/// `PUT /api/v1/deploy/apps/{id}` (`operator+`; `admin` + Step-Up + mandatory 4-Eyes if privileged or `require_approval`).
 #[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn update_app(
     State(state): State<AppState>,
@@ -360,79 +422,25 @@ pub async fn update_app(
     }
     let token_raw = validate_optional_deploy_token(req.deploy_token.as_ref())?;
     let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let pre_spec = normalize_update_spec(&state, &existing, &req)?;
 
-    let spec = normalize_app_spec(
-        &state,
-        &RawAppSpec {
-            name: req.name.as_deref().unwrap_or(&existing.name),
-            slug: &existing.slug,
-            build_kind: existing.build_kind,
-            node_id: req.node_id.or(existing.node_id),
-            cluster_id: req.cluster_id.or(existing.cluster_id),
-            k8s_namespace: req
-                .k8s_namespace
-                .as_deref()
-                .or(existing.k8s_namespace.as_deref()),
-            repo_url: req.repo_url.as_deref().unwrap_or(&existing.repo_url),
-            branch: req.branch.as_deref().unwrap_or(&existing.branch),
-            git_username: (!req.clear_git_username)
-                .then(|| {
-                    req.git_username
-                        .as_deref()
-                        .or(existing.git_username.as_deref())
-                })
-                .flatten(),
-            dockerfile_path: req
-                .dockerfile_path
-                .as_deref()
-                .or(existing.dockerfile_path.as_deref()),
-            compose_path: req
-                .compose_path
-                .as_deref()
-                .or(existing.compose_path.as_deref()),
-            manifest_path: req
-                .manifest_path
-                .as_deref()
-                .or(existing.manifest_path.as_deref()),
-            build_context_dir: req
-                .build_context_dir
-                .as_deref()
-                .unwrap_or(&existing.build_context_dir),
-            target_port: (!req.clear_ports)
-                .then(|| req.target_port.or(existing.target_port))
-                .flatten(),
-            host_port: (!req.clear_ports)
-                .then(|| req.host_port.or(existing.host_port))
-                .flatten(),
-            public_domain: (!req.clear_public_domain)
-                .then(|| {
-                    req.public_domain
-                        .as_deref()
-                        .or(existing.public_domain.as_deref())
-                })
-                .flatten(),
-            allow_bind_mounts: req.allow_bind_mounts.unwrap_or(existing.allow_bind_mounts),
-            auto_deploy: req.auto_deploy.unwrap_or(existing.auto_deploy),
-            require_approval: req.require_approval.unwrap_or(existing.require_approval),
-        },
-    )?;
-
-    let requires_privileged = existing.is_privileged_config() || spec.is_privileged();
-    if requires_privileged {
+    let pre_privileged =
+        existing.is_privileged_config() || existing.require_approval || pre_spec.is_privileged();
+    if pre_privileged {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
     check_app_member_scope(
         &state,
         ctx.ws.workspace_id,
         &ctx.auth,
-        spec.node_id,
-        spec.cluster_id,
-        spec.k8s_namespace.as_deref(),
+        pre_spec.node_id,
+        pre_spec.cluster_id,
+        pre_spec.k8s_namespace.as_deref(),
     )
     .await?;
 
     let target_binding = id.to_string();
-    let peek_totp = if requires_privileged {
+    let peek_totp = if pre_privileged {
         StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
@@ -459,8 +467,34 @@ pub async fn update_app(
             None => (None, None),
         };
 
+    // Re-load locked row FOR UPDATE inside write TX to eliminate TOCTOU on require_approval/privileged state.
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+    let spec = normalize_update_spec(&state, &locked, &req)?;
+    let requires_privileged =
+        locked.is_privileged_config() || locked.require_approval || spec.is_privileged();
+    if requires_privileged {
+        ctx.ws.require(WorkspaceRole::Admin)?;
+    }
     verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
+
+    let (used_totp, approval_audit) = if requires_privileged {
+        let sha = deploy_app_update_payload_sha(id, &spec);
+        let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            ACTION_DEPLOY_APP_MUTATE,
+            &target_binding,
+            &sha,
+            peek_totp,
+        )
+        .await?;
+        (totp, Some(audit))
+    } else {
+        (false, None)
+    };
+
     let update_sql = format!(
         "UPDATE deploy_apps SET \
          name=$3, node_id=$4, cluster_id=$5, k8s_namespace=$6, repo_url=$7, branch=$8, \
@@ -475,8 +509,8 @@ pub async fn update_app(
         .bind(id)
         .bind(ctx.ws.workspace_id.as_uuid())
         .bind(&spec.name)
-        .bind(spec.node_id.map(|id| id.as_uuid()))
-        .bind(spec.cluster_id.map(|id| id.as_uuid()))
+        .bind(spec.node_id.map(|nid| nid.as_uuid()))
+        .bind(spec.cluster_id.map(|cid| cid.as_uuid()))
         .bind(&spec.k8s_namespace)
         .bind(&spec.repo_url)
         .bind(&spec.branch)
@@ -498,25 +532,6 @@ pub async fn update_app(
         .await
         .map_err(map_unique_err)?
         .ok_or_else(not_found)?;
-
-    let (used_totp, approval_audit) = if requires_privileged {
-        let sha = canonical_payload_sha256(&json!({
-            "app_id": id, "allow_bind_mounts": spec.allow_bind_mounts,
-            "k8s_namespace": &spec.k8s_namespace, "repo_url": &spec.repo_url, "branch": &spec.branch,
-        }));
-        consume_governance_gates_on_tx(
-            &mut tx,
-            &state,
-            &ctx,
-            ACTION_DEPLOY_APP_MUTATE,
-            &target_binding,
-            Some((ACTION_DEPLOY_APP_MUTATE, &sha)),
-            peek_totp,
-        )
-        .await?
-    } else {
-        (false, None)
-    };
 
     let dto = row_to_app_dto(&row, None)?;
     let meta = json!({
@@ -540,7 +555,7 @@ pub async fn update_app(
     Ok(ok_json(&ctx.req_id, dto))
 }
 
-/// `DELETE /api/v1/deploy/apps/{id}` (`admin` + Step-Up + 4-Eyes `ACTION_DEPLOY_APP_DELETE`).
+/// `DELETE /api/v1/deploy/apps/{id}` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DEPLOY_APP_DELETE`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn delete_app(
     State(state): State<AppState>,
@@ -548,7 +563,7 @@ pub async fn delete_app(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Admin)?;
-    let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
     let peek_totp = StepUpVerified::peek_with_governance(
         &state,
@@ -561,14 +576,15 @@ pub async fn delete_app(
     .used_totp;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let sha = canonical_payload_sha256(&json!({ "app_id": id }));
-    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
+    let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
         &mut tx,
         &state,
         &ctx,
         ACTION_DEPLOY_APP_DELETE,
         &target_binding,
-        Some((ACTION_DEPLOY_APP_DELETE, &sha)),
+        &sha,
         peek_totp,
     )
     .await?;
@@ -595,17 +611,17 @@ pub async fn delete_app(
         &ctx,
         AppAuditFinalize {
             step_up: used_totp,
-            approval_audit,
+            approval_audit: Some(approval_audit),
             action: "deploy.app.deleted",
             app_id: id,
-            metadata: json!({ "slug": existing.slug }),
+            metadata: json!({ "slug": locked.slug }),
         },
     )
     .await?;
     Ok(ok_json(&ctx.req_id, json!({ "deleted": true, "id": id })))
 }
 
-/// `POST /api/v1/deploy/apps/{id}/rotate-webhook-secret` (`admin` + Step-Up + 4-Eyes `ACTION_DEPLOY_APP_MUTATE`).
+/// `POST /api/v1/deploy/apps/{id}/rotate-webhook-secret` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DEPLOY_APP_MUTATE`).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn rotate_webhook_secret(
     State(state): State<AppState>,
@@ -613,7 +629,7 @@ pub async fn rotate_webhook_secret(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
     ctx.ws.require(WorkspaceRole::Admin)?;
-    let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
     let peek_totp = StepUpVerified::peek_with_governance(
         &state,
@@ -636,14 +652,15 @@ pub async fn rotate_webhook_secret(
         .await?;
 
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
     let sha = canonical_payload_sha256(&json!({ "app_id": id, "op": "rotate_webhook_secret" }));
-    let (used_totp, approval_audit) = consume_governance_gates_on_tx(
+    let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
         &mut tx,
         &state,
         &ctx,
         ACTION_DEPLOY_APP_MUTATE,
         &target_binding,
-        Some((ACTION_DEPLOY_APP_MUTATE, &sha)),
+        &sha,
         peek_totp,
     )
     .await?;
@@ -667,10 +684,10 @@ pub async fn rotate_webhook_secret(
         &ctx,
         AppAuditFinalize {
             step_up: used_totp,
-            approval_audit,
+            approval_audit: Some(approval_audit),
             action: "deploy.app.webhook_secret_rotated",
             app_id: dto.id,
-            metadata: json!({ "slug": existing.slug, "key_version": sealed.key_version }),
+            metadata: json!({ "slug": locked.slug, "key_version": sealed.key_version }),
         },
     )
     .await?;

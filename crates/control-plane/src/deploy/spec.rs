@@ -12,10 +12,16 @@ use common::{
 use rand::RngCore;
 use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::approvals::{
+    GovernanceApprovalAudit, canonical_payload_sha256,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
+};
+use crate::auth::{AuthUser, StepUpVerified, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::workloads::k8s::validate_k8s_dns_label;
@@ -23,7 +29,7 @@ use crate::workloads::rbac_scope::{
     MemberRbacScope, RequestAuditCtx, check_docker_node_scope, load_member_rbac_scope,
 };
 
-use super::{DeployAppDto, DeployAppLastStatus, parse_build_kind_db};
+use super::{DeployAppDto, DeployAppLastStatus, build_kind_as_str, parse_build_kind_db};
 
 pub(crate) const DEPLOY_APP_COLS: &str = "id, workspace_id, name, slug, build_kind, node_id, \
     cluster_id, k8s_namespace, repo_url, branch, git_username, dockerfile_path, compose_path, \
@@ -463,4 +469,206 @@ pub(crate) async fn load_deploy_app_for_member(
     )
     .await?;
     Ok((dto, scope))
+}
+
+pub(crate) async fn load_deploy_app_for_update_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    ws_id: WorkspaceId,
+    app_id: Uuid,
+) -> Result<DeployAppDto, AppError> {
+    let sql = format!(
+        "SELECT {DEPLOY_APP_COLS} FROM deploy_apps WHERE id = $1 AND workspace_id = $2 FOR UPDATE"
+    );
+    let row = sqlx::query(&sql)
+        .bind(app_id)
+        .bind(ws_id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(not_found)?;
+    row_to_app_dto(&row, None)
+}
+
+/// Verifies live `users.is_active` and `workspace_members.role` inside an active write TX.
+pub(crate) async fn verify_active_deploy_creator_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    ws_id: WorkspaceId,
+    created_by: Option<UserId>,
+    require_admin: bool,
+) -> Result<(AuthUser, WorkspaceRole), AppError> {
+    let Some(uid) = created_by else {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "deploy app has no active creator for webhook execution",
+        ));
+    };
+    let row = sqlx::query(
+        "SELECT m.role, u.is_active, u.is_superadmin \
+         FROM workspace_members m \
+         JOIN users u ON u.id = m.user_id \
+         WHERE m.workspace_id = $1 AND m.user_id = $2",
+    )
+    .bind(ws_id.as_uuid())
+    .bind(uid.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "deploy app creator is no longer an active workspace member",
+        ));
+    };
+    let is_active: bool = row.try_get("is_active")?;
+    let is_superadmin: bool = row.try_get("is_superadmin")?;
+    let role: WorkspaceRole = row.try_get::<String, _>("role")?.parse()?;
+    let min_role = if require_admin {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Operator
+    };
+    if !is_active || !role.satisfies(min_role) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "deploy app creator lacks active permission for webhook auto-deploy",
+        ));
+    }
+    Ok((
+        AuthUser {
+            user_id: uid,
+            is_superadmin,
+            session_id: None,
+            token_session_id: None,
+        },
+        role,
+    ))
+}
+
+/// Mandatory governance gate: requires 2nd-Admin ticket in `team_four_eyes` (even with empty `settings`),
+/// permits interactive `Admin` bypass in `solo_devops`, and always blocks API-key solo bypass.
+pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    action: &str,
+    target_binding: &str,
+    payload_sha: &[u8; 32],
+    peek_totp: bool,
+) -> Result<(bool, GovernanceApprovalAudit), AppError> {
+    let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
+        tx,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.ws.role,
+        ctx.auth.session_id.is_some(),
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        action,
+        target_binding,
+        payload_sha,
+        peek_totp,
+    )
+    .await?;
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((action, target_binding)),
+    )
+    .await?;
+    Ok((step_up.used_totp, audit))
+}
+
+pub(crate) fn deploy_app_create_payload_sha(spec: &NormalizedAppSpec) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "slug": &spec.slug,
+        "build_kind": build_kind_as_str(spec.build_kind),
+        "node_id": spec.node_id,
+        "cluster_id": spec.cluster_id,
+        "k8s_namespace": &spec.k8s_namespace,
+        "repo_url": &spec.repo_url,
+        "branch": &spec.branch,
+        "dockerfile_path": &spec.dockerfile_path,
+        "compose_path": &spec.compose_path,
+        "manifest_path": &spec.manifest_path,
+        "build_context_dir": &spec.build_context_dir,
+        "allow_bind_mounts": spec.allow_bind_mounts,
+        "auto_deploy": spec.auto_deploy,
+        "require_approval": spec.require_approval,
+        "target_port": spec.target_port,
+        "host_port": spec.host_port,
+    }))
+}
+
+pub(crate) fn deploy_app_update_payload_sha(app_id: Uuid, spec: &NormalizedAppSpec) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "app_id": app_id,
+        "slug": &spec.slug,
+        "build_kind": build_kind_as_str(spec.build_kind),
+        "node_id": spec.node_id,
+        "cluster_id": spec.cluster_id,
+        "k8s_namespace": &spec.k8s_namespace,
+        "repo_url": &spec.repo_url,
+        "branch": &spec.branch,
+        "dockerfile_path": &spec.dockerfile_path,
+        "compose_path": &spec.compose_path,
+        "manifest_path": &spec.manifest_path,
+        "build_context_dir": &spec.build_context_dir,
+        "allow_bind_mounts": spec.allow_bind_mounts,
+        "auto_deploy": spec.auto_deploy,
+        "require_approval": spec.require_approval,
+        "target_port": spec.target_port,
+        "host_port": spec.host_port,
+    }))
+}
+
+pub(crate) fn deploy_env_mutate_payload_sha(
+    app_id: Uuid,
+    sorted_keys: &[String],
+    op: &str,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "app_id": app_id,
+        "op": op,
+        "keys": sorted_keys,
+    }))
+}
+
+/// Shared canonical payload digest used by BOTH `POST /deploy` and webhook-queued `change_requests`.
+pub(crate) fn deploy_trigger_payload_sha(
+    app: &DeployAppDto,
+    branch: &str,
+    commit_sha: Option<&str>,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "app_id": app.id,
+        "repo_url": &app.repo_url,
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "build_kind": build_kind_as_str(app.build_kind),
+        "node_id": app.node_id,
+        "cluster_id": app.cluster_id,
+        "k8s_namespace": &app.k8s_namespace,
+        "allow_bind_mounts": app.allow_bind_mounts,
+    }))
+}
+
+pub(crate) fn deploy_rollback_payload_sha(
+    app: &DeployAppDto,
+    release_id: Uuid,
+    commit_sha: Option<&str>,
+    image_tag: Option<&str>,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "app_id": app.id,
+        "release_id": release_id,
+        "commit_sha": commit_sha,
+        "image_tag": image_tag,
+        "build_kind": build_kind_as_str(app.build_kind),
+        "node_id": app.node_id,
+        "cluster_id": app.cluster_id,
+        "k8s_namespace": &app.k8s_namespace,
+        "allow_bind_mounts": app.allow_bind_mounts,
+    }))
 }

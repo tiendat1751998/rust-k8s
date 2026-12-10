@@ -12,21 +12,20 @@ use common::{
     DeployBuildKind, DeployReleaseStatus, DeployTriggerKind, DomainError, ErrorCode, PageCursor,
     clamp_limit, validate_commit_sha, validate_git_branch,
 };
-use serde_json::json;
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::approvals::{
-    ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER, canonical_payload_sha256,
-};
+use crate::approvals::{ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
-use super::runner::{DeployExecMode, DeployGovGate, EnqueueDeployParams, enqueue_and_spawn_deploy};
+use super::runner::{
+    DeployExecMode, DeployGovContext, EnqueueDeployParams, enqueue_and_spawn_deploy,
+};
 use super::spec::load_deploy_app_for_member;
 use super::{
     DeployReleaseLogDto, ListDeployReleasesQuery, RELEASE_SUMMARY_COLS, TriggerDeployRequest,
@@ -75,9 +74,9 @@ pub async fn trigger_deploy(
         None => None,
     };
 
-    let gov = if app.is_privileged_config() || app.require_approval {
+    let peek_totp = if app.is_privileged_config() || app.require_approval {
         let target_binding = app.id.to_string();
-        let peek_totp = StepUpVerified::peek_with_governance(
+        StepUpVerified::peek_with_governance(
             &state,
             &ctx.headers,
             &ctx.auth,
@@ -85,22 +84,9 @@ pub async fn trigger_deploy(
             Some((ACTION_DEPLOY_APP_TRIGGER, &target_binding)),
         )
         .await?
-        .used_totp;
-        let payload_sha = canonical_payload_sha256(&json!({
-            "app_id": app.id,
-            "branch": &branch,
-            "commit_sha": &pinned_commit_sha,
-        }));
-        Some(DeployGovGate {
-            ctx: &ctx,
-            action: ACTION_DEPLOY_APP_TRIGGER,
-            target_binding,
-            payload_sha,
-            mandatory_four_eyes: app.require_approval,
-            peek_totp,
-        })
+        .used_totp
     } else {
-        None
+        false
     };
 
     let dto = enqueue_and_spawn_deploy(
@@ -119,7 +105,10 @@ pub async fn trigger_deploy(
             registry_ids: req.registry_ids,
             update_last_webhook_at: false,
             audit_action: "deploy.release.queued",
-            gov,
+            gov: DeployGovContext::Trigger {
+                ctx: &ctx,
+                peek_totp,
+            },
         },
     )
     .await?;
@@ -166,10 +155,7 @@ pub async fn rollback_release(
         )
     };
 
-    if !matches!(
-        target_status,
-        DeployReleaseStatus::Succeeded | DeployReleaseStatus::RolledBack
-    ) {
+    if target_status != DeployReleaseStatus::Succeeded {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "can only rollback to a previously succeeded release",
@@ -184,7 +170,10 @@ pub async fn rollback_release(
                     "target release has no recorded image_tag for Dockerfile rollback",
                 )
             })?;
-            DeployExecMode::DockerfileRollback { image_tag: tag }
+            DeployExecMode::DockerfileRollback {
+                image_tag: tag,
+                commit_sha: target_sha,
+            }
         }
         DeployBuildKind::Compose | DeployBuildKind::K8sManifest => {
             let sha = target_sha.ok_or_else(|| {
@@ -209,10 +198,6 @@ pub async fn rollback_release(
     )
     .await?
     .used_totp;
-    let payload_sha = canonical_payload_sha256(&json!({
-        "app_id": id,
-        "rollback_from_release_id": release_id,
-    }));
 
     let dto = enqueue_and_spawn_deploy(
         &state,
@@ -230,14 +215,11 @@ pub async fn rollback_release(
             registry_ids: Vec::new(),
             update_last_webhook_at: false,
             audit_action: "deploy.release.rollback_queued",
-            gov: Some(DeployGovGate {
+            gov: DeployGovContext::Rollback {
                 ctx: &ctx,
-                action: ACTION_DEPLOY_APP_ROLLBACK,
-                target_binding,
-                payload_sha,
-                mandatory_four_eyes: false,
+                target_release_id: release_id,
                 peek_totp,
-            }),
+            },
         },
     )
     .await?;

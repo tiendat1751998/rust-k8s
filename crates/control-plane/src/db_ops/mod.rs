@@ -19,11 +19,18 @@ use common::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use serde_json::json;
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::approvals::{
+    GovernanceApprovalAudit, canonical_payload_sha256,
+    consume_mandatory_four_eyes_defer_audit_in_tx_with_governance,
+};
+use crate::auth::StepUpVerified;
 use crate::error::AppError;
+use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MIN_SCRUB_LEN: usize = 4;
 const DEFAULT_PG_PORT: u16 = 5432;
@@ -500,6 +507,115 @@ pub(crate) fn db_conn_password_aad(conn_id: Uuid) -> String {
 
 pub(crate) fn db_dump_lease_key(ws: WorkspaceId, conn_id: Uuid) -> String {
     format!("db_dump_lease:{ws}:{conn_id}")
+}
+
+/// Mandatory governance gate for DB ops: requires 2nd-Admin ticket in `team_four_eyes`
+/// (even with empty `settings`), permits interactive `Admin` bypass in `solo_devops`,
+/// and always blocks API-key solo bypass.
+pub(crate) async fn consume_db_mandatory_gov_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    action: &str,
+    target_binding: &str,
+    payload_sha: &[u8; 32],
+    peek_totp: bool,
+) -> Result<(bool, GovernanceApprovalAudit), AppError> {
+    let audit = consume_mandatory_four_eyes_defer_audit_in_tx_with_governance(
+        tx,
+        ctx.ws.workspace_id,
+        ctx.auth.user_id,
+        ctx.ws.role,
+        ctx.auth.session_id.is_some(),
+        ctx.req_id.as_uuid(),
+        ctx.ip_addr,
+        &ctx.headers,
+        action,
+        target_binding,
+        payload_sha,
+        peek_totp,
+    )
+    .await?;
+    let step_up = StepUpVerified::consume_with_governance_in_tx(
+        tx,
+        state,
+        &ctx.headers,
+        &ctx.auth,
+        ctx.ws,
+        Some((action, target_binding)),
+    )
+    .await?;
+    Ok((step_up.used_totp, audit))
+}
+
+pub(crate) fn db_conn_create_payload_sha(
+    norm: &NormalizedDbConn,
+    password_changed: bool,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "name": &norm.name,
+        "node_id": norm.node_id,
+        "db_engine": db_engine_as_str(norm.db_engine),
+        "access_mode": db_access_mode_as_str(norm.access_mode),
+        "container_name": &norm.container_name,
+        "host": &norm.host,
+        "port": norm.port,
+        "database_name": &norm.database_name,
+        "username": &norm.username,
+        "tls_mode": db_tls_mode_as_str(norm.tls_mode),
+        "password_changed": password_changed,
+    }))
+}
+
+pub(crate) fn db_conn_update_payload_sha(
+    conn_id: Uuid,
+    norm: &NormalizedDbConn,
+    password_changed: bool,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "conn_id": conn_id,
+        "name": &norm.name,
+        "node_id": norm.node_id,
+        "db_engine": db_engine_as_str(norm.db_engine),
+        "access_mode": db_access_mode_as_str(norm.access_mode),
+        "container_name": &norm.container_name,
+        "host": &norm.host,
+        "port": norm.port,
+        "database_name": &norm.database_name,
+        "username": &norm.username,
+        "tls_mode": db_tls_mode_as_str(norm.tls_mode),
+        "password_changed": password_changed,
+    }))
+}
+
+pub(crate) fn db_conn_delete_payload_sha(dto: &DbConnectionDto) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "conn_id": dto.id,
+        "node_id": dto.node_id,
+        "name": &dto.name,
+        "db_engine": db_engine_as_str(dto.db_engine),
+    }))
+}
+
+pub(crate) fn db_conn_dump_payload_sha(
+    dto: &DbConnectionDto,
+    destination: DbDumpDestination,
+    s3_uri: Option<&str>,
+) -> [u8; 32] {
+    canonical_payload_sha256(&json!({
+        "conn_id": dto.id,
+        "node_id": dto.node_id,
+        "db_engine": db_engine_as_str(dto.db_engine),
+        "access_mode": db_access_mode_as_str(dto.access_mode),
+        "container_name": &dto.container_name,
+        "host": &dto.host,
+        "port": dto.port,
+        "database_name": &dto.database_name,
+        "username": &dto.username,
+        "tls_mode": db_tls_mode_as_str(dto.tls_mode),
+        "destination": destination,
+        "s3_uri": s3_uri,
+    }))
 }
 
 /// Redacts standard secret patterns and exact DB password literal, capping UTF-8-safely to `max_bytes`.

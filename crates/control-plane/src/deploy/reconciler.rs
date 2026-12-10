@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use common::WorkspaceId;
@@ -13,7 +14,8 @@ use crate::db::begin_workspace_tx;
 use crate::error::AppError;
 use crate::ha::advisory_leader::LOCK_PARTITIONS;
 
-/// Marks abandoned `queued|building|deploying` releases older than `stale_after` as `failed`.
+/// Marks abandoned `queued|building|deploying` releases older than `stale_after` as `failed`
+/// using two batched `= ANY($2)` statements (zero N+1) and active-release guard on `deploy_apps`.
 pub async fn reconcile_stale_deploy_releases_with_cutoff(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -35,31 +37,50 @@ pub async fn reconcile_stale_deploy_releases_with_cutoff(
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut count = 0_usize;
-    for (release_id, app_id) in stale_rows {
-        sqlx::query(
-            "UPDATE deploy_releases \
-             SET status = 'failed', \
-                 error_message = COALESCE(error_message, 'deployment timed out or replica restarted before completion'), \
-                 finished_at = now() \
-             WHERE id = $1 AND workspace_id = $2",
-        )
-        .bind(release_id)
-        .bind(workspace_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE deploy_apps \
-             SET last_status = 'failed', updated_at = now() \
-             WHERE id = $1 AND workspace_id = $2 \
-               AND last_status IN ('queued', 'building', 'deploying')",
-        )
-        .bind(app_id)
-        .bind(workspace_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-        count += 1;
+    if stale_rows.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
     }
+
+    let count = stale_rows.len();
+    let release_ids: Vec<Uuid> = stale_rows.iter().map(|(rid, _)| *rid).collect();
+    let app_ids: Vec<Uuid> = stale_rows
+        .into_iter()
+        .map(|(_, aid)| aid)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    sqlx::query(
+        "UPDATE deploy_releases \
+         SET status = 'failed', \
+             error_message = COALESCE(error_message, 'deployment timed out or replica restarted before completion'), \
+             finished_at = now() \
+         WHERE workspace_id = $1 AND id = ANY($2)",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(&release_ids)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE deploy_apps \
+         SET last_status = 'failed', updated_at = now() \
+         WHERE workspace_id = $1 \
+           AND id = ANY($2) \
+           AND last_status IN ('queued', 'building', 'deploying') \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM deploy_releases r \
+             WHERE r.app_id = deploy_apps.id \
+               AND r.workspace_id = deploy_apps.workspace_id \
+               AND r.status IN ('queued', 'building', 'deploying') \
+           )",
+    )
+    .bind(workspace_id.as_uuid())
+    .bind(&app_ids)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     Ok(count)
 }

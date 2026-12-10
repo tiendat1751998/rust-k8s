@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::ssrf::{ValidatedUrl, is_ssrf_blocked_ip, validate_https_url_with_allowed_private};
 use common::{ErrorCode, InStreamRedactor, sha256_hex};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -624,7 +624,8 @@ fn is_allowed_chart_tar_entry_type(etype: tar::EntryType) -> bool {
 
 /// Validates a `.tgz` Helm chart archive (`<= 32 MiB` inflated, `<= 512` entries, strict entry-type allowlist, cross-platform path safety) and returns inflated tar bytes.
 pub fn validate_chart_tgz_archive(tgz_bytes: &[u8]) -> Result<Vec<u8>, AppError> {
-    let gz = GzDecoder::new(tgz_bytes);
+    // Use MultiGzDecoder (matching Go `compress/gzip` in `helm template`) to prevent 2-member gzip smuggling.
+    let gz = MultiGzDecoder::new(tgz_bytes);
     let mut inflated = Vec::new();
     gz.take((MAX_HELM_TAR_INFLATED_BYTES as u64).saturating_add(1))
         .read_to_end(&mut inflated)
@@ -831,5 +832,40 @@ mod tests {
         let dbg = format!("{auth:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(sentinel));
+    }
+
+    #[test]
+    fn validate_chart_tgz_rejects_multi_member_gzip_smuggled_symlink() {
+        use std::io::Write as _;
+
+        // Member 1: valid tar entry WITHOUT trailing 1024-byte zero EOF blocks.
+        let mut tar1 = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar1);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(9);
+            hdr.set_mode(0o644);
+            let name = b"mychart/Chart.yaml";
+            hdr.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+            hdr.set_cksum();
+            tb.append(&hdr, &b"name: ok\n"[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        assert!(tar1.len() >= 1024 && tar1[tar1.len() - 1024..].iter().all(|&b| b == 0));
+        tar1.truncate(tar1.len() - 1024);
+
+        let mut member1 = GzEncoder::new(Vec::new(), Compression::default());
+        member1.write_all(&tar1).unwrap();
+        let mut smuggled = member1.finish().unwrap();
+
+        // Member 2: concatenated gzip member carrying a forbidden symlink tar entry.
+        let member2 = make_raw_tgz(b"mychart/evil-link", tar::EntryType::Symlink, b"");
+        smuggled.extend_from_slice(&member2);
+
+        assert!(
+            validate_chart_tgz_archive(&smuggled).is_err(),
+            "multi-member gzip smuggling a tar symlink must be rejected"
+        );
     }
 }

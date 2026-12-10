@@ -1,4 +1,4 @@
-//! Group 5 telemetry HTTP handlers (`/api/v1/metrics/overview`, `/api/v1/metrics/nodes/{id}`).
+//! Group 5 telemetry HTTP handlers (`/api/v1/metrics/{overview,fleet,nodes/{id}}`).
 
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
@@ -14,8 +14,9 @@ use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
 use crate::telemetry::queries::{
-    FRESH_METRIC_WINDOW_SECS, MAX_SERIES_POINTS, MetricsRange, NodeMetricPoint,
-    NodeMetricsSeriesResponse, NodeMetricsSummary, TelemetryTier, aggregate_overview_metrics,
+    FRESH_METRIC_WINDOW_SECS, FleetMetricPoint, FleetMetricsSeriesResponse, MAX_SERIES_POINTS,
+    MetricsRange, NodeMetricPoint, NodeMetricsSeriesResponse, NodeMetricsSummary, TelemetryTier,
+    aggregate_overview_metrics,
 };
 
 #[derive(Debug, Deserialize)]
@@ -267,6 +268,208 @@ pub async fn get_node_metrics(
             range: range.as_str().to_owned(),
             source_table: range.source_table(),
             tier: range.tier(),
+            points,
+        },
+    ))
+}
+
+/// `GET /api/v1/metrics/fleet?range=15m|1h|6h|24h|7d|30d` (`viewer+`) — 2-level CTE fleet aggregation.
+#[tracing::instrument(skip(state, query), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn get_fleet_metrics(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Query(query): Query<NodeMetricsQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let range = MetricsRange::parse(query.range.as_deref().unwrap_or("1h"))?;
+
+    let now = Utc::now();
+    let start = now - range.duration();
+    let step_secs = range.rollup_step_secs();
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let (fleet_node_count, points) = match range.tier() {
+        TelemetryTier::Raw => {
+            let rows = sqlx::query(
+                "WITH per_node AS ( \
+                     SELECT \
+                         date_bin(make_interval(secs => $4), r.recorded_at, TIMESTAMPTZ '2020-01-01T00:00:00Z') AS bucket_ts, \
+                         r.node_id, \
+                         AVG(r.cpu_pct) AS cpu_pct, \
+                         MAX(r.cpu_pct)::real AS cpu_max_pct, \
+                         AVG(r.mem_used_bytes) AS mem_used_bytes, \
+                         MAX(r.mem_used_bytes)::bigint AS mem_max_bytes, \
+                         AVG(r.mem_total_bytes) AS mem_total_bytes, \
+                         AVG(r.disk_used_bytes) AS disk_used_bytes, \
+                         AVG(r.disk_total_bytes) AS disk_total_bytes, \
+                         AVG(r.net_rx_bytes_sec) AS net_rx_bytes_sec, \
+                         AVG(r.net_tx_bytes_sec) AS net_tx_bytes_sec, \
+                         AVG(r.load_1m) AS load_1m, \
+                         COUNT(*)::integer AS sample_count \
+                     FROM node_metrics_raw r \
+                     INNER JOIN nodes n \
+                         ON n.workspace_id = r.workspace_id \
+                        AND n.id = r.node_id \
+                     WHERE r.workspace_id = $1 \
+                       AND n.workspace_id = $1 \
+                       AND n.status <> 'offline' \
+                       AND r.recorded_at >= $2 \
+                       AND r.recorded_at <= $3 \
+                     GROUP BY 1, r.node_id \
+                 ) \
+                 SELECT \
+                     bucket_ts, cpu_pct, cpu_max_pct, mem_used_bytes, mem_max_bytes, mem_total_bytes, \
+                     disk_used_bytes, disk_total_bytes, net_rx_bytes_sec, net_tx_bytes_sec, load_1m, \
+                     sample_count, node_count, \
+                     (SELECT COUNT(DISTINCT node_id)::integer FROM per_node) AS fleet_node_count \
+                 FROM ( \
+                     SELECT \
+                         bucket_ts, \
+                         AVG(cpu_pct)::real AS cpu_pct, \
+                         MAX(cpu_max_pct)::real AS cpu_max_pct, \
+                         ROUND(SUM(mem_used_bytes))::bigint AS mem_used_bytes, \
+                         SUM(mem_max_bytes)::bigint AS mem_max_bytes, \
+                         ROUND(SUM(mem_total_bytes))::bigint AS mem_total_bytes, \
+                         ROUND(SUM(disk_used_bytes))::bigint AS disk_used_bytes, \
+                         ROUND(SUM(disk_total_bytes))::bigint AS disk_total_bytes, \
+                         ROUND(SUM(net_rx_bytes_sec))::bigint AS net_rx_bytes_sec, \
+                         ROUND(SUM(net_tx_bytes_sec))::bigint AS net_tx_bytes_sec, \
+                         AVG(load_1m)::real AS load_1m, \
+                         SUM(sample_count)::integer AS sample_count, \
+                         COUNT(DISTINCT node_id)::integer AS node_count \
+                     FROM per_node \
+                     GROUP BY bucket_ts \
+                     ORDER BY bucket_ts DESC \
+                     LIMIT $5 \
+                 ) sub \
+                 ORDER BY bucket_ts ASC",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(start)
+            .bind(now)
+            .bind(step_secs)
+            .bind(MAX_SERIES_POINTS)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let fleet_count = rows
+                .first()
+                .map(|r| r.try_get::<i32, _>("fleet_node_count"))
+                .transpose()?
+                .unwrap_or(0);
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push(FleetMetricPoint {
+                    point: NodeMetricPoint {
+                        ts: r.try_get("bucket_ts")?,
+                        cpu_pct: r.try_get("cpu_pct")?,
+                        cpu_max_pct: Some(r.try_get("cpu_max_pct")?),
+                        mem_used_bytes: r.try_get("mem_used_bytes")?,
+                        mem_max_bytes: Some(r.try_get("mem_max_bytes")?),
+                        mem_total_bytes: Some(r.try_get("mem_total_bytes")?),
+                        disk_used_bytes: r.try_get("disk_used_bytes")?,
+                        disk_total_bytes: Some(r.try_get("disk_total_bytes")?),
+                        net_rx_bytes_sec: Some(r.try_get("net_rx_bytes_sec")?),
+                        net_tx_bytes_sec: Some(r.try_get("net_tx_bytes_sec")?),
+                        load_1m: Some(r.try_get("load_1m")?),
+                        sample_count: r.try_get("sample_count")?,
+                    },
+                    node_count: r.try_get("node_count")?,
+                });
+            }
+            (fleet_count, out)
+        }
+        TelemetryTier::Rollup1m => {
+            let rows = sqlx::query(
+                "WITH per_node AS ( \
+                     SELECT \
+                         date_bin(make_interval(secs => $4), m.bucket_at, TIMESTAMPTZ '2020-01-01T00:00:00Z') AS bucket_ts, \
+                         m.node_id, \
+                         AVG(m.cpu_avg_pct) AS cpu_avg_pct, \
+                         MAX(m.cpu_max_pct)::real AS cpu_max_pct, \
+                         AVG(m.mem_avg_bytes) AS mem_avg_bytes, \
+                         MAX(m.mem_max_bytes)::bigint AS mem_max_bytes, \
+                         MAX(m.disk_max_bytes)::bigint AS disk_max_bytes, \
+                         SUM(m.sample_count)::integer AS sample_count \
+                     FROM node_metrics_1m m \
+                     INNER JOIN nodes n \
+                         ON n.workspace_id = m.workspace_id \
+                        AND n.id = m.node_id \
+                     WHERE m.workspace_id = $1 \
+                       AND n.workspace_id = $1 \
+                       AND n.status <> 'offline' \
+                       AND m.bucket_at >= $2 \
+                       AND m.bucket_at <= $3 \
+                     GROUP BY 1, m.node_id \
+                 ) \
+                 SELECT \
+                     bucket_ts, cpu_avg_pct, cpu_max_pct, mem_avg_bytes, mem_max_bytes, \
+                     disk_max_bytes, sample_count, node_count, \
+                     (SELECT COUNT(DISTINCT node_id)::integer FROM per_node) AS fleet_node_count \
+                 FROM ( \
+                     SELECT \
+                         bucket_ts, \
+                         AVG(cpu_avg_pct)::real AS cpu_avg_pct, \
+                         MAX(cpu_max_pct)::real AS cpu_max_pct, \
+                         ROUND(SUM(mem_avg_bytes))::bigint AS mem_avg_bytes, \
+                         SUM(mem_max_bytes)::bigint AS mem_max_bytes, \
+                         SUM(disk_max_bytes)::bigint AS disk_max_bytes, \
+                         SUM(sample_count)::integer AS sample_count, \
+                         COUNT(DISTINCT node_id)::integer AS node_count \
+                     FROM per_node \
+                     GROUP BY bucket_ts \
+                     ORDER BY bucket_ts DESC \
+                     LIMIT $5 \
+                 ) sub \
+                 ORDER BY bucket_ts ASC",
+            )
+            .bind(ws.workspace_id.as_uuid())
+            .bind(start)
+            .bind(now)
+            .bind(step_secs)
+            .bind(MAX_SERIES_POINTS)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let fleet_count = rows
+                .first()
+                .map(|r| r.try_get::<i32, _>("fleet_node_count"))
+                .transpose()?
+                .unwrap_or(0);
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push(FleetMetricPoint {
+                    point: NodeMetricPoint {
+                        ts: r.try_get("bucket_ts")?,
+                        cpu_pct: r.try_get("cpu_avg_pct")?,
+                        cpu_max_pct: Some(r.try_get("cpu_max_pct")?),
+                        mem_used_bytes: r.try_get("mem_avg_bytes")?,
+                        mem_max_bytes: Some(r.try_get("mem_max_bytes")?),
+                        mem_total_bytes: None,
+                        disk_used_bytes: r.try_get("disk_max_bytes")?,
+                        disk_total_bytes: None,
+                        net_rx_bytes_sec: None,
+                        net_tx_bytes_sec: None,
+                        load_1m: None,
+                        sample_count: r.try_get("sample_count")?,
+                    },
+                    node_count: r.try_get("node_count")?,
+                });
+            }
+            (fleet_count, out)
+        }
+    };
+    tx.commit().await?;
+
+    Ok(ok_json(
+        &req_id,
+        FleetMetricsSeriesResponse {
+            range: range.as_str().to_owned(),
+            source_table: range.source_table(),
+            tier: range.tier(),
+            node_count: fleet_node_count,
             points,
         },
     ))

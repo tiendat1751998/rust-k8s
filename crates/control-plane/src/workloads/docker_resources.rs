@@ -227,10 +227,15 @@ pub async fn list_volumes(
     let node_id =
         resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
             .await?;
-    let items = adapter.list_volumes(ws.workspace_id, node_id).await?;
+    let page = adapter.list_volumes(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
-        json!({ "node_id": node_id, "items": items }),
+        json!({
+            "node_id": node_id,
+            "items": page.items,
+            "truncated": page.truncated,
+            "total_count": page.total_count,
+        }),
     ))
 }
 
@@ -407,10 +412,15 @@ pub async fn list_networks(
     let node_id =
         resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
             .await?;
-    let items = adapter.list_networks(ws.workspace_id, node_id).await?;
+    let page = adapter.list_networks(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
-        json!({ "node_id": node_id, "items": items }),
+        json!({
+            "node_id": node_id,
+            "items": page.items,
+            "truncated": page.truncated,
+            "total_count": page.total_count,
+        }),
     ))
 }
 
@@ -576,10 +586,15 @@ pub async fn list_images(
     let node_id =
         resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
             .await?;
-    let items = adapter.list_images(ws.workspace_id, node_id).await?;
+    let page = adapter.list_images(ws.workspace_id, node_id).await?;
     Ok(ok_json(
         &req_id,
-        json!({ "node_id": node_id, "items": items }),
+        json!({
+            "node_id": node_id,
+            "items": page.items,
+            "truncated": page.truncated,
+            "total_count": page.total_count,
+        }),
     ))
 }
 

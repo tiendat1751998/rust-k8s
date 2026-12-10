@@ -34,6 +34,8 @@ const OTEL_PG_DB_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const OTEL_PG_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_WATERFALL_SPANS: i64 = 500;
 const VALID_TRACE_STATUSES: [&str; 3] = ["unset", "ok", "error"];
+const INTERNAL_TRACE_ROOT_SPANS: &[&str] =
+    &["begin_workspace_tx", "begin_workspace_repeatable_read_tx"];
 
 pub(super) enum OtelPgMsg {
     Span(Box<OtelSpanRow>),
@@ -461,6 +463,8 @@ pub struct ListTracesParams {
     pub limit: Option<u16>,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub include_internal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -645,6 +649,11 @@ pub async fn list_traces(
         qb.push(") > 0 OR STRPOS(LOWER(COALESCE(http_route, '')), ");
         qb.push_bind(q);
         qb.push(") > 0)");
+    }
+    if !params.include_internal {
+        qb.push(" AND NOT (http_route IS NULL AND root_span_name = ANY(");
+        qb.push_bind(INTERNAL_TRACE_ROOT_SPANS);
+        qb.push("))");
     }
     if let Some((cur_ts, ref cur_trace_id)) = cursor {
         qb.push(" AND (started_at, trace_id) < (");

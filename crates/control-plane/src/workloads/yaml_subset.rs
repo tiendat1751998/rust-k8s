@@ -1015,30 +1015,42 @@ const K8S_ROOT_KEY_ORDER: &[&str] = &[
     "subjects",
 ];
 
-/// Emits deterministic, round-trip-safe YAML 1.2 from a [`Value`].
+const MAX_YAML_EMIT_DEPTH: usize = 16;
+
+/// Emits deterministic, depth-bounded (`<= 16`), round-trip-safe YAML 1.2 from a [`Value`].
 pub fn json_to_yaml(value: &Value) -> String {
     let mut out = String::new();
-    emit_value(value, 0, true, &mut out);
+    emit_value(value, 0, 0, true, &mut out);
     if !out.ends_with('\n') {
         out.push('\n');
     }
     out
 }
 
-fn emit_value(val: &Value, indent: usize, is_root: bool, out: &mut String) {
+fn emit_value(val: &Value, indent: usize, depth: usize, is_root: bool, out: &mut String) {
+    if depth >= MAX_YAML_EMIT_DEPTH {
+        out.push_str(&serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned()));
+        return;
+    }
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
         Value::String(s) => emit_string(s, indent, out),
         Value::Array(items) if items.is_empty() => out.push_str("[]"),
-        Value::Array(items) => emit_array(items, indent, out),
+        Value::Array(items) => emit_array(items, indent, depth, out),
         Value::Object(map) if map.is_empty() => out.push_str("{}"),
-        Value::Object(map) => emit_object(map, indent, is_root, out),
+        Value::Object(map) => emit_object(map, indent, depth, is_root, out),
     }
 }
 
-fn emit_object(map: &Map<String, Value>, indent: usize, is_root: bool, out: &mut String) {
+fn emit_object(
+    map: &Map<String, Value>,
+    indent: usize,
+    depth: usize,
+    is_root: bool,
+    out: &mut String,
+) {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable_by(|a, b| {
         if is_root {
@@ -1060,22 +1072,22 @@ fn emit_object(map: &Map<String, Value>, indent: usize, is_root: bool, out: &mut
             out.push('\n');
             push_indent(out, indent);
         }
-        emit_map_entry(key, &map[*key], indent, out);
+        emit_map_entry(key, &map[*key], indent, depth, out);
     }
 }
 
-fn emit_map_entry(key: &str, val: &Value, indent: usize, out: &mut String) {
+fn emit_map_entry(key: &str, val: &Value, indent: usize, depth: usize, out: &mut String) {
     out.push_str(&format_yaml_key(key));
     match val {
-        Value::Object(m) if !m.is_empty() => {
+        Value::Object(m) if !m.is_empty() && depth + 1 < MAX_YAML_EMIT_DEPTH => {
             out.push_str(":\n");
             push_indent(out, indent + 2);
-            emit_object(m, indent + 2, false, out);
+            emit_object(m, indent + 2, depth + 1, false, out);
         }
-        Value::Array(arr) if !arr.is_empty() => {
+        Value::Array(arr) if !arr.is_empty() && depth + 1 < MAX_YAML_EMIT_DEPTH => {
             out.push_str(":\n");
             push_indent(out, indent + 2);
-            emit_array(arr, indent + 2, out);
+            emit_array(arr, indent + 2, depth + 1, out);
         }
         Value::String(s) if can_emit_block_scalar(s) => {
             out.push_str(": ");
@@ -1083,26 +1095,26 @@ fn emit_map_entry(key: &str, val: &Value, indent: usize, out: &mut String) {
         }
         _ => {
             out.push_str(": ");
-            emit_value(val, indent + 2, false, out);
+            emit_value(val, indent + 2, depth + 1, false, out);
         }
     }
 }
 
-fn emit_array(items: &[Value], indent: usize, out: &mut String) {
+fn emit_array(items: &[Value], indent: usize, depth: usize, out: &mut String) {
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
             push_indent(out, indent);
         }
         match item {
-            Value::Object(m) if !m.is_empty() => {
+            Value::Object(m) if !m.is_empty() && depth + 1 < MAX_YAML_EMIT_DEPTH => {
                 out.push_str("- ");
-                emit_object(m, indent + 2, false, out);
+                emit_object(m, indent + 2, depth + 1, false, out);
             }
-            Value::Array(sub) if !sub.is_empty() => {
+            Value::Array(sub) if !sub.is_empty() && depth + 1 < MAX_YAML_EMIT_DEPTH => {
                 out.push_str("-\n");
                 push_indent(out, indent + 2);
-                emit_array(sub, indent + 2, out);
+                emit_array(sub, indent + 2, depth + 1, out);
             }
             Value::String(s) if can_emit_block_scalar(s) => {
                 out.push_str("- ");
@@ -1110,7 +1122,7 @@ fn emit_array(items: &[Value], indent: usize, out: &mut String) {
             }
             _ => {
                 out.push_str("- ");
-                emit_value(item, indent + 2, false, out);
+                emit_value(item, indent + 2, depth + 1, false, out);
             }
         }
     }

@@ -155,6 +155,24 @@ pub struct NodeMetricsSeriesResponse {
     pub points: Vec<NodeMetricPoint>,
 }
 
+/// Single ascending fleet-aggregated saturation point returned by `GET /api/v1/metrics/fleet`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetMetricPoint {
+    #[serde(flatten)]
+    pub point: NodeMetricPoint,
+    pub node_count: i32,
+}
+
+/// Fleet-wide saturation series aggregated across all non-offline nodes in the workspace.
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetMetricsSeriesResponse {
+    pub range: String,
+    pub source_table: &'static str,
+    pub tier: TelemetryTier,
+    pub node_count: i32,
+    pub points: Vec<FleetMetricPoint>,
+}
+
 /// Normalized metric sample consumed by `T010` (`alerts` continuous hysteresis & 30d SLO).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeWindowSample {

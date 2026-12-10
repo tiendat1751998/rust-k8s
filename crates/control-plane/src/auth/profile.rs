@@ -12,10 +12,12 @@ use crate::AppState;
 use crate::auth::rbac::WorkspaceRole;
 use crate::error::AppError;
 
-/// Resolves real client IP honoring `X-Forwarded-For` right-to-left ONLY when `peer_ip` matches `trusted_proxies`.
-pub fn resolve_client_ip(
+/// Resolves real client IP honoring `X-Forwarded-For` right-to-left (or single `X-Real-IP`
+/// fallback when `X-Forwarded-For` is absent/empty) ONLY when `peer_ip` matches `trusted_proxies`.
+pub fn resolve_client_ip_with_real_ip(
     peer_ip: Option<IpAddr>,
     xff_headers: &[&str],
+    x_real_ip: Option<&str>,
     trusted_proxies: &[IpCidr],
 ) -> Option<IpAddr> {
     let peer = peer_ip?;
@@ -34,6 +36,11 @@ pub fn resolve_client_ip(
         }
     }
     if hops.is_empty() {
+        if let Some(raw_real) = x_real_ip.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(ip) = raw_real.parse::<IpAddr>()
+        {
+            return Some(ip);
+        }
         return Some(peer);
     }
 
@@ -48,6 +55,15 @@ pub fn resolve_client_ip(
         }
     }
     leftmost_valid.or(Some(peer))
+}
+
+/// Resolves real client IP honoring `X-Forwarded-For` right-to-left ONLY when `peer_ip` matches `trusted_proxies`.
+pub fn resolve_client_ip(
+    peer_ip: Option<IpAddr>,
+    xff_headers: &[&str],
+    trusted_proxies: &[IpCidr],
+) -> Option<IpAddr> {
+    resolve_client_ip_with_real_ip(peer_ip, xff_headers, None, trusted_proxies)
 }
 
 /// Optional remote client IP extractor supporting trusted proxies (`TRUSTED_PROXY_CIDRS`) and `oneshot` tests.
@@ -71,9 +87,16 @@ impl FromRequestParts<AppState> for ClientIp {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .collect();
-        Ok(Self(resolve_client_ip(
+        let real_ip_hdrs: Vec<_> = parts.headers.get_all("x-real-ip").iter().collect();
+        let x_real_ip = if real_ip_hdrs.len() == 1 {
+            real_ip_hdrs[0].to_str().ok()
+        } else {
+            None
+        };
+        Ok(Self(resolve_client_ip_with_real_ip(
             peer_ip,
             &xff_vals,
+            x_real_ip,
             &state.config.trusted_proxy_cidrs,
         )))
     }
@@ -248,4 +271,72 @@ pub(crate) async fn load_user_profile(
         require_mfa,
         workspaces,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn resolve_client_ip_with_real_ip_enforces_trusted_cidrs_and_fallback_precedence() {
+        let trusted = vec![
+            IpCidr::parse("127.0.0.1/32").unwrap(),
+            IpCidr::parse("::1/128").unwrap(),
+        ];
+        let peer_ok = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let peer_bad = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)));
+
+        // Trusted peer + absent/blank XFF -> valid X-Real-IP (v4 and v6).
+        assert_eq!(
+            resolve_client_ip_with_real_ip(peer_ok, &[], Some("203.0.113.11"), &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)))
+        );
+        assert_eq!(
+            resolve_client_ip_with_real_ip(peer_ok, &[" , "], Some(" 2001:db8::7 "), &trusted),
+            Some(IpAddr::V6("2001:db8::7".parse::<Ipv6Addr>().unwrap()))
+        );
+
+        // XFF wins over X-Real-IP when present.
+        assert_eq!(
+            resolve_client_ip_with_real_ip(
+                peer_ok,
+                &["198.51.100.44"],
+                Some("203.0.113.11"),
+                &trusted
+            ),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)))
+        );
+
+        // Malformed X-Real-IP or malformed XFF fails closed to peer_ip.
+        assert_eq!(
+            resolve_client_ip_with_real_ip(peer_ok, &[], Some("1.2.3.4, 5.6.7.8"), &trusted),
+            peer_ok
+        );
+        assert_eq!(
+            resolve_client_ip_with_real_ip(peer_ok, &["bogus"], Some("203.0.113.11"), &trusted),
+            peer_ok
+        );
+
+        // Untrusted peer or empty CIDR list ignores both XFF and X-Real-IP.
+        assert_eq!(
+            resolve_client_ip_with_real_ip(
+                peer_bad,
+                &["203.0.113.11"],
+                Some("203.0.113.12"),
+                &trusted
+            ),
+            peer_bad
+        );
+        assert_eq!(
+            resolve_client_ip_with_real_ip(peer_ok, &[], Some("203.0.113.11"), &[]),
+            peer_ok
+        );
+        assert_eq!(
+            resolve_client_ip_with_real_ip(None, &[], Some("203.0.113.11"), &trusted),
+            None
+        );
+    }
 }

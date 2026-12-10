@@ -45,7 +45,9 @@ use crate::workloads::k8s_ops::{
 use crate::workloads::rbac_scope::{
     MemberRbacScope, RequestAuditCtx, check_k8s_cluster_scope, load_member_rbac_scope,
 };
-use crate::workloads::yaml_subset::{MAX_YAML_DEPTH, parse_yaml_documents_with_limit};
+use crate::workloads::yaml_subset::{
+    MAX_YAML_DEPTH, json_to_yaml as yaml_subset_json_to_yaml, parse_yaml_documents_with_limit,
+};
 
 const MAX_HELM_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HELM_RELEASE_B64_BYTES: usize = 8 * 1024 * 1024;
@@ -160,6 +162,15 @@ pub fn encode_helm_release_payload(release_json: &Value) -> Result<String, AppEr
     })?;
     let inner_b64 = B64.encode(compressed);
     Ok(B64.encode(inner_b64.as_bytes()))
+}
+
+/// Deterministic, depth-bounded (`<= 16`) pure-Rust JSON-to-YAML serializer for redacted Helm values.
+pub fn json_to_yaml(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::Object(map) if map.is_empty() => String::new(),
+        _ => yaml_subset_json_to_yaml(val),
+    }
 }
 
 fn redact_helm_config_value(val: &mut Value) {
@@ -634,12 +645,14 @@ pub async fn inspect_helm_release(
         .map(HelmReleaseCodec::to_revision_dto)
         .collect();
 
+    let values_yaml = json_to_yaml(&current.sanitized_config);
     Ok(ok_json(
         &ctx.req_id,
         json!({
             "release": current.to_summary(),
             "notes": current.notes,
             "values": current.sanitized_config,
+            "values_yaml": values_yaml,
             "resources": current.resources,
             "manifest": current.sanitized_manifest,
             "history": history,
@@ -1259,5 +1272,50 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].name, "target-app");
         Ok(())
+    }
+
+    #[test]
+    fn json_to_yaml_handles_scalars_quoting_nested_collections_and_depth_bound() {
+        assert_eq!(json_to_yaml(&json!({})), "");
+        assert_eq!(json_to_yaml(&Value::Null), "");
+
+        let rendered = json_to_yaml(&json!({
+            "replicaCount": 3,
+            "image": { "repository": "nginx", "tag": "1.27" },
+            "ports": [80, 443],
+            "env": [{ "name": "PORT", "value": "8080" }],
+            "dbPassword": "***",
+            "flagText": "true",
+            "colonVal": "a: b",
+            "emptyMap": {},
+            "emptyList": []
+        }));
+        let expected = "\
+colonVal: \"a: b\"
+dbPassword: \"***\"
+emptyList: []
+emptyMap: {}
+env:
+  - name: PORT
+    value: \"8080\"
+flagText: \"true\"
+image:
+  repository: nginx
+  tag: \"1.27\"
+ports:
+  - 80
+  - 443
+replicaCount: 3
+";
+        assert_eq!(rendered, expected);
+
+        // Deeply nested value > 16 levels must terminate safely with compact JSON leaf fallback.
+        let mut deep = json!("leaf");
+        for i in 0..24 {
+            deep = json!({ format!("k{i}"): deep });
+        }
+        let deep_yaml = json_to_yaml(&deep);
+        assert!(deep_yaml.contains("k23:"));
+        assert!(deep_yaml.contains("\"leaf\""));
     }
 }

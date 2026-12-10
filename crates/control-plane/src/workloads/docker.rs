@@ -80,6 +80,13 @@ pub struct SwarmNodesListResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DockerResourcePage<T> {
+    pub items: Vec<T>,
+    pub truncated: bool,
+    pub total_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CommandOutcomeDto {
     pub ok: bool,
     pub message: Option<String>,
@@ -602,7 +609,7 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
-    ) -> Result<Vec<DockerVolumeDto>, AppError> {
+    ) -> Result<DockerResourcePage<DockerVolumeDto>, AppError> {
         match self
             .dispatch_rpc(
                 workspace_id,
@@ -612,7 +619,15 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerVolumes { volumes, .. } => Ok(volumes),
+            AgentResponse::DockerVolumes {
+                volumes,
+                truncated,
+                total_count,
+            } => Ok(DockerResourcePage {
+                total_count: total_count.max(u64::try_from(volumes.len()).unwrap_or(u64::MAX)),
+                items: volumes,
+                truncated,
+            }),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }
@@ -691,7 +706,7 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
-    ) -> Result<Vec<DockerNetworkDto>, AppError> {
+    ) -> Result<DockerResourcePage<DockerNetworkDto>, AppError> {
         match self
             .dispatch_rpc(
                 workspace_id,
@@ -701,7 +716,15 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerNetworks { networks, .. } => Ok(networks),
+            AgentResponse::DockerNetworks {
+                networks,
+                truncated,
+                total_count,
+            } => Ok(DockerResourcePage {
+                total_count: total_count.max(u64::try_from(networks.len()).unwrap_or(u64::MAX)),
+                items: networks,
+                truncated,
+            }),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }
@@ -779,7 +802,7 @@ impl DockerWorkloadsAdapter {
         &self,
         workspace_id: WorkspaceId,
         node_id: NodeId,
-    ) -> Result<Vec<DockerImageDto>, AppError> {
+    ) -> Result<DockerResourcePage<DockerImageDto>, AppError> {
         match self
             .dispatch_rpc(
                 workspace_id,
@@ -789,7 +812,15 @@ impl DockerWorkloadsAdapter {
             )
             .await?
         {
-            AgentResponse::DockerImages { images, .. } => Ok(images),
+            AgentResponse::DockerImages {
+                images,
+                truncated,
+                total_count,
+            } => Ok(DockerResourcePage {
+                total_count: total_count.max(u64::try_from(images.len()).unwrap_or(u64::MAX)),
+                items: images,
+                truncated,
+            }),
             AgentResponse::Error { code, message } => Err(map_agent_err(code, &message)),
             other => Err(unexpected_resp_err(other)),
         }

@@ -380,6 +380,7 @@ pub(crate) async fn execute_agent_deploy_release(
                 replace_env: true,
                 target_port: job.app.target_port,
                 host_port: job.app.host_port,
+                allow_privileged_ports: false,
             }))
         }
         DeployExecMode::Build { pinned_commit_sha } => {

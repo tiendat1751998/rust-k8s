@@ -143,6 +143,10 @@ pub struct HostListeningPortDto {
     pub port: u16,
     #[serde(default)]
     pub inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,6 +350,11 @@ impl HostDeepTelemetrySnapshot {
         self.cpu_model = InStreamRedactor::redact_str(&self.cpu_model);
         self.os_pretty_name = InStreamRedactor::redact_str(&self.os_pretty_name);
         self.kernel_version = InStreamRedactor::redact_str(&self.kernel_version);
+        for lp in &mut self.listening_ports {
+            if let Some(ref mut proc_name) = lp.process_name {
+                *proc_name = InStreamRedactor::redact_str(proc_name);
+            }
+        }
         for proc_item in &mut self.top_processes {
             proc_item.cmdline = InStreamRedactor::redact_str(&proc_item.cmdline);
         }

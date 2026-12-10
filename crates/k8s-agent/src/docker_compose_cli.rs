@@ -178,7 +178,7 @@ impl DockerComposeRunner {
             && matches!(req.action, ComposeActionKind::Up | ComposeActionKind::Pull)
             && let Err(resp) = validate_compose_images_ssrf(&prepared.disk_images).await
         {
-            drop(prepared.docker_config_dir);
+            prepared.docker_config_dir.cleanup().await;
             return *resp;
         }
         if req.compose_yaml.is_none() && req.action == ComposeActionKind::Up {
@@ -193,7 +193,7 @@ impl DockerComposeRunner {
             )
             .await
             {
-                drop(prepared.docker_config_dir);
+                prepared.docker_config_dir.cleanup().await;
                 return AgentResponse::Error { code, message };
             }
         }
@@ -205,16 +205,13 @@ impl DockerComposeRunner {
             &docker_bin,
             &args,
             &prepared.stack_dir,
-            prepared
-                .docker_config_dir
-                .as_ref()
-                .map(TempDockerConfigDir::path),
+            &prepared.docker_config_dir,
             &self.docker_sock_path,
         )
         .await;
 
-        // Explicitly drop ephemeral DOCKER_CONFIG auth directory as soon as subprocess terminates.
-        drop(prepared.docker_config_dir);
+        // Explicitly wipe ephemeral DOCKER_CONFIG/HOME/XDG dir off the Tokio worker immediately after subprocess exits.
+        prepared.docker_config_dir.cleanup().await;
 
         let cmd_out = match run_res {
             Ok(out) => out,
@@ -335,7 +332,7 @@ struct PreparedComposeWorkspace {
     disk_images: Vec<String>,
     disk_named_volumes: Vec<ComposeNamedVolumeRef>,
     env_literal_secrets: Vec<String>,
-    docker_config_dir: Option<TempDockerConfigDir>,
+    docker_config_dir: TempDockerConfigDir,
 }
 
 struct TempFileGuard(Option<PathBuf>);
@@ -361,26 +358,108 @@ impl Drop for TempFileGuard {
     }
 }
 
-struct TempDockerConfigDir(PathBuf);
+fn create_dir_0700(path: &Path, ctx: &str) -> Result<(), Box<AgentResponse>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(DOCKER_COMPOSE_PROJECT_DIR_MODE)
+            .create(path)
+            .map_err(|e| io_err(ctx, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path).map_err(|e| io_err(ctx, e))?;
+    }
+    Ok(())
+}
+
+fn cleanup_temp_docker_dir(root: &Path) {
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    let cfg_file = root.join("docker").join("config.json");
+    if let Err(err) = fs::remove_file(&cfg_file)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(path = %cfg_file.display(), error = %err, "cleanup temp docker config.json failed");
+    }
+    if let Err(err) = fs::remove_dir_all(root)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(path = %root.display(), error = %err, "cleanup temp DOCKER_CONFIG dir failed");
+    }
+}
+
+/// Ephemeral `0700` per-invocation Docker home/config/cache directory inside `stacks_dir`,
+/// ensuring `ProtectHome=yes` parity with async `cleanup().await` and synchronous `Drop` fallback.
+struct TempDockerConfigDir {
+    root: PathBuf,
+    cleaned: bool,
+}
 
 impl TempDockerConfigDir {
-    fn path(&self) -> &Path {
-        &self.0
+    fn create(
+        stacks_dir: &Path,
+        registries: &[EphemeralRegistryAuth],
+    ) -> Result<Self, Box<AgentResponse>> {
+        ensure_dir_0700_no_symlink(stacks_dir)?;
+        let root = stacks_dir.join(format!(".docker-cfg-{}", Uuid::new_v4()));
+        create_dir_0700(&root, "creating ephemeral compose docker work root")?;
+        let guard = Self {
+            root,
+            cleaned: false,
+        };
+        create_dir_0700(&guard.home_dir(), "creating ephemeral compose HOME dir")?;
+        create_dir_0700(
+            &guard.xdg_config_dir(),
+            "creating ephemeral compose XDG_CONFIG_HOME dir",
+        )?;
+        create_dir_0700(
+            &guard.xdg_cache_dir(),
+            "creating ephemeral compose XDG_CACHE_HOME dir",
+        )?;
+        let docker_dir = guard.docker_config_dir();
+        create_dir_0700(&docker_dir, "creating ephemeral compose DOCKER_CONFIG dir")?;
+
+        if !registries.is_empty() {
+            write_ephemeral_docker_config_json(&docker_dir, registries)?;
+        }
+        Ok(guard)
+    }
+
+    fn home_dir(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn xdg_config_dir(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    fn xdg_cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    fn docker_config_dir(&self) -> PathBuf {
+        self.root.join("docker")
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        let root = std::mem::take(&mut self.root);
+        if let Err(join_err) =
+            tokio::task::spawn_blocking(move || cleanup_temp_docker_dir(&root)).await
+        {
+            tracing::debug!(error = %join_err, "async temp compose DOCKER_CONFIG cleanup join failed");
+        }
     }
 }
 
 impl Drop for TempDockerConfigDir {
     fn drop(&mut self) {
-        let cfg_file = self.0.join("config.json");
-        if let Err(err) = fs::remove_file(&cfg_file)
-            && err.kind() != ErrorKind::NotFound
-        {
-            tracing::debug!(path = %cfg_file.display(), error = %err, "cleanup temp docker config.json failed");
-        }
-        if let Err(err) = fs::remove_dir_all(&self.0)
-            && err.kind() != ErrorKind::NotFound
-        {
-            tracing::debug!(path = %self.0.display(), error = %err, "cleanup temp DOCKER_CONFIG dir failed");
+        if !self.cleaned {
+            self.cleaned = true;
+            cleanup_temp_docker_dir(&self.root);
         }
     }
 }
@@ -490,11 +569,7 @@ fn prepare_compose_workspace_blocking(
         }
     }
 
-    let docker_config_dir = if !registries.is_empty() {
-        Some(create_ephemeral_docker_config_dir(stacks_dir, registries)?)
-    } else {
-        None
-    };
+    let docker_config_dir = TempDockerConfigDir::create(stacks_dir, registries)?;
 
     let mut env_literal_secrets: Vec<String> = literal_secrets.into_iter().collect();
     // Sort descending by length so longer secrets replace before shorter substrings.
@@ -756,25 +831,10 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<String, Bo
     })
 }
 
-fn create_ephemeral_docker_config_dir(
-    stacks_dir: &Path,
+fn write_ephemeral_docker_config_json(
+    docker_dir: &Path,
     registries: &[EphemeralRegistryAuth],
-) -> Result<TempDockerConfigDir, Box<AgentResponse>> {
-    let dir_path = stacks_dir.join(format!(".docker-cfg-{}", Uuid::new_v4()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(DOCKER_COMPOSE_PROJECT_DIR_MODE)
-            .create(&dir_path)
-            .map_err(|e| io_err("creating ephemeral DOCKER_CONFIG dir", e))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir(&dir_path).map_err(|e| io_err("creating ephemeral DOCKER_CONFIG dir", e))?;
-    }
-    let guard = TempDockerConfigDir(dir_path.clone());
-
+) -> Result<(), Box<AgentResponse>> {
     let mut auths = Map::new();
     for reg in registries {
         let user = reg.username.as_deref().unwrap_or("");
@@ -796,7 +856,7 @@ fn create_ephemeral_docker_config_dir(
         })
     })?);
 
-    let cfg_path = dir_path.join("config.json");
+    let cfg_path = docker_dir.join("config.json");
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -814,7 +874,7 @@ fn create_ephemeral_docker_config_dir(
     file.sync_all()
         .map_err(|e| io_err("syncing ephemeral config.json", e))?;
 
-    Ok(guard)
+    Ok(())
 }
 
 fn build_compose_args(
@@ -917,7 +977,7 @@ async fn run_compose_subprocess(
     docker_bin: &str,
     args: &[String],
     working_dir: &Path,
-    docker_config_dir: Option<&Path>,
+    docker_config_dir: &TempDockerConfigDir,
     docker_sock_path: &Path,
 ) -> Result<SubprocessOutput, Box<AgentResponse>> {
     let mut cmd = Command::new(docker_bin);
@@ -925,6 +985,10 @@ async fn run_compose_subprocess(
         .current_dir(working_dir)
         .env_clear()
         .env("LC_ALL", COMPOSE_SAFE_LC_ALL)
+        .env("DOCKER_CONFIG", docker_config_dir.docker_config_dir())
+        .env("HOME", docker_config_dir.home_dir())
+        .env("XDG_CONFIG_HOME", docker_config_dir.xdg_config_dir())
+        .env("XDG_CACHE_HOME", docker_config_dir.xdg_cache_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -944,9 +1008,6 @@ async fn run_compose_subprocess(
     {
         let _ = docker_sock_path;
         cmd.env("SYSTEMROOT", &cfg.windows_system_root);
-    }
-    if let Some(dc) = docker_config_dir {
-        cmd.env("DOCKER_CONFIG", dc);
     }
 
     let mut child = match cmd.spawn() {

@@ -526,12 +526,23 @@ pub struct GitDeployRollbackRequest {
     pub target_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_port: Option<u16>,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
 }
 
 impl GitDeployRollbackRequest {
     pub fn validate(&self) -> Result<(), DomainError> {
         validate_deploy_image_tag(&self.slug, &self.image_tag)?;
-        validate_ports_and_env(&self.env_vars, self.target_port, self.host_port)
+        validate_ports_and_env(&self.env_vars, self.target_port, self.host_port)?;
+        if let Some(hp) = self.host_port
+            && hp < 1024
+            && !self.allow_privileged_ports
+        {
+            return Err(bad_in(format!(
+                "host_port {hp} (< 1024) requires explicit allow_privileged_ports=true"
+            )));
+        }
+        Ok(())
     }
 }
 

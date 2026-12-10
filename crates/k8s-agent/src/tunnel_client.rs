@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use common::{
-    AgentResponse, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId, RpcResponse,
-    TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat, WorkspaceId,
+    AgentResponse, ErrorCode, FrameKind, InStreamRedactor, MAX_TUNNEL_FRAME_BYTES, NodeId,
+    RpcResponse, TUNNEL_PROTOCOL_VERSION, TunnelFrame, TunnelHeartbeat, WorkspaceId,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng as _;
@@ -34,6 +34,7 @@ use crate::telemetry_proc::encode_single_sample_frame;
 
 pub const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 const MAX_CONCURRENT_RPCS: usize = 64;
+const MAX_FALLBACK_RPC_ERROR_BYTES: usize = 256;
 
 enum OutboundWsItem {
     Frame(TunnelFrame),
@@ -645,18 +646,16 @@ fn handle_inbound_frame<H>(
                     resp,
                     AgentResponse::AgentTokenRotated(ref ack) if ack.applied
                 );
-                let rpc_resp = RpcResponse { id: req.id, resp };
-                match TunnelFrame::encode_rpc_response(&rpc_resp) {
-                    Ok(mut resp_frame) => {
-                        resp_frame.stream_id = stream_id;
-                        if let Err(err) = tx.send(resp_frame).await {
-                            tracing::debug!(error = %err, "tunnel closed before RPC response sent");
-                        } else if notify_token_rotated && let Some(live) = h.live_auth_token() {
-                            live.notify_reconnect();
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to encode RpcResponse");
+                let (resp_frame, primary_ok) =
+                    encode_rpc_response_or_fallback(req.id, stream_id, resp);
+                if let Some(resp_frame) = resp_frame {
+                    if let Err(err) = tx.send(resp_frame).await {
+                        tracing::debug!(error = %err, "tunnel closed before RPC response sent");
+                    } else if primary_ok
+                        && notify_token_rotated
+                        && let Some(live) = h.live_auth_token()
+                    {
+                        live.notify_reconnect();
                     }
                 }
             });
@@ -674,6 +673,57 @@ fn handle_inbound_frame<H>(
         | FrameKind::BackupProgress
         | FrameKind::LogArchiveManifest => {
             let _unused = TUNNEL_PROTOCOL_VERSION;
+        }
+    }
+}
+
+/// Zero-Silent-Drop encoder: always emits a bounded fallback `AgentResponse::Error` preserving
+/// `req_id` and `stream_id` if primary `RpcResponse` encoding fails so control-plane never hangs.
+fn encode_rpc_response_or_fallback(
+    rpc_id: uuid::Uuid,
+    stream_id: u64,
+    resp: AgentResponse,
+) -> (Option<TunnelFrame>, bool) {
+    let rpc_resp = RpcResponse { id: rpc_id, resp };
+    match TunnelFrame::encode_rpc_response(&rpc_resp) {
+        Ok(mut frame) => {
+            frame.stream_id = stream_id;
+            (Some(frame), true)
+        }
+        Err(err) => {
+            let raw_msg = format!("agent failed to encode RPC response: {err}");
+            let scrubbed = InStreamRedactor::redact_str(&raw_msg);
+            tracing::error!(
+                req_id = %rpc_id,
+                stream_id,
+                error = %scrubbed,
+                "failed to encode RpcResponse; sending bounded fallback Error frame"
+            );
+            let bounded_msg =
+                crate::docker_ops::truncate_utf8_bytes(&scrubbed, MAX_FALLBACK_RPC_ERROR_BYTES);
+            let fallback = RpcResponse {
+                id: rpc_id,
+                resp: AgentResponse::Error {
+                    code: ErrorCode::InternalError,
+                    message: bounded_msg,
+                },
+            };
+            match TunnelFrame::encode_rpc_response(&fallback) {
+                Ok(mut frame) => {
+                    frame.stream_id = stream_id;
+                    (Some(frame), false)
+                }
+                Err(fallback_err) => {
+                    let scrubbed_fallback = InStreamRedactor::redact_str(&fallback_err.to_string());
+                    tracing::error!(
+                        req_id = %rpc_id,
+                        stream_id,
+                        error = %scrubbed_fallback,
+                        "failed to encode fallback RpcResponse error frame"
+                    );
+                    (None, false)
+                }
+            }
         }
     }
 }

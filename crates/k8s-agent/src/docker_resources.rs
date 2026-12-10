@@ -11,11 +11,86 @@ use bollard::volume::{
 };
 use common::{
     AgentResponse, DockerNetworkDto, DockerPruneReport, DockerVolumeDto, ErrorCode,
-    is_reserved_network_name, is_valid_docker_name, validate_network_driver,
-    validate_volume_driver,
+    MAX_TUNNEL_FRAME_BYTES, is_reserved_network_name, is_valid_docker_name,
+    validate_network_driver, validate_volume_driver,
 };
 
+use crate::docker_ops::truncate_utf8_bytes;
 use crate::docker_ops::unix::{DOCKER_TIMEOUT, map_bollard_err, timeout_err};
+
+/// Maximum serialized JSON byte budget for Docker volume/network/image list RPC responses (`16 KiB` under `MAX_TUNNEL_FRAME_BYTES`).
+pub const MAX_DOCKER_LIST_FRAME_BYTES: usize = MAX_TUNNEL_FRAME_BYTES - 16_384;
+/// Maximum number of Docker label entries retained per volume/network list item.
+pub const MAX_DOCKER_LABELS_PER_ITEM: usize = 32;
+/// Maximum UTF-8 byte length per Docker label key in list responses.
+pub const MAX_DOCKER_LABEL_KEY_BYTES: usize = 128;
+/// Maximum UTF-8 byte length per Docker label value in list responses.
+pub const MAX_DOCKER_LABEL_VAL_BYTES: usize = 512;
+/// Maximum number of `repo_tags` entries retained per Docker image list item.
+pub const MAX_DOCKER_REPO_TAGS: usize = 32;
+/// Maximum UTF-8 byte length per `repo_tags` entry in Docker image list responses.
+pub const MAX_DOCKER_REPO_TAG_BYTES: usize = 256;
+
+/// Deterministically bounds Docker label maps (`<= 32` sorted entries, keys `<= 128B`, values `<= 512B`).
+pub(crate) fn compact_docker_labels<I>(raw: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let sorted: BTreeMap<String, String> = raw.into_iter().collect();
+    let mut out = BTreeMap::new();
+    for (k, v) in sorted {
+        if out.len() >= MAX_DOCKER_LABELS_PER_ITEM {
+            break;
+        }
+        let key = truncate_utf8_bytes(&k, MAX_DOCKER_LABEL_KEY_BYTES);
+        let val = truncate_utf8_bytes(&v, MAX_DOCKER_LABEL_VAL_BYTES);
+        out.insert(key, val);
+    }
+    out
+}
+
+/// Deterministically bounds Docker image `repo_tags` (`<= 32` entries, each `<= 256B` UTF-8 safe).
+pub(crate) fn compact_docker_repo_tags(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .take(MAX_DOCKER_REPO_TAGS)
+        .map(|t| truncate_utf8_bytes(&t, MAX_DOCKER_REPO_TAG_BYTES))
+        .collect()
+}
+
+/// Packs Docker list items in `O(N)` so the resulting `AgentResponse` strictly stays within `MAX_DOCKER_LIST_FRAME_BYTES`.
+pub(crate) fn pack_docker_list_within_frame<T, F>(items: Vec<T>, build_resp: F) -> AgentResponse
+where
+    T: serde::Serialize,
+    F: Fn(Vec<T>, bool, u64) -> AgentResponse,
+{
+    let raw_len = items.len();
+    let total_count = u64::try_from(raw_len).unwrap_or(u64::MAX);
+    // Measure envelope with `truncated = false` (`"false"` is 1 byte longer than `"true"`, giving a safe upper bound).
+    let envelope_bytes =
+        serde_json::to_vec(&build_resp(Vec::new(), false, total_count)).map_or(128, |v| v.len());
+    let mut running_bytes = envelope_bytes;
+    let mut kept = Vec::with_capacity(raw_len.min(256));
+
+    for item in items {
+        let Ok(item_len) = serde_json::to_vec(&item).map(|v| v.len()) else {
+            break;
+        };
+        let sep = usize::from(!kept.is_empty());
+        if running_bytes.saturating_add(sep).saturating_add(item_len) > MAX_DOCKER_LIST_FRAME_BYTES
+        {
+            break;
+        }
+        running_bytes = running_bytes.saturating_add(sep).saturating_add(item_len);
+        kept.push(item);
+    }
+
+    let truncated = kept.len() < raw_len;
+    let mut resp = build_resp(kept, truncated, total_count);
+    if serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_DOCKER_LIST_FRAME_BYTES) {
+        resp = build_resp(Vec::new(), raw_len > 0, total_count);
+    }
+    resp
+}
 
 pub(crate) async fn list_docker_volumes(docker: &Docker) -> AgentResponse {
     match tokio::time::timeout(
@@ -25,14 +100,19 @@ pub(crate) async fn list_docker_volumes(docker: &Docker) -> AgentResponse {
     .await
     {
         Ok(Ok(res)) => {
-            let volumes = res
+            let volumes: Vec<DockerVolumeDto> = res
                 .volumes
                 .unwrap_or_default()
                 .into_iter()
-                .take(200)
-                .map(map_volume_dto)
+                .map(map_volume_dto_compacted)
                 .collect();
-            AgentResponse::DockerVolumes(volumes)
+            pack_docker_list_within_frame(volumes, |volumes, truncated, total_count| {
+                AgentResponse::DockerVolumes {
+                    volumes,
+                    truncated,
+                    total_count,
+                }
+            })
         }
         Ok(Err(err)) => map_bollard_err("list_volumes", err),
         Err(_) => timeout_err("list_volumes"),
@@ -125,8 +205,15 @@ pub(crate) async fn list_docker_networks(docker: &Docker) -> AgentResponse {
     .await
     {
         Ok(Ok(list)) => {
-            let networks = list.into_iter().take(200).map(map_network_dto).collect();
-            AgentResponse::DockerNetworks(networks)
+            let networks: Vec<DockerNetworkDto> =
+                list.into_iter().map(map_network_dto_compacted).collect();
+            pack_docker_list_within_frame(networks, |networks, truncated, total_count| {
+                AgentResponse::DockerNetworks {
+                    networks,
+                    truncated,
+                    total_count,
+                }
+            })
         }
         Ok(Err(err)) => map_bollard_err("list_networks", err),
         Err(_) => timeout_err("list_networks"),
@@ -256,6 +343,12 @@ fn map_volume_dto(vol: bollard::models::Volume) -> DockerVolumeDto {
     }
 }
 
+fn map_volume_dto_compacted(vol: bollard::models::Volume) -> DockerVolumeDto {
+    let mut dto = map_volume_dto(vol);
+    dto.labels = compact_docker_labels(dto.labels);
+    dto
+}
+
 fn map_network_dto(net: bollard::models::Network) -> DockerNetworkDto {
     DockerNetworkDto {
         id: net.id.unwrap_or_default(),
@@ -267,6 +360,12 @@ fn map_network_dto(net: bollard::models::Network) -> DockerNetworkDto {
         containers_count: u64::try_from(net.containers.map(|m| m.len()).unwrap_or(0)).unwrap_or(0),
         labels: net.labels.unwrap_or_default().into_iter().collect(),
     }
+}
+
+fn map_network_dto_compacted(net: bollard::models::Network) -> DockerNetworkDto {
+    let mut dto = map_network_dto(net);
+    dto.labels = compact_docker_labels(dto.labels);
+    dto
 }
 
 pub(crate) fn is_reserved_k8sagents_label(key: &str) -> bool {
@@ -311,5 +410,30 @@ mod tests {
         assert!(is_reserved_k8sagents_label("COM.DOCKER.COMPOSE.SERVICE"));
         assert!(is_reserved_k8sagents_label("com.docker.volume.anonymous"));
         assert!(!is_reserved_k8sagents_label("com.example.stack"));
+    }
+
+    #[test]
+    fn compacts_multibyte_utf8_labels_and_repo_tags_safely_at_byte_boundaries() {
+        // 4-byte emoji ('🦀' = 4 bytes) straddling exact byte caps 128, 512, and 256.
+        let key_straddle = format!("{}🦀tail", "k".repeat(MAX_DOCKER_LABEL_KEY_BYTES - 2));
+        let val_straddle = format!("{}🦀tail", "v".repeat(MAX_DOCKER_LABEL_VAL_BYTES - 1));
+        let labels = compact_docker_labels([(key_straddle, val_straddle)]);
+        assert_eq!(labels.len(), 1);
+        let (k, v) = labels.iter().next().unwrap();
+        assert_eq!(k.len(), MAX_DOCKER_LABEL_KEY_BYTES - 2);
+        assert_eq!(v.len(), MAX_DOCKER_LABEL_VAL_BYTES - 1);
+        assert!(k.is_char_boundary(k.len()));
+        assert!(v.is_char_boundary(v.len()));
+        assert!(!k.contains('🦀'));
+        assert!(!v.contains('🦀'));
+
+        let tag_straddle = format!("{}🦀:v1", "t".repeat(MAX_DOCKER_REPO_TAG_BYTES - 3));
+        let tags = compact_docker_repo_tags(vec![tag_straddle; MAX_DOCKER_REPO_TAGS + 5]);
+        assert_eq!(tags.len(), MAX_DOCKER_REPO_TAGS);
+        for t in &tags {
+            assert_eq!(t.len(), MAX_DOCKER_REPO_TAG_BYTES - 3);
+            assert!(t.is_char_boundary(t.len()));
+            assert!(!t.contains('🦀'));
+        }
     }
 }

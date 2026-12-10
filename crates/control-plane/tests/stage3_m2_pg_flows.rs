@@ -355,14 +355,18 @@ async fn handle_mock_agent_cmd(st: &LoopbackAgentState, cmd: AgentCommand) -> Ag
             removed_networks: 1,
             removed_volumes: u32::from(remove_volumes),
         },
-        AgentCommand::ListDockerVolumes => AgentResponse::DockerVolumes(vec![DockerVolumeDto {
-            name: "vol-1".to_owned(),
-            driver: "local".to_owned(),
-            mountpoint: "/var/lib/docker/volumes/vol-1/_data".to_owned(),
-            created_at: None,
-            labels: BTreeMap::new(),
-            scope: "local".to_owned(),
-        }]),
+        AgentCommand::ListDockerVolumes => AgentResponse::DockerVolumes {
+            volumes: vec![DockerVolumeDto {
+                name: "vol-1".to_owned(),
+                driver: "local".to_owned(),
+                mountpoint: "/var/lib/docker/volumes/vol-1/_data".to_owned(),
+                created_at: None,
+                labels: BTreeMap::new(),
+                scope: "local".to_owned(),
+            }],
+            truncated: false,
+            total_count: 1,
+        },
         AgentCommand::CreateDockerVolume {
             name,
             driver,
@@ -383,16 +387,20 @@ async fn handle_mock_agent_cmd(st: &LoopbackAgentState, cmd: AgentCommand) -> Ag
             reclaimed_bytes: 4096,
             removed_ids: vec!["vol-unused".to_owned()],
         }),
-        AgentCommand::ListDockerNetworks => AgentResponse::DockerNetworks(vec![DockerNetworkDto {
-            id: "net-id-1".to_owned(),
-            name: "app_net".to_owned(),
-            driver: "bridge".to_owned(),
-            scope: "local".to_owned(),
-            internal: false,
-            attachable: true,
-            containers_count: 1,
-            labels: BTreeMap::new(),
-        }]),
+        AgentCommand::ListDockerNetworks => AgentResponse::DockerNetworks {
+            networks: vec![DockerNetworkDto {
+                id: "net-id-1".to_owned(),
+                name: "app_net".to_owned(),
+                driver: "bridge".to_owned(),
+                scope: "local".to_owned(),
+                internal: false,
+                attachable: true,
+                containers_count: 1,
+                labels: BTreeMap::new(),
+            }],
+            truncated: false,
+            total_count: 1,
+        },
         AgentCommand::CreateDockerNetwork {
             name,
             driver,
@@ -417,12 +425,16 @@ async fn handle_mock_agent_cmd(st: &LoopbackAgentState, cmd: AgentCommand) -> Ag
             reclaimed_bytes: 0,
             removed_ids: vec!["old-net".to_owned()],
         }),
-        AgentCommand::ListDockerImages => AgentResponse::DockerImages(vec![DockerImageDto {
-            id: "sha256:1234".to_owned(),
-            repo_tags: vec!["nginx:1.27".to_owned()],
-            size_bytes: 64_000_000,
-            created_at: 1_700_000_000,
-        }]),
+        AgentCommand::ListDockerImages => AgentResponse::DockerImages {
+            images: vec![DockerImageDto {
+                id: "sha256:1234".to_owned(),
+                repo_tags: vec!["nginx:1.27".to_owned()],
+                size_bytes: 64_000_000,
+                created_at: 1_700_000_000,
+            }],
+            truncated: false,
+            total_count: 1,
+        },
         AgentCommand::PullDockerImage { image, .. } => {
             AgentResponse::DockerImagePulled(DockerImageDto {
                 id: "sha256:pulled123".to_owned(),

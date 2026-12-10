@@ -6,6 +6,7 @@ pub mod db_ops;
 pub mod docker_compose;
 pub mod git_deploy;
 pub mod host_files;
+pub mod host_telemetry;
 mod k8s;
 pub mod k8s_rescue;
 mod logs;

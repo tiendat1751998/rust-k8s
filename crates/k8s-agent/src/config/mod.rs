@@ -1,7 +1,9 @@
 //! Fail-fast edge daemon configuration centralizing all env reads, security allowlists, auxv page-size parsing, and redaction.
 
 mod aws;
+pub mod db_ops;
 pub mod docker_compose;
+pub mod git_deploy;
 pub mod host_files;
 mod k8s;
 pub mod k8s_rescue;
@@ -42,9 +44,17 @@ use crate::mtls::{
 use crate::pty_session::DEFAULT_PTY_MAX_DURATION;
 
 pub use aws::{AwsEnvConfig, validate_pod_identity_uri};
+pub use db_ops::{
+    DEFAULT_DB_OPS_DUMP_DIR, DEFAULT_DB_OPS_DUMP_TIMEOUT_SECS, DEFAULT_DB_OPS_MAX_CONCURRENCY,
+    DEFAULT_ENABLE_DB_OPS, DbOpsConfig,
+};
 pub use docker_compose::{
     DEFAULT_COMPOSE_MAX_CONCURRENCY, DEFAULT_COMPOSE_STACKS_DIR, DEFAULT_COMPOSE_TIMEOUT_SECS,
     DockerComposeAgentConfig,
+};
+pub use git_deploy::{
+    DEFAULT_DEPLOY_APPS_DIR, DEFAULT_DEPLOY_MAX_CONCURRENCY, DEFAULT_DEPLOY_TIMEOUT_SECS,
+    DEFAULT_ENABLE_GIT_DEPLOY, GitDeployConfig,
 };
 pub use host_files::{
     DEFAULT_ALLOWED_FILE_ROOTS, DEFAULT_HOST_DIR_MODE, DEFAULT_HOST_FILE_MODE,
@@ -122,6 +132,8 @@ pub struct AgentConfig {
     pub script_runner: ScriptRunnerAgentConfig,
     pub sysops: SysOpsAgentConfig,
     pub docker_compose: DockerComposeAgentConfig,
+    pub git_deploy: GitDeployConfig,
+    pub db_ops: DbOpsConfig,
     pub log_filter: String,
     pub log_paths: Vec<LogSourceSpec>,
     pub log_paths_explicit: bool,
@@ -251,6 +263,8 @@ impl AgentConfig {
         let script_runner = script_runner::parse_script_runner_config(&mut map)?;
         let sysops = sysops::parse_sysops_config(&mut map, &control_plane_url)?;
         let docker_compose = docker_compose::parse_docker_compose_config(&mut map)?;
+        let git_deploy = git_deploy::parse_git_deploy_config(&mut map)?;
+        let db_ops = db_ops::parse_db_ops_config(&mut map)?;
         let log_filter = logs::parse_log_filter(map.remove("RUST_LOG"))?;
         let (log_paths, log_paths_explicit) = logs::parse_log_paths(map.remove("AGENT_LOG_PATHS"))?;
         let log_archive = logs::parse_log_archive_config(&mut map, aws_region_fallback.as_deref())?;
@@ -350,6 +364,8 @@ impl AgentConfig {
             script_runner,
             sysops,
             docker_compose,
+            git_deploy,
+            db_ops,
             log_filter,
             log_paths,
             log_paths_explicit,
@@ -426,6 +442,8 @@ impl fmt::Debug for AgentConfig {
             .field("script_runner", &self.script_runner)
             .field("sysops", &self.sysops)
             .field("docker_compose", &self.docker_compose)
+            .field("git_deploy", &self.git_deploy)
+            .field("db_ops", &self.db_ops)
             .field("aws_creds", &self.aws_creds)
             .field("log_filter", &self.log_filter)
             .field("log_paths", &self.log_paths)

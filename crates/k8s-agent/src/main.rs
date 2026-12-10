@@ -55,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
         token_file_configured = config.token_file.is_some(),
         docker_available = docker.is_available(),
         swarm_active = docker.is_swarm_active(),
+        git_deploy_enabled = config.git_deploy.enabled,
+        db_ops_enabled = config.db_ops.enabled,
         "k8s-agent initialized"
     );
 

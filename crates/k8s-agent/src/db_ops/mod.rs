@@ -1,0 +1,454 @@
+//! Stage 5 M5 Pillar B — Quick PostgreSQL & Redis DB Ops service facade and SSRF/CIDR target guard.
+
+pub mod pg_parse;
+pub mod postgres;
+pub mod redis;
+pub mod staging;
+pub mod transport;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{
+    AgentResponse, DbAccessMode, DbConnectionCredentials, DbDumpDestination, DbDumpPrepareRequest,
+    DbDumpReadChunkRequest, DbEngine, DbInspectRequest, DbQueryRequest, DbTargetSpec, ErrorCode,
+    InStreamRedactor, IpCidr,
+};
+use secrecy::ExposeSecret;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::backup::aws_creds::AwsCredentialProvider;
+use crate::backup::s3_writer::{S3WriteOnlyClient, S3WriterConfig};
+use crate::config::AgentConfig;
+use crate::config::db_ops::{DB_DUMP_STAGED_TTL, DB_OPS_DNS_TIMEOUT, DbOpsConfig};
+use crate::docker_ops::{DockerOps, truncate_utf8_bytes};
+
+use staging::StagedDumpManager;
+
+const MIN_SCRUB_LEN: usize = 4;
+
+/// Bounded, fail-closed PostgreSQL & Redis quick inspection, read-only query, and streaming dump engine.
+pub struct DbOpsService {
+    pub(crate) cfg: DbOpsConfig,
+    pub(crate) docker: DockerOps,
+    pub(crate) docker_sock_path: PathBuf,
+    s3_writer: Option<S3WriterConfig>,
+    aws_creds: Option<Arc<AwsCredentialProvider>>,
+    db_ops_sem: Arc<Semaphore>,
+    staged: Arc<StagedDumpManager>,
+}
+
+impl DbOpsService {
+    pub fn from_agent_config(
+        config: &AgentConfig,
+        docker: DockerOps,
+        aws_creds: Option<Arc<AwsCredentialProvider>>,
+    ) -> Self {
+        let max_conc = config.db_ops.max_concurrency.max(1);
+        Self {
+            cfg: config.db_ops.clone(),
+            docker,
+            docker_sock_path: config.docker_sock_path.clone(),
+            s3_writer: config.s3_writer.clone(),
+            aws_creds,
+            db_ops_sem: Arc::new(Semaphore::new(max_conc)),
+            staged: Arc::new(StagedDumpManager::new(DB_DUMP_STAGED_TTL)),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    /// Unlinks every active staged `.gz` dump immediately (invoked on tunnel disconnect).
+    pub fn abort_all_staged_dumps(&self) {
+        self.staged.abort_all();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_bin_overrides(
+        &mut self,
+        psql: Option<String>,
+        pg_dump: Option<String>,
+        redis: Option<String>,
+    ) {
+        self.cfg.psql_bin_override = psql;
+        self.cfg.pg_dump_bin_override = pg_dump;
+        self.cfg.redis_bin_override = redis;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_staged_ttl_for_tests(&mut self, ttl: Duration) {
+        self.staged = Arc::new(StagedDumpManager::new(ttl));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_s3_writer_for_tests(&mut self, s3: Option<S3WriterConfig>) {
+        self.s3_writer = s3;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evict_expired_dumps(&self) {
+        self.staged.evict_expired();
+    }
+
+    pub async fn inspect(&self, req: DbInspectRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let host = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(h) => h,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        match req.target.engine {
+            DbEngine::Postgres => postgres::inspect_postgres(&ctx).await,
+            DbEngine::Redis => redis::inspect_redis(&ctx).await,
+        }
+    }
+
+    pub async fn query(&self, req: DbQueryRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let host = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(h) => h,
+            Err(resp) => return *resp,
+        };
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        match req.target.engine {
+            DbEngine::Postgres => {
+                postgres::query_postgres(&ctx, req.sql.as_deref().unwrap_or("")).await
+            }
+            DbEngine::Redis => {
+                let Some(cmd) = req.redis_command else {
+                    return AgentResponse::Error {
+                        code: ErrorCode::InvalidInput,
+                        message: "missing redis_command".to_owned(),
+                    };
+                };
+                redis::query_redis(&ctx, cmd, &req.redis_args).await
+            }
+        }
+    }
+
+    pub async fn dump_prepare(&self, req: DbDumpPrepareRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let host = match validate_db_target_network(&self.cfg, &req.target).await {
+            Ok(h) => h,
+            Err(resp) => return *resp,
+        };
+        if req.destination == DbDumpDestination::S3 && self.build_s3_client().is_err() {
+            return AgentResponse::Error {
+                code: ErrorCode::InvalidInput,
+                message: "S3 dump requested but agent S3 writer credentials are not configured"
+                    .to_owned(),
+            };
+        }
+        let Ok(_permit) = Arc::clone(&self.db_ops_sem).acquire_owned().await else {
+            return internal_resp("db ops semaphore closed");
+        };
+        let slot = match self.staged.reserve_slot(req.dump_id) {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let timeout = match req.timeout_secs {
+            Some(s) => Duration::from_secs(u64::from(s)).min(self.cfg.dump_timeout),
+            None => self.cfg.dump_timeout,
+        };
+        let ctx = DbExecCtx::new(self, &req.target, &req.credentials, host);
+        match req.target.engine {
+            DbEngine::Postgres => postgres::dump_postgres(&ctx, &req, timeout, slot).await,
+            DbEngine::Redis => redis::dump_redis(&ctx, &req, timeout, slot).await,
+        }
+    }
+
+    pub async fn dump_read_chunk(&self, req: DbDumpReadChunkRequest) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        if let Err(err) = req.validate() {
+            return AgentResponse::Error {
+                code: err.error_code(),
+                message: err.to_string(),
+            };
+        }
+        let staged = Arc::clone(&self.staged);
+        match tokio::task::spawn_blocking(move || staged.read_chunk(req)).await {
+            Ok(resp) => resp,
+            Err(e) => internal_resp(&format!("dump chunk read join failed: {e}")),
+        }
+    }
+
+    pub fn dump_abort(&self, dump_id: Uuid) -> AgentResponse {
+        if !self.cfg.enabled {
+            return disabled_error();
+        }
+        let existed = self.staged.abort(dump_id);
+        AgentResponse::CommandOk {
+            message: Some(if existed {
+                "staged database dump aborted and unlinked".to_owned()
+            } else {
+                "staged database dump not found or already cleaned up".to_owned()
+            }),
+            detail: Some(serde_json::json!({ "dump_id": dump_id, "existed": existed })),
+        }
+    }
+
+    pub(crate) fn build_s3_client(&self) -> Result<S3WriteOnlyClient, Box<AgentResponse>> {
+        if let Some(ref static_cfg) = self.s3_writer {
+            return S3WriteOnlyClient::new(static_cfg.clone())
+                .map_err(|e| internal_box(format!("initializing S3 client failed: {e}")));
+        }
+        if let Some(ref provider) = self.aws_creds {
+            let aws_cfg = provider.config();
+            let Some(region) = aws_cfg
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            else {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "AWS_REGION is required for S3 database dumps".to_owned(),
+                }));
+            };
+            let ep = aws_cfg.endpoint_url.clone();
+            let part = aws_cfg.s3_part_size_bytes;
+            return S3WriteOnlyClient::with_provider(
+                ep,
+                region.to_owned(),
+                part,
+                Arc::clone(provider),
+            )
+            .map_err(|e| internal_box(format!("initializing AWS S3 client failed: {e}")));
+        }
+        Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::InvalidInput,
+            message: "S3 writer is not configured on this agent".to_owned(),
+        }))
+    }
+}
+
+pub(crate) struct DbExecCtx<'a> {
+    pub(crate) service: &'a DbOpsService,
+    pub(crate) cfg: &'a DbOpsConfig,
+    pub(crate) target: &'a DbTargetSpec,
+    pub(crate) creds: &'a DbConnectionCredentials,
+    pub(crate) effective_host: String,
+    password_scrub: Option<String>,
+}
+
+impl<'a> DbExecCtx<'a> {
+    fn new(
+        service: &'a DbOpsService,
+        target: &'a DbTargetSpec,
+        creds: &'a DbConnectionCredentials,
+        effective_host: String,
+    ) -> Self {
+        let password_scrub = creds
+            .password
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned())
+            .filter(|s| s.len() >= MIN_SCRUB_LEN);
+        Self {
+            service,
+            cfg: &service.cfg,
+            target,
+            creds,
+            effective_host,
+            password_scrub,
+        }
+    }
+
+    pub(crate) fn scrub(&self, raw: &str) -> String {
+        let mut s = InStreamRedactor::redact_str(raw).replace('\0', "");
+        if let Some(ref pw) = self.password_scrub
+            && s.contains(pw.as_str())
+        {
+            s = s.replace(pw.as_str(), "[REDACTED]");
+        }
+        s
+    }
+}
+
+/// Enforces loopback-only for `docker_container` and loopback-or-`AGENT_DB_OPS_ALLOW_CIDRS` (never IMDS) for `host_tcp`.
+pub(crate) async fn validate_db_target_network(
+    cfg: &DbOpsConfig,
+    target: &DbTargetSpec,
+) -> Result<String, Box<AgentResponse>> {
+    let loopback_str = IpAddr::V4(Ipv4Addr::LOCALHOST).to_string();
+    match target.access_mode {
+        DbAccessMode::DockerContainer => {
+            if let Some(ref raw_host) = target.host {
+                let h = raw_host
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let is_lb = h.eq_ignore_ascii_case("localhost")
+                    || h.parse::<IpAddr>().is_ok_and(is_loopback_ip);
+                if !is_lb {
+                    return Err(Box::new(AgentResponse::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "docker_container mode restricts target host strictly to loopback"
+                            .to_owned(),
+                    }));
+                }
+                return Ok(h.to_owned());
+            }
+            Ok(loopback_str)
+        }
+        DbAccessMode::HostTcp => {
+            let raw = target
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Box::new(AgentResponse::Error {
+                        code: ErrorCode::InvalidInput,
+                        message: "host_tcp requires a target host".to_owned(),
+                    })
+                })?;
+            let clean = raw.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                check_db_tcp_ip(ip, &cfg.allow_cidrs)?;
+                return Ok(clean.to_owned());
+            }
+            if clean.eq_ignore_ascii_case("localhost") {
+                return Ok(loopback_str);
+            }
+            let port = target.port.unwrap_or(5432);
+            let addrs: Vec<SocketAddr> =
+                tokio::time::timeout(DB_OPS_DNS_TIMEOUT, tokio::net::lookup_host((clean, port)))
+                    .await
+                    .map_err(|_| {
+                        Box::new(AgentResponse::Error {
+                            code: ErrorCode::UpstreamTimeout,
+                            message: "database host DNS lookup timed out".to_owned(),
+                        })
+                    })?
+                    .map_err(|err| {
+                        Box::new(AgentResponse::Error {
+                            code: ErrorCode::InvalidInput,
+                            message: format!("database host DNS lookup failed: {err}"),
+                        })
+                    })?
+                    .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(AgentResponse::Error {
+                    code: ErrorCode::InvalidInput,
+                    message: "database host DNS returned zero addresses".to_owned(),
+                }));
+            }
+            for addr in &addrs {
+                check_db_tcp_ip(addr.ip(), &cfg.allow_cidrs)?;
+            }
+            Ok(clean.to_owned())
+        }
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_never_allowed_db_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0 || v4.is_link_local() || v4.is_multicast() || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(m) = v6.to_ipv4_mapped() {
+                return is_never_allowed_db_ip(IpAddr::V4(m));
+            }
+            let segs = v6.segments();
+            (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn check_db_tcp_ip(ip: IpAddr, allow_cidrs: &[IpCidr]) -> Result<(), Box<AgentResponse>> {
+    if is_never_allowed_db_ip(ip) {
+        return Err(Box::new(AgentResponse::Error {
+            code: ErrorCode::Forbidden,
+            message: format!("database target IP {ip} is permanently blocked (IMDS/link-local)"),
+        }));
+    }
+    if is_loopback_ip(ip) || allow_cidrs.iter().any(|c| c.contains(ip)) {
+        return Ok(());
+    }
+    Err(Box::new(AgentResponse::Error {
+        code: ErrorCode::Forbidden,
+        message: format!(
+            "database target IP {ip} is not loopback and not permitted by AGENT_DB_OPS_ALLOW_CIDRS"
+        ),
+    }))
+}
+
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn map_exec_err(ctx: &DbExecCtx<'_>, code: ErrorCode, msg: &str) -> Box<AgentResponse> {
+    Box::new(AgentResponse::Error {
+        code,
+        message: truncate_utf8_bytes(&ctx.scrub(msg), 512),
+    })
+}
+
+fn disabled_error() -> AgentResponse {
+    AgentResponse::Error {
+        code: ErrorCode::Forbidden,
+        message: "db ops is disabled (AGENT_ENABLE_DB_OPS is false)".to_owned(),
+    }
+}
+
+pub(crate) fn internal_resp(msg: &str) -> AgentResponse {
+    AgentResponse::Error {
+        code: ErrorCode::InternalError,
+        message: InStreamRedactor::redact_str(msg),
+    }
+}
+
+pub(crate) fn internal_box(msg: String) -> Box<AgentResponse> {
+    Box::new(internal_resp(&msg))
+}

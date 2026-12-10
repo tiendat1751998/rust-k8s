@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::backup_contracts::{BackupDriver, BackupDriverOptions};
+use crate::db_ops::{
+    DbDumpPrepareRequest, DbDumpReadChunkRequest, DbInspectRequest, DbQueryRequest,
+};
 use crate::devsecops::{CaptureHostBaselineRequest, RotateAgentTokenRequest};
 use crate::docker_ops_contracts::{
     ComposeStackActionRequest, CreateContainerRequest, RecreateContainerRequest,
@@ -16,6 +19,7 @@ use crate::docker_stacks::{
     DockerStackSpec, EphemeralRegistryAuth, default_container_log_tail, default_stop_timeout_secs,
 };
 use crate::error::DomainError;
+use crate::git_deploy::{GitDeployBuildRequest, GitDeployRollbackRequest, GitFetchManifestRequest};
 use crate::host_files::{
     AbortHostFileWriteRequest, AppendHostFileChunkRequest, BeginHostFileWriteRequest,
     CommitHostFileWriteRequest, CreateHostDirRequest, DeleteHostPathRequest, ListHostDirRequest,
@@ -284,6 +288,16 @@ pub enum AgentCommand {
     CreateContainer(Box<CreateContainerRequest>),
     RecreateContainer(RecreateContainerRequest),
     ComposeStackAction(Box<ComposeStackActionRequest>),
+    GitDeployBuild(Box<GitDeployBuildRequest>),
+    GitDeployRollback(Box<GitDeployRollbackRequest>),
+    GitFetchManifest(Box<GitFetchManifestRequest>),
+    DbInspect(Box<DbInspectRequest>),
+    DbQuery(Box<DbQueryRequest>),
+    DbDumpPrepare(Box<DbDumpPrepareRequest>),
+    DbDumpReadChunk(DbDumpReadChunkRequest),
+    DbDumpAbort {
+        dump_id: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
@@ -527,6 +541,16 @@ enum AgentCommandDef {
     CreateContainer(Box<CreateContainerRequest>),
     RecreateContainer(RecreateContainerRequest),
     ComposeStackAction(Box<ComposeStackActionRequest>),
+    GitDeployBuild(Box<GitDeployBuildRequest>),
+    GitDeployRollback(Box<GitDeployRollbackRequest>),
+    GitFetchManifest(Box<GitFetchManifestRequest>),
+    DbInspect(Box<DbInspectRequest>),
+    DbQuery(Box<DbQueryRequest>),
+    DbDumpPrepare(Box<DbDumpPrepareRequest>),
+    DbDumpReadChunk(DbDumpReadChunkRequest),
+    DbDumpAbort {
+        dump_id: Uuid,
+    },
 }
 
 impl<'de> Deserialize<'de> for AgentCommand {

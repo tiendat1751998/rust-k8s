@@ -32,32 +32,40 @@ const FORBIDDEN_IPV6_CIDRS: [(Ipv6Addr, u8, &str); 3] = [
 
 /// Parses comma-separated `AGENT_K8S_ALLOW_CIDRS` entries (empty = fail-closed) and rejects any overlap with loopback/link-local/IMDS/ULA.
 pub(crate) fn parse_k8s_allow_cidrs(raw: Option<String>) -> anyhow::Result<Vec<IpCidr>> {
+    parse_cidr_allowlist(raw, "AGENT_K8S_ALLOW_CIDRS", false)
+}
+
+/// Parses a comma-separated CIDR allowlist, rejecting IMDS/link-local/ULA overlap (and loopback unless `allow_loopback`).
+pub(crate) fn parse_cidr_allowlist(
+    raw: Option<String>,
+    var_name: &str,
+    allow_loopback: bool,
+) -> anyhow::Result<Vec<IpCidr>> {
     let Some(val) = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in val.split(',') {
         let trimmed = entry.trim();
-        ensure!(
-            !trimmed.is_empty(),
-            "AGENT_K8S_ALLOW_CIDRS contains empty list entry"
-        );
-        let cidr = IpCidr::parse(trimmed).map_err(|err| {
-            anyhow::anyhow!("invalid CIDR `{trimmed}` in AGENT_K8S_ALLOW_CIDRS: {err}")
-        })?;
-        if let Some(reason) = overlapping_forbidden_cidr_reason(cidr) {
-            bail!("AGENT_K8S_ALLOW_CIDRS CIDR `{cidr}` overlaps forbidden {reason}");
+        ensure!(!trimmed.is_empty(), "{var_name} contains empty list entry");
+        let cidr = IpCidr::parse(trimmed)
+            .map_err(|err| anyhow::anyhow!("invalid CIDR `{trimmed}` in {var_name}: {err}"))?;
+        if let Some(reason) = overlapping_forbidden_cidr_reason(cidr, allow_loopback) {
+            bail!("{var_name} CIDR `{cidr}` overlaps forbidden {reason}");
         }
         out.push(cidr);
     }
     Ok(out)
 }
 
-fn overlapping_forbidden_cidr_reason(cand: IpCidr) -> Option<&'static str> {
+fn overlapping_forbidden_cidr_reason(cand: IpCidr, allow_loopback: bool) -> Option<&'static str> {
     match cand.addr {
-        IpAddr::V4(v4) => check_ipv4_overlap(v4, cand.prefix_len),
+        IpAddr::V4(v4) => check_ipv4_overlap(v4, cand.prefix_len, allow_loopback),
         IpAddr::V6(v6) => {
             for (f_net, f_len, label) in FORBIDDEN_IPV6_CIDRS {
+                if allow_loopback && f_net == Ipv6Addr::LOCALHOST {
+                    continue;
+                }
                 if ipv6_cidrs_overlap(v6, cand.prefix_len, f_net, f_len) {
                     return Some(label);
                 }
@@ -68,7 +76,7 @@ fn overlapping_forbidden_cidr_reason(cand: IpCidr) -> Option<&'static str> {
             }
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 let v4_len = cand.prefix_len.saturating_sub(96);
-                if let Some(reason) = check_ipv4_overlap(mapped_v4, v4_len) {
+                if let Some(reason) = check_ipv4_overlap(mapped_v4, v4_len, allow_loopback) {
                     return Some(reason);
                 }
             }
@@ -78,15 +86,22 @@ fn overlapping_forbidden_cidr_reason(cand: IpCidr) -> Option<&'static str> {
                     return Some("SIIT IPv4-translated loopback/IMDS ::ffff:0:0:0/96");
                 }
                 let siit_v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
-                return check_ipv4_overlap(siit_v4, cand.prefix_len.saturating_sub(96));
+                return check_ipv4_overlap(
+                    siit_v4,
+                    cand.prefix_len.saturating_sub(96),
+                    allow_loopback,
+                );
             }
             None
         }
     }
 }
 
-fn check_ipv4_overlap(cand: Ipv4Addr, cand_len: u8) -> Option<&'static str> {
+fn check_ipv4_overlap(cand: Ipv4Addr, cand_len: u8, allow_loopback: bool) -> Option<&'static str> {
     for (f_net, f_len, label) in FORBIDDEN_IPV4_CIDRS {
+        if allow_loopback && f_net == Ipv4Addr::new(127, 0, 0, 0) {
+            continue;
+        }
         if ipv4_cidrs_overlap(cand, cand_len, f_net, f_len) {
             return Some(label);
         }

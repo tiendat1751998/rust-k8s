@@ -72,9 +72,10 @@ async fn migrations_create_14_tables_seed_default_workspace_and_enforce_roles() 
         "deploy_env_vars",
         "deploy_releases",
         "db_connections",
+        "http_uptime_probes",
     ];
-    assert_eq!(expected_tables.len(), 42);
-    assert_eq!(expected_tables[9..].len(), 33);
+    assert_eq!(expected_tables.len(), 43);
+    assert_eq!(expected_tables[9..].len(), 34);
     for table in expected_tables {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1)",
@@ -158,6 +159,56 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
             }
             tx_a.rollback().await.map_err(|e| format!("rollback tx_a: {e}"))?;
 
+            // Prove `http_uptime_probes` strict FORCE-RLS isolation as `app_user` (`NOBYPASSRLS`)
+            let probe_a = Uuid::new_v4();
+            let probe_b = Uuid::new_v4();
+            {
+                let mut ptx_a = begin_workspace_tx(&app_pool, ws_a)
+                    .await
+                    .map_err(|e| format!("ptx_a: {e}"))?;
+                sqlx::query("INSERT INTO http_uptime_probes (id, workspace_id, name, url) VALUES ($1, $2, $3, 'https://a.example.com/healthz')")
+                    .bind(probe_a)
+                    .bind(ws_a.as_uuid())
+                    .bind(format!("probe-a-{suffix}"))
+                    .execute(&mut *ptx_a)
+                    .await
+                    .map_err(|e| format!("insert probe_a: {e}"))?;
+                ptx_a.commit().await.map_err(|e| format!("commit ptx_a: {e}"))?;
+
+                let mut ptx_b = begin_workspace_tx(&app_pool, ws_b)
+                    .await
+                    .map_err(|e| format!("ptx_b: {e}"))?;
+                sqlx::query("INSERT INTO http_uptime_probes (id, workspace_id, name, url) VALUES ($1, $2, $3, 'https://b.example.com/healthz')")
+                    .bind(probe_b)
+                    .bind(ws_b.as_uuid())
+                    .bind(format!("probe-b-{suffix}"))
+                    .execute(&mut *ptx_b)
+                    .await
+                    .map_err(|e| format!("insert probe_b: {e}"))?;
+                let cross_probe_insert = sqlx::query("INSERT INTO http_uptime_probes (id, workspace_id, name, url) VALUES ($1, $2, $3, 'https://cross.example.com')")
+                    .bind(Uuid::new_v4())
+                    .bind(ws_a.as_uuid())
+                    .bind(format!("probe-cross-{suffix}"))
+                    .execute(&mut *ptx_b)
+                    .await;
+                if cross_probe_insert.is_ok() {
+                    return Err("cross-workspace http_uptime_probes INSERT succeeded under RLS".to_owned());
+                }
+                ptx_b.rollback().await.map_err(|e| format!("rollback ptx_b: {e}"))?;
+
+                let mut check_a = begin_workspace_tx(&app_pool, ws_a)
+                    .await
+                    .map_err(|e| format!("check_a: {e}"))?;
+                let seen_a: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM http_uptime_probes")
+                    .fetch_all(&mut *check_a)
+                    .await
+                    .map_err(|e| format!("select probes a: {e}"))?;
+                check_a.commit().await.map_err(|e| format!("commit check_a: {e}"))?;
+                if seen_a != vec![probe_a] {
+                    return Err(format!("workspace A saw unexpected http_uptime_probes: {seen_a:?}"));
+                }
+            }
+
             let mut raw_tx = app_pool.begin().await.map_err(|e| format!("raw_tx: {e}"))?;
             let leaked: Option<String> = sqlx::query_scalar("SELECT NULLIF(current_setting('app.workspace_id', true), '')")
                 .fetch_one(&mut *raw_tx).await.map_err(|e| format!("check leak: {e}"))?;
@@ -165,7 +216,7 @@ async fn app_user_rls_isolates_workspaces_and_rejects_empty_context() {
                 return Err(format!("app.workspace_id leaked across pool transaction: {leaked:?}"));
             }
             sqlx::query("SELECT set_config('app.workspace_id', '', true)").execute(&mut *raw_tx).await.map_err(|e| format!("set empty: {e}"))?;
-            for tbl in ["nodes", "incidents", "backup_policies", "audit_events"] {
+            for tbl in ["nodes", "incidents", "backup_policies", "audit_events", "http_uptime_probes"] {
                 let cnt: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {tbl}")).fetch_one(&mut *raw_tx).await.map_err(|e| format!("count {tbl}: {e}"))?;
                 if cnt != 0 {
                     return Err(format!("expected 0 rows from {tbl} on empty context, got {cnt}"));

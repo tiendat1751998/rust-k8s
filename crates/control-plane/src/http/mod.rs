@@ -69,12 +69,15 @@ pub fn build_router(state: AppState) -> Router {
             .merge(crate::inventory::long_ops_router())
             .merge(crate::logs::long_ops_router())
             .merge(crate::workloads::long_ops_router())
+            .merge(crate::deploy::long_ops_router())
             .merge(crate::db_ops::long_ops_router()),
         state.config.timings.http_long_ops_timeout,
     );
     let stream_routes = crate::inventory::stream_router()
         .merge(crate::logs::stream_router())
         .merge(crate::workloads::stream_router())
+        .merge(crate::deploy::stream_router())
+        .merge(crate::automation::stream_router())
         .merge(long_ops_routes);
     build_router_inner(state, rest_routes, stream_routes)
 }

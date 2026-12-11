@@ -25,6 +25,7 @@ use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
 use crate::http::middleware::RequestId;
 use crate::http::ok_json;
+use crate::inventory::JobStreamKind;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +262,12 @@ pub fn spawn_ws_revocation_listener(
                                 tracing::info!(%workspace_id, %node_id, "fenced local agent tunnel after previous token revocation event");
                             }
                         }
+                        Ok(crate::SystemEvent::CancelJobStream { workspace_id, job_id }) => {
+                            let cancelled = state.active_job_streams.cancel(workspace_id, job_id);
+                            if cancelled > 0 {
+                                tracing::info!(%workspace_id, %job_id, cancelled, "cancelled local active job stream(s) after HA CancelJobStream event");
+                            }
+                        }
                         Ok(_) => {}
                         Err(RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "WS revocation listener lagged on SystemEvent broadcast; reconciling active streams against PG16");
@@ -284,7 +291,9 @@ pub fn spawn_host_shell_revocation_listener(
     spawn_ws_revocation_listener(state, shutdown)
 }
 
-async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError> {
+/// Reconciles active WS/SSE sessions, Host PTYs, and background job streams against PG16 after
+/// a `SystemEvent` broadcast lag so missed revocation/cancellation events never leave live streams.
+pub async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError> {
     let entries = state.active_ws.active_entries_snapshot();
     if !entries.is_empty() {
         let mut sid_users: HashMap<Uuid, UserId> = HashMap::new();
@@ -367,6 +376,45 @@ async fn reconcile_active_ws_after_lag(state: &AppState) -> Result<(), AppError>
                 .tunnel_hub
                 .set_host_shell_approved(ws_id, node_id, false);
             state.active_ws.cancel_host_ptys(ws_id, node_id);
+        }
+    }
+
+    for (ws_id, job_id, kind) in state.active_job_streams.active_snapshot() {
+        let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
+        let cancelled = match kind {
+            JobStreamKind::DeployRelease { app_id } => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS( \
+                       SELECT 1 FROM deploy_releases \
+                       WHERE id = $1 AND app_id = $2 AND workspace_id = $3 \
+                         AND status = 'cancelled' \
+                     )",
+                )
+                .bind(job_id)
+                .bind(app_id)
+                .bind(ws_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?
+            }
+            JobStreamKind::ScriptTarget { run_id } => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS( \
+                       SELECT 1 FROM script_run_targets t \
+                       JOIN script_runs r ON r.id = t.run_id AND r.workspace_id = t.workspace_id \
+                       WHERE t.id = $1 AND t.workspace_id = $2 AND r.id = $3 \
+                         AND (t.status = 'cancelled' OR r.status = 'cancelled') \
+                     )",
+                )
+                .bind(job_id)
+                .bind(ws_id.as_uuid())
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        tx.commit().await?;
+        if cancelled {
+            state.active_job_streams.cancel(ws_id, job_id);
         }
     }
 

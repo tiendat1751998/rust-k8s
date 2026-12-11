@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use common::{
-    DeployBuildKind, DeployReleaseStatus, DeployTriggerKind, ErrorCode, UserId, WorkspaceId,
+    DeployBuildKind, DeployTriggerKind, ErrorCode, StreamOutputChunk, UserId, WorkspaceId,
 };
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -21,6 +21,7 @@ use crate::auth::WorkspaceRole;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
+use crate::inventory::stream_bridge::{JobStreamHandle, JobStreamKind};
 use crate::workloads::rbac_scope::{MemberRbacScope, RequestAuditCtx};
 
 use super::executor::{
@@ -32,7 +33,7 @@ use super::spec::{
     load_deploy_app_for_update_in_tx, verify_active_deploy_creator_in_tx,
 };
 use super::{
-    DeployAppDto, DeployAppLastStatus, DeployReleaseDto, RELEASE_SUMMARY_COLS,
+    DeployAppDto, DeployAppLastStatus, DeployReleaseDto, DeployReleaseState, RELEASE_SUMMARY_COLS,
     deploy_app_lease_key, parse_release_status_db, release_status_as_str, row_to_release_dto,
     scrub_deploy_text, trigger_kind_as_str,
 };
@@ -90,6 +91,7 @@ pub(crate) struct DeployReleaseJob {
     pub registry_ids: Vec<Uuid>,
     pub lease_key: String,
     pub lease_owner: Uuid,
+    pub stream_handle: JobStreamHandle,
 }
 
 /// RAII Drop guard releasing `deploy_app_lease` if TX1 fails or the HTTP request future is cancelled.
@@ -187,24 +189,29 @@ pub(crate) async fn update_release_phase(
     ws_id: WorkspaceId,
     app_id: Uuid,
     release_id: Uuid,
-    phase: DeployReleaseStatus,
+    phase: DeployReleaseState,
 ) -> Result<(), AppError> {
     let mut tx = begin_workspace_tx(&state.pool, ws_id).await?;
-    sqlx::query("UPDATE deploy_releases SET status = $3 WHERE id = $1 AND workspace_id = $2")
-        .bind(release_id)
-        .bind(ws_id.as_uuid())
-        .bind(release_status_as_str(phase))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE deploy_apps SET last_status = $3, updated_at = now() \
-         WHERE id = $1 AND workspace_id = $2",
+    let res = sqlx::query(
+        "UPDATE deploy_releases SET status = $3 \
+         WHERE id = $1 AND workspace_id = $2 AND status IN ('queued','building','deploying')",
     )
-    .bind(app_id)
+    .bind(release_id)
     .bind(ws_id.as_uuid())
-    .bind(DeployAppLastStatus::from(phase).as_str())
+    .bind(release_status_as_str(phase))
     .execute(&mut *tx)
     .await?;
+    if res.rows_affected() > 0 {
+        sqlx::query(
+            "UPDATE deploy_apps SET last_status = $3, updated_at = now() \
+             WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(app_id)
+        .bind(ws_id.as_uuid())
+        .bind(DeployAppLastStatus::from(phase).as_str())
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -307,7 +314,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
             })?;
             let target_status =
                 parse_release_status_db(&target_row.try_get::<String, _>("status")?)?;
-            if target_status != DeployReleaseStatus::Succeeded {
+            if target_status != DeployReleaseState::Succeeded {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     "can only rollback to a previously succeeded release",
@@ -465,7 +472,13 @@ pub(crate) async fn enqueue_and_spawn_deploy(
     }
     tx.commit().await?;
 
-    // Disarm pre-TX1 lease guard and transfer lease ownership to detached worker + panic guard.
+    // Disarm pre-TX1 lease guard, register live stream handle BEFORE spawning, and transfer ownership.
+    let stream_handle = state.active_job_streams.register(
+        ws_id,
+        dto.id,
+        JobStreamKind::DeployRelease { app_id },
+        &state.shutdown,
+    );
     lease_guard.armed = false;
     tokio::spawn(run_deploy_release_task(
         DeployReleaseJob {
@@ -483,6 +496,7 @@ pub(crate) async fn enqueue_and_spawn_deploy(
             registry_ids: params.registry_ids,
             lease_key,
             lease_owner,
+            stream_handle,
         },
         permit,
     ));
@@ -505,12 +519,32 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
     let exec_res: Result<TerminalDeployOutcome, AppError> = async {
         let materials = load_and_decrypt_materials(&job).await?;
         scrub_literals = materials.scrub_literals.clone();
+        if job.stream_handle.is_cancelled() {
+            return Ok(TerminalDeployOutcome {
+                succeeded: false,
+                release_status: DeployReleaseState::Cancelled,
+                commit_sha: None,
+                image_tag: None,
+                active_slot: None,
+                active_upstream_port: None,
+                nginx_vhost_filename: None,
+                build_log: String::new(),
+                log_truncated: false,
+                error_message: Some("deployment cancelled".to_owned()),
+                duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                terminal_chunk: Some(StreamOutputChunk::Error {
+                    seq: 1,
+                    code: ErrorCode::Conflict,
+                    message: "deployment cancelled".to_owned(),
+                }),
+            });
+        }
         update_release_phase(
             &job.state,
             job.app.workspace_id,
             job.app.id,
             job.release_id,
-            DeployReleaseStatus::Building,
+            DeployReleaseState::Building,
         )
         .await?;
         match job.app.build_kind {
@@ -528,31 +562,82 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
     }
     .await;
 
-    let outcome = match exec_res {
+    let mut outcome = match exec_res {
         Ok(o) => o,
         Err(err) => {
             let (scrubbed, _) =
                 scrub_deploy_text(err.message(), &scrub_literals, MAX_RELEASE_ERROR_BYTES);
             TerminalDeployOutcome {
                 succeeded: false,
-                release_status: DeployReleaseStatus::Failed,
+                release_status: DeployReleaseState::Failed,
                 commit_sha: None,
                 image_tag: None,
+                active_slot: None,
+                active_upstream_port: None,
+                nginx_vhost_filename: None,
                 build_log: String::new(),
                 log_truncated: false,
-                error_message: Some(scrubbed),
+                error_message: Some(scrubbed.clone()),
                 duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                terminal_chunk: Some(StreamOutputChunk::Error {
+                    seq: 0,
+                    code: err.code(),
+                    message: scrubbed,
+                }),
             }
         }
     };
 
-    if let Err(err) = persist_deploy_terminal_outcome(&job, &outcome).await {
-        tracing::error!(
-            workspace_id = %job.app.workspace_id, app_id = %job.app.id,
-            release_id = %job.release_id, error = ?err,
-            "failed persisting terminal deploy release outcome"
-        );
-    }
+    // Commit terminal DB outcome STRICTLY BEFORE broadcasting SSE `Done`/`Error` so immediate
+    // post-SSE client fetches always observe updated `active_slot`, `active_upstream_port`, and `status`.
+    let persisted_status = match persist_deploy_terminal_outcome(&job, &outcome).await {
+        Ok(st) => Some(st),
+        Err(err) => {
+            tracing::error!(
+                workspace_id = %job.app.workspace_id, app_id = %job.app.id,
+                release_id = %job.release_id, error = ?err,
+                "failed persisting terminal deploy release outcome"
+            );
+            None
+        }
+    };
+    let final_chunk = if persisted_status == Some(DeployReleaseState::Cancelled) {
+        StreamOutputChunk::Error {
+            seq: outcome
+                .terminal_chunk
+                .as_ref()
+                .map_or(0, StreamOutputChunk::seq),
+            code: ErrorCode::Conflict,
+            message: outcome
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "deployment cancelled".to_owned()),
+        }
+    } else if let Some(chunk) = outcome.terminal_chunk.take() {
+        chunk
+    } else if outcome.succeeded {
+        StreamOutputChunk::Done {
+            seq: 0,
+            exit_code: 0,
+            summary_json: Some(json!({
+                "release_id": job.release_id,
+                "status": release_status_as_str(outcome.release_status),
+                "active_slot": outcome.active_slot,
+                "active_upstream_port": outcome.active_upstream_port,
+                "nginx_vhost_filename": &outcome.nginx_vhost_filename,
+            })),
+        }
+    } else {
+        StreamOutputChunk::Error {
+            seq: 0,
+            code: ErrorCode::InternalError,
+            message: outcome
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "deployment failed".to_owned()),
+        }
+    };
+    job.stream_handle.send_chunk(final_chunk);
     release_deploy_lease_with_warn(&job.state.pool, &job.lease_key, job.lease_owner).await;
     panic_guard.armed = false;
 }
@@ -560,22 +645,25 @@ async fn run_deploy_release_task(job: DeployReleaseJob, _permit: OwnedSemaphoreP
 async fn persist_deploy_terminal_outcome(
     job: &DeployReleaseJob,
     outcome: &TerminalDeployOutcome,
-) -> Result<(), AppError> {
+) -> Result<DeployReleaseState, AppError> {
     let ws_id = job.app.workspace_id;
     let rel_status = outcome.release_status;
-    let app_status = match (outcome.succeeded, job.trigger_kind, outcome.release_status) {
-        (true, DeployTriggerKind::Rollback, _) | (false, _, DeployReleaseStatus::RolledBack) => {
-            DeployAppLastStatus::RolledBack
-        }
-        (true, _, _) => DeployAppLastStatus::Succeeded,
-        (false, _, _) => DeployAppLastStatus::Failed,
-    };
 
     let mut tx = begin_workspace_tx(&job.state.pool, ws_id).await?;
-    sqlx::query(
-        "UPDATE deploy_releases SET status=$3, commit_sha=COALESCE($4,commit_sha), \
-         image_tag=COALESCE($5,image_tag), build_log=$6, log_truncated=$7, error_message=$8, \
-         duration_ms=$9, finished_at=now() WHERE id=$1 AND workspace_id=$2",
+    let effective_status_raw: String = sqlx::query_scalar(
+        "UPDATE deploy_releases \
+         SET status = CASE WHEN status = 'cancelled' THEN 'cancelled' ELSE $3 END, \
+             commit_sha = COALESCE($4, commit_sha), \
+             image_tag = COALESCE($5, image_tag), \
+             build_log = $6, log_truncated = $7, \
+             error_message = CASE WHEN status = 'cancelled' THEN COALESCE(error_message, $8) ELSE $8 END, \
+             duration_ms = $9, \
+             slot = COALESCE($10, slot), \
+             upstream_port = COALESCE($11, upstream_port), \
+             nginx_vhost_filename = COALESCE($12, nginx_vhost_filename), \
+             finished_at = COALESCE(finished_at, now()) \
+         WHERE id = $1 AND workspace_id = $2 \
+         RETURNING status",
     )
     .bind(job.release_id)
     .bind(ws_id.as_uuid())
@@ -586,20 +674,41 @@ async fn persist_deploy_terminal_outcome(
     .bind(outcome.log_truncated)
     .bind(&outcome.error_message)
     .bind(outcome.duration_ms)
-    .execute(&mut *tx)
+    .bind(outcome.active_slot.map(|s| s.as_str()))
+    .bind(outcome.active_upstream_port.map(i32::from))
+    .bind(&outcome.nginx_vhost_filename)
+    .fetch_one(&mut *tx)
     .await?;
 
-    if outcome.succeeded {
+    let effective_status = DeployReleaseState::parse_db(&effective_status_raw)?;
+    let effective_succeeded =
+        outcome.succeeded && effective_status != DeployReleaseState::Cancelled;
+    let app_status = match (effective_succeeded, job.trigger_kind, effective_status) {
+        (true, DeployTriggerKind::Rollback, _) | (false, _, DeployReleaseState::RolledBack) => {
+            DeployAppLastStatus::RolledBack
+        }
+        (true, _, _) => DeployAppLastStatus::Succeeded,
+        (false, _, DeployReleaseState::Cancelled) => DeployAppLastStatus::Cancelled,
+        (false, _, _) => DeployAppLastStatus::Failed,
+    };
+
+    if effective_succeeded {
         sqlx::query(
-            "UPDATE deploy_apps SET active_release_id=$3, last_status=$4, \
-             last_commit_sha=COALESCE($5,last_commit_sha), last_deployed_at=now(), updated_at=now() \
-             WHERE id=$1 AND workspace_id=$2",
+            "UPDATE deploy_apps \
+             SET active_release_id = $3, last_status = $4, \
+                 last_commit_sha = COALESCE($5, last_commit_sha), \
+                 active_slot = COALESCE($6, active_slot), \
+                 active_upstream_port = COALESCE($7, active_upstream_port), \
+                 last_deployed_at = now(), updated_at = now() \
+             WHERE id = $1 AND workspace_id = $2",
         )
         .bind(job.app.id)
         .bind(ws_id.as_uuid())
         .bind(job.release_id)
         .bind(app_status.as_str())
         .bind(&outcome.commit_sha)
+        .bind(outcome.active_slot.map(|s| s.as_str()))
+        .bind(outcome.active_upstream_port.map(i32::from))
         .execute(&mut *tx)
         .await?;
     } else {
@@ -620,8 +729,10 @@ async fn persist_deploy_terminal_outcome(
         .await?;
     }
 
-    let audit_action = if outcome.succeeded {
+    let audit_action = if effective_succeeded {
         "deploy.release.succeeded"
+    } else if effective_status == DeployReleaseState::Cancelled {
+        "deploy.release.cancelled"
     } else {
         "deploy.release.failed"
     };
@@ -640,9 +751,12 @@ async fn persist_deploy_terminal_outcome(
                 "app_id": job.app.id,
                 "slug": &job.app.slug,
                 "release_number": job.release_number,
-                "status": release_status_as_str(rel_status),
+                "status": release_status_as_str(effective_status),
                 "commit_sha": &outcome.commit_sha,
                 "image_tag": &outcome.image_tag,
+                "slot": outcome.active_slot,
+                "upstream_port": outcome.active_upstream_port,
+                "nginx_vhost_filename": &outcome.nginx_vhost_filename,
                 "duration_ms": outcome.duration_ms,
                 "log_truncated": outcome.log_truncated,
                 "error_message": &outcome.error_message,
@@ -652,5 +766,5 @@ async fn persist_deploy_terminal_outcome(
     )
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(effective_status)
 }

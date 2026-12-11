@@ -6,13 +6,18 @@ use std::collections::HashSet;
 
 use common::ssrf::validate_https_url_with_allowed_private;
 use common::{
-    ClusterId, DeployBuildKind, ErrorCode, NodeId, UserId, WorkspaceId, validate_deploy_slug,
-    validate_git_branch, validate_relative_repo_path,
+    ClusterId, DEFAULT_DEPLOY_HEALTHCHECK_PATH, DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+    DeployBuildKind, DeploySlot, DeployVolumeBinding, ErrorCode, HealthcheckKind,
+    MAX_DEPLOY_CPU_MILLICORES, MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, MAX_DEPLOY_MEMORY_MB,
+    MAX_DEPLOY_VOLUME_BINDINGS, MIN_DEPLOY_CPU_MILLICORES, MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+    MIN_DEPLOY_MEMORY_MB, NodeId, UserId, WorkspaceId, is_valid_docker_name, validate_deploy_slug,
+    validate_git_branch, validate_healthcheck_path, validate_nginx_server_name,
+    validate_relative_repo_path,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -33,10 +38,13 @@ use super::{DeployAppDto, DeployAppLastStatus, build_kind_as_str, parse_build_ki
 
 pub(crate) const DEPLOY_APP_COLS: &str = "id, workspace_id, name, slug, build_kind, node_id, \
     cluster_id, k8s_namespace, repo_url, branch, git_username, dockerfile_path, compose_path, \
-    manifest_path, build_context_dir, target_port, host_port, public_domain, allow_bind_mounts, \
-    auto_deploy, require_approval, (deploy_token_enc IS NOT NULL) AS has_deploy_token, \
-    deploy_token_key_version, webhook_secret_key_version, active_release_id, last_status, \
-    last_commit_sha, last_deployed_at, last_webhook_at, created_by, created_at, updated_at";
+    manifest_path, build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
+    healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, active_slot, \
+    active_upstream_port, memory_mb, cpu_millicores, docker_network, volume_bindings_json, \
+    allow_existing_volumes, allow_bind_mounts, auto_deploy, require_approval, \
+    (deploy_token_enc IS NOT NULL) AS has_deploy_token, deploy_token_key_version, \
+    webhook_secret_key_version, active_release_id, last_status, last_commit_sha, \
+    last_deployed_at, last_webhook_at, created_by, created_at, updated_at";
 
 pub(crate) const DEFAULT_BRANCH: &str = "main";
 pub(crate) const DEFAULT_CONTEXT_DIR: &str = ".";
@@ -61,11 +69,21 @@ pub(crate) struct RawAppSpec<'a> {
     pub target_port: Option<u16>,
     pub host_port: Option<u16>,
     pub public_domain: Option<&'a str>,
+    pub healthcheck_kind: HealthcheckKind,
+    pub healthcheck_path: &'a str,
+    pub healthcheck_timeout_secs: u16,
+    pub nginx_auto_proxy: bool,
+    pub memory_mb: Option<u32>,
+    pub cpu_millicores: Option<u32>,
+    pub docker_network: Option<&'a str>,
+    pub volume_bindings: &'a [DeployVolumeBinding],
+    pub allow_existing_volumes: bool,
     pub allow_bind_mounts: bool,
     pub auto_deploy: bool,
     pub require_approval: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct NormalizedAppSpec {
     pub name: String,
     pub slug: String,
@@ -83,6 +101,15 @@ pub(crate) struct NormalizedAppSpec {
     pub target_port: Option<u16>,
     pub host_port: Option<u16>,
     pub public_domain: Option<String>,
+    pub healthcheck_kind: HealthcheckKind,
+    pub healthcheck_path: String,
+    pub healthcheck_timeout_secs: u16,
+    pub nginx_auto_proxy: bool,
+    pub memory_mb: Option<u32>,
+    pub cpu_millicores: Option<u32>,
+    pub docker_network: Option<String>,
+    pub volume_bindings: Vec<DeployVolumeBinding>,
+    pub allow_existing_volumes: bool,
     pub allow_bind_mounts: bool,
     pub auto_deploy: bool,
     pub require_approval: bool,
@@ -91,6 +118,8 @@ pub(crate) struct NormalizedAppSpec {
 impl NormalizedAppSpec {
     pub(crate) fn is_privileged(&self) -> bool {
         self.allow_bind_mounts
+            || self.allow_existing_volumes
+            || self.nginx_auto_proxy
             || self.host_port.is_some_and(|p| p < 1024)
             || self
                 .k8s_namespace
@@ -212,24 +241,90 @@ pub(crate) fn normalize_app_spec(
     validate_relative_repo_path(&build_context_dir)?;
     let public_domain = match raw.public_domain.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(d)
-            if d.len() <= 253
-                && !d.starts_with('.')
-                && !d.ends_with('.')
-                && !d.starts_with('-')
-                && !d.contains("..")
-                && d.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) =>
-        {
-            Some(d.to_ascii_lowercase())
+        Some(d) => {
+            let lower = d.to_ascii_lowercase();
+            validate_nginx_server_name(&lower)
+                .map_err(|_| bad_in("invalid public_domain hostname"))?;
+            Some(lower)
         }
-        Some(_) => return Err(bad_in("invalid public_domain hostname")),
     };
+    let healthcheck_path = raw.healthcheck_path.trim().to_owned();
+    let healthcheck_path = if healthcheck_path.is_empty() {
+        DEFAULT_DEPLOY_HEALTHCHECK_PATH.to_owned()
+    } else {
+        validate_healthcheck_path(&healthcheck_path)?;
+        healthcheck_path
+    };
+    if !(MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS..=MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS)
+        .contains(&raw.healthcheck_timeout_secs)
+    {
+        return Err(bad_in(format!(
+            "healthcheck_timeout_secs must be within {MIN_DEPLOY_HEALTHCHECK_TIMEOUT_SECS}..={MAX_DEPLOY_HEALTHCHECK_TIMEOUT_SECS}"
+        )));
+    }
+    if let Some(mem) = raw.memory_mb
+        && !(MIN_DEPLOY_MEMORY_MB..=MAX_DEPLOY_MEMORY_MB).contains(&mem)
+    {
+        return Err(bad_in(format!(
+            "memory_mb must be within {MIN_DEPLOY_MEMORY_MB}..={MAX_DEPLOY_MEMORY_MB}"
+        )));
+    }
+    if let Some(cpu) = raw.cpu_millicores
+        && !(MIN_DEPLOY_CPU_MILLICORES..=MAX_DEPLOY_CPU_MILLICORES).contains(&cpu)
+    {
+        return Err(bad_in(format!(
+            "cpu_millicores must be within {MIN_DEPLOY_CPU_MILLICORES}..={MAX_DEPLOY_CPU_MILLICORES}"
+        )));
+    }
+    let docker_network = match raw.docker_network.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(net) => {
+            if net.len() > 128 || net.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(bad_in(format!("invalid docker_network '{net}'")));
+            }
+            let lower = net.to_ascii_lowercase();
+            if lower == "host"
+                || lower.starts_with("host:")
+                || lower.starts_with("container:")
+                || lower.starts_with("ns:")
+                || lower.starts_with("service:")
+            {
+                return Err(bad_in(format!("docker_network '{net}' is forbidden")));
+            }
+            if !matches!(lower.as_str(), "bridge" | "none") && !is_valid_docker_name(net) {
+                return Err(bad_in(format!("invalid docker_network '{net}'")));
+            }
+            Some(net.to_owned())
+        }
+    };
+    if raw.volume_bindings.len() > MAX_DEPLOY_VOLUME_BINDINGS {
+        return Err(bad_in(format!(
+            "volume_bindings exceeds maximum {MAX_DEPLOY_VOLUME_BINDINGS}"
+        )));
+    }
+    for binding in raw.volume_bindings {
+        binding.validate()?;
+        if binding.is_bind_mount() && !raw.allow_bind_mounts {
+            return Err(bad_in(
+                "volume_bindings bind mount requires explicit allow_bind_mounts=true",
+            ));
+        }
+    }
     if raw.target_port == Some(0) || raw.host_port == Some(0) {
         return Err(bad_in("target_port and host_port must be 1..=65535"));
     }
     if raw.host_port.is_some() && raw.target_port.is_none() {
         return Err(bad_in("host_port requires target_port"));
+    }
+    if raw.nginx_auto_proxy {
+        if public_domain.is_none() {
+            return Err(bad_in("nginx_auto_proxy=true requires public_domain"));
+        }
+        if raw.build_kind == DeployBuildKind::Dockerfile && raw.target_port.is_none() {
+            return Err(bad_in(
+                "nginx_auto_proxy=true on dockerfile app requires target_port",
+            ));
+        }
     }
 
     let (node_id, cluster_id, k8s_namespace, dockerfile_path, compose_path, manifest_path) =
@@ -291,9 +386,15 @@ pub(crate) fn normalize_app_spec(
                     || raw.target_port.is_some()
                     || raw.host_port.is_some()
                     || raw.allow_bind_mounts
+                    || raw.allow_existing_volumes
+                    || raw.nginx_auto_proxy
+                    || raw.memory_mb.is_some()
+                    || raw.cpu_millicores.is_some()
+                    || docker_network.is_some()
+                    || !raw.volume_bindings.is_empty()
                 {
                     return Err(bad_in(
-                        "k8s_manifest app forbids dockerfile_path, compose_path, target_port, host_port, and allow_bind_mounts",
+                        "k8s_manifest app forbids dockerfile/compose container runtime options",
                     ));
                 }
                 (raw.node_id, Some(cid), Some(ns), None, None, Some(man))
@@ -317,6 +418,15 @@ pub(crate) fn normalize_app_spec(
         target_port: raw.target_port,
         host_port: raw.host_port,
         public_domain,
+        healthcheck_kind: raw.healthcheck_kind,
+        healthcheck_path,
+        healthcheck_timeout_secs: raw.healthcheck_timeout_secs,
+        nginx_auto_proxy: raw.nginx_auto_proxy,
+        memory_mb: raw.memory_mb,
+        cpu_millicores: raw.cpu_millicores,
+        docker_network,
+        volume_bindings: raw.volume_bindings.to_vec(),
+        allow_existing_volumes: raw.allow_existing_volumes,
         allow_bind_mounts: raw.allow_bind_mounts,
         auto_deploy: raw.auto_deploy,
         require_approval: raw.require_approval,
@@ -329,6 +439,48 @@ pub(crate) fn row_to_app_dto(
 ) -> Result<DeployAppDto, AppError> {
     let id: Uuid = row.try_get("id")?;
     let ws = WorkspaceId::from_uuid(row.try_get("workspace_id")?);
+    let hc_kind_raw: String = row.try_get("healthcheck_kind")?;
+    let healthcheck_kind = hc_kind_raw.parse::<HealthcheckKind>().map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("corrupt deploy_apps.healthcheck_kind '{hc_kind_raw}'"),
+        )
+    })?;
+    let hc_timeout_raw: i32 = row.try_get("healthcheck_timeout_secs")?;
+    let healthcheck_timeout_secs = u16::try_from(hc_timeout_raw).map_err(|_| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("corrupt deploy_apps.healthcheck_timeout_secs '{hc_timeout_raw}'"),
+        )
+    })?;
+    let active_slot = row
+        .try_get::<Option<String>, _>("active_slot")?
+        .map(|raw| {
+            raw.parse::<DeploySlot>().map_err(|_| {
+                AppError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt deploy_apps.active_slot '{raw}'"),
+                )
+            })
+        })
+        .transpose()?;
+    let active_upstream_port = row
+        .try_get::<Option<i32>, _>("active_upstream_port")?
+        .and_then(|p| u16::try_from(p).ok());
+    let memory_mb = row
+        .try_get::<Option<i32>, _>("memory_mb")?
+        .and_then(|m| u32::try_from(m).ok());
+    let cpu_millicores = row
+        .try_get::<Option<i32>, _>("cpu_millicores")?
+        .and_then(|c| u32::try_from(c).ok());
+    let volume_bindings_val: Value = row.try_get("volume_bindings_json")?;
+    let volume_bindings: Vec<DeployVolumeBinding> = serde_json::from_value(volume_bindings_val)
+        .map_err(|err| {
+            AppError::new(
+                ErrorCode::InternalError,
+                format!("corrupt deploy_apps.volume_bindings_json: {err}"),
+            )
+        })?;
     Ok(DeployAppDto {
         id,
         workspace_id: ws,
@@ -356,6 +508,17 @@ pub(crate) fn row_to_app_dto(
             .try_get::<Option<i32>, _>("host_port")?
             .and_then(|p| u16::try_from(p).ok()),
         public_domain: row.try_get("public_domain")?,
+        healthcheck_kind,
+        healthcheck_path: row.try_get("healthcheck_path")?,
+        healthcheck_timeout_secs,
+        nginx_auto_proxy: row.try_get("nginx_auto_proxy")?,
+        active_slot,
+        active_upstream_port,
+        memory_mb,
+        cpu_millicores,
+        docker_network: row.try_get("docker_network")?,
+        volume_bindings,
+        allow_existing_volumes: row.try_get("allow_existing_volumes")?,
         allow_bind_mounts: row.try_get("allow_bind_mounts")?,
         auto_deploy: row.try_get("auto_deploy")?,
         require_approval: row.try_get("require_approval")?,
@@ -585,8 +748,91 @@ pub(crate) async fn consume_deploy_mandatory_gov_in_tx(
     Ok((step_up.used_totp, audit))
 }
 
+/// Update-only clear flags bound into 4-Eyes approval payloads when explicitly set to `true`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DeployAppUpdateClearFlags {
+    pub clear_memory_mb: bool,
+    pub clear_cpu_millicores: bool,
+    pub clear_docker_network: bool,
+}
+
+fn insert_stage6_spec_approval_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    spec: &NormalizedAppSpec,
+) {
+    if spec.allow_existing_volumes {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
+    if spec.nginx_auto_proxy {
+        obj.insert("nginx_auto_proxy".to_owned(), json!(true));
+    }
+    if let Some(ref domain) = spec.public_domain {
+        obj.insert("public_domain".to_owned(), json!(domain));
+    }
+    if !spec.volume_bindings.is_empty() {
+        obj.insert("volume_bindings".to_owned(), json!(&spec.volume_bindings));
+    }
+    if let Some(ref net) = spec.docker_network {
+        obj.insert("docker_network".to_owned(), json!(net));
+    }
+    if let Some(mem) = spec.memory_mb {
+        obj.insert("memory_mb".to_owned(), json!(mem));
+    }
+    if let Some(cpu) = spec.cpu_millicores {
+        obj.insert("cpu_millicores".to_owned(), json!(cpu));
+    }
+    if spec.healthcheck_kind != HealthcheckKind::Tcp {
+        obj.insert("healthcheck_kind".to_owned(), json!(spec.healthcheck_kind));
+    }
+    if spec.healthcheck_path != DEFAULT_DEPLOY_HEALTHCHECK_PATH {
+        obj.insert("healthcheck_path".to_owned(), json!(&spec.healthcheck_path));
+    }
+    if spec.healthcheck_timeout_secs != DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS {
+        obj.insert(
+            "healthcheck_timeout_secs".to_owned(),
+            json!(spec.healthcheck_timeout_secs),
+        );
+    }
+}
+
+fn insert_stage6_app_approval_fields(obj: &mut serde_json::Map<String, Value>, app: &DeployAppDto) {
+    if app.allow_existing_volumes {
+        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    }
+    if app.nginx_auto_proxy {
+        obj.insert("nginx_auto_proxy".to_owned(), json!(true));
+    }
+    if let Some(ref domain) = app.public_domain {
+        obj.insert("public_domain".to_owned(), json!(domain));
+    }
+    if !app.volume_bindings.is_empty() {
+        obj.insert("volume_bindings".to_owned(), json!(&app.volume_bindings));
+    }
+    if let Some(ref net) = app.docker_network {
+        obj.insert("docker_network".to_owned(), json!(net));
+    }
+    if let Some(mem) = app.memory_mb {
+        obj.insert("memory_mb".to_owned(), json!(mem));
+    }
+    if let Some(cpu) = app.cpu_millicores {
+        obj.insert("cpu_millicores".to_owned(), json!(cpu));
+    }
+    if app.healthcheck_kind != HealthcheckKind::Tcp {
+        obj.insert("healthcheck_kind".to_owned(), json!(app.healthcheck_kind));
+    }
+    if app.healthcheck_path != DEFAULT_DEPLOY_HEALTHCHECK_PATH {
+        obj.insert("healthcheck_path".to_owned(), json!(&app.healthcheck_path));
+    }
+    if app.healthcheck_timeout_secs != DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS {
+        obj.insert(
+            "healthcheck_timeout_secs".to_owned(),
+            json!(app.healthcheck_timeout_secs),
+        );
+    }
+}
+
 pub(crate) fn deploy_app_create_payload_sha(spec: &NormalizedAppSpec) -> [u8; 32] {
-    canonical_payload_sha256(&json!({
+    let mut payload = json!({
         "slug": &spec.slug,
         "build_kind": build_kind_as_str(spec.build_kind),
         "node_id": spec.node_id,
@@ -603,11 +849,19 @@ pub(crate) fn deploy_app_create_payload_sha(spec: &NormalizedAppSpec) -> [u8; 32
         "require_approval": spec.require_approval,
         "target_port": spec.target_port,
         "host_port": spec.host_port,
-    }))
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        insert_stage6_spec_approval_fields(obj, spec);
+    }
+    canonical_payload_sha256(&payload)
 }
 
-pub(crate) fn deploy_app_update_payload_sha(app_id: Uuid, spec: &NormalizedAppSpec) -> [u8; 32] {
-    canonical_payload_sha256(&json!({
+pub(crate) fn deploy_app_update_payload_sha(
+    app_id: Uuid,
+    spec: &NormalizedAppSpec,
+    clear: DeployAppUpdateClearFlags,
+) -> [u8; 32] {
+    let mut payload = json!({
         "app_id": app_id,
         "slug": &spec.slug,
         "build_kind": build_kind_as_str(spec.build_kind),
@@ -625,7 +879,35 @@ pub(crate) fn deploy_app_update_payload_sha(app_id: Uuid, spec: &NormalizedAppSp
         "require_approval": spec.require_approval,
         "target_port": spec.target_port,
         "host_port": spec.host_port,
-    }))
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        insert_stage6_spec_approval_fields(obj, spec);
+        if clear.clear_memory_mb {
+            obj.insert("clear_memory_mb".to_owned(), json!(true));
+        }
+        if clear.clear_cpu_millicores {
+            obj.insert("clear_cpu_millicores".to_owned(), json!(true));
+        }
+        if clear.clear_docker_network {
+            obj.insert("clear_docker_network".to_owned(), json!(true));
+        }
+    }
+    canonical_payload_sha256(&payload)
+}
+
+pub(crate) fn deploy_app_delete_payload_sha(
+    app_id: Uuid,
+    teardown_runtime: bool,
+    remove_nginx_vhost: bool,
+) -> [u8; 32] {
+    let mut payload = json!({ "app_id": app_id });
+    if (teardown_runtime || remove_nginx_vhost)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("teardown_runtime".to_owned(), json!(teardown_runtime));
+        obj.insert("remove_nginx_vhost".to_owned(), json!(remove_nginx_vhost));
+    }
+    canonical_payload_sha256(&payload)
 }
 
 pub(crate) fn deploy_env_mutate_payload_sha(
@@ -649,7 +931,7 @@ pub(crate) fn deploy_trigger_payload_sha(
 ) -> [u8; 32] {
     let mut sorted_registries = registry_ids.to_vec();
     sorted_registries.sort();
-    canonical_payload_sha256(&json!({
+    let mut payload = json!({
         "app_id": app.id,
         "repo_url": &app.repo_url,
         "branch": branch,
@@ -663,8 +945,14 @@ pub(crate) fn deploy_trigger_payload_sha(
         "manifest_path": &app.manifest_path,
         "build_context_dir": &app.build_context_dir,
         "allow_bind_mounts": app.allow_bind_mounts,
+        "target_port": app.target_port,
+        "host_port": app.host_port,
         "registry_ids": sorted_registries,
-    }))
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        insert_stage6_app_approval_fields(obj, app);
+    }
+    canonical_payload_sha256(&payload)
 }
 
 pub(crate) fn deploy_rollback_payload_sha(
@@ -673,7 +961,7 @@ pub(crate) fn deploy_rollback_payload_sha(
     commit_sha: Option<&str>,
     image_tag: Option<&str>,
 ) -> [u8; 32] {
-    canonical_payload_sha256(&json!({
+    let mut payload = json!({
         "app_id": app.id,
         "release_id": release_id,
         "commit_sha": commit_sha,
@@ -688,5 +976,109 @@ pub(crate) fn deploy_rollback_payload_sha(
         "manifest_path": &app.manifest_path,
         "build_context_dir": &app.build_context_dir,
         "allow_bind_mounts": app.allow_bind_mounts,
-    }))
+        "target_port": app.target_port,
+        "host_port": app.host_port,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        insert_stage6_app_approval_fields(obj, app);
+    }
+    canonical_payload_sha256(&payload)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> NormalizedAppSpec {
+        NormalizedAppSpec {
+            name: "API".to_owned(),
+            slug: "api".to_owned(),
+            build_kind: DeployBuildKind::Dockerfile,
+            node_id: Some(NodeId::new_v4()),
+            cluster_id: None,
+            k8s_namespace: None,
+            repo_url: "https://git.example.com/acme/api.git".to_owned(),
+            branch: "main".to_owned(),
+            git_username: None,
+            dockerfile_path: Some("Dockerfile".to_owned()),
+            compose_path: None,
+            manifest_path: None,
+            build_context_dir: ".".to_owned(),
+            target_port: Some(8080),
+            host_port: None,
+            public_domain: None,
+            healthcheck_kind: HealthcheckKind::Tcp,
+            healthcheck_path: DEFAULT_DEPLOY_HEALTHCHECK_PATH.to_owned(),
+            healthcheck_timeout_secs: DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS,
+            nginx_auto_proxy: false,
+            memory_mb: None,
+            cpu_millicores: None,
+            docker_network: None,
+            volume_bindings: Vec::new(),
+            allow_existing_volumes: false,
+            allow_bind_mounts: false,
+            auto_deploy: false,
+            require_approval: false,
+        }
+    }
+
+    #[test]
+    fn stage6_approval_payload_hashes_bind_resources_network_healthcheck_and_clear_flags() {
+        let app_id = Uuid::new_v4();
+        let base = sample_spec();
+        let base_sha =
+            deploy_app_update_payload_sha(app_id, &base, DeployAppUpdateClearFlags::default());
+
+        let mut with_net = base.clone();
+        with_net.docker_network = Some("app_net".to_owned());
+        assert_ne!(
+            base_sha,
+            deploy_app_update_payload_sha(app_id, &with_net, DeployAppUpdateClearFlags::default())
+        );
+
+        let mut with_mem = base.clone();
+        with_mem.memory_mb = Some(512);
+        assert_ne!(
+            base_sha,
+            deploy_app_update_payload_sha(app_id, &with_mem, DeployAppUpdateClearFlags::default())
+        );
+
+        let mut with_cpu = base.clone();
+        with_cpu.cpu_millicores = Some(1000);
+        assert_ne!(
+            base_sha,
+            deploy_app_update_payload_sha(app_id, &with_cpu, DeployAppUpdateClearFlags::default())
+        );
+
+        let mut with_hc = base.clone();
+        with_hc.healthcheck_kind = HealthcheckKind::Http;
+        with_hc.healthcheck_path = "/readyz".to_owned();
+        with_hc.healthcheck_timeout_secs = 30;
+        assert_ne!(
+            base_sha,
+            deploy_app_update_payload_sha(app_id, &with_hc, DeployAppUpdateClearFlags::default())
+        );
+
+        // Update clear_* flags MUST alter approval digest
+        for clear in [
+            DeployAppUpdateClearFlags {
+                clear_memory_mb: true,
+                ..Default::default()
+            },
+            DeployAppUpdateClearFlags {
+                clear_cpu_millicores: true,
+                ..Default::default()
+            },
+            DeployAppUpdateClearFlags {
+                clear_docker_network: true,
+                ..Default::default()
+            },
+        ] {
+            assert_ne!(
+                base_sha,
+                deploy_app_update_payload_sha(app_id, &base, clear)
+            );
+        }
+    }
 }

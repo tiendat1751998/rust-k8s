@@ -9,6 +9,7 @@ pub mod members;
 pub mod playbooks;
 pub mod runner;
 pub mod script_runner;
+pub mod script_stream;
 pub mod scripts;
 pub mod settings;
 pub mod telegram_bot;
@@ -140,6 +141,18 @@ pub fn router() -> Router<AppState> {
             "/api/v1/automation/scripts/runs/{id}/cancel",
             post(scripts::cancel_script_run),
         )
+        .route(
+            "/api/v1/hosts/{id}/scripts/{run_id}/cancel",
+            post(script_stream::cancel_host_script_run),
+        )
+}
+
+/// Timeout-exempt SSE routes for live per-host script streaming (`/api/v1/hosts/{id}/scripts/{run_id}/stream`).
+pub fn stream_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/hosts/{id}/scripts/{run_id}/stream",
+        get(script_stream::stream_host_script_run),
+    )
 }
 
 /// Long-running (`300s`-timeout) Group 9 manual playbook trigger route.

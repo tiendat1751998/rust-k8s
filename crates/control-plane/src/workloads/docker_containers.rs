@@ -2,7 +2,7 @@
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use common::{
     AgentCommand, AgentResponse, DEFAULT_CONTAINER_LOG_TAIL_LINES,
     DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, ErrorCode, InStreamRedactor, NodeId,
@@ -56,6 +56,21 @@ pub struct ContainerLogsQuery {
     pub node_id: Option<NodeId>,
     #[serde(default, alias = "tail_lines")]
     pub tail: Option<u16>,
+}
+
+const DEFAULT_STREAM_DOCKER_LOGS_TAIL: u32 = 200;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamContainerLogsQuery {
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
+    #[serde(default, alias = "tail_lines")]
+    pub tail: Option<u32>,
+    #[serde(default)]
+    pub timestamps: Option<bool>,
+    #[serde(default)]
+    pub follow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -350,6 +365,51 @@ pub async fn get_docker_container_logs(
             truncated,
         },
     ))
+}
+
+/// `GET /api/v1/workloads/docker/containers/{id}/logs/stream?node_id=...&tail=200&timestamps=true&follow=true` (`viewer+`, timeout-exempt SSE).
+/// Dropping the SSE client immediately sends `FrameKind::StreamClose` so the edge agent drops the Docker log stream.
+#[tracing::instrument(skip(state, query_res), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, container = %raw_id))]
+pub async fn stream_docker_container_logs(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(raw_id): Path<String>,
+    query_res: Result<Query<StreamContainerLogsQuery>, QueryRejection>,
+) -> Result<Response, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let Query(query) = query_res.map_err(|rej| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid container log stream query: {}", rej.body_text()),
+        )
+    })?;
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let cmd = AgentCommand::StreamDockerLogs {
+        container_id,
+        tail: query.tail.unwrap_or(DEFAULT_STREAM_DOCKER_LOGS_TAIL),
+        timestamps: query.timestamps.unwrap_or(true),
+        follow: query.follow.unwrap_or(true),
+    };
+    cmd.validate()?;
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id =
+        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, explicit_node)
+            .await?;
+
+    crate::inventory::stream_bridge::bridge_ephemeral_command_sse(
+        &state,
+        crate::inventory::stream_bridge::EphemeralStreamTarget {
+            pool: crate::inventory::StreamPoolKind::ReadSse,
+            workspace_id: ws.workspace_id,
+            auth: &auth,
+            node_id,
+        },
+        cmd,
+        Vec::new(),
+    )
+    .await
 }
 
 #[cfg(test)]

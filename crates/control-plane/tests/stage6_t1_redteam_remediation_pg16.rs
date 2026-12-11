@@ -836,6 +836,8 @@ async fn redteam_p0_k8s_live_ssa_hijack_csi_and_deploy_lockdown() {
                     "manifest_path": "deploy/crb.yaml",
                     "build_context_dir": ".",
                     "allow_bind_mounts": false,
+                    "target_port": null,
+                    "host_port": null,
                     "registry_ids": []
                 }),
             )

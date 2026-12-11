@@ -650,6 +650,85 @@ pub async fn pull_image(
     Ok(ok_json(&ctx.req_id, pulled))
 }
 
+/// `POST /api/v1/workloads/docker/images/pull/stream` (`operator+`, timeout-exempt SSE, optional `registry_id`).
+/// Decrypts stored registry credentials securely outside DB TX, scrubs secret literals, and streams pull progress live.
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id))]
+pub async fn pull_image_stream(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    payload: Result<Json<PullImageRequest>, JsonRejection>,
+) -> Result<axum::response::Response, AppError> {
+    ctx.ws.require(WorkspaceRole::Operator)?;
+    let req = map_json_rejection(payload)?;
+    let image = req.image.trim().to_owned();
+    if image.is_empty() || image.len() > 512 || image.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "image reference must be 1..=512 valid characters",
+        ));
+    }
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id = resolve_scoped_single_docker_node(
+        &adapter,
+        &state,
+        ctx.ws.workspace_id,
+        &ctx.auth,
+        req.node_id,
+    )
+    .await?;
+
+    let registry = match req.registry_id {
+        Some(rid) => decrypt_registries_outside_tx(&state, ctx.ws.workspace_id, &[rid])
+            .await?
+            .into_iter()
+            .next(),
+        None => None,
+    };
+    let mut scrub_literals = Vec::new();
+    if let Some(ref reg) = registry
+        && reg.secret.len() >= 4
+    {
+        scrub_literals.push(zeroize::Zeroizing::new(reg.secret.as_str().to_owned()));
+    }
+
+    let cmd = common::AgentCommand::StreamDockerPull(common::PullDockerImageRequest {
+        image: image.clone(),
+        registry,
+    });
+    cmd.validate()?;
+
+    let permit = state.stream_quota.try_acquire(
+        crate::inventory::StreamPoolKind::Mutation,
+        ctx.ws.workspace_id,
+        Some(ctx.auth.user_id),
+    )?;
+
+    write_resource_audit(
+        &state,
+        &ctx,
+        false,
+        "docker.image.pull_stream_started",
+        &format!("{node_id}:{image}"),
+        json!({ "node_id": node_id, "image": image, "registry_id": req.registry_id }),
+    )
+    .await?;
+
+    crate::inventory::stream_bridge::bridge_ephemeral_command_sse_with_permit(
+        &state,
+        crate::inventory::stream_bridge::EphemeralStreamTarget {
+            pool: crate::inventory::StreamPoolKind::Mutation,
+            workspace_id: ctx.ws.workspace_id,
+            auth: &ctx.auth,
+            node_id,
+        },
+        cmd,
+        scrub_literals,
+        permit,
+    )
+    .await
+}
+
 /// `DELETE /api/v1/workloads/docker/images/{image_id}?node_id=...&force=...` (`admin` + `30s` Step-Up + 4-Eyes).
 #[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, image_id = %image_id))]
 pub async fn remove_image(

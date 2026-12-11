@@ -474,6 +474,9 @@ async fn a3_privileged_port_rollback_allows_admin_with_governance_and_blocks_ope
                             truncated: false,
                             error_message: None,
                             duration_ms: 42,
+                            active_slot: None,
+                            active_upstream_port: None,
+                            nginx_vhost_filename: None,
                         })
                     }
                     _ => AgentResponse::Error {
@@ -633,6 +636,8 @@ async fn a3_privileged_port_rollback_allows_admin_with_governance_and_blocks_ope
                         "manifest_path": null,
                         "build_context_dir": ".",
                         "allow_bind_mounts": false,
+                        "target_port": 8080,
+                        "host_port": 80,
                     },
                     "reason": "approve privileged rollback",
                 }))

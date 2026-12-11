@@ -16,6 +16,8 @@ pub mod pki;
 pub mod pty_proxy;
 pub mod pty_recording;
 pub mod shell_approval;
+pub mod stream_bridge;
+pub mod stream_quota;
 pub mod sysops;
 pub mod token_rotation;
 pub mod tokens;
@@ -41,6 +43,8 @@ pub use node_state::{
     ConnectedAgentDto, HeartbeatTiming, LiveNodeTelemetry, StreamChunk, TunnelPushEvent,
     evaluate_heartbeat_staleness,
 };
+pub use stream_bridge::{ActiveJobStreams, JobStreamKind, SharedPgTailRegistry};
+pub use stream_quota::{StreamPoolKind, StreamQuotaLimiter, StreamQuotaPermit};
 pub use tunnel_hub::TunnelHub;
 pub use tunnel_stream::AgentStreamHandle;
 
@@ -210,6 +214,10 @@ pub fn rest_router() -> Router<AppState> {
             get(sysops::nginx::get_host_nginx_revision),
         )
         .route(
+            "/api/v1/hosts/{id}/nginx/wizard/preview",
+            post(sysops::certbot::preview_nginx_wizard),
+        )
+        .route(
             "/api/v1/hosts/{id}/revoke-cert",
             post(pki::revoke_host_cert),
         )
@@ -316,9 +324,17 @@ pub fn long_ops_router() -> Router<AppState> {
             "/api/v1/hosts/{id}/nginx/revisions/{rev_id}/rollback",
             post(sysops::nginx::rollback_host_nginx_revision),
         )
+        .route(
+            "/api/v1/hosts/{id}/nginx/wizard/apply",
+            post(sysops::certbot::apply_nginx_wizard).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/nginx/certbot",
+            post(sysops::certbot::issue_nginx_tls_cert),
+        )
 }
 
-/// Timeout-exempt long-lived WebSocket routes for outbound `k8s-agent` tunnels and triple-gated Host PTY.
+/// Timeout-exempt long-lived WebSocket & SSE routes for outbound `k8s-agent` tunnels, Host PTY, journal, and APT upgrade streams.
 pub fn stream_router() -> Router<AppState> {
     Router::new()
         .route(
@@ -326,6 +342,14 @@ pub fn stream_router() -> Router<AppState> {
             get(tunnel_session::agent_tunnel_ws),
         )
         .route("/api/v1/hosts/{id}/pty", get(pty_proxy::host_pty_ws))
+        .route(
+            "/api/v1/hosts/{id}/journal/stream",
+            get(k8s_rescue::stream_host_journal),
+        )
+        .route(
+            "/api/v1/hosts/{id}/packages/upgrade/stream",
+            post(sysops::packages::upgrade_host_packages_stream),
+        )
 }
 
 #[cfg(test)]

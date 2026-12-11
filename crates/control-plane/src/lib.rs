@@ -52,7 +52,10 @@ pub use http::build_router;
 #[cfg(any(test, feature = "test-support"))]
 pub use http::build_router_with;
 pub use http::probes::{HttpMetrics, ReadinessChecks, ReadinessSnapshot};
-pub use inventory::TunnelHub;
+pub use inventory::{
+    ActiveJobStreams, JobStreamKind, SharedPgTailRegistry, StreamPoolKind, StreamQuotaLimiter,
+    StreamQuotaPermit, TunnelHub,
+};
 pub use observability::{
     OtelPgSink, OtlpExporter, init_tracing, init_tracing_parts, init_tracing_parts_with_pg_sink,
     init_tracing_with_pg_sink,
@@ -164,6 +167,10 @@ pub enum SystemEvent {
         node_id: NodeId,
         revoked_token_digest: String,
     },
+    CancelJobStream {
+        workspace_id: WorkspaceId,
+        job_id: Uuid,
+    },
 }
 
 /// Shared application state cloned cheaply across Axum handlers and background workers.
@@ -196,6 +203,9 @@ pub struct AppState {
     pub helm_repo_fetch_sem: Arc<Semaphore>,
     pub deploy_sem: Arc<Semaphore>,
     pub gitops_rl: Arc<automation::gitops::GitopsWebhookRateLimiter>,
+    pub active_job_streams: Arc<ActiveJobStreams>,
+    pub shared_pg_tails: Arc<SharedPgTailRegistry>,
+    pub stream_quota: Arc<StreamQuotaLimiter>,
 }
 
 impl AppState {
@@ -285,6 +295,12 @@ impl AppState {
             config.gitops_webhook_rate_limit_per_min,
             config::GITOPS_WEBHOOK_RATE_LIMIT_WINDOW,
         ));
+        let active_job_streams =
+            Arc::new(ActiveJobStreams::new(config.stream_bridge.broadcast_cap));
+        let shared_pg_tails = Arc::new(SharedPgTailRegistry::new(
+            config.stream_bridge.broadcast_cap,
+        ));
+        let stream_quota = Arc::new(StreamQuotaLimiter::from_config(&config.stream_bridge));
         Ok(Self {
             pool,
             config,
@@ -313,6 +329,9 @@ impl AppState {
             helm_repo_fetch_sem,
             deploy_sem,
             gitops_rl,
+            active_job_streams,
+            shared_pg_tails,
+            stream_quota,
         })
     }
 }

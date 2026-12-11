@@ -6,8 +6,12 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use common::{DomainError, PageCursor, clamp_limit};
+use axum::response::{IntoResponse, Response};
+use common::{
+    AgentCommand, AgentResponse, DEFAULT_DEPLOY_HEALTHCHECK_PATH,
+    DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS, DomainError, ErrorCode, GitDeployTeardownRequest,
+    GitDeployTeardownResult, HealthcheckKind, InStreamRedactor, PageCursor, clamp_limit,
+};
 use serde_json::{Value, json};
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
@@ -20,23 +24,27 @@ use crate::approvals::{
 };
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
+use crate::ephemeral::{release_lease_async, try_acquire_lease_async};
 use crate::error::AppError;
 use crate::http::{ok_json, paginated_json};
+use crate::workloads::docker_exec::OwnedAuditCtx;
 use crate::workloads::rbac_scope::{
     RequestAuditCtx, load_allowed_node_ids, load_member_rbac_scope,
 };
 
 use super::spec::{
-    DEFAULT_BRANCH, DEFAULT_CONTEXT_DIR, DEPLOY_APP_COLS, NormalizedAppSpec, RawAppSpec,
-    app_visible_to_scope, bad_in, check_app_member_scope, consume_deploy_mandatory_gov_in_tx,
-    deploy_app_create_payload_sha, deploy_app_update_payload_sha, generate_webhook_secret_hex,
+    DEFAULT_BRANCH, DEFAULT_CONTEXT_DIR, DEPLOY_APP_COLS, DeployAppUpdateClearFlags,
+    NormalizedAppSpec, RawAppSpec, app_visible_to_scope, bad_in, check_app_member_scope,
+    consume_deploy_mandatory_gov_in_tx, deploy_app_create_payload_sha,
+    deploy_app_delete_payload_sha, deploy_app_update_payload_sha, generate_webhook_secret_hex,
     load_deploy_app_for_member, load_deploy_app_for_update_in_tx, map_unique_err,
     normalize_app_spec, not_found, row_to_app_dto, validate_optional_deploy_token,
     verify_targets_exist_in_tx,
 };
 use super::{
-    CreateDeployAppRequest, DeployAppDto, ListDeployAppsQuery, UpdateDeployAppRequest,
-    build_kind_as_str, deploy_token_aad, webhook_secret_aad,
+    CreateDeployAppRequest, DeleteDeployAppQuery, DeployAppDto, ListDeployAppsQuery,
+    UpdateDeployAppRequest, build_kind_as_str, deploy_app_lease_key, deploy_token_aad,
+    webhook_secret_aad,
 };
 
 struct AppAuditFinalize<'a> {
@@ -133,6 +141,35 @@ fn normalize_update_spec(
                         .or(existing.public_domain.as_deref())
                 })
                 .flatten(),
+            healthcheck_kind: req.healthcheck_kind.unwrap_or(existing.healthcheck_kind),
+            healthcheck_path: req
+                .healthcheck_path
+                .as_deref()
+                .unwrap_or(&existing.healthcheck_path),
+            healthcheck_timeout_secs: req
+                .healthcheck_timeout_secs
+                .unwrap_or(existing.healthcheck_timeout_secs),
+            nginx_auto_proxy: req.nginx_auto_proxy.unwrap_or(existing.nginx_auto_proxy),
+            memory_mb: (!req.clear_memory_mb)
+                .then(|| req.memory_mb.or(existing.memory_mb))
+                .flatten(),
+            cpu_millicores: (!req.clear_cpu_millicores)
+                .then(|| req.cpu_millicores.or(existing.cpu_millicores))
+                .flatten(),
+            docker_network: (!req.clear_docker_network)
+                .then(|| {
+                    req.docker_network
+                        .as_deref()
+                        .or(existing.docker_network.as_deref())
+                })
+                .flatten(),
+            volume_bindings: req
+                .volume_bindings
+                .as_deref()
+                .unwrap_or(&existing.volume_bindings),
+            allow_existing_volumes: req
+                .allow_existing_volumes
+                .unwrap_or(existing.allow_existing_volumes),
             allow_bind_mounts: req.allow_bind_mounts.unwrap_or(existing.allow_bind_mounts),
             auto_deploy: req.auto_deploy.unwrap_or(existing.auto_deploy),
             require_approval: req.require_approval.unwrap_or(existing.require_approval),
@@ -261,6 +298,20 @@ pub async fn create_app(
             target_port: req.target_port,
             host_port: req.host_port,
             public_domain: req.public_domain.as_deref(),
+            healthcheck_kind: req.healthcheck_kind.unwrap_or(HealthcheckKind::Tcp),
+            healthcheck_path: req
+                .healthcheck_path
+                .as_deref()
+                .unwrap_or(DEFAULT_DEPLOY_HEALTHCHECK_PATH),
+            healthcheck_timeout_secs: req
+                .healthcheck_timeout_secs
+                .unwrap_or(DEFAULT_DEPLOY_HEALTHCHECK_TIMEOUT_SECS),
+            nginx_auto_proxy: req.nginx_auto_proxy,
+            memory_mb: req.memory_mb,
+            cpu_millicores: req.cpu_millicores,
+            docker_network: req.docker_network.as_deref(),
+            volume_bindings: &req.volume_bindings,
+            allow_existing_volumes: req.allow_existing_volumes,
             allow_bind_mounts: req.allow_bind_mounts,
             auto_deploy: req.auto_deploy,
             require_approval: req.require_approval,
@@ -316,16 +367,24 @@ pub async fn create_app(
         None => (None, 1),
     };
 
+    let volume_bindings_json = serde_json::to_value(&spec.volume_bindings).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed serializing volume_bindings: {err}"),
+        )
+    })?;
     let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
     verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
     let insert_sql = format!(
         "INSERT INTO deploy_apps \
          (id, workspace_id, name, slug, build_kind, node_id, cluster_id, k8s_namespace, \
           repo_url, branch, git_username, dockerfile_path, compose_path, manifest_path, \
-          build_context_dir, target_port, host_port, public_domain, allow_bind_mounts, \
-          auto_deploy, require_approval, deploy_token_enc, deploy_token_key_version, \
-          webhook_secret_enc, webhook_secret_key_version, created_by) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) \
+          build_context_dir, target_port, host_port, public_domain, healthcheck_kind, \
+          healthcheck_path, healthcheck_timeout_secs, nginx_auto_proxy, memory_mb, \
+          cpu_millicores, docker_network, volume_bindings_json, allow_existing_volumes, \
+          allow_bind_mounts, auto_deploy, require_approval, deploy_token_enc, \
+          deploy_token_key_version, webhook_secret_enc, webhook_secret_key_version, created_by) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35) \
          RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&insert_sql)
@@ -347,6 +406,18 @@ pub async fn create_app(
         .bind(spec.target_port.map(i32::from))
         .bind(spec.host_port.map(i32::from))
         .bind(&spec.public_domain)
+        .bind(spec.healthcheck_kind.as_str())
+        .bind(&spec.healthcheck_path)
+        .bind(i32::from(spec.healthcheck_timeout_secs))
+        .bind(spec.nginx_auto_proxy)
+        .bind(spec.memory_mb.map(|m| i32::try_from(m).unwrap_or(i32::MAX)))
+        .bind(
+            spec.cpu_millicores
+                .map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+        )
+        .bind(&spec.docker_network)
+        .bind(&volume_bindings_json)
+        .bind(spec.allow_existing_volumes)
         .bind(spec.allow_bind_mounts)
         .bind(spec.auto_deploy)
         .bind(spec.require_approval)
@@ -411,6 +482,9 @@ pub async fn update_app(
     if (req.deploy_token.is_some() && req.clear_deploy_token)
         || (req.git_username.is_some() && req.clear_git_username)
         || (req.public_domain.is_some() && req.clear_public_domain)
+        || (req.memory_mb.is_some() && req.clear_memory_mb)
+        || (req.cpu_millicores.is_some() && req.clear_cpu_millicores)
+        || (req.docker_network.is_some() && req.clear_docker_network)
     {
         return Err(bad_in(
             "cannot supply field value and clear_*=true together",
@@ -533,7 +607,15 @@ pub async fn update_app(
     verify_targets_exist_in_tx(&mut tx, ctx.ws.workspace_id, spec.node_id, spec.cluster_id).await?;
 
     let (used_totp, approval_audit) = if requires_privileged {
-        let sha = deploy_app_update_payload_sha(id, &spec);
+        let sha = deploy_app_update_payload_sha(
+            id,
+            &spec,
+            DeployAppUpdateClearFlags {
+                clear_memory_mb: req.clear_memory_mb,
+                clear_cpu_millicores: req.clear_cpu_millicores,
+                clear_docker_network: req.clear_docker_network,
+            },
+        );
         let (totp, audit) = consume_deploy_mandatory_gov_in_tx(
             &mut tx,
             &state,
@@ -548,14 +630,23 @@ pub async fn update_app(
         (false, None)
     };
 
+    let volume_bindings_json = serde_json::to_value(&spec.volume_bindings).map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("failed serializing volume_bindings: {err}"),
+        )
+    })?;
     let update_sql = format!(
         "UPDATE deploy_apps SET \
          name=$3, node_id=$4, cluster_id=$5, k8s_namespace=$6, repo_url=$7, branch=$8, \
          git_username=$9, dockerfile_path=$10, compose_path=$11, manifest_path=$12, \
          build_context_dir=$13, target_port=$14, host_port=$15, public_domain=$16, \
-         allow_bind_mounts=$17, auto_deploy=$18, require_approval=$19, \
-         deploy_token_enc = CASE WHEN $20 THEN $21 ELSE deploy_token_enc END, \
-         deploy_token_key_version = COALESCE($22, deploy_token_key_version), updated_at = now() \
+         healthcheck_kind=$17, healthcheck_path=$18, healthcheck_timeout_secs=$19, \
+         nginx_auto_proxy=$20, memory_mb=$21, cpu_millicores=$22, docker_network=$23, \
+         volume_bindings_json=$24, allow_existing_volumes=$25, \
+         allow_bind_mounts=$26, auto_deploy=$27, require_approval=$28, \
+         deploy_token_enc = CASE WHEN $29 THEN $30 ELSE deploy_token_enc END, \
+         deploy_token_key_version = COALESCE($31, deploy_token_key_version), updated_at = now() \
          WHERE id = $1 AND workspace_id = $2 RETURNING {DEPLOY_APP_COLS}"
     );
     let row = sqlx::query(&update_sql)
@@ -575,6 +666,18 @@ pub async fn update_app(
         .bind(spec.target_port.map(i32::from))
         .bind(spec.host_port.map(i32::from))
         .bind(&spec.public_domain)
+        .bind(spec.healthcheck_kind.as_str())
+        .bind(&spec.healthcheck_path)
+        .bind(i32::from(spec.healthcheck_timeout_secs))
+        .bind(spec.nginx_auto_proxy)
+        .bind(spec.memory_mb.map(|m| i32::try_from(m).unwrap_or(i32::MAX)))
+        .bind(
+            spec.cpu_millicores
+                .map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+        )
+        .bind(&spec.docker_network)
+        .bind(&volume_bindings_json)
+        .bind(spec.allow_existing_volumes)
         .bind(spec.allow_bind_mounts)
         .bind(spec.auto_deploy)
         .bind(spec.require_approval)
@@ -589,6 +692,8 @@ pub async fn update_app(
     let dto = row_to_app_dto(&row, None)?;
     let meta = json!({
         "slug": dto.slug, "branch": dto.branch, "allow_bind_mounts": dto.allow_bind_mounts,
+        "allow_existing_volumes": dto.allow_existing_volumes,
+        "nginx_auto_proxy": dto.nginx_auto_proxy,
         "auto_deploy": dto.auto_deploy, "require_approval": dto.require_approval,
         "has_deploy_token": dto.has_deploy_token,
     });
@@ -608,15 +713,23 @@ pub async fn update_app(
     Ok(ok_json(&ctx.req_id, dto))
 }
 
-/// `DELETE /api/v1/deploy/apps/{id}` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DEPLOY_APP_DELETE`).
-#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
+/// `DELETE /api/v1/deploy/apps/{id}` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DEPLOY_APP_DELETE`, long-ops timeout).
+/// Supports optional `?teardown_runtime=true&remove_nginx_vhost=true` (fail-closed if agent teardown fails).
+#[tracing::instrument(skip(state, ctx, query), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
 pub async fn delete_app(
     State(state): State<AppState>,
     ctx: RequestAuditCtx,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, AppError> {
+    query: Result<Query<DeleteDeployAppQuery>, QueryRejection>,
+) -> Result<Response, AppError> {
     ctx.ws.require(WorkspaceRole::Admin)?;
-    let (_existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let Query(q) = query.map_err(|e| bad_in(format!("invalid query parameters: {e}")))?;
+    if q.remove_nginx_vhost && !q.teardown_runtime {
+        return Err(bad_in(
+            "remove_nginx_vhost=true requires teardown_runtime=true",
+        ));
+    }
+    let (existing, _) = load_deploy_app_for_member(&state, &ctx, id).await?;
     let target_binding = id.to_string();
     StepUpVerified::peek_with_governance(
         &state,
@@ -627,49 +740,337 @@ pub async fn delete_app(
     )
     .await?;
 
-    let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
-    let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
-    let sha = canonical_payload_sha256(&json!({ "app_id": id }));
-    let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
-        &mut tx,
-        &state,
-        &ctx,
-        ACTION_DEPLOY_APP_DELETE,
-        &target_binding,
-        &sha,
-    )
-    .await?;
-    sqlx::query(
-        "UPDATE deploy_apps SET active_release_id = NULL WHERE id = $1 AND workspace_id = $2",
-    )
-    .bind(id)
-    .bind(ctx.ws.workspace_id.as_uuid())
-    .execute(&mut *tx)
-    .await?;
-    let deleted: Option<String> = sqlx::query_scalar(
-        "DELETE FROM deploy_apps WHERE id = $1 AND workspace_id = $2 RETURNING slug",
-    )
-    .bind(id)
-    .bind(ctx.ws.workspace_id.as_uuid())
-    .fetch_optional(&mut *tx)
-    .await?;
-    if deleted.is_none() {
-        return Err(not_found());
+    let sha = deploy_app_delete_payload_sha(id, q.teardown_runtime, q.remove_nginx_vhost);
+    if !q.teardown_runtime {
+        let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+        let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            ACTION_DEPLOY_APP_DELETE,
+            &target_binding,
+            &sha,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE deploy_apps SET active_release_id = NULL WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+        let deleted: Option<String> = sqlx::query_scalar(
+            "DELETE FROM deploy_apps WHERE id = $1 AND workspace_id = $2 RETURNING slug",
+        )
+        .bind(id)
+        .bind(ctx.ws.workspace_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if deleted.is_none() {
+            return Err(not_found());
+        }
+        finalize_app_tx(
+            tx,
+            &state,
+            &ctx,
+            AppAuditFinalize {
+                step_up: used_totp,
+                approval_audit: Some(approval_audit),
+                action: "deploy.app.deleted",
+                app_id: id,
+                metadata: json!({
+                    "slug": locked.slug,
+                    "teardown_runtime": false,
+                    "remove_nginx_vhost": false,
+                }),
+            },
+        )
+        .await?;
+        return Ok(ok_json(
+            &ctx.req_id,
+            json!({ "deleted": true, "id": id, "teardown": Value::Null }),
+        )
+        .into_response());
     }
-    finalize_app_tx(
-        tx,
-        &state,
-        &ctx,
-        AppAuditFinalize {
-            step_up: used_totp,
-            approval_audit: Some(approval_audit),
-            action: "deploy.app.deleted",
-            app_id: id,
-            metadata: json!({ "slug": locked.slug }),
-        },
-    )
-    .await?;
-    Ok(ok_json(&ctx.req_id, json!({ "deleted": true, "id": id })))
+
+    // Teardown path: fail fast if pre-lock row has no host node_id, acquire PG app lease,
+    // verify locked `node_id` & consume governance in TX1 BEFORE sending destructive GitDeployTeardown,
+    // then run RPC + TX2 deletion + explicit lease release inside a cancel-safe detached task.
+    if existing.node_id.is_none() {
+        return Err(bad_in(
+            "teardown_runtime=true requires a host-deployed Dockerfile or Compose app with node_id",
+        ));
+    }
+    let lease_key = deploy_app_lease_key(ctx.ws.workspace_id, id);
+    let lease_owner = Uuid::new_v4();
+    let lease_ttl = state
+        .config
+        .timings
+        .sysops_nginx_rpc_timeout
+        .saturating_add(state.config.deploy.lease_grace);
+    if !try_acquire_lease_async(&state.pool, &lease_key, lease_owner, lease_ttl).await? {
+        return Err(AppError::new(
+            ErrorCode::Conflict,
+            format!(
+                "a deployment or teardown is already in progress for app '{}'",
+                existing.slug
+            ),
+        ));
+    }
+
+    struct TeardownLeaseGuard {
+        pool: sqlx::PgPool,
+        key: String,
+        owner: Uuid,
+        armed: bool,
+    }
+    impl TeardownLeaseGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for TeardownLeaseGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let (pool, key, owner) = (self.pool.clone(), self.key.clone(), self.owner);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(err) = release_lease_async(&pool, &key, owner).await {
+                        tracing::warn!(error = ?err, lease_key = %key, "failed releasing teardown lease");
+                    }
+                });
+            }
+        }
+    }
+    let mut lease_guard = TeardownLeaseGuard {
+        pool: state.pool.clone(),
+        key: lease_key.clone(),
+        owner: lease_owner,
+        armed: true,
+    };
+
+    // TX1: lock app row FOR UPDATE, read locked.node_id, consume Step-Up + 4-Eyes, audit teardown start.
+    let (locked, locked_node_id, used_totp) = {
+        let mut tx = begin_workspace_tx(&state.pool, ctx.ws.workspace_id).await?;
+        let locked = load_deploy_app_for_update_in_tx(&mut tx, ctx.ws.workspace_id, id).await?;
+        let locked_node_id = locked.node_id.ok_or_else(|| {
+            bad_in(
+                "teardown_runtime=true requires a host-deployed Dockerfile or Compose app with node_id",
+            )
+        })?;
+        let (used_totp, approval_audit) = consume_deploy_mandatory_gov_in_tx(
+            &mut tx,
+            &state,
+            &ctx,
+            ACTION_DEPLOY_APP_DELETE,
+            &target_binding,
+            &sha,
+        )
+        .await?;
+        finalize_app_tx(
+            tx,
+            &state,
+            &ctx,
+            AppAuditFinalize {
+                step_up: used_totp,
+                approval_audit: Some(approval_audit),
+                action: "deploy.app.teardown_started",
+                app_id: id,
+                metadata: json!({
+                    "slug": locked.slug,
+                    "node_id": locked_node_id,
+                    "remove_nginx_vhost": q.remove_nginx_vhost,
+                }),
+            },
+        )
+        .await?;
+        (locked, locked_node_id, used_totp)
+    };
+
+    let cmd = AgentCommand::GitDeployTeardown(GitDeployTeardownRequest {
+        app_slug: locked.slug.clone(),
+        build_kind: locked.build_kind,
+        remove_nginx_vhost: q.remove_nginx_vhost,
+    });
+    cmd.validate()?;
+
+    let st = state.clone();
+    let audit_ctx = OwnedAuditCtx::from(&ctx);
+    let req_id = ctx.req_id.clone();
+    let remove_nginx_vhost = q.remove_nginx_vhost;
+
+    let handle = tokio::spawn(async move {
+        let outcome: Result<GitDeployTeardownResult, AppError> = async {
+            let rpc_res = st
+                .tunnel_hub
+                .dispatch_rpc_in_workspace(
+                    audit_ctx.workspace_id,
+                    locked_node_id,
+                    cmd,
+                    st.config.timings.sysops_nginx_rpc_timeout,
+                )
+                .await;
+            let teardown: GitDeployTeardownResult = match rpc_res {
+                Ok(AgentResponse::GitDeployTeardown(res)) => res,
+                Ok(AgentResponse::Error { code, message }) => {
+                    let safe_msg = InStreamRedactor::redact_str(&message);
+                    record_teardown_failure_audit(
+                        &st,
+                        audit_ctx,
+                        id,
+                        &locked.slug,
+                        used_totp,
+                        &safe_msg,
+                    )
+                    .await;
+                    return Err(AppError::new(code, safe_msg));
+                }
+                Ok(other) => {
+                    tracing::warn!(
+                        workspace_id = %audit_ctx.workspace_id,
+                        app_id = %id,
+                        node_id = %locked_node_id,
+                        response = ?other,
+                        "unexpected agent response for GitDeployTeardown"
+                    );
+                    let safe_msg = "unexpected agent response for GitDeployTeardown";
+                    record_teardown_failure_audit(
+                        &st,
+                        audit_ctx,
+                        id,
+                        &locked.slug,
+                        used_totp,
+                        safe_msg,
+                    )
+                    .await;
+                    return Err(AppError::new(ErrorCode::AgentUnreachable, safe_msg));
+                }
+                Err(err) => {
+                    let safe_msg = InStreamRedactor::redact_str(err.message());
+                    record_teardown_failure_audit(
+                        &st,
+                        audit_ctx,
+                        id,
+                        &locked.slug,
+                        used_totp,
+                        &safe_msg,
+                    )
+                    .await;
+                    return Err(AppError::new(err.code(), safe_msg));
+                }
+            };
+
+            // TX2: agent teardown succeeded -> delete DB row and commit audit atomically.
+            let mut tx2 = begin_workspace_tx(&st.pool, audit_ctx.workspace_id).await?;
+            sqlx::query(
+                "UPDATE deploy_apps SET active_release_id = NULL WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(id)
+            .bind(audit_ctx.workspace_id.as_uuid())
+            .execute(&mut *tx2)
+            .await?;
+            let deleted: Option<String> = sqlx::query_scalar(
+                "DELETE FROM deploy_apps WHERE id = $1 AND workspace_id = $2 RETURNING slug",
+            )
+            .bind(id)
+            .bind(audit_ctx.workspace_id.as_uuid())
+            .fetch_optional(&mut *tx2)
+            .await?;
+            if deleted.is_none() {
+                return Err(not_found());
+            }
+            record_audit_event(
+                &mut tx2,
+                st.audit_chain_key.as_bytes(),
+                AuditEventInsert {
+                    workspace_id: audit_ctx.workspace_id,
+                    actor_user_id: Some(audit_ctx.actor_user_id),
+                    request_id: audit_ctx.request_id,
+                    step_up: used_totp,
+                    action: "deploy.app.deleted",
+                    target_type: "deploy_app",
+                    target_id: &id.to_string(),
+                    metadata: json!({
+                        "slug": locked.slug,
+                        "node_id": locked_node_id,
+                        "teardown_runtime": true,
+                        "remove_nginx_vhost": remove_nginx_vhost,
+                        "removed_containers": teardown.removed_containers,
+                        "removed_nginx_vhost": teardown.removed_nginx_vhost,
+                        "warnings": &teardown.warnings,
+                    }),
+                    ip_addr: audit_ctx.ip_addr,
+                },
+            )
+            .await?;
+            tx2.commit().await?;
+            Ok(teardown)
+        }
+        .await;
+
+        if let Err(err) = release_lease_async(&st.pool, &lease_key, lease_owner).await {
+            tracing::warn!(error = ?err, lease_key = %lease_key, "failed releasing teardown lease");
+        }
+        lease_guard.disarm();
+
+        outcome.map(|teardown| {
+            ok_json(
+                &req_id,
+                json!({ "deleted": true, "id": id, "teardown": teardown }),
+            )
+            .into_response()
+        })
+    });
+
+    handle.await.map_err(|err| {
+        AppError::new(
+            ErrorCode::InternalError,
+            format!("deploy app teardown task interrupted: {err}"),
+        )
+    })?
+}
+
+async fn record_teardown_failure_audit(
+    state: &AppState,
+    audit_ctx: OwnedAuditCtx,
+    app_id: Uuid,
+    slug: &str,
+    step_up: bool,
+    error_message: &str,
+) {
+    let safe_err = InStreamRedactor::redact_str(error_message);
+    if let Ok(mut tx) = begin_workspace_tx(&state.pool, audit_ctx.workspace_id).await {
+        let res = async {
+            record_audit_event(
+                &mut tx,
+                state.audit_chain_key.as_bytes(),
+                AuditEventInsert {
+                    workspace_id: audit_ctx.workspace_id,
+                    actor_user_id: Some(audit_ctx.actor_user_id),
+                    request_id: audit_ctx.request_id,
+                    step_up,
+                    action: "deploy.app.teardown_failed",
+                    target_type: "deploy_app",
+                    target_id: &app_id.to_string(),
+                    metadata: json!({
+                        "slug": slug,
+                        "error_message": safe_err,
+                    }),
+                    ip_addr: audit_ctx.ip_addr,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<(), AppError>(())
+        }
+        .await;
+        if let Err(err) = res {
+            tracing::warn!(error = ?err, %app_id, "failed recording deploy teardown failure audit");
+        }
+    }
 }
 
 /// `POST /api/v1/deploy/apps/{id}/rotate-webhook-secret` (`admin` + Step-Up + mandatory 4-Eyes `ACTION_DEPLOY_APP_MUTATE`).

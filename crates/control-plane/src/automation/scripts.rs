@@ -41,8 +41,10 @@ use crate::approvals::{
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
+use crate::ha::event_bus::publish_cancel_job_stream;
 use crate::http::middleware::RequestId;
 use crate::http::{ok_json, paginated_json};
+use crate::inventory::JobStreamKind;
 use crate::workloads::rbac_scope::RequestAuditCtx;
 
 const MAX_TEMPLATE_NAME_LEN: usize = 128;
@@ -873,10 +875,19 @@ pub async fn run_script(
     for row in &target_rows {
         let tdto = row_to_target_dto(row)?;
         if let Some(nid) = tdto.node_id {
+            let stream_handle = state.active_job_streams.register(
+                ctx.ws.workspace_id,
+                tdto.id,
+                JobStreamKind::ScriptTarget {
+                    run_id: run_summary.id,
+                },
+                &state.shutdown,
+            );
             spawn_targets.push(SpawnTarget {
                 target_row_id: tdto.id,
                 node_id: nid,
                 hostname: tdto.hostname.clone(),
+                stream_handle,
             });
         }
         target_dtos.push(tdto);
@@ -1096,6 +1107,9 @@ pub async fn cancel_script_run(
     )
     .await?;
     tx.commit().await?;
+
+    // Cancel all local target streams for this run and notify peer HA replicas (single call).
+    let _ = publish_cancel_job_stream(&state, ctx.ws.workspace_id, id).await;
 
     let cancel_sem = Arc::new(Semaphore::new(
         state.config.script_runner.fanout_max_concurrency,

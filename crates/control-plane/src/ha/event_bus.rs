@@ -12,7 +12,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::SystemEvent;
+use crate::{AppState, SystemEvent};
+
+/// Alias matching Stage 6 HA event bus terminology (`HaEvent::CancelJobStream`).
+pub type HaEvent = SystemEvent;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -112,6 +115,36 @@ pub fn spawn_publish_system_event(
             tracing::warn!(error = %err, "background pg_notify SystemEvent failed");
         }
     });
+}
+
+/// Cancels any local active job stream for `(workspace_id, job_id)` and broadcasts
+/// `HaEvent::CancelJobStream` over the HMAC-signed PostgreSQL `LISTEN/NOTIFY` event bus
+/// so peer HA replicas cancel their local stream and send `FrameKind::StreamClose` to agents.
+pub async fn publish_cancel_job_stream(
+    state: &AppState,
+    workspace_id: common::WorkspaceId,
+    job_id: Uuid,
+) -> usize {
+    let local_cancelled = state.active_job_streams.cancel(workspace_id, job_id);
+    let mesh_secret = state
+        .config
+        .ha
+        .internal_mesh_shared_secret
+        .as_ref()
+        .map(|s| s.expose_secret().as_bytes());
+    publish_system_event(
+        &state.pool,
+        &state.event_tx,
+        state.replica_id,
+        mesh_secret,
+        state.config.ha.is_cluster(),
+        HaEvent::CancelJobStream {
+            workspace_id,
+            job_id,
+        },
+    )
+    .await;
+    local_cancelled
 }
 
 /// Spawns a dedicated `PgListener` verifying HMAC signatures and forwarding remote events onto `event_tx`.

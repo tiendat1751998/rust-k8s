@@ -174,12 +174,32 @@ pub(crate) async fn record_compose_audit(
 
 /// Atomically consumes optional 4-Eyes + in-TX Step-Up governance and optional save audit before commit.
 pub(crate) async fn commit_tx_with_gov_and_lease(
-    mut tx: Transaction<'_, Postgres>,
+    tx: Transaction<'_, Postgres>,
     state: &AppState,
     ctx: &RequestAuditCtx,
     gov: Option<ComposeGovReq<'_>>,
     lease: Option<(&str, Uuid)>,
     saved_audit: Option<(Uuid, Value)>,
+) -> Result<bool, AppError> {
+    commit_tx_with_gov_lease_and_audit(
+        tx,
+        state,
+        ctx,
+        gov,
+        lease,
+        saved_audit.map(|(id, meta)| ("docker.compose.saved", id, meta)),
+    )
+    .await
+}
+
+/// Atomically consumes optional 4-Eyes + in-TX Step-Up governance and records a custom compose audit before commit.
+pub(crate) async fn commit_tx_with_gov_lease_and_audit(
+    mut tx: Transaction<'_, Postgres>,
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    gov: Option<ComposeGovReq<'_>>,
+    lease: Option<(&str, Uuid)>,
+    tx_audit: Option<(&str, Uuid, Value)>,
 ) -> Result<bool, AppError> {
     let used_totp = if let Some(g) = gov {
         let sha = canonical_payload_sha256(g.approval_payload);
@@ -229,19 +249,19 @@ pub(crate) async fn commit_tx_with_gov_and_lease(
         false
     };
 
-    if let Some((stack_id, meta)) = saved_audit
+    if let Some((action, stack_id, meta)) = tx_audit
         && let Err(err) = record_compose_audit(
             &mut tx,
             state,
             OwnedAuditCtx::from(ctx),
             used_totp,
-            "docker.compose.saved",
+            action,
             stack_id,
             meta,
         )
         .await
     {
-        rollback_with_warn(tx, "compose saved audit").await;
+        rollback_with_warn(tx, "compose tx audit").await;
         if let Some((k, o)) = lease {
             release_docker_lease_with_warn(&state.pool, k, o).await;
         }
@@ -314,7 +334,7 @@ pub(crate) async fn upsert_compose_row_in_tx(
         .transpose()
 }
 
-async fn finalize_compose_mutation(
+pub(crate) async fn finalize_compose_mutation(
     state: &AppState,
     args: &FinalizeComposeArgs,
     rpc_res: Result<AgentResponse, AppError>,

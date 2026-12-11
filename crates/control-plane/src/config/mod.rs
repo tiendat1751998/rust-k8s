@@ -5,6 +5,7 @@ pub mod aws;
 pub mod ha;
 pub mod migrator_cli;
 pub mod ops;
+pub mod ops_stage6;
 
 use core::fmt;
 use core::fmt::Display;
@@ -33,6 +34,7 @@ pub use ops::{
     RetentionConfig, ScriptRunnerConfig, SloConfig, TerminalConfig, TimingsConfig,
     WorkspaceDefaultsConfig,
 };
+pub use ops_stage6::StreamBridgeConfig;
 
 use crate::auth::RateLimitConfig;
 use crate::inventory::HeartbeatTiming;
@@ -166,6 +168,7 @@ pub struct AppConfig {
     pub llm_rca: LlmRcaConfig,
     pub script_runner: ScriptRunnerConfig,
     pub deploy: DeployConfig,
+    pub stream_bridge: StreamBridgeConfig,
     pub telegram_webhook_secret_token: Option<SecretString>,
     pub gitops_webhook_rate_limit_per_min: u32,
     pub gitops_webhook_replay_ttl: Duration,
@@ -390,6 +393,7 @@ impl fmt::Debug for AppConfig {
             .field("llm_rca", &self.llm_rca)
             .field("script_runner", &self.script_runner)
             .field("deploy", &self.deploy)
+            .field("stream_bridge", &self.stream_bridge)
             .field(
                 "telegram_webhook_secret_token",
                 &self
@@ -453,6 +457,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
     let llm_rca = ops::parse_llm_rca(map, &allow_private_webhook_cidrs)?;
     let script_runner = ops::parse_script_runner(map)?;
     let deploy = ops::parse_deploy_config(map)?;
+    let stream_bridge = ops_stage6::parse_stream_bridge_config(map)?;
     let telegram_webhook_secret_token = map
         .remove("TELEGRAM_WEBHOOK_SECRET_TOKEN")
         .and_then(trim_to_secret);
@@ -525,6 +530,7 @@ fn parse_all(map: &mut HashMap<String, String>) -> anyhow::Result<AppConfig> {
         llm_rca,
         script_runner,
         deploy,
+        stream_bridge,
         telegram_webhook_secret_token,
         gitops_webhook_rate_limit_per_min,
         gitops_webhook_replay_ttl,

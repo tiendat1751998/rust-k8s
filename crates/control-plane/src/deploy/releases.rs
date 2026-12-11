@@ -3,19 +3,21 @@
 
 #![forbid(unsafe_code)]
 
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use common::{
-    DeployBuildKind, DeployReleaseStatus, DeployTriggerKind, DomainError, ErrorCode, PageCursor,
-    clamp_limit, validate_commit_sha, validate_git_branch,
+    DeployBuildKind, DeployTriggerKind, DomainError, ErrorCode, PageCursor, clamp_limit,
+    validate_commit_sha, validate_git_branch,
 };
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::alerts::rules::map_json_rejection;
 use crate::approvals::{ACTION_DEPLOY_APP_ROLLBACK, ACTION_DEPLOY_APP_TRIGGER};
 use crate::auth::{StepUpVerified, WorkspaceRole};
 use crate::db::begin_workspace_tx;
@@ -28,8 +30,8 @@ use super::runner::{
 };
 use super::spec::load_deploy_app_for_member;
 use super::{
-    DeployReleaseLogDto, ListDeployReleasesQuery, RELEASE_SUMMARY_COLS, TriggerDeployRequest,
-    parse_release_status_db, row_to_release_dto,
+    DeployReleaseLogDto, DeployReleaseState, ListDeployReleasesQuery, RELEASE_SUMMARY_COLS,
+    RollbackDeployBody, TriggerDeployRequest, parse_release_status_db, row_to_release_dto,
 };
 
 /// `POST /api/v1/deploy/apps/{id}/deploy` -> `202 Accepted` (async runner + PG lease + semaphore).
@@ -106,7 +108,7 @@ pub async fn trigger_deploy(
     )
     .await?;
 
-    Ok((StatusCode::ACCEPTED, ok_json(&ctx.req_id, dto)))
+    Ok((StatusCode::ACCEPTED, ok_json(&ctx.req_id, dto)).into_response())
 }
 
 /// `POST /api/v1/deploy/apps/{id}/rollback/{release_id}` -> `202 Accepted` (`ACTION_DEPLOY_APP_ROLLBACK`).
@@ -116,8 +118,29 @@ pub async fn rollback_release(
     ctx: RequestAuditCtx,
     Path((id, release_id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
+    execute_rollback_release(&state, &ctx, id, release_id).await
+}
+
+/// `POST /api/v1/deploy/apps/{id}/rollback` (`{ "release_id": Uuid }`) -> `202 Accepted` (`ACTION_DEPLOY_APP_ROLLBACK`).
+#[tracing::instrument(skip(state, ctx, payload), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, app_id = %id))]
+pub async fn rollback_release_by_body(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(id): Path<Uuid>,
+    payload: Result<Json<RollbackDeployBody>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    let body = map_json_rejection(payload)?;
+    execute_rollback_release(&state, &ctx, id, body.release_id).await
+}
+
+async fn execute_rollback_release(
+    state: &AppState,
+    ctx: &RequestAuditCtx,
+    id: Uuid,
+    release_id: Uuid,
+) -> Result<Response, AppError> {
     ctx.ws.require(WorkspaceRole::Operator)?;
-    let (app, scope) = load_deploy_app_for_member(&state, &ctx, id).await?;
+    let (app, scope) = load_deploy_app_for_member(state, ctx, id).await?;
     if app.is_privileged_config() {
         ctx.ws.require(WorkspaceRole::Admin)?;
     }
@@ -148,7 +171,7 @@ pub async fn rollback_release(
         )
     };
 
-    if target_status != DeployReleaseStatus::Succeeded {
+    if target_status != DeployReleaseState::Succeeded {
         return Err(AppError::new(
             ErrorCode::InvalidInput,
             "can only rollback to a previously succeeded release",
@@ -183,7 +206,7 @@ pub async fn rollback_release(
 
     let target_binding = format!("{id}:{release_id}");
     StepUpVerified::peek_with_governance(
-        &state,
+        state,
         &ctx.headers,
         &ctx.auth,
         ctx.ws,
@@ -192,7 +215,7 @@ pub async fn rollback_release(
     .await?;
 
     let dto = enqueue_and_spawn_deploy(
-        &state,
+        state,
         EnqueueDeployParams {
             app,
             scope,
@@ -207,14 +230,14 @@ pub async fn rollback_release(
             update_last_webhook_at: false,
             audit_action: "deploy.release.rollback_queued",
             gov: DeployGovContext::Rollback {
-                ctx: &ctx,
+                ctx,
                 target_release_id: release_id,
             },
         },
     )
     .await?;
 
-    Ok((StatusCode::ACCEPTED, ok_json(&ctx.req_id, dto)))
+    Ok((StatusCode::ACCEPTED, ok_json(&ctx.req_id, dto)).into_response())
 }
 
 /// `GET /api/v1/deploy/apps/{id}/releases` (`viewer+`, keyset paginated `limit <= 100`).

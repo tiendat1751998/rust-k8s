@@ -3,12 +3,12 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
-    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, NodeId, RunHostScriptRequest,
-    SCRIPT_KILL_GRACE_SECS, SCRIPT_STALE_GRACE_SECS, ScriptRunStatus, ScriptTargetStatus, UserId,
-    WorkspaceId,
+    AgentCommand, ErrorCode, HostScriptOutcome, InStreamRedactor, MAX_SCRIPT_STREAM_BYTES, NodeId,
+    RunHostScriptRequest, SCRIPT_KILL_GRACE_SECS, SCRIPT_STALE_GRACE_SECS, ScriptRunStatus,
+    ScriptTargetStatus, StreamFd, StreamOutputChunk, UserId, WorkspaceId,
 };
 use serde_json::json;
 use sqlx::{Postgres, Row, Transaction};
@@ -19,6 +19,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
 use crate::error::AppError;
+use crate::inventory::stream_bridge::{
+    JobStreamHandle, append_bounded_log, decode_and_scrub_stream_chunk, open_bridged_agent_stream,
+};
+use crate::inventory::{StreamChunk, StreamPoolKind};
 
 const MAX_TARGET_ERROR_LEN: usize = 1_024;
 
@@ -26,6 +30,7 @@ pub(crate) struct SpawnTarget {
     pub(crate) target_row_id: Uuid,
     pub(crate) node_id: NodeId,
     pub(crate) hostname: String,
+    pub(crate) stream_handle: JobStreamHandle,
 }
 
 pub(crate) struct FanoutJob {
@@ -151,6 +156,48 @@ impl TargetPersistOutcome {
     }
 }
 
+async fn flush_script_target_output_incremental(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    target_row_id: Uuid,
+    stdout_text: &str,
+    stderr_text: &str,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+) {
+    match begin_workspace_tx(&state.pool, workspace_id).await {
+        Ok(mut tx) => {
+            let upd = sqlx::query(
+                "UPDATE script_run_targets \
+                 SET stdout_text = $3, stderr_text = $4, \
+                     stdout_truncated = $5, stderr_truncated = $6 \
+                 WHERE id = $1 AND workspace_id = $2 AND status = 'running'",
+            )
+            .bind(target_row_id)
+            .bind(workspace_id.as_uuid())
+            .bind(stdout_text)
+            .bind(stderr_text)
+            .bind(stdout_truncated)
+            .bind(stderr_truncated)
+            .execute(&mut *tx)
+            .await;
+            match upd {
+                Ok(_) => {
+                    if let Err(err) = tx.commit().await {
+                        tracing::warn!(error = ?err, %target_row_id, "incremental script output commit failed");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = ?err, %target_row_id, "incremental script output update failed");
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, %target_row_id, "incremental script output tx begin failed");
+        }
+    }
+}
+
 async fn run_single_target(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -176,42 +223,38 @@ async fn run_single_target(
         return;
     }
 
-    let rpc_res = state
-        .tunnel_hub
-        .dispatch_rpc_in_workspace(
-            workspace_id,
-            target.node_id,
-            AgentCommand::RunHostScript(wire_req),
-            rpc_timeout,
-        )
-        .await;
+    let started = Instant::now();
+    let cancel_tok = target.stream_handle.cancel_token();
+    if cancel_tok.is_cancelled() {
+        let outcome = TargetPersistOutcome::error_only(
+            ScriptTargetStatus::Cancelled,
+            "script execution cancelled",
+        );
+        if let Err(err) =
+            persist_target_outcome_pg(state, workspace_id, target.target_row_id, outcome).await
+        {
+            tracing::warn!(error = ?err, %run_id, node_id = %target.node_id, "failed persisting cancelled script outcome");
+        }
+        target.stream_handle.send_chunk(StreamOutputChunk::Error {
+            seq: 1,
+            code: ErrorCode::Conflict,
+            message: "script execution cancelled".to_owned(),
+        });
+        return;
+    }
 
-    let outcome = match rpc_res {
-        Ok(AgentResponse::HostScriptResult(mut res)) => {
-            res.redact_in_place();
-            TargetPersistOutcome {
-                status: res.status,
-                exit_code: res.exit_code,
-                stdout_text: res.stdout,
-                stderr_text: res.stderr,
-                stdout_truncated: res.stdout_truncated,
-                stderr_truncated: res.stderr_truncated,
-                duration_ms: i64::try_from(res.duration_ms).ok(),
-                error_message: None,
-            }
-        }
-        Ok(AgentResponse::Error { code, message }) => {
-            let st = match code {
-                ErrorCode::UpstreamTimeout => ScriptTargetStatus::TimedOut,
-                ErrorCode::AgentUnreachable => ScriptTargetStatus::Unreachable,
-                _ => ScriptTargetStatus::Failed,
-            };
-            TargetPersistOutcome::error_only(st, &message)
-        }
-        Ok(other) => TargetPersistOutcome::error_only(
-            ScriptTargetStatus::Failed,
-            &format!("unexpected agent response variant: {other:?}"),
-        ),
+    let opened = open_bridged_agent_stream(
+        state,
+        StreamPoolKind::Mutation,
+        workspace_id,
+        None,
+        target.node_id,
+        AgentCommand::StreamScriptExecution(wire_req),
+    )
+    .await;
+
+    let mut bridged = match opened {
+        Ok(b) => b,
         Err(err) => {
             let st = match err.code() {
                 ErrorCode::AgentUnreachable | ErrorCode::NotFound => {
@@ -220,22 +263,327 @@ async fn run_single_target(
                 ErrorCode::UpstreamTimeout => ScriptTargetStatus::TimedOut,
                 _ => ScriptTargetStatus::Failed,
             };
-            TargetPersistOutcome::error_only(st, err.message())
+            let redacted = truncate_redacted_err(err.message());
+            let outcome = TargetPersistOutcome::error_only(st, &redacted);
+            if let Err(pe) =
+                persist_target_outcome_pg(state, workspace_id, target.target_row_id, outcome).await
+            {
+                tracing::warn!(error = ?pe, %run_id, node_id = %target.node_id, "failed persisting script stream open error");
+            }
+            target.stream_handle.send_chunk(StreamOutputChunk::Error {
+                seq: 1,
+                code: err.code(),
+                message: redacted,
+            });
+            return;
         }
     };
 
-    if let Err(err) =
-        persist_target_outcome_pg(state, workspace_id, target.target_row_id, outcome).await
-    {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            run_id = %run_id,
-            node_id = %target.node_id,
-            hostname = %target.hostname,
-            error = ?err,
-            "failed persisting script target outcome"
-        );
-    }
+    let deadline = tokio::time::Instant::now() + rpc_timeout;
+    let flush_bytes_threshold = state.config.stream_bridge.db_flush_bytes;
+    let mut flush_tick = tokio::time::interval(state.config.stream_bridge.db_flush_interval);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    flush_tick.tick().await;
+
+    let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
+    let mut stdout_trunc = false;
+    let mut stderr_trunc = false;
+    let mut pending_bytes: usize = 0;
+    let mut last_seen_seq: u64 = 0;
+
+    let (outcome, terminal_chunk) = loop {
+        tokio::select! {
+            biased;
+            () = cancel_tok.cancelled() => {
+                bridged.close().await;
+                let msg = "script execution cancelled".to_owned();
+                break (
+                    TargetPersistOutcome {
+                        status: ScriptTargetStatus::Cancelled,
+                        exit_code: None,
+                        stdout_text: stdout_buf,
+                        stderr_text: stderr_buf,
+                        stdout_truncated: stdout_trunc,
+                        stderr_truncated: stderr_trunc,
+                        duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                        error_message: Some(msg.clone()),
+                    },
+                    StreamOutputChunk::Error {
+                        seq: last_seen_seq.saturating_add(1),
+                        code: ErrorCode::Conflict,
+                        message: msg,
+                    },
+                );
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                bridged.close().await;
+                let msg = format!("script execution timed out after {}s", rpc_timeout.as_secs());
+                break (
+                    TargetPersistOutcome {
+                        status: ScriptTargetStatus::TimedOut,
+                        exit_code: None,
+                        stdout_text: stdout_buf,
+                        stderr_text: stderr_buf,
+                        stdout_truncated: stdout_trunc,
+                        stderr_truncated: stderr_trunc,
+                        duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                        error_message: Some(msg.clone()),
+                    },
+                    StreamOutputChunk::Error {
+                        seq: last_seen_seq.saturating_add(1),
+                        code: ErrorCode::UpstreamTimeout,
+                        message: msg,
+                    },
+                );
+            }
+            _ = flush_tick.tick() => {
+                if pending_bytes > 0 {
+                    flush_script_target_output_incremental(
+                        state,
+                        workspace_id,
+                        target.target_row_id,
+                        &stdout_buf,
+                        &stderr_buf,
+                        stdout_trunc,
+                        stderr_trunc,
+                    )
+                    .await;
+                    target.stream_handle.mark_flushed_seq(last_seen_seq);
+                    pending_bytes = 0;
+                }
+            }
+            frame = bridged.recv() => {
+                match frame {
+                    Some(StreamChunk::Data(raw)) => {
+                        let chunk = match decode_and_scrub_stream_chunk(&raw, &[]) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                bridged.close().await;
+                                let msg = truncate_redacted_err(err.message());
+                                break (
+                                    TargetPersistOutcome {
+                                        status: ScriptTargetStatus::Failed,
+                                        exit_code: None,
+                                        stdout_text: stdout_buf,
+                                        stderr_text: stderr_buf,
+                                        stdout_truncated: stdout_trunc,
+                                        stderr_truncated: stderr_trunc,
+                                        duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                                        error_message: Some(msg.clone()),
+                                    },
+                                    StreamOutputChunk::Error {
+                                        seq: last_seen_seq.saturating_add(1),
+                                        code: ErrorCode::InvalidInput,
+                                        message: msg,
+                                    },
+                                );
+                            }
+                        };
+                        last_seen_seq = last_seen_seq.max(chunk.seq());
+                        match chunk {
+                            StreamOutputChunk::Log { seq, fd, data } => {
+                                match fd {
+                                    StreamFd::Stderr => {
+                                        if append_bounded_log(
+                                            &mut stderr_buf,
+                                            &data,
+                                            MAX_SCRIPT_STREAM_BYTES,
+                                        ) {
+                                            stderr_trunc = true;
+                                        }
+                                    }
+                                    StreamFd::Stdout | StreamFd::System => {
+                                        if append_bounded_log(
+                                            &mut stdout_buf,
+                                            &data,
+                                            MAX_SCRIPT_STREAM_BYTES,
+                                        ) {
+                                            stdout_trunc = true;
+                                        }
+                                    }
+                                }
+                                pending_bytes = pending_bytes.saturating_add(data.len());
+                                target.stream_handle.send_chunk(StreamOutputChunk::Log { seq, fd, data });
+                                if pending_bytes >= flush_bytes_threshold {
+                                    flush_script_target_output_incremental(
+                                        state,
+                                        workspace_id,
+                                        target.target_row_id,
+                                        &stdout_buf,
+                                        &stderr_buf,
+                                        stdout_trunc,
+                                        stderr_trunc,
+                                    )
+                                    .await;
+                                    target.stream_handle.mark_flushed_seq(last_seen_seq);
+                                    pending_bytes = 0;
+                                }
+                            }
+                            StreamOutputChunk::Phase { .. }
+                            | StreamOutputChunk::Progress { .. }
+                            | StreamOutputChunk::Binary { .. } => {
+                                target.stream_handle.send_chunk(chunk);
+                            }
+                            StreamOutputChunk::Done { seq, exit_code, summary_json } => {
+                                bridged.close().await;
+                                let parsed = summary_json
+                                    .clone()
+                                    .and_then(|v| serde_json::from_value::<HostScriptOutcome>(v).ok());
+                                let done_chunk = StreamOutputChunk::Done {
+                                    seq,
+                                    exit_code,
+                                    summary_json,
+                                };
+                                match parsed {
+                                    Some(mut res) => {
+                                        res.redact_in_place();
+                                        let use_stream_bufs = !stdout_buf.is_empty() || !stderr_buf.is_empty();
+                                        let (final_stdout, final_stdout_trunc) = if use_stream_bufs {
+                                            (stdout_buf, stdout_trunc || res.stdout_truncated)
+                                        } else {
+                                            (res.stdout, res.stdout_truncated)
+                                        };
+                                        let (final_stderr, final_stderr_trunc) = if use_stream_bufs {
+                                            (stderr_buf, stderr_trunc || res.stderr_truncated)
+                                        } else {
+                                            (res.stderr, res.stderr_truncated)
+                                        };
+                                        break (
+                                            TargetPersistOutcome {
+                                                status: res.status,
+                                                exit_code: res.exit_code.or(Some(exit_code)),
+                                                stdout_text: final_stdout,
+                                                stderr_text: final_stderr,
+                                                stdout_truncated: final_stdout_trunc,
+                                                stderr_truncated: final_stderr_trunc,
+                                                duration_ms: i64::try_from(res.duration_ms)
+                                                    .ok()
+                                                    .or_else(|| i64::try_from(started.elapsed().as_millis()).ok()),
+                                                error_message: None,
+                                            },
+                                            done_chunk,
+                                        );
+                                    }
+                                    None => {
+                                        let st = if exit_code == 0 {
+                                            ScriptTargetStatus::Succeeded
+                                        } else {
+                                            ScriptTargetStatus::Failed
+                                        };
+                                        break (
+                                            TargetPersistOutcome {
+                                                status: st,
+                                                exit_code: Some(exit_code),
+                                                stdout_text: stdout_buf,
+                                                stderr_text: stderr_buf,
+                                                stdout_truncated: stdout_trunc,
+                                                stderr_truncated: stderr_trunc,
+                                                duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                                                error_message: None,
+                                            },
+                                            done_chunk,
+                                        );
+                                    }
+                                }
+                            }
+                            StreamOutputChunk::Error { seq, code, message } => {
+                                bridged.close().await;
+                                let msg = truncate_redacted_err(&message);
+                                let st = match code {
+                                    ErrorCode::UpstreamTimeout => ScriptTargetStatus::TimedOut,
+                                    ErrorCode::AgentUnreachable => ScriptTargetStatus::Unreachable,
+                                    ErrorCode::Conflict => ScriptTargetStatus::Cancelled,
+                                    _ => ScriptTargetStatus::Failed,
+                                };
+                                break (
+                                    TargetPersistOutcome {
+                                        status: st,
+                                        exit_code: None,
+                                        stdout_text: stdout_buf,
+                                        stderr_text: stderr_buf,
+                                        stdout_truncated: stdout_trunc,
+                                        stderr_truncated: stderr_trunc,
+                                        duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                                        error_message: Some(msg.clone()),
+                                    },
+                                    StreamOutputChunk::Error {
+                                        seq,
+                                        code,
+                                        message: msg,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Some(StreamChunk::Closed) | None => {
+                        if cancel_tok.is_cancelled() {
+                            let msg = "script execution cancelled".to_owned();
+                            break (
+                                TargetPersistOutcome {
+                                    status: ScriptTargetStatus::Cancelled,
+                                    exit_code: None,
+                                    stdout_text: stdout_buf,
+                                    stderr_text: stderr_buf,
+                                    stdout_truncated: stdout_trunc,
+                                    stderr_truncated: stderr_trunc,
+                                    duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                                    error_message: Some(msg.clone()),
+                                },
+                                StreamOutputChunk::Error {
+                                    seq: last_seen_seq.saturating_add(1),
+                                    code: ErrorCode::Conflict,
+                                    message: msg,
+                                },
+                            );
+                        }
+                        let msg = "agent script stream closed unexpectedly".to_owned();
+                        break (
+                            TargetPersistOutcome {
+                                status: ScriptTargetStatus::Unreachable,
+                                exit_code: None,
+                                stdout_text: stdout_buf,
+                                stderr_text: stderr_buf,
+                                stdout_truncated: stdout_trunc,
+                                stderr_truncated: stderr_trunc,
+                                duration_ms: i64::try_from(started.elapsed().as_millis()).ok(),
+                                error_message: Some(msg.clone()),
+                            },
+                            StreamOutputChunk::Error {
+                                seq: last_seen_seq.saturating_add(1),
+                                code: ErrorCode::AgentUnreachable,
+                                message: msg,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // Commit final outcome & buffered logs to PG16 STRICTLY BEFORE broadcasting SSE Done/Error.
+    let persisted =
+        persist_target_outcome_pg(state, workspace_id, target.target_row_id, outcome).await;
+    let effective_chunk = match persisted {
+        Ok(Some(ScriptTargetStatus::Cancelled)) => StreamOutputChunk::Error {
+            seq: terminal_chunk.seq(),
+            code: ErrorCode::Conflict,
+            message: "script execution cancelled".to_owned(),
+        },
+        Ok(_) => terminal_chunk,
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                run_id = %run_id,
+                node_id = %target.node_id,
+                hostname = %target.hostname,
+                error = ?err,
+                "failed persisting script target outcome"
+            );
+            terminal_chunk
+        }
+    };
+    target.stream_handle.send_chunk(effective_chunk);
 }
 
 async fn claim_pending_target_pg(
@@ -264,14 +612,21 @@ async fn persist_target_outcome_pg(
     workspace_id: WorkspaceId,
     target_row_id: Uuid,
     outcome: TargetPersistOutcome,
-) -> Result<(), AppError> {
+) -> Result<Option<ScriptTargetStatus>, AppError> {
     let mut tx = begin_workspace_tx(&state.pool, workspace_id).await?;
-    sqlx::query(
+    let persisted_raw: Option<String> = sqlx::query_scalar(
         "UPDATE script_run_targets \
-         SET status = $3, exit_code = $4, stdout_text = $5, stderr_text = $6, \
-             stdout_truncated = $7, stderr_truncated = $8, duration_ms = $9, \
-             error_message = $10, finished_at = now() \
-         WHERE id = $1 AND workspace_id = $2 AND status IN ('pending', 'running')",
+         SET status = CASE WHEN status = 'cancelled' THEN 'cancelled' ELSE $3 END, \
+             exit_code = CASE WHEN status = 'cancelled' THEN exit_code ELSE $4 END, \
+             stdout_text = CASE WHEN octet_length($5) >= octet_length(stdout_text) THEN $5 ELSE stdout_text END, \
+             stderr_text = CASE WHEN octet_length($6) >= octet_length(stderr_text) THEN $6 ELSE stderr_text END, \
+             stdout_truncated = stdout_truncated OR $7, \
+             stderr_truncated = stderr_truncated OR $8, \
+             duration_ms = COALESCE($9, duration_ms), \
+             error_message = CASE WHEN status = 'cancelled' THEN COALESCE(error_message, $10) ELSE $10 END, \
+             finished_at = COALESCE(finished_at, now()) \
+         WHERE id = $1 AND workspace_id = $2 AND status IN ('pending', 'running', 'cancelled') \
+         RETURNING status",
     )
     .bind(target_row_id)
     .bind(workspace_id.as_uuid())
@@ -283,10 +638,12 @@ async fn persist_target_outcome_pg(
     .bind(outcome.stderr_truncated)
     .bind(outcome.duration_ms)
     .bind(&outcome.error_message)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    persisted_raw
+        .map(|s| s.parse::<ScriptTargetStatus>().map_err(AppError::from))
+        .transpose()
 }
 
 pub(crate) async fn recompute_run_summary_in_tx(

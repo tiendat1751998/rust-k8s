@@ -9,7 +9,9 @@ pub mod executor;
 pub mod reconciler;
 pub mod releases;
 pub mod runner;
+pub mod runtime;
 pub mod spec;
+pub mod stream;
 pub mod webhooks;
 
 use axum::Router;
@@ -17,8 +19,8 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 use chrono::{DateTime, Utc};
 use common::{
-    ClusterId, DeployBuildKind, DeployReleaseStatus, DeployTriggerKind, ErrorCode,
-    InStreamRedactor, NodeId, UserId, WorkspaceId,
+    ClusterId, DeployBuildKind, DeployReleaseStatus, DeploySlot, DeployTriggerKind,
+    DeployVolumeBinding, ErrorCode, HealthcheckKind, InStreamRedactor, NodeId, UserId, WorkspaceId,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -43,10 +45,11 @@ const MIN_SCRUB_LITERAL_LEN: usize = 4;
 
 pub(crate) const RELEASE_SUMMARY_COLS: &str = "id, workspace_id, app_id, release_number, \
     trigger_kind, status, branch, commit_sha, image_tag, rollback_from_release_id, \
+    slot, upstream_port, nginx_vhost_filename, cancelled_at, \
     (octet_length(build_log) > 0) AS has_log, log_truncated, error_message, duration_ms, \
     triggered_by, started_at, finished_at";
 
-/// Persisted `deploy_apps.last_status` enum matching migration `0019` CHECK constraint.
+/// Persisted `deploy_apps.last_status` enum matching migrations `0019` + `0020` CHECK constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeployAppLastStatus {
@@ -58,6 +61,7 @@ pub enum DeployAppLastStatus {
     Succeeded,
     Failed,
     RolledBack,
+    Cancelled,
 }
 
 impl DeployAppLastStatus {
@@ -70,6 +74,7 @@ impl DeployAppLastStatus {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::RolledBack => "rolled_back",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -82,6 +87,7 @@ impl DeployAppLastStatus {
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             "rolled_back" => Ok(Self::RolledBack),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(AppError::new(
                 ErrorCode::InternalError,
                 format!("corrupt deploy_apps.last_status '{other}'"),
@@ -90,7 +96,57 @@ impl DeployAppLastStatus {
     }
 }
 
-impl From<DeployReleaseStatus> for DeployAppLastStatus {
+/// Persisted `deploy_releases.status` enum matching migrations `0019` + `0020` (adds `cancelled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployReleaseState {
+    Queued,
+    Building,
+    Deploying,
+    Succeeded,
+    Failed,
+    RolledBack,
+    Cancelled,
+}
+
+impl DeployReleaseState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Building => "building",
+            Self::Deploying => "deploying",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolled_back",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::RolledBack | Self::Cancelled
+        )
+    }
+
+    pub fn parse_db(raw: &str) -> Result<Self, AppError> {
+        match raw {
+            "queued" => Ok(Self::Queued),
+            "building" => Ok(Self::Building),
+            "deploying" => Ok(Self::Deploying),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "rolled_back" => Ok(Self::RolledBack),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(AppError::new(
+                ErrorCode::InternalError,
+                format!("corrupt deploy_releases.status '{other}'"),
+            )),
+        }
+    }
+}
+
+impl From<DeployReleaseStatus> for DeployReleaseState {
     fn from(status: DeployReleaseStatus) -> Self {
         match status {
             DeployReleaseStatus::Queued => Self::Queued,
@@ -100,6 +156,26 @@ impl From<DeployReleaseStatus> for DeployAppLastStatus {
             DeployReleaseStatus::Failed => Self::Failed,
             DeployReleaseStatus::RolledBack => Self::RolledBack,
         }
+    }
+}
+
+impl From<DeployReleaseState> for DeployAppLastStatus {
+    fn from(status: DeployReleaseState) -> Self {
+        match status {
+            DeployReleaseState::Queued => Self::Queued,
+            DeployReleaseState::Building => Self::Building,
+            DeployReleaseState::Deploying => Self::Deploying,
+            DeployReleaseState::Succeeded => Self::Succeeded,
+            DeployReleaseState::Failed => Self::Failed,
+            DeployReleaseState::RolledBack => Self::RolledBack,
+            DeployReleaseState::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<DeployReleaseStatus> for DeployAppLastStatus {
+    fn from(status: DeployReleaseStatus) -> Self {
+        Self::from(DeployReleaseState::from(status))
     }
 }
 
@@ -124,6 +200,17 @@ pub struct DeployAppDto {
     pub target_port: Option<u16>,
     pub host_port: Option<u16>,
     pub public_domain: Option<String>,
+    pub healthcheck_kind: HealthcheckKind,
+    pub healthcheck_path: String,
+    pub healthcheck_timeout_secs: u16,
+    pub nginx_auto_proxy: bool,
+    pub active_slot: Option<DeploySlot>,
+    pub active_upstream_port: Option<u16>,
+    pub memory_mb: Option<u32>,
+    pub cpu_millicores: Option<u32>,
+    pub docker_network: Option<String>,
+    pub volume_bindings: Vec<DeployVolumeBinding>,
+    pub allow_existing_volumes: bool,
     pub allow_bind_mounts: bool,
     pub auto_deploy: bool,
     pub require_approval: bool,
@@ -155,7 +242,11 @@ impl DeployAppDto {
     }
 
     pub(crate) fn is_privileged_config(&self) -> bool {
-        self.allow_bind_mounts || self.has_privileged_host_port() || self.is_kube_system()
+        self.allow_bind_mounts
+            || self.allow_existing_volumes
+            || self.nginx_auto_proxy
+            || self.has_privileged_host_port()
+            || self.is_kube_system()
     }
 }
 
@@ -203,6 +294,24 @@ pub struct CreateDeployAppRequest {
     pub host_port: Option<u16>,
     #[serde(default)]
     pub public_domain: Option<String>,
+    #[serde(default)]
+    pub healthcheck_kind: Option<HealthcheckKind>,
+    #[serde(default)]
+    pub healthcheck_path: Option<String>,
+    #[serde(default)]
+    pub healthcheck_timeout_secs: Option<u16>,
+    #[serde(default)]
+    pub nginx_auto_proxy: bool,
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub cpu_millicores: Option<u32>,
+    #[serde(default)]
+    pub docker_network: Option<String>,
+    #[serde(default)]
+    pub volume_bindings: Vec<DeployVolumeBinding>,
+    #[serde(default)]
+    pub allow_existing_volumes: bool,
     #[serde(default)]
     pub allow_bind_mounts: bool,
     #[serde(default)]
@@ -253,11 +362,50 @@ pub struct UpdateDeployAppRequest {
     #[serde(default)]
     pub clear_public_domain: bool,
     #[serde(default)]
+    pub healthcheck_kind: Option<HealthcheckKind>,
+    #[serde(default)]
+    pub healthcheck_path: Option<String>,
+    #[serde(default)]
+    pub healthcheck_timeout_secs: Option<u16>,
+    #[serde(default)]
+    pub nginx_auto_proxy: Option<bool>,
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub clear_memory_mb: bool,
+    #[serde(default)]
+    pub cpu_millicores: Option<u32>,
+    #[serde(default)]
+    pub clear_cpu_millicores: bool,
+    #[serde(default)]
+    pub docker_network: Option<String>,
+    #[serde(default)]
+    pub clear_docker_network: bool,
+    #[serde(default)]
+    pub volume_bindings: Option<Vec<DeployVolumeBinding>>,
+    #[serde(default)]
+    pub allow_existing_volumes: Option<bool>,
+    #[serde(default)]
     pub allow_bind_mounts: Option<bool>,
     #[serde(default)]
     pub auto_deploy: Option<bool>,
     #[serde(default)]
     pub require_approval: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteDeployAppQuery {
+    #[serde(default)]
+    pub teardown_runtime: bool,
+    #[serde(default)]
+    pub remove_nginx_vhost: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackDeployBody {
+    pub release_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -267,11 +415,15 @@ pub struct DeployReleaseDto {
     pub app_id: Uuid,
     pub release_number: i32,
     pub trigger_kind: DeployTriggerKind,
-    pub status: DeployReleaseStatus,
+    pub status: DeployReleaseState,
     pub branch: String,
     pub commit_sha: Option<String>,
     pub image_tag: Option<String>,
     pub rollback_from_release_id: Option<Uuid>,
+    pub slot: Option<DeploySlot>,
+    pub upstream_port: Option<u16>,
+    pub nginx_vhost_filename: Option<String>,
+    pub cancelled_at: Option<DateTime<Utc>>,
     pub has_log: bool,
     pub log_truncated: bool,
     pub error_message: Option<String>,
@@ -286,7 +438,7 @@ pub struct DeployReleaseLogDto {
     pub release_id: Uuid,
     pub app_id: Uuid,
     pub release_number: i32,
-    pub status: DeployReleaseStatus,
+    pub status: DeployReleaseState,
     pub build_log: String,
     pub log_truncated: bool,
     pub error_message: Option<String>,
@@ -316,17 +468,35 @@ pub struct ListDeployReleasesQuery {
 pub(crate) fn row_to_release_dto(
     row: &sqlx::postgres::PgRow,
 ) -> Result<DeployReleaseDto, AppError> {
+    let slot = row
+        .try_get::<Option<String>, _>("slot")?
+        .map(|raw| {
+            raw.parse::<DeploySlot>().map_err(|_| {
+                AppError::new(
+                    ErrorCode::InternalError,
+                    format!("corrupt deploy_releases.slot '{raw}'"),
+                )
+            })
+        })
+        .transpose()?;
+    let upstream_port = row
+        .try_get::<Option<i32>, _>("upstream_port")?
+        .and_then(|p| u16::try_from(p).ok());
     Ok(DeployReleaseDto {
         id: row.try_get("id")?,
         workspace_id: WorkspaceId::from_uuid(row.try_get("workspace_id")?),
         app_id: row.try_get("app_id")?,
         release_number: row.try_get("release_number")?,
         trigger_kind: parse_trigger_kind_db(&row.try_get::<String, _>("trigger_kind")?)?,
-        status: parse_release_status_db(&row.try_get::<String, _>("status")?)?,
+        status: DeployReleaseState::parse_db(&row.try_get::<String, _>("status")?)?,
         branch: row.try_get("branch")?,
         commit_sha: row.try_get("commit_sha")?,
         image_tag: row.try_get("image_tag")?,
         rollback_from_release_id: row.try_get("rollback_from_release_id")?,
+        slot,
+        upstream_port,
+        nginx_vhost_filename: row.try_get("nginx_vhost_filename")?,
+        cancelled_at: row.try_get("cancelled_at")?,
         has_log: row.try_get("has_log")?,
         log_truncated: row.try_get("log_truncated")?,
         error_message: row.try_get("error_message")?,
@@ -359,30 +529,12 @@ pub(crate) fn parse_build_kind_db(raw: &str) -> Result<DeployBuildKind, AppError
     }
 }
 
-pub(crate) const fn release_status_as_str(status: DeployReleaseStatus) -> &'static str {
-    match status {
-        DeployReleaseStatus::Queued => "queued",
-        DeployReleaseStatus::Building => "building",
-        DeployReleaseStatus::Deploying => "deploying",
-        DeployReleaseStatus::Succeeded => "succeeded",
-        DeployReleaseStatus::Failed => "failed",
-        DeployReleaseStatus::RolledBack => "rolled_back",
-    }
+pub(crate) const fn release_status_as_str(status: DeployReleaseState) -> &'static str {
+    status.as_str()
 }
 
-pub(crate) fn parse_release_status_db(raw: &str) -> Result<DeployReleaseStatus, AppError> {
-    match raw {
-        "queued" => Ok(DeployReleaseStatus::Queued),
-        "building" => Ok(DeployReleaseStatus::Building),
-        "deploying" => Ok(DeployReleaseStatus::Deploying),
-        "succeeded" => Ok(DeployReleaseStatus::Succeeded),
-        "failed" => Ok(DeployReleaseStatus::Failed),
-        "rolled_back" => Ok(DeployReleaseStatus::RolledBack),
-        other => Err(AppError::new(
-            ErrorCode::InternalError,
-            format!("corrupt deploy_releases.status '{other}'"),
-        )),
-    }
+pub(crate) fn parse_release_status_db(raw: &str) -> Result<DeployReleaseState, AppError> {
+    DeployReleaseState::parse_db(raw)
 }
 
 pub(crate) const fn trigger_kind_as_str(kind: DeployTriggerKind) -> &'static str {
@@ -467,7 +619,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/deploy/apps/{id}",
             get(apps::get_app)
                 .put(apps::update_app)
-                .delete(apps::delete_app),
+                .patch(apps::update_app),
         )
         .route(
             "/api/v1/deploy/apps/{id}/rotate-webhook-secret",
@@ -486,8 +638,20 @@ pub fn router() -> Router<AppState> {
             post(releases::trigger_deploy),
         )
         .route(
+            "/api/v1/deploy/apps/{id}/trigger",
+            post(releases::trigger_deploy),
+        )
+        .route(
+            "/api/v1/deploy/apps/{id}/rollback",
+            post(releases::rollback_release_by_body),
+        )
+        .route(
             "/api/v1/deploy/apps/{id}/rollback/{release_id}",
             post(releases::rollback_release),
+        )
+        .route(
+            "/api/v1/deploy/apps/{id}/runtime",
+            get(runtime::inspect_deploy_app_runtime),
         )
         .route(
             "/api/v1/deploy/apps/{id}/releases",
@@ -497,6 +661,23 @@ pub fn router() -> Router<AppState> {
             "/api/v1/deploy/apps/{id}/releases/{rid}/log",
             get(releases::get_release_log),
         )
+        .route(
+            "/api/v1/deploy/apps/{id}/releases/{release_id}/cancel",
+            post(stream::cancel_deploy_release),
+        )
+}
+
+/// Long-running (`300s`-timeout) Git-to-Deploy routes (runtime teardown + Nginx vhost cleanup on app delete).
+pub fn long_ops_router() -> Router<AppState> {
+    Router::new().route("/api/v1/deploy/apps/{id}", delete(apps::delete_app))
+}
+
+/// Timeout-exempt SSE routes for live Git-to-Deploy build streaming (`/api/v1/deploy/apps/{id}/releases/{release_id}/stream`).
+pub fn stream_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/deploy/apps/{id}/releases/{release_id}/stream",
+        get(stream::stream_deploy_release),
+    )
 }
 
 /// Unauthenticated HMAC-SHA256 / GitLab-Token auto-deploy webhook receiver (`64 KiB` body cap).

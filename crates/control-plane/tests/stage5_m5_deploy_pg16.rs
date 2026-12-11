@@ -251,6 +251,21 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 async fn spawn_loopback_docker() -> (SocketAddr, Arc<Mutex<LoopbackDockerState>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_port = probe_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = probe_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            });
+        }
+    });
     let state = Arc::new(Mutex::new(LoopbackDockerState {
         containers: Vec::new(),
         seq: AtomicUsize::new(1),
@@ -324,6 +339,36 @@ async fn spawn_loopback_docker() -> (SocketAddr, Arc<Mutex<LoopbackDockerState>>
                         let g = st.lock().unwrap();
                         if let Some(c) = g.containers.iter().find(|c| c.id == key || c.name == key)
                         {
+                            let mut ports_map = serde_json::Map::new();
+                            if let Some(pb) =
+                                c.host_config.get("PortBindings").and_then(Value::as_object)
+                            {
+                                for (k, v) in pb {
+                                    let resolved = v
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .map(|item| {
+                                                    let hp = item
+                                                        .get("HostPort")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("0");
+                                                    let mapped_hp = if hp == "0" || hp.is_empty() {
+                                                        probe_port.to_string()
+                                                    } else {
+                                                        hp.to_owned()
+                                                    };
+                                                    json!({
+                                                        "HostIp": item.get("HostIp").and_then(Value::as_str).unwrap_or("127.0.0.1"),
+                                                        "HostPort": mapped_hp,
+                                                    })
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    ports_map.insert(k.clone(), Value::Array(resolved));
+                                }
+                            }
                             (
                                 "200 OK",
                                 json!({
@@ -332,7 +377,7 @@ async fn spawn_loopback_docker() -> (SocketAddr, Arc<Mutex<LoopbackDockerState>>
                                     "Config": { "Image": c.image, "Env": c.env },
                                     "State": { "Running": c.running, "Status": if c.running { "running" } else { "exited" } },
                                     "HostConfig": c.host_config,
-                                    "NetworkSettings": { "Networks": {} }
+                                    "NetworkSettings": { "Networks": {}, "Ports": Value::Object(ports_map) }
                                 })
                                 .to_string(),
                             )
@@ -1086,6 +1131,8 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                         "manifest_path": null,
                         "build_context_dir": ".",
                         "allow_bind_mounts": false,
+                        "target_port": 8080,
+                        "host_port": 18080,
                     }),
                 )
                 .await;
@@ -1337,6 +1384,8 @@ async fn stage5_m5_deploy_pillar_a_3class_real_boundary_pg16() {
                         "manifest_path": "deploy/manifest.yaml",
                         "build_context_dir": ".",
                         "allow_bind_mounts": false,
+                        "target_port": null,
+                        "host_port": null,
                     }),
                 )
                 .await;

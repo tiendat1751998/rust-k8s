@@ -385,6 +385,7 @@ mod tests {
                 (17, "stage5 m3 docker compose studio"),
                 (18, "stage5 m4 k8s helm repos"),
                 (19, "stage5 m5 cicd and db ops"),
+                (20, "stage6 deep devops"),
             ]
         );
     }

@@ -4,6 +4,7 @@
 //! per-host PG16 `ephemeral_tokens` CAS leases (`409`), cancel-safe `tokio::spawn` execution,
 //! honest `step_up: used_totp` audit fidelity, and secret scrubbing.
 
+pub mod certbot;
 pub mod firewall;
 pub mod nginx;
 pub mod nginx_revisions;

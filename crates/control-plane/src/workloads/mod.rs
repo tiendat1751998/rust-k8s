@@ -3,6 +3,7 @@
 pub mod compose_env;
 pub mod compose_spec;
 mod compose_store;
+pub mod compose_stream;
 pub mod compose_studio;
 pub mod docker;
 pub mod docker_container_ops;
@@ -540,7 +541,7 @@ pub fn long_ops_router() -> Router<AppState> {
         )
 }
 
-/// Timeout-exempt streaming routes for Pod SSE logs and Kubernetes/Docker interactive Exec WS.
+/// Timeout-exempt streaming routes for Pod/Docker SSE logs, Docker pull/compose streams, and Exec WS.
 pub fn stream_router() -> Router<AppState> {
     Router::new()
         .route(
@@ -554,5 +555,21 @@ pub fn stream_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/containers/{id}/exec",
             get(docker::exec_container_ws),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{container_id}/logs/stream",
+            get(docker_containers::stream_docker_container_logs),
+        )
+        .route(
+            "/api/v1/workloads/docker/images/pull/stream",
+            post(docker_resources::pull_image_stream),
+        )
+        .route(
+            "/api/v1/workloads/docker/compose/{id}/stream",
+            post(compose_stream::stream_compose_action),
+        )
+        .route(
+            "/api/v1/workloads/docker/stacks/{id}/compose/{action}/stream",
+            post(compose_stream::stream_compose_stack_action),
         )
 }

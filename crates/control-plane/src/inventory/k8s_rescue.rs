@@ -36,6 +36,8 @@ use crate::workloads::rbac_scope::RequestAuditCtx;
 const ACTION_HOST_SYSTEMD_STEP_UP: &str = "host.systemd_op";
 const DEFAULT_JOURNAL_LINES: u16 = 50;
 const MAX_JOURNAL_LINES: u16 = 200;
+const DEFAULT_STREAM_JOURNAL_LINES: u32 = 100;
+const MAX_STREAM_JOURNAL_LINES: u32 = 2_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,16 @@ pub struct ReadJournalQuery {
     pub unit: String,
     #[serde(default)]
     pub lines: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamJournalQuery {
+    pub unit: String,
+    #[serde(default)]
+    pub lines: Option<u32>,
+    #[serde(default)]
+    pub follow: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,6 +436,81 @@ pub async fn read_host_journal(
             "detail": detail,
         }),
     ))
+}
+
+/// `GET /api/v1/hosts/{id}/journal/stream?unit=<ValidatedUnitName>&lines=100&follow=true` (`viewer+`, timeout-exempt SSE).
+/// Permanently denied units (`openssh*`, `ssh*`) are rejected `403 Forbidden` BEFORE opening a tunnel stream.
+/// Dropping the SSE client immediately propagates `FrameKind::StreamClose` to reap `journalctl`.
+#[tracing::instrument(skip(state, ctx), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, node_id = %raw_id))]
+pub async fn stream_host_journal(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    query_res: Result<Query<StreamJournalQuery>, QueryRejection>,
+) -> Result<Response, AppError> {
+    ctx.ws.require(WorkspaceRole::Viewer)?;
+    let node_id: NodeId = raw_id.parse()?;
+    let Query(query) = query_res.map_err(|err| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid journal stream query parameters: {err}"),
+        )
+    })?;
+    let unit = ValidatedUnitName::parse(&query.unit)?;
+    if is_permanently_denied_systemd_unit(&unit) {
+        return Err(AppError::new(
+            ErrorCode::Forbidden,
+            "systemd unit is permanently denied on the security denylist",
+        ));
+    }
+    let lines = query.lines.unwrap_or(DEFAULT_STREAM_JOURNAL_LINES);
+    if !(1..=MAX_STREAM_JOURNAL_LINES).contains(&lines) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            format!("lines must be between 1 and {MAX_STREAM_JOURNAL_LINES}"),
+        ));
+    }
+    let follow = query.follow.unwrap_or(true);
+    let hostname = load_node_hostname(&state, ctx.ws.workspace_id, node_id).await?;
+
+    let cmd = AgentCommand::StreamHostJournal {
+        unit: unit.clone(),
+        lines,
+        follow,
+    };
+    cmd.validate()?;
+    let permit = state.stream_quota.try_acquire(
+        crate::inventory::StreamPoolKind::ReadSse,
+        ctx.ws.workspace_id,
+        Some(ctx.auth.user_id),
+    )?;
+    record_node_audit(
+        &state,
+        AuditContextOwned::from(&ctx),
+        node_id,
+        false,
+        "host.journal.stream_opened",
+        json!({
+            "hostname": hostname,
+            "unit": unit.as_str(),
+            "requested_lines": lines,
+            "follow": follow,
+        }),
+    )
+    .await?;
+    crate::inventory::stream_bridge::bridge_ephemeral_command_sse_with_permit(
+        &state,
+        crate::inventory::stream_bridge::EphemeralStreamTarget {
+            pool: crate::inventory::StreamPoolKind::ReadSse,
+            workspace_id: ctx.ws.workspace_id,
+            auth: &ctx.auth,
+            node_id,
+        },
+        cmd,
+        Vec::new(),
+        permit,
+    )
+    .await
 }
 
 /// `POST /api/v1/hosts/{id}/systemd` (`operator+` for `status`, `admin` + Step-Up for `start|restart|stop` + mandatory 4-Eyes for `stop`).

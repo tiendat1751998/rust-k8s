@@ -292,3 +292,11 @@ required-features = ["test-support"]
 [[test]]
 name = "stage6_t2_reliability_pg16"
 required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3a_streaming_deploy_pg16"
+required-features = ["test-support"]
+
+[[test]]
+name = "stage6_t3a_security_regressions_pg16"
+required-features = ["test-support"]

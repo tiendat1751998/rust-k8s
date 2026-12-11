@@ -543,6 +543,9 @@ async fn handle_agent_binary_frame(
                     t.swarm_active = info.swarm_active;
                     t.agent_version = Some(info.agent_version.clone());
                     t.os_arch = Some(info.os_arch.clone());
+                    if info.health_summary.is_some() {
+                        t.health_summary = info.health_summary.clone();
+                    }
                 } else {
                     t.host_shell_enabled = t.host_shell_reported && approved;
                 }

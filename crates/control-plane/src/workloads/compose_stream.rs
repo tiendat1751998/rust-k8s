@@ -289,7 +289,7 @@ async fn execute_stream_compose_action(
             remove_volumes: req.remove_volumes,
             remove_files: req.remove_files,
             allow_existing_volumes: false,
-            service: None,
+            service: req.service,
             tail_lines: None,
             registries: Vec::new(),
         },

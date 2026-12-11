@@ -6,10 +6,15 @@
 pub mod actions;
 pub mod connections;
 pub mod dump;
+pub mod dump_stream;
+pub mod pg_inspector;
+pub mod redis_browser;
+pub mod restore;
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use common::{
@@ -254,7 +259,7 @@ fn bad_in(msg: impl Into<String>) -> AppError {
     AppError::new(ErrorCode::InvalidInput, msg)
 }
 
-fn reject_imds_host(host: &str) -> Result<(), AppError> {
+pub(crate) fn reject_imds_host(host: &str) -> Result<(), AppError> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = clean.parse::<IpAddr>() {
         let forbidden = match ip {
@@ -639,7 +644,7 @@ pub(crate) fn scrub_db_text(
     text[..end].to_owned()
 }
 
-/// Standard REST routes for DB connection management (`/api/v1/db-ops/connections*`).
+/// Standard REST routes for DB connection management (`/api/v1/db-ops/connections*`) and Host PG16/Redis 8 workbench (`/api/v1/hosts/{id}/db/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -652,9 +657,49 @@ pub fn router() -> Router<AppState> {
                 .put(connections::update_connection)
                 .delete(connections::delete_connection),
         )
+        .route(
+            "/api/v1/hosts/{id}/db/tables",
+            post(pg_inspector::list_pg_tables),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/tables/inspect",
+            post(pg_inspector::inspect_pg_table),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/activity",
+            post(pg_inspector::list_pg_activity),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/activity/signal",
+            post(pg_inspector::signal_pg_session),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/restore/begin",
+            post(restore::begin_pg_restore),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/restore/chunk",
+            post(restore::append_pg_restore_chunk).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/restore/abort",
+            post(restore::abort_pg_restore),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/redis/keys",
+            post(redis_browser::browse_redis_keys),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/redis/key",
+            post(redis_browser::get_redis_key),
+        )
+        .route(
+            "/api/v1/hosts/{id}/db/redis/mutate",
+            post(redis_browser::mutate_redis_key).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
 }
 
-/// Long-ops (`300s`-timeout) routes for live inspect, read-only query, and streaming/S3 dump.
+/// Long-ops (`300s`-timeout) routes for live inspect, read-only query, chunked dump, and restore commit.
 pub fn long_ops_router() -> Router<AppState> {
     Router::new()
         .route(
@@ -669,4 +714,16 @@ pub fn long_ops_router() -> Router<AppState> {
             "/api/v1/db-ops/connections/{id}/dump",
             post(dump::dump_connection),
         )
+        .route(
+            "/api/v1/hosts/{id}/db/restore/commit",
+            post(restore::commit_pg_restore),
+        )
+}
+
+/// Timeout-exempt streaming routes for O(1)-RAM gzip database dump downloads.
+pub fn stream_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/hosts/{id}/db/dump/stream",
+        post(dump_stream::stream_pg_dump),
+    )
 }

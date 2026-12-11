@@ -20,11 +20,16 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::alerts::NotifierClient;
 use crate::alerts::channels::{
-    is_masked_secret_placeholder, mask_channel_secret, validate_telegram_bot_token_str,
-    validate_telegram_chat_id_str, validate_webhook_secret_str, validate_webhook_url_str,
+    is_masked_secret_placeholder, mask_channel_secret, validate_discord_webhook_url_str,
+    validate_slack_webhook_url_str, validate_smtp_password_str, validate_smtp_username_str,
+    validate_telegram_bot_token_str, validate_telegram_chat_id_str, validate_to_emails_list,
+    validate_webhook_secret_str, validate_webhook_url_str,
 };
 use crate::alerts::notifiers::NotifierError;
 use crate::alerts::rules::map_json_rejection;
+use crate::alerts::smtp::{
+    SmtpConfig, SmtpTlsMode, validate_email_addr, validate_smtp_host, validate_smtp_port,
+};
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::automation::playbooks::{PlaybookCommand, PlaybookDto, PlaybookTriggerKind};
@@ -384,6 +389,9 @@ fn scrub_json_value(val: serde_json::Value) -> serde_json::Value {
 pub enum ChannelKind {
     Webhook,
     Telegram,
+    Slack,
+    Discord,
+    Email,
 }
 
 impl ChannelKind {
@@ -391,6 +399,9 @@ impl ChannelKind {
         match self {
             Self::Webhook => "webhook",
             Self::Telegram => "telegram",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+            Self::Email => "email",
         }
     }
 }
@@ -415,6 +426,24 @@ pub struct TestChannelRequest {
     pub telegram_bot_token: Option<SecretString>,
     #[serde(default)]
     pub telegram_chat_id: Option<String>,
+    #[serde(default, alias = "slack_webhook_url_masked")]
+    pub slack_webhook_url: Option<SecretString>,
+    #[serde(default, alias = "discord_webhook_url_masked")]
+    pub discord_webhook_url: Option<SecretString>,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_tls_mode: Option<String>,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default, alias = "smtp_password_masked")]
+    pub smtp_password: Option<SecretString>,
+    #[serde(default, alias = "from_email")]
+    pub smtp_from_email: Option<String>,
+    #[serde(default, alias = "to_emails")]
+    pub smtp_to_emails: Option<Vec<String>>,
 }
 
 impl fmt::Debug for TestChannelRequest {
@@ -431,6 +460,14 @@ impl fmt::Debug for TestChannelRequest {
             .field("has_webhook_secret", &self.webhook_secret.is_some())
             .field("has_telegram_bot_token", &self.telegram_bot_token.is_some())
             .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("has_slack_webhook_url", &self.slack_webhook_url.is_some())
+            .field(
+                "has_discord_webhook_url",
+                &self.discord_webhook_url.is_some(),
+            )
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("has_smtp_password", &self.smtp_password.is_some())
             .finish()
     }
 }
@@ -634,6 +671,156 @@ pub async fn execute_channel_test(
                     &SecretString::from(bot_token),
                     &chat_id,
                     "k8sagents-rust synthetic notification test",
+                )
+                .await
+        }
+        ChannelKind::Slack => {
+            let prev = non_empty_str(stored_settings.get("slack_webhook_url"));
+            let slack_url = resolve_masked_secret(
+                prev.as_deref(),
+                req.slack_webhook_url.as_ref().map(Some),
+                prev.is_some(),
+                false,
+                "slack_webhook_url",
+                validate_slack_webhook_url_str,
+            )?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "slack_webhook_url is not configured",
+                )
+            })?;
+            notifier
+                .send_slack_message(
+                    &SecretString::from(slack_url),
+                    "k8sagents-rust synthetic notification test",
+                )
+                .await
+        }
+        ChannelKind::Discord => {
+            let prev = non_empty_str(stored_settings.get("discord_webhook_url"));
+            let discord_url = resolve_masked_secret(
+                prev.as_deref(),
+                req.discord_webhook_url.as_ref().map(Some),
+                prev.is_some(),
+                false,
+                "discord_webhook_url",
+                validate_discord_webhook_url_str,
+            )?
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::InvalidInput,
+                    "discord_webhook_url is not configured",
+                )
+            })?;
+            notifier
+                .send_discord_message(
+                    &SecretString::from(discord_url),
+                    "k8sagents-rust synthetic notification test",
+                )
+                .await
+        }
+        ChannelKind::Email => {
+            let prev_host = non_empty_str(stored_settings.get("smtp_host"));
+            let host = match req
+                .smtp_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => validate_smtp_host(raw)?,
+                None => prev_host.clone().ok_or_else(|| {
+                    AppError::new(ErrorCode::InvalidInput, "smtp_host is not configured")
+                })?,
+            };
+            let port = match req.smtp_port {
+                Some(p) => validate_smtp_port(p)?,
+                None => stored_settings
+                    .get("smtp_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u16::try_from(v).ok())
+                    .map(validate_smtp_port)
+                    .transpose()?
+                    .ok_or_else(|| {
+                        AppError::new(ErrorCode::InvalidInput, "smtp_port is not configured")
+                    })?,
+            };
+            let tls_mode = match req
+                .smtp_tls_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => SmtpTlsMode::parse(raw)?,
+                None => non_empty_str(stored_settings.get("smtp_tls_mode"))
+                    .as_deref()
+                    .map(SmtpTlsMode::parse)
+                    .transpose()?
+                    .unwrap_or(SmtpTlsMode::Starttls),
+            };
+            let username = match req
+                .smtp_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(validate_smtp_username_str(raw)?),
+                None => non_empty_str(stored_settings.get("smtp_username")),
+            };
+            let prev_pass = non_empty_str(stored_settings.get("smtp_password"));
+            let password = resolve_masked_secret(
+                prev_pass.as_deref(),
+                req.smtp_password.as_ref().map(Some),
+                true,
+                Some(host.as_str()) != prev_host.as_deref(),
+                "smtp_password",
+                validate_smtp_password_str,
+            )?
+            .map(SecretString::from);
+            let from_email = match req
+                .smtp_from_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => validate_email_addr(raw, "smtp_from_email")?,
+                None => non_empty_str(stored_settings.get("smtp_from_email"))
+                    .as_deref()
+                    .map(|s| validate_email_addr(s, "smtp_from_email"))
+                    .transpose()?
+                    .ok_or_else(|| {
+                        AppError::new(ErrorCode::InvalidInput, "smtp_from_email is not configured")
+                    })?,
+            };
+            let to_emails = match req.smtp_to_emails.as_deref() {
+                Some(list) => validate_to_emails_list(list)?,
+                None => {
+                    let stored_list: Vec<String> = stored_settings
+                        .get("smtp_to_emails")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    validate_to_emails_list(&stored_list)?
+                }
+            };
+            let smtp_cfg = SmtpConfig {
+                host,
+                port,
+                tls_mode,
+                username,
+                password,
+                from_email,
+                to_emails,
+            };
+            notifier
+                .send_email(
+                    &smtp_cfg,
+                    "k8sagents-rust synthetic notification test",
+                    "This is a synthetic alert channel verification message from k8sagents-rust.",
                 )
                 .await
         }

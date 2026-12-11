@@ -114,6 +114,18 @@ pub struct RecreateContainerHttpRequest {
     pub allow_bind_mounts: bool,
     #[serde(default)]
     pub allow_existing_volumes: bool,
+    #[serde(default)]
+    pub env_overrides: Vec<ContainerEnvSecret>,
+    #[serde(default)]
+    pub port_bindings: Option<Vec<ContainerPortBinding>>,
+    #[serde(default)]
+    pub allow_privileged_ports: bool,
+    #[serde(default)]
+    pub restart_policy: Option<DockerRestartPolicy>,
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub cpu_millicores: Option<u32>,
 }
 
 /// RAII panic guard that releases the PG lease asynchronously if the spawned task unwinds.
@@ -550,7 +562,15 @@ pub async fn recreate_docker_container(
             format!("invalid recreate payload: {e}"),
         )
     })?;
-    let require_privileged_recreate = req.allow_bind_mounts || req.allow_existing_volumes;
+    let has_privileged_port = req.port_bindings.as_ref().is_some_and(|ports| {
+        ports
+            .iter()
+            .any(|p| p.host_port.is_some_and(|hp| hp < 1024))
+    });
+    let require_privileged_recreate = req.allow_bind_mounts
+        || req.allow_existing_volumes
+        || req.allow_privileged_ports
+        || has_privileged_port;
     ctx.ws.require(if require_privileged_recreate {
         WorkspaceRole::Admin
     } else {
@@ -578,7 +598,26 @@ pub async fn recreate_docker_container(
     .await?;
     ensure_node_exists_in_workspace(&state, ctx.ws.workspace_id, node_id).await?;
     let registry = decrypt_optional_registry(&state, ctx.ws.workspace_id, req.registry_id).await?;
-    let scrub_literals = collect_container_scrub_literals(&[], registry.as_ref());
+    let env_override_keys: Vec<String> = req.env_overrides.iter().map(|e| e.key.clone()).collect();
+    let env_overrides_sha256: Option<String> = if req.env_overrides.is_empty() {
+        None
+    } else {
+        let mut pairs: Vec<(&str, &str)> = req
+            .env_overrides
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.expose_secret()))
+            .collect();
+        pairs.sort_unstable();
+        let mut buf = String::new();
+        for (k, v) in pairs {
+            buf.push_str(k);
+            buf.push('=');
+            buf.push_str(v);
+            buf.push('\n');
+        }
+        Some(common::sha256_hex(buf.as_bytes()))
+    };
+    let scrub_literals = collect_container_scrub_literals(&req.env_overrides, registry.as_ref());
     let wire_req = RecreateContainerRequest {
         container_id: cid.clone(),
         new_image: req.new_image.clone(),
@@ -586,12 +625,12 @@ pub async fn recreate_docker_container(
         stop_timeout_secs: req.stop_timeout_secs,
         allow_bind_mounts: req.allow_bind_mounts,
         allow_existing_volumes: req.allow_existing_volumes,
-        env_overrides: Vec::new(),
-        port_bindings: None,
-        allow_privileged_ports: false,
-        restart_policy: None,
-        memory_mb: None,
-        cpu_millicores: None,
+        env_overrides: req.env_overrides,
+        port_bindings: req.port_bindings.clone(),
+        allow_privileged_ports: req.allow_privileged_ports,
+        restart_policy: req.restart_policy,
+        memory_mb: req.memory_mb,
+        cpu_millicores: req.cpu_millicores,
         registry,
     };
     wire_req.validate()?;
@@ -603,10 +642,31 @@ pub async fn recreate_docker_container(
         "pull_image": req.pull_image, "stop_timeout_secs": req.stop_timeout_secs,
         "registry_id": req.registry_id, "allow_bind_mounts": req.allow_bind_mounts,
     });
-    if req.allow_existing_volumes
-        && let Some(obj) = approval.as_object_mut()
-    {
-        obj.insert("allow_existing_volumes".to_owned(), json!(true));
+    if let Some(obj) = approval.as_object_mut() {
+        if req.allow_existing_volumes {
+            obj.insert("allow_existing_volumes".to_owned(), json!(true));
+        }
+        if req.allow_privileged_ports {
+            obj.insert("allow_privileged_ports".to_owned(), json!(true));
+        }
+        if !env_override_keys.is_empty() {
+            obj.insert("env_override_keys".to_owned(), json!(env_override_keys));
+        }
+        if let Some(ref env_sha) = env_overrides_sha256 {
+            obj.insert("env_overrides_sha256".to_owned(), json!(env_sha));
+        }
+        if let Some(ref ports) = req.port_bindings {
+            obj.insert("port_bindings".to_owned(), json!(ports));
+        }
+        if let Some(rp) = req.restart_policy {
+            obj.insert("restart_policy".to_owned(), json!(rp));
+        }
+        if let Some(mem) = req.memory_mb {
+            obj.insert("memory_mb".to_owned(), json!(mem));
+        }
+        if let Some(cpu) = req.cpu_millicores {
+            obj.insert("cpu_millicores".to_owned(), json!(cpu));
+        }
     }
     let (lease_owner, used_totp) = acquire_lease_and_bind_gov(
         &state,

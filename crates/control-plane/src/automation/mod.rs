@@ -1,6 +1,7 @@
 //! Automation domain module (`Route Group 9`: playbooks, runner, workspace settings, members, read-only audit).
 
 pub mod audit;
+pub mod audit_export;
 pub mod audit_siem;
 pub mod dispatch;
 pub mod gitops;
@@ -12,6 +13,7 @@ pub mod script_runner;
 pub mod script_stream;
 pub mod scripts;
 pub mod settings;
+pub mod settings_channels;
 pub mod telegram_bot;
 
 use axum::Router;
@@ -84,6 +86,14 @@ pub fn router() -> Router<AppState> {
             post(invitations::accept_invitation),
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
+        .route(
+            "/api/v1/audit/export",
+            get(audit_export::export_audit_events),
+        )
+        .route(
+            "/api/v1/settings/audit/export",
+            get(audit_export::export_audit_events),
+        )
         .route("/api/v1/audit/verify-chain", get(audit::verify_audit_chain))
         .route(
             "/api/v1/automation/gitops/webhooks",

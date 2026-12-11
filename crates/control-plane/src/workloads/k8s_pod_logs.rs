@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,10 +15,13 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 use crate::auth::{AuthUser, WorkspaceContext, WorkspaceRole};
 use crate::error::AppError;
+use crate::inventory::stream_bridge::bind_sse_revocation;
+use crate::inventory::{StreamPoolKind, StreamQuotaPermit};
 use crate::workloads::k8s::{
     resolve_workspace_k8s_client_pg, validate_k8s_dns_label, validate_k8s_ident,
 };
 use crate::workloads::rbac_scope::{check_k8s_cluster_scope, load_member_rbac_scope};
+use crate::ws_registry::ActiveWsGuard;
 
 const MAX_LOG_TAIL_LINES: u16 = 1000;
 const DEFAULT_LOG_TAIL_LINES: u16 = 100;
@@ -30,6 +32,10 @@ pub struct PodLogsQuery {
     pub container: Option<String>,
     pub tail_lines: Option<u16>,
     pub follow: Option<bool>,
+    #[serde(default)]
+    pub previous: Option<bool>,
+    #[serde(default)]
+    pub timestamps: Option<bool>,
     pub cluster_id: Option<ClusterId>,
 }
 
@@ -49,6 +55,8 @@ struct PodLogSseState {
     finished: bool,
     cancel: CancellationToken,
     _guard: CancelOnDrop,
+    _ws_guard: ActiveWsGuard,
+    _quota_permit: StreamQuotaPermit,
 }
 
 impl PodLogSseState {
@@ -94,10 +102,9 @@ pub async fn pod_logs_sse(
     Query(query): Query<PodLogsQuery>,
 ) -> Result<Response, AppError> {
     ws.require(WorkspaceRole::Viewer)?;
-    let (ns, pod, container, tail_lines, follow) =
-        parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
+    let opts = parse_pod_logs_params(&raw_ns, &raw_pod, &query)?;
     let scope = load_member_rbac_scope(&state, ws.workspace_id, &auth).await?;
-    scope.check_namespace(&ns)?;
+    scope.check_namespace(&opts.ns)?;
     let resolved_cluster_id =
         check_k8s_cluster_scope(&state, ws.workspace_id, &scope, query.cluster_id).await?;
     let client = resolve_workspace_k8s_client_pg(&state, ws.workspace_id, resolved_cluster_id)
@@ -108,23 +115,30 @@ pub async fn pod_logs_sse(
                 "no Kubernetes cluster configured in workspace",
             )
         })?;
-    stream_pod_logs_response(
-        state,
-        client,
-        &ns,
-        &pod,
-        container.as_deref(),
-        tail_lines,
-        follow,
-    )
-    .await
+    let quota_permit = state.stream_quota.try_acquire(
+        StreamPoolKind::ReadSse,
+        ws.workspace_id,
+        Some(auth.user_id),
+    )?;
+    let (cancel, ws_guard) = bind_sse_revocation(&state, ws.workspace_id, &auth);
+    stream_pod_logs_response(state, client, opts, cancel, ws_guard, quota_permit).await
+}
+
+struct ParsedPodLogOpts {
+    ns: String,
+    pod: String,
+    container: Option<String>,
+    tail_lines: u16,
+    follow: bool,
+    previous: bool,
+    timestamps: bool,
 }
 
 fn parse_pod_logs_params(
     raw_ns: &str,
     raw_pod: &str,
     query: &PodLogsQuery,
-) -> Result<(String, String, Option<String>, u16, bool), AppError> {
+) -> Result<ParsedPodLogOpts, AppError> {
     let ns = validate_k8s_ident(raw_ns, "namespace")?;
     let pod = validate_k8s_ident(raw_pod, "pod")?;
     let container = query
@@ -139,23 +153,42 @@ fn parse_pod_logs_params(
             "tail_lines must be <= 1000",
         ));
     }
-    Ok((ns, pod, container, tail_lines, query.follow.unwrap_or(true)))
+    let previous = query.previous.unwrap_or(false);
+    Ok(ParsedPodLogOpts {
+        ns,
+        pod,
+        container,
+        tail_lines,
+        follow: query.follow.unwrap_or(!previous),
+        previous,
+        timestamps: query.timestamps.unwrap_or(true),
+    })
 }
 
 async fn stream_pod_logs_response(
     state: AppState,
     client: crate::workloads::k8s_client::K8sClient,
-    ns: &str,
-    pod: &str,
-    container: Option<&str>,
-    tail_lines: u16,
-    follow: bool,
+    opts: ParsedPodLogOpts,
+    cancel: CancellationToken,
+    ws_guard: ActiveWsGuard,
+    quota_permit: StreamQuotaPermit,
 ) -> Result<Response, AppError> {
-    let cancel = state.shutdown.child_token();
     let body = client
-        .open_log_stream(ns, pod, container, tail_lines, follow, cancel.clone())
+        .open_log_stream_with_opts(
+            &opts.ns,
+            &opts.pod,
+            crate::workloads::k8s_client::K8sPodLogOptions {
+                container: opts.container.as_deref(),
+                tail_lines: opts.tail_lines,
+                follow: opts.follow,
+                previous: opts.previous,
+                timestamps: opts.timestamps,
+            },
+            cancel.clone(),
+        )
         .await?;
 
+    let heartbeat = state.config.stream_bridge.sse_heartbeat;
     let init = PodLogSseState {
         body,
         redactor: InStreamRedactor::new(),
@@ -164,6 +197,8 @@ async fn stream_pod_logs_response(
         finished: false,
         cancel: cancel.clone(),
         _guard: CancelOnDrop(cancel),
+        _ws_guard: ws_guard,
+        _quota_permit: quota_permit,
     };
 
     let sse_stream = futures_util::stream::unfold(init, |mut st| async move {
@@ -205,6 +240,6 @@ async fn stream_pod_logs_response(
     });
 
     Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
+        .keep_alive(KeepAlive::new().interval(heartbeat))
         .into_response())
 }

@@ -70,6 +70,16 @@ impl fmt::Debug for K8sTransportMode {
     }
 }
 
+/// Query parameters for Kubernetes pod log streaming (`GET .../pods/{pod}/log`).
+#[derive(Debug, Clone, Copy)]
+pub struct K8sPodLogOptions<'a> {
+    pub container: Option<&'a str>,
+    pub tail_lines: u16,
+    pub follow: bool,
+    pub previous: bool,
+    pub timestamps: bool,
+}
+
 /// DNS-pinned Kubernetes API client supporting pooled HTTP/1+HTTP/2 TLS reuse, live EKS STS auth, and agent tunnel NAT relay.
 #[derive(Clone, Debug)]
 pub struct K8sClient {
@@ -518,6 +528,28 @@ impl K8sClient {
         follow: bool,
         cancel: CancellationToken,
     ) -> Result<Incoming, AppError> {
+        self.open_log_stream_with_opts(
+            ns,
+            pod,
+            K8sPodLogOptions {
+                container,
+                tail_lines,
+                follow,
+                previous: false,
+                timestamps: true,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn open_log_stream_with_opts(
+        &self,
+        ns: &str,
+        pod: &str,
+        opts: K8sPodLogOptions<'_>,
+        cancel: CancellationToken,
+    ) -> Result<Incoming, AppError> {
         if self.is_tunnel_relay() {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
@@ -525,9 +557,13 @@ impl K8sClient {
             ));
         }
         let mut pq = format!(
-            "/api/v1/namespaces/{ns}/pods/{pod}/log?follow={follow}&tailLines={tail_lines}&timestamps=true"
+            "/api/v1/namespaces/{ns}/pods/{pod}/log?follow={}&tailLines={}&timestamps={}",
+            opts.follow, opts.tail_lines, opts.timestamps
         );
-        if let Some(c) = container {
+        if opts.previous {
+            pq.push_str("&previous=true");
+        }
+        if let Some(c) = opts.container {
             pq.push_str(&format!("&container={c}"));
         }
         let req = self

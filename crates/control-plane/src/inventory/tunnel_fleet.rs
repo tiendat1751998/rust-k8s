@@ -264,13 +264,23 @@ pub(crate) async fn mark_node_online_pg_returning_approval(
     let agent_ver = hb.map(|h| h.agent_version.as_str());
     let os_arch = hb.map(|h| h.os_arch.as_str());
     let meta = hb.and_then(|h| {
+        let mut obj = serde_json::Map::new();
         if h.docker_available.is_some() || h.swarm_active.is_some() {
-            Some(serde_json::json!({
-                "docker_available": h.docker_available,
-                "swarm_active": h.swarm_active,
-            }))
-        } else {
+            obj.insert(
+                "docker_available".to_owned(),
+                serde_json::json!(h.docker_available),
+            );
+            obj.insert("swarm_active".to_owned(), serde_json::json!(h.swarm_active));
+        }
+        if let Some(ref summary) = h.health_summary
+            && let Ok(val) = serde_json::to_value(summary)
+        {
+            obj.insert("health_summary".to_owned(), val);
+        }
+        if obj.is_empty() {
             None
+        } else {
+            Some(serde_json::Value::Object(obj))
         }
     });
 

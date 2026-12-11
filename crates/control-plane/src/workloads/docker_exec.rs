@@ -14,7 +14,7 @@ use axum::response::Response;
 use axum::routing::get;
 use common::{
     AgentCommand, AgentResponse, ContainerShellPreset, ErrorCode, NodeId, TerminalStreamFrame,
-    UserId, WorkspaceId,
+    UserId, WorkspaceId, is_valid_container_exec_user,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -49,6 +49,8 @@ pub struct ExecContainerWsQuery {
     pub cmd: Option<String>,
     #[serde(default)]
     pub shell: Option<ContainerShellPreset>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
 }
@@ -130,6 +132,29 @@ async fn exec_container_ws_with_timeout(
         .await?;
     verify_ws_ticket_target(ticket_target.as_deref(), &[container_id.trim()])?;
 
+    let exec_user = match query
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_user) => {
+            if !is_valid_container_exec_user(raw_user) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "invalid container exec user specification",
+                ));
+            }
+            if role != WorkspaceRole::Admin {
+                return Err(AppError::new(
+                    ErrorCode::Forbidden,
+                    "admin role is required when specifying container exec user",
+                ));
+            }
+            Some(raw_user.to_owned())
+        }
+        None => None,
+    };
     if !role.satisfies(WorkspaceRole::Operator) {
         return Err(AppError::new(
             ErrorCode::Forbidden,
@@ -172,13 +197,14 @@ async fn exec_container_ws_with_timeout(
         TerminalStreamFrame::clamped_dims(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
     let (cmd_vec, fallback_to_sh) = resolve_exec_shell_cmd(query.cmd.as_deref(), query.shell);
     let container_id_audit = container_id.clone();
+    let exec_user_audit = exec_user.clone();
     let cmd = AgentCommand::ExecContainer {
         container_id,
         cmd: cmd_vec,
         cols,
         rows,
         fallback_to_sh,
-        user: None,
+        user: exec_user,
     };
     cmd.validate()?;
 
@@ -208,7 +234,12 @@ async fn exec_container_ws_with_timeout(
                 step_up: used_totp_step_up,
                 action: "exec.opened",
                 target_id: &target_id,
-                metadata: json!({ "runtime": "docker", "node_id": node_id, "container_id": container_id_audit }),
+                metadata: json!({
+                    "runtime": "docker",
+                    "node_id": node_id,
+                    "container_id": container_id_audit,
+                    "exec_user": exec_user_audit,
+                }),
             },
         )
         .await
@@ -255,6 +286,7 @@ async fn exec_container_ws_with_timeout(
             "runtime": "docker",
             "node_id": node_id,
             "container_id": container_id_audit,
+            "exec_user": exec_user_audit,
             "duration_secs": outcome.duration_secs,
             "exit_code": outcome.exit_code,
         });

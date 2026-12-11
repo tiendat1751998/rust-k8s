@@ -23,6 +23,7 @@ use crate::{AlertSeverity, AppState};
 
 use super::channels::validate_notify_channels;
 pub use super::channels::{merge_preserved_channel_secrets, redact_notify_channels};
+use super::evaluator::{RuleEvalRecord, dry_run_rule_against_workspace};
 use super::{AlertOperator, MetricKind};
 
 fn map_rule_row(row: &sqlx::postgres::PgRow) -> Result<AlertRuleDto, AppError> {
@@ -433,6 +434,129 @@ pub async fn delete_rule(
     ))
 }
 
+const MAX_MUTE_DURATION_MINUTES: i64 = 43_200; // 30 days
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MuteAlertRuleRequest {
+    pub duration_minutes: Option<i64>,
+}
+
+/// `POST /api/v1/alerts/rules/{id}/mute` (`operator+`) — Sets or clears `alert_rules.silenced_until`.
+#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, rule_id = %raw_id))]
+pub async fn mute_rule(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    ClientIp(ip_addr): ClientIp,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<MuteAlertRuleRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Operator)?;
+    let rule_id: RuleId = raw_id.parse()?;
+    let req = map_json_rejection(payload)?;
+    let next_silenced_until = match req.duration_minutes {
+        Some(mins) => {
+            if !(1..=MAX_MUTE_DURATION_MINUTES).contains(&mins) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!("duration_minutes must be between 1 and {MAX_MUTE_DURATION_MINUTES}"),
+                ));
+            }
+            Some(Utc::now() + chrono::Duration::minutes(mins))
+        }
+        None => None,
+    };
+
+    let mut tx = begin_workspace_tx(&state.pool, ws.workspace_id).await?;
+    let Some(updated) = sqlx::query(
+        "UPDATE alert_rules \
+         SET silenced_until = $3, updated_at = now() \
+         WHERE id = $1 AND workspace_id = $2 \
+         RETURNING id, workspace_id, name, metric_name, operator, threshold, window_secs, \
+                   severity, target_scope, notify_channels, silenced_until, enabled, created_at, updated_at",
+    )
+    .bind(rule_id.as_uuid())
+    .bind(ws.workspace_id.as_uuid())
+    .bind(next_silenced_until)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        tx.rollback().await?;
+        return Err(AppError::new(ErrorCode::NotFound, "alert rule not found"));
+    };
+
+    let dto = map_rule_row(&updated)?;
+    let action = if next_silenced_until.is_some() {
+        "alert_rule.muted"
+    } else {
+        "alert_rule.unmuted"
+    };
+    record_audit_event(
+        &mut tx,
+        state.audit_chain_key.as_bytes(),
+        AuditEventInsert {
+            workspace_id: ws.workspace_id,
+            actor_user_id: Some(auth.user_id),
+            request_id: req_id.as_uuid(),
+            step_up: false,
+            action,
+            target_type: "alert_rule",
+            target_id: &dto.id.to_string(),
+            metadata: serde_json::json!({
+                "duration_minutes": req.duration_minutes,
+                "silenced_until": dto.silenced_until,
+            }),
+            ip_addr,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(ok_json(&req_id, dto))
+}
+
+/// `POST /api/v1/alerts/rules/dry-run` (`operator+`) — Evaluates a proposed alert rule without DB writes or notifications.
+#[tracing::instrument(skip(state, payload), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id))]
+pub async fn dry_run_rule(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    payload: Result<Json<CreateAlertRuleRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Operator)?;
+    let req = map_json_rejection(payload)?;
+    let v = validate_rule_input(
+        &req.name,
+        &req.metric_name,
+        &req.operator,
+        req.threshold,
+        req.window_secs,
+        &req.severity,
+        req.target_scope.unwrap_or_else(|| serde_json::json!({})),
+        req.notify_channels.unwrap_or_else(|| serde_json::json!([])),
+        req.silenced_until,
+        req.enabled,
+    )?;
+
+    let eval_rule = RuleEvalRecord {
+        id: RuleId::new_v4(),
+        name: v.name,
+        metric_name: v.metric_name,
+        operator: v.operator,
+        threshold: v.threshold,
+        window_secs: v.window_secs,
+        severity: v.severity,
+        target_scope: v.target_scope,
+        notify_channels: serde_json::json!([]),
+    };
+    let result =
+        dry_run_rule_against_workspace(&state, ws.workspace_id, eval_rule, Utc::now()).await?;
+    Ok(ok_json(&req_id, result))
+}
+
 pub const MIN_WINDOW_SECS: i32 = 15;
 pub const MAX_WINDOW_SECS: i32 = 86_400;
 const MAX_RULE_NAME_LEN: usize = 128;
@@ -558,6 +682,12 @@ pub fn validate_rule_input(
     silenced_until: Option<DateTime<Utc>>,
     enabled: bool,
 ) -> Result<ValidatedRuleInput, AppError> {
+    if raw_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "rule name must not contain control characters",
+        ));
+    }
     let name = raw_name.trim();
     if name.is_empty() || name.len() > MAX_RULE_NAME_LEN {
         return Err(AppError::new(

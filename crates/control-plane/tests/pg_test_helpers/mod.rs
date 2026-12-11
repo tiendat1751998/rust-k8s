@@ -352,6 +352,7 @@ pub async fn teardown_lifo(pool: PgPool, ws_ids: Vec<WorkspaceId>, user_ids: Vec
                     "backup_runs",
                     "backup_policies",
                     "incidents",
+                    "http_uptime_probes",
                     "alert_rules",
                     "docker_stacks",
                     "container_registries",

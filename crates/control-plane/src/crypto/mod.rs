@@ -26,14 +26,19 @@ const V2_HEADER_LEN: usize = 5;
 /// Prefix identifying encrypted `v2` envelope secrets stored inside JSONB string fields.
 pub const JSON_SECRET_PREFIX: &str = "enc:";
 
-const SETTINGS_SECRET_FIELDS: [(&str, &str); 2] = [
+const SETTINGS_SECRET_FIELDS: [(&str, &str); 5] = [
     ("webhook_secret", "ws_settings.webhook_secret"),
     ("telegram_bot_token", "ws_settings.telegram_bot_token"),
+    ("slack_webhook_url", "ws_settings.slack_webhook_url"),
+    ("discord_webhook_url", "ws_settings.discord_webhook_url"),
+    ("smtp_password", "ws_settings.smtp_password"),
 ];
 
-const CHANNEL_SECRET_FIELDS: [(&str, &str); 2] = [
+const CHANNEL_SECRET_FIELDS: [(&str, &str); 4] = [
     ("secret", "alert_channel.secret"),
     ("bot_token", "alert_channel.bot_token"),
+    ("webhook_url", "alert_channel.webhook_url"),
+    ("smtp_password", "alert_channel.smtp_password"),
 ];
 
 /// Encrypted envelope payload paired with the active key version used to seal it.
@@ -523,6 +528,23 @@ pub async fn encrypt_notify_channels_secrets(
                 obj.insert(field.to_owned(), serde_json::Value::String(enc));
             }
         }
+        let is_secret_url_channel = matches!(
+            obj.get("kind").and_then(|v| v.as_str()).map(str::trim),
+            Some("slack" | "discord")
+        );
+        if is_secret_url_channel
+            && let Some(plain) = obj
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        {
+            let enc =
+                encrypt_json_secret(cipher, workspace_id, "alert_channel.webhook_url", &plain)
+                    .await?;
+            obj.insert("url".to_owned(), serde_json::Value::String(enc));
+        }
     }
     Ok(())
 }
@@ -554,6 +576,26 @@ pub async fn decrypt_notify_channels_secrets(
                     serde_json::Value::String(plain.to_string()),
                 );
             }
+        }
+        let is_secret_url_channel = matches!(
+            obj.get("kind").and_then(|v| v.as_str()).map(str::trim),
+            Some("slack" | "discord")
+        );
+        if is_secret_url_channel
+            && let Some(raw) = obj
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        {
+            let plain =
+                decrypt_json_secret(cipher, workspace_id, "alert_channel.webhook_url", &raw)
+                    .await?;
+            obj.insert(
+                "url".to_owned(),
+                serde_json::Value::String(plain.to_string()),
+            );
         }
     }
     Ok(cloned)

@@ -6,6 +6,7 @@ pub mod cluster_eks;
 pub mod clusters;
 pub mod drift;
 pub mod host_files;
+pub mod host_files_ext;
 pub mod host_inspector;
 pub mod hosts;
 pub mod k8s_rescue;
@@ -173,6 +174,26 @@ pub fn rest_router() -> Router<AppState> {
             post(host_files::create_host_dir),
         )
         .route(
+            "/api/v1/hosts/{id}/files/read",
+            get(host_files_ext::read_host_file_chunk),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/move",
+            post(host_files_ext::move_host_path),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/copy",
+            post(host_files_ext::copy_host_path),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/chmod",
+            post(host_files_ext::chmod_host_path),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/search",
+            post(host_files_ext::search_host_files),
+        )
+        .route(
             "/api/v1/hosts/{id}/processes/{pid}/signal",
             post(sysops::process::signal_host_process),
         )
@@ -302,6 +323,14 @@ pub fn long_ops_router() -> Router<AppState> {
         .route(
             "/api/v1/hosts/{id}/files/upload",
             post(host_files::upload_host_file).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/compress",
+            post(host_files_ext::compress_host_paths),
+        )
+        .route(
+            "/api/v1/hosts/{id}/files/extract",
+            post(host_files_ext::extract_host_archive),
         )
         .route(
             "/api/v1/hosts/{id}/packages/refresh",

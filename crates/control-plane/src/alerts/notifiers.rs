@@ -24,6 +24,7 @@ pub use super::channels::{
     is_disallowed_ip,
 };
 use super::channels::{strip_ipv6_brackets, validate_url_syntax};
+use super::smtp::{SmtpConfig, SmtpDeliveryPolicy, SmtpTlsMode, send_smtp_email};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -44,6 +45,19 @@ pub enum PendingNotification {
         bot_token: SecretString,
         chat_id: String,
         message: String,
+    },
+    Slack {
+        webhook_url: SecretString,
+        text: String,
+    },
+    Discord {
+        webhook_url: SecretString,
+        content: String,
+    },
+    Email {
+        config: SmtpConfig,
+        subject: String,
+        body: String,
     },
 }
 
@@ -80,6 +94,21 @@ impl fmt::Debug for PendingNotification {
                 .field("bot_token", &"[REDACTED]")
                 .field("chat_id", chat_id)
                 .finish(),
+            Self::Slack { webhook_url, .. } => f
+                .debug_struct("Slack")
+                .field(
+                    "webhook_url",
+                    &redact_webhook_url_for_debug(webhook_url.expose_secret()),
+                )
+                .finish(),
+            Self::Discord { webhook_url, .. } => f
+                .debug_struct("Discord")
+                .field(
+                    "webhook_url",
+                    &redact_webhook_url_for_debug(webhook_url.expose_secret()),
+                )
+                .finish(),
+            Self::Email { config, .. } => f.debug_struct("Email").field("config", config).finish(),
         }
     }
 }
@@ -168,7 +197,7 @@ impl NotifierClient {
     pub fn validate_ip(&self, ip: IpAddr) -> Result<(), NotifierError> {
         if is_disallowed_ip(
             ip,
-            self.config.allow_loopback,
+            self.config.allows_loopback(),
             &self.config.allow_private_cidrs,
         ) {
             return Err(NotifierError::SsrfBlocked(format!(
@@ -335,6 +364,64 @@ impl NotifierClient {
         .await
     }
 
+    pub async fn send_slack_message(
+        &self,
+        webhook_url: &SecretString,
+        text: &str,
+    ) -> Result<(), NotifierError> {
+        let raw_url = webhook_url.expose_secret().trim();
+        if !self.config.allows_loopback() {
+            super::channels::validate_slack_webhook_url_str(raw_url)
+                .map_err(|e| NotifierError::InvalidUrl(e.message().to_owned()))?;
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
+            .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let (url, host, addrs) = self.resolve_and_pin_url(raw_url).await?;
+        let client = self.build_pinned_client(&host, &addrs)?;
+        self.post_and_validate(&client, url, headers, body, Some(raw_url))
+            .await
+    }
+
+    pub async fn send_discord_message(
+        &self,
+        webhook_url: &SecretString,
+        content: &str,
+    ) -> Result<(), NotifierError> {
+        let raw_url = webhook_url.expose_secret().trim();
+        if !self.config.allows_loopback() {
+            super::channels::validate_discord_webhook_url_str(raw_url)
+                .map_err(|e| NotifierError::InvalidUrl(e.message().to_owned()))?;
+        }
+        let capped: String = content.chars().take(1900).collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "content": capped }))
+            .map_err(|err| NotifierError::InvalidPayload(err.to_string()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let (url, host, addrs) = self.resolve_and_pin_url(raw_url).await?;
+        let client = self.build_pinned_client(&host, &addrs)?;
+        self.post_and_validate(&client, url, headers, body, Some(raw_url))
+            .await
+    }
+
+    pub async fn send_email(
+        &self,
+        cfg: &SmtpConfig,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), NotifierError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let policy = {
+            let mut p = SmtpDeliveryPolicy::production(self.config.allow_private_cidrs.clone());
+            p.allow_loopback = self.config.allow_loopback;
+            p
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let policy = SmtpDeliveryPolicy::production(self.config.allow_private_cidrs.clone());
+        send_smtp_email(cfg, subject, body, &policy).await
+    }
+
     /// Sends an interactive Telegram 4-Eyes prompt with inline `Approve` / `Reject` buttons (`a|r:<b64url>:<b64url>`, `<= 64` bytes).
     pub async fn send_telegram_approval_prompt(
         &self,
@@ -454,6 +541,18 @@ impl NotifierClient {
                         chat_id,
                         message,
                     } => self.send_telegram_message(bot_token, chat_id, message).await,
+                    PendingNotification::Slack { webhook_url, text } => {
+                        self.send_slack_message(webhook_url, text).await
+                    }
+                    PendingNotification::Discord {
+                        webhook_url,
+                        content,
+                    } => self.send_discord_message(webhook_url, content).await,
+                    PendingNotification::Email {
+                        config,
+                        subject,
+                        body,
+                    } => self.send_email(config, subject, body).await,
                 };
                 if let Err(ref err) = res {
                     tracing::warn!(target = ?item, error = %err, "alert notification delivery failed");
@@ -513,54 +612,164 @@ pub(crate) fn build_incident_notifications(
             .map(str::to_owned)
     };
 
+    let parse_smtp_from_obj = |obj: &serde_json::Map<String, serde_json::Value>,
+                               from_key: &str,
+                               to_key: &str|
+     -> Option<SmtpConfig> {
+        let host = non_empty(obj.get("smtp_host"))?;
+        let port = obj
+            .get("smtp_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())?;
+        let tls_mode = obj
+            .get("smtp_tls_mode")
+            .and_then(|v| v.as_str())
+            .and_then(|s| SmtpTlsMode::parse(s).ok())
+            .unwrap_or(SmtpTlsMode::Starttls);
+        let from_email = non_empty(obj.get(from_key))?;
+        let to_emails: Vec<String> = obj
+            .get(to_key)
+            .and_then(|v| v.as_array())?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .collect();
+        if to_emails.is_empty() {
+            return None;
+        }
+        Some(SmtpConfig {
+            host,
+            port,
+            tls_mode,
+            username: non_empty(obj.get("smtp_username")),
+            password: non_empty(obj.get("smtp_password")).map(SecretString::from),
+            from_email,
+            to_emails,
+        })
+    };
+
+    let formatted_msg = format!("[{severity}] {title}: {summary}");
+    let sanitized_title: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let email_subject = format!("[{severity}] {}", sanitized_title.trim());
+    let email_body = format!(
+        "Alert: {title}\nSeverity: {severity}\nSummary: {summary}\nOpened At: {opened_at}\nIncident ID: {incident_id}\n"
+    );
+
     let mut out = Vec::new();
     for ch in channels {
         match ch {
-            serde_json::Value::String(kind) if kind == "webhook" => {
-                if let Some(url) = non_empty(ws_settings.get("webhook_url")) {
-                    out.push(PendingNotification::Webhook {
-                        url,
-                        secret: non_empty(ws_settings.get("webhook_secret"))
-                            .map(SecretString::from),
-                        incident_id,
-                        payload: payload.clone(),
-                    });
+            serde_json::Value::String(raw_kind) => match raw_kind.trim() {
+                "webhook" => {
+                    if let Some(url) = non_empty(ws_settings.get("webhook_url")) {
+                        out.push(PendingNotification::Webhook {
+                            url,
+                            secret: non_empty(ws_settings.get("webhook_secret"))
+                                .map(SecretString::from),
+                            incident_id,
+                            payload: payload.clone(),
+                        });
+                    }
                 }
-            }
-            serde_json::Value::String(kind) if kind == "telegram" => {
-                if let (Some(tok), Some(chat)) = (
-                    non_empty(ws_settings.get("telegram_bot_token")),
-                    non_empty(ws_settings.get("telegram_chat_id")),
-                ) {
-                    out.push(PendingNotification::Telegram {
-                        bot_token: SecretString::from(tok),
-                        chat_id: chat,
-                        message: format!("[{severity}] {title}: {summary}"),
-                    });
+                "telegram" => {
+                    if let (Some(tok), Some(chat)) = (
+                        non_empty(ws_settings.get("telegram_bot_token")),
+                        non_empty(ws_settings.get("telegram_chat_id")),
+                    ) {
+                        out.push(PendingNotification::Telegram {
+                            bot_token: SecretString::from(tok),
+                            chat_id: chat,
+                            message: formatted_msg.clone(),
+                        });
+                    }
                 }
-            }
+                "slack" => {
+                    if let Some(url) = non_empty(ws_settings.get("slack_webhook_url")) {
+                        out.push(PendingNotification::Slack {
+                            webhook_url: SecretString::from(url),
+                            text: formatted_msg.clone(),
+                        });
+                    }
+                }
+                "discord" => {
+                    if let Some(url) = non_empty(ws_settings.get("discord_webhook_url")) {
+                        out.push(PendingNotification::Discord {
+                            webhook_url: SecretString::from(url),
+                            content: formatted_msg.clone(),
+                        });
+                    }
+                }
+                "email" => {
+                    if let Some(ws_obj) = ws_settings.as_object()
+                        && let Some(cfg) =
+                            parse_smtp_from_obj(ws_obj, "smtp_from_email", "smtp_to_emails")
+                    {
+                        out.push(PendingNotification::Email {
+                            config: cfg,
+                            subject: email_subject.clone(),
+                            body: email_body.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            },
             serde_json::Value::Object(obj) => {
-                let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                if kind == "webhook"
-                    && let Some(url) = non_empty(obj.get("url"))
-                {
-                    out.push(PendingNotification::Webhook {
-                        url,
-                        secret: non_empty(obj.get("secret")).map(SecretString::from),
-                        incident_id,
-                        payload: payload.clone(),
-                    });
-                } else if kind == "telegram"
-                    && let (Some(tok), Some(chat)) = (
-                        non_empty(obj.get("bot_token")),
-                        non_empty(obj.get("chat_id")),
-                    )
-                {
-                    out.push(PendingNotification::Telegram {
-                        bot_token: SecretString::from(tok),
-                        chat_id: chat,
-                        message: format!("[{severity}] {title}: {summary}"),
-                    });
+                let ch_kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                match ch_kind {
+                    "webhook" => {
+                        if let Some(url) = non_empty(obj.get("url")) {
+                            out.push(PendingNotification::Webhook {
+                                url,
+                                secret: non_empty(obj.get("secret")).map(SecretString::from),
+                                incident_id,
+                                payload: payload.clone(),
+                            });
+                        }
+                    }
+                    "telegram" => {
+                        if let (Some(tok), Some(chat)) = (
+                            non_empty(obj.get("bot_token")),
+                            non_empty(obj.get("chat_id")),
+                        ) {
+                            out.push(PendingNotification::Telegram {
+                                bot_token: SecretString::from(tok),
+                                chat_id: chat,
+                                message: formatted_msg.clone(),
+                            });
+                        }
+                    }
+                    "slack" => {
+                        if let Some(url) =
+                            non_empty(obj.get("webhook_url").or_else(|| obj.get("url")))
+                        {
+                            out.push(PendingNotification::Slack {
+                                webhook_url: SecretString::from(url),
+                                text: formatted_msg.clone(),
+                            });
+                        }
+                    }
+                    "discord" => {
+                        if let Some(url) =
+                            non_empty(obj.get("webhook_url").or_else(|| obj.get("url")))
+                        {
+                            out.push(PendingNotification::Discord {
+                                webhook_url: SecretString::from(url),
+                                content: formatted_msg.clone(),
+                            });
+                        }
+                    }
+                    "email" => {
+                        if let Some(cfg) = parse_smtp_from_obj(obj, "from_email", "to_emails") {
+                            out.push(PendingNotification::Email {
+                                config: cfg,
+                                subject: email_subject.clone(),
+                                body: email_body.clone(),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}

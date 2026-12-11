@@ -473,6 +473,8 @@ pub struct UnifiedExecWsQuery {
     pub cmd: Option<String>,
     #[serde(default)]
     pub shell: Option<ContainerShellPreset>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     #[serde(default)]
@@ -1183,6 +1185,7 @@ pub async fn exec_unified_ws(
                 node_id: query.node_id,
                 cmd: query.cmd,
                 shell: query.shell,
+                user: query.user,
                 cols: query.cols,
                 rows: query.rows,
             };

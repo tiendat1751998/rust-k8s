@@ -17,6 +17,7 @@ pub enum EphemeralTokenKind {
     StepUp,
     WsTicket,
     OidcState,
+    DbRestoreBinding,
 }
 
 impl EphemeralTokenKind {
@@ -25,6 +26,7 @@ impl EphemeralTokenKind {
             Self::StepUp => "step_up",
             Self::WsTicket => "ws_ticket",
             Self::OidcState => "oidc_state",
+            Self::DbRestoreBinding => "db_restore_binding",
         }
     }
 }

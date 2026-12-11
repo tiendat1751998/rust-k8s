@@ -26,6 +26,10 @@ use crate::approvals::{
 use crate::auth::profile::ClientIp;
 use crate::auth::rbac::{AuthUser, StepUpVerified, WorkspaceContext, WorkspaceRole};
 use crate::automation::dispatch::{non_empty_str, resolve_masked_secret};
+use crate::automation::settings_channels::{
+    ExtendedChannelInputs, deserialize_double_option_u16, deserialize_double_option_vec_str,
+    mask_extended_channels, merge_extended_channels,
+};
 use crate::backups::validate_x25519_public_key;
 use crate::config::{AuthConfig, RetentionConfig, SloConfig, WorkspaceDefaultsConfig};
 use crate::db::{AuditEventInsert, begin_workspace_tx, record_audit_event};
@@ -326,6 +330,7 @@ pub fn mask_workspace_settings_with_policy(
         non_empty_str(settings.get("webhook_secret")).map(|s| mask_channel_secret(&s));
     let telegram_bot_token_masked =
         non_empty_str(settings.get("telegram_bot_token")).map(|s| mask_channel_secret(&s));
+    let ext = mask_extended_channels(settings);
     let (slo_target_pct, slo_window_days) = extract_effective_slo(settings, slo);
     WorkspaceSettingsDto {
         workspace_id,
@@ -335,6 +340,15 @@ pub fn mask_workspace_settings_with_policy(
         webhook_secret_masked,
         telegram_bot_token_masked,
         telegram_chat_id: non_empty_str(settings.get("telegram_chat_id")),
+        slack_webhook_url_masked: ext.slack_webhook_url_masked,
+        discord_webhook_url_masked: ext.discord_webhook_url_masked,
+        smtp_host: ext.smtp_host,
+        smtp_port: ext.smtp_port,
+        smtp_tls_mode: ext.smtp_tls_mode,
+        smtp_username: ext.smtp_username,
+        smtp_password_masked: ext.smtp_password_masked,
+        smtp_from_email: ext.smtp_from_email,
+        smtp_to_emails: ext.smtp_to_emails,
         require_mfa: policy.require_mfa,
         require_four_eyes: policy.require_four_eyes,
         governance_mode: GovernanceMode::TeamFourEyes,
@@ -446,6 +460,20 @@ fn merge_settings_json_with_bounds(
     set_opt_json(&mut map, "webhook_secret", next_secret);
     set_opt_json(&mut map, "telegram_chat_id", next_chat);
     set_opt_json(&mut map, "telegram_bot_token", next_tok);
+    merge_extended_channels(
+        &mut map,
+        ExtendedChannelInputs {
+            slack_webhook_url: req.slack_webhook_url.as_ref().map(|o| o.as_ref()),
+            discord_webhook_url: req.discord_webhook_url.as_ref().map(|o| o.as_ref()),
+            smtp_host: req.smtp_host.as_ref().map(|o| o.as_deref()),
+            smtp_port: req.smtp_port,
+            smtp_tls_mode: req.smtp_tls_mode.as_ref().map(|o| o.as_deref()),
+            smtp_username: req.smtp_username.as_ref().map(|o| o.as_deref()),
+            smtp_password: req.smtp_password.as_ref().map(|o| o.as_ref()),
+            smtp_from_email: req.smtp_from_email.as_ref().map(|o| o.as_deref()),
+            smtp_to_emails: req.smtp_to_emails.as_ref().map(|o| o.as_deref()),
+        },
+    )?;
 
     if let Some(require_mfa) = req.require_mfa {
         map.insert("require_mfa".to_owned(), serde_json::json!(require_mfa));
@@ -1168,6 +1196,24 @@ pub struct WorkspaceSettingsDto {
     pub telegram_bot_token_masked: Option<String>,
     pub telegram_chat_id: Option<String>,
     #[serde(default)]
+    pub slack_webhook_url_masked: Option<String>,
+    #[serde(default)]
+    pub discord_webhook_url_masked: Option<String>,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_tls_mode: Option<String>,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default)]
+    pub smtp_password_masked: Option<String>,
+    #[serde(default)]
+    pub smtp_from_email: Option<String>,
+    #[serde(default)]
+    pub smtp_to_emails: Vec<String>,
+    #[serde(default)]
     pub require_mfa: bool,
     #[serde(default)]
     pub require_four_eyes: bool,
@@ -1245,6 +1291,36 @@ pub struct UpdateWorkspaceSettingsRequest {
     pub telegram_bot_token: Option<Option<SecretString>>,
     #[serde(default, deserialize_with = "deserialize_double_option_str")]
     pub telegram_chat_id: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "slack_webhook_url_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub slack_webhook_url: Option<Option<SecretString>>,
+    #[serde(
+        default,
+        alias = "discord_webhook_url_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub discord_webhook_url: Option<Option<SecretString>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub smtp_host: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_u16")]
+    pub smtp_port: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub smtp_tls_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub smtp_username: Option<Option<String>>,
+    #[serde(
+        default,
+        alias = "smtp_password_masked",
+        deserialize_with = "deserialize_double_option_secret"
+    )]
+    pub smtp_password: Option<Option<SecretString>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_str")]
+    pub smtp_from_email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_vec_str")]
+    pub smtp_to_emails: Option<Option<Vec<String>>>,
     #[serde(default)]
     pub require_mfa: Option<bool>,
     #[serde(default)]

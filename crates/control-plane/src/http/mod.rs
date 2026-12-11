@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::workloads::stream_router())
         .merge(crate::deploy::stream_router())
         .merge(crate::automation::stream_router())
+        .merge(crate::db_ops::stream_router())
         .merge(long_ops_routes);
     build_router_inner(state, rest_routes, stream_routes)
 }

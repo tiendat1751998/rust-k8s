@@ -5,15 +5,18 @@ pub mod channels;
 pub mod evaluator;
 pub mod incidents;
 pub mod notifiers;
+pub mod presets;
 pub mod rca;
 pub mod rules;
 pub mod slo;
+pub mod smtp;
+pub mod uptime_probes;
 
 use core::fmt;
 use core::str::FromStr;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use common::DomainError;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -93,7 +96,7 @@ impl FromStr for AlertOperator {
     }
 }
 
-/// Supported Phase 1 alert metrics evaluated against telemetry windows or node heartbeats.
+/// Supported alert metrics evaluated against telemetry windows, heartbeats, probes, backups, and K8s pods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetricKind {
@@ -102,6 +105,12 @@ pub enum MetricKind {
     DiskPct,
     Load1m,
     NodeOffline,
+    ContainerStopped,
+    ContainerOom,
+    K8sPodCrashloop,
+    SystemdUnitFailed,
+    HttpEndpointDown,
+    BackupFailed,
 }
 
 impl MetricKind {
@@ -112,6 +121,12 @@ impl MetricKind {
             Self::DiskPct => "disk_pct",
             Self::Load1m => "load_1m",
             Self::NodeOffline => "node_offline",
+            Self::ContainerStopped => "container_stopped",
+            Self::ContainerOom => "container_oom",
+            Self::K8sPodCrashloop => "k8s_pod_crashloop",
+            Self::SystemdUnitFailed => "systemd_unit_failed",
+            Self::HttpEndpointDown => "http_endpoint_down",
+            Self::BackupFailed => "backup_failed",
         }
     }
 
@@ -121,8 +136,21 @@ impl MetricKind {
             Self::MemPct => sample.mem_pct.map(f64::from),
             Self::DiskPct => sample.disk_pct.map(f64::from),
             Self::Load1m => sample.load_1m.map(f64::from),
-            Self::NodeOffline => None,
+            Self::NodeOffline
+            | Self::ContainerStopped
+            | Self::ContainerOom
+            | Self::K8sPodCrashloop
+            | Self::SystemdUnitFailed
+            | Self::HttpEndpointDown
+            | Self::BackupFailed => None,
         }
+    }
+
+    pub const fn is_telemetry_window_metric(self) -> bool {
+        matches!(
+            self,
+            Self::CpuPct | Self::MemPct | Self::DiskPct | Self::Load1m
+        )
     }
 }
 
@@ -142,8 +170,14 @@ impl FromStr for MetricKind {
             "disk_pct" => Ok(Self::DiskPct),
             "load_1m" => Ok(Self::Load1m),
             "node_offline" => Ok(Self::NodeOffline),
+            "container_stopped" => Ok(Self::ContainerStopped),
+            "container_oom" => Ok(Self::ContainerOom),
+            "k8s_pod_crashloop" => Ok(Self::K8sPodCrashloop),
+            "systemd_unit_failed" => Ok(Self::SystemdUnitFailed),
+            "http_endpoint_down" => Ok(Self::HttpEndpointDown),
+            "backup_failed" => Ok(Self::BackupFailed),
             other => Err(DomainError::InvalidInput(format!(
-                "invalid metric_name '{other}'; expected cpu_pct, mem_pct, disk_pct, load_1m, or node_offline"
+                "invalid metric_name '{other}'; expected one of the 11 supported alert metrics"
             ))),
         }
     }
@@ -152,15 +186,30 @@ impl FromStr for MetricKind {
 /// Timeout-protected Group 7 REST routes (`/api/v1/alerts/*`, `/api/v1/incidents/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/alerts/presets", get(presets::list_presets))
         .route(
             "/api/v1/alerts/rules",
             get(rules::list_rules).post(rules::create_rule),
         )
+        .route("/api/v1/alerts/rules/dry-run", post(rules::dry_run_rule))
         .route(
             "/api/v1/alerts/rules/{id}",
             get(rules::get_rule)
                 .put(rules::update_rule)
                 .delete(rules::delete_rule),
+        )
+        .route("/api/v1/alerts/rules/{id}/mute", post(rules::mute_rule))
+        .route(
+            "/api/v1/alerts/uptime-probes",
+            get(uptime_probes::list_uptime_probes).post(uptime_probes::create_uptime_probe),
+        )
+        .route(
+            "/api/v1/alerts/uptime-probes/{id}",
+            patch(uptime_probes::update_uptime_probe).delete(uptime_probes::delete_uptime_probe),
+        )
+        .route(
+            "/api/v1/alerts/uptime-probes/{id}/run",
+            post(uptime_probes::run_uptime_probe_now),
         )
         .route("/api/v1/alerts/slos", get(slo::get_slos))
         .route("/api/v1/incidents", get(incidents::list_incidents))

@@ -9,14 +9,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use common::{
-    ErrorCode, NodeId, is_reserved_network_name, is_valid_docker_name, validate_network_driver,
-    validate_volume_driver,
+    AgentCommand, AgentResponse, ErrorCode, InStreamRedactor, NodeId, is_reserved_network_name,
+    is_valid_docker_name, validate_network_driver, validate_volume_driver,
 };
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::docker::{CreateDockerNetworkOpts, DockerWorkloadsAdapter};
+use super::docker::{CreateDockerNetworkOpts, DEFAULT_RPC_TIMEOUT, DockerWorkloadsAdapter};
+use super::docker_exec::{map_agent_err, unexpected_resp_err};
 use super::rbac_scope::{RequestAuditCtx, resolve_scoped_single_docker_node};
 use super::registries::decrypt_registries_outside_tx;
 use crate::AppState;
@@ -840,4 +841,91 @@ pub async fn prune_images(
     .await?;
 
     Ok(ok_json(&ctx.req_id, report))
+}
+
+/// `GET /api/v1/workloads/docker/volumes/{name}/usage?node_id=<uuid>` (`viewer+`).
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, volume = %name))]
+pub async fn get_volume_usage(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(name): Path<String>,
+    Query(query): Query<NodeFilterQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let vol_name = name.trim();
+    if !is_valid_docker_name(vol_name) {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "invalid docker volume name",
+        ));
+    }
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id =
+        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
+            .await?;
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(
+            ws.workspace_id,
+            node_id,
+            AgentCommand::InspectDockerVolumeUsage,
+            DEFAULT_RPC_TIMEOUT,
+        )
+        .await?;
+    match resp {
+        AgentResponse::DockerVolumeUsage(report) => {
+            let item = report
+                .volumes
+                .into_iter()
+                .find(|v| v.name == vol_name)
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("docker volume '{vol_name}' not found"),
+                    )
+                })?;
+            Ok(ok_json(&req_id, item))
+        }
+        AgentResponse::Error { code, message } => {
+            Err(map_agent_err(code, &InStreamRedactor::redact_str(&message)))
+        }
+        other => Err(unexpected_resp_err(other)),
+    }
+}
+
+/// `GET /api/v1/workloads/docker/networks/{id_or_name}/detail?node_id=<uuid>` (`viewer+`).
+#[tracing::instrument(skip(state), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, network = %id_or_name))]
+pub async fn get_network_detail(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(id_or_name): Path<String>,
+    Query(query): Query<NodeFilterQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let trimmed = id_or_name.trim().to_owned();
+    let cmd = AgentCommand::InspectDockerNetworkDetail {
+        id_or_name: trimmed,
+    };
+    cmd.validate()?;
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id =
+        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, query.node_id)
+            .await?;
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
+        .await?;
+    match resp {
+        AgentResponse::DockerNetworkDetail(detail) => Ok(ok_json(&req_id, detail)),
+        AgentResponse::Error { code, message } => {
+            Err(map_agent_err(code, &InStreamRedactor::redact_str(&message)))
+        }
+        other => Err(unexpected_resp_err(other)),
+    }
 }

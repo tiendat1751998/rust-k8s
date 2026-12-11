@@ -12,6 +12,7 @@ pub mod docker_exec;
 pub mod docker_resources;
 pub mod k8s;
 pub mod k8s_client;
+pub mod k8s_configmaps;
 pub mod k8s_drain;
 mod k8s_exec_relay;
 pub mod k8s_explorer;
@@ -307,6 +308,15 @@ pub fn rest_router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(1536 * 1024)),
         )
         .route(
+            "/api/v1/workloads/k8s/clusters/{cluster_id}/namespaces/{ns}/configmaps",
+            get(k8s_configmaps::list_k8s_configmaps),
+        )
+        .route(
+            "/api/v1/workloads/k8s/clusters/{cluster_id}/namespaces/{ns}/configmaps/{name}",
+            axum::routing::put(k8s_configmaps::update_k8s_configmap)
+                .layer(DefaultBodyLimit::max(1536 * 1024)),
+        )
+        .route(
             "/api/v1/workloads/k8s/workloads/{kind}/{namespace}/{name}/scale",
             post(k8s_lifecycle::scale_k8s_workload_handler),
         )
@@ -389,6 +399,18 @@ pub fn rest_router() -> Router<AppState> {
             post(docker_containers::start_docker_container),
         )
         .route(
+            "/api/v1/workloads/docker/containers/{id}/pause",
+            post(docker_containers::pause_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/unpause",
+            post(docker_containers::unpause_docker_container),
+        )
+        .route(
+            "/api/v1/workloads/docker/containers/{id}/stats",
+            get(docker_containers::get_docker_container_stats),
+        )
+        .route(
             "/api/v1/workloads/docker/containers/{id}/logs",
             get(docker_containers::get_docker_container_logs),
         )
@@ -440,6 +462,10 @@ pub fn rest_router() -> Router<AppState> {
             axum::routing::delete(docker_resources::remove_volume),
         )
         .route(
+            "/api/v1/workloads/docker/volumes/{name}/usage",
+            get(docker_resources::get_volume_usage),
+        )
+        .route(
             "/api/v1/workloads/docker/networks",
             get(docker_resources::list_networks).post(docker_resources::create_network),
         )
@@ -450,6 +476,10 @@ pub fn rest_router() -> Router<AppState> {
         .route(
             "/api/v1/workloads/docker/networks/{id}",
             axum::routing::delete(docker_resources::remove_network),
+        )
+        .route(
+            "/api/v1/workloads/docker/networks/{id_or_name}/detail",
+            get(docker_resources::get_network_detail),
         )
         .route(
             "/api/v1/workloads/docker/images",

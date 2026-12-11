@@ -74,6 +74,8 @@ pub struct ListHostDirQuery {
 #[serde(deny_unknown_fields)]
 pub struct HostFilePathQuery {
     pub path: String,
+    #[serde(default)]
+    pub from_end: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,7 +123,7 @@ pub struct HostFileContentResponse {
     pub truncated: bool,
 }
 
-fn map_query_rejection<T>(res: Result<Query<T>, QueryRejection>) -> Result<T, AppError> {
+pub(crate) fn map_query_rejection<T>(res: Result<Query<T>, QueryRejection>) -> Result<T, AppError> {
     res.map(|Query(v)| v).map_err(|err| {
         AppError::new(
             ErrorCode::InvalidInput,
@@ -153,7 +155,7 @@ fn validate_write_opts(expected_sha256: Option<&str>, mode: Option<u32>) -> Resu
     Ok(())
 }
 
-async fn ensure_node_in_workspace_pg(
+pub(crate) async fn ensure_node_in_workspace_pg(
     state: &AppState,
     workspace_id: WorkspaceId,
     node_id: NodeId,
@@ -171,7 +173,7 @@ async fn ensure_node_in_workspace_pg(
         .ok_or_else(|| AppError::new(ErrorCode::NotFound, "node not found"))
 }
 
-async fn dispatch_file_rpc(
+pub(crate) async fn dispatch_file_rpc(
     state: &AppState,
     workspace_id: WorkspaceId,
     node_id: NodeId,
@@ -188,12 +190,29 @@ async fn dispatch_file_rpc(
         .await
 }
 
-struct AuthorizedFileMutation {
-    step_up_used: bool,
-    governance_mode: GovernanceMode,
+pub(crate) async fn dispatch_file_rpc_long(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    cmd: AgentCommand,
+) -> Result<AgentResponse, AppError> {
+    state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(
+            workspace_id,
+            node_id,
+            cmd,
+            state.config.timings.http_long_ops_timeout,
+        )
+        .await
 }
 
-async fn authorize_host_file_mutation(
+pub(crate) struct AuthorizedFileMutation {
+    pub(crate) step_up_used: bool,
+    pub(crate) governance_mode: GovernanceMode,
+}
+
+pub(crate) async fn authorize_host_file_mutation(
     state: &AppState,
     ctx: &RequestAuditCtx,
     node_id: NodeId,
@@ -261,7 +280,7 @@ async fn authorize_host_file_mutation(
     })
 }
 
-async fn record_host_file_audit(
+pub(crate) async fn record_host_file_audit(
     state: &AppState,
     ctx: &RequestAuditCtx,
     node_id: NodeId,
@@ -290,6 +309,30 @@ async fn record_host_file_audit(
     Ok(())
 }
 
+pub(crate) async fn dispatch_read_chunk_with_mode(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    node_id: NodeId,
+    path: String,
+    offset: u64,
+    length: u32,
+    from_end: bool,
+) -> Result<HostFileChunk, AppError> {
+    let req = ReadHostFileChunkRequest {
+        path,
+        offset,
+        length,
+        from_end,
+    };
+    req.validate()?;
+    let cmd = AgentCommand::ReadHostFileChunk(req);
+    match dispatch_file_rpc(state, workspace_id, node_id, cmd).await? {
+        AgentResponse::HostFileChunk(chunk) => Ok(chunk),
+        AgentResponse::Error { code, message } => Err(map_host_file_agent_err(code, &message)),
+        other => Err(unexpected_resp_err(other)),
+    }
+}
+
 async fn dispatch_read_chunk(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -298,17 +341,7 @@ async fn dispatch_read_chunk(
     offset: u64,
     length: u32,
 ) -> Result<HostFileChunk, AppError> {
-    let cmd = AgentCommand::ReadHostFileChunk(ReadHostFileChunkRequest {
-        path,
-        offset,
-        length,
-        from_end: false,
-    });
-    match dispatch_file_rpc(state, workspace_id, node_id, cmd).await? {
-        AgentResponse::HostFileChunk(chunk) => Ok(chunk),
-        AgentResponse::Error { code, message } => Err(map_host_file_agent_err(code, &message)),
-        other => Err(unexpected_resp_err(other)),
-    }
+    dispatch_read_chunk_with_mode(state, workspace_id, node_id, path, offset, length, false).await
 }
 
 fn decode_chunk_bytes(chunk: &HostFileChunk) -> Result<Vec<u8>, AppError> {
@@ -548,13 +581,14 @@ pub async fn read_host_file_content(
     validate_host_file_path(&query.path)?;
     ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
 
-    let first = dispatch_read_chunk(
+    let first = dispatch_read_chunk_with_mode(
         &state,
         ctx.ws.workspace_id,
         node_id,
         query.path.clone(),
         0,
         HOST_FILE_CHUNK_BYTES as u32,
+        query.from_end,
     )
     .await?;
     if first.is_binary {
@@ -578,7 +612,7 @@ pub async fn read_host_file_content(
     let mut buf = Vec::with_capacity(cap);
     let first_bytes = decode_chunk_bytes(&first)?;
     buf.extend_from_slice(&first_bytes[..first_bytes.len().min(MAX_HOST_FILE_EDIT_BYTES)]);
-    let mut offset = buf.len() as u64;
+    let mut offset = first.offset.saturating_add(buf.len() as u64);
     let mut reached_eof = first.eof;
 
     while !reached_eof && buf.len() < MAX_HOST_FILE_EDIT_BYTES {
@@ -609,11 +643,21 @@ pub async fn read_host_file_content(
         reached_eof = chunk.eof;
     }
 
-    let truncated = !reached_eof || first.total_size > buf.len() as u64;
-    let slice = if truncated {
-        trim_incomplete_utf8_tail(&buf)
+    let truncated = !reached_eof || first.offset > 0 || first.total_size > buf.len() as u64;
+    let body_slice: &[u8] = if query.from_end && first.offset > 0 {
+        // Strip up to 3 leading UTF-8 continuation bytes (`0x80..=0xBF`) when tail-slicing mid-codepoint.
+        let mut skip = 0_usize;
+        while skip < 3 && skip < buf.len() && (buf[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
+        &buf[skip..]
     } else {
         &buf
+    };
+    let slice = if truncated {
+        trim_incomplete_utf8_tail(body_slice)
+    } else {
+        body_slice
     };
     let (content_utf8, is_binary) = match std::str::from_utf8(slice) {
         Ok(text) => (Some(text.to_owned()), false),
@@ -846,6 +890,12 @@ pub async fn download_host_file(
     ctx.ws.require(WorkspaceRole::Admin)?;
     let node_id: NodeId = raw_id.parse()?;
     let query = map_query_rejection(query)?;
+    if query.from_end {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "from_end is not supported on file download; use /files/read",
+        ));
+    }
     validate_host_file_path(&query.path)?;
     ensure_node_in_workspace_pg(&state, ctx.ws.workspace_id, node_id).await?;
 

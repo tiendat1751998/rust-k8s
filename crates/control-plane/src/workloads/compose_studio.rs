@@ -118,11 +118,14 @@ fn parse_compose_action(raw: &str) -> Result<ComposeActionKind, AppError> {
         "up" => Ok(ComposeActionKind::Up),
         "pull" => Ok(ComposeActionKind::Pull),
         "down" => Ok(ComposeActionKind::Down),
+        "restart" => Ok(ComposeActionKind::Restart),
         "logs" => Ok(ComposeActionKind::Logs),
         "ps" => Ok(ComposeActionKind::Ps),
         other => Err(AppError::new(
             ErrorCode::InvalidInput,
-            format!("unsupported compose action '{other}'; expected up, pull, down, logs, or ps"),
+            format!(
+                "unsupported compose action '{other}'; expected up, pull, down, restart, logs, or ps"
+            ),
         )),
     }
 }
@@ -652,7 +655,7 @@ pub async fn run_compose_stack_action(
             remove_volumes: req.remove_volumes,
             remove_files: req.remove_files,
             allow_existing_volumes: false,
-            service: None,
+            service: req.service,
             tail_lines: None,
             registries: Vec::new(),
         },

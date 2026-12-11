@@ -72,6 +72,9 @@ pub const ACTION_DEPLOY_APP_ROLLBACK: &str = "deploy.app.rollback";
 pub const ACTION_DB_CONN_MUTATE: &str = "db_ops.conn.mutate";
 pub const ACTION_DB_CONN_DELETE: &str = "db_ops.conn.delete";
 pub const ACTION_DB_CONN_DUMP: &str = "db_ops.conn.dump";
+pub const ACTION_DB_SESSION_SIGNAL: &str = "db_ops.session.signal";
+pub const ACTION_DB_RESTORE_COMMIT: &str = "db_ops.restore.commit";
+pub const ACTION_REDIS_MUTATE: &str = "db_ops.redis.mutate";
 
 const MIN_APPROVAL_TTL_SECS: i64 = 60;
 const MAX_APPROVAL_TTL_SECS: i64 = 86_400;

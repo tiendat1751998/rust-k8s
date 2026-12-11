@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use common::{
-    AgentResponse, DomainError, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeId,
-    TUNNEL_PROTOCOL_VERSION, TunnelFrame, WorkspaceId,
+    AgentResponse, DomainError, ErrorCode, FrameKind, MAX_TUNNEL_FRAME_BYTES, NodeHealthSummary,
+    NodeId, TUNNEL_PROTOCOL_VERSION, TunnelFrame, WorkspaceId,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +31,7 @@ pub(crate) struct SessionTelemetry {
     pub agent_version: Option<String>,
     pub os_arch: Option<String>,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub health_summary: Option<NodeHealthSummary>,
 }
 
 pub(crate) struct ActiveSession {
@@ -108,6 +109,7 @@ impl ActiveSession {
                 agent_version: None,
                 os_arch: None,
                 last_heartbeat_at: Some(now),
+                health_summary: None,
             }),
             close_notify,
             generation: AtomicI64::new(generation),

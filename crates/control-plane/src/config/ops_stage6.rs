@@ -51,6 +51,20 @@ pub const DEFAULT_STREAM_MAX_MUTATION_DURATION_SECS: u64 = 3_600;
 pub const MIN_STREAM_MAX_MUTATION_DURATION_SECS: u64 = 10;
 pub const MAX_STREAM_MAX_MUTATION_DURATION_SECS: u64 = 14_400;
 
+/// RFC 5321 per-operation network timeout for pure-Rust STARTTLS/SMTPS alert delivery.
+pub const DEFAULT_SMTP_OP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Background polling scheduler tick for `http_uptime_probes` (`FOR UPDATE SKIP LOCKED`).
+pub const DEFAULT_UPTIME_POLLER_TICK: Duration = Duration::from_secs(10);
+/// Default & clamped TTL bounds for PG `ephemeral_tokens` staged DB restore target bindings.
+pub const DEFAULT_DB_RESTORE_BINDING_TTL: Duration = Duration::from_secs(900);
+pub const MIN_DB_RESTORE_BINDING_TTL: Duration = Duration::from_secs(60);
+pub const MAX_DB_RESTORE_BINDING_TTL: Duration = Duration::from_secs(3_600);
+/// Official Slack Incoming Webhook URL prefix.
+pub const SLACK_WEBHOOK_URL_PREFIX: &str = "https://hooks.slack.com/services/";
+/// Official Discord Incoming Webhook URL prefixes.
+pub const DISCORD_WEBHOOK_URL_PREFIX: &str = "https://discord.com/api/webhooks/";
+pub const DISCORD_LEGACY_WEBHOOK_URL_PREFIX: &str = "https://discordapp.com/api/webhooks/";
+
 /// Validated streaming RPC bridge, isolated read/mutation quota caps, SSE keepalive, and DB persistence cadence settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamBridgeConfig {

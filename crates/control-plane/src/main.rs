@@ -119,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
             worker_shutdown.child_token(),
         ),
         control_plane::alerts::spawn_evaluator(&state),
+        control_plane::alerts::uptime_probes::spawn_uptime_probe_worker(&state),
         control_plane::alerts::cert_radar::spawn_cert_radar_worker(&state),
         control_plane::alerts::rca::spawn_rca_worker(&state),
         control_plane::automation::spawn_runner(&state),

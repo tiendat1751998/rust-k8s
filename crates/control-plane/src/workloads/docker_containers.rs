@@ -176,6 +176,176 @@ pub async fn start_docker_container(
     Ok(ok_json(&ctx.req_id, outcome))
 }
 
+/// `POST /api/v1/workloads/docker/containers/{id}/pause?node_id=<uuid>` (`operator+`).
+#[tracing::instrument(skip(state, ctx, query_res), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, container = %raw_id))]
+pub async fn pause_docker_container(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    query_res: Result<Query<StartContainerQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.ws.require(WorkspaceRole::Operator)?;
+    let Query(query) = query_res.map_err(|rej| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid pause container query: {}", rej.body_text()),
+        )
+    })?;
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let cmd = AgentCommand::PauseContainer {
+        container_id: container_id.clone(),
+    };
+    cmd.validate()?;
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id = resolve_scoped_single_docker_node(
+        &adapter,
+        &state,
+        ctx.ws.workspace_id,
+        &ctx.auth,
+        explicit_node,
+    )
+    .await?;
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(ctx.ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
+        .await?;
+    let _payload = map_command_ok(resp)?;
+
+    let target_id = format!("{node_id}:{container_id}");
+    write_container_audit(
+        &state,
+        &ctx,
+        false,
+        "docker.container.paused",
+        &target_id,
+        json!({ "node_id": node_id, "container_id": container_id }),
+    )
+    .await?;
+
+    Ok(ok_json(
+        &ctx.req_id,
+        json!({ "container_id": container_id, "status": "paused" }),
+    ))
+}
+
+/// `POST /api/v1/workloads/docker/containers/{id}/unpause?node_id=<uuid>` (`operator+`).
+#[tracing::instrument(skip(state, ctx, query_res), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, container = %raw_id))]
+pub async fn unpause_docker_container(
+    State(state): State<AppState>,
+    ctx: RequestAuditCtx,
+    Path(raw_id): Path<String>,
+    query_res: Result<Query<StartContainerQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ctx.ws.require(WorkspaceRole::Operator)?;
+    let Query(query) = query_res.map_err(|rej| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid unpause container query: {}", rej.body_text()),
+        )
+    })?;
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let cmd = AgentCommand::UnpauseContainer {
+        container_id: container_id.clone(),
+    };
+    cmd.validate()?;
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id = resolve_scoped_single_docker_node(
+        &adapter,
+        &state,
+        ctx.ws.workspace_id,
+        &ctx.auth,
+        explicit_node,
+    )
+    .await?;
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(ctx.ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
+        .await?;
+    let _payload = map_command_ok(resp)?;
+
+    let target_id = format!("{node_id}:{container_id}");
+    write_container_audit(
+        &state,
+        &ctx,
+        false,
+        "docker.container.unpaused",
+        &target_id,
+        json!({ "node_id": node_id, "container_id": container_id }),
+    )
+    .await?;
+
+    Ok(ok_json(
+        &ctx.req_id,
+        json!({ "container_id": container_id, "status": "running" }),
+    ))
+}
+
+/// `GET /api/v1/workloads/docker/containers/{id}/stats?node_id=<uuid>` (`viewer+`).
+#[tracing::instrument(skip(state, query_res), fields(user_id = %auth.user_id, workspace_id = %ws.workspace_id, container = %raw_id))]
+pub async fn get_docker_container_stats(
+    State(state): State<AppState>,
+    req_id: RequestId,
+    auth: AuthUser,
+    ws: WorkspaceContext,
+    Path(raw_id): Path<String>,
+    query_res: Result<Query<StartContainerQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, AppError> {
+    ws.require(WorkspaceRole::Viewer)?;
+    let Query(query) = query_res.map_err(|rej| {
+        AppError::new(
+            ErrorCode::InvalidInput,
+            format!("invalid container stats query: {}", rej.body_text()),
+        )
+    })?;
+    let (explicit_node, container_id) = parse_container_and_node(&raw_id, query.node_id);
+    let cmd = AgentCommand::InspectContainerLiveStats {
+        container_id: Some(container_id.clone()),
+    };
+    cmd.validate()?;
+
+    let adapter = DockerWorkloadsAdapter::new(state.clone());
+    let node_id =
+        resolve_scoped_single_docker_node(&adapter, &state, ws.workspace_id, &auth, explicit_node)
+            .await?;
+    let resp = state
+        .tunnel_hub
+        .dispatch_rpc_in_workspace(ws.workspace_id, node_id, cmd, DEFAULT_RPC_TIMEOUT)
+        .await?;
+    match resp {
+        AgentResponse::ContainerLiveStats(snapshot) => {
+            let matched = snapshot
+                .containers
+                .iter()
+                .find(|c| {
+                    c.container_id == container_id
+                        || c.container_id.starts_with(&container_id)
+                        || c.name.trim_start_matches('/') == container_id
+                })
+                .cloned()
+                .or_else(|| {
+                    if snapshot.containers.len() == 1 {
+                        snapshot.containers.into_iter().next()
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        format!("container '{container_id}' live stats not found"),
+                    )
+                })?;
+            Ok(ok_json(&req_id, matched))
+        }
+        AgentResponse::Error { code, message } => {
+            Err(map_agent_err(code, &InStreamRedactor::redact_str(&message)))
+        }
+        other => Err(unexpected_resp_err(other)),
+    }
+}
+
 /// `POST /api/v1/workloads/docker/containers/{id}/stop?timeout_secs=10` (`operator+`).
 #[tracing::instrument(skip(state, ctx, query_res), fields(user_id = %ctx.auth.user_id, workspace_id = %ctx.ws.workspace_id, container = %raw_id))]
 pub async fn stop_docker_container(

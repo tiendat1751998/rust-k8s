@@ -185,6 +185,15 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
             webhook_secret: None,
             telegram_bot_token: None,
             telegram_chat_id: None,
+            slack_webhook_url: None,
+            discord_webhook_url: None,
+            smtp_host: None,
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from_email: None,
+            smtp_to_emails: None,
         };
         let err = execute_channel_test(&prod_notifier, ws, &stored, &req)
             .await
@@ -200,6 +209,15 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
         webhook_secret: None,
         telegram_bot_token: None,
         telegram_chat_id: None,
+        slack_webhook_url: None,
+        discord_webhook_url: None,
+        smtp_host: None,
+        smtp_port: None,
+        smtp_tls_mode: None,
+        smtp_username: None,
+        smtp_password: None,
+        smtp_from_email: None,
+        smtp_to_emails: None,
     };
     let redir_err = execute_channel_test(&test_notifier, ws, &stored, &redir_req)
         .await
@@ -218,6 +236,15 @@ async fn channel_test_blocks_ssrf_redirects_and_signs_valid_webhook() {
         webhook_secret: Some("[CONFIGURED]".into()),
         telegram_bot_token: None,
         telegram_chat_id: None,
+        slack_webhook_url: None,
+        discord_webhook_url: None,
+        smtp_host: None,
+        smtp_port: None,
+        smtp_tls_mode: None,
+        smtp_username: None,
+        smtp_password: None,
+        smtp_from_email: None,
+        smtp_to_emails: None,
     };
     let outcome = execute_channel_test(&test_notifier, ws, &saved, &ok_req)
         .await

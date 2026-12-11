@@ -99,7 +99,7 @@ pub fn parse_allowed_file_roots(raw: Option<String>) -> anyhow::Result<Vec<PathB
         let slash_norm = entry.replace('\\', "/");
         let stripped = slash_norm.trim_end_matches('/');
         ensure!(
-            !stripped.is_empty() && !(stripped.len() == 2 && stripped.ends_with(':')),
+            !(stripped.is_empty() || (stripped.len() == 2 && stripped.ends_with(':'))),
             "AGENT_ALLOWED_FILE_ROOTS must not allow filesystem root `{entry}`"
         );
         roots.push(PathBuf::from(entry));

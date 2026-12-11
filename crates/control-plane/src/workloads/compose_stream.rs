@@ -593,14 +593,14 @@ async fn execute_stream_compose_action(
                 match decode_and_scrub_stream_chunk(&raw, &st.fin.literals) {
                     Ok(chunk) => {
                         match &chunk {
-                            StreamOutputChunk::Log { data, .. } => {
+                            StreamOutputChunk::Log { data, .. }
                                 if append_bounded_log(
                                     &mut st.accumulated_log,
                                     data,
                                     MAX_COMPOSE_DEPLOY_LOG_BYTES,
-                                ) {
-                                    st.log_truncated = true;
-                                }
+                                ) =>
+                            {
+                                st.log_truncated = true;
                             }
                             StreamOutputChunk::Done {
                                 exit_code,

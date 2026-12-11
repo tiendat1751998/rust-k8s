@@ -5,6 +5,8 @@ import {
   ACTION_DB_SESSION_SIGNAL,
   PG_SESSION_SIGNAL,
   buildHostDbSessionSignalApprovalPayload,
+  computeDbTargetSha256,
+  dbConnectionToTargetShaInput,
   isDbMutationsDisabledError,
   listHostDbActivity,
   signalHostDbSession,
@@ -44,18 +46,47 @@ const noticeMessage = ref<string | null>(null);
 
 const pendingSignal = ref<{ session: PgSessionActivityDto; signal: PgSessionSignalKind } | null>(null);
 const approvalId = ref('');
+const targetSha256 = ref<string | null>(null);
 
 let loadCtrl: AbortController | null = null;
 let signalCtrl: AbortController | null = null;
 let epoch = 0;
+let targetHashSeq = 0;
 let awaitingStepUp = false;
 
+watch(
+  () => [
+    props.connection.node_id,
+    props.connection.db_engine,
+    props.connection.access_mode,
+    props.connection.container_name,
+    props.connection.host,
+    props.connection.port,
+    props.connection.database_name,
+  ],
+  async () => {
+    const seq = ++targetHashSeq;
+    try {
+      const sha = await computeDbTargetSha256(dbConnectionToTargetShaInput(props.connection));
+      if (seq === targetHashSeq) {
+        targetSha256.value = sha;
+      }
+    } catch {
+      if (seq === targetHashSeq) {
+        targetSha256.value = null;
+      }
+    }
+  },
+  { immediate: true },
+);
+
 const approvalPayload = computed<Record<string, unknown> | null>(() => {
-  if (!pendingSignal.value) return null;
+  if (!pendingSignal.value || !targetSha256.value) return null;
   return buildHostDbSessionSignalApprovalPayload(
     props.connection,
     pendingSignal.value.session.pid,
     pendingSignal.value.signal,
+    targetSha256.value,
   );
 });
 

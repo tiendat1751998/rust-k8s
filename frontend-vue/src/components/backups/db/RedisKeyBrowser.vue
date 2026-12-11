@@ -11,7 +11,9 @@ import {
   REDIS_MUTATE_ACTION,
   browseHostRedisKeys,
   buildHostRedisMutateApprovalPayload,
+  computeDbTargetSha256,
   computeUtf8Sha256Hex,
+  dbConnectionToTargetShaInput,
   getHostRedisKey,
   isDbMutationsDisabledError,
   mutateHostRedisKey,
@@ -62,6 +64,7 @@ const mutateAction = ref<RedisMutateAction>(REDIS_MUTATE_ACTION.SET);
 const mutateKey = ref('');
 const mutateValue = ref('');
 const mutateValueSha256 = ref<string | null>(null);
+const targetSha256 = ref<string | null>(null);
 const mutateTtlRaw = ref('');
 const mutateApprovalId = ref('');
 const mutating = ref(false);
@@ -74,6 +77,7 @@ let keyCtrl: AbortController | null = null;
 let mutCtrl: AbortController | null = null;
 let epoch = 0;
 let valueHashSeq = 0;
+let targetHashSeq = 0;
 let awaitingStepUp = false;
 
 const hashEntriesList = computed(() =>
@@ -124,9 +128,35 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => [
+    props.connection.node_id,
+    props.connection.db_engine,
+    props.connection.access_mode,
+    props.connection.container_name,
+    props.connection.host,
+    props.connection.port,
+    props.connection.database_name,
+  ],
+  async () => {
+    const seq = ++targetHashSeq;
+    try {
+      const sha = await computeDbTargetSha256(dbConnectionToTargetShaInput(props.connection));
+      if (seq === targetHashSeq) {
+        targetSha256.value = sha;
+      }
+    } catch {
+      if (seq === targetHashSeq) {
+        targetSha256.value = null;
+      }
+    }
+  },
+  { immediate: true },
+);
+
 const mutateApprovalPayload = computed<Record<string, unknown> | null>(() => {
   const cleanKey = mutateKey.value.trim();
-  if (!cleanKey) return null;
+  if (!cleanKey || !targetSha256.value) return null;
   if (mutateAction.value === REDIS_MUTATE_ACTION.SET && mutateValueSha256.value === null) {
     return null;
   }
@@ -144,6 +174,7 @@ const mutateApprovalPayload = computed<Record<string, unknown> | null>(() => {
     action: mutateAction.value,
     value_sha256: mutateAction.value === REDIS_MUTATE_ACTION.SET ? mutateValueSha256.value : null,
     ttl_secs: ttlSecs,
+    target_sha256: targetSha256.value,
   });
 });
 

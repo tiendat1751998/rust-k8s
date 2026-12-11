@@ -1,3 +1,4 @@
+import { computeCanonicalSha256Hex } from '@/api/approvals';
 import type { BackupPolicyDto } from '@/api/backups';
 import {
   ApiError, apiClient, requireWorkspaceId,
@@ -250,24 +251,73 @@ export const buildDbConnDumpApprovalPayload = (
   s3_uri: destination === DB_DUMP_DESTINATION.S3 ? s3Uri?.trim().replace(/\/+$/, '') || null : null,
 });
 
+export interface DbTargetSha256Input {
+  node_id: string;
+  access_mode: DbAccessMode;
+  container_name?: string | null;
+  database?: string | null;
+  host?: string | null;
+  port?: number | null;
+  redis_db?: number | null;
+}
+
+export function dbConnectionToTargetShaInput(
+  conn: Pick<
+    DbConnectionDto,
+    'node_id' | 'db_engine' | 'access_mode' | 'container_name' | 'host' | 'port' | 'database_name'
+  >,
+): DbTargetSha256Input {
+  const isRedis = conn.db_engine === DB_ENGINE.REDIS;
+  return {
+    node_id: conn.node_id,
+    access_mode: conn.access_mode,
+    container_name: conn.container_name ?? null,
+    database: isRedis ? null : (conn.database_name ?? null),
+    host: conn.host ?? null,
+    port: conn.port ?? null,
+    redis_db: isRedis ? parseRedisDbIndex(conn.database_name) : null,
+  };
+}
+
+/** 1:1 parity with Rust `compute_db_target_sha256` (`Option<String>.as_deref().map(str::trim)`). */
+export async function computeDbTargetSha256(target: DbTargetSha256Input): Promise<string> {
+  const digest = await computeCanonicalSha256Hex({
+    access_mode: target.access_mode,
+    container_name: target.container_name?.trim() ?? null,
+    database: target.database?.trim() ?? null,
+    host: target.host?.trim() ?? null,
+    node_id: target.node_id,
+    port: target.port ?? null,
+    redis_db: target.redis_db ?? null,
+  });
+  if (!digest) {
+    throw new Error('WebCrypto SHA-256 unavailable to compute DB target digest.');
+  }
+  return digest;
+}
+
 export const buildHostDbStreamDumpApprovalPayload = (
   conn: Pick<DbConnectionDto, 'id' | 'node_id' | 'database_name' | 'access_mode'>,
+  targetSha256: string,
 ): Record<string, unknown> => ({
   node_id: conn.node_id,
   connection_id: conn.id ?? null,
   database: conn.database_name ?? null,
   access_mode: conn.access_mode ?? DB_ACCESS_MODE.HOST_TCP,
+  target_sha256: targetSha256,
 });
 
 export const buildHostDbSessionSignalApprovalPayload = (
   conn: Pick<DbConnectionDto, 'node_id' | 'database_name'>,
   pid: number,
   signal: PgSessionSignalKind,
+  targetSha256: string,
 ): Record<string, unknown> => ({
   node_id: conn.node_id,
   database: conn.database_name ?? null,
   pid,
   signal,
+  target_sha256: targetSha256,
 });
 
 export const buildHostDbRestoreCommitApprovalPayload = (input: {
@@ -275,13 +325,13 @@ export const buildHostDbRestoreCommitApprovalPayload = (input: {
   restore_id: string;
   target_sha256: string;
   expected_sha256: string;
-  timeout_secs: number;
+  timeout_secs?: number | null;
 }): Record<string, unknown> => ({
   node_id: input.node_id,
   restore_id: input.restore_id,
   target_sha256: input.target_sha256,
   expected_sha256: input.expected_sha256,
-  timeout_secs: input.timeout_secs,
+  timeout_secs: input.timeout_secs ?? null,
 });
 
 export const buildHostRedisMutateApprovalPayload = (input: {
@@ -291,6 +341,7 @@ export const buildHostRedisMutateApprovalPayload = (input: {
   action: RedisMutateAction;
   value_sha256: string | null;
   ttl_secs: number | null;
+  target_sha256: string;
 }): Record<string, unknown> => ({
   node_id: input.node_id,
   redis_db: input.redis_db,
@@ -298,6 +349,7 @@ export const buildHostRedisMutateApprovalPayload = (input: {
   action: input.action,
   value_sha256: input.action === REDIS_MUTATE_ACTION.SET ? input.value_sha256 : null,
   ttl_secs: input.action === REDIS_MUTATE_ACTION.DELETE ? null : input.ttl_secs,
+  target_sha256: input.target_sha256,
 });
 
 export function parseRedisDbIndex(databaseName: string | null | undefined): number | null {

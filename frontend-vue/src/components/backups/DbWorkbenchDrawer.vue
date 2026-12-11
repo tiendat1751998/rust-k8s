@@ -10,7 +10,9 @@ import {
   REDIS_READONLY_COMMANDS,
   buildDbConnDumpApprovalPayload,
   buildHostDbStreamDumpApprovalPayload,
+  computeDbTargetSha256,
   dbAccessModeLabel,
+  dbConnectionToTargetShaInput,
   dbEngineLabel,
   dumpDbConnection,
   inspectDbConnection,
@@ -121,10 +123,47 @@ const queryError = ref<string | null>(null);
 const dumpError = ref<string | null>(null);
 
 let drawerEpoch = 0;
+let targetHashSeq = 0;
 let inspectCtrl: AbortController | null = null;
 let queryCtrl: AbortController | null = null;
 let dumpCtrl: AbortController | null = null;
 let awaitingStepUp = false;
+
+const targetSha256 = ref<string | null>(null);
+
+watch(
+  () =>
+    props.connection
+      ? [
+          props.connection.node_id,
+          props.connection.db_engine,
+          props.connection.access_mode,
+          props.connection.container_name,
+          props.connection.host,
+          props.connection.port,
+          props.connection.database_name,
+        ]
+      : null,
+  async () => {
+    const seq = ++targetHashSeq;
+    const conn = props.connection;
+    if (!conn) {
+      targetSha256.value = null;
+      return;
+    }
+    try {
+      const sha = await computeDbTargetSha256(dbConnectionToTargetShaInput(conn));
+      if (seq === targetHashSeq) {
+        targetSha256.value = sha;
+      }
+    } catch {
+      if (seq === targetHashSeq) {
+        targetSha256.value = null;
+      }
+    }
+  },
+  { immediate: true },
+);
 
 const isPostgres = computed(() => props.connection?.db_engine === DB_ENGINE.POSTGRES);
 const isRedis = computed(() => props.connection?.db_engine === DB_ENGINE.REDIS);
@@ -163,7 +202,8 @@ const dumpTargetId = computed(() =>
 const dumpApprovalPayload = computed<Record<string, unknown> | null>(() => {
   if (!props.connection || !props.isAdmin) return null;
   if (dumpMode.value === DUMP_MODE.STREAM) {
-    return buildHostDbStreamDumpApprovalPayload(props.connection);
+    if (!targetSha256.value) return null;
+    return buildHostDbStreamDumpApprovalPayload(props.connection, targetSha256.value);
   }
   const dest: DbDumpDestination =
     dumpMode.value === DUMP_MODE.S3 ? DB_DUMP_DESTINATION.S3 : DB_DUMP_DESTINATION.DOWNLOAD;

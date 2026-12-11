@@ -24,7 +24,9 @@ import {
   buildHostRedisMutateApprovalPayload,
   buildRfc4180Csv,
   buildTableJsonExport,
+  computeDbTargetSha256,
   computeUtf8Sha256Hex,
+  dbConnectionToTargetShaInput,
   parseRedisDbIndex,
   validateRestoreFile,
   type DbConnectionDto,
@@ -173,7 +175,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     document.body.innerHTML = '';
   });
 
-  it('T3B-1: exports RFC 4180 CSV with OWASP formula neutralization, JSON safely, validates restore bounds & canonical 4-Eyes builders', () => {
+  it('T3B-1: exports RFC 4180 CSV with OWASP formula neutralization, JSON safely, validates restore bounds & canonical 4-Eyes builders', async () => {
     const csv = buildRfc4180Csv(
       ['id', 'note', 'empty', 'formula'],
       [
@@ -205,17 +207,23 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     expect(parseRedisDbIndex('16')).toBeNull();
     expect(parseRedisDbIndex('app_prod')).toBeNull();
 
-    expect(buildHostDbStreamDumpApprovalPayload(makePgConn())).toEqual({
+    const pgConn = makePgConn();
+    const pgTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(pgConn));
+    const redisTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(makeRedisConn()));
+
+    expect(buildHostDbStreamDumpApprovalPayload(pgConn, pgTargetSha)).toEqual({
       node_id: NODE_ID,
       connection_id: PG_CONN_ID,
       database: 'app_prod',
       access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+      target_sha256: pgTargetSha,
     });
-    expect(buildHostDbSessionSignalApprovalPayload(makePgConn(), 8812, PG_SESSION_SIGNAL.CANCEL)).toEqual({
+    expect(buildHostDbSessionSignalApprovalPayload(pgConn, 8812, PG_SESSION_SIGNAL.CANCEL, pgTargetSha)).toEqual({
       node_id: NODE_ID,
       database: 'app_prod',
       pid: 8812,
       signal: PG_SESSION_SIGNAL.CANCEL,
+      target_sha256: pgTargetSha,
     });
     expect(
       buildHostDbRestoreCommitApprovalPayload({
@@ -240,6 +248,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
         action: REDIS_MUTATE_ACTION.DELETE,
         value_sha256: 'ignored',
         ttl_secs: 60,
+        target_sha256: redisTargetSha,
       }),
     ).toEqual({
       node_id: NODE_ID,
@@ -248,6 +257,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
       action: REDIS_MUTATE_ACTION.DELETE,
       value_sha256: null,
       ttl_secs: null,
+      target_sha256: redisTargetSha,
     });
   });
 
@@ -466,6 +476,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     expect(wrapper.text()).toContain('AGENT_ALLOW_DB_MUTATIONS=true');
 
     // Team 4-Eyes mode: verify exact action_kind, target_id, and canonical payload
+    const expectedPgTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(makePgConn()));
     useAuthStore().setSession('jwt-t3b-team', makeProfile({ governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }));
     await nextTick();
     await wrapper.find('[data-testid="pg-signal-terminate-8812"]').trigger('click');
@@ -480,6 +491,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
         database: 'app_prod',
         pid: 8812,
         signal: PG_SESSION_SIGNAL.TERMINATE,
+        target_sha256: expectedPgTargetSha,
       },
     });
 
@@ -817,10 +829,11 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
       ttl_secs: 300,
     });
 
-    // Team 4-Eyes canonical payload includes redis_db & value_sha256
+    // Team 4-Eyes canonical payload includes redis_db, value_sha256 & target_sha256
     useAuthStore().setSession('jwt-t3b-team', makeProfile({ governance_mode: GOVERNANCE_MODE.TEAM_FOUR_EYES }));
     await flushPromises();
     const expectedSha = await computeUtf8Sha256Hex('enabled');
+    const expectedRedisTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(makeRedisConn()));
     await wrapper.find('[data-testid="four-eyes-request-btn"]').trigger('click');
     await flushPromises();
     expect(approvalBodies[0]).toMatchObject({
@@ -833,6 +846,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
         action: REDIS_MUTATE_ACTION.SET,
         value_sha256: expectedSha,
         ttl_secs: 300,
+        target_sha256: expectedRedisTargetSha,
       },
     });
 
@@ -898,6 +912,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
     streamRadio.dispatchEvent(new Event('change'));
     await nextTick();
 
+    const expectedStreamTargetSha = await computeDbTargetSha256(dbConnectionToTargetShaInput(makePgConn()));
     await flushPromises();
     document.body.querySelector<HTMLButtonElement>('[data-testid="four-eyes-request-btn"]')!.click();
     await flushPromises();
@@ -909,6 +924,7 @@ describe('Stage 6 Track 3B Wave 3B-4 — DB Workbench, 11-Metric Alerts/Uptime/C
         connection_id: PG_CONN_ID,
         database: 'app_prod',
         access_mode: DB_ACCESS_MODE.DOCKER_CONTAINER,
+        target_sha256: expectedStreamTargetSha,
       },
     });
 

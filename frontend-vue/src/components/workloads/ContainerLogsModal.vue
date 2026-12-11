@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import { buildDockerContainerLogsStreamUrl } from '@/api/dockerOps';
 import {
   dockerCompositeContainerId,
+  extractRawWorkloadId,
   fetchDockerContainerLogs,
   type WorkloadSummary,
 } from '@/api/workloads';
@@ -53,6 +54,9 @@ let loadEpoch = 0;
 const compositeId = computed(() =>
   props.workload ? dockerCompositeContainerId(props.workload) : '',
 );
+const rawContainerId = computed(() =>
+  props.workload ? extractRawWorkloadId(props.workload) : '',
+);
 
 const rawLogText = computed(() => lines.value.join('\n'));
 const displayedLineCount = computed(() =>
@@ -67,11 +71,11 @@ function abortInFlight(): void {
 }
 
 function startLiveLogs(): void {
-  if (!props.open || !props.workload || !compositeId.value) return;
+  if (!props.open || !props.workload || !rawContainerId.value) return;
   loadEpoch += 1;
   activeController?.abort();
   activeController = null;
-  const url = buildDockerContainerLogsStreamUrl(compositeId.value, {
+  const url = buildDockerContainerLogsStreamUrl(rawContainerId.value, {
     nodeId: props.workload.node_id ?? undefined,
     tail: selectedTail.value,
     timestamps: includeTimestamps.value,

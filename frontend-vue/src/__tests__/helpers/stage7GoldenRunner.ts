@@ -1,0 +1,390 @@
+import { canonicalJsonStringify, computeCanonicalSha256Hex } from '@/api/approvals';
+import {
+  buildHostRedisMutateApprovalPayload,
+  computeDbTargetSha256,
+  type DbAccessMode,
+  type DbTargetSha256Input,
+  type RedisMutateAction,
+} from '@/api/dbOps';
+import {
+  buildRecreateContainerBindApprovalPayload,
+  computeEnvOverridesSha256,
+  type ContainerEnvSecretInput,
+  type ContainerPortBinding,
+  type DockerRestartPolicy,
+} from '@/api/dockerOps';
+import { buildDockerContainerRemovePayload } from '@/api/dockerResources';
+import { buildHostFileCompressApprovalPayload } from '@/api/hostFiles';
+import {
+  buildHelmDeployApprovalPayload,
+  buildK8sSecretUpdateApprovalPayload,
+  buildK8sYamlApplyApprovalPayload,
+  sha256HexUtf8,
+  type HelmDeployOp,
+  type SecretEntryInput,
+  type SecretUpdateMode,
+} from '@/api/k8sOps';
+import { buildPgPromoteApprovalPayload } from '@/api/pgHa';
+import {
+  buildFirewallAddApprovalPayload,
+  type FirewallDirection,
+  type FirewallProtocol,
+  type FirewallRuleAction,
+} from '@/api/sysops';
+import {
+  buildNginxWizardApplyApprovalPayload,
+  type NginxReverseProxySpec,
+} from '@/api/sysopsNginx';
+
+export interface GoldenVectorsFile {
+  schema_version: 1;
+  canonicalization_rules: {
+    object_key_order: 'utf8_lexicographical_recursive';
+    whitespace: 'compact_none';
+    null_handling: 'preserve_explicit_null_drop_undefined';
+    digest: 'sha256_lowercase_hex_64';
+  };
+  vectors: GoldenVector[];
+}
+
+export interface GoldenVector {
+  id: string;
+  stage: 'stage3' | 'stage5' | 'stage6';
+  action_kind: string;
+  target_id: string;
+  rust_handler_ref: string;
+  ts_builder_fn: string;
+  builder_inputs: Record<string, unknown>;
+  expected_payload: Record<string, unknown>;
+  expected_canonical_json: string;
+  expected_sha256_hex: string;
+}
+
+export interface GoldenEvaluationResult {
+  payload: Record<string, unknown>;
+  canonical_json: string;
+  sha256_hex: string;
+}
+
+export const STAGE7_GOLDEN_VECTOR_IDS = [
+  'v01_pg_promote_nullable_dir',
+  'v02_docker_container_remove',
+  'v03_docker_recreate_bind_nested',
+  'v04_host_file_compress',
+  'v05_host_firewall_add',
+  'v06_host_nginx_wizard_apply',
+  'v07_k8s_yaml_apply_kube_system',
+  'v08_k8s_secret_mutate_merge',
+  'v09_helm_install_rendered',
+  'v10_db_redis_mutate_set',
+] as const;
+
+export type Stage7GoldenVectorId = (typeof STAGE7_GOLDEN_VECTOR_IDS)[number];
+
+function pick(obj: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const k of keys) {
+    if (k in obj && obj[k] !== undefined) {
+      return obj[k];
+    }
+  }
+  return undefined;
+}
+
+function reqStr(obj: Record<string, unknown>, ...keys: string[]): string {
+  const val = pick(obj, ...keys);
+  if (typeof val !== 'string') {
+    throw new Error(`Golden vector missing string input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function optStr(obj: Record<string, unknown>, ...keys: string[]): string | null {
+  const val = pick(obj, ...keys);
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'string') {
+    throw new Error(`Golden vector expected string|null input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function reqBool(obj: Record<string, unknown>, ...keys: string[]): boolean {
+  const val = pick(obj, ...keys);
+  if (typeof val !== 'boolean') {
+    throw new Error(`Golden vector missing boolean input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function optBool(obj: Record<string, unknown>, ...keys: string[]): boolean | undefined {
+  const val = pick(obj, ...keys);
+  if (val === undefined || val === null) return undefined;
+  if (typeof val !== 'boolean') {
+    throw new Error(`Golden vector expected boolean input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function reqNum(obj: Record<string, unknown>, ...keys: string[]): number {
+  const val = pick(obj, ...keys);
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Golden vector missing numeric input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function optNum(obj: Record<string, unknown>, ...keys: string[]): number | null {
+  const val = pick(obj, ...keys);
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Golden vector expected number|null input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function reqStrArray(obj: Record<string, unknown>, ...keys: string[]): string[] {
+  const val = pick(obj, ...keys);
+  if (!Array.isArray(val) || !val.every((item) => typeof item === 'string')) {
+    throw new Error(`Golden vector missing string[] input: ${keys.join(' | ')}`);
+  }
+  return val;
+}
+
+function optRecord(obj: Record<string, unknown>, ...keys: string[]): Record<string, unknown> | null {
+  const val = pick(obj, ...keys);
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'object' || Array.isArray(val)) {
+    throw new Error(`Golden vector expected object input: ${keys.join(' | ')}`);
+  }
+  return val as Record<string, unknown>;
+}
+
+async function buildPayloadForVector(v: GoldenVector): Promise<Record<string, unknown>> {
+  const inp = v.builder_inputs;
+
+  switch (v.id) {
+    case 'v01_pg_promote_nullable_dir': {
+      return buildPgPromoteApprovalPayload(
+        {
+          id: reqStr(inp, 'cluster_id', 'clusterId'),
+          dsn_secret_ref: reqStr(inp, 'dsn_secret_ref', 'dsnSecretRef'),
+          pg_data_dir: optStr(inp, 'pg_data_dir', 'pgDataDir'),
+        },
+        reqStr(inp, 'standby_node_id', 'standbyNodeId'),
+      );
+    }
+
+    case 'v02_docker_container_remove': {
+      return buildDockerContainerRemovePayload(
+        reqStr(inp, 'node_id', 'nodeId'),
+        reqStr(inp, 'container_id', 'containerId'),
+        reqBool(inp, 'force'),
+      );
+    }
+
+    case 'v03_docker_recreate_bind_nested': {
+      const rawOverrides = pick(inp, 'env_overrides', 'envOverrides');
+      const envOverrides = Array.isArray(rawOverrides)
+        ? (rawOverrides as ContainerEnvSecretInput[])
+        : null;
+      const explicitKeys = pick(inp, 'env_override_keys', 'envOverrideKeys');
+      const envOverrideKeys = Array.isArray(explicitKeys)
+        ? (explicitKeys as string[])
+        : envOverrides
+          ? envOverrides.map((e) => e.key)
+          : undefined;
+      const explicitSha = optStr(inp, 'env_overrides_sha256', 'envOverridesSha256');
+      const envOverridesSha256 =
+        explicitSha ?? (envOverrides ? await computeEnvOverridesSha256(envOverrides) : null);
+      const rawPorts = pick(inp, 'port_bindings', 'portBindings');
+      const portBindings = Array.isArray(rawPorts)
+        ? (rawPorts as ContainerPortBinding[])
+        : null;
+
+      return buildRecreateContainerBindApprovalPayload({
+        nodeId: reqStr(inp, 'node_id', 'nodeId'),
+        containerId: reqStr(inp, 'container_id', 'containerId'),
+        newImage: optStr(inp, 'new_image', 'newImage'),
+        pullImage: reqBool(inp, 'pull_image', 'pullImage'),
+        stopTimeoutSecs: reqNum(inp, 'stop_timeout_secs', 'stopTimeoutSecs'),
+        registryId: optStr(inp, 'registry_id', 'registryId'),
+        allowBindMounts: reqBool(inp, 'allow_bind_mounts', 'allowBindMounts'),
+        allowExistingVolumes: optBool(inp, 'allow_existing_volumes', 'allowExistingVolumes'),
+        allowPrivilegedPorts: optBool(inp, 'allow_privileged_ports', 'allowPrivilegedPorts'),
+        envOverrideKeys,
+        envOverridesSha256,
+        portBindings,
+        restartPolicy: optStr(inp, 'restart_policy', 'restartPolicy') as DockerRestartPolicy | null,
+        memoryMb: optNum(inp, 'memory_mb', 'memoryMb'),
+        cpuMillicores: optNum(inp, 'cpu_millicores', 'cpuMillicores'),
+      });
+    }
+
+    case 'v04_host_file_compress': {
+      return buildHostFileCompressApprovalPayload(reqStr(inp, 'node_id', 'nodeId'), {
+        source_paths: reqStrArray(inp, 'source_paths', 'sourcePaths'),
+        archive_path: reqStr(inp, 'archive_path', 'archivePath'),
+        overwrite: reqBool(inp, 'overwrite'),
+      });
+    }
+
+    case 'v05_host_firewall_add': {
+      return buildFirewallAddApprovalPayload(reqStr(inp, 'node_id', 'nodeId'), {
+        action: reqStr(inp, 'action') as FirewallRuleAction,
+        direction: reqStr(inp, 'direction') as FirewallDirection,
+        protocol: reqStr(inp, 'protocol') as FirewallProtocol,
+        port_spec: reqStr(inp, 'port_spec', 'portSpec'),
+        from_cidr: optStr(inp, 'from_cidr', 'fromCidr'),
+        comment: optStr(inp, 'comment'),
+      });
+    }
+
+    case 'v06_host_nginx_wizard_apply': {
+      const rendered = optStr(inp, 'rendered_content', 'content', 'renderedContent');
+      const contentSha =
+        optStr(inp, 'content_sha256', 'contentSha256') ??
+        (rendered !== null ? await sha256HexUtf8(rendered) : null);
+      if (!contentSha) {
+        throw new Error('v06_host_nginx_wizard_apply requires content_sha256 or rendered_content');
+      }
+      const spec: NginxReverseProxySpec = {
+        vhost_filename: reqStr(inp, 'vhost_filename', 'name', 'vhostFilename'),
+        server_names: reqStrArray(inp, 'server_names', 'serverNames'),
+        upstream_url: reqStr(inp, 'upstream_url', 'upstreamUrl'),
+        enable_websocket: optBool(inp, 'enable_websocket', 'enableWebsocket') ?? false,
+        client_max_body_size_mb: optNum(inp, 'client_max_body_size_mb') ?? 10,
+        force_https_redirect: optBool(inp, 'force_https_redirect') ?? false,
+        enable_tls: reqBool(inp, 'enable_tls', 'enableTls'),
+        extra_security_headers: optBool(inp, 'extra_security_headers') ?? false,
+      };
+      return buildNginxWizardApplyApprovalPayload(reqStr(inp, 'node_id', 'nodeId'), spec, contentSha);
+    }
+
+    case 'v07_k8s_yaml_apply_kube_system': {
+      const yaml = optStr(inp, 'yaml');
+      if (yaml !== null) {
+        return buildK8sYamlApplyApprovalPayload({
+          clusterId: optStr(inp, 'cluster_id', 'clusterId'),
+          kind: reqStr(inp, 'kind'),
+          namespace: optStr(inp, 'namespace'),
+          name: reqStr(inp, 'name'),
+          expectedResourceVersion: reqStr(
+            inp,
+            'expected_resource_version',
+            'expectedResourceVersion',
+          ),
+          yaml,
+        });
+      }
+      const built = await buildK8sYamlApplyApprovalPayload({
+        clusterId: optStr(inp, 'cluster_id', 'clusterId'),
+        kind: reqStr(inp, 'kind'),
+        namespace: optStr(inp, 'namespace'),
+        name: reqStr(inp, 'name'),
+        expectedResourceVersion: reqStr(
+          inp,
+          'expected_resource_version',
+          'expectedResourceVersion',
+        ),
+        yaml: '',
+      });
+      built.yaml_sha256 = reqStr(inp, 'yaml_sha256', 'yamlSha256');
+      return built;
+    }
+
+    case 'v08_k8s_secret_mutate_merge': {
+      const rawEntries = pick(inp, 'entries');
+      if (!Array.isArray(rawEntries)) {
+        throw new Error('v08_k8s_secret_mutate_merge requires entries[]');
+      }
+      const entries = rawEntries as SecretEntryInput[];
+      const keyNamesRaw = pick(inp, 'final_key_names', 'finalKeyNames', 'key_names', 'keyNames');
+      const finalKeyNames = Array.isArray(keyNamesRaw)
+        ? (keyNamesRaw as string[])
+        : entries.map((e) => e.key);
+      const removeKeysRaw = pick(inp, 'remove_keys', 'removeKeys');
+      const removeKeys = Array.isArray(removeKeysRaw) ? (removeKeysRaw as string[]) : [];
+
+      return buildK8sSecretUpdateApprovalPayload({
+        clusterId: optStr(inp, 'cluster_id', 'clusterId'),
+        namespace: reqStr(inp, 'namespace'),
+        name: reqStr(inp, 'name'),
+        secretType: optStr(inp, 'secret_type', 'secretType') ?? 'Opaque',
+        mode: reqStr(inp, 'mode') as SecretUpdateMode,
+        expectedResourceVersion: reqStr(
+          inp,
+          'expected_resource_version',
+          'expectedResourceVersion',
+        ),
+        entries,
+        finalKeyNames,
+        removeKeys,
+      });
+    }
+
+    case 'v09_helm_install_rendered': {
+      return buildHelmDeployApprovalPayload({
+        clusterId: optStr(inp, 'cluster_id', 'clusterId'),
+        namespace: reqStr(inp, 'namespace'),
+        name: reqStr(inp, 'name'),
+        op: reqStr(inp, 'op') as HelmDeployOp,
+        chart: reqStr(inp, 'chart'),
+        version: reqStr(inp, 'version'),
+        rawManifest: optStr(inp, 'raw_manifest', 'rendered_manifest', 'rawManifest') ?? undefined,
+        manifestSha256: optStr(inp, 'manifest_sha256', 'manifestSha256') ?? undefined,
+        valuesYaml: optStr(inp, 'values_yaml', 'valuesYaml'),
+      });
+    }
+
+    case 'v10_db_redis_mutate_set': {
+      const nodeId = reqStr(inp, 'node_id', 'nodeId');
+      const redisDb = optNum(inp, 'redis_db', 'redisDb');
+      const targetRec = optRecord(inp, 'target');
+      const explicitTargetSha = optStr(inp, 'target_sha256', 'targetSha256');
+      let targetSha256: string;
+      if (targetRec) {
+        const targetInput: DbTargetSha256Input = {
+          node_id: optStr(targetRec, 'node_id', 'nodeId') ?? nodeId,
+          access_mode: reqStr(targetRec, 'access_mode', 'accessMode') as DbAccessMode,
+          container_name: optStr(targetRec, 'container_name', 'containerName'),
+          database: optStr(targetRec, 'database'),
+          host: optStr(targetRec, 'host'),
+          port: optNum(targetRec, 'port'),
+          redis_db: optNum(targetRec, 'redis_db', 'redisDb'),
+        };
+        targetSha256 = await computeDbTargetSha256(targetInput);
+      } else if (explicitTargetSha) {
+        targetSha256 = explicitTargetSha;
+      } else {
+        throw new Error('v10_db_redis_mutate_set requires target or target_sha256');
+      }
+
+      const rawValue = optStr(inp, 'value');
+      const valueSha256 =
+        optStr(inp, 'value_sha256', 'valueSha256') ??
+        (rawValue !== null ? await sha256HexUtf8(rawValue) : null);
+
+      return buildHostRedisMutateApprovalPayload({
+        node_id: nodeId,
+        redis_db: redisDb,
+        key: reqStr(inp, 'key'),
+        action: reqStr(inp, 'action') as RedisMutateAction,
+        value_sha256: valueSha256,
+        ttl_secs: optNum(inp, 'ttl_secs', 'ttlSecs'),
+        target_sha256: targetSha256,
+      });
+    }
+
+    default:
+      throw new Error(`Unsupported Stage 7 golden vector id: "${v.id}"`);
+  }
+}
+
+export async function evaluateGoldenVector(v: GoldenVector): Promise<GoldenEvaluationResult> {
+  const payload = await buildPayloadForVector(v);
+  const canonical_json = canonicalJsonStringify(payload);
+  const sha256_hex = await computeCanonicalSha256Hex(payload);
+  if (!sha256_hex) {
+    throw new Error(`WebCrypto SHA-256 failed while evaluating golden vector "${v.id}"`);
+  }
+  return { payload, canonical_json, sha256_hex };
+}

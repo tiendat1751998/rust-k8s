@@ -138,6 +138,7 @@ export interface CreateContainerRequest {
   ports?: ContainerPortBinding[];
   mounts?: ContainerMountSpec[];
   allow_bind_mounts?: boolean;
+  allow_privileged_ports?: boolean;
   network?: string | null;
   extra_networks?: string[];
   cmd?: string[];
@@ -422,7 +423,7 @@ export function buildCreateContainerBindApprovalPayload(
   }));
   const ports = (req.ports ?? []).map((p) => ({
     ...(p.host_ip?.trim() ? { host_ip: p.host_ip.trim() } : {}),
-    ...(p.host_port !== undefined ? { host_port: p.host_port } : {}),
+    ...(p.host_port !== undefined && p.host_port !== null ? { host_port: p.host_port } : {}),
     container_port: p.container_port,
     protocol: p.protocol ?? DOCKER_PORT_PROTOCOL.TCP,
   }));
@@ -447,6 +448,7 @@ export function buildCreateContainerBindApprovalPayload(
     start: req.start ?? true,
     env_keys: (req.env ?? []).map((e) => e.key.trim()).filter(Boolean),
     registry_id: req.registry_id || null,
+    ...(req.allow_privileged_ports ? { allow_privileged_ports: true } : {}),
   };
 }
 
@@ -518,7 +520,7 @@ export function buildRecreateContainerBindApprovalPayload(opts: {
   if (opts.portBindings && opts.portBindings.length > 0) {
     payload.port_bindings = opts.portBindings.map((p) => ({
       ...(p.host_ip?.trim() ? { host_ip: p.host_ip.trim() } : {}),
-      ...(p.host_port !== undefined ? { host_port: p.host_port } : {}),
+      ...(p.host_port !== undefined && p.host_port !== null ? { host_port: p.host_port } : {}),
       container_port: p.container_port,
       protocol: p.protocol ?? DOCKER_PORT_PROTOCOL.TCP,
     }));
@@ -651,6 +653,7 @@ export async function createDockerContainer(
     })),
     mounts: cleanMounts,
     allow_bind_mounts: Boolean(payload.allow_bind_mounts || hasBinds),
+    ...(payload.allow_privileged_ports ? { allow_privileged_ports: true } : {}),
     ...(payload.network?.trim() ? { network: payload.network.trim() } : {}),
     ...(payload.extra_networks && payload.extra_networks.length > 0
       ? { extra_networks: payload.extra_networks }
@@ -670,6 +673,17 @@ export async function createDockerContainer(
     ...(payload.registry_id ? { registry_id: payload.registry_id } : {}),
   };
 
+  const hasPrivilegedPort = Boolean(
+    body.ports?.some(
+      (p) =>
+        typeof p.host_port === 'number' &&
+        p.host_port > 0 &&
+        p.host_port < PRIVILEGED_PORT_THRESHOLD,
+    ),
+  );
+  const requirePrivilegedCreate = Boolean(
+    hasBinds || payload.allow_bind_mounts || payload.allow_privileged_ports || hasPrivilegedPort,
+  );
   const cleanStepUp = sanitizeStepUpToken(stepUpToken);
   return apiClient.request<CreateContainerResult>('/api/v1/workloads/docker/containers', {
     method: 'POST',
@@ -679,11 +693,13 @@ export async function createDockerContainer(
     ...(opts.approvalRequestId?.trim()
       ? { approvalRequestId: opts.approvalRequestId.trim() }
       : {}),
-    ...(hasBinds
+    ...(requirePrivilegedCreate
       ? {
           stepUpAction: ACTION_DOCKER_CONTAINER_BIND_MOUNT,
           stepUpTargetId: `${payload.node_id}:${cleanName}`,
-          stepUpSummary: `Create Container with Bind Mounts (${cleanName})`,
+          stepUpSummary: hasBinds
+            ? `Create Container with Bind Mounts (${cleanName})`
+            : `Create Container with Privileged Ports (${cleanName})`,
         }
       : {}),
   });

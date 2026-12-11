@@ -71,7 +71,7 @@ async function handleCopy(): Promise<void> {
 <template>
   <button
     type="button"
-    class="inline-flex items-center justify-center gap-1 rounded-md border font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
+    class="relative inline-flex items-center justify-center gap-1 rounded-md border font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)]"
     :class="[
       sizeClass,
       copyState === 'copied'
@@ -86,6 +86,6 @@ async function handleCopy(): Promise<void> {
   >
     <BaseIcon :name="copyState === 'copied' ? 'check' : 'copy'" :size="iconSize" />
     <span v-if="label">{{ copyState === 'copied' ? 'Copied' : label }}</span>
-    <span class="sr-only" aria-live="polite">{{ liveMessage }}</span>
+    <span class="sr-only top-0 left-0" aria-live="polite">{{ liveMessage }}</span>
   </button>
 </template>

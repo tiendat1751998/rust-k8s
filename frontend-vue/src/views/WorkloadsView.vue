@@ -22,21 +22,13 @@ import { useAuthStore } from '@/stores/authStore';
 import { useAppStore } from '@/stores/appStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
-import FilterToolbar from '@/components/common/FilterToolbar.vue';
-import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CopyButton from '@/components/common/CopyButton.vue';
-import { PAGE_SELECT_UI } from '@/utils/selectUi';
-
-const pageSelectUi = { ...PAGE_SELECT_UI };
 import ScaleModal from '@/components/workloads/ScaleModal.vue';
 import K8sApplyYamlModal from '@/components/workloads/K8sApplyYamlModal.vue';
 import WorkloadInspectorDrawer, { DRAWER_TAB, type DrawerTab } from '@/components/workloads/WorkloadInspectorDrawer.vue';
-import K8sResourceExplorerPanel from '@/components/workloads/K8sResourceExplorerPanel.vue';
+import WorkloadsResourceTable, { WORKLOAD_RESOURCE_TAB, type WorkloadResourceTab } from '@/components/workloads/WorkloadsResourceTable.vue';
 import ContainerLogsModal from '@/components/workloads/ContainerLogsModal.vue';
 import DockerContainerStatsDrawer from '@/components/workloads/DockerContainerStatsDrawer.vue';
-import K8sZeroClusterCta from '@/components/workloads/K8sZeroClusterCta.vue';
 import CreateContainerModal from '@/components/workloads/CreateContainerModal.vue';
 import RecreateContainerModal from '@/components/workloads/RecreateContainerModal.vue';
 import ComposeStudioModal from '@/components/workloads/ComposeStudioModal.vue';
@@ -49,11 +41,10 @@ import StacksTab from '@/components/workloads/StacksTab.vue';
 import StackDeployModal from '@/components/workloads/StackDeployModal.vue';
 import VolumesNetworksTab, { type ResourceSubMode } from '@/components/workloads/VolumesNetworksTab.vue';
 import ImagesRegistriesTab, { type ImagesSubMode } from '@/components/workloads/ImagesRegistriesTab.vue';
-import { formatRelativeTime, isAbortError, runtimeBadgeClass, runtimeLabel, workloadKindLabel } from '@/utils/format';
+import { isAbortError } from '@/utils/format';
 
 type WorkloadsSection = 'workloads' | 'stacks' | 'resources' | 'images';
 type K8sSubView = 'resources' | 'helm' | 'topology' | 'rbac';
-type WorkloadsTab = 'deployments' | 'containers' | 'explorer';
 
 const WORKBENCH_SECTIONS: { id: WorkloadsSection; label: string }[] = [
   { id: 'workloads', label: 'Workloads' }, { id: 'stacks', label: 'Compose Stacks' },
@@ -62,16 +53,7 @@ const WORKBENCH_SECTIONS: { id: WorkloadsSection; label: string }[] = [
 const K8S_SUBVIEWS: { id: Exclude<K8sSubView, 'resources'>; label: string }[] = [
   { id: 'helm', label: 'Helm' }, { id: 'topology', label: 'Topology' }, { id: 'rbac', label: 'RBAC' },
 ];
-const MENU_UI = { content: 'z-[60] min-w-[160px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]' };
-const WORKLOAD_TAB = { DEPLOYMENTS: 'deployments', CONTAINERS: 'containers', EXPLORER: 'explorer' } as const;
-const STATUS_FILTER = { ALL: 'all', HEALTHY: 'healthy', STOPPED: 'stopped', DEGRADED: 'degraded' } as const;
-type WorkloadStatusFilter = (typeof STATUS_FILTER)[keyof typeof STATUS_FILTER];
-const STATUS_ITEMS = [
-  { value: STATUS_FILTER.ALL, label: 'All Statuses' },
-  { value: STATUS_FILTER.HEALTHY, label: 'Running' },
-  { value: STATUS_FILTER.STOPPED, label: 'Stopped / Pending' },
-  { value: STATUS_FILTER.DEGRADED, label: 'Degraded / Failed' },
-];
+const WORKLOAD_TAB = WORKLOAD_RESOURCE_TAB;
 
 function resolveInitialSection(sectionQuery: unknown, tabQuery: unknown): WorkloadsSection {
   if (sectionQuery === 'stacks' || sectionQuery === 'resources' || sectionQuery === 'images' || sectionQuery === 'workloads') {
@@ -108,7 +90,7 @@ const activeSection = ref<WorkloadsSection>(
 const k8sSubView = ref<K8sSubView>(
   resolveK8sSubView(route.query.k8s_view, route.query.section, route.query.tab),
 );
-const activeTab = ref<WorkloadsTab>(
+const activeTab = ref<WorkloadResourceTab>(
   route.query.tab === 'containers' || route.query.tab === 'explorer' ? route.query.tab : 'deployments',
 );
 const resourceSubMode = ref<ResourceSubMode>('volumes');
@@ -131,8 +113,6 @@ const stacksError = ref<string | null>(null);
 const registriesError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
 
-const search = ref('');
-const statusFilter = ref<WorkloadStatusFilter>(STATUS_FILTER.ALL);
 const scaleTarget = ref<WorkloadSummary | null>(null);
 const applyOpen = ref(false);
 const inspectTarget = ref<WorkloadSummary | null>(null);
@@ -154,7 +134,7 @@ const editingStack = ref<DockerStackDto | null>(null);
 const composeStudioOpen = ref(false);
 const composeStudioStack = ref<DockerStackDto | null>(null);
 const composeStudioTab = ref<'editor' | 'log'>('editor');
-const explorerPanelRef = ref<InstanceType<typeof K8sResourceExplorerPanel> | null>(null);
+const resourceTableRef = ref<InstanceType<typeof WorkloadsResourceTable> | null>(null);
 const resourcesTabRef = ref<InstanceType<typeof VolumesNetworksTab> | null>(null);
 const imagesTabRef = ref<InstanceType<typeof ImagesRegistriesTab> | null>(null);
 const helmTabRef = ref<InstanceType<typeof HelmReleasesTab> | null>(null);
@@ -164,16 +144,8 @@ const rbacTabRef = ref<InstanceType<typeof K8sRbacTab> | null>(null);
 let controller: AbortController | null = null;
 let loadEpoch = 0;
 
-const asWorkload = (row: Record<string, unknown>): WorkloadSummary => row as unknown as WorkloadSummary;
-const canScale = (w: WorkloadSummary): boolean =>
-  auth.isOperatorOrHigher && ((w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) || w.runtime === WORKLOAD_RUNTIME.SWARM);
-const canRestart = (w: WorkloadSummary): boolean =>
-  auth.isOperatorOrHigher && ((w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT) || w.runtime === WORKLOAD_RUNTIME.DOCKER);
-const canRollback = (w: WorkloadSummary): boolean =>
-  auth.isOperatorOrHigher && w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT;
 const canExec = (w: WorkloadSummary): boolean =>
   auth.isOperatorOrHigher && (w.runtime === WORKLOAD_RUNTIME.DOCKER || (w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.POD));
-const isDockerRow = (w: WorkloadSummary): boolean => w.runtime === WORKLOAD_RUNTIME.DOCKER;
 
 const logsRouteFor = (w: WorkloadSummary, container?: string) => ({
   path: '/logs',
@@ -225,13 +197,6 @@ async function selectK8sSubView(sub: K8sSubView): Promise<void> {
   await router.replace({ query: nextQuery });
 }
 
-const isContainerRunning = (w: WorkloadSummary): boolean =>
-  classifyWorkloadHealth(w.status) === WORKLOAD_HEALTH.RUNNING;
-
-const explorerStatusFilter = computed<'all' | 'healthy' | 'degraded'>(() =>
-  statusFilter.value === STATUS_FILTER.STOPPED ? STATUS_FILTER.ALL : statusFilter.value,
-);
-
 const deployments = computed(() => items.value.filter((w) => w.runtime === WORKLOAD_RUNTIME.K8S && w.kind === WORKLOAD_KIND.DEPLOYMENT));
 const containers = computed(() => items.value.filter((w) => w.runtime === WORKLOAD_RUNTIME.DOCKER || w.runtime === WORKLOAD_RUNTIME.SWARM));
 const explorerItems = computed(() => items.value.filter((w) => w.runtime === WORKLOAD_RUNTIME.K8S && w.kind !== WORKLOAD_KIND.DEPLOYMENT));
@@ -248,46 +213,16 @@ const hostNames = computed(() => {
   return map;
 });
 
-const dockerCapableAgentIds = computed(() => {
-  const set = new Set<string>();
-  for (const a of connectedAgents.value) {
-    if (a.docker_available) set.add(a.node_id);
-  }
-  return set;
-});
-
+const dockerCapableAgentIds = computed(() =>
+  new Set(connectedAgents.value.filter((a) => a.docker_available).map((a) => a.node_id)),
+);
 const dockerNodes = computed(() =>
   hosts.value.filter(
-    (h) =>
-      h.runtime_kind === 'docker' ||
-      h.runtime_kind === 'docker_swarm' ||
-      dockerCapableAgentIds.value.has(h.id),
+    (h) => h.runtime_kind === 'docker' || h.runtime_kind === 'docker_swarm' || dockerCapableAgentIds.value.has(h.id),
   ),
 );
-
 const requireFourEyes = computed(() => Boolean(workspaceSettings.value?.require_four_eyes));
-
-const visibleRows = computed(() => {
-  const pool = activeTab.value === WORKLOAD_TAB.DEPLOYMENTS ? deployments.value : containers.value;
-  const q = search.value.trim().toLowerCase();
-  const ns = app.selectedNamespace;
-  return pool.filter((w) => {
-    if (activeTab.value !== WORKLOAD_TAB.CONTAINERS && ns !== 'all' && w.namespace !== ns) return false;
-    const health = classifyWorkloadHealth(w.status);
-    if (statusFilter.value === STATUS_FILTER.HEALTHY && health !== WORKLOAD_HEALTH.RUNNING) return false;
-    if (statusFilter.value === STATUS_FILTER.STOPPED && health !== WORKLOAD_HEALTH.STOPPED) return false;
-    if (statusFilter.value === STATUS_FILTER.DEGRADED && health !== WORKLOAD_HEALTH.DEGRADED) return false;
-    return !q || w.name.toLowerCase().includes(q) || (w.image ?? '').toLowerCase().includes(q)
-      || (w.namespace ?? '').toLowerCase().includes(q) || (w.node_name ?? '').toLowerCase().includes(q);
-  });
-});
-
-const STACK_HEALTH = {
-  RUNNING: 'running',
-  FAILED: 'failed',
-  DEGRADED: 'degraded',
-} as const;
-
+const STACK_HEALTH = { RUNNING: 'running', FAILED: 'failed', DEGRADED: 'degraded' } as const;
 const NODE_ONLINE = 'online' as const;
 
 const summaryItems = computed<SummaryStripItem[]>(() => {
@@ -333,32 +268,6 @@ const tabs = computed(() => [
   { id: WORKLOAD_TAB.EXPLORER, label: 'Cluster Explorer', count: explorerLiveCount.value ?? explorerItems.value.length },
 ]);
 
-const activeColumns = computed<TableColumn[]>(() => {
-  if (activeTab.value === WORKLOAD_TAB.CONTAINERS) {
-    return [
-      { key: 'name', label: 'Container / Service', sortable: true },
-      { key: 'node_name', label: 'Host Node', mono: true, sortable: true },
-      { key: 'runtime', label: 'Runtime', sortable: true },
-      { key: 'status', label: 'State', sortable: true },
-      { key: 'image', label: 'Image', mono: true, sortable: true },
-      { key: 'actions', label: 'Actions', align: 'right' },
-    ];
-  }
-  return [
-    { key: 'name', label: 'Deployment', sortable: true },
-    { key: 'replicas_desired', label: 'Ready', align: 'right', mono: true, sortable: true },
-    { key: 'image', label: 'Image', mono: true, sortable: true },
-    { key: 'status', label: 'Status', sortable: true },
-    { key: 'created_at', label: 'Age', mono: true, sortable: true },
-    { key: 'actions', label: 'Actions', align: 'right' },
-  ];
-});
-
-const namespaceItems = computed(() => [
-  { value: 'all', label: 'All Namespaces' },
-  ...availableNamespaces.value.map((ns) => ({ value: ns, label: ns })),
-]);
-
 function selectWorkloadTab(tabId: string): void {
   userSelectedTab.value = true;
   if (tabId === WORKLOAD_TAB.DEPLOYMENTS || tabId === WORKLOAD_TAB.CONTAINERS || tabId === WORKLOAD_TAB.EXPLORER) {
@@ -387,47 +296,6 @@ function openDockerLogs(w: WorkloadSummary, live = false): void {
   logsLive.value = live;
   logsTarget.value = w;
 }
-
-function workloadMenuItems(w: WorkloadSummary) {
-  const menu: { label: string; icon: string; disabled?: boolean; onSelect: () => void }[] = [];
-  if (isDockerRow(w) && auth.isOperatorOrHigher) {
-    menu.push(
-      { label: 'Start', icon: 'lucide:play', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStart(w) },
-      { label: 'Stop', icon: 'lucide:square', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerStop(w) },
-      { label: 'Pause', icon: 'lucide:pause', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerPause(w, true) },
-      { label: 'Unpause', icon: 'lucide:play', disabled: dockerBusyId.value === w.id, onSelect: () => void handleDockerPause(w, false) },
-      { label: 'Recreate / Pull Latest', icon: 'lucide:refresh-cw', onSelect: () => { recreateTarget.value = w; } },
-    );
-  }
-  if (canScale(w)) {
-    menu.push({ label: 'Scale', icon: 'lucide:sliders-horizontal', onSelect: () => { scaleTarget.value = w; } });
-  }
-  if (canRestart(w)) {
-    menu.push({ label: 'Restart', icon: 'lucide:rotate-cw', onSelect: () => void handleRestart(w) });
-  }
-  if (canRollback(w)) {
-    menu.push({ label: 'Rollback', icon: 'lucide:undo-2', onSelect: () => void handleRollback(w) });
-  }
-  if (canExec(w)) {
-    menu.push({ label: 'Exec WS', icon: 'lucide:terminal', disabled: openingExecId.value === w.id, onSelect: () => void handleOpenExec(w) });
-  }
-  if (isDockerRow(w)) {
-    menu.push(
-      { label: 'Container Logs', icon: 'lucide:file-text', onSelect: () => openDockerLogs(w, false) },
-      { label: 'Live Logs (-f)', icon: 'lucide:terminal', onSelect: () => openDockerLogs(w, true) },
-      { label: 'Live Stats', icon: 'lucide:activity', onSelect: () => { statsTarget.value = w; } },
-    );
-  }
-  menu.push({ label: 'Logs', icon: 'lucide:scroll-text', onSelect: () => openPodLogsInspector(w) });
-  if (isDockerRow(w) && auth.isAdmin) {
-    menu.push({ label: 'Remove', icon: 'lucide:trash-2', onSelect: () => { removeTarget.value = w; } });
-  }
-  return [menu];
-}
-
-const showK8sUnconfigured = computed(
-  () => !loading.value && !errorMessage.value && !k8sConfigured.value && activeTab.value !== WORKLOAD_TAB.CONTAINERS,
-);
 
 const isRefreshing = computed(() =>
   activeSection.value === 'stacks'
@@ -466,15 +334,10 @@ async function loadAllWorkloads(): Promise<void> {
         : Promise.resolve(null),
     ]);
 
-    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) {
-      return;
-    }
+    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) return;
 
     if ('err' in wlRes) {
-      if (!isAbortError(wlRes.err)) {
-        errorMessage.value =
-          wlRes.err instanceof Error ? wlRes.err.message : 'Failed to load workloads.';
-      }
+      if (!isAbortError(wlRes.err)) errorMessage.value = wlRes.err instanceof Error ? wlRes.err.message : 'Failed to load workloads.';
     } else {
       k8sConfigured.value = Boolean(wlRes.data?.k8s_configured);
       items.value = Array.isArray(wlRes.data?.items) ? wlRes.data.items : [];
@@ -489,93 +352,63 @@ async function loadAllWorkloads(): Promise<void> {
     if (agentsRes?.data) connectedAgents.value = agentsRes.data;
     workspaceSettings.value = settingsRes?.data ?? null;
 
-    if (
-      !userSelectedTab.value &&
-      !route.query.tab &&
-      !route.query.section &&
-      !route.query.k8s_view &&
-      clusters.value.length === 0 &&
-      !k8sConfigured.value &&
-      containers.value.length > 0
-    ) {
+    if (!userSelectedTab.value && !route.query.tab && !route.query.section && !route.query.k8s_view && clusters.value.length === 0 && !k8sConfigured.value && containers.value.length > 0) {
       activeTab.value = WORKLOAD_TAB.CONTAINERS;
     }
 
     if ('err' in stacksRes) {
-      if (!isAbortError(stacksRes.err)) {
-        stacksError.value =
-          stacksRes.err instanceof Error ? stacksRes.err.message : 'Failed to load Compose stacks.';
-      }
+      if (!isAbortError(stacksRes.err)) stacksError.value = stacksRes.err instanceof Error ? stacksRes.err.message : 'Failed to load Compose stacks.';
     } else {
       stacks.value = Array.isArray(stacksRes.data) ? stacksRes.data : [];
     }
 
     if ('err' in regsRes) {
-      if (!isAbortError(regsRes.err)) {
-        registriesError.value =
-          regsRes.err instanceof Error
-            ? regsRes.err.message
-            : 'Failed to load container registries.';
-      }
+      if (!isAbortError(regsRes.err)) registriesError.value = regsRes.err instanceof Error ? regsRes.err.message : 'Failed to load container registries.';
     } else {
       registries.value = Array.isArray(regsRes.data) ? regsRes.data : [];
     }
   } finally {
-    if (epoch === loadEpoch) {
-      loading.value = false;
-      stacksLoading.value = false;
-      registriesLoading.value = false;
-    }
+    if (epoch === loadEpoch) { loading.value = false; stacksLoading.value = false; registriesLoading.value = false; }
   }
 }
 
-async function refreshRegistriesOnly(): Promise<void> {
+async function refreshScopedList<T>(
+  fetcher: (signal?: AbortSignal) => Promise<{ data: T[] }>,
+  target: typeof stacks | typeof registries,
+  loadingFlag: typeof stacksLoading,
+  errorFlag: typeof stacksError,
+  fallbackMsg: string,
+): Promise<void> {
   const wsAtStart = auth.workspaceId;
   const epochAtStart = loadEpoch;
-  registriesLoading.value = true;
-  registriesError.value = null;
+  loadingFlag.value = true;
+  errorFlag.value = null;
   try {
-    const res = await listRegistries({ limit: 100 }, controller?.signal);
+    const res = await fetcher(controller?.signal);
     if (auth.workspaceId !== wsAtStart || loadEpoch !== epochAtStart) return;
-    registries.value = Array.isArray(res.data) ? res.data : [];
+    (target.value as T[]) = Array.isArray(res.data) ? res.data : [];
   } catch (err) {
     if (!isAbortError(err) && auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
-      registriesError.value =
-        err instanceof Error ? err.message : 'Failed to load container registries.';
+      errorFlag.value = err instanceof Error ? err.message : fallbackMsg;
     }
   } finally {
-    if (auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
-      registriesLoading.value = false;
-    }
+    if (auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) loadingFlag.value = false;
   }
 }
 
-async function refreshStacksOnly(): Promise<void> {
-  const wsAtStart = auth.workspaceId;
-  const epochAtStart = loadEpoch;
-  stacksLoading.value = true;
-  stacksError.value = null;
-  try {
-    const res = await listDockerStacks({ limit: 100 }, controller?.signal);
-    if (auth.workspaceId !== wsAtStart || loadEpoch !== epochAtStart) return;
-    stacks.value = Array.isArray(res.data) ? res.data : [];
-  } catch (err) {
-    if (!isAbortError(err) && auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
-      stacksError.value = err instanceof Error ? err.message : 'Failed to load Compose stacks.';
-    }
-  } finally {
-    if (auth.workspaceId === wsAtStart && loadEpoch === epochAtStart) {
-      stacksLoading.value = false;
-    }
-  }
-}
+const refreshRegistriesOnly = (): Promise<void> =>
+  refreshScopedList((sig) => listRegistries({ limit: 100 }, sig), registries, registriesLoading, registriesError, 'Failed to load container registries.');
+const refreshStacksOnly = (): Promise<void> =>
+  refreshScopedList((sig) => listDockerStacks({ limit: 100 }, sig), stacks, stacksLoading, stacksError, 'Failed to load Compose stacks.');
 
 function handleRefreshActive(): void {
   if (activeSection.value === 'workloads') {
     if (k8sSubView.value === 'helm') return void helmTabRef.value?.refresh();
     if (k8sSubView.value === 'topology') return void topoTabRef.value?.refresh();
     if (k8sSubView.value === 'rbac') return void rbacTabRef.value?.refresh();
-    if (k8sSubView.value === 'resources' && activeTab.value === WORKLOAD_TAB.EXPLORER && explorerPanelRef.value) return void explorerPanelRef.value.refresh();
+    if (k8sSubView.value === 'resources' && activeTab.value === WORKLOAD_TAB.EXPLORER && resourceTableRef.value?.hasExplorerRef()) {
+      return void resourceTableRef.value.refreshExplorer();
+    }
   }
   if (activeSection.value === 'resources') return void resourcesTabRef.value?.refresh();
   if (activeSection.value === 'images' && imagesSubMode.value === 'images') return void imagesTabRef.value?.refreshImages();
@@ -665,9 +498,12 @@ async function runDockerContainerOp(w: WorkloadSummary, verb: string, fn: (cid: 
 const handleDockerStart = (w: WorkloadSummary) => runDockerContainerOp(w, 'Started', (cid) => startDockerContainer(cid));
 const handleDockerStop = (w: WorkloadSummary) => runDockerContainerOp(w, 'Stopped', (cid) => stopDockerContainer(cid));
 const handleDockerPause = (w: WorkloadSummary, pause: boolean) =>
-  runDockerContainerOp(w, pause ? 'Paused' : 'Unpaused', (cid) =>
-    pause ? pauseDockerContainer(cid, w.node_id ?? undefined) : unpauseDockerContainer(cid, w.node_id ?? undefined),
-  );
+  runDockerContainerOp(w, pause ? 'Paused' : 'Unpaused', () => {
+    const rawId = extractRawWorkloadId(w);
+    return pause
+      ? pauseDockerContainer(rawId, w.node_id ?? undefined)
+      : unpauseDockerContainer(rawId, w.node_id ?? undefined);
+  });
 
 const CLUSTER_KIND_ENUM = { KUBERNETES: 'kubernetes' } as const;
 const CLUSTER_HEALTH_ENUM = { HEALTHY: 'healthy' } as const;
@@ -742,36 +578,16 @@ watch(
     loadEpoch += 1;
     controller?.abort();
     k8sConfigured.value = false;
-    items.value = [];
-    hosts.value = [];
-    clusters.value = [];
-    connectedAgents.value = [];
-    stacks.value = [];
-    registries.value = [];
-    workspaceSettings.value = null;
-    actionNotice.value = null;
-    errorMessage.value = null;
-    stacksError.value = null;
-    registriesError.value = null;
-    scaleTarget.value = null;
-    applyOpen.value = false;
-    inspectTarget.value = null;
-    inspectContainer.value = undefined;
-    inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
-    userSelectedTab.value = false;
-    logsTarget.value = null;
-    logsLive.value = false;
-    statsTarget.value = null;
-    removeTarget.value = null;
-    createContainerOpen.value = false;
-    recreateTarget.value = null;
-    kubeSysExecTarget.value = null;
-    resetExecState();
-    explorerLiveCount.value = null;
-    stackDeployOpen.value = false;
-    editingStack.value = null;
-    composeStudioOpen.value = false;
-    composeStudioStack.value = null;
+    items.value = []; hosts.value = []; clusters.value = []; connectedAgents.value = [];
+    stacks.value = []; registries.value = []; workspaceSettings.value = null;
+    actionNotice.value = null; errorMessage.value = null; stacksError.value = null; registriesError.value = null;
+    scaleTarget.value = null; applyOpen.value = false; inspectTarget.value = null;
+    inspectContainer.value = undefined; inspectInitialTab.value = DRAWER_TAB.OVERVIEW;
+    userSelectedTab.value = false; logsTarget.value = null; logsLive.value = false;
+    statsTarget.value = null; removeTarget.value = null; createContainerOpen.value = false;
+    recreateTarget.value = null; kubeSysExecTarget.value = null; resetExecState();
+    explorerLiveCount.value = null; stackDeployOpen.value = false; editingStack.value = null;
+    composeStudioOpen.value = false; composeStudioStack.value = null;
     void loadAllWorkloads();
   },
 );
@@ -881,168 +697,43 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <template v-if="k8sSubView === 'resources'">
-        <FilterToolbar v-model:search="search" search-placeholder="Search workloads, images, namespaces...">
-          <template #filters>
-            <USelectMenu
-              v-if="activeTab !== WORKLOAD_TAB.CONTAINERS"
-              v-model="app.selectedNamespace"
-              :items="namespaceItems"
-              value-key="value"
-              label-key="label"
-              :search-input="availableNamespaces.length > 5"
-              size="sm"
-              color="neutral"
-              variant="outline"
-              aria-label="Namespace filter"
-              data-testid="wl-namespace-filter"
-              :ui="pageSelectUi"
-            />
-            <USelectMenu
-              v-model="statusFilter"
-              :items="STATUS_ITEMS"
-              value-key="value"
-              label-key="label"
-              :search-input="false"
-              size="sm"
-              color="neutral"
-              variant="outline"
-              aria-label="Status filter"
-              data-testid="wl-status-filter"
-              :ui="pageSelectUi"
-            />
-          </template>
-        </FilterToolbar>
-
-        <K8sZeroClusterCta v-if="showK8sUnconfigured" icon="server" />
-
-        <div
-          v-else-if="loading && activeTab === WORKLOAD_TAB.EXPLORER"
-          class="card flex flex-col gap-3 p-4"
-          aria-busy="true"
-          data-testid="wl-explorer-loading"
-        >
-          <USkeleton
-            v-for="n in 4"
-            :key="n"
-            role="status"
-            aria-label="Loading cluster explorer"
-            class="h-8 w-full rounded-md bg-[var(--bg-tonal-subtle)]"
-          />
-        </div>
-
-        <K8sResourceExplorerPanel
-          v-else-if="!loading && k8sConfigured && activeTab === WORKLOAD_TAB.EXPLORER"
-          ref="explorerPanelRef"
-          :cluster-id="app.selectedClusterId"
-          :namespace="app.selectedNamespace"
-          :search="search"
-          :status-filter="explorerStatusFilter"
-          :fallback-items="explorerItems"
-          :is-admin="auth.isAdmin"
-          :is-operator-or-higher="auth.isOperatorOrHigher"
-          :require-four-eyes="requireFourEyes"
-          :workspace-id="auth.workspaceId"
-          @inspect="openWorkloadInspector($event)"
-          @open-exec="(w, c) => void handleOpenExec(w, c)"
-          @open-logs="(w, c) => openPodLogsInspector(w, c)"
-          @notice="actionNotice = $event"
-          @error="errorMessage = $event"
-          @count-change="explorerLiveCount = $event"
-        />
-
-        <OperationalTable v-else :columns="activeColumns" :rows="(visibleRows as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No workloads found" empty-description="Attach a Kubernetes cluster or Docker host." @retry="loadAllWorkloads">
-          <template #empty-actions>
-            <router-link to="/hosts" class="btn btn-secondary btn-sm">Go to Nodes &amp; Clusters</router-link>
-          </template>
-          <template #cell-name="{ row }">
-            <div class="wl-name-cell">
-              <div class="wl-id-row">
-                <span class="font-semibold workload-name" :title="asWorkload(row).name">{{ asWorkload(row).name }}</span>
-                <CopyButton :value="asWorkload(row).name" size="xs" aria-label="Copy workload name" />
-              </div>
-              <span v-if="asWorkload(row).namespace" class="sub-ns font-mono">{{ asWorkload(row).namespace }}</span>
-            </div>
-          </template>
-          <template #cell-kind="{ row }"><span class="badge badge-k8s">{{ workloadKindLabel(asWorkload(row).kind) }}</span></template>
-          <template #cell-runtime="{ row }"><span class="badge" :class="runtimeBadgeClass(asWorkload(row).runtime)">{{ runtimeLabel(asWorkload(row).runtime) }}</span></template>
-          <template #cell-replicas_desired="{ row }">
-            {{ asWorkload(row).replicas_desired !== null ? `${asWorkload(row).replicas_ready ?? 0} / ${asWorkload(row).replicas_desired}` : '--' }}
-          </template>
-          <template #cell-image="{ row }">
-            <div class="wl-id-row">
-              <span class="truncate img-col image-text" :title="asWorkload(row).image ?? undefined">{{ asWorkload(row).image ?? '--' }}</span>
-              <CopyButton v-if="asWorkload(row).image" :value="asWorkload(row).image!" size="xs" aria-label="Copy container image" />
-            </div>
-          </template>
-          <template #cell-status="{ row }"><StatusDot :status="asWorkload(row).status" /></template>
-          <template #cell-created_at="{ row }">{{ formatRelativeTime(asWorkload(row).created_at) }}</template>
-          <template #cell-actions="{ row }">
-            <div class="row-actions docker-compact-actions">
-              <template v-if="isDockerRow(asWorkload(row)) && auth.isOperatorOrHigher">
-                <button
-                  v-if="isContainerRunning(asWorkload(row))"
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  :data-testid="`docker-stop-btn-${extractRawWorkloadId(asWorkload(row))}`"
-                  :disabled="dockerBusyId === asWorkload(row).id"
-                  @click="handleDockerStop(asWorkload(row))"
-                >
-                  Stop
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  :data-testid="`docker-start-btn-${extractRawWorkloadId(asWorkload(row))}`"
-                  :disabled="dockerBusyId === asWorkload(row).id"
-                  @click="handleDockerStart(asWorkload(row))"
-                >
-                  Start
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs"
-                  :data-testid="`docker-exec-btn-${extractRawWorkloadId(asWorkload(row))}`"
-                  :disabled="openingExecId === asWorkload(row).id"
-                  @click="handleOpenExec(asWorkload(row))"
-                >
-                  Shell
-                </button>
-              </template>
-              <button type="button" class="btn btn-secondary btn-xs" @click="openWorkloadInspector(asWorkload(row))">Inspect</button>
-              <UDropdownMenu
-                :items="workloadMenuItems(asWorkload(row))"
-                :content="{ align: 'end', sideOffset: 6 }"
-                :ui="MENU_UI"
-              >
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-xs icon-btn"
-                  :aria-label="`Actions for ${asWorkload(row).name}`"
-                  :data-testid="`wl-actions-menu-${asWorkload(row).id}`"
-                >
-                  <BaseIcon name="lucide:more-vertical" :size="14" />
-                </button>
-              </UDropdownMenu>
-            </div>
-          </template>
-          <template #mobile-card="{ row }">
-            <div class="m-head"><span class="font-semibold truncate" :title="asWorkload(row).name">{{ asWorkload(row).name }}</span><StatusDot :status="asWorkload(row).status" /></div>
-            <div class="m-meta font-mono">
-              <span>{{ asWorkload(row).namespace || asWorkload(row).node_name || runtimeLabel(asWorkload(row).runtime) }}</span>
-              <span v-if="asWorkload(row).replicas_desired !== null">{{ asWorkload(row).replicas_ready ?? 0 }} / {{ asWorkload(row).replicas_desired }}</span>
-            </div>
-            <div class="row-actions mobile-card-actions">
-              <button type="button" class="btn btn-secondary btn-xs" @click="openWorkloadInspector(asWorkload(row))">Inspect</button>
-              <button v-if="canScale(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" @click="scaleTarget = asWorkload(row)">Scale</button>
-              <button v-if="canExec(asWorkload(row))" type="button" class="btn btn-secondary btn-xs" :disabled="openingExecId === asWorkload(row).id" @click="handleOpenExec(asWorkload(row))">{{ isDockerRow(asWorkload(row)) ? 'Shell' : 'Exec' }}</button>
-              <button v-if="isDockerRow(asWorkload(row)) && auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="recreateTarget = asWorkload(row)">Recreate</button>
-              <router-link :to="logsRouteFor(asWorkload(row))" class="btn btn-ghost btn-xs">Logs</router-link>
-            </div>
-          </template>
-        </OperationalTable>
-      </template>
+      <WorkloadsResourceTable
+        v-if="k8sSubView === 'resources'"
+        ref="resourceTableRef"
+        v-model:selectedNamespace="app.selectedNamespace"
+        :active-tab="activeTab"
+        :deployments="deployments"
+        :containers="containers"
+        :explorer-items="explorerItems"
+        :available-namespaces="availableNamespaces"
+        :selected-cluster-id="app.selectedClusterId"
+        :k8s-configured="k8sConfigured"
+        :loading="loading"
+        :error-message="errorMessage"
+        :is-admin="auth.isAdmin"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        :require-four-eyes="requireFourEyes"
+        :workspace-id="auth.workspaceId"
+        :docker-busy-id="dockerBusyId"
+        :opening-exec-id="openingExecId"
+        @retry="loadAllWorkloads"
+        @inspect="openWorkloadInspector($event)"
+        @scale="scaleTarget = $event"
+        @restart="void handleRestart($event)"
+        @rollback="void handleRollback($event)"
+        @open-exec="(w, c) => void handleOpenExec(w, c)"
+        @open-pod-logs="(w, c) => openPodLogsInspector(w, c)"
+        @open-docker-logs="(w, live) => openDockerLogs(w, live)"
+        @open-docker-stats="statsTarget = $event"
+        @docker-start="void handleDockerStart($event)"
+        @docker-stop="void handleDockerStop($event)"
+        @docker-pause="(w, pause) => void handleDockerPause(w, pause)"
+        @docker-recreate="recreateTarget = $event"
+        @docker-remove="removeTarget = $event"
+        @notice="actionNotice = $event"
+        @error="errorMessage = $event"
+        @explorer-count-change="explorerLiveCount = $event"
+      />
 
       <HelmReleasesTab
         v-else-if="k8sSubView === 'helm'"
@@ -1155,23 +846,8 @@ onUnmounted(() => {
 .subbar-tab:hover { color: var(--text-primary); background-color: var(--bg-tonal-subtle); }
 .subbar-tab[aria-selected='true'], .subbar-tab.is-active { color: var(--text-primary); background-color: var(--surface-2); border-color: var(--color-border-subtle); box-shadow: var(--shadow-card-specular); font-weight: 600; }
 .subbar-sep { width: 1px; height: 18px; background-color: var(--color-border-subtle); }
-.docker-compact-actions { max-width: 240px; }
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
-.wl-name-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.wl-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
-.wl-id-row :deep(button) { flex-shrink: 0; }
-.sub-ns { font-size: 11px; color: var(--text-muted); }
-.workload-name { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
-.img-col, .image-text { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
-@media (min-width: 1600px) {
-  .workload-name { max-width: 280px; }
-  .img-col, .image-text { max-width: 300px; }
-}
-.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }
-.mobile-card-actions { flex-wrap: wrap; justify-content: flex-start; }
-.m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
 @media (max-width: 767.98px) {
   .subbar-sep { display: none; }
   .subbar-tab { height: 44px; min-height: 44px; }

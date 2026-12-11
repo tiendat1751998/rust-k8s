@@ -6,7 +6,7 @@ import {
   unpauseDockerContainer,
   type ContainerLiveStatsDto,
 } from '@/api/dockerOps';
-import { dockerCompositeContainerId, type WorkloadSummary } from '@/api/workloads';
+import { extractRawWorkloadId, type WorkloadSummary } from '@/api/workloads';
 import { useAuthStore } from '@/stores/authStore';
 import BaseIcon from '@/components/common/BaseIcon.vue';
 import SlideOverDrawer from '@/components/common/SlideOverDrawer.vue';
@@ -41,8 +41,8 @@ let fetchController: AbortController | null = null;
 let actionController: AbortController | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-const compositeId = computed(() =>
-  props.workload ? dockerCompositeContainerId(props.workload) : '',
+const rawContainerId = computed(() =>
+  props.workload ? extractRawWorkloadId(props.workload) : '',
 );
 
 const effectiveState = computed(() =>
@@ -78,7 +78,7 @@ function startPolling(): void {
 }
 
 async function loadStats(): Promise<void> {
-  if (!props.open || !props.workload || !compositeId.value) return;
+  if (!props.open || !props.workload || !rawContainerId.value) return;
   fetchController?.abort();
   const ctrl = new AbortController();
   fetchController = ctrl;
@@ -86,7 +86,7 @@ async function loadStats(): Promise<void> {
   errorMessage.value = null;
   try {
     const res = await fetchDockerContainerStats(
-      compositeId.value,
+      rawContainerId.value,
       props.workload.node_id ?? undefined,
       ctrl.signal,
     );
@@ -104,7 +104,7 @@ async function loadStats(): Promise<void> {
 }
 
 async function handlePauseToggle(pause: boolean): Promise<void> {
-  if (!props.canOperate || actionBusy.value || !props.workload || !compositeId.value) return;
+  if (!props.canOperate || actionBusy.value || !props.workload || !rawContainerId.value) return;
   actionController?.abort();
   const ctrl = new AbortController();
   actionController = ctrl;
@@ -113,8 +113,8 @@ async function handlePauseToggle(pause: boolean): Promise<void> {
   actionNotice.value = null;
   try {
     const res = pause
-      ? await pauseDockerContainer(compositeId.value, props.workload.node_id ?? undefined, ctrl.signal)
-      : await unpauseDockerContainer(compositeId.value, props.workload.node_id ?? undefined, ctrl.signal);
+      ? await pauseDockerContainer(rawContainerId.value, props.workload.node_id ?? undefined, ctrl.signal)
+      : await unpauseDockerContainer(rawContainerId.value, props.workload.node_id ?? undefined, ctrl.signal);
     if (actionController !== ctrl || ctrl.signal.aborted) return;
     actionNotice.value = pause
       ? `Container paused (status: ${res.data.status}).`
@@ -241,7 +241,7 @@ onUnmounted(() => {
 
       <div v-if="errorMessage" class="alert-banner" role="alert" data-testid="container-stats-error">
         <BaseIcon name="alert-circle" :size="15" />
-        <span class="flex-1">{{ errorMessage }}</span>
+        <span class="stats-error-copy">{{ errorMessage }}</span>
         <button type="button" class="btn btn-secondary btn-xs" @click="loadStats">Retry</button>
       </div>
 
@@ -315,6 +315,7 @@ onUnmounted(() => {
 .stats-state-group, .stats-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .poll-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 .notice-banner { padding: 8px 12px; border-radius: var(--rounded-md); background: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); color: var(--text-primary); }
+.stats-error-copy { flex: 1; min-width: 0; word-break: break-all; overflow-wrap: anywhere; }
 .stats-skeleton { display: flex; flex-direction: column; gap: 10px; }
 .metric-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: var(--rounded-md); border: 1px solid var(--color-border-subtle); background: var(--surface-1); }
 .metric-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

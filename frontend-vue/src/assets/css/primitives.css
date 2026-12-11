@@ -820,6 +820,7 @@
 
   /* Operational Table (Unified hairline data plane, 36px mono header, 52px rows) */
   .table-scroll-wrapper {
+    position: relative;
     width: 100%;
     max-width: 100%;
     overflow-x: auto;

@@ -3,22 +3,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { APPROVAL_STATUS, computeCanonicalSha256Hex, listApprovals } from '@/api/approvals';
 import {
-  buildHostPtyApprovalPayload,
-  deleteCluster,
-  deleteHost,
-  drainHost,
-  listClusters,
-  listHosts,
-  testCluster,
-  type ClusterSummaryDto,
-  type HostSummaryDto,
+  buildHostPtyApprovalPayload, deleteCluster, deleteHost, drainHost, listClusters, listHosts, testCluster,
+  type ClusterSummaryDto, type HostSummaryDto,
 } from '@/api/hosts';
-import {
-  deletePgHaCluster,
-  inspectPgHaCluster,
-  listPgHaClusters,
-  type PgHaClusterDto,
-} from '@/api/pgHa';
+import { deletePgHaCluster, inspectPgHaCluster, listPgHaClusters, type PgHaClusterDto } from '@/api/pgHa';
 import { fetchOverviewMetrics, type NodeMetricsSummary, type OverviewMetricsResponse } from '@/api/telemetry';
 import { getWorkspaceSettings } from '@/api/settings';
 import { apiClient, requireWorkspaceId } from '@/api/client';
@@ -27,13 +15,11 @@ import { useAppStore } from '@/stores/appStore';
 import { useTerminalStore, type ReconnectSessionResult } from '@/stores/terminalStore';
 import PageHeader from '@/components/common/PageHeader.vue';
 import CompactSummaryStrip, { type SummaryStripItem } from '@/components/common/CompactSummaryStrip.vue';
-import MetricBar from '@/components/common/MetricBar.vue';
 import UnderlineTabs from '@/components/common/UnderlineTabs.vue';
 import FilterToolbar from '@/components/common/FilterToolbar.vue';
-import OperationalTable, { type TableColumn } from '@/components/common/OperationalTable.vue';
-import StatusDot from '@/components/common/StatusDot.vue';
 import BaseIcon from '@/components/common/BaseIcon.vue';
-import CopyButton from '@/components/common/CopyButton.vue';
+import HostsInventoryTable, { type HostInventoryRow } from '@/components/hosts/HostsInventoryTable.vue';
+import ClustersInventoryTable from '@/components/hosts/ClustersInventoryTable.vue';
 import EnrollAgentModal from '@/components/hosts/EnrollAgentModal.vue';
 import ClusterModal from '@/components/hosts/ClusterModal.vue';
 import HostDetailDrawer from '@/components/hosts/HostDetailDrawer.vue';
@@ -50,51 +36,20 @@ import HostFileManagerPanel from '@/components/hosts/HostFileManagerPanel.vue';
 import HostSysOpsPanel from '@/components/hosts/sysops/HostSysOpsPanel.vue';
 import ClusterDoctorTab from '@/components/hosts/ClusterDoctorTab.vue';
 import { DEFAULT_SYSTEMD_UNITS, type RescueModalTarget } from '@/api/k8sRescue';
-import {
-  buildWsUrl,
-  computeRatioPct,
-  formatMemoryPair,
-  formatPct,
-  formatRelativeTime,
-  formatRttMs,
-  isAbortError,
-  runtimeBadgeClass,
-  runtimeLabel,
-} from '@/utils/format';
+import { buildWsUrl, computeRatioPct, formatMemoryPair, formatPct, formatRttMs, isAbortError, runtimeLabel } from '@/utils/format';
 import { PAGE_SELECT_UI } from '@/utils/selectUi';
 
 const pageSelectUi = { ...PAGE_SELECT_UI };
 
 const HOSTS_TAB = {
-  HOSTS: 'hosts',
-  CLUSTERS: 'clusters',
-  FILES: 'files',
-  DRIFT: 'drift',
-  PG_HA: 'pg-ha',
-  DOCTOR: 'doctor',
-  SYSOPS: 'sysops',
+  HOSTS: 'hosts', CLUSTERS: 'clusters', FILES: 'files', DRIFT: 'drift',
+  PG_HA: 'pg-ha', DOCTOR: 'doctor', SYSOPS: 'sysops',
 } as const;
-
 type HostsTab = (typeof HOSTS_TAB)[keyof typeof HOSTS_TAB];
 
-const HOST_STATE = {
-  ALL: 'all',
-  ONLINE: 'online',
-  DEGRADED: 'degraded',
-  OFFLINE: 'offline',
-} as const;
-
+const HOST_STATE = { ALL: 'all', ONLINE: 'online', DEGRADED: 'degraded', OFFLINE: 'offline' } as const;
 const RUNTIME_KIND = {
-  ALL: 'all',
-  BARE_METAL: 'bare_metal',
-  DOCKER: 'docker',
-  DOCKER_SWARM: 'docker_swarm',
-  KUBERNETES: 'kubernetes',
-} as const;
-
-const CLUSTER_MODE = {
-  DIRECT: 'direct',
-  AGENT_TUNNEL: 'agent_tunnel',
+  ALL: 'all', BARE_METAL: 'bare_metal', DOCKER: 'docker', DOCKER_SWARM: 'docker_swarm', KUBERNETES: 'kubernetes',
 } as const;
 
 const RUNTIME_FILTER_ITEMS = [
@@ -104,17 +59,12 @@ const RUNTIME_FILTER_ITEMS = [
   { value: RUNTIME_KIND.DOCKER_SWARM, label: 'Swarm' },
   { value: RUNTIME_KIND.KUBERNETES, label: 'Kubernetes' },
 ];
-
 const STATUS_FILTER_ITEMS = [
   { value: HOST_STATE.ALL, label: 'All Statuses' },
   { value: HOST_STATE.ONLINE, label: 'Online' },
   { value: HOST_STATE.DEGRADED, label: 'Degraded' },
   { value: HOST_STATE.OFFLINE, label: 'Offline' },
 ];
-
-const MENU_UI = {
-  content: 'z-[60] min-w-[165px] bg-[var(--bg-elevated)] border border-[var(--color-border-strong)] shadow-[var(--shadow-elevated)]',
-};
 
 function normalizeHostsTab(raw: unknown): HostsTab {
   if (raw === HOSTS_TAB.CLUSTERS) return HOSTS_TAB.CLUSTERS;
@@ -225,9 +175,7 @@ const metricsByNode = computed(() => {
   return map;
 });
 
-type HostRow = HostSummaryDto & { cpu_pct: number | null };
-
-const filteredHosts = computed<HostRow[]>(() => {
+const filteredHosts = computed<HostInventoryRow[]>(() => {
   const q = search.value.trim().toLowerCase();
   return hosts.value
     .filter((h) => {
@@ -281,122 +229,23 @@ const tabs = computed(() => [
   { id: HOSTS_TAB.SYSOPS, label: 'System Ops' },
 ]);
 
-const hostColumns: TableColumn[] = [
-  { key: 'hostname', label: 'Host / Agent', sortable: true },
-  { key: 'tunnel_connected', label: 'Tunnel Endpoint', sortable: true },
-  { key: 'status', label: 'Status', sortable: true },
-  { key: 'runtime_kind', label: 'Runtime', sortable: true },
-  { key: 'cpu_pct', label: 'CPU / Mem', mono: true, sortable: true },
-  { key: 'tunnel_rtt_ms', label: 'RTT / Checked', mono: true, sortable: true },
-  { key: 'actions', label: 'Actions', align: 'right' },
-];
-
-const clusterColumns: TableColumn[] = [
-  { key: 'name', label: 'Cluster Name', sortable: true },
-  { key: 'kind', label: 'Kind', sortable: true },
-  { key: 'connection_mode', label: 'Transport', sortable: true },
-  { key: 'api_endpoint', label: 'API Endpoint', mono: true, sortable: true },
-  { key: 'status', label: 'Status', sortable: true },
-  { key: 'checked_at', label: 'Checked At', mono: true, sortable: true },
-  { key: 'actions', label: 'Actions', align: 'right' },
-];
-
 const hostNamesById = computed(() => {
   const map = new Map<string, string>();
   for (const h of hosts.value) map.set(h.id, h.hostname);
   return map;
 });
 
-const asHost = (row: Record<string, unknown>): HostSummaryDto => row as unknown as HostSummaryDto;
-const asCluster = (row: Record<string, unknown>): ClusterSummaryDto => row as unknown as ClusterSummaryDto;
+const hasActiveHostFilters = computed(
+  () => Boolean(search.value) || runtimeFilter.value !== RUNTIME_KIND.ALL || statusFilter.value !== HOST_STATE.ALL,
+);
 
-const CLUSTER_KIND_LABELS: Record<string, string> = {
-  kubernetes: 'Kubernetes',
-  docker_swarm: 'Swarm',
-};
-
-const AUTH_MODE_LABELS: Record<string, string> = {
-  kubeconfig: 'Kubeconfig',
-  in_cluster_sa: 'In-Cluster SA',
-  eks_iam: 'AWS EKS IAM',
-};
-
-function clusterKindLabel(kind: string): string {
-  return CLUSTER_KIND_LABELS[kind] ?? kind;
-}
-
-function clusterConnectionModeLabel(mode?: string): string {
-  return mode === CLUSTER_MODE.AGENT_TUNNEL ? 'Tunnel Relay' : 'Direct API';
-}
-
-function clusterAuthModeLabel(mode?: string): string {
-  return AUTH_MODE_LABELS[mode ?? ''] ?? 'Kubeconfig';
-}
-
-function relayLabelForCluster(c: ClusterSummaryDto): string | null {
-  if ((c.connection_mode ?? CLUSTER_MODE.DIRECT) !== CLUSTER_MODE.AGENT_TUNNEL) return null;
-  if (!c.relay_node_id) return 'Unassigned Relay';
-  return hostNamesById.value.get(c.relay_node_id) ?? `node:${c.relay_node_id.slice(0, 8)}`;
-}
-
-function openCreateClusterModal(): void {
-  editingCluster.value = null;
-  clusterModalOpen.value = true;
-}
-
-function openEditClusterModal(cluster: ClusterSummaryDto): void {
-  editingCluster.value = cluster;
-  clusterModalOpen.value = true;
-}
-
-function openCreatePgHaModal(): void {
-  editingPgHaCluster.value = null;
-  pgHaModalOpen.value = true;
-}
-
-function openEditPgHaModal(cluster: PgHaClusterDto): void {
-  editingPgHaCluster.value = cluster;
-  pgHaModalOpen.value = true;
-}
-
-function hostMetricSnapshot(host: HostSummaryDto): NodeMetricsSummary | null {
-  if (host.status === HOST_STATE.OFFLINE) return null;
-  return metricsByNode.value.get(host.id) ?? null;
-}
-
-function hostCpuValue(host: HostSummaryDto): number | null {
-  return hostMetricSnapshot(host)?.cpu_pct ?? null;
-}
-
-function hostMemValue(host: HostSummaryDto): number | null {
-  const m = hostMetricSnapshot(host);
-  return m ? computeRatioPct(m.mem_used_bytes, m.mem_total_bytes) : null;
-}
-
-function hostDiskValue(host: HostSummaryDto): number | null {
-  const m = hostMetricSnapshot(host);
-  return m ? computeRatioPct(m.disk_used_bytes, m.disk_total_bytes) : null;
-}
-
-function formatHostMemPair(host: HostSummaryDto): string {
-  const m = hostMetricSnapshot(host);
-  return m ? formatMemoryPair(m.mem_used_bytes, m.mem_total_bytes) : '--';
-}
-
-function formatHostCpuMem(host: HostSummaryDto): string {
-  const m = hostMetricSnapshot(host);
-  if (!m || m.cpu_pct === null) return '--';
-  return `${formatPct(m.cpu_pct)} · ${formatMemoryPair(m.mem_used_bytes, m.mem_total_bytes)}`;
-}
-
-function isHostPtyAvailable(host: HostSummaryDto): boolean {
-  return Boolean(host.host_shell_enabled || (host.agent_shell_enabled && auth.canBypassFourEyes));
-}
-
-function ptyDisabledTooltip(host: HostSummaryDto): string | undefined {
-  if (!isHostPtyAvailable(host)) return 'Host PTY disabled on node (AGENT_ENABLE_HOST_SHELL=false)';
-  return auth.isAdmin ? undefined : 'Admin role required for Host PTY';
-}
+const clearHostFilters = (): void => { search.value = ''; runtimeFilter.value = RUNTIME_KIND.ALL; statusFilter.value = HOST_STATE.ALL; };
+const openCreateClusterModal = (): void => { editingCluster.value = null; clusterModalOpen.value = true; };
+const openEditClusterModal = (cluster: ClusterSummaryDto): void => { editingCluster.value = cluster; clusterModalOpen.value = true; };
+const openCreatePgHaModal = (): void => { editingPgHaCluster.value = null; pgHaModalOpen.value = true; };
+const openEditPgHaModal = (cluster: PgHaClusterDto): void => { editingPgHaCluster.value = cluster; pgHaModalOpen.value = true; };
+const isHostPtyAvailable = (host: HostSummaryDto): boolean =>
+  Boolean(host.host_shell_enabled || (host.agent_shell_enabled && auth.canBypassFourEyes));
 
 async function openHostFiles(host: HostSummaryDto): Promise<void> {
   detailHost.value = null;
@@ -417,63 +266,14 @@ function openRescueWorkbench(
   opts?: { tab?: RescueEvidenceTab; unit?: string; checkSystemd?: boolean },
 ): void {
   detailHost.value = null;
-  rescueDrawerOpts.value = {
-    tab: opts?.tab ?? 'pods',
-    unit: opts?.unit ?? DEFAULT_SYSTEMD_UNITS[0],
-    checkSystemd: Boolean(opts?.checkSystemd),
-  };
+  rescueDrawerOpts.value = { tab: opts?.tab ?? 'pods', unit: opts?.unit ?? DEFAULT_SYSTEMD_UNITS[0], checkSystemd: Boolean(opts?.checkSystemd) };
   rescueHost.value = host;
 }
 
-function openRemediateModal(host: HostSummaryDto, target: RescueModalTarget): void {
+const openRemediateModal = (host: HostSummaryDto, target: RescueModalTarget): void => {
   remediateHost.value = host;
   remediateTarget.value = target;
-}
-
-function hostMenuItems(host: HostSummaryDto) {
-  const ptyDisabled = Boolean(ptyDisabledTooltip(host)) || openingPtyHostId.value === host.id;
-  const items: { label: string; icon: string; disabled?: boolean; color?: 'error'; onSelect: () => void }[] = [
-    { label: 'Rescue & Diagnostics', icon: 'lucide:stethoscope', onSelect: () => openRescueWorkbench(host) },
-    { label: 'Deep Telemetry', icon: 'lucide:cpu', onSelect: () => { telemetryHost.value = host; } },
-    { label: 'Systemd Services', icon: 'lucide:sliders-horizontal', onSelect: () => { systemdHost.value = host; } },
-    ...(auth.isAdmin ? [{ label: 'Browse Files', icon: 'lucide:folder-open', onSelect: () => openHostFiles(host) }] : []),
-    { label: 'System Ops', icon: 'lucide:wrench', onSelect: () => openHostSysOps(host) },
-    { label: 'Host PTY', icon: 'lucide:terminal', disabled: ptyDisabled, onSelect: () => void handleOpenPty(host) },
-    { label: 'Tail Logs', icon: 'lucide:scroll-text', onSelect: () => void router.push({ path: '/logs', query: { node: host.id } }) },
-  ];
-  if (auth.isOperatorOrHigher) {
-    items.push({ label: 'Drain Node', icon: 'lucide:arrow-down-to-line', onSelect: () => void handleDrainHost(host) });
-  }
-  if (auth.isAdmin) {
-    items.push({ label: 'Delete Host', icon: 'lucide:trash-2', color: 'error', onSelect: () => void handleDeleteHost(host) });
-  }
-  return [items];
-}
-
-function clusterMenuItems(cluster: ClusterSummaryDto) {
-  const items: {
-    label: string;
-    icon: string;
-    color?: 'error';
-    onSelect: () => void;
-  }[] = [];
-  if (auth.isAdmin) {
-    items.push(
-      {
-        label: 'Edit Cluster',
-        icon: 'lucide:pencil',
-        onSelect: () => openEditClusterModal(cluster),
-      },
-      {
-        label: 'Delete Cluster',
-        icon: 'lucide:trash-2',
-        color: 'error',
-        onSelect: () => void handleDeleteCluster(cluster),
-      },
-    );
-  }
-  return [items];
-}
+};
 
 async function loadInventory(): Promise<void> {
   controller?.abort();
@@ -492,9 +292,7 @@ async function loadInventory(): Promise<void> {
         ? getWorkspaceSettings(reqController.signal).catch(() => null)
         : Promise.resolve(null),
     ]);
-    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) {
-      return;
-    }
+    if (epoch !== loadEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) return;
     hosts.value = Array.isArray(hRes.data) ? hRes.data : [];
     clusters.value = Array.isArray(cRes.data) ? cRes.data : [];
     app.availableClusters = clusters.value.map((c) => ({ id: c.id, name: c.name }));
@@ -504,9 +302,7 @@ async function loadInventory(): Promise<void> {
     if (isAbortError(err) || epoch !== loadEpoch) return;
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load hosts and clusters.';
   } finally {
-    if (epoch === loadEpoch) {
-      loading.value = false;
-    }
+    if (epoch === loadEpoch) loading.value = false;
   }
 }
 
@@ -520,17 +316,13 @@ async function loadPgHaClusters(): Promise<void> {
   pgHaError.value = null;
   try {
     const res = await listPgHaClusters(reqController.signal);
-    if (epoch !== pgHaEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) {
-      return;
-    }
+    if (epoch !== pgHaEpoch || reqController.signal.aborted || auth.workspaceId !== wsAtStart) return;
     pgHaClusters.value = Array.isArray(res.data) ? res.data : [];
   } catch (err) {
     if (isAbortError(err) || epoch !== pgHaEpoch) return;
     pgHaError.value = err instanceof Error ? err.message : 'Failed to load PostgreSQL HA clusters.';
   } finally {
-    if (epoch === pgHaEpoch) {
-      pgHaLoading.value = false;
-    }
+    if (epoch === pgHaEpoch) pgHaLoading.value = false;
   }
 }
 
@@ -830,201 +622,49 @@ onUnmounted(() => {
         </template>
       </FilterToolbar>
 
-      <OperationalTable v-if="activeTab === HOSTS_TAB.HOSTS" :columns="hostColumns" :rows="(filteredHosts as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" :view-mode="viewMode" empty-title="No hosts enrolled" empty-description="Issue an enrollment token to connect an agent." @retry="loadInventory">
-        <template #empty-actions>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="enrollModalOpen = true">Enroll Host</button>
-          <button v-if="search || runtimeFilter !== 'all' || statusFilter !== 'all'" type="button" class="btn btn-secondary btn-sm" @click="search = ''; runtimeFilter = 'all'; statusFilter = 'all'">Clear Filters</button>
-        </template>
-        <template #cell-hostname="{ row }">
-          <div class="host-cell">
-            <span class="font-semibold text-[var(--text-primary)]">{{ asHost(row).hostname }}</span>
-            <div class="host-id-row font-mono" @click.stop>
-              <span class="sub-caption">{{ asHost(row).os_arch ?? '--' }} · {{ asHost(row).agent_version ?? '--' }} · {{ asHost(row).id.slice(0, 8) }}</span>
-              <CopyButton :value="asHost(row).id" size="xs" aria-label="Copy node ID" />
-            </div>
-          </div>
-        </template>
-        <template #cell-tunnel_connected>
-          <div class="tunnel-cell">
-            <span class="font-medium text-[var(--text-primary)]">Outbound WSS</span>
-            <span class="sub-caption font-mono">0 inbound · :9100 local</span>
-          </div>
-        </template>
-        <template #cell-status="{ row }"><StatusDot :status="asHost(row).status" /></template>
-        <template #cell-runtime_kind="{ row }">
-          <span class="badge font-mono" :class="runtimeBadgeClass(asHost(row).runtime_kind)">{{ runtimeLabel(asHost(row).runtime_kind) }}</span>
-        </template>
-        <template #cell-cpu_pct="{ row }">
-          <div class="host-metrics-stack">
-            <div class="host-metric-row">
-              <span class="host-metric-tag font-mono">CPU</span>
-              <MetricBar :value="hostCpuValue(asHost(row))" :segments="5" :show-value="false" :label="`CPU usage for ${asHost(row).hostname}`" />
-              <span class="host-metric-val font-mono tabular-nums">{{ formatPct(hostCpuValue(asHost(row))) }}</span>
-            </div>
-            <div class="host-metric-row">
-              <span class="host-metric-tag font-mono">MEM</span>
-              <MetricBar :value="hostMemValue(asHost(row))" :tone="(hostMemValue(asHost(row)) ?? 0) >= 70 ? 'auto' : 'emerald'" :segments="5" :show-value="false" :label="`Memory usage for ${asHost(row).hostname}`" />
-              <span class="host-metric-val font-mono tabular-nums">{{ formatHostMemPair(asHost(row)) }}</span>
-            </div>
-          </div>
-        </template>
-        <template #cell-tunnel_rtt_ms="{ row }">
-          {{ asHost(row).status === HOST_STATE.OFFLINE ? '--' : `${formatRttMs(asHost(row).tunnel_rtt_ms)} · ${formatRelativeTime(asHost(row).checked_at)}` }}
-        </template>
-        <template #cell-actions="{ row }">
-          <div class="row-actions">
-            <button
-              v-if="asHost(row).runtime_kind === RUNTIME_KIND.KUBERNETES || asHost(row).status !== HOST_STATE.ONLINE"
-              type="button"
-              class="btn btn-secondary btn-xs"
-              data-testid="host-rescue-btn"
-              @click="openRescueWorkbench(asHost(row))"
-            >
-              Rescue
-            </button>
-            <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
-            <button
-              v-if="auth.isAdmin"
-              type="button"
-              class="btn btn-secondary btn-xs icon-btn"
-              data-testid="host-rotate-token-btn"
-              title="Rotate Token"
-              aria-label="Rotate Token"
-              @click="rotateTokenHost = asHost(row)"
-            >
-              <BaseIcon name="key-round" :size="13" />
-            </button>
-            <UDropdownMenu
-              :items="hostMenuItems(asHost(row))"
-              :content="{ align: 'end', sideOffset: 6 }"
-              :ui="MENU_UI"
-            >
-              <button
-                type="button"
-                class="btn btn-secondary btn-xs icon-btn"
-                :aria-label="`Actions for ${asHost(row).hostname}`"
-                :data-testid="`host-actions-menu-${asHost(row).id}`"
-              >
-                <BaseIcon name="lucide:more-vertical" :size="14" />
-              </button>
-            </UDropdownMenu>
-          </div>
-        </template>
-        <template #mobile-card="{ row }">
-          <div class="m-head">
-            <div class="m-title-block">
-              <span class="font-semibold truncate">{{ asHost(row).hostname }}</span>
-              <span class="sub-caption font-mono">{{ asHost(row).os_arch ?? '--' }} · {{ runtimeLabel(asHost(row).runtime_kind) }}</span>
-            </div>
-            <StatusDot :status="asHost(row).status" />
-          </div>
-          <div class="m-metrics-grid">
-            <div class="m-metric-tile">
-              <span class="m-metric-lbl font-mono">CPU</span>
-              <MetricBar :value="hostCpuValue(asHost(row))" :segments="5" label="CPU" show-value />
-            </div>
-            <div class="m-metric-tile">
-              <span class="m-metric-lbl font-mono">Memory</span>
-              <MetricBar :value="hostMemValue(asHost(row))" :segments="5" label="Memory" show-value />
-            </div>
-            <div class="m-metric-tile">
-              <span class="m-metric-lbl font-mono">Disk</span>
-              <MetricBar :value="hostDiskValue(asHost(row))" :segments="5" label="Disk" show-value />
-            </div>
-          </div>
-          <div class="m-meta font-mono">
-            <span>{{ formatHostCpuMem(asHost(row)) }}</span>
-            <span>{{ asHost(row).status === HOST_STATE.OFFLINE ? '--' : formatRttMs(asHost(row).tunnel_rtt_ms) }}</span>
-          </div>
-          <div class="row-actions mobile-card-actions">
-            <button type="button" class="btn btn-secondary btn-xs" @click="detailHost = asHost(row)">Inspect</button>
-            <button v-if="asHost(row).runtime_kind === RUNTIME_KIND.KUBERNETES || asHost(row).status !== HOST_STATE.ONLINE" type="button" class="btn btn-secondary btn-xs" @click="openRescueWorkbench(asHost(row))">Rescue</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="rotateTokenHost = asHost(row)">Rotate Token</button>
-            <button type="button" class="btn btn-secondary btn-xs" :disabled="Boolean(ptyDisabledTooltip(asHost(row)))" :title="ptyDisabledTooltip(asHost(row))" @click="handleOpenPty(asHost(row))">Host PTY</button>
-            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" @click="handleDrainHost(asHost(row))">Drain</button>
-          </div>
-        </template>
-      </OperationalTable>
+      <HostsInventoryTable
+        v-if="activeTab === HOSTS_TAB.HOSTS"
+        :rows="filteredHosts"
+        :metrics-by-node="metricsByNode"
+        :loading="loading"
+        :error="errorMessage"
+        :view-mode="viewMode"
+        :is-admin="auth.isAdmin"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        :can-bypass-four-eyes="auth.canBypassFourEyes"
+        :opening-pty-host-id="openingPtyHostId"
+        :has-active-filters="hasActiveHostFilters"
+        @retry="loadInventory"
+        @enroll="enrollModalOpen = true"
+        @clear-filters="clearHostFilters"
+        @inspect="detailHost = $event"
+        @rescue="openRescueWorkbench($event)"
+        @telemetry="telemetryHost = $event"
+        @systemd="systemdHost = $event"
+        @files="void openHostFiles($event)"
+        @sysops="void openHostSysOps($event)"
+        @open-pty="void handleOpenPty($event)"
+        @tail-logs="(h) => void router.push({ path: '/logs', query: { node: h.id } })"
+        @drain="void handleDrainHost($event)"
+        @rotate-token="rotateTokenHost = $event"
+        @delete="void handleDeleteHost($event)"
+      />
 
-      <OperationalTable v-else :columns="clusterColumns" :rows="(filteredClusters as unknown as Record<string, unknown>[])" :loading="loading" :error="errorMessage" empty-title="No clusters registered" empty-description="Register a Kubernetes or Docker Swarm cluster." @retry="loadInventory">
-        <template #empty-actions>
-          <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-sm" @click="openCreateClusterModal">Register Cluster</button>
-        </template>
-        <template #cell-name="{ row }">
-          <div class="host-cell">
-            <div class="host-id-row">
-              <span class="font-semibold">{{ asCluster(row).name }}</span>
-              <CopyButton :value="asCluster(row).id" size="xs" aria-label="Copy cluster ID" />
-            </div>
-            <span v-if="asCluster(row).kind === RUNTIME_KIND.KUBERNETES" class="sub-caption font-mono">
-              {{ clusterAuthModeLabel(asCluster(row).auth_mode) }}
-            </span>
-          </div>
-        </template>
-        <template #cell-kind="{ row }">
-          <span class="badge font-mono" :class="runtimeBadgeClass(asCluster(row).kind)">{{ clusterKindLabel(asCluster(row).kind) }}</span>
-        </template>
-        <template #cell-connection_mode="{ row }">
-          <div class="tunnel-cell">
-            <span
-              class="badge font-mono"
-              :class="(asCluster(row).connection_mode ?? CLUSTER_MODE.DIRECT) === CLUSTER_MODE.AGENT_TUNNEL ? 'badge-agent' : 'transport-direct'"
-            >
-              {{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}
-            </span>
-            <span v-if="relayLabelForCluster(asCluster(row))" class="sub-caption font-mono">
-              {{ relayLabelForCluster(asCluster(row)) }}
-            </span>
-          </div>
-        </template>
-        <template #cell-api_endpoint="{ row }">
-          <div class="host-id-row">
-            <span class="truncate">{{ asCluster(row).api_endpoint ?? '--' }}</span>
-            <CopyButton v-if="asCluster(row).api_endpoint" :value="asCluster(row).api_endpoint!" size="xs" aria-label="Copy API endpoint" />
-          </div>
-        </template>
-        <template #cell-status="{ row }"><StatusDot :status="asCluster(row).status" /></template>
-        <template #cell-checked_at="{ row }">{{ formatRelativeTime(asCluster(row).checked_at) }}</template>
-        <template #cell-actions="{ row }">
-          <div class="row-actions">
-            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test Connection</button>
-            <UDropdownMenu
-              v-if="auth.isAdmin"
-              :items="clusterMenuItems(asCluster(row))"
-              :content="{ align: 'end', sideOffset: 6 }"
-              :ui="MENU_UI"
-            >
-              <button
-                type="button"
-                class="btn btn-secondary btn-xs icon-btn"
-                :aria-label="`Cluster actions for ${asCluster(row).name}`"
-                :data-testid="`cluster-actions-menu-${asCluster(row).id}`"
-              >
-                <BaseIcon name="lucide:more-vertical" :size="14" />
-              </button>
-            </UDropdownMenu>
-          </div>
-        </template>
-        <template #mobile-card="{ row }">
-          <div class="m-head">
-            <div class="m-title-block">
-              <span class="font-semibold truncate">{{ asCluster(row).name }}</span>
-              <span class="sub-caption font-mono truncate">{{ asCluster(row).api_endpoint ?? '--' }}</span>
-            </div>
-            <StatusDot :status="asCluster(row).status" />
-          </div>
-          <div class="m-meta font-mono">
-            <span class="badge badge-neutral">{{ clusterKindLabel(asCluster(row).kind) }}</span>
-            <span class="badge badge-neutral">{{ clusterConnectionModeLabel(asCluster(row).connection_mode) }}</span>
-            <span v-if="relayLabelForCluster(asCluster(row))" class="badge badge-neutral">{{ relayLabelForCluster(asCluster(row)) }}</span>
-          </div>
-          <div class="row-actions mobile-card-actions">
-            <button v-if="auth.isOperatorOrHigher" type="button" class="btn btn-secondary btn-xs" :disabled="testingClusterId === asCluster(row).id" @click="handleTestCluster(asCluster(row))">Test</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-secondary btn-xs" @click="openEditClusterModal(asCluster(row))">Edit</button>
-            <button v-if="auth.isAdmin" type="button" class="btn btn-danger btn-xs" @click="handleDeleteCluster(asCluster(row))">Delete</button>
-          </div>
-        </template>
-      </OperationalTable>
+      <ClustersInventoryTable
+        v-else
+        :rows="filteredClusters"
+        :host-names-by-id="hostNamesById"
+        :loading="loading"
+        :error="errorMessage"
+        :testing-cluster-id="testingClusterId"
+        :is-admin="auth.isAdmin"
+        :is-operator-or-higher="auth.isOperatorOrHigher"
+        @retry="loadInventory"
+        @create="openCreateClusterModal"
+        @test="void handleTestCluster($event)"
+        @edit="openEditClusterModal($event)"
+        @delete="void handleDeleteCluster($event)"
+      />
     </template>
 
     <HostFileManagerPanel
@@ -1135,32 +775,4 @@ onUnmounted(() => {
 <style scoped>
 .notice-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--rounded-md); background-color: var(--color-status-online-bg); border: 1px solid var(--color-border-subtle); font-size: var(--text-caption); }
 .err-copy { flex: 1; }
-.host-cell, .tunnel-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.host-id-row { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-.host-metrics-stack { display: flex; flex-direction: column; gap: 6px; min-width: 196px; }
-.host-metric-row { display: grid; grid-template-columns: 28px minmax(64px, 1fr) auto; align-items: center; gap: 8px; }
-.host-metric-tag { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-muted); }
-.host-metric-val { min-width: 74px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; text-align: right; }
-.transport-direct { background-color: var(--surface-1); border-color: var(--color-border-strong); color: var(--text-secondary); }
-.sub-caption { font-size: 11px; color: var(--text-muted); }
-.row-actions { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: nowrap; }
-.mobile-card-actions { flex-wrap: wrap; justify-content: flex-start; padding-top: 4px; }
-.m-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.m-title-block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.m-metrics-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-width: 0; }
-.m-metric-tile {
-  padding: 8px 12px;
-  border-radius: var(--rounded-md);
-  background-color: var(--surface-1);
-  border: 1px solid var(--color-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.m-metric-lbl { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
-.m-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-caption); color: var(--text-secondary); }
-@media (max-width: 479.98px) {
-  .m-metrics-grid { grid-template-columns: minmax(0, 1fr); }
-}
 </style>
